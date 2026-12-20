@@ -68,7 +68,7 @@ impl S3Store {
 
         let other = Spooled::of(b"other".to_vec());
         self.prove_put(name, &other, &mut false).await?;
-        let upload = self.start(&WHAT, name).await?;
+        let upload = self.start(&WHAT, name, false).await?;
         let (completed, _) = self.prove_completion(name, &upload, &other).await;
         self.abort(name, &upload).await;
         completed

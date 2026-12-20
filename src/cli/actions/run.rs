@@ -547,6 +547,7 @@ mod tests {
         fs::create_dir_all(&cfg)?;
         let new = |name: &str| {
             create(CreateBackupRequest {
+                retention: Vec::new(),
                 name: name.to_string(),
                 config_dir: cfg.clone(),
                 directories: Vec::new(),
@@ -683,6 +684,7 @@ mod tests {
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"first")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -764,6 +766,7 @@ mod tests {
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"hello")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -826,6 +829,7 @@ mod tests {
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"hello")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -893,6 +897,7 @@ mod tests {
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"first")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -1298,6 +1303,7 @@ mod tests {
         fs::create_dir_all(&cfg)?;
         fs::create_dir_all(&src)?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src],

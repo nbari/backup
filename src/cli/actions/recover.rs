@@ -813,6 +813,7 @@ mod tests {
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"kept")?;
         let phrase = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src],

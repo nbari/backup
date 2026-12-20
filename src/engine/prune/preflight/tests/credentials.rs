@@ -34,6 +34,7 @@ async fn incomplete_two_host_override_sends_no_requests() -> Result<()> {
             "s3://mock/bucket/first".into(),
             "s3://mirror/bucket/second".into(),
         ],
+        retention: Vec::new(),
     })?;
     let (mock, _) = shared();
     let admin = config(&cfg, "first-only", &mock.endpoint())?;

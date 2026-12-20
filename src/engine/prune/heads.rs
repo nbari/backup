@@ -793,6 +793,7 @@ mod tests {
         fs::create_dir(&src)?;
         let prefix = format!("head-proof-{:016x}", rand::random::<u64>());
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],

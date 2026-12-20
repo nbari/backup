@@ -19,8 +19,10 @@ use super::{
     S3Store,
     delete::object_lock,
     error::{Kind, Op, S3Error},
-    protection::Lock,
+    protection::{Lock, Period, RetentionMode},
 };
+use crate::storage::retention::Retention;
+use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use s3m_core::s3::{
     Error as ClientError,
@@ -28,6 +30,7 @@ use s3m_core::s3::{
         CreateMultipartUpload, GetObjectLockConfiguration, PutObjectReader, UploadPartReader,
     },
     checksum::{Checksum, ChecksumAlgorithm},
+    object_lock::{ObjectLock, ObjectLockMode},
 };
 use tokio::io::AsyncRead;
 
@@ -39,6 +42,38 @@ pub(super) enum Found {
     /// is not a proof that the bucket is unlocked, but nothing is configured
     /// there that could require a checksum.
     Unsupported,
+}
+
+/// The retention a destination may send, given what its bucket said: none
+/// without a setting; with one, a bucket with Object Lock on, and where it has
+/// a default in days, the same mode and no fewer days. A default in years is
+/// not approximated.
+fn agreed(found: Found, wanted: Option<Retention>) -> Result<Option<Retention>> {
+    let Some(wanted) = wanted else {
+        return Ok(None);
+    };
+    match found {
+        Found::Unsupported => bail!(
+            "Cannot set a retention: the provider does not tell its Object Lock configuration"
+        ),
+        Found::Lock(Lock::Off) => bail!(
+            "Cannot set a retention: the bucket has Object Lock off (backup never turns it on)"
+        ),
+        Found::Lock(Lock::On(None)) => Ok(Some(wanted)),
+        Found::Lock(Lock::On(Some(default))) => match default.period {
+            Period::Years(_) => bail!(
+                "Cannot set a retention: the bucket default is in years; use the default alone \
+                 or change it first"
+            ),
+            Period::Days(_) if default.mode != wanted.mode() => {
+                bail!("Cannot set a retention of another mode than the bucket default's")
+            }
+            Period::Days(days) if wanted.days() < days => {
+                bail!("Cannot set a retention shorter than the bucket default's {days} days")
+            }
+            Period::Days(_) => Ok(Some(wanted)),
+        },
+    }
 }
 
 /// Whether `err` is the answer of a provider that does not implement
@@ -55,9 +90,68 @@ impl S3Store {
     /// # Errors
     /// Returns an [`S3Error`] when the configuration cannot be read as one of
     /// the answers that are told.
-    pub async fn with_write_settings(mut self) -> Result<Self, S3Error> {
-        self.checksummed = matches!(self.read_lock().await?, Found::Lock(Lock::On(_)));
+    pub async fn with_write_settings(mut self, retention: Option<Retention>) -> Result<Self> {
+        let found = self.read_lock().await?;
+        self.retention = agreed(found, retention)?;
+        self.checksummed = matches!(found, Found::Lock(Lock::On(_)));
         Ok(self)
+    }
+
+    /// The explicit lock of an archival create, with its retain-until date
+    /// from the clock now (each request tells it again).
+    fn object_lock(&self) -> Result<Option<ObjectLock>, Kind> {
+        let Some(retention) = self.retention else {
+            return Ok(None);
+        };
+        let until = retention
+            .retain_until((self.clock)())
+            .map_err(|_| Kind::Local)?;
+        let mode = match retention.mode() {
+            RetentionMode::Compliance => ObjectLockMode::Compliance,
+            RetentionMode::Governance => ObjectLockMode::Governance,
+        };
+        Ok(Some(ObjectLock {
+            retention: Some((mode, until)),
+            legal_hold: None,
+        }))
+    }
+
+    /// `put` of an archival object: checksummed where this store is, and
+    /// with the explicit retention of the destination.
+    pub(super) fn archival_put<'a, R: AsyncRead + Unpin + Send + 'static>(
+        &self,
+        put: PutObjectReader<'a, R>,
+    ) -> Result<PutObjectReader<'a, R>, Kind> {
+        let put = self.checksummed_put(put);
+        Ok(match self.object_lock()? {
+            Some(lock) => put.object_lock(lock),
+            None => put,
+        })
+    }
+
+    /// The initiation of an archival upload in parts: with the explicit
+    /// retention, dated from this initiation.
+    pub(super) fn archival_initiation<'a>(
+        &self,
+        name: &'a str,
+    ) -> Result<CreateMultipartUpload<'a>, Kind> {
+        let algorithm = self
+            .checksummed
+            .then(|| Checksum::new(ChecksumAlgorithm::Sha256));
+        Ok(CreateMultipartUpload::new(
+            name,
+            None,
+            None,
+            algorithm,
+            self.object_lock()?,
+        ))
+    }
+
+    /// A store with the clock `clock`, for tests of the dates.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: crate::storage::retention::Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The bucket's Object Lock configuration.

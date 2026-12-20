@@ -91,9 +91,35 @@ impl From<Reply> for Answer {
 
 type Hook = Box<dyn FnMut(&Request, &mut State) -> Option<Answer> + Send>;
 
+/// The mode and the retain-until date an object was created with.
+pub type Held = (Option<String>, Option<String>);
+
+/// The lock headers of a create: both or neither, never a legal hold, and
+/// only at a bucket with Object Lock, as AWS has it.
+fn held(request: &Request, locked: bool) -> Result<Held, Reply> {
+    let mode = request.headers.get("x-amz-object-lock-mode").cloned();
+    let until = request
+        .headers
+        .get("x-amz-object-lock-retain-until-date")
+        .cloned();
+    let hold = request.headers.contains_key("x-amz-object-lock-legal-hold");
+    if mode.is_some() != until.is_some() || hold || (mode.is_some() && !locked) {
+        return Err(Reply::error(400, "InvalidRequest"));
+    }
+    if mode.is_some_and(|mode| mode != "COMPLIANCE" && mode != "GOVERNANCE") {
+        return Err(Reply::error(400, "InvalidArgument"));
+    }
+    Ok((
+        request.headers.get("x-amz-object-lock-mode").cloned(),
+        until,
+    ))
+}
+
 /// A multipart upload under way.
 #[derive(Default)]
 pub struct Upload {
+    /// The lock it was initiated with.
+    pub held: Held,
     pub key: String,
     pub parts: BTreeMap<u16, Vec<u8>>,
     /// Whether it was created for SHA-256 (`x-amz-checksum-algorithm`).
@@ -142,6 +168,8 @@ pub struct State {
     /// Object Lock, which then requires a checksum of every write; none
     /// answers that the bucket has no configuration.
     pub lock: Option<String>,
+    /// The lock headers each object stored was created with.
+    pub held: BTreeMap<String, Held>,
 }
 
 /// The bucket that every test can reach as the host `mock` of s3m's config
@@ -154,7 +182,7 @@ pub struct State {
 pub fn shared() -> &'static (Mock, std::path::PathBuf) {
     static SHARED: std::sync::OnceLock<(Mock, std::path::PathBuf)> = std::sync::OnceLock::new();
     SHARED.get_or_init(|| {
-        let _ = locked();
+        let _ = (locked(), retained(), raised());
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -177,9 +205,17 @@ pub fn shared() -> &'static (Mock, std::path::PathBuf) {
                  access_key: AKIA\n    secret_key: secret\n  mirror:\n    endpoint: {0}\n    \
                  region: us-east-1\n    access_key: AKIA\n    secret_key: secret\n  locked:\n    \
                  endpoint: {1}\n    region: us-east-1\n    access_key: AKIA\n    \
+                 secret_key: secret\n  retained:\n    \
+                 endpoint: {2}\n    region: us-east-1\n    access_key: AKIA\n    \
+                 secret_key: secret\n  raised:\n    \
+                 endpoint: {3}\n    region: us-east-1\n    access_key: AKIA\n    \
+                 secret_key: secret\n  retainedmirror:\n    \
+                 endpoint: {2}\n    region: us-east-1\n    access_key: AKIA\n    \
                  secret_key: secret\n",
                 mock.endpoint(),
-                locked().endpoint()
+                locked().endpoint(),
+                retained().endpoint(),
+                raised().endpoint()
             ),
         )
         .unwrap();
@@ -192,23 +228,41 @@ pub fn shared() -> &'static (Mock, std::path::PathBuf) {
 /// write. Tests that use it name prefixes of their own, as on [`shared`].
 pub fn locked() -> &'static Mock {
     static LOCKED: std::sync::OnceLock<Mock> = std::sync::OnceLock::new();
-    LOCKED.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async move {
-                let mock = Mock::start().await;
-                mock.state().lock = Some(DEFAULT_RETENTION.to_string());
-                sender.send(mock).unwrap();
-                std::future::pending::<()>().await;
-            });
+    LOCKED.get_or_init(locked_mock)
+}
+
+/// A third bucket like [`locked`], as the host `retained`, for the tests of
+/// an explicit retention: the tests that close the lock query of `locked`
+/// for a while leave it alone.
+pub fn retained() -> &'static Mock {
+    static RETAINED: std::sync::OnceLock<Mock> = std::sync::OnceLock::new();
+    RETAINED.get_or_init(locked_mock)
+}
+
+/// A fourth bucket like [`locked`], as the host `raised`, whose lock
+/// configuration a test changes (an administrator raising the default): no
+/// other test uses it.
+pub fn raised() -> &'static Mock {
+    static RAISED: std::sync::OnceLock<Mock> = std::sync::OnceLock::new();
+    RAISED.get_or_init(locked_mock)
+}
+
+fn locked_mock() -> Mock {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mock = Mock::start().await;
+            mock.state().lock = Some(DEFAULT_RETENTION.to_string());
+            sender.send(mock).unwrap();
+            std::future::pending::<()>().await;
         });
-        receiver.recv().unwrap()
-    })
+    });
+    receiver.recv().unwrap()
 }
 
 /// The configuration of the bucket of [`locked`].
@@ -537,7 +591,12 @@ impl State {
         {
             return Reply::error(412, "PreconditionFailed");
         }
+        let held = match held(request, self.lock.is_some()) {
+            Ok(held) => held,
+            Err(refused) => return refused,
+        };
         let tag = etag(&request.body);
+        self.held.insert(request.key.clone(), held);
         self.objects
             .insert(request.key.clone(), request.body.clone());
         Reply::new(200).header("ETag", tag)
@@ -551,11 +610,16 @@ impl State {
         if self.lock.is_some() && !sha256 {
             return Reply::error(400, "InvalidRequest");
         }
+        let held = match held(request, self.lock.is_some()) {
+            Ok(held) => held,
+            Err(refused) => return refused,
+        };
         self.next_upload += 1;
         let id = format!("upload-{}", self.next_upload);
         self.uploads.insert(
             id.clone(),
             Upload {
+                held,
                 key: request.key.clone(),
                 parts: BTreeMap::new(),
                 sha256,
@@ -635,6 +699,7 @@ impl State {
             }
         }
         let tag = etag(&bytes);
+        self.held.insert(request.key.clone(), upload.held);
         self.objects.insert(request.key.clone(), bytes);
         Reply::new(200).body(format!(
             "<CompleteMultipartUploadResult><Bucket>{BUCKET}</Bucket><Key>{}</Key>\

@@ -1429,6 +1429,7 @@ mod tests {
             .collect();
 
         let created = create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

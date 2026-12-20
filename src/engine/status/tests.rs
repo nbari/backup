@@ -40,6 +40,7 @@ impl Backup {
             .map(|i| root.path().join(format!("disk-{i}")))
             .collect();
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -579,7 +580,8 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
               3, zeroblob(32)),
              (2, 'filesystem', '/mnt/b', x'02020202020202020202020202020202', 2, zeroblob(32),
               2, zeroblob(32));
-         INSERT INTO Destinations (dest_id, kind, target) VALUES (3, 's3', 's3://host/bucket/p');
+         INSERT INTO Destinations (dest_id, kind, target, s3_retention_mode, s3_retention_days)
+             VALUES (3, 's3', 's3://host/bucket/p', 'COMPLIANCE', 30);
          UPDATE Generations SET catalog_gen = 4, copies_changed_gen = 3;
          INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen, pruned) VALUES
              (1, 1699900000, NULL, 1, 1),
@@ -649,7 +651,7 @@ fn expected_json() -> Value {
         })
     };
     json!({
-        "schema": 1,
+        "schema": 2,
         "name": "t",
         "ok": false,
         "reasons": [
@@ -675,6 +677,7 @@ fn expected_json() -> Value {
                 "packs": tally(2, 1_500),
                 "unconfirmed_writes": tally(0, 0),
                 "conflicts": tally(0, 0),
+                "s3_retention": null,
                 "catalog": catalog(Some(3), Some(3), None, false),
                 "prune": {
                     "barrier_pending": false,
@@ -692,6 +695,7 @@ fn expected_json() -> Value {
                 "packs": tally(1, 1_000),
                 "unconfirmed_writes": tally(1, 500),
                 "conflicts": tally(1, 300),
+                "s3_retention": null,
                 "catalog": catalog(Some(2), Some(2), Some(4), true),
                 "prune": {
                     "barrier_pending": false,
@@ -709,6 +713,7 @@ fn expected_json() -> Value {
                 "packs": tally(0, 0),
                 "unconfirmed_writes": tally(0, 0),
                 "conflicts": tally(0, 0),
+                "s3_retention": { "mode": "COMPLIANCE", "days": 30 },
                 "catalog": catalog(None, None, None, true),
                 "prune": {
                     "barrier_pending": false,
@@ -751,6 +756,13 @@ fn the_json_object_is_the_documented_one() -> Result<()> {
     assert!(blocks.is_sorted(), "{shown}");
     assert!(shown.ends_with(&format!("\n{}\n", report.reasons.join("\n"))));
     assert!(shown.contains("\n  Refused delete:     pack: denied by the provider\n"));
+    // Only an S3 destination tells a retention: the one on record, not the
+    // bucket's.
+    assert_eq!(shown.matches("  Retention:").count(), 1, "{shown}");
+    assert!(
+        shown.contains("\n  Retention:          compliance, 30 days\n"),
+        "{shown}"
+    );
     Ok(())
 }
 

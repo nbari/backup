@@ -32,15 +32,26 @@ mod tests;
 mod tests_answers;
 #[cfg(test)]
 mod tests_lock;
+#[cfg(test)]
+mod tests_retention;
 
 use self::{
     error::{Kind, Op, S3Error},
     names::Root,
     target::S3Target,
 };
-use crate::storage::{Namespace, ObjectKey};
+use crate::storage::{
+    Namespace, ObjectKey,
+    retention::{Clock, Retention},
+};
 use s3m_core::s3::S3;
-use std::{any::Any, fmt, future::Future, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    fmt,
+    future::Future,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 /// Whether `etag` is an `ETag` that says something: a tag in quotes, weak or
 /// not, with something in the quotes. A tag of quotes alone, or of blanks,
@@ -124,6 +135,10 @@ pub struct S3Store {
     /// Whether every create carries a SHA-256 checksum: the bucket has
     /// Object Lock on (`with_write_settings`).
     checksummed: bool,
+    /// The explicit retention every archival create carries, agreed with the
+    /// bucket at `with_write_settings`.
+    retention: Option<Retention>,
+    clock: Clock,
 }
 
 impl fmt::Debug for S3Store {
@@ -294,6 +309,8 @@ impl S3Store {
             restoring: false,
             admin: false,
             checksummed: false,
+            retention: None,
+            clock: Arc::new(SystemTime::now),
         }
     }
 

@@ -47,7 +47,7 @@ impl S3Store {
         let mut fresh = 0;
         let mut completing = 0;
         loop {
-            let upload = self.start(key, &name).await?;
+            let upload = self.start(key, &name, true).await?;
             let parts = match self.send_parts(key, &name, &upload, blob, size).await {
                 Ok(parts) => parts,
                 Err(err) => {
@@ -81,10 +81,15 @@ impl S3Store {
         &self,
         key: &(dyn std::fmt::Display + Sync),
         name: &str,
+        locked: bool,
     ) -> Result<String> {
-        let request = self.initiation(name);
         let started = self
             .retrying(Op::Upload, key, || async {
+                let request = if locked {
+                    self.archival_initiation(name)?
+                } else {
+                    self.initiation(name)
+                };
                 Ok(request.request(self.s3()).await?)
             })
             .await?;

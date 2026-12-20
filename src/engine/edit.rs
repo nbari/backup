@@ -14,7 +14,7 @@ use crate::{
     engine::{
         create::{
             ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents,
-            make_destination_directories, open_s3_destinations, stored_targets,
+            make_destination_directories, open_s3_destinations, stored_retention, stored_targets,
         },
         destination,
         lock::CatalogLock,
@@ -22,7 +22,7 @@ use crate::{
         recipients, wkey,
         write::Recorder,
     },
-    storage::{DestinationKind, Namespace},
+    storage::{DestinationKind, Namespace, retention::Retention},
     utils::format::{escaped_path, shell_word},
 };
 use anyhow::{Result, anyhow, bail};
@@ -50,6 +50,9 @@ pub struct EditBackupRequest {
     /// Destinations to remove by their number, as a label shows one whose
     /// target is not shown ("S3 destination #3").
     pub remove_destination_ids: Vec<i64>,
+    /// The explicit retention to set (`Some`) or to clear (`None`, back to the
+    /// bucket default) at S3 destinations of the result, by target.
+    pub retention: Vec<(String, Option<Retention>)>,
     /// Asks for the recovery phrase when a destination is added whose marker
     /// needs the catalog key and the key cache is not there. `None` where
     /// nothing can be asked: the cache is needed then.
@@ -76,7 +79,8 @@ fn lock_for_edit(request: &EditBackupRequest, db_path: &Path) -> Result<Option<C
         && request.remove_directories.is_empty()
         && request.remove_files.is_empty()
         && request.remove_destinations.is_empty()
-        && request.remove_destination_ids.is_empty());
+        && request.remove_destination_ids.is_empty()
+        && request.retention.is_empty());
     if changes {
         let lock = CatalogLock::try_acquire_existing(&request.config_dir, &request.name)?;
         crate::db::sqlite::migrate::bring_forward(db_path, &lock)?;
@@ -102,6 +106,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     ensure_absolute_sources(request.add_directories.iter().chain(&request.add_files))?;
     request.add_destinations = stored_targets(std::mem::take(&mut request.add_destinations))?;
     ensure_absolute_destinations(&request.add_destinations)?;
+    request.retention = stored_retention(std::mem::take(&mut request.retention))?;
     // Resolved once: the lock and the catalog are in one directory, wherever the
     // working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
@@ -179,6 +184,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         .iter()
         .filter(|target| !existing.contains(target))
         .collect();
+    ensure_retention_targets(&request.retention, &destinations)?;
 
     // The recorder keeps the lock through the final read of the labels.
     let recorder;
@@ -189,8 +195,15 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             &catalog,
             &added,
             &destinations,
+            &request.retention,
         )?;
-        catalog.set_definition(&directories, &files, &destinations, &idents)?;
+        catalog.set_definition(
+            &directories,
+            &files,
+            &destinations,
+            &idents,
+            &request.retention,
+        )?;
         recorder = Recorder::new(catalog.clone(), Arc::new(lock));
         cleanup_after_edit(&request.config_dir, &request.name, &recorder)?;
     }
@@ -219,6 +232,7 @@ fn enroll_added(
     catalog: &SqliteCatalog,
     added: &[&String],
     destinations: &[String],
+    retention: &[(String, Option<Retention>)],
 ) -> Result<Idents> {
     let enrolled = |target: &&String| {
         matches!(
@@ -226,7 +240,19 @@ fn enroll_added(
             DestinationKind::Filesystem | DestinationKind::S3
         )
     };
-    if !added.iter().any(enrolled) {
+    // The destinations on record whose retention is set to another: checked
+    // against their markers and buckets before anything is created.
+    let changed: Vec<(crate::db::sqlite::Destination, Retention)> = catalog
+        .destinations()?
+        .into_iter()
+        .filter(|row| row.kind == DestinationKind::S3 && destinations.contains(&row.target))
+        .filter_map(|row| {
+            let (_, wanted) = retention.iter().find(|(target, _)| *target == row.target)?;
+            let wanted = (*wanted).filter(|wanted| row.retention != Some(*wanted))?;
+            Some((row, wanted))
+        })
+        .collect();
+    if !added.iter().any(enrolled) && changed.is_empty() {
         return Ok(Idents::new());
     }
     let keys = wkey::unlock(config_dir, name, || match ask_phrase {
@@ -251,6 +277,19 @@ fn enroll_added(
         .filter(|kept| stays(kept) || !DestinationKind::may_name_s3(kept.target.as_bytes()))
         .cloned()
         .collect();
+    let checked =
+        open_s3_destinations(changed.iter().map(|(row, _)| &row.target), &[], &namespace)?;
+    destination::check_retention(
+        catalog,
+        &keys.catalog_key,
+        changed
+            .into_iter()
+            .filter_map(|(row, wanted)| {
+                let (_, store) = checked.iter().find(|(target, _)| *target == row.target)?;
+                Some((row, store.clone(), wanted))
+            })
+            .collect(),
+    )?;
     let remote = open_s3_destinations(added.iter().copied(), &remote, &namespace)?;
     let mut made =
         make_destination_directories(config_dir, added.iter().copied(), &local, &namespace)?;
@@ -284,8 +323,31 @@ fn enroll_added(
         made,
         &keys.catalog_key,
         &active,
+        &retention
+            .iter()
+            .filter(|(target, _)| added.contains(&target))
+            .filter_map(|(target, wanted)| Some((target.clone(), (*wanted)?)))
+            .collect(),
         destination::OnFailure::Keep,
     )
+}
+
+/// Refuse a retention for a target that is not a destination of the result.
+fn ensure_retention_targets(
+    retention: &[(String, Option<Retention>)],
+    destinations: &[String],
+) -> Result<()> {
+    match retention
+        .iter()
+        .find(|(target, _)| !destinations.contains(target))
+    {
+        Some((target, _)) => bail!(
+            "The retention of {} is set, and it is not a destination of this backup after this \
+             edit",
+            crate::storage::label(DestinationKind::S3, 0, target)
+        ),
+        None => Ok(()),
+    }
 }
 
 /// The destinations of `catalog` by their labels: a stored target is never
@@ -513,6 +575,7 @@ mod tests {
         let name = "demo".to_string();
 
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: name.clone(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: dirs.iter().map(PathBuf::from).collect(),
@@ -532,6 +595,7 @@ mod tests {
         rm_files: &[&str],
     ) -> EditBackupRequest {
         EditBackupRequest {
+            retention: Vec::new(),
             name: name.to_string(),
             config_dir: dir.to_path_buf(),
             add_directories: add_dirs.iter().map(PathBuf::from).collect(),
@@ -1061,6 +1125,7 @@ mod tests {
         // A second one after it: a row made again would not have its id.
         let other = temp_dir.path().join("other").to_string_lossy().into_owned();
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "demo".to_string(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: vec![PathBuf::from("/data")],
@@ -1114,6 +1179,7 @@ mod tests {
         let disk_target = disk.to_string_lossy().into_owned();
         let other = temp_dir.path().join("other").to_string_lossy().into_owned();
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "demo".to_string(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: vec![PathBuf::from("/data")],

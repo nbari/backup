@@ -7,9 +7,12 @@ use crate::{
         Depth, Found, HeadState, MarkerRead, ProtectionReport, Sample, VerifyReport, protection,
         verify_to,
     },
-    storage::s3::{
-        error::Kind,
-        protection::{Probe, Protection},
+    storage::{
+        retention::Retention,
+        s3::{
+            error::Kind,
+            protection::{Probe, Protection},
+        },
     },
 };
 use anyhow::{Result, anyhow};
@@ -586,7 +589,11 @@ fn protection_text(name: &str, report: &ProtectionReport) -> String {
                 probed = true;
                 needs_checksum |= found.retention().is_some()
                     || matches!(found.overwrite, Probe::Failed(Kind::Status(400, _)));
-                let _ = write!(text, "  {label}:\n{}", protection_lines(marker, found));
+                let _ = write!(
+                    text,
+                    "  {label}:\n{}",
+                    protection_lines(marker, found, destination.retention)
+                );
                 continue;
             }
             Found::Disk => "not checked: on a disk, deletion is governed by the OS permissions \
@@ -626,7 +633,11 @@ fn protection_text(name: &str, report: &ProtectionReport) -> String {
 /// The lines of one S3 destination's report: how its marker was read, the
 /// bucket's default retention, what each probe was answered, the summary
 /// and what the probes left there.
-fn protection_lines(marker: &MarkerRead, found: &Protection) -> String {
+fn protection_lines(
+    marker: &MarkerRead,
+    found: &Protection,
+    retention: Option<Retention>,
+) -> String {
     let marker = match marker {
         MarkerRead::OnRecord => "read whole, the one on record".to_string(),
         MarkerRead::OfItsLength(None) => {
@@ -636,8 +647,15 @@ fn protection_lines(marker: &MarkerRead, found: &Protection) -> String {
             format!("read whole, of a marker's length (not judged: {why})")
         }
     };
+    let configured = retention.map_or_else(
+        || "none recorded: new objects inherit the bucket default, if any".to_string(),
+        |retention| {
+            format!("{retention}, as recorded in the catalog and sent with each archival create")
+        },
+    );
     let mut lines = format!(
-        "    marker: {marker}\n    Object Lock: {}\n    versioning: {}\n    deletes:\n",
+        "    marker: {marker}\n    configured retention: {configured}\n    Object Lock: {}\n    \
+         versioning: {}\n    deletes:\n",
         found.lock_words(),
         found.versioning_words(),
     );
@@ -1092,6 +1110,7 @@ mod tests {
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"kept in two places")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -1151,6 +1170,7 @@ mod tests {
             fs::create_dir_all(&src)?;
             fs::write(src.join("a.txt"), format!("only in {name}"))?;
             create(CreateBackupRequest {
+                retention: Vec::new(),
                 name: name.to_string(),
                 config_dir: cfg.clone(),
                 directories: vec![src],
@@ -1224,6 +1244,7 @@ mod tests {
         fs::create_dir_all(&cfg)?;
         fs::create_dir_all(&dest)?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: Vec::new(),
@@ -1274,6 +1295,7 @@ mod tests {
             ("s", format!("s3://mock/bucket/{prefix}")),
         ] {
             create(CreateBackupRequest {
+                retention: Vec::new(),
                 name: name.to_string(),
                 config_dir: cfg.clone(),
                 directories: vec![src.clone()],
@@ -1318,6 +1340,7 @@ mod tests {
     ) -> Result<()> {
         let prefix = format!("v{:016x}", rand::random::<u64>());
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: name.to_string(),
             config_dir: cfg.to_path_buf(),
             directories: vec![src.to_path_buf()],
@@ -1378,6 +1401,51 @@ mod tests {
             assert!(!text.to_lowercase().contains(overclaim), "{text}");
         }
         assert!(text.ends_with(&format!("{PROTECTION_LIMITS}\n")));
+        Ok(())
+    }
+
+    /// The retention recorded for an S3 destination is told on a line of its
+    /// own, apart from the default of its bucket, which the probes read; a
+    /// destination with none recorded says it inherits that default.
+    #[tokio::test]
+    async fn the_configured_retention_is_told_apart_from_the_bucket_default() -> Result<()> {
+        use crate::storage::s3::protection::RetentionMode;
+        let tmp = TempRoot::new()?;
+        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+        for dir in [&cfg, &src] {
+            fs::create_dir_all(dir)?;
+        }
+        let (set, unset) = (
+            format!("s3://retained/bucket/p{:016x}", rand::random::<u64>()),
+            format!("s3://retained/bucket/p{:016x}", rand::random::<u64>()),
+        );
+        create(CreateBackupRequest {
+            retention: vec![(set.clone(), Retention::new(RetentionMode::Compliance, 30)?)],
+            name: "r".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![set, unset],
+        })?;
+        let text = protection_text("r", &protection(&cfg, "r").await?);
+        let blocks: Vec<&str> = text.split("\n  s3://").collect();
+        let [_, first, second] = blocks.as_slice() else {
+            return Err(anyhow!("{text}"));
+        };
+        assert!(
+            first.contains(
+                "    configured retention: compliance, 30 days, as recorded in the catalog and \
+                 sent with each archival create\n    Object Lock: on, default retention COMPLIANCE"
+            ),
+            "{text}"
+        );
+        assert!(
+            second.contains(
+                "    configured retention: none recorded: new objects inherit the bucket default, \
+                 if any\n    Object Lock: on, default retention COMPLIANCE"
+            ),
+            "{text}"
+        );
         Ok(())
     }
 

@@ -283,6 +283,7 @@ mod tests {
             .try_get_matches_from(["backup", "-c", cfg_str, "show"])?;
         assert_eq!(resolve_config_dir(&matches)?, cfg);
         crate::engine::create::created(crate::engine::create::CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

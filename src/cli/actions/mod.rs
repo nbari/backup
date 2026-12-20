@@ -12,7 +12,7 @@ pub mod unseal;
 pub mod verify;
 pub mod view;
 
-use crate::{cli::globals::GlobalArgs, engine::lock::CatalogLock};
+use crate::{cli::globals::GlobalArgs, engine::lock::CatalogLock, storage::retention::Retention};
 use anyhow::Result;
 use std::{ffi::OsString, io::Write, path::PathBuf};
 
@@ -83,6 +83,7 @@ pub enum Action {
         directory: Option<Vec<PathBuf>>,
         file: Option<Vec<PathBuf>>,
         destination: Vec<String>,
+        retention: Vec<(String, Retention)>,
         config: PathBuf,
     },
     Show,
@@ -144,6 +145,8 @@ pub enum Action {
         remove_files: Vec<PathBuf>,
         remove_destinations: Vec<String>,
         remove_destination_ids: Vec<i64>,
+        /// The retention to set (`Some`) or clear (`None`) at S3 destinations.
+        retention: Vec<(String, Option<Retention>)>,
         /// A recipient to add, by its recipient string.
         add_recipient: Option<String>,
         /// A recipient to remove, by its recipient string.

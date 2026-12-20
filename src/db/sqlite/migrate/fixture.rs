@@ -408,23 +408,23 @@ fn migration_fixture_opens_and_matches_its_expected_history() -> Result<()> {
 #[test]
 fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids() -> Result<()> {
     use super::{Formats, Migration, test_formats};
-    const SCHEMA: &str = include_str!("../../../../tests/fixtures/catalog/schema-46.sql");
+    const SCHEMA: &str = include_str!("../../../../tests/fixtures/catalog/schema-47.sql");
     const ADD: &str = "CREATE TABLE History (completed INTEGER NOT NULL) STRICT";
     const TARGET: &str = concat!(
-        include_str!("../../../../tests/fixtures/catalog/schema-46.sql"),
+        include_str!("../../../../tests/fixtures/catalog/schema-47.sql"),
         "\nCREATE TABLE History (completed INTEGER NOT NULL) STRICT;",
     );
     let (dir, path, expected) = copy()?;
     let lock = CatalogLock::try_acquire(dir.path(), "t")?;
-    // Keep using the format-46 fixture for the synthetic rebuild while it
+    // Keep using the format-47 fixture for the synthetic rebuild while it
     // remains the oldest supported format.
     ensure!(
-        OLDEST_FORMAT == 46,
+        OLDEST_FORMAT == 47,
         "Update the fixture rebuild for the new oldest format"
     );
     let _formats = test_formats(Formats {
-        oldest: 46,
-        current: 48,
+        oldest: 47,
+        current: 49,
         schemas: &[SCHEMA, SCHEMA, TARGET],
         steps: &[
             Migration {
@@ -455,7 +455,7 @@ fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids()
     });
     bring_forward(&path, &lock)?;
     let db = Connection::open(&path)?;
-    formats().schema(48)?.compare(&db)?;
+    formats().schema(49)?.compare(&db)?;
     assert_eq!(
         db.query_row("SELECT completed FROM History", [], |row| row
             .get::<_, i64>(0))?,

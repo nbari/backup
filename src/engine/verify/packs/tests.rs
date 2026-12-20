@@ -60,6 +60,7 @@ impl Backup {
             .map(|i| root.path().join(format!("dest{i}")))
             .collect::<Vec<_>>();
         let created = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: root.path().to_path_buf(),
             directories: vec![source.clone()],

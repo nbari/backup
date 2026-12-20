@@ -52,6 +52,7 @@ fn prune_aws_variables_alone_stop_all_store_opening() {
             target: "/a".into(),
             ident: Some([1; 16]),
             heads: crate::db::sqlite::KnownHeads::default(),
+            retention: None,
         },
         Destination {
             id: 2,
@@ -59,6 +60,7 @@ fn prune_aws_variables_alone_stop_all_store_opening() {
             target: "s3://mock/bucket".into(),
             ident: Some([2; 16]),
             heads: crate::db::sqlite::KnownHeads::default(),
+            retention: None,
         },
     ];
     for var in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
@@ -116,6 +118,7 @@ impl Fixture {
             destinations.push(target.clone());
         }
         let backup = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![source],
@@ -651,6 +654,7 @@ async fn prune_can_derive_the_catalog_key_without_writing_a_cache() -> Result<()
     fs::create_dir(&cfg)?;
     fs::create_dir(&src)?;
     let backup = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".into(),
         config_dir: cfg.clone(),
         directories: vec![src],

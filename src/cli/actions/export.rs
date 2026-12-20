@@ -169,6 +169,7 @@ mod tests {
         fs::create_dir(&src)?;
         fs::write(src.join("notes.txt"), b"notes")?;
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],

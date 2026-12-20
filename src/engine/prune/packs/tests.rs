@@ -77,6 +77,7 @@ impl Backup {
             })
             .collect::<Result<Vec<_>>>()?;
         let new = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

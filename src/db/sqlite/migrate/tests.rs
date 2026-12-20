@@ -619,6 +619,7 @@ async fn migration_show_and_dry_run_and_read_only_edit() -> Result<()> {
             .any(|entry| entry.name == "current" && entry.note.is_none())
     );
     let err = refusal(edit(EditBackupRequest {
+        retention: Vec::new(),
         name: "t".to_owned(),
         config_dir: dir.path().to_path_buf(),
         add_directories: vec![],
@@ -672,6 +673,7 @@ async fn migration_copy_and_read_lock_are_reserved_in_a_run() -> Result<()> {
     };
     let dir = crate::engine::testing::TempRoot::new()?;
     let request = || CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_owned(),
         config_dir: dir.path().into(),
         directories: vec![dir.path().into()],
@@ -974,6 +976,7 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
     }
     fs::write(src.join("a.txt"), b"hello")?;
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_owned(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -1039,6 +1042,7 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
 
     behind()?;
     edit(EditBackupRequest {
+        retention: Vec::new(),
         name: "t".to_owned(),
         config_dir: cfg.clone(),
         add_directories: vec![dir.path().join("more")],

@@ -57,6 +57,7 @@ impl Rig {
             .collect();
         destinations.extend(others.iter().cloned());
         let phrase = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

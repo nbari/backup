@@ -309,6 +309,7 @@ mod tests {
         std::fs::create_dir(&src)?;
         let prefix = format!("delete-cost-{:016x}", rand::random::<u64>());
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -408,6 +409,7 @@ mod tests {
         std::fs::create_dir(&src)?;
         let prefix = format!("delete-family-{:016x}", rand::random::<u64>());
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -505,6 +507,7 @@ mod tests {
         let one = format!("retry-one-{:016x}", rand::random::<u64>());
         let two = format!("retry-two-{:016x}", rand::random::<u64>());
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -604,6 +607,7 @@ mod tests {
             std::fs::create_dir(&cfg)?;
             std::fs::create_dir(&src)?;
             created(CreateBackupRequest {
+                retention: Vec::new(),
                 name: "t".into(),
                 config_dir: cfg.clone(),
                 directories: vec![src],
@@ -664,6 +668,7 @@ mod tests {
         std::fs::create_dir(&cfg)?;
         std::fs::create_dir(&src)?;
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],

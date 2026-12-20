@@ -848,6 +848,21 @@ recover an older generation.
   nothing but the lifecycle rules; an administrator who may delete
   versions can remove them by hand.
 
+### Retention at an S3 destination
+
+A bucket with Object Lock can give every new object a retention of its own, set where the backup is made or changed later, once per S3 destination:
+
+```sh
+backup new mybackup -d ~/data --to s3://s3host/bucket/prefix \
+    --s3-retention s3://s3host/bucket/prefix compliance 30
+backup edit mybackup --s3-retention s3://s3host/bucket/prefix governance 90
+backup edit mybackup --clear-s3-retention s3://s3host/bucket/prefix
+```
+
+The target names the destination (any spelling of it that `--to` takes), the mode is `compliance` (recommended) or `governance`, and the days are whole, from 1 to 365. The option can be repeated, once per destination; a target twice, a disk, a destination that is not in the backup after the command, or a bucket without Object Lock is refused before any marker is written. Backup never turns Object Lock on. Where the bucket has a default retention in days, the setting has to be of the same mode and no shorter; a default in years is used alone. `--clear-s3-retention` goes back to the bucket default, if there is one, and changes nothing at the bucket.
+
+The saved mode and a retain-until date taken from the clock at each request go with every create at that destination: the marker, packs, heads and catalog manifests and pieces, in a single PUT and at the start of an upload in parts. The `.tmp/` probes, the parts and the completion of an upload, and an object that is already there (a retry that finds the same bytes) are not locked again, and nothing is done to objects that exist: a change applies from the next write on, and a live object can be older than its lock. A change of the setting makes every destination owed a fresh catalog publication; the same setting again changes nothing. `backup show` tells the setting on record (not read from the bucket: unset is not unlocked). A `new` that fails after an S3 destination was enrolled does not delete its marker, because backup cannot tell whether a delete would leave a delete marker; the message names the marker that was left.
+
 ### Pruning a backup
 
 `backup prune` applies retention to a backup and reclaims space at its
@@ -2416,7 +2431,7 @@ differ.
 
 ```text
 Backup "mybackup": not ok
-Catalog format:       46
+Catalog format:       47
 Versions:             2 completed, 0 pruned
 Latest version:       2, completed 2026-12-19 19:02:30 UTC (0s ago)
 
@@ -2486,13 +2501,13 @@ output stays empty:
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "name": "mybackup",
   "ok": false,
   "reasons": [
     "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there"
   ],
-  "catalog_format": 46,
+  "catalog_format": 47,
   "versions": {
     "completed": 2,
     "pruned": 0
@@ -2520,6 +2535,7 @@ output stays empty:
       "packs": { "count": 2, "bytes": 117 },
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
+      "s3_retention": null,
       "catalog": {
         "credited_generation": 2,
         "floor_generation": 2,
@@ -2553,6 +2569,7 @@ output stays empty:
       "packs": { "count": 1, "bytes": 53 },
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
+      "s3_retention": null,
       "catalog": {
         "credited_generation": 1,
         "floor_generation": 1,
@@ -2575,12 +2592,12 @@ output stays empty:
 ```
 
 The object is an interface for monitoring: its fields keep their names and
-meaning while `schema` is 1. Every field is always there; a fact the catalog
+meaning while `schema` is 2. Every field is always there; a fact the catalog
 does not have is `null`.
 
 | Field | Meaning |
 |---|---|
-| `schema` | The version of this object: 1. |
+| `schema` | The version of this object: 2 (1 had no `s3_retention`). |
 | `name`, `ok`, `reasons` | The backup, the verdict, and why it is not ok (empty when it is). |
 | `catalog_format` | The catalog format. |
 | `versions.completed`, `versions.pruned` | How many versions are completed, and how many prune removed. |
@@ -2593,6 +2610,7 @@ does not have is `null`.
 | `held_chunks`, `held_bytes` | Chunks of the latest version it has: counted only at an enrolled destination that does not hold the version, `null` otherwise. |
 | `packs` | Counted pack copies there (`count`, stored `bytes`). |
 | `unconfirmed_writes`, `conflicts` | Pack writes on record and not confirmed, and those that found another object at the pack's name. |
+| `s3_retention` | The retention recorded for an S3 destination, `{ "mode": "COMPLIANCE" or "GOVERNANCE", "days": N }`, read from the catalog and not from the bucket; `null` at a disk and at an S3 destination that inherits the bucket default (unset is not unlocked). The text output tells it as `Retention:`. |
 | `catalog.credited_generation`, `floor_generation`, `pending_generation` | The published catalog it has the credit of, the newest head known there, and a publication sent and not acknowledged. |
 | `catalog.publication_owed`, `fresh_publication_required`, `credit_withdrawn` | A publication would give it credit it lacks; the catalog published there is to be replaced by a fresh one that reuses nothing there (the backup is then not ok); a catalog was confirmed there and `verify` withdrew its credit. |
 | `catalog.recovered_generation` | The generation of the published catalog this catalog was recovered from, while it has not published there since (the next run or `verify --repair` publishes there once it admits the destination; `backup verify NAME` tells whether it is the one on record); `null` otherwise. |
@@ -2629,7 +2647,7 @@ at a time (for example under `flock`).
 
 ### Catalog format
 
-This release writes and opens catalog format 46, with heads of format 3 and
+This release writes and opens catalog format 47, with heads of format 3 and
 catalog pieces and manifests of envelope format 2, and no other format. A
 backup made by an earlier release (0.5.0 included) cannot be opened by this
 one: every command refuses its catalog (format 45 or older) with a message

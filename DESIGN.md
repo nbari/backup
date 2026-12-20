@@ -258,11 +258,17 @@ deletion; COMPLIANCE, unlike GOVERNANCE, has no key-based bypass.
   the format is `PRAGMA user_version`. `CATALOG_FORMAT` is the format this
   build writes and `OLDEST_FORMAT` is the first it can migrate. The
   project is a prototype with no users: a format change bumps both
-  together, with no migration step, so both are 46 and a catalog of
+  together, with no migration step, so both are 47 and a catalog of
   another format is refused (a backup made by an earlier release, 0.5.0
   included, is made again with `backup new`). Heads (format 3) and catalog
   envelopes (format 2) follow the same rule. Reads and ordinary opens
   require the current format.
+- Format 47 adds `Destinations.s3_retention_mode` and `s3_retention_days` (both or neither;
+  COMPLIANCE or GOVERNANCE and 1 to 365 days; only S3 and detached rows): the
+  explicit Object Lock retention of an S3 destination, local operational data
+  that the export leaves out. A row keeps it with its marker (detached and
+  taken back), a new row starts unset, and a change owes every destination a
+  fresh publication.
 - Format 46 gives `Recipients(recipient_id, public_key UNIQUE, state,
   slot)` the recipient's state (`adding`, `active` or `removing`) and its
   186-byte slot (§3), NULL only for the founding recipient. The catalog

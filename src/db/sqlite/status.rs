@@ -2,7 +2,7 @@
 //! of each destination, in one read.
 
 use super::{BARRIER_PENDING, SqliteCatalog, format_number, owed_publication_in, version_seals_in};
-use crate::storage::DestinationKind;
+use crate::storage::{DestinationKind, retention::Retention};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -74,6 +74,10 @@ pub struct DestinationStatus {
     pub conflicts: Tally,
     pub publication: Publication,
     pub deletes: Deletes,
+    /// The explicit Object Lock retention recorded for an S3 destination;
+    /// unset, it inherits the bucket default (read from the catalog, not
+    /// from the bucket).
+    pub retention: Option<Retention>,
 }
 
 impl DestinationStatus {
@@ -270,7 +274,8 @@ pub(super) fn destinations_sql() -> String {
                  WHERE p.dest_id = d.dest_id AND p.state = 'pending'),
                 EXISTS (SELECT 1 FROM PublicationHeads AS r
                         INDEXED BY idx_publicationheads_retained
-                        WHERE r.dest_id = d.dest_id AND r.retained = 1)
+                        WHERE r.dest_id = d.dest_id AND r.retained = 1),
+                d.s3_retention_mode, d.s3_retention_days
          FROM Destinations AS d
          ORDER BY d.dest_id"
     )
@@ -398,6 +403,11 @@ fn read_status(conn: &Connection) -> Result<CatalogStatus> {
             conflicts,
             publication,
             deletes,
+            retention: row
+                .get::<_, Option<String>>(11)?
+                .zip(row.get::<_, Option<i64>>(12)?)
+                .map(|(mode, days)| Retention::from_record(&mode, days))
+                .transpose()?,
         };
         // The chunks are counted only where the version is not on record as
         // held and the destination can hold records: one that holds it, is

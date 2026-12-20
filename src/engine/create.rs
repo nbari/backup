@@ -4,10 +4,11 @@ use crate::{
     storage::{
         DestinationKind, Namespace, Store,
         local::{Existing, LocalStore, existing_part},
+        retention::Retention,
     },
     utils::{crypto::backup_keys, format::escaped_path},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use bip39::{Language, Mnemonic};
 use std::{
     io::Write,
@@ -47,6 +48,9 @@ pub struct CreateBackupRequest {
     pub files: Vec<PathBuf>,
     /// Where the packs go: absolute directory paths and `s3://` targets.
     pub destinations: Vec<String>,
+    /// The explicit Object Lock retention of S3 destinations among
+    /// `destinations`, by target.
+    pub retention: Vec<(String, Retention)>,
 }
 
 pub struct CreateBackupResult {
@@ -298,6 +302,30 @@ pub(crate) fn stored_targets(given: Vec<String>) -> Result<Vec<String>> {
         if !stored.contains(&target) {
             stored.push(target);
         }
+    }
+    Ok(stored)
+}
+
+/// The retention requests of a command with their targets as they are stored:
+/// each names an S3 destination, once.
+///
+/// # Errors
+/// Returns an error for a target that is not an S3 target, or is given twice
+/// (in any spelling).
+pub(crate) fn stored_retention<T>(given: Vec<(String, T)>) -> Result<Vec<(String, T)>> {
+    let mut stored: Vec<(String, T)> = Vec::new();
+    for (target, value) in given {
+        let target = stored_targets(vec![target])?
+            .pop()
+            .ok_or_else(|| anyhow!("A retention names no destination"))?;
+        let label = crate::storage::label(DestinationKind::S3, 0, &target);
+        if DestinationKind::of_target(&target) != DestinationKind::S3 {
+            bail!("A retention is set at an S3 destination, and {label} is not one");
+        }
+        if stored.iter().any(|(known, _)| *known == target) {
+            bail!("The retention of {label} is given more than once");
+        }
+        stored.push((target, value));
     }
     Ok(stored)
 }
@@ -585,6 +613,17 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
     request.destinations = stored_targets(std::mem::take(&mut request.destinations))?;
     ensure_absolute_destinations(&request.destinations)?;
+    request.retention = stored_retention(std::mem::take(&mut request.retention))?;
+    if let Some((target, _)) = request
+        .retention
+        .iter()
+        .find(|(target, _)| !request.destinations.contains(target))
+    {
+        bail!(
+            "The retention of {} is set, and it is not a destination of this backup (--to)",
+            crate::storage::label(DestinationKind::S3, 0, target)
+        );
+    }
     // Resolved once: the lock, the catalog and the key cache are in one directory,
     // wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
@@ -652,8 +691,19 @@ fn initialize(
         make_destination_directories(&request.config_dir, &request.destinations, &[], &namespace)?;
     made.extend(remote);
     // A marker written for a backup that is not made is of no backup.
-    let (idents, written) =
-        destination::enroll_written(made, &keys.catalog_key, &[], destination::OnFailure::Remove)?;
+    let retention: destination::Retentions = request.retention.iter().cloned().collect();
+    let (idents, written) = destination::enroll_written(
+        made,
+        &keys.catalog_key,
+        &[],
+        &retention,
+        destination::OnFailure::Remove,
+    )?;
+    let requests: Vec<(String, Option<Retention>)> = request
+        .retention
+        .iter()
+        .map(|(target, wanted)| (target.clone(), Some(*wanted)))
+        .collect();
 
     let backup_dirs = get_unique_dir_parents(request.directories);
     let recorded = catalog
@@ -663,6 +713,7 @@ fn initialize(
             &request.files,
             &request.destinations,
             &idents,
+            &requests,
         )
         .and_then(|()| {
             drop(catalog);
@@ -1037,6 +1088,7 @@ mod tests {
         std::fs::create_dir_all(&cfg)?;
         std::fs::create_dir_all(&src)?;
         let made = create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -1073,6 +1125,7 @@ mod tests {
         std::fs::create_dir_all(&src)?;
         std::fs::write(src.join("a.txt"), b"hello")?;
         let request = || CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -1153,6 +1206,7 @@ mod tests {
         let tmp = crate::engine::testing::TempRoot::new()?;
         let cfg = tmp.path().to_path_buf();
         let request = |name: &str| CreateBackupRequest {
+            retention: Vec::new(),
             name: name.to_string(),
             config_dir: cfg.clone(),
             directories: Vec::new(),
@@ -1255,6 +1309,7 @@ mod tests {
     fn a_backup_name_is_one_its_files_can_be_named_after() -> Result<()> {
         let tmp = crate::engine::testing::TempRoot::new()?;
         let request = |name: String| CreateBackupRequest {
+            retention: Vec::new(),
             name,
             config_dir: tmp.path().to_path_buf(),
             directories: Vec::new(),
@@ -1294,6 +1349,7 @@ mod tests {
         let name = "demo";
 
         let result = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: name.to_string(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: Vec::new(),
@@ -1323,6 +1379,7 @@ mod tests {
     fn a_new_that_fails_can_be_tried_again() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let request = || CreateBackupRequest {
+            retention: Vec::new(),
             name: "demo".to_string(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: Vec::new(),
@@ -1399,6 +1456,7 @@ mod tests {
 
         let temp_dir = tempfile::tempdir()?;
         let request = || CreateBackupRequest {
+            retention: Vec::new(),
             name: "demo".to_string(),
             config_dir: temp_dir.path().to_path_buf(),
             directories: Vec::new(),

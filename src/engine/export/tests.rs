@@ -102,6 +102,7 @@ impl Backup {
         }
         destinations.extend_from_slice(others);
         let made = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -859,6 +860,7 @@ fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
     let cfg = root.path().join("cfg");
     fs::create_dir(&cfg)?;
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".into(),
         config_dir: cfg.clone(),
         directories: vec![PathBuf::from("/srv/data")],

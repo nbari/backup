@@ -409,6 +409,7 @@ mod tests {
         fs::create_dir(&cfg)?;
         fs::create_dir(&src)?;
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],
@@ -448,6 +449,7 @@ mod tests {
         let file = src.join("file");
         fs::write(&file, b"first")?;
         let backup = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src],

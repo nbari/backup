@@ -11,6 +11,7 @@
 //! destination, and a machine that has only the mnemonic finds them there.
 
 pub mod local;
+pub mod retention;
 pub mod s3;
 pub mod spool;
 
@@ -1362,11 +1363,19 @@ impl Store {
     ///
     /// # Errors
     /// Returns an error if the bucket's Object Lock configuration cannot be
-    /// read.
-    pub async fn with_write_settings(self) -> Result<Self> {
+    /// read, or does not allow the explicit `retention`.
+    pub async fn with_write_settings(
+        self,
+        retention: Option<retention::Retention>,
+    ) -> Result<Self> {
         match self {
-            Self::Local(_) => Ok(self),
-            Self::S3(store) => Ok(Self::S3(Box::pin(store.with_write_settings()).await?)),
+            Self::Local(_) => {
+                anyhow::ensure!(retention.is_none(), "A disk destination has no retention");
+                Ok(self)
+            }
+            Self::S3(store) => Ok(Self::S3(
+                Box::pin(store.with_write_settings(retention)).await?,
+            )),
         }
     }
 

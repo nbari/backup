@@ -28,6 +28,7 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         remove_files,
         remove_destinations,
         remove_destination_ids,
+        retention,
         add_recipient,
         remove_recipient,
     } = action
@@ -56,6 +57,7 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             remove_files,
             remove_destinations,
             remove_destination_ids,
+            retention,
             ask_phrase: Some(Box::new(ask_phrase(&globals.home, &name))),
         })?;
 
@@ -202,6 +204,7 @@ mod tests {
         fs::create_dir(&config)?;
         fs::create_dir(&source)?;
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "demo".into(),
             config_dir: config.clone(),
             directories: Vec::new(),

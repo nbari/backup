@@ -45,7 +45,7 @@ const fn to(to: &'static str) -> Disposition {
     }
 }
 
-/// The tables of catalog format 46, each with every one of its columns.
+/// The tables of catalog format 47, each with every one of its columns.
 pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     // Marker identities and head digests of removed destinations.
     (
@@ -130,6 +130,8 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("floor_head", Left(E)),
             ("pack_hold_dirty", Left(E)),
             ("prune_barrier_gen", Left(E)),
+            ("s3_retention_mode", Left(D)),
+            ("s3_retention_days", Left(D)),
         ],
     ),
     // The layout and digests of sealed chunks.
@@ -396,6 +398,7 @@ mod tests {
     fn catalog() -> Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: dir.path().to_path_buf(),
             directories: vec![PathBuf::from("/srv/data")],

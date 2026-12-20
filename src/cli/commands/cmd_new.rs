@@ -34,6 +34,7 @@ pub fn command() -> Command {
                 .help("Add a destination to store the backup (path or S3 target); repeatable")
                 .value_parser(validators::destination()),
         )
+        .arg(validators::s3_retention())
 }
 
 #[cfg(test)]
@@ -85,6 +86,63 @@ mod tests {
             .unwrap_or_default()
             .collect();
         assert_eq!(dests, vec!["/mnt/a", "s3://bucket/x"]);
+        Ok(())
+    }
+
+    #[test]
+    fn s3_retention_takes_a_target_a_mode_and_whole_days_from_one_to_365() -> anyhow::Result<()> {
+        let given =
+            |args: &[&str]| -> anyhow::Result<Vec<(String, crate::storage::retention::Retention)>> {
+                let mut all = vec!["new", "demo"];
+                all.extend_from_slice(args);
+                validators::s3_retention_requests(&command().try_get_matches_from(all)?)
+            };
+        let both = given(&[
+            "--s3-retention",
+            "s3://bucket/a",
+            "compliance",
+            "1",
+            "--s3-retention",
+            "s3://bucket/b",
+            "GOVERNANCE",
+            "365",
+        ])?;
+        assert_eq!(
+            both.iter()
+                .map(|(target, retention)| (
+                    target.as_str(),
+                    retention.mode_tag(),
+                    retention.days()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("s3://bucket/a", "COMPLIANCE", 1),
+                ("s3://bucket/b", "GOVERNANCE", 365)
+            ]
+        );
+        for refused in [
+            ["s3://bucket/a", "compliance", "0"],
+            ["s3://bucket/a", "compliance", "366"],
+            ["s3://bucket/a", "compliance", "1.5"],
+            ["s3://bucket/a", "compliance", "-1"],
+            ["s3://bucket/a", "forever", "5"],
+            ["s3://bucket/a", "", "5"],
+        ] {
+            let args = ["--s3-retention", refused[0], refused[1], refused[2]];
+            assert!(given(&args).is_err(), "{refused:?}");
+        }
+        assert!(
+            command()
+                .try_get_matches_from([
+                    "new",
+                    "demo",
+                    "--s3-retention",
+                    "s3://bucket/a",
+                    "compliance"
+                ])
+                .is_err(),
+            "a mode and days are both needed"
+        );
         Ok(())
     }
 }

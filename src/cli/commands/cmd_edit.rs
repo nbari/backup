@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// The arguments a change of recipients cannot be given with: it is a
 /// command of its own.
-const NOT_WITH_RECIPIENTS: [&str; 7] = [
+const NOT_WITH_RECIPIENTS: [&str; 9] = [
     "directory",
     "file",
     "to",
@@ -12,6 +12,8 @@ const NOT_WITH_RECIPIENTS: [&str; 7] = [
     "rm-file",
     "rm-to",
     "rm-id",
+    "s3-retention",
+    "clear-s3-retention",
 ];
 
 /// What `edit --help` says: the recipients and what they can do.
@@ -106,6 +108,8 @@ pub fn command() -> Command {
                 )
                 .value_parser(value_parser!(i64).range(1..)),
         )
+        .arg(validators::s3_retention())
+        .arg(validators::clear_s3_retention())
         .arg(
             Arg::new("add-recipient")
                 .long("add-recipient")
@@ -236,6 +240,39 @@ mod tests {
             .collect();
         assert_eq!(add, vec!["/mnt/a", "s3://bucket/x"]);
         assert_eq!(rm, vec!["/old"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retention_is_not_given_with_a_change_of_recipients_and_can_be_cleared() -> Result<()> {
+        let matches = matches_for(&[
+            "edit",
+            "demo",
+            "--s3-retention",
+            "s3://bucket/a",
+            "compliance",
+            "30",
+            "--clear-s3-retention",
+            "s3://bucket/b",
+        ])?;
+        assert_eq!(
+            matches
+                .get_many::<String>("clear-s3-retention")
+                .map(|values| values.cloned().collect::<Vec<_>>()),
+            Some(vec!["s3://bucket/b".to_string()])
+        );
+        for option in [
+            vec!["--s3-retention", "s3://bucket/a", "compliance", "30"],
+            vec!["--clear-s3-retention", "s3://bucket/a"],
+        ] {
+            let mut args = vec!["edit", "demo", "--add-recipient", "r"];
+            args.extend(option);
+            let err = command()
+                .try_get_matches_from(&args)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("{args:?} was taken"))?;
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
         Ok(())
     }
 }

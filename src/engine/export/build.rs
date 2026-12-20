@@ -371,6 +371,7 @@ mod tests {
         let cfg = dir.path().join("cfg");
         fs::create_dir(&cfg)?;
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![PathBuf::from("/srv/data")],

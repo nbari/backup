@@ -362,6 +362,7 @@ async fn s3_backup_run_twice() -> Result<(TempRoot, PathBuf, String, Keys)> {
     fs::write(src.join("a.txt"), b"in a bucket")?;
     let prefix = format!("t{:016x}", rand::random::<u64>());
     create(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],

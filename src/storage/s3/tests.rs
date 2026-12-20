@@ -776,10 +776,10 @@ async fn the_sweep_aborts_stopped_catalog_uploads() -> Result<()> {
     let pack = pack_key(b"pack");
     let other = Namespace::of(&x25519_dalek::PublicKey::from([8_u8; 32]));
     let other_root = super::names::Root::new(Some("backups"), &other);
-    store.start(&piece, &store.name(&piece)).await?;
-    store.start(&manifest, &store.name(&manifest)).await?;
+    store.start(&piece, &store.name(&piece), true).await?;
+    store.start(&manifest, &store.name(&manifest), true).await?;
     let other_name = other_root.name(&pack);
-    let other_upload = store.start(&pack, &other_name).await?;
+    let other_upload = store.start(&pack, &other_name, true).await?;
     assert_eq!(mock.state().uploads.len(), 3);
     assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
     let state = mock.state();

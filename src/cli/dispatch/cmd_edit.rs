@@ -1,4 +1,4 @@
-use crate::cli::actions::Action;
+use crate::cli::{actions::Action, commands::validators};
 use anyhow::Result;
 use clap::ArgMatches;
 use std::path::PathBuf;
@@ -50,6 +50,17 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .get_many::<i64>("rm-id")
             .unwrap_or_default()
             .copied()
+            .collect(),
+
+        retention: validators::s3_retention_requests(matches)?
+            .into_iter()
+            .map(|(target, wanted)| (target, Some(wanted)))
+            .chain(
+                matches
+                    .get_many::<String>("clear-s3-retention")
+                    .unwrap_or_default()
+                    .map(|target| (target.clone(), None)),
+            )
             .collect(),
 
         add_recipient: matches.get_one::<String>("add-recipient").cloned(),

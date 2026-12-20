@@ -103,6 +103,7 @@ pub(crate) fn set_destinations(config_dir: &Path, name: &str, targets: &[&Path])
         crate::db::sqlite::SqliteCatalog::open_to_read(&config_dir.join(format!("{name}.db")))?
             .configured_destinations()?;
     crate::engine::edit::edit(crate::engine::edit::EditBackupRequest {
+        retention: Vec::new(),
         name: name.to_string(),
         config_dir: config_dir.to_path_buf(),
         add_directories: Vec::new(),

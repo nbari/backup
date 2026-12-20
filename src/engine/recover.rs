@@ -1946,6 +1946,7 @@ mod tests {
             .map(|i| tmp.path().join(format!("dest{i}")))
             .collect();
         let created = create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -2634,7 +2635,7 @@ mod tests {
             engine::{catalog_pages::testing as pages, lock::reader_lock, testing::tree},
         };
         // The image is of the current schema, stamped one format older.
-        const SCHEMA: &str = include_str!("../../tests/fixtures/catalog/schema-46.sql");
+        const SCHEMA: &str = include_str!("../../tests/fixtures/catalog/schema-47.sql");
         let fx = fixture().await?;
         let cfg = fx.other_host("migrated-recovery")?;
         let peer = cfg.join("peer.db");
@@ -2821,6 +2822,7 @@ mod tests {
     /// Add the destination `target` to the backup `t` of `cfg`.
     fn add_destination(cfg: &Path, target: &Path) -> Result<Vec<String>> {
         let edited = crate::engine::edit::edit(crate::engine::edit::EditBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.to_path_buf(),
             add_directories: Vec::new(),

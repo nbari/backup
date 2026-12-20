@@ -18,7 +18,7 @@ mod tests;
 
 /// The version of the JSON object `status --json` prints. Its fields are a
 /// public interface: a change to them gets a new number.
-pub const JSON_SCHEMA: u32 = 1;
+pub const JSON_SCHEMA: u32 = 2;
 
 /// How far ahead of the clock the latest version may be dated before the
 /// backup is not ok: a little skew between hosts or after a clock step is
@@ -195,6 +195,16 @@ impl Report {
                 out,
                 &format!("  Version {}", latest.version),
                 &latest_state(destination),
+            )?;
+        }
+        if destination.kind == DestinationKind::S3 {
+            field(
+                out,
+                "  Retention",
+                &destination.retention.map_or_else(
+                    || "the bucket default".to_owned(),
+                    |retention| retention.to_string(),
+                ),
             )?;
         }
         field(out, "  Packs", &tally(destination.packs))?;
@@ -591,8 +601,17 @@ struct JsonDestination<'a> {
     packs: JsonTally,
     unconfirmed_writes: JsonTally,
     conflicts: JsonTally,
+    /// The retention recorded for an S3 destination; null for another
+    /// kind and for an S3 destination that inherits the bucket default.
+    s3_retention: Option<JsonRetention>,
     catalog: JsonCatalog,
     prune: JsonPrune<'a>,
+}
+
+#[derive(Serialize)]
+struct JsonRetention {
+    mode: &'static str,
+    days: u32,
 }
 
 #[derive(Serialize)]
@@ -661,6 +680,10 @@ impl<'a> JsonDestination<'a> {
             packs: destination.packs.into(),
             unconfirmed_writes: destination.unconfirmed_writes.into(),
             conflicts: destination.conflicts.into(),
+            s3_retention: destination.retention.map(|retention| JsonRetention {
+                mode: retention.mode_tag(),
+                days: retention.days(),
+            }),
             catalog: JsonCatalog {
                 credited_generation: publication.credited_gen,
                 floor_generation: publication.floor_gen,

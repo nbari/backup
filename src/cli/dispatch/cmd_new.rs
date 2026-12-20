@@ -1,4 +1,4 @@
-use crate::cli::actions::Action;
+use crate::cli::{actions::Action, commands::validators};
 use anyhow::Result;
 use clap::ArgMatches;
 use std::path::PathBuf;
@@ -36,5 +36,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .unwrap_or_default()
             .cloned()
             .collect(),
+
+        retention: validators::s3_retention_requests(matches)?,
     })
 }

@@ -3358,6 +3358,7 @@ mod tests {
             fs::create_dir(path)?;
         }
         let created = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: name.into(),
             config_dir: cfg.clone(),
             directories,
@@ -3773,6 +3774,7 @@ mod tests {
         fs::write(src.join("a.txt"), b"first")?;
         fs::write(src.join("b.txt"), b"second")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -3888,6 +3890,7 @@ mod tests {
                 fs::write(src.join(name), content)?;
             }
             create(CreateBackupRequest {
+                retention: Vec::new(),
                 name: "t".to_string(),
                 config_dir: cfg.clone(),
                 directories: vec![src.clone()],
@@ -4203,6 +4206,7 @@ mod tests {
         let a = src.join("a.txt");
         fs::write(&a, b"first")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -4449,6 +4453,7 @@ mod tests {
             fs::write(&configured_file, b"only by file")?;
 
             let created = create(CreateBackupRequest {
+                retention: Vec::new(),
                 name: "t".to_string(),
                 config_dir: cfg.clone(),
                 directories: vec![src.clone()],
@@ -5390,6 +5395,7 @@ mod tests {
         let linked = tmp.path().join("linked");
         std::os::unix::fs::symlink(&cfg, &linked)?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "other".to_string(),
             config_dir: cfg.clone(),
             directories: Vec::new(),
@@ -5397,6 +5403,7 @@ mod tests {
             destinations: Vec::new(),
         })?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -5487,6 +5494,7 @@ mod tests {
         fs::create_dir_all(src.join("files"))?;
         fs::write(&same_named_file, b"also a user file")?;
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
@@ -5584,6 +5592,7 @@ mod tests {
             fs::write(path, b"before")?;
         }
         create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

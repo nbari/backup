@@ -22,13 +22,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const LOCKED: &str = DEFAULT_RETENTION;
+pub(super) const LOCKED: &str = DEFAULT_RETENTION;
 
 /// A part short enough that a blob of ten bytes goes up in three.
 const SHORT: usize = 4;
-const SHORT_PART: u64 = SHORT as u64;
+pub(super) const SHORT_PART: u64 = SHORT as u64;
 
-type Seen = Arc<Mutex<Vec<Request>>>;
+pub(super) type Seen = Arc<Mutex<Vec<Request>>>;
 
 fn b64(bytes: &[u8]) -> String {
     STANDARD.encode(Sha256::digest(bytes))
@@ -39,7 +39,7 @@ fn etag(bytes: &[u8]) -> String {
 }
 
 /// Every request the bucket gets from now on is kept; `answer` may answer it.
-fn watch(
+pub(super) fn watch(
     mock: &Mock,
     mut answer: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static,
 ) -> Seen {
@@ -76,7 +76,7 @@ fn completion_xml(chunks: &[&[u8]], checksums: bool) -> String {
     format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>")
 }
 
-fn requests(seen: &Seen, pick: impl Fn(&Request) -> bool) -> Vec<Request> {
+pub(super) fn requests(seen: &Seen, pick: impl Fn(&Request) -> bool) -> Vec<Request> {
     seen.lock()
         .unwrap()
         .iter()
@@ -85,19 +85,19 @@ fn requests(seen: &Seen, pick: impl Fn(&Request) -> bool) -> Vec<Request> {
         .collect()
 }
 
-fn is_put(request: &Request) -> bool {
+pub(super) fn is_put(request: &Request) -> bool {
     request.method == "PUT" && !request.query.contains_key("partNumber")
 }
 
-fn is_part(request: &Request) -> bool {
+pub(super) fn is_part(request: &Request) -> bool {
     request.method == "PUT" && request.query.contains_key("partNumber")
 }
 
-fn is_initiation(request: &Request) -> bool {
+pub(super) fn is_initiation(request: &Request) -> bool {
     request.method == "POST" && request.query.contains_key("uploads")
 }
 
-fn is_completion(request: &Request) -> bool {
+pub(super) fn is_completion(request: &Request) -> bool {
     request.method == "POST" && request.query.contains_key("uploadId")
 }
 
@@ -109,17 +109,17 @@ fn has_checksum_header(request: &Request) -> bool {
         .any(|name| name.starts_with("x-amz-checksum-") || name == "x-amz-sdk-checksum-algorithm")
 }
 
-async fn unlocked(part: u64) -> Result<(Mock, S3Store)> {
+pub(super) async fn unlocked(part: u64) -> Result<(Mock, S3Store)> {
     store_with(Policy { part, ..quick() }).await
 }
 
 async fn locked(part: u64) -> Result<(Mock, S3Store)> {
     let (mock, store) = unlocked(part).await?;
     mock.state().lock = Some(LOCKED.to_string());
-    Ok((mock, store.with_write_settings().await?))
+    Ok((mock, store.with_write_settings(None).await?))
 }
 
-async fn create(store: &S3Store, blob: &[u8]) -> Result<()> {
+pub(super) async fn create(store: &S3Store, blob: &[u8]) -> Result<()> {
     store
         .create_spooled(&pack_key(blob), &Spooled::of(blob.to_vec()))
         .await
@@ -205,7 +205,7 @@ async fn an_upload_in_parts_at_a_locked_bucket_is_made_for_sha256_with_each_part
 #[tokio::test]
 async fn an_unlocked_bucket_gets_the_requests_it_always_did() -> Result<()> {
     let (mock, store) = unlocked(SHORT_PART).await?;
-    let store = store.with_write_settings().await?;
+    let store = store.with_write_settings(None).await?;
     let seen = watch(&mock, |_, _| None);
     let blob = bytes(10);
     create(&store, &blob).await?;
@@ -657,7 +657,7 @@ async fn the_lock_configuration_is_read_as_told_and_nothing_else() -> Result<()>
                 .contains_key("object-lock")
                 .then(|| reply.clone().into())
         });
-        let read = store.with_write_settings().await;
+        let read = store.with_write_settings(None).await;
         match (read, expected) {
             (Ok(store), Some(checksummed)) => assert_eq!(store.checksummed, checksummed, "{what}"),
             (Err(_), None) => {}
@@ -671,7 +671,7 @@ async fn the_lock_configuration_is_read_as_told_and_nothing_else() -> Result<()>
 async fn the_lock_configuration_is_asked_once_for_a_store() -> Result<()> {
     let (mock, store) = unlocked(SHORT_PART).await?;
     let seen = watch(&mock, |_, _| None);
-    let store = store.with_write_settings().await?;
+    let store = store.with_write_settings(None).await?;
     create(&store, &bytes(10)).await?;
     create(&store, b"short").await?;
     assert_eq!(

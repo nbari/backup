@@ -64,6 +64,7 @@ impl Fixture {
             .map(|i| tmp.path().join(format!("dest{i}")))
             .collect();
         let created = create(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

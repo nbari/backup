@@ -36,6 +36,7 @@ async fn run_and_repair_leave_archival_delete_intents_alone() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".into(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -185,6 +186,7 @@ async fn a_backup_is_kept_at_an_s3_destination_with_empty_heads_delimiter() -> R
     let target = format!("s3://mock/bucket/{prefix}");
 
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -280,6 +282,7 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: tmp.path().to_path_buf(),
         directories: vec![PathBuf::from("/data")],
@@ -289,6 +292,7 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
     let before = mock::shared().0.state().log.len();
     let add = |value: String| {
         edit(EditBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: tmp.path().to_path_buf(),
             add_directories: Vec::new(),
@@ -364,6 +368,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -462,16 +467,15 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
 async fn a_recovery_at_s3_tells_another_phrase_from_a_missing_marker() -> Result<()> {
     use crate::engine::recover::Recovery;
     use zeroize::Zeroizing;
-
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
-    std::fs::create_dir_all(&src)?;
+    [&cfg, &src].iter().try_for_each(std::fs::create_dir_all)?;
     std::fs::write(src.join("a.txt"), b"kept in a bucket")?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -659,6 +663,7 @@ async fn retired_head_during_recovery(explicit: bool) -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -746,6 +751,7 @@ async fn final_head_check_failure(forbidden: bool) -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -840,6 +846,7 @@ async fn cancelling_recovery_removes_its_staged_catalog() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -925,6 +932,7 @@ async fn a_failed_final_head_list_removes_recovery_staging() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -999,6 +1007,7 @@ async fn a_refused_fourth_recovery_advance_removes_staging() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -1158,6 +1167,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
     let (from, second) = (prefix(), prefix());
     let target = format!("s3://mock/bucket/{from}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![tmp.path().join("src")],
@@ -1261,6 +1271,7 @@ async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -1345,23 +1356,35 @@ async fn restore_version(
     Ok(())
 }
 
-/// A `new` whose enrollment fails at a destination takes back the markers
-/// it wrote at the others: they would be of no backup, as nobody has the
-/// phrase of the one that was not made.
+/// A `new` whose enrollment fails at a destination takes back the marker it
+/// wrote at a disk, but never one at a bucket: no DELETE is sent there (it
+/// could leave a delete marker), and the marker that is left is reported.
 #[test]
-fn a_new_that_fails_leaves_no_marker() -> Result<()> {
+fn a_new_that_fails_keeps_the_marker_at_a_bucket_and_reports_it() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let (ok, refused) = (prefix(), prefix());
     // Only for the requests under `refused`: the shared bucket serves the
     // other tests meanwhile.
     let denied = refused.clone();
+    let deletes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let kept = std::sync::Arc::clone(&deletes);
+    let watched = ok.clone();
     mock::shared().0.add_hook(move |request, _| {
+        if request.method == "DELETE"
+            && request.key.contains(&watched)
+            && request.key.ends_with("/destination")
+        {
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.key.clone());
+        }
         (request.method == "PUT" && request.key.contains(&denied))
             .then(|| mock::Answer::Reply(mock::Reply::error(403, "AccessDenied")))
     });
     let disk = tmp.path().join("disk");
     std::fs::create_dir_all(tmp.path().join("cfg"))?;
     let created = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: tmp.path().join("cfg"),
         directories: vec![PathBuf::from("/data")],
@@ -1379,7 +1402,22 @@ fn a_new_that_fails_leaves_no_marker() -> Result<()> {
         format!("{err:#}").contains("Cannot add the destination"),
         "{err:#}"
     );
-    assert_eq!(names_under(&ok), Vec::<String>::new());
+    assert!(
+        format!("{err:#}").contains(&format!("the marker written at s3://mock/bucket/{ok}")),
+        "{err:#}"
+    );
+    assert_eq!(names_under(&ok).len(), 1, "{:?}", names_under(&ok));
+    assert!(
+        names_under(&ok)
+            .first()
+            .is_some_and(|name| name.ends_with("/destination"))
+    );
+    assert!(
+        deletes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
     let markers: Vec<PathBuf> = std::fs::read_dir(&disk)?
         .map(|entry| Ok(entry?.path().join("destination")))
         .collect::<Result<_>>()?;
@@ -1398,6 +1436,7 @@ fn a_new_that_fails_leaves_no_marker() -> Result<()> {
 fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: tmp.path().to_path_buf(),
         directories: vec![PathBuf::from("/data")],
@@ -1412,6 +1451,7 @@ fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<(
     let added = format!("s3://mock/bucket/{}", prefix());
     let add = |removed: Vec<String>| {
         edit(EditBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: tmp.path().to_path_buf(),
             add_directories: Vec::new(),
@@ -1701,6 +1741,7 @@ async fn stop_and_go_on(interruption: Interruption) -> Result<Resumed> {
     let _forget = Forget(prefix.clone());
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -1844,6 +1885,7 @@ fn add_destination(cfg: &std::path::Path, target: &str) -> Result<()> {
     };
     actions::edit::handle(
         Action::Edit {
+            retention: Vec::new(),
             name: "t".to_string(),
             add_directories: Vec::new(),
             add_files: Vec::new(),
@@ -1907,6 +1949,7 @@ async fn a_recipient_added_to_a_backup_in_a_bucket_recovers_it() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -2032,6 +2075,7 @@ async fn an_s3_destination_added_later_is_backfilled_from_the_disk() -> Result<(
     std::fs::write(src.join("stable.txt"), b"unchanged in every version")?;
     std::fs::write(src.join("changed.txt"), b"one")?;
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -2132,6 +2176,7 @@ async fn an_s3_destination_witnesses_a_recovery_from_a_disk() -> Result<()> {
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -2234,6 +2279,7 @@ async fn a_head_published_during_the_marker_read_after_the_answer_is_seen() -> R
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -2334,6 +2380,7 @@ async fn a_recovery_reads_the_source_marker_without_a_head_request() -> Result<(
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".into(),
         config_dir: cfg.clone(),
         directories: vec![src],
@@ -2427,6 +2474,7 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
         None
     });
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
@@ -2492,5 +2540,615 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
         writes.lock().unwrap_or_else(PoisonError::into_inner).len(),
         written
     );
+    readable.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn locked_names_under(prefix: &str) -> Vec<String> {
+    mock::retained()
+        .state()
+        .objects
+        .keys()
+        .filter(|name| name.starts_with(&format!("{prefix}/")))
+        .cloned()
+        .collect()
+}
+
+fn retention_edit(
+    cfg: &std::path::Path,
+    retention: Vec<(String, Option<crate::storage::retention::Retention>)>,
+) -> Result<crate::engine::edit::EditBackupResult> {
+    edit(EditBackupRequest {
+        retention,
+        name: "t".to_string(),
+        config_dir: cfg.to_path_buf(),
+        add_directories: Vec::new(),
+        add_files: Vec::new(),
+        add_destinations: Vec::new(),
+        remove_directories: Vec::new(),
+        remove_files: Vec::new(),
+        remove_destinations: Vec::new(),
+        remove_destination_ids: Vec::new(),
+        ask_phrase: None,
+    })
+}
+
+fn recorded_retention(
+    db: &std::path::Path,
+) -> Result<Option<crate::storage::retention::Retention>> {
+    Ok(SqliteCatalog::open(db)?
+        .destinations()?
+        .first()
+        .and_then(|destination| destination.retention))
+}
+
+fn owed(db: &std::path::Path) -> Result<bool> {
+    Ok(rusqlite::Connection::open(db)?.query_row(
+        "SELECT copies_changed_gen > catalog_gen FROM Generations",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// A destination's explicit retention goes on every archival object created
+/// there (the marker, packs, heads, catalog manifests and pieces), is on
+/// record, and an edit of it is owed a fresh publication only when it
+/// changes.
+#[tokio::test]
+async fn an_explicit_retention_is_on_every_archival_object_and_its_change_is_owed() -> Result<()> {
+    use crate::storage::{retention::Retention, s3::protection::RetentionMode};
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"first")?;
+    let prefix = prefix();
+    let target = format!("s3://retained/bucket/{prefix}");
+    let thirty = Retention::new(RetentionMode::Compliance, 30)?;
+    let sixty = Retention::new(RetentionMode::Compliance, 60)?;
+    created(CreateBackupRequest {
+        retention: vec![(target.clone(), thirty)],
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?;
+    let db = cfg.join("t.db");
+    assert_eq!(recorded_retention(&db)?, Some(thirty));
+    run(run_request(&cfg)?).await?;
+
+    let held = mock::retained().state().held.clone();
+    let stored = locked_names_under(&prefix);
+    assert!(stored.len() > 4, "{stored:?}");
+    for name in &stored {
+        let (mode, until) = held.get(name).cloned().unwrap_or_default();
+        assert_eq!(mode.as_deref(), Some("COMPLIANCE"), "{name}");
+        assert!(until.is_some(), "{name}");
+    }
+
+    assert!(!owed(&db)?);
+    retention_edit(&cfg, vec![(target.clone(), Some(thirty))])?;
+    assert!(!owed(&db)?, "an identical setting owes nothing");
+    let shown = retention_edit(&cfg, vec![(target.clone(), Some(sixty))])?;
+    assert!(owed(&db)?, "a changed setting is owed a publication");
+    assert_eq!(recorded_retention(&db)?, Some(sixty));
+    drop(shown);
+    retention_edit(&cfg, vec![(target.clone(), None)])?;
+    assert_eq!(recorded_retention(&db)?, None);
+    Ok(())
+}
+
+/// A retention is refused where the bucket cannot take it, before anything
+/// is written: a bucket without Object Lock, or a shorter one than the
+/// bucket default, or one for a target that is not an S3 destination.
+#[test]
+fn a_retention_that_cannot_be_taken_is_refused_before_a_marker_is_made() -> Result<()> {
+    use crate::storage::{retention::Retention, s3::protection::RetentionMode};
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg)?;
+    let (open, short, disk) = (prefix(), prefix(), tmp.path().join("disk"));
+    let attempt = |target: String, retention: Retention, others: Vec<String>| {
+        let mut destinations = others;
+        destinations.push(target.clone());
+        created(CreateBackupRequest {
+            retention: vec![(target, retention)],
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: vec![PathBuf::from("/data")],
+            files: Vec::new(),
+            destinations,
+        })
+    };
+    let one = Retention::new(RetentionMode::Compliance, 1)?;
+    let target = format!("s3://mock/bucket/{open}");
+    let Err(err) = attempt(target, one, Vec::new()) else {
+        return Err(anyhow!("a retention was taken at a bucket without a lock"));
+    };
+    assert!(format!("{err:#}").contains("Object Lock off"), "{err:#}");
+    assert_eq!(names_under(&open), Vec::<String>::new());
+
+    let target = format!("s3://retained/bucket/{short}");
+    let ok = format!("s3://retained/bucket/{}", prefix());
+    let Err(err) = attempt(target, one, vec![ok.clone()]) else {
+        return Err(anyhow!("a retention shorter than the default was taken"));
+    };
+    assert!(format!("{err:#}").contains("shorter"), "{err:#}");
+    assert_eq!(locked_names_under(&short), Vec::<String>::new());
+    assert_eq!(
+        locked_names_under(ok.rsplit('/').next().unwrap_or_default()),
+        Vec::<String>::new()
+    );
+
+    let Err(err) = attempt(disk.to_string_lossy().into_owned(), one, Vec::new()) else {
+        return Err(anyhow!("a retention was taken for a disk"));
+    };
+    assert!(format!("{err:#}").contains("not one"), "{err:#}");
+    assert!(!disk.exists());
+    Ok(())
+}
+
+type Stored = std::collections::BTreeMap<String, (Vec<u8>, mock::Held)>;
+
+type Retentions = Vec<(String, Option<crate::storage::retention::Retention>)>;
+
+/// What the bucket `retained` holds under `prefix`, each object with the lock it
+/// was created with.
+fn stored_under(prefix: &str) -> Stored {
+    let state = mock::retained().state();
+    let under = format!("{prefix}/");
+    state
+        .objects
+        .iter()
+        .filter(|(name, _)| name.starts_with(&under))
+        .map(|(name, bytes)| {
+            (
+                name.clone(),
+                (
+                    bytes.clone(),
+                    state.held.get(name).cloned().unwrap_or_default(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Whole days from now to a retain-until date, to the nearest day.
+fn days_ahead(until: &str) -> Result<i64> {
+    let until: jiff::Timestamp = until.parse()?;
+    Ok((until.as_second() - jiff::Timestamp::now().as_second() + 43_200).div_euclid(86_400))
+}
+
+/// Check that every archival object of `stored` that is not in `except` (a probe
+/// under `.tmp/` is no archival object) was created COMPLIANCE for `days` days.
+fn check_locked(stored: &Stored, except: &Stored, days: i64) -> Result<()> {
+    let mut checked = 0;
+    for (name, (_, (mode, until))) in stored {
+        if name.contains(".tmp/") || except.contains_key(name) {
+            continue;
+        }
+        assert_eq!(mode.as_deref(), Some("COMPLIANCE"), "{name}");
+        let until = until.as_deref().ok_or_else(|| anyhow!("{name}: no date"))?;
+        assert_eq!(days_ahead(until)?, days, "{name}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no new object was checked");
+    Ok(())
+}
+
+/// The target and the retention of each row of the catalog at `db`.
+fn retentions(db: &std::path::Path) -> Result<Retentions> {
+    Ok(SqliteCatalog::open(db)?
+        .destinations()?
+        .into_iter()
+        .map(|destination| (destination.target, destination.retention))
+        .collect())
+}
+
+/// The generation and destination of each pending publication head.
+fn pending_heads(db: &std::path::Path) -> Result<Vec<(i64, i64)>> {
+    let conn = rusqlite::Connection::open(db)?;
+    let mut stmt = conn.prepare(
+        "SELECT gen, dest_id FROM PublicationHeads WHERE state = 'pending' ORDER BY dest_id",
+    )?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Whether the catalog at `db` owes a publication at any destination.
+fn publication_owed(db: &std::path::Path) -> Result<Vec<bool>> {
+    Ok(SqliteCatalog::open_to_read(db)?
+        .status()?
+        .destinations
+        .iter()
+        .map(|destination| destination.publication.owed)
+        .collect())
+}
+
+/// A run of `t` that is stopped when its publication reaches `stop`.
+async fn run_stopped_at(
+    cfg: &std::path::Path,
+    stop: crate::engine::publish::paged_testing::Event,
+) -> Result<()> {
+    use crate::engine::publish::paged_testing::with_hook;
+    let outcome = with_hook(
+        move |event| {
+            anyhow::ensure!(event != stop, "stopped at {stop:?}");
+            Ok(())
+        },
+        run(run_request(cfg)?),
+    )
+    .await;
+    match outcome {
+        Err(err) if format!("{err:#}").contains("stopped at") => Ok(()),
+        Err(err) => Err(err),
+        Ok(_) => Err(anyhow!("the run was not stopped")),
+    }
+}
+
+/// The retention of each row of the catalog recovered from `from` at
+/// `generation`, in a recovery directory of its own.
+async fn recovered_retentions(
+    root: &std::path::Path,
+    n: usize,
+    from: &str,
+    generation: u64,
+    phrase: &str,
+) -> Result<Retentions> {
+    use crate::engine::recover::Recovery;
+    use zeroize::Zeroizing;
+    let dir = root.join(format!("recovery-{n}"));
+    std::fs::create_dir_all(&dir)?;
+    let phrase = Zeroizing::new(phrase.to_string());
+    let recovered = Recovery::begin(&dir, "t")?
+        .recover(
+            from,
+            Some(generation),
+            move || Ok(phrase),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+    assert_eq!(recovered.generation, generation);
+    retentions(&recovered.db_path)
+}
+
+/// A publication stopped at one of two destinations, an edit of the
+/// retention of that one, and the run that goes on: the pending head stays
+/// as it was made and what is at the bucket is not locked again, the edit is
+/// still owed after the old generation is acknowledged, the next publication
+/// and the objects created from then on carry the new setting, and a
+/// recovery of the old image and of the next one, at each destination, has
+/// the setting each was made with. An identical edit owes nothing, and an
+/// edit that fails inside its transaction changes nothing.
+#[tokio::test]
+async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered() -> Result<()> {
+    use crate::{
+        engine::publish::paged_testing::Event,
+        storage::{retention::Retention, s3::protection::RetentionMode},
+    };
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"first")?;
+    let (pa, pb) = (prefix(), prefix());
+    let (ta, tb) = (
+        format!("s3://retained/bucket/{pa}"),
+        format!("s3://retained/bucket/{pb}"),
+    );
+    let thirty = Retention::new(RetentionMode::Compliance, 30)?;
+    let sixty = Retention::new(RetentionMode::Compliance, 60)?;
+    let phrase = created(CreateBackupRequest {
+        retention: vec![(ta.clone(), thirty), (tb.clone(), thirty)],
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![ta.clone(), tb.clone()],
+    })?
+    .recovery_phrase;
+    let db = cfg.join("t.db");
+    let dest_a = SqliteCatalog::open(&db)?
+        .destinations()?
+        .into_iter()
+        .find(|destination| destination.target == ta)
+        .map(|destination| destination.id)
+        .ok_or_else(|| anyhow!("no destination a"))?;
+
+    // Stopped with the head of the first generation at a and acknowledged
+    // nowhere: both destinations have it pending.
+    run_stopped_at(&cfg, Event::Head(dest_a)).await?;
+    let pending = pending_heads(&db)?;
+    let [(old, _), (same, _)] = pending.as_slice() else {
+        return Err(anyhow!("{pending:?}"));
+    };
+    assert_eq!(old, same);
+    let old = *old;
+    let at_stop = stored_under(&pa);
+    let head = format!("/heads/{old}");
+    let Some((_, (_, (_, until)))) = at_stop.iter().find(|(name, _)| name.ends_with(&head)) else {
+        return Err(anyhow!("the old head is not at a: {:?}", at_stop.keys()));
+    };
+    assert_eq!(days_ahead(until.as_deref().unwrap_or_default())?, 30);
+
+    // The edit changes a's setting, and is owed everywhere; the pending head
+    // stays as it was made.
+    let thirties = vec![(ta.clone(), Some(thirty)), (tb.clone(), Some(thirty))];
+    assert_eq!(retentions(&db)?, thirties);
+    retention_edit(&cfg, vec![(ta.clone(), Some(sixty))])?;
+    assert!(owed(&db)?);
+    let edited = vec![(ta.clone(), Some(sixty)), (tb.clone(), Some(thirty))];
+    assert_eq!(retentions(&db)?, edited);
+    assert_eq!(pending_heads(&db)?, pending);
+
+    // Resumed, the old generation is acknowledged at a, and the edit is
+    // still owed there.
+    std::fs::write(
+        src.join("b.bin"),
+        incompressible(b"after the edit", 300_000),
+    )?;
+    run_stopped_at(&cfg, Event::Acknowledged(dest_a)).await?;
+    let status = SqliteCatalog::open_to_read(&db)?.status()?;
+    let at_a = status
+        .destinations
+        .iter()
+        .find(|destination| destination.dest_id == dest_a)
+        .ok_or_else(|| anyhow!("no status of a"))?;
+    assert_eq!(at_a.publication.credited_gen, Some(u64::try_from(old)?));
+    assert!(at_a.publication.owed, "{:?}", at_a.publication);
+    let mid_b = stored_under(&pb);
+
+    let result = run(run_request(&cfg)?).await?;
+    for report in &result.destinations {
+        assert!(report.held && report.sealed, "{report:?}");
+    }
+    assert_eq!(publication_owed(&db)?, [false, false]);
+    let newest: i64 = rusqlite::Connection::open(&db)?.query_row(
+        "SELECT acked_gen FROM Destinations WHERE dest_id = ?1",
+        [dest_a],
+        |row| row.get(0),
+    )?;
+    assert!(newest > old, "{newest} {old}");
+
+    // What was there is as it was, bytes and lock; what was created after
+    // the edit carries the setting of its destination.
+    let (now_a, now_b) = (stored_under(&pa), stored_under(&pb));
+    for (name, was) in &at_stop {
+        assert_eq!(now_a.get(name), Some(was), "{name}");
+    }
+    for (name, was) in &mid_b {
+        assert_eq!(now_b.get(name), Some(was), "{name}");
+    }
+    check_locked(&now_a, &at_stop, 60)?;
+    check_locked(&now_b, &mid_b, 30)?;
+
+    // Each image has the setting it was made with, at each destination.
+    let (old, newest) = (u64::try_from(old)?, u64::try_from(newest)?);
+    let mut n = 0;
+    for (from, generation, expected) in [
+        (&ta, old, &thirties),
+        (&tb, old, &thirties),
+        (&ta, newest, &edited),
+        (&tb, newest, &edited),
+    ] {
+        n += 1;
+        let found = recovered_retentions(tmp.path(), n, from, generation, &phrase).await?;
+        assert_eq!(&found, expected, "{from} at generation {generation}");
+    }
+
+    an_edit_that_changes_nothing_or_fails_changes_nothing(&cfg, &ta, &edited)
+}
+
+/// An identical edit of the retention of `target` owes nothing, and one that
+/// fails inside its transaction changes nothing: `recorded` stays on record.
+fn an_edit_that_changes_nothing_or_fails_changes_nothing(
+    cfg: &std::path::Path,
+    target: &str,
+    recorded: &Retentions,
+) -> Result<()> {
+    use crate::storage::{retention::Retention, s3::protection::RetentionMode};
+    let db = cfg.join("t.db");
+    let same = recorded
+        .iter()
+        .find(|(name, _)| name == target)
+        .and_then(|(_, retention)| *retention)
+        .ok_or_else(|| anyhow!("no retention recorded"))?;
+    retention_edit(cfg, vec![(target.to_string(), Some(same))])?;
+    assert_eq!(publication_owed(&db)?, [false, false]);
+    let raw = rusqlite::Connection::open(&db)?;
+    raw.execute_batch(
+        "CREATE TRIGGER stop_edit BEFORE UPDATE ON Generations
+         BEGIN SELECT RAISE(ABORT, 'stopped inside the edit'); END;",
+    )?;
+    let ninety = Retention::new(RetentionMode::Compliance, 90)?;
+    let failed = retention_edit(cfg, vec![(target.to_string(), Some(ninety))]);
+    raw.execute_batch("DROP TRIGGER stop_edit")?;
+    let err = failed
+        .err()
+        .ok_or_else(|| anyhow!("the edit was not stopped"))?;
+    assert!(
+        format!("{err:#}").contains("stopped inside the edit"),
+        "{err:#}"
+    );
+    assert_eq!(&retentions(&db)?, recorded);
+    assert_eq!(publication_owed(&db)?, [false, false]);
+    Ok(())
+}
+
+/// A catalog recovered from an S3 destination keeps the retention of its
+/// rows, that of the detached row of another name of the same place
+/// included.
+#[tokio::test]
+async fn a_recovered_catalog_keeps_the_retention_of_every_row() -> Result<()> {
+    use crate::{
+        db::sqlite::Destination,
+        engine::recover::Recovery,
+        storage::{DestinationKind, retention::Retention, s3::protection::RetentionMode},
+    };
+    use zeroize::Zeroizing;
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"kept with a retention")?;
+    let prefix = prefix();
+    let target = format!("s3://retained/bucket/{prefix}");
+    let mirror = format!("s3://retainedmirror/bucket/{prefix}");
+    let thirty = Retention::new(RetentionMode::Compliance, 30)?;
+    let phrase = created(CreateBackupRequest {
+        retention: vec![(target.clone(), thirty)],
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?
+    .recovery_phrase;
+    // Another name of the same place, as an earlier release could keep it,
+    // with a setting of its own.
+    let conn = rusqlite::Connection::open(cfg.join("t.db"))?;
+    let mut other: Vec<u8> = conn.query_row(
+        "SELECT ident FROM Destinations WHERE target = ?1",
+        [&target],
+        |row| row.get(0),
+    )?;
+    if let Some(first) = other.first_mut() {
+        *first ^= 0xff;
+    }
+    conn.execute(
+        "INSERT INTO Destinations (kind, target, ident, s3_retention_mode, s3_retention_days)
+         VALUES ('s3', ?1, ?2, 'GOVERNANCE', 7)",
+        rusqlite::params![mirror, other],
+    )?;
+    drop(conn);
+    let result = run(run_request(&cfg)?).await?;
+    assert!(
+        result
+            .destinations
+            .iter()
+            .any(|report| report.target == target && report.held && report.sealed),
+        "{:?}",
+        result.destinations
+    );
+    std::fs::remove_dir_all(&cfg)?;
+
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other)?;
+    let given = Zeroizing::new(phrase);
+    let recovered = Recovery::begin(&other, "t")?
+        .recover(
+            &target,
+            None,
+            move || Ok(given),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+    assert!(
+        matches!(recovered.rebound.detached.as_slice(), [(was, _)] if *was == mirror),
+        "{:?}",
+        recovered.rebound.detached
+    );
+    let rows: Vec<Destination> = SqliteCatalog::open(&recovered.db_path)?.destinations()?;
+    let of_kind = |kind| {
+        rows.iter()
+            .filter(|row| row.kind == kind)
+            .map(|row| row.retention)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of_kind(DestinationKind::S3), [Some(thirty)]);
+    assert_eq!(
+        of_kind(DestinationKind::Detached),
+        [Some(Retention::new(RetentionMode::Governance, 7)?)]
+    );
+    Ok(())
+}
+
+/// A default raised at the bucket after the setting was saved (past the
+/// saved days, or of another mode) refuses that destination at admission,
+/// before anything is sent there, with the reason; the other destination goes
+/// on, and the refused one is written to again once the default allows it.
+#[tokio::test]
+async fn a_default_raised_at_the_bucket_refuses_that_destination_at_admission() -> Result<()> {
+    use crate::storage::{retention::Retention, s3::protection::RetentionMode};
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"first")?;
+    let (raised, kept) = (
+        format!("s3://raised/bucket/{}", prefix()),
+        format!("s3://retained/bucket/{}", prefix()),
+    );
+    let ten = Retention::new(RetentionMode::Compliance, 10)?;
+    created(CreateBackupRequest {
+        retention: vec![(raised.clone(), ten), (kept.clone(), ten)],
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![raised.clone(), kept.clone()],
+    })?;
+    let report_of = |result: &crate::engine::run::RunBackupResult, target: &str| {
+        result
+            .destinations
+            .iter()
+            .find(|report| report.target == target)
+            .cloned()
+            .ok_or_else(|| anyhow!("{:?}", result.destinations))
+    };
+    let first = run(run_request(&cfg)?).await?;
+    for target in [&raised, &kept] {
+        let report = report_of(&first, target)?;
+        assert!(report.held && report.sealed, "{report:?}");
+    }
+
+    for (mode, days, told) in [
+        (
+            "COMPLIANCE",
+            90,
+            "shorter than the bucket default's 90 days",
+        ),
+        ("GOVERNANCE", 7, "another mode"),
+    ] {
+        mock::raised().state().lock = Some(format!(
+            "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule>\
+             <DefaultRetention><Mode>{mode}</Mode><Days>{days}</Days></DefaultRetention></Rule>\
+             </ObjectLockConfiguration>"
+        ));
+        std::fs::write(src.join("a.txt"), format!("changed for {mode}"))?;
+        let sent = mock::raised().state().log.len();
+        let result = run(run_request(&cfg)?).await?;
+        let refused = report_of(&result, &raised)?;
+        let DestinationOutcome::Failed(why) = &refused.outcome else {
+            return Err(anyhow!("{refused:?}"));
+        };
+        assert!(why.contains(told), "{why}");
+        assert!(!refused.sealed, "{refused:?}");
+        let others = report_of(&result, &kept)?;
+        assert!(others.held && others.sealed, "{others:?}");
+        let writes: Vec<String> = mock::raised()
+            .state()
+            .log
+            .iter()
+            .skip(sent)
+            .filter(|request| !request.starts_with("GET ") && !request.starts_with("HEAD "))
+            .cloned()
+            .collect();
+        assert_eq!(writes, Vec::<String>::new());
+    }
+
+    mock::raised().state().lock = Some(mock::DEFAULT_RETENTION.to_string());
+    std::fs::write(src.join("a.txt"), b"allowed again")?;
+    let result = run(run_request(&cfg)?).await?;
+    let report = report_of(&result, &raised)?;
+    assert!(report.held && report.sealed, "{report:?}");
+    assert_eq!(report.outcome, DestinationOutcome::Supplied);
     Ok(())
 }

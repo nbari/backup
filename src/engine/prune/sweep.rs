@@ -616,6 +616,7 @@ mod tests {
         fs::create_dir(&source)?;
         let prefix = format!("sweep-lie-{:016x}", rand::random::<u64>());
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![source.clone()],

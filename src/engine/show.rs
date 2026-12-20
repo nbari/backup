@@ -77,7 +77,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
             destinations: catalog
                 .destinations()?
                 .iter()
-                .map(crate::db::sqlite::Destination::label)
+                .map(crate::db::sqlite::Destination::described)
                 .collect(),
             recipients: catalog.recipients()?.len(),
         });
@@ -121,6 +121,7 @@ mod tests {
     fn backups_are_listed_where_nothing_can_be_written() -> Result<()> {
         let dir = tempdir()?;
         crate::engine::create::created(crate::engine::create::CreateBackupRequest {
+            retention: Vec::new(),
             name: "demo".to_string(),
             config_dir: dir.path().to_path_buf(),
             directories: vec![PathBuf::from("/srv/data")],
@@ -142,6 +143,7 @@ mod tests {
         let dir = tempdir()?;
         for name in ["old", "fresh"] {
             crate::engine::create::created(crate::engine::create::CreateBackupRequest {
+                retention: Vec::new(),
                 name: name.to_string(),
                 config_dir: dir.path().to_path_buf(),
                 directories: vec![PathBuf::from("/srv/data")],

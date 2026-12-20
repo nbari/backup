@@ -1275,6 +1275,7 @@ fn edit_disk(backup: &Backup, remove: bool) -> Result<()> {
     use crate::engine::edit::{EditBackupRequest, edit};
     let disk = backup.targets.first().context("lost disk")?.clone();
     edit(EditBackupRequest {
+        retention: Vec::new(),
         name: "t".into(),
         config_dir: backup.cfg.clone(),
         add_directories: vec![],

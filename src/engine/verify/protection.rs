@@ -18,6 +18,7 @@ use crate::{
     },
     storage::{
         BlobStore, DestinationKind, Namespace, ObjectKey, OtherLength,
+        retention::Retention,
         s3::{S3Store, open::config_file, protection::Protection, target::S3Target},
     },
     utils::tag::CatalogKey,
@@ -34,6 +35,9 @@ pub struct ProtectionReport {
 /// One destination, by its label, and what was found there.
 pub struct Protected {
     pub label: String,
+    /// The retention recorded for an S3 destination, as the catalog has it:
+    /// told apart from the bucket's default, which the probes read.
+    pub retention: Option<Retention>,
     pub found: Found,
 }
 
@@ -111,6 +115,7 @@ pub async fn protection(config_dir: &Path, name: &str) -> Result<ProtectionRepor
         };
         destinations.push(Protected {
             label: destination.label(),
+            retention: destination.retention,
             found,
         });
     }
@@ -184,6 +189,7 @@ mod tests {
         }
         let prefix = format!("p{:016x}", rand::random::<u64>());
         created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src],

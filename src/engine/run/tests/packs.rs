@@ -51,6 +51,7 @@ impl PackBackup {
             .map(|i| root.path().join(format!("destination-{i}")))
             .collect::<Vec<_>>();
         let created = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "pack".into(),
             config_dir: root.path().to_path_buf(),
             directories: sources.clone(),
@@ -89,6 +90,7 @@ impl PackBackup {
             &[],
             &[],
             &Idents::new(),
+            &[],
         )?;
         wkey::write_keys(
             root.path(),
@@ -2939,6 +2941,7 @@ fn add_disk(backup: &PackBackup, name: &str) -> Result<()> {
     use crate::engine::edit::{EditBackupRequest, edit};
 
     edit(EditBackupRequest {
+        retention: Vec::new(),
         name: "pack".into(),
         config_dir: backup.root.path().to_path_buf(),
         add_directories: Vec::new(),

@@ -352,6 +352,7 @@ mod tests {
         let at = std::time::UNIX_EPOCH + std::time::Duration::new(1_600_000_000, 7);
         fs::File::open(src.join("sub"))?.set_modified(at)?;
         let backup = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

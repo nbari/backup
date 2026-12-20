@@ -1,5 +1,6 @@
 //! Shared clap value parsers for backup command arguments.
 
+use crate::storage::{retention::Retention, s3::protection::RetentionMode};
 use crate::{storage::DestinationKind, utils::format::escaped_path};
 use clap::{
     Arg, Command,
@@ -161,6 +162,65 @@ pub fn is_dir() -> ValueParser {
         kind: "directory",
         is_kind: Path::is_dir,
     })
+}
+
+/// `--s3-retention TARGET MODE DAYS`: an explicit Object Lock retention at an
+/// S3 destination, repeatable.
+pub fn s3_retention() -> clap::Arg {
+    clap::Arg::new("s3-retention")
+        .long("s3-retention")
+        .num_args(3)
+        .value_names(["TARGET", "MODE", "DAYS"])
+        .action(clap::ArgAction::Append)
+        .help(
+            "Keep what is created at an S3 destination under Object Lock: MODE is `compliance` \
+             (recommended) or `governance`, DAYS is 1 to 365; the bucket must have Object Lock \
+             on, and a default needs the same mode and no more days than this (repeatable, once \
+             per destination)",
+        )
+}
+
+/// `--clear-s3-retention TARGET`: back to the bucket default, repeatable.
+pub fn clear_s3_retention() -> clap::Arg {
+    clap::Arg::new("clear-s3-retention")
+        .action(clap::ArgAction::Append)
+        .long("clear-s3-retention")
+        .value_name("TARGET")
+        .help(
+            "Go back to the bucket default for what is created at an S3 destination from now \
+             on (repeatable); it changes no setting of the bucket",
+        )
+        .value_parser(destination())
+}
+
+/// The retentions `--s3-retention` gives, by target.
+///
+/// # Errors
+/// Returns an error for a target that is not a destination, a mode that is
+/// not `compliance` or `governance`, or days that are not 1 to 365.
+pub fn s3_retention_requests(
+    matches: &clap::ArgMatches,
+) -> anyhow::Result<Vec<(String, Retention)>> {
+    let Some(occurrences) = matches.get_occurrences::<String>("s3-retention") else {
+        return Ok(Vec::new());
+    };
+    occurrences
+        .map(|values| {
+            let [target, mode, days] = values.collect::<Vec<_>>()[..] else {
+                anyhow::bail!("--s3-retention takes a target, a mode and a number of days");
+            };
+            let target = destination_of(target).map_err(|err| anyhow::anyhow!("{err}"))?;
+            let mode = match mode.to_ascii_lowercase().as_str() {
+                "compliance" => RetentionMode::Compliance,
+                "governance" => RetentionMode::Governance,
+                _ => anyhow::bail!("The retention mode is `compliance` or `governance`"),
+            };
+            let days: u32 = days
+                .parse()
+                .map_err(|_| anyhow::anyhow!("The retention days are a whole number"))?;
+            Ok((target, Retention::new(mode, days)?))
+        })
+        .collect()
 }
 
 #[cfg(test)]

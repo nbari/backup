@@ -51,6 +51,7 @@ impl Backup {
         fs::create_dir(&cfg)?;
         fs::create_dir(&src)?;
         let backup = created(CreateBackupRequest {
+            retention: Vec::new(),
             name: "t".into(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],

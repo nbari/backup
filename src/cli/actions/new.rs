@@ -35,6 +35,7 @@ fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
         directory,
         file,
         destination,
+        retention,
     } = action
     {
         let created = create(CreateBackupRequest {
@@ -43,6 +44,7 @@ fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
             directories: directory.unwrap_or_default(),
             files: file.unwrap_or_default(),
             destinations: destination,
+            retention,
         })?;
 
         // The backup is finished only once the phrase was given: without it,
@@ -105,6 +107,7 @@ mod tests {
 
     fn new(cfg: &std::path::Path) -> Action {
         Action::New {
+            retention: Vec::new(),
             name: "t".to_string(),
             config: cfg.to_path_buf(),
             directory: None,
@@ -133,6 +136,7 @@ mod tests {
             return Err(anyhow!("not a new"));
         };
         let action = Action::New {
+            retention: Vec::new(),
             name,
             config,
             directory,

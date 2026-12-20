@@ -74,6 +74,7 @@ fn malformed_manifests_leave_no_rows() -> Result<()> {
 fn empty_content_has_its_keyed_hash_and_no_chunks() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let created = created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "pack".to_owned(),
         config_dir: dir.path().to_path_buf(),
         directories: Vec::new(),

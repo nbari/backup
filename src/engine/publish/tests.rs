@@ -370,9 +370,9 @@ async fn publication_state_spill_failure_is_unread() -> Result<()> {
 #[test]
 fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination() -> Result<()> {
     let tmp = TempRoot::new()?;
-    let a = tmp.path().join("a");
-    let b = tmp.path().join("b");
+    let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
     created(CreateBackupRequest {
+        retention: Vec::new(),
         name: "t".to_string(),
         config_dir: tmp.path().to_path_buf(),
         directories: Vec::new(),
@@ -405,6 +405,7 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
     };
     let add = || {
         crate::engine::edit::edit(crate::engine::edit::EditBackupRequest {
+            retention: Vec::new(),
             name: "t".to_string(),
             config_dir: tmp.path().to_path_buf(),
             add_directories: Vec::new(),
@@ -436,7 +437,6 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
             .map(|credit| credit.state_digest),
         Some(one.state_digest)
     );
-
     let Some(directory) = PublicationDir::open(tmp.path(), "t", true)? else {
         return Err(anyhow!("no publication directory"));
     };

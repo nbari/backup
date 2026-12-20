@@ -1,5 +1,5 @@
 use crate::{
-    storage::DestinationKind,
+    storage::{DestinationKind, retention::Retention},
     utils::{
         format::escaped_path,
         hash::{BlobDigest, ContentId},
@@ -98,8 +98,8 @@ pub use status::{
 ///
 /// The project is a prototype with no users: this binary opens its own format
 /// only, and refuses a catalog of any other one.
-pub(crate) const CATALOG_FORMAT: i64 = 46;
-pub(crate) const OLDEST_FORMAT: i64 = 46;
+pub(crate) const CATALOG_FORMAT: i64 = 47;
+pub(crate) const OLDEST_FORMAT: i64 = 47;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -234,6 +234,9 @@ pub struct Destination {
     pub ident: Option<[u8; 16]>,
     /// What is on record of the heads there.
     pub heads: KnownHeads,
+    /// The explicit Object Lock retention of an S3 destination; unset, it
+    /// inherits the bucket default.
+    pub retention: Option<Retention>,
 }
 
 impl Destination {
@@ -242,6 +245,22 @@ impl Destination {
     #[must_use]
     pub fn label(&self) -> String {
         crate::storage::label(self.kind, self.id, &self.target)
+    }
+
+    /// [`Destination::label`], with what the catalog records of the retention
+    /// of an S3 destination (read from the catalog, not from the bucket:
+    /// unset is not unlocked).
+    #[must_use]
+    pub fn described(&self) -> String {
+        match (self.kind, self.retention) {
+            (DestinationKind::S3, Some(retention)) => {
+                format!("{} (retention: {retention})", self.label())
+            }
+            (DestinationKind::S3, None) => {
+                format!("{} (retention: the bucket default)", self.label())
+            }
+            _ => self.label(),
+        }
     }
 }
 
@@ -856,6 +875,7 @@ impl SqliteCatalog {
         files: &[PathBuf],
         destinations: &[String],
         idents: &Idents,
+        retention: &[(String, Option<Retention>)],
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -865,6 +885,7 @@ impl SqliteCatalog {
         for target in destinations {
             add_destination(&tx, target, idents.get(target))?;
         }
+        set_retention(&tx, retention)?;
         tx.commit()?;
         Ok(())
     }
@@ -921,12 +942,13 @@ impl SqliteCatalog {
         files: &[PathBuf],
         destinations: &[String],
         idents: &Idents,
+        retention: &[(String, Option<Retention>)],
     ) -> Result<Vec<(String, String)>> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         set_paths_in(&tx, "config_directories", dirs)?;
         set_paths_in(&tx, "config_files", files)?;
-        let reattached = set_destinations_in(&tx, destinations, idents)?;
+        let reattached = set_destinations_in(&tx, destinations, idents, retention)?;
         tx.commit()?;
         Ok(reattached)
     }
@@ -1140,9 +1162,29 @@ impl SqliteCatalog {
         destinations: &[String],
         idents: &Idents,
     ) -> Result<Vec<(String, String)>> {
+        self.set_destinations_with(destinations, idents, &[])
+    }
+
+    /// [`SqliteCatalog::set_destinations`], with the explicit retention to set
+    /// (`Some`) or clear (`None`) at the S3 destinations `retention` names, in
+    /// the same transaction. The retention is applied to the rows that
+    /// result (a destination taken back from detached keeps its own until it
+    /// is overridden here), and a change of any makes the next catalog owed to
+    /// every destination.
+    ///
+    /// # Errors
+    /// Returns an error if the destinations cannot be stored, a local one that
+    /// is added has no identity, or a target named in `retention` is not an S3
+    /// destination of the result.
+    pub fn set_destinations_with(
+        &self,
+        destinations: &[String],
+        idents: &Idents,
+        retention: &[(String, Option<Retention>)],
+    ) -> Result<Vec<(String, String)>> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-        let reattached = set_destinations_in(&tx, destinations, idents)?;
+        let reattached = set_destinations_in(&tx, destinations, idents, retention)?;
         tx.commit()?;
 
         Ok(reattached)
@@ -2658,7 +2700,14 @@ const DESTINATION_SCHEMA: &str = "
         -- The earliest publication that includes the pending retention work.
         prune_barrier_gen INTEGER NOT NULL DEFAULT 0
             CHECK (prune_barrier_gen BETWEEN 0 AND 4611686018427387904),
+        -- The explicit Object Lock retention of an S3 destination: the mode
+        -- and a whole number of days, both or neither. Unset inherits the
+        -- bucket default.
+        s3_retention_mode TEXT CHECK (s3_retention_mode IN ('COMPLIANCE', 'GOVERNANCE')),
+        s3_retention_days INTEGER CHECK (s3_retention_days BETWEEN 1 AND 365),
 
+        CHECK ((s3_retention_mode IS NULL) = (s3_retention_days IS NULL)),
+        CHECK (s3_retention_mode IS NULL OR kind IN ('s3', 'detached')),
         CHECK ((floor_gen = 0) = (floor_head IS NULL)),
         -- Credit is had only where a head was confirmed: never above the floor.
         CHECK (acked_gen <= floor_gen),
@@ -3458,6 +3507,7 @@ struct DestinationRow {
     acked_gen: i64,
     floor_gen: i64,
     floor_head: Option<Vec<u8>>,
+    retention: Option<(String, i64)>,
 }
 
 /// For each configured destination, whether it holds `?1` in full and whether
@@ -3527,7 +3577,8 @@ fn owed_publication_in(conn: &Connection) -> Result<Vec<i64>> {
 fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
     let rows: Vec<DestinationRow> = conn
         .prepare(
-            "SELECT dest_id, kind, target, ident, acked_gen, floor_gen, floor_head
+            "SELECT dest_id, kind, target, ident, acked_gen, floor_gen, floor_head,
+                    s3_retention_mode, s3_retention_days
              FROM Destinations
              ORDER BY dest_id",
         )?
@@ -3540,6 +3591,7 @@ fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
                 acked_gen: row.get(4)?,
                 floor_gen: row.get(5)?,
                 floor_head: row.get(6)?,
+                retention: row.get::<_, Option<String>>(7)?.zip(row.get(8)?),
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -3560,6 +3612,10 @@ fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
                 })?,
                 target: row.target,
                 ident,
+                retention: row
+                    .retention
+                    .map(|(mode, days)| Retention::from_record(&mode, days))
+                    .transpose()?,
                 heads: KnownHeads {
                     acked_gen: row.acked_gen,
                     floor: match (row.floor_gen, row.floor_head) {
@@ -3821,6 +3877,7 @@ fn set_destinations_in(
     tx: &Transaction<'_>,
     destinations: &[String],
     idents: &Idents,
+    retention: &[(String, Option<Retention>)],
 ) -> Result<Vec<(String, String)>> {
     let adding = adds_any(tx, destinations)?;
     let mut reattached = Vec::new();
@@ -3925,6 +3982,7 @@ fn set_destinations_in(
     for target in destinations {
         changed |= add_destination(tx, target, idents.get(target))?;
     }
+    changed |= set_retention(tx, retention)?;
     // The next catalog says which destinations there are and what each
     // holds: a destination given up is owed to the others like a copy
     // that is lost.
@@ -3933,6 +3991,38 @@ fn set_destinations_in(
     }
 
     Ok(reattached)
+}
+
+/// Set or clear the explicit retention of the S3 destinations named in
+/// `retention`, in `tx`: whether any row changed.
+fn set_retention(tx: &Connection, retention: &[(String, Option<Retention>)]) -> Result<bool> {
+    let mut changed = false;
+    for (target, wanted) in retention {
+        let row = configured_destinations(tx)?
+            .into_iter()
+            .find(|row| &row.target == target)
+            .filter(|row| row.kind == DestinationKind::S3)
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} is not an S3 destination",
+                    crate::storage::label(DestinationKind::S3, 0, target)
+                )
+            })?;
+        if row.retention == *wanted {
+            continue;
+        }
+        tx.execute(
+            "UPDATE Destinations SET s3_retention_mode = ?2, s3_retention_days = ?3
+             WHERE dest_id = ?1",
+            params![
+                row.id,
+                wanted.map(Retention::mode_tag),
+                wanted.map(Retention::days)
+            ],
+        )?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// The destination on record with the identity `ident` of the destination
@@ -5312,6 +5402,9 @@ pub(crate) fn assert_indexed_queries<'a, Q: IndexedQuery<'a>>(
 }
 
 #[cfg(test)]
+mod retention_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
@@ -5505,6 +5598,7 @@ mod tests {
                     target: "/mnt/a".to_string(),
                     ident: idents_of(&["/mnt/a".to_string()]).get("/mnt/a").copied(),
                     heads: KnownHeads::default(),
+                    retention: None,
                 },
                 Destination {
                     id: b,
@@ -5514,6 +5608,7 @@ mod tests {
                         .get("s3://bucket/b")
                         .copied(),
                     heads: KnownHeads::default(),
+                    retention: None,
                 },
             ]
         );
@@ -6328,7 +6423,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("catalog");
         let catalog = SqliteCatalog::initialize(&db_path)?;
-        catalog.save_definition(&PublicKey::from([7; 32]), &[], &[], &[], &Idents::new())?;
+        catalog.save_definition(
+            &PublicKey::from([7; 32]),
+            &[],
+            &[],
+            &[],
+            &Idents::new(),
+            &[],
+        )?;
         drop(catalog);
 
         let holder = Connection::open(&db_path)?;
@@ -6359,7 +6461,14 @@ mod tests {
         // it, nor of its log, changes.
         let other = dir.path().join("other");
         let catalog = SqliteCatalog::initialize(&other)?;
-        catalog.save_definition(&PublicKey::from([7; 32]), &[], &[], &[], &Idents::new())?;
+        catalog.save_definition(
+            &PublicKey::from([7; 32]),
+            &[],
+            &[],
+            &[],
+            &Idents::new(),
+            &[],
+        )?;
         let raw = Connection::open(&other)?;
         raw.pragma_update(None, "wal_autocheckpoint", 0)?;
         raw.pragma_update(None, "user_version", OLDEST_FORMAT - 1)?;
@@ -6388,7 +6497,7 @@ mod tests {
 
         assert!(
             catalog
-                .save_definition(&public_key, &directories, &[], &targets, &idents)
+                .save_definition(&public_key, &directories, &[], &targets, &idents, &[])
                 .is_err()
         );
         assert!(catalog.public_key().is_err());
@@ -6401,6 +6510,7 @@ mod tests {
             &[],
             &targets,
             &idents_of(&targets),
+            &[],
         )?;
         assert_eq!(catalog.public_key()?.as_bytes(), public_key.as_bytes());
         assert_eq!(catalog.configured_directories()?, directories);
@@ -6422,14 +6532,26 @@ mod tests {
         let more = ["/mnt/a".to_string(), "/mnt/b".to_string()];
         assert!(
             catalog
-                .set_definition(&[PathBuf::from("/other")], &[], &more, &idents_of(&targets))
+                .set_definition(
+                    &[PathBuf::from("/other")],
+                    &[],
+                    &more,
+                    &idents_of(&targets),
+                    &[]
+                )
                 .is_err()
         );
         assert_eq!(catalog.configured_directories()?, [PathBuf::from("/src")]);
         assert_eq!(catalog.configured_files()?, [PathBuf::from("/f")]);
         assert_eq!(catalog.configured_destinations()?, targets);
 
-        catalog.set_definition(&[PathBuf::from("/other")], &[], &more, &idents_of(&more))?;
+        catalog.set_definition(
+            &[PathBuf::from("/other")],
+            &[],
+            &more,
+            &idents_of(&more),
+            &[],
+        )?;
         assert_eq!(catalog.configured_directories()?, [PathBuf::from("/other")]);
         assert_eq!(catalog.configured_files()?, Vec::<PathBuf>::new());
         assert_eq!(catalog.configured_destinations()?, more);
@@ -7849,7 +7971,7 @@ mod tests {
     /// nothing.
     #[test]
     fn a_catalog_of_format_45_is_refused_and_has_to_be_made_again() -> Result<()> {
-        assert_eq!((OLDEST_FORMAT, CATALOG_FORMAT), (46, 46));
+        assert_eq!((OLDEST_FORMAT, CATALOG_FORMAT), (47, 47));
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("t.db");
         create_metadata_schema(&db_path)?;
