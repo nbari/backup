@@ -381,7 +381,8 @@ held version is refused; never send a governance bypass header.
 ### Admin proof
 
 Keep the local, synced canary journal before live archival mutation. Use
-the existing `.canary` name outside the pack grammar, with the admin key.
+the existing `.canary` name outside the pack grammar, with the key prune
+uses (the destination's own, or the optional `--s3-admin-config` key, #57).
 Use a distinct journal encoding; old in-flight records are never recast
 as qualified deletes. A legacy S3 canary may resume only under its old
 rules in a proved never-versioned, unlocked bucket; otherwise report it
@@ -447,15 +448,19 @@ lock, cleans only verified canary versions and uploads, then explicitly
 retires the local journal under the writer lock after confirming absence.
 The `.tmp/` lifecycle policy does not clean completed `packs/` canaries.
 
-For archive requests the prune key needs `s3:GetBucketVersioning`,
+For archive requests the key prune uses (the destination's own by
+default, or the optional `--s3-admin-config` key, #57) needs
+`s3:GetBucketVersioning`,
 `s3:ListBucketVersions`, `s3:GetObjectVersion` and
 `s3:DeleteObjectVersion` as well as the existing read and write grants.
 For locked buckets add `s3:GetObjectRetention` and
 `s3:GetObjectLegalHold` on the backup's namespace. Explicit retention
 on repacks and fresh publications needs the same `PutObjectRetention`
 grant as routine creates. Key-only `s3:DeleteObject` remains necessary
-for the unversioned path, not for versioned archive dispatch. Keep this
-key off the routine host except during an authorized prune. AWS references:
+for the unversioned path, not for versioned archive dispatch. One key
+is enough; where the provider can deny the routine key these rights
+(AWS IAM), the optional separate key can hold them and stay off the
+routine host except during an authorized prune. AWS references:
 [versioning](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html)
 and [Object Lock management](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html).
 
@@ -787,8 +792,12 @@ Each is answerable with yes, no or a number. Decided and not asked: s3m-core
 GOVERNANCE (COMPLIANCE in examples, unset inherits), both IAM profiles with
 30 days as an example only, AWS checks run by the project, no locked B2 claim.
 
-1. **Prune key (blocks Part 2):** may the isolated prune key delete single
-   versions? Recommend yes, limited to the backup's namespace, no bypass.
+1. **Prune key: decided 2026-12-20, yes.** The key prune uses may delete
+   single versions (`s3:DeleteObjectVersion`), limited to the backup's
+   namespace, with no `s3:BypassGovernanceRetention`: deleting is the intent
+   of a prune, and a version under retention waits until it expires. One
+   key is enough (the destination's own, #57); a separate one stays
+   optional, as for every prune.
 2. **Short canary (blocks Part 2):** may it write a 60-second COMPLIANCE
    canary in a default-locked bucket? Recommend yes, limited to the canary
    name. If no, protected prune stays off there.
