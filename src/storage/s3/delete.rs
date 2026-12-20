@@ -45,10 +45,14 @@ pub(super) fn prune_error(err: &s3m_core::s3::Error) -> Kind {
 impl S3Store {
     pub(super) async fn remove_batch(&self, keys: &[ObjectKey]) -> Result<()> {
         let outcomes = self.delete_outcomes(keys).await?;
-        if let Some(reason) = self.bucket_lock() {
-            anyhow::bail!("{}: {reason}", self.label());
-        }
-        if let Some(kind) = outcomes.into_iter().flatten().next() {
+        if let Some((key, kind)) = keys
+            .iter()
+            .zip(outcomes)
+            .find_map(|(key, reason)| reason.map(|kind| (key, kind)))
+        {
+            if kind == Kind::BucketLock {
+                anyhow::bail!("{}: {}", self.label(), self.record_lock(key));
+            }
             return Err(self.delete_error(kind).into());
         }
         Ok(())
@@ -74,7 +78,7 @@ impl S3Store {
             .zip(keys)
             .map(|(reason, key)| {
                 reason.map(|kind| match kind {
-                    Kind::BucketLock => self.record_lock(&self.name(key)),
+                    Kind::BucketLock => self.record_lock(key),
                     _ => self.delete_error(kind).kind.to_string(),
                 })
             })
@@ -91,7 +95,11 @@ impl S3Store {
     }
 
     async fn delete_outcomes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<Kind>>> {
-        let mut names: Vec<_> = keys.iter().map(|key| self.name(key)).collect();
+        let mut names: Vec<_> = keys
+            .iter()
+            .filter(|key| !self.locked(key))
+            .map(|key| self.name(key))
+            .collect();
         names.sort_unstable();
         names.dedup();
         let mut confirmed = vec![Some(UNACKNOWLEDGED); names.len()];
@@ -103,18 +111,13 @@ impl S3Store {
         };
         for (names, slots) in names.chunks(width).zip(confirmed.chunks_mut(width)) {
             let page = self.remove_page(names).await?;
-            for ((name, slot), found) in names.iter().zip(slots).zip(page) {
-                if found == Some(Kind::BucketLock) {
-                    self.record_lock(name);
-                }
-                *slot = found;
-            }
-            if self.bucket_lock().is_some() {
-                break;
-            }
+            slots.copy_from_slice(&page);
         }
         keys.iter()
             .map(|key| {
+                if self.locked(key) {
+                    return Ok(Some(Kind::BucketLock));
+                }
                 let name = self.name(key);
                 let position = names
                     .binary_search(&name)
@@ -180,9 +183,9 @@ impl S3Store {
             );
         }
 
-        if refused.values().any(|kind| *kind == Kind::BucketLock) {
-            // Stop here. No listing, no credit even for siblings marked
-            // Deleted. Preserve each refusal against its own name.
+        if acknowledged.is_empty() && refused.values().any(|kind| *kind == Kind::BucketLock) {
+            // No absence is claimed. A listing failure must not obscure
+            // the lock, especially on a single journaled canary.
             return Ok(names
                 .iter()
                 .map(|name| Some(refused.get(name).copied().unwrap_or(UNACKNOWLEDGED)))
@@ -192,8 +195,12 @@ impl S3Store {
         // Start strictly before the first key and read through the last.
         // Typed names are ASCII and always longer than the root.
         let start = first.strip_suffix(|_: char| true).unwrap_or(first);
+        // A canary at R2 is outside the archival listing. Never prove
+        // its absence with a window in the wrong prefix.
+        let prefix = self.root().listing_prefix(first);
+        ensure!(last.starts_with(prefix), invalid("mixed delete prefixes"));
         self.list_window(
-            self.root().as_str(),
+            prefix,
             self.inner.policy.page,
             &BATCH,
             Some((start, last)),

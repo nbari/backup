@@ -10,7 +10,7 @@
 //! An edit with nothing to add or remove shares the reader lock.
 
 use crate::{
-    db::sqlite::{Idents, SqliteCatalog},
+    db::sqlite::SqliteCatalog,
     engine::{
         create::{
             ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents,
@@ -60,6 +60,7 @@ pub struct EditBackupRequest {
 }
 
 pub struct EditBackupResult {
+    pub warnings: Vec<String>,
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub destinations: Vec<String>,
@@ -188,8 +189,9 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
 
     // The recorder keeps the lock through the final read of the labels.
     let recorder;
+    let mut warnings = Vec::new();
     if let Some(lock) = lock {
-        let idents = enroll_added(
+        let enrolled = enroll_added(
             (&request.config_dir, &request.name),
             request.ask_phrase.take(),
             &catalog,
@@ -201,14 +203,16 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             &directories,
             &files,
             &destinations,
-            &idents,
+            &enrolled.idents,
             &request.retention,
         )?;
+        warnings = enrolled.warnings;
         recorder = Recorder::new(catalog.clone(), Arc::new(lock));
         cleanup_after_edit(&request.config_dir, &request.name, &recorder)?;
     }
 
     Ok(EditBackupResult {
+        warnings,
         directories,
         files,
         destinations: labels(&catalog)?,
@@ -233,7 +237,7 @@ fn enroll_added(
     added: &[&String],
     destinations: &[String],
     retention: &[(String, Option<Retention>)],
-) -> Result<Idents> {
+) -> Result<destination::Enrollment> {
     let enrolled = |target: &&String| {
         matches!(
             DestinationKind::of_target(target),
@@ -252,7 +256,7 @@ fn enroll_added(
         })
         .collect();
     if !added.iter().any(enrolled) && changed.is_empty() {
-        return Ok(Idents::new());
+        return Ok(destination::Enrollment::default());
     }
     let keys = wkey::unlock(config_dir, name, || match ask_phrase {
         Some(ask) => ask(),

@@ -56,6 +56,7 @@ pub struct CreateBackupRequest {
 pub struct CreateBackupResult {
     pub recovery_phrase: String,
     pub db_path: PathBuf,
+    pub warnings: Vec<String>,
 }
 
 /// A backup that `new` made and has not finished: its catalog whole, with its
@@ -397,6 +398,15 @@ pub(crate) fn open_s3_destinations<'a>(
                  one is in it (they are at the same bucket of the same endpoint)"
             ));
         }
+        if let Some((other, _)) = seen
+            .iter()
+            .find(|(_, there)| here.staging_contains(there) || there.staging_contains(&here))
+        {
+            bail!(
+                "Cannot add the destination {label}: it overlaps the R2 temporary prefix of \
+                 {other}, or that destination overlaps its temporary prefix"
+            );
+        }
         let store = Store::open(DestinationKind::S3, target, namespace)?
             .ok_or_else(|| anyhow!("Cannot add the destination {label}: it has no store"))?;
         seen.push((label, here));
@@ -608,7 +618,14 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
 /// Returns an error if a source or destination path is relative, if another command is at work
 /// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
 /// or if the backup database cannot be created or initialized.
-pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
+pub fn create(request: CreateBackupRequest) -> Result<Created> {
+    create_with_probes(request, |_| {})
+}
+
+pub(crate) fn create_with_probes(
+    mut request: CreateBackupRequest,
+    probes: impl FnOnce(&[String]),
+) -> Result<Created> {
     check_name(&request.name).map_err(|err| anyhow!("{err}"))?;
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
     request.destinations = stored_targets(std::mem::take(&mut request.destinations))?;
@@ -648,12 +665,9 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
     let staging = Staging::make(&request.config_dir, &request.name)?;
-    match initialize(&staging, request) {
-        Ok((recovery_phrase, keys, written)) => Ok(Created {
-            result: CreateBackupResult {
-                recovery_phrase,
-                db_path,
-            },
+    match initialize(&staging, request, db_path, probes) {
+        Ok((result, keys, written)) => Ok(Created {
+            result,
             staging,
             keys,
             written,
@@ -672,8 +686,10 @@ pub fn create(mut request: CreateBackupRequest) -> Result<Created> {
 fn initialize(
     staging: &Staging,
     request: CreateBackupRequest,
+    final_path: PathBuf,
+    probes: impl FnOnce(&[String]),
 ) -> Result<(
-    String,
+    CreateBackupResult,
     crate::utils::crypto::BackupKeys,
     destination::Written,
 )> {
@@ -699,13 +715,14 @@ fn initialize(
             .collect(),
         ..Default::default()
     };
-    let (idents, written) = destination::enroll_written(
+    let (enrolled, written) = destination::enroll_written(
         made,
         &keys.catalog_key,
         &[],
         &retention,
         destination::OnFailure::Remove,
     )?;
+    probes(&enrolled.warnings);
     let requests: Vec<(String, Option<Retention>)> = request
         .retention
         .iter()
@@ -719,7 +736,7 @@ fn initialize(
             &backup_dirs,
             &request.files,
             &request.destinations,
-            &idents,
+            &enrolled.idents,
             &requests,
         )
         .and_then(|()| {
@@ -730,7 +747,12 @@ fn initialize(
         return Err(written.taken_back(err));
     }
 
-    Ok((mnemonic.to_string(), keys, written))
+    let result = CreateBackupResult {
+        recovery_phrase: mnemonic.to_string(),
+        db_path: final_path,
+        warnings: enrolled.warnings,
+    };
+    Ok((result, keys, written))
 }
 
 /// Where a `new` makes a backup until it is finished: a directory of its own

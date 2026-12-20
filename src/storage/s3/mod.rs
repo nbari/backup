@@ -163,6 +163,8 @@ pub struct Place {
     origin: String,
     /// Bytes, as the server reads them: an escape need not be of text.
     path: Vec<Vec<u8>>,
+    /// A prefixless R2 target already reserves its entire bucket.
+    sibling: bool,
 }
 
 /// `segment` with each `%` and two hex digits as the byte they name (as a
@@ -225,6 +227,7 @@ impl Place {
         Self {
             origin: url.origin().ascii_serialization(),
             path,
+            sibling: prefix.is_some() && r2::Mode::direct(url),
         }
     }
 
@@ -240,6 +243,21 @@ impl Place {
     pub fn nests(&self, other: &Self) -> bool {
         self.origin == other.origin
             && (self.path.starts_with(&other.path) || other.path.starts_with(&self.path))
+    }
+
+    /// Whether `other` starts at or below this destination's R2 staging prefix.
+    pub(crate) fn staging_contains(&self, other: &Self) -> bool {
+        let Some((last, parent)) = self.path.split_last() else {
+            return false;
+        };
+        self.sibling
+            && self.origin == other.origin
+            && other
+                .path
+                .strip_prefix(parent)
+                .and_then(|tail| tail.first())
+                .and_then(|segment| segment.strip_suffix(b".tmp"))
+                == Some(last.as_slice())
     }
 }
 
@@ -295,13 +313,21 @@ impl S3Store {
         );
         store.admin = override_key;
         store.prune_signer = Some(signer);
-        store.prune = r2::Mode::at(&url);
         Ok(store)
     }
 
     /// The store through `s3`, a client of the target's host and bucket
     /// that [`open`] made, with `policy`.
     fn new(s3: S3, target: &S3Target, namespace: &Namespace, policy: Policy) -> Self {
+        // Classify the effective client, before test routing, for enrollment
+        // and admission as well as prune. Never infer R2 from an error.
+        let prune = s3
+            .endpoint()
+            .map_or(r2::Mode::Strict, |url| r2::Mode::at(&url));
+        let root = match prune {
+            r2::Mode::Strict => Root::new(target.prefix(), namespace),
+            r2::Mode::R2(_) => Root::r2(target.prefix(), namespace),
+        };
         #[cfg(test)]
         let s3 = mock::route(s3);
         let policy = Policy {
@@ -314,7 +340,7 @@ impl S3Store {
         Self {
             inner: Arc::new(Inner {
                 s3,
-                root: Root::new(target.prefix(), namespace),
+                root,
                 bucket: target.bucket().to_string(),
                 label: target.to_string(),
                 policy,
@@ -323,7 +349,7 @@ impl S3Store {
             guard: None,
             restoring: false,
             admin: false,
-            prune: r2::Mode::Strict,
+            prune,
             prune_signer: None,
             checksummed: false,
             retention: None,

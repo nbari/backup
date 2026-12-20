@@ -1,11 +1,58 @@
 use super::*;
 use crate::storage::{
-    BlobStore, Generation, ObjectKey,
+    AlreadyThere, BlobStore, Generation, ObjectKey,
     s3::{
+        Policy,
         mock::{ACCOUNT, Reply},
-        tests::store,
+        tests::{quick, store, store_with},
     },
+    spool::Spooled,
 };
+use anyhow::Context;
+
+#[tokio::test]
+async fn locked_resends_compare_bytes_on_put_and_completion_only_at_r2() -> Result<()> {
+    for part in [16, 4] {
+        let (mock, mut s3) = store_with(Policy { part, ..quick() }).await?;
+        let key = ObjectKey::Head(Generation::new(1)?);
+        let head = Spooled::of(b"head-bytes".to_vec());
+        mock.hook(|request, state| state.r2_rule(request, |_| true));
+        s3.create_spooled(&key, &head).await?;
+        assert!(s3.create_spooled(&key, &head).await.is_err());
+
+        s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
+        s3.create_spooled(&key, &head).await?;
+        let other = Spooled::of(b"other-head".to_vec());
+        assert!(
+            s3.create_spooled(&key, &other)
+                .await
+                .is_err_and(|err| err.is::<AlreadyThere>())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_r2_accepts_locked_challenges_and_leaves_locked_probes_for_retry() -> Result<()> {
+    for direct in [false, true] {
+        let (mock, mut s3) = store().await?;
+        if direct {
+            s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
+        }
+        mock.hook(|request, state| state.r2_rule(request, |_| true));
+        let proof = s3.prove_create_only().await;
+        let swept = s3.sweep_exclusive(std::time::Duration::ZERO).await;
+        if !direct {
+            assert!(proof.is_err() && swept.is_err());
+            continue;
+        }
+        proof?;
+        assert_eq!(swept?, 0);
+        mock.hook(|_, _| None);
+        assert_eq!(s3.sweep_exclusive(std::time::Duration::ZERO).await?, 2);
+    }
+    Ok(())
+}
 
 #[test]
 fn only_the_account_origin_and_bucket_path_qualify() -> Result<()> {
@@ -72,7 +119,7 @@ async fn both_capability_answers_must_be_exact_denials() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_mixed_batch_keeps_the_lock_distinct_and_confirms_nothing() -> Result<()> {
+async fn a_mixed_batch_confirms_only_acknowledged_absent_siblings() -> Result<()> {
     let (mock, mut s3) = store().await?;
     s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
     let keys = [5, 3, 4, 1, 2]
@@ -92,13 +139,21 @@ async fn a_mixed_batch_keeps_the_lock_distinct_and_confirms_nothing() -> Result<
             .then(|| Reply::new(200).body(xml.clone()).into())
     });
     let reasons = s3.delete_batch_reasons(&keys).await?;
-    let [Some(_), Some(locked), Some(_), Some(denied), Some(_)] = reasons.as_slice() else {
-        anyhow::bail!("credited a mixed batch: {reasons:?}");
+    let [Some(_), Some(locked), Some(_), Some(denied), None] = reasons.as_slice() else {
+        anyhow::bail!("wrong mixed batch credit: {reasons:?}");
     };
     assert!(
         locked.contains(&format!("R2 bucket lock: {head}3 pending"))
             && denied.contains("destination key"),
         "{reasons:?}"
     );
+    mock.state().objects.insert(format!("{head}2"), vec![1]);
+    s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
+    let error = s3
+        .delete_batch_reasons(&keys)
+        .await
+        .err()
+        .context("credited a listed sibling")?;
+    assert!(error.to_string().contains("still listed"), "{error:#}");
     Ok(())
 }

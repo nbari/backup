@@ -27,6 +27,7 @@ use std::{
     sync::Arc,
     time::SystemTime,
 };
+#[cfg(test)]
 use zeroize::Zeroizing;
 
 mod qualified;
@@ -85,9 +86,14 @@ impl Admitted {
             let ident = dest
                 .ident
                 .context("missing authenticated destination identity")?;
-            prove_delete(store, &staging, ident, dest.retention)
-                .await
-                .with_context(|| format!("Cannot prove deletion at {label}"))?;
+            if let Err(error) = prove_delete(store, &staging, ident, dest.retention).await {
+                // A known R2 lock excludes this site from dispatch, not
+                // independent work elsewhere. All other errors still stop.
+                if error.is::<LockedCanary>() {
+                    continue;
+                }
+                return Err(error.context(format!("Cannot prove deletion at {label}")));
+            }
         }
         for (dest, label, store, tip) in &mut self.entries {
             *tip = destination::pin_for_prune(&self.catalog, dest, store, &self.key)
@@ -125,10 +131,12 @@ async fn check(
     lock: Arc<CatalogLock>,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<()> {
-    open(config, name, admin, lock, ask)
-        .await?
-        .prove(config, name)
-        .await
+    open(config, name, admin, lock, |catalog| {
+        Ok(wkey::derive_keys(name, catalog, ask)?.catalog_key)
+    })
+    .await?
+    .prove(config, name)
+    .await
 }
 
 pub(super) async fn open(
@@ -136,7 +144,7 @@ pub(super) async fn open(
     name: &str,
     admin: Option<&Path>,
     lock: Arc<CatalogLock>,
-    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+    unlock: impl FnOnce(&SqliteCatalog) -> Result<CatalogKey>,
 ) -> Result<Admitted> {
     lock.ensure_covers(config, name)?;
     let catalog = SqliteCatalog::open_to_read(&config.join(format!("{name}.db")))?;
@@ -150,7 +158,7 @@ pub(super) async fn open(
     )?;
     let key = match wkey::load_keys(config, name, &public)? {
         Some(keys) => keys.catalog_key,
-        None => wkey::derive_keys(name, &catalog, ask)?.catalog_key,
+        None => unlock(&catalog)?,
     };
     let mut entries = Vec::with_capacity(stores.len());
     for (dest, store) in destinations.into_iter().zip(stores) {
@@ -216,6 +224,17 @@ fn open_store(dest: &Destination, namespace: &Namespace, admin: Option<&Path>) -
 
 const CANARY_LEN: usize = 16;
 
+#[derive(Debug)]
+struct LockedCanary(String);
+
+impl std::fmt::Display for LockedCanary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LockedCanary {}
+
 #[derive(Clone, Copy, Debug)]
 enum State {
     Disk(u8),
@@ -227,6 +246,7 @@ enum State {
 struct Canary {
     hash: [u8; 32],
     state: State,
+    r2: bool,
     modified: SystemTime,
 }
 
@@ -245,6 +265,9 @@ impl Canary {
             State::Waiting => 9,
             State::Settled => 10,
         };
+        // Tags 8..=10 name a canary under packs/. Never silently
+        // reinterpret a stopped proof as absence at the new R2 name.
+        let state = if self.r2 { state + 3 } else { state };
         let mut staged = tempfile::NamedTempFile::new_in(
             journal.parent().context("missing journal directory")?,
         )?;
@@ -290,7 +313,13 @@ async fn prove_delete(
 }
 
 async fn prove_journaled(store: &Store, journal: &Path, dir: &File) -> Result<()> {
+    let r2 = matches!(store, Store::S3(s3) if s3.prunes_r2());
     if let Some(mut canary) = read_journal(journal, matches!(store, Store::S3(_)))? {
+        ensure!(
+            canary.r2 == r2,
+            "incompatible canary journal: the temporary location changed; inspect {} before retrying",
+            escaped_path(journal)
+        );
         if matches!(canary.state, State::Creating) {
             // A stopped process cannot tell when its last request was sent.
             // Start the window when the journal is first recovered.
@@ -312,6 +341,7 @@ async fn prove_journaled(store: &Store, journal: &Path, dir: &File) -> Result<()
     let mut canary = Canary {
         hash,
         state,
+        r2,
         modified: SystemTime::now(),
     };
     let key = canary.key();
@@ -331,10 +361,9 @@ async fn prove_journaled(store: &Store, journal: &Path, dir: &File) -> Result<()
         };
         canary.modified = SystemTime::now();
         canary.save(journal, dir, false)?;
-        if let Some(reason) = s3.bucket_lock() {
-            // A lock can win over the create condition. Do not try to
-            // delete this name or clear its journal after that refusal.
-            anyhow::bail!("{reason}");
+        if let Some(reason) = s3.canary_lock() {
+            // Unlike an admission probe, a locked canary proves no delete.
+            anyhow::bail!(LockedCanary(reason.to_owned()));
         }
         result
     } else {
@@ -363,11 +392,18 @@ async fn settle_canary(
     }
     let versioned = match store {
         Store::S3(s3) => {
-            if matches!(canary.state, State::Waiting) {
-                s3.settle_canary_uploads(&key).await?;
+            let refusal = |error: anyhow::Error| match s3.canary_lock() {
+                Some(reason) => error.context(LockedCanary(reason.to_owned())),
+                None => error,
+            };
+            // A conclusive R2 refusal can still leave an upload whose
+            // abort was locked. It needs no late-write waiting window.
+            if matches!(canary.state, State::Waiting) || (canary.r2 && !must_exist) {
+                s3.settle_canary_uploads(&key).await.map_err(refusal)?;
             }
             remove_s3_canary(s3, &key, present)
-                .await?
+                .await
+                .map_err(refusal)?
                 .then(|| s3.name(&key))
         }
         Store::Local(disk) => {
@@ -461,6 +497,8 @@ fn read_journal(path: &Path, s3: bool) -> Result<Option<Canary>> {
     let mut tag = [0];
     file.read_exact(&mut tag)?;
     let [tag] = tag;
+    let r2 = (11..=13).contains(&tag);
+    let tag = if r2 { tag - 3 } else { tag };
     let state = match (tag, s3) {
         (flags @ 0..=7, false) => State::Disk(flags),
         (8, true) => State::Creating,
@@ -471,6 +509,7 @@ fn read_journal(path: &Path, s3: bool) -> Result<Option<Canary>> {
     Ok(Some(Canary {
         hash,
         state,
+        r2,
         modified: metadata.modified()?,
     }))
 }

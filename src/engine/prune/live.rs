@@ -44,6 +44,7 @@ pub(crate) struct DestinationSummary {
     pub heads: u64,
     pub witnesses: u64,
     pub foreign_heads: u64,
+    pub locked_heads: u64,
     pub catalog: u64,
     pub pinned: u64,
     pub young: u64,
@@ -51,6 +52,7 @@ pub(crate) struct DestinationSummary {
     pub bytes: u64,
     pub kept_packs: u64,
     pub deferred_packs: u64,
+    pub locked: Option<String>,
     pub reasons: Vec<String>,
 }
 
@@ -68,13 +70,14 @@ pub(crate) async fn run(
     mut emit: impl FnMut(Event<'_>) -> Result<()>,
 ) -> Result<()> {
     let now = Timestamp::now();
+    let mut recipient = sweep::Recipient::new(ask);
     emit(Event::Phase("Checking prune destinations"))?;
     let mut admitted = preflight::open(
         request.config,
         request.name,
         request.admin,
         lock.clone(),
-        ask,
+        |catalog| recipient.unlock(request.name, catalog),
     )
     .await?;
     let directory = tempfile::Builder::new()
@@ -121,9 +124,14 @@ pub(crate) async fn run(
         ..publisher
     };
     let outlets = admitted.outlets()?;
-    let mut prune = Prune::new(&publisher, &outlets, &catalog);
+    let mut prune = Prune::new(&publisher, &outlets, &catalog, recipient);
     // What was removed before a later step failed is still told.
     let done = prune.execute(request, now, &mut emit, prepared_mark).await;
+    for (at, report) in outlets.iter().zip(&mut prune.summary.destinations) {
+        if let crate::storage::Store::S3(s3) = at.store {
+            report.locked = s3.locked_summary();
+        }
+    }
     emit(Event::Summary(&prune.summary))?;
     done?;
     anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
@@ -201,6 +209,7 @@ struct Prune<'a> {
     catalog: &'a SqliteCatalog,
     summary: Summary,
     remaining_publications: u8,
+    recipient: sweep::Recipient<'a>,
 }
 
 impl<'a> Prune<'a> {
@@ -208,12 +217,14 @@ impl<'a> Prune<'a> {
         publisher: &'a Publisher<'a>,
         outlets: &'a [Outlet<'a>],
         catalog: &'a SqliteCatalog,
+        recipient: sweep::Recipient<'a>,
     ) -> Self {
         Self {
             publisher,
             outlets,
             catalog,
             remaining_publications: 2,
+            recipient,
             summary: Summary {
                 destinations: outlets
                     .iter()
@@ -235,7 +246,18 @@ impl<'a> Prune<'a> {
         prepared_mark: Option<PreparedMark>,
     ) -> Result<()> {
         emit(Event::Phase("Settling stopped writes and publications"))?;
-        let stopped = repack::settle(self.publisher, self.outlets).await?;
+        let mut stopped = Troubles::new();
+        let mut proved = Vec::new();
+        for at in self.outlets {
+            if let crate::storage::Store::S3(s3) = at.store
+                && let Some(reason) = s3.canary_lock()
+            {
+                stopped.push((at.dest_id, reason.to_owned()));
+            } else {
+                proved.push(*at);
+            }
+        }
+        stopped.extend(repack::settle(self.publisher, &proved).await?);
         let old_work = self.outlets.iter().try_fold(false, |pending, at| {
             Ok::<_, anyhow::Error>(
                 pending
@@ -264,9 +286,11 @@ impl<'a> Prune<'a> {
                     super::fault::check(super::fault::Point::AfterMark)?;
                 }
             } else {
-                self.summary.retention_pending = Some(
-                    "a destination with stopped work must settle before applying the policy".into(),
-                );
+                self.summary.retention_pending = Some(if proved.len() == self.outlets.len() {
+                    "a destination with stopped work must settle before applying the policy".into()
+                } else {
+                    "a locked R2 canary prevented proof of deletion; retention not applied".into()
+                });
             }
         }
         emit(Event::Phase(
@@ -316,7 +340,6 @@ impl<'a> Prune<'a> {
     }
 
     async fn cleanup(&mut self, stopped: &Troubles) -> Result<()> {
-        let mut stopped = stopped.clone();
         for _ in 0..=2 {
             let selected: Vec<_> = self
                 .outlets
@@ -327,16 +350,9 @@ impl<'a> Prune<'a> {
             let published =
                 publish_barriers(self.publisher, &selected, &mut self.remaining_publications)
                     .await?;
-            let retry = self.clean_once(&stopped, &published.troubles).await?;
+            let retry = self.clean_once(stopped, &published.troubles).await?;
             if !retry || self.remaining_publications == 0 {
                 break;
-            }
-            for at in &selected {
-                if let crate::storage::Store::S3(s3) = at.store
-                    && let Some(reason) = s3.bucket_lock()
-                {
-                    stopped.push((at.dest_id, reason.into()));
-                }
             }
         }
         Ok(())
@@ -358,15 +374,17 @@ impl<'a> Prune<'a> {
             summary.heads += head.removed;
             summary.witnesses = head.kept_witnesses;
             summary.pinned = 0;
+            summary.locked_heads = 0;
             summary.young = 0;
             summary.foreign_heads = head.kept_invalid + head.kept_newer;
             let mut proof_failed = false;
             if let Some(reason) = &head.reason {
                 retry |= head.publication_requested;
-                summary.reasons.push(reason.clone());
+                summary.reasons.push(format!("head cleanup: {reason}"));
                 proof_failed = true;
             } else if !headless {
-                proof_failed |= Self::sweep_at(self.publisher, at, head, summary).await;
+                proof_failed |=
+                    Self::sweep_at(self.publisher, at, head, summary, &mut self.recipient).await;
             }
             if proof_failed && blocked.is_none() {
                 blocked = Some(format!("pack deletion waits for proof at {}", at.name));
@@ -460,17 +478,27 @@ impl<'a> Prune<'a> {
         at: &Outlet<'_>,
         head: &heads::HeadCleanupReport,
         summary: &mut DestinationSummary,
+        recipient: &mut sweep::Recipient<'_>,
     ) -> bool {
         let mut report = sweep::CatalogSweepReport::default();
-        if let Err(error) = sweep::sweep_at(publisher, at, head, &mut report).await {
-            report.reason = Some(format!("catalog sweep: {error:#}"));
+        if let Err(error) = sweep::sweep_at(publisher, at, head, &mut report, recipient).await {
+            report.reason = Some(format!("{error:#}"));
         }
         summary.catalog += report.removed;
+        summary.locked_heads = report.locked_heads;
         summary.pinned = report.kept;
         summary.young = report.deferred_young;
         summary.foreign_heads = summary.foreign_heads.max(report.deferred_heads);
-        let failed = report.reason.is_some() && report.deferred_heads == 0;
-        summary.reasons.extend(report.reason);
+        let failed = report.reason.is_some()
+            && report.deferred_heads == 0
+            && !report.locked_closure_unreadable;
+        if let Some(reason) = report.reason {
+            summary.reasons.push(if report.started {
+                format!("catalog sweep: {reason}")
+            } else {
+                format!("catalog sweep withheld: {reason}")
+            });
+        }
         failed
     }
 }

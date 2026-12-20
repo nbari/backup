@@ -947,6 +947,7 @@ fn places_nest_by_the_whole_path() -> anyhow::Result<()> {
         Ok(Place::at(&url::Url::parse(url)?, prefix))
     };
     let here = at("http://x:9000/bucket", Some("base/path"))?;
+    assert!(!here.staging_contains(&at("http://x:9000/bucket", Some("base/path.tmp"))?));
     assert!(here.nests(&at("http://x:9000/bucket/base/", Some("path/nested"))?));
     assert!(here.nests(&at("http://x:9000/bucket/base/path", None)?));
     assert!(at("http://x:9000/bucket/base/path", None)?.nests(&here));

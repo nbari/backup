@@ -1,4 +1,7 @@
-//! Sweep aged catalog objects outside every checked retained or pending closure.
+//! Sweep aged catalog objects outside every retained, pending or locked closure.
+
+mod locked;
+pub(super) use locked::Recipient;
 
 use super::{delete, heads::HeadCleanupReport};
 use crate::{
@@ -26,6 +29,10 @@ pub(crate) struct CatalogSweepReport {
     pub kept: u64,
     pub deferred_young: u64,
     pub deferred_heads: u64,
+    pub locked_heads: u64,
+    /// An old head's map protects catalog objects, not retiring packs.
+    pub locked_closure_unreadable: bool,
+    pub started: bool,
     pub deferred_delete: u64,
     pub reason: Option<String>,
 }
@@ -171,9 +178,10 @@ pub(super) async fn sweep_at(
     outlet: &Outlet<'_>,
     head: &HeadCleanupReport,
     report: &mut CatalogSweepReport,
+    recipient: &mut Recipient<'_>,
 ) -> Result<()> {
-    if head.kept_invalid > 0 || head.kept_newer > 0 || head.deferred > 0 {
-        report.deferred_heads = (head.kept_invalid + head.kept_newer + head.deferred).max(1);
+    if head.kept_invalid > 0 || head.kept_newer > 0 {
+        report.deferred_heads = head.kept_invalid + head.kept_newer;
         report.reason = Some("head cleanup is incomplete or a foreign head remains".into());
         return Ok(());
     }
@@ -189,17 +197,30 @@ pub(super) async fn sweep_at(
     }
     let index = Index::new(publisher)?;
     head.visit_proved(|key, _| index.pin(&key))?;
+    if head.deferred > 0 {
+        locked::pin(publisher, outlet, &index, recipient, report).await?;
+        anyhow::ensure!(
+            report.locked_heads == head.deferred,
+            "not all pending head deletes were proved locked"
+        );
+    }
     if let Some(reason) = pin_pending(publisher, outlet, &index).await? {
         report.reason = Some(reason);
         return Ok(());
     }
     report.deferred_heads = unknown_heads(outlet, &index).await?;
     if report.deferred_heads > 0 {
-        report.reason = Some("a head outside the retained or pending closures remains".into());
+        report.reason = Some("a head outside the checked closures remains".into());
         return Ok(());
+    }
+    if matches!(outlet.store, crate::storage::Store::S3(s3) if s3.prunes_r2()) {
+        publish::release_old_states((publisher.config_dir, publisher.name), id, |generation| {
+            index.with(|db| allowed(db, generation))
+        })?;
     }
     for (family, objects, kind) in FAMILIES {
         inventory(outlet, &index, family, objects).await?;
+        report.started = true;
         let (kept, young) = index.counts(family)?;
         report.kept += kept;
         report.deferred_young += young;
@@ -323,6 +344,14 @@ async fn pin_closure(
     })
 }
 
+fn allowed(db: &Connection, generation: u64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM AllowedHeads WHERE gen = ?1)",
+        [i64::try_from(generation)?],
+        |row| row.get(0),
+    )?)
+}
+
 async fn unknown_heads(outlet: &Outlet<'_>, index: &Index) -> Result<u64> {
     let unknown = Arc::new(AtomicU64::new(0));
     let count = unknown.clone();
@@ -331,15 +360,10 @@ async fn unknown_heads(outlet: &Outlet<'_>, index: &Index) -> Result<u64> {
         .store
         .head_names(move |generation| {
             if let Some(generation) = generation {
-                let known: bool = db
+                let db = db
                     .lock()
-                    .map_err(|_| anyhow!("catalog sweep index is unavailable"))?
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM AllowedHeads WHERE gen = ?1)",
-                        [i64::try_from(generation.get())?],
-                        |row| row.get(0),
-                    )?;
-                if !known {
+                    .map_err(|_| anyhow!("catalog sweep index is unavailable"))?;
+                if !allowed(&db, generation.get())? {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
             } else {
@@ -403,11 +427,13 @@ async fn sweep_family(
         .context("destination left the catalog")?;
     reprove_pending(&catalog, outlet.ident, index, family, kind)?;
     let pending = catalog.pending_sweep_deletes(outlet.ident, kind)?;
+    let mut pending_locks = 0;
     if pending > 0 {
         let sent = delete::resume_family(&catalog, &dest, outlet.store, publisher.key, kind).await;
         let remaining = catalog.pending_sweep_deletes(outlet.ident, kind)?;
         report.removed += pending.saturating_sub(remaining);
         report.deferred_delete += remaining;
+        pending_locks = remaining;
         if let Err(error) = sent {
             return Ok(Some(format!(
                 "an earlier {kind} delete did not complete: {error:#}"
@@ -434,8 +460,10 @@ async fn sweep_family(
             .await?;
         let sent = delete::resume_family(&catalog, &dest, outlet.store, publisher.key, kind).await;
         let remaining = catalog.pending_sweep_deletes(outlet.ident, kind)?;
-        report.removed += count.saturating_sub(remaining);
-        report.deferred_delete += remaining;
+        let previous = pending_locks;
+        pending_locks = remaining;
+        report.removed += (count + previous).saturating_sub(remaining);
+        report.deferred_delete += remaining.saturating_sub(previous);
         if let Err(error) = sent {
             return Ok(Some(format!("{kind} deletion did not complete: {error:#}")));
         }
@@ -500,7 +528,8 @@ pub(super) async fn sweep_catalog_objects(
             dest_id: outlet.dest_id,
             ..Default::default()
         };
-        sweep_at(publisher, outlet, head, &mut report).await?;
+        let mut recipient = Recipient::new(|| anyhow::bail!("unexpected phrase request"));
+        sweep_at(publisher, outlet, head, &mut report, &mut recipient).await?;
         reports.push(report);
     }
     Ok(reports)

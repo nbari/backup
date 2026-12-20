@@ -62,7 +62,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             verify_to(&globals.home, &name, lock, keys, depth, temp_dir.as_deref()).await?;
 
         if !globals.quiet {
-            for warning in &report.scratch_warnings {
+            for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
                 eprintln!("Warning: {warning}");
             }
             print_report(&name, repair, deep, &report);
@@ -836,6 +836,7 @@ mod tests {
             republish_requested: Vec::new(),
             troubles: Sample::default(),
             scratch_warnings: Vec::new(),
+            probe_warnings: Vec::new(),
             heads: Vec::new(),
         }
     }

@@ -45,20 +45,7 @@ pub(crate) async fn assemble(
     mut file: File,
 ) -> Result<File> {
     let namespace = Namespace::of(&identity.public_key);
-    let at = ManifestAt {
-        namespace: &namespace,
-        destination: head.destination,
-        generation: head.generation,
-    };
-    let sealed = fetch(
-        store,
-        ObjectKey::CatalogManifest(head.manifest),
-        head.manifest,
-        scratch,
-    )
-    .await?;
-    let manifest = Manifest::open(&sealed, head.manifest, private_key, at, scratch)?;
-    drop(sealed);
+    let manifest = open_manifest(store, head, private_key, &namespace, scratch).await?;
     let image = manifest.image();
     let grouped = group_runs(&manifest, scratch)?;
     for (index, piece) in manifest.pieces().enumerate() {
@@ -70,7 +57,7 @@ pub(crate) async fn assemble(
             scratch,
         )
         .await?;
-        let plain = open_piece(&sealed, piece, private_key, at.namespace, scratch)?;
+        let plain = open_piece(&sealed, piece, private_key, &namespace, scratch)?;
         place(&grouped.db, &file, index, piece, &plain)?;
     }
     let size = u64::from(image.pages) * u64::from(PAGE_SIZE);
@@ -87,6 +74,28 @@ pub(crate) async fn assemble(
     );
     head.verify_image(&identity.catalog_key, &digest.hash)?;
     Ok(file)
+}
+
+pub(in crate::engine) async fn open_manifest(
+    store: &impl BlobStore,
+    head: Head,
+    private_key: &StaticSecret,
+    namespace: &Namespace,
+    scratch: &Scratch,
+) -> Result<Manifest> {
+    let at = ManifestAt {
+        namespace,
+        destination: head.destination,
+        generation: head.generation,
+    };
+    let sealed = fetch(
+        store,
+        ObjectKey::CatalogManifest(head.manifest),
+        head.manifest,
+        scratch,
+    )
+    .await?;
+    Manifest::open(&sealed, head.manifest, private_key, at, scratch)
 }
 
 async fn fetch(

@@ -399,7 +399,10 @@ what is there rests on it, and a service that ignores it is refused. They
 then write the marker, as at a disk. A destination that is in another of the
 backup, or has one in it (the same bucket of the same endpoint, whatever the
 hosts are called, with one prefix inside the other), is refused, and so is
-one inside the objects of the backup.
+one inside the objects of the backup. At [R2](#pruning-at-cloudflare-r2)
+this also reserves `<prefix>.tmp/` for temporary writes: `home` and
+`home.tmp` (or `home.tmp/other`) cannot be destinations of the same backup
+in the same bucket.
 
 A destination is never printed with what was typed for it: messages, `show`
 and the reports of a run name an S3 destination by its target as it is kept
@@ -431,7 +434,8 @@ What backup assumes of a bucket, and what to set on it:
   repair gets a new object name. Versioned prune is not supported yet.
   Reclaiming old objects there requires separate administration. See
   [Pruning a backup](#pruning-a-backup). Each run, repair and enrollment
-  writes a small probe under `.tmp/probe-` in the backup's objects and
+  writes a small probe under `.tmp/probe-` in the backup's objects
+  (at [R2](#pruning-at-cloudflare-r2), under `<prefix>.tmp/<namespace>/`) and
   deletes it when the key is allowed to. A key without delete rights
   leaves it there, which is no error. In a versioned bucket every probe
   leaves a noncurrent version, and a delete marker when it is deleted. A
@@ -1101,8 +1105,9 @@ objects still have a catalog that needs them. Young objects wait for the
 deletion check or completion. `Retention pending` and `Pending` give the
 reasons work remains.
 
-- Status `0` means the command succeeded. If only young catalog objects were
-  deferred, run prune again after the staging window to reclaim them.
+- Status `0` means the command succeeded. Young catalog objects and archival
+  deletes deferred by an R2 bucket lock are not errors. Run prune again
+  after the staging window or lock expires to reclaim them.
 - Status `1` means an error or pending work needs attention. Read the reason,
   correct the problem and retry. If prune reports missing or damaged data
   needed by the kept versions, use `backup verify mybackup --repair` before
@@ -1114,13 +1119,14 @@ reasons work remains.
 
 For S3, give routine runs permission to put, get and list objects, and to
 list and abort multipart uploads. They need no delete at all: deleting
-their own probes under the backup's `.tmp/` prefix is optional, and a
+their own probes under the temporary prefix is optional, and a
 probe delete refused by an access denial of the key is no error (an
 authentication failure or a missing bucket still is; see
 [A protected S3 bucket](#a-protected-s3-bucket) for the exact policy).
 Prune uses each destination's ordinary s3m config by default. The selected
 key needs the routine grants plus archival deletes (`DeleteObjects`, IAM
-`s3:DeleteObject`, including under `packs/` for the canary). Except at
+`s3:DeleteObject`, including the canary under `packs/` or, at R2,
+`<prefix>.tmp/<namespace>/`, or `<namespace>.tmp/` without a prefix). Except at
 [Cloudflare R2](#pruning-at-cloudflare-r2), it also needs the bucket
 versioning check (`s3:GetBucketVersioning`), version listing
 (`ListObjectVersions`, IAM `s3:ListBucketVersions`) and the bucket Object
@@ -1257,23 +1263,57 @@ tested. Otherwise it still creates a test object (the canary), challenges
 the create condition, reads it back, deletes it and checks the listing
 for absence, as it checks each archival deletion.
 
-**Check [bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/)
-before pruning.** Prune does not read those rules. Check the full object
-names, including the prefix and namespace, and keep the rules stable during
-prune. A successful canary says nothing about a lock on another prefix.
+**Protect the backup with an R2 [bucket lock](https://developers.cloudflare.com/r2/buckets/bucket-locks/).**
+Set the rule on `<prefix>/`, **including the trailing slash**. For example,
+for `s3://cloud/bucket/backups/home`, protect `backups/home/` and leave
+`backups/home.tmp/` outside the rule. Allow access to both. The first holds
+the backup; the second holds temporary probes and the prune canary under
+`<prefix>.tmp/<namespace>/`. Target `<prefix>.tmp/` with a lifecycle rule
+for leftover probes and unfinished probe uploads. With no configured
+prefix, protect `<namespace>/` and use `<namespace>.tmp/` for cleanup.
 
-- `R2 bucket lock: create refused for KEY; retention not applied` means
-  the lock refused the initial canary write. `KEY remains` means it
-  stopped a later challenge or deletion of the canary. In either case
-  prune keeps its journal and checks that name first next time.
-  An age rule can lock every new canary, even if old packs can be deleted.
-- `R2 bucket lock: KEY pending; history may already have expired` means the
-  lock stopped a later deletion. The kept versions remain available. Prune
-  keeps the pending deletes and checks the evidence again on resume.
+While the rule protects an object, a leaked S3 key cannot delete or
+overwrite it or lift the rule. Runs still work: they create new objects
+and check the bytes already there when a write is retried after a lost
+answer. Anyone with Cloudflare account access to manage bucket locks can
+remove the rule, which lifts protection immediately. This is not S3
+Object Lock. Keep the rules stable during prune.
 
-Both report the destination and exit with status 1. Check the rule covering
-the named object. Once it allows deletion, run `backup prune mybackup`
-to settle the work before applying a retention policy again.
+Prune can expire versions before it can free their space. It skips locked
+objects, reports the destination, an object name and how many remain
+locked, and continues with other eligible deletes. Run
+`backup prune mybackup` without a new policy to retry pending work. Space returns when
+the object's lock has expired and a prune confirms deletion.
+
+A locked old head keeps its manifest and every catalog piece it names.
+Prune reports how many such heads it pinned. It can still reclaim unlocked
+manifests and pieces more than 24 hours old that no retained, pending or
+locked catalog or pending reuse base needs. Once prune deletes an old head,
+it can reclaim those objects in the same pass, subject to the same checks.
+Keeping a catalog does not keep file data from expired versions.
+
+For unattended pruning, the configuration directory keeps a local page
+map for each R2 publication until prune accounts for the remaining heads.
+Each publication adds 38 bytes per catalog page, plus a header and a
+list of pieces, even when most pages are unchanged.
+If a map is missing or invalid, prune needs a recovery phrase that can
+open that head's sealed manifest. If it cannot authenticate a locked head
+or determine everything it names, it withholds the catalog sweep at that
+destination, reports why and exits `1`.
+If a locked head authenticates but what it names cannot be read, the
+catalog sweep is withheld there and pack cleanup continues at all
+destinations: pack cleanup never depends on an old head.
+
+A rule without the slash or on the whole bucket can also lock
+`<prefix>.tmp/`. While that rule holds, enrollment and every admission
+by a run or repair leave one probe and one unfinished upload behind.
+Each later admission retries cleanup of the leftovers; lifecycle rules
+do not override a lock. A locked canary means prune cannot prove
+deletion there. It reports the name, keeps its journal and defers a new
+retention policy, but independent cleanup elsewhere can proceed. Narrow the
+rule before retrying: even a short retention can lock every new canary.
+A locked canary, a denied delete or a failed proof means status `1`, even
+if other deletes were deferred only by an archival lock.
 
 ### Recovering a backup
 
@@ -2096,12 +2136,14 @@ there off record:
   to a disk, `.tmp/.*.tmp` in the backup's directory there. The next
   `backup run mybackup` or `backup verify mybackup --repair` that admits the
   disk removes it once it is a day old; a younger one is left, as a write
-  may still own it. At S3 an upload stopped half way is aborted, and a
-  probe object that the check of create-only keys left under `.tmp/`
-  (`.tmp/probe-*`) is deleted, when the next run or repair admits the
-  destination, if its key may abort uploads and delete those probes; where
-  the provider denies that, the upload or the probe is left in place for
-  the bucket's lifecycle rules to remove.
+  may still own it. At S3 the next run or repair that admits the destination
+  aborts stopped uploads and deletes leftover create-only probes if its key
+  allows it. Otherwise they are left for the bucket's lifecycle rules.
+  Probes are named `.tmp/probe-*` under the backup's namespace, except at
+  [R2](#pruning-at-cloudflare-r2), where they are
+  `<prefix>.tmp/<namespace>/probe-*` (`<namespace>.tmp/probe-*` without a
+  prefix). Target `<prefix>.tmp/` with the R2 lifecycle rule for these
+  leftovers. A bucket lock can delay both kinds of cleanup.
 
 Show configured backups:
 

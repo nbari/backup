@@ -2,6 +2,9 @@ use super::{credentials::kept_versions, *};
 use crate::storage::s3::mock::{ACCOUNT, State, cloud};
 
 mod dispatch;
+mod locks;
+mod places;
+mod sweep;
 
 // The two capability reads name no prefix. Only these tests share cloud().
 static BUCKET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -231,7 +234,7 @@ async fn a_locked_first_put_reports_a_refused_create_and_resumes_from_absence() 
         .await
         .err()
         .context("pruned past a refused create")?;
-    let name = crate::storage::s3::names::Root::new(Some(&fx.prefix), &fx.namespace)
+    let name = crate::storage::s3::names::Root::r2(Some(&fx.prefix), &fx.namespace)
         .name(&journaled(&fx)?.key());
     let message = format!("{err:#}");
     assert!(
@@ -269,7 +272,7 @@ async fn locked_challenge_or_delete_keeps_the_canary_and_all_versions() -> Resul
             }
         });
         let err = fx.live(None).await.err().context("pruned past a lock")?;
-        let name = crate::storage::s3::names::Root::new(Some(&fx.prefix), &fx.namespace)
+        let name = crate::storage::s3::names::Root::r2(Some(&fx.prefix), &fx.namespace)
             .name(&journaled(&fx)?.key());
         let message = format!("{err:#}");
         assert!(
@@ -396,10 +399,13 @@ async fn locked_pack_stays_pending_until_reproved_then_kept_history_restores() -
     let row = page.first().context("missing pending pack")?;
     let name = format!("{}/{}/{}", fx.prefix, fx.namespace, row.name);
     let pending = format!("R2 bucket lock: {name} pending");
+    result?;
     assert!(
-        result.is_err()
-            && summary.destinations.iter().any(|at| at.label == fx.target
-                && at.reasons.iter().any(|reason| reason.contains(&pending))),
+        summary.destinations.iter().any(|at| at.label == fx.target
+            && at
+                .locked
+                .as_ref()
+                .is_some_and(|reason| reason.contains(&pending))),
         "{summary:?}"
     );
     assert!(

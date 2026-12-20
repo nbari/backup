@@ -60,7 +60,10 @@ fn refusals() -> [(Reply, bool, &'static str); 10] {
 async fn canary_rechecks_recorded_retention_before_writing_to_s3() -> Result<()> {
     let fx = Fixture::new()?;
     let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
-    let mut admitted = open(&fx.config, "t", None, lock, || anyhow::bail!("missing key")).await?;
+    let mut admitted = open(&fx.config, "t", None, lock, |_| {
+        anyhow::bail!("missing key")
+    })
+    .await?;
     // Admission itself refuses a recorded retention on this unlocked bucket.
     // Set it here to exercise the recheck independently of admission.
     let (dest, _, _, _) = admitted

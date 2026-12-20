@@ -102,13 +102,13 @@ impl S3Store {
                         .map_err(|kind| self.error(Op::Create, key, kind))?;
                     return Ok(());
                 }
-                Err(err) => Kind::of(&err),
+                Err(err) => self.create_error(&err),
             };
             match kind {
                 // What a create found at the name and is gone since is
                 // created once more, and no more: an object that comes and
                 // goes is not this one.
-                Kind::Precondition => match self.compare(key, blob).await? {
+                Kind::Precondition | Kind::BucketLock => match self.compare(key, blob).await? {
                     Compared::Same => return Ok(()),
                     Compared::Other => return Err(AlreadyThere { key: key.clone() }.into()),
                     Compared::Gone if !gone && tried < self.inner.policy.tries => gone = true,
@@ -122,6 +122,16 @@ impl S3Store {
                 return Err(self.error(Op::Create, key, kind).into());
             }
             tokio::time::sleep(self.pause(tried)).await;
+        }
+    }
+
+    // R2 checks its lock before If-None-Match on both PUT and completion.
+    // Neither refusal proves that the bytes at this name are ours.
+    pub(super) fn create_error(&self, err: &s3m_core::s3::Error) -> Kind {
+        if self.policy_error(err) {
+            Kind::BucketLock
+        } else {
+            Kind::of(err)
         }
     }
 

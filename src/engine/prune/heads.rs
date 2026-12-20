@@ -282,6 +282,7 @@ async fn clean_at(
         report.reason = Some(reason);
         return Ok(());
     }
+    let locked = report.deferred;
     index_heads(outlet, &index).await?;
     if let Some(reason) =
         classify_heads(publisher, outlet, &index, older_gen, newer_gen, report).await?
@@ -289,7 +290,7 @@ async fn clean_at(
         report.reason = Some(reason);
         return Ok(());
     }
-    if report.deferred > 0 {
+    if report.deferred > locked {
         report.reason = Some("an old head could not be read conclusively".into());
         return Ok(());
     }
@@ -530,15 +531,20 @@ async fn classify_heads(
                 continue;
             }
             let key = ObjectKey::Head(Generation::new(generation)?);
+            // A resumed lock already has its intent. The sweep reads it
+            // again with the other locked heads, after all dispatches.
+            if matches!(outlet.store, crate::storage::Store::S3(s3) if s3.locked(&key)) {
+                continue;
+            }
             match authenticate_head(publisher, outlet, &key).await? {
-                HeadLook::Authentic if generation < older => index.with(|db| {
+                HeadLook::Authentic(_) if generation < older => index.with(|db| {
                     db.execute(
                         "UPDATE Heads SET eligible = 1 WHERE gen = ?1",
                         [i64::try_from(generation)?],
                     )?;
                     Ok(())
                 })?,
-                HeadLook::Authentic if generation > older && generation < newer => {
+                HeadLook::Authentic(_) if generation > older && generation < newer => {
                     request_publication(publisher, report, newer).await?;
                     return Ok(Some(
                         "a head in the witness gap waits for another acknowledgment".into(),
@@ -546,20 +552,20 @@ async fn classify_heads(
                 }
                 HeadLook::Invalid => report.kept_invalid += 1,
                 HeadLook::Uncertain => report.deferred += 1,
-                HeadLook::Gone | HeadLook::Authentic => {}
+                HeadLook::Gone | HeadLook::Authentic(_) => {}
             }
         }
     }
 }
 
-enum HeadLook {
-    Authentic,
+pub(super) enum HeadLook {
+    Authentic(Head),
     Invalid,
     Gone,
     Uncertain,
 }
 
-async fn authenticate_head(
+pub(super) async fn authenticate_head(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
     key: &ObjectKey,
@@ -592,8 +598,8 @@ async fn authenticate_head(
     if blob.read_at(&mut bytes, 0)? != bytes.len() {
         return Ok(HeadLook::Uncertain);
     }
-    if Head::decode(publisher.key, &bytes, *generation, outlet.ident).is_ok() {
-        return Ok(HeadLook::Authentic);
+    if let Ok(head) = Head::decode(publisher.key, &bytes, *generation, outlet.ident) {
+        return Ok(HeadLook::Authentic(head));
     }
     // Other bytes than a head of this backup count once the store confirms
     // they are the object at the name.
@@ -653,8 +659,8 @@ async fn journal_heads(
             .await?;
         let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key, older).await;
         let pending = catalog.pending_head_deletes(ident)?;
-        report.removed += count.saturating_sub(pending + refused_by(&sent));
-        report.deferred += pending;
+        report.removed += (count + report.deferred).saturating_sub(pending + refused_by(&sent));
+        report.deferred = pending;
         if let Err(error) = sent {
             report.reason = Some(format!("head deletion did not complete: {error:#}"));
             return Ok(());
@@ -704,7 +710,7 @@ async fn resume_pending_heads(
     let sent = delete::resume_heads(&catalog, &dest, outlet.store, publisher.key, older).await;
     let pending = catalog.pending_head_deletes(ident)?;
     report.removed += count.saturating_sub(pending + refused_by(&sent));
-    report.deferred += pending;
+    report.deferred = pending;
     Ok(sent
         .err()
         .map(|error| format!("an earlier head delete did not complete: {error:#}")))

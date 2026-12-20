@@ -356,8 +356,18 @@ type Scanned = ScanFile;
 /// # Errors
 /// Returns an error if the lock is not this backup's, if the configured backup
 /// cannot be scanned or the metadata database cannot be updated.
-#[instrument(skip(request))]
-pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
+pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
+    let mut probes = Vec::new();
+    let mut result = run_with_probes(request, &mut probes).await?;
+    result.warnings.extend(probes);
+    Ok(result)
+}
+
+#[instrument(name = "run", skip(request, probes))]
+pub(crate) async fn run_with_probes(
+    mut request: RunBackupRequest,
+    probes: &mut Vec<String>,
+) -> Result<RunBackupResult> {
     // Absolute from here on, as the lock is: the run works on the backup the lock
     // was taken for, wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
@@ -423,6 +433,7 @@ pub async fn run(mut request: RunBackupRequest) -> Result<RunBackupResult> {
         request.dry_run,
         &nothing_to_let_go,
         request.allow_absent,
+        probes,
     )
     .await?;
     let scanned_file_count = scan.file_count;
@@ -456,6 +467,7 @@ async fn scan_and_store(
     dry_run: bool,
     nothing_to_let_go: &[PathBuf],
     allow_absent: bool,
+    probes: &mut Vec<String>,
 ) -> Result<(ScanResults, usize, Recorded)> {
     if dry_run {
         start_log(
@@ -486,7 +498,7 @@ async fn scan_and_store(
     // local setup error below (the log or the scan database cannot be
     // opened) stops the run: both are work the next run would do, and
     // doing it again changes nothing.
-    let ready = ready_targets(catalog, lock, publisher, allow_absent).await?;
+    let ready = ready_targets(catalog, lock, publisher, allow_absent, probes).await?;
     start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go).await?;
     let files = ScanWork::open(temp, lock.clone())?;
     ctx.live_scratch = files.directory_identity;
@@ -1073,6 +1085,7 @@ async fn ready_targets(
     lock: &LockShare,
     publisher: &Publisher<'_>,
     allow_absent: bool,
+    probes: &mut Vec<String>,
 ) -> Result<PreparedTargets> {
     let destinations = catalog.destinations()?;
     let failures = Failures::default();
@@ -1086,7 +1099,13 @@ async fn ready_targets(
         &failures,
         allow_absent,
     )
-    .await?;
+    .await;
+    probes.extend(
+        targets
+            .iter()
+            .filter_map(|at| destination::probe_warning(&at.store)),
+    );
+    let newer = newer?;
     let admitted = active_target_ids(&targets, &failures);
     if admitted.is_empty() && newer {
         return Err(stopped(&targets, &unopened, &destinations, &failures));

@@ -4,11 +4,11 @@
 //! Parts are sent a few at a time, each from its range of the spool, and a
 //! part that fails is sent again with the same number and bytes. The
 //! completion is a state machine: a lost answer completes again; an upload
-//! that is gone (`NoSuchUpload`) or refused (412) means an object is at the
-//! name, which is compared; one that turns out not to be there spends the
-//! upload, and a fresh one is started (twice at most, within the completion's
-//! one budget); a 409 starts a fresh one too. An upload that is given up is
-//! aborted, best effort; what is left is swept at the next admission.
+//! that is gone (`NoSuchUpload`) or refused (412 or an R2 lock) calls for
+//! comparing the object at the name. If it is gone, start a fresh upload
+//! (twice at most, within the completion's one budget). A conditional
+//! conflict starts a fresh one too. An upload that is given up is aborted,
+//! best effort; what is left is swept at the next admission.
 
 use super::{
     PARTS_PER_UPLOAD, S3Store, body,
@@ -233,11 +233,11 @@ impl S3Store {
                         )
                         .into());
                 }
-                Err(err) => Kind::of(&err),
+                Err(err) => self.create_error(&err),
             };
             match kind {
                 Kind::NoSuchUpload => return self.compared(key, blob).await,
-                Kind::Precondition => {
+                Kind::Precondition | Kind::BucketLock => {
                     let compared = self.compared(key, blob).await;
                     self.abort(name, upload).await;
                     return compared;

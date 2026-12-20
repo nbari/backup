@@ -7,7 +7,7 @@ use crate::{
     engine::{
         run::{
             DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback, RunBackupRequest,
-            RunBackupResult, RunProgress, run, scan_worker_count,
+            RunBackupResult, RunProgress, run_with_probes, scan_worker_count,
         },
         wkey::{self, Keys},
     },
@@ -401,6 +401,17 @@ async fn prepare_run(
     Ok((lock, keys))
 }
 
+async fn run_reporting(request: RunBackupRequest, quiet: bool) -> Result<RunBackupResult> {
+    let mut probes = Vec::new();
+    let result = run_with_probes(request, &mut probes).await;
+    if !quiet {
+        for warning in probes {
+            eprintln!("Warning: {warning}");
+        }
+    }
+    result
+}
+
 /// Handle the run action.
 ///
 /// # Errors
@@ -442,7 +453,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         let progress = progress_renderer(globals.quiet)?;
         let progress_callback = progress.as_ref().map(RunProgressRenderer::callback);
 
-        let result = run(RunBackupRequest {
+        let request = RunBackupRequest {
             name,
             config_dir: globals.home,
             ignore_rules,
@@ -456,8 +467,8 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             naming_key: keys.naming_key,
             catalog_key: keys.catalog_key,
             lock,
-        })
-        .await?;
+        };
+        let result = run_reporting(request, globals.quiet).await?;
 
         if let Some(progress) = progress {
             progress.finish(&result);

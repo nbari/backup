@@ -164,11 +164,13 @@ impl BlobStore for S3Store {
     /// is known to answer its request.
     ///
     /// Neither is a right the routine keys need: a refused abort or probe
-    /// delete ends that part of the sweep without an error (the bucket's
-    /// lifecycle rule removes what is left), with a debug line. Any other
-    /// failure is the sweep's.
+    /// delete ends that part of the sweep without an error, with a debug
+    /// line. An R2 lock is per name: leave that item and try the rest.
     async fn sweep_exclusive(&self, _idle: std::time::Duration) -> Result<usize> {
-        let aborted = self.abort_stopped_uploads().await?;
+        let mut aborted = self.abort_stopped_uploads(self.root().as_str()).await?;
+        if self.prunes_r2() {
+            aborted += self.abort_stopped_uploads(&self.root().probes()).await?;
+        }
         Ok(aborted + self.delete_left_probes().await?)
     }
 
@@ -265,12 +267,12 @@ impl BlobStore for S3Store {
 impl S3Store {
     /// Abort the stopped uploads of this backup (see `sweep_exclusive`).
     /// Gives how many were.
-    async fn abort_stopped_uploads(&self) -> Result<usize> {
+    async fn abort_stopped_uploads(&self, prefix: &str) -> Result<usize> {
         let what = Listing("the uploads");
         let root = self.root();
         let page_size = self.inner.policy.page;
         let mut request = ListMultipartUploads::new(Some(page_size.to_string()));
-        request.prefix = Some(root.as_str().to_string());
+        request.prefix = Some(prefix.to_owned());
         let mut seen = HashSet::new();
         let mut listed = HashSet::new();
         let mut aborted = 0;
@@ -299,11 +301,15 @@ impl S3Store {
                         abort
                             .request_if_open(self.s3())
                             .await
-                            .map_err(|err| Kind::of_denial(&err))
+                            .map_err(|err| self.sweep_error(&err))
                     })
                     .await;
                 match done {
                     Ok(()) => aborted += 1,
+                    Err(err) if err.kind == Kind::BucketLock => {
+                        tracing::debug!(destination = %self.label(), key = %upload.key,
+                            "R2 bucket lock: stopped upload left in place");
+                    }
                     Err(err) if err.kind.refuses_keys() => {
                         tracing::debug!(
                             destination = %self.label(),
@@ -346,7 +352,7 @@ impl S3Store {
                     // not there is an error.
                     match request.request(self.s3()).await {
                         Ok(_) => Ok(()),
-                        Err(err) => match Kind::of_denial(&err) {
+                        Err(err) => match self.sweep_error(&err) {
                             Kind::NotFound => Ok(()),
                             kind => Err(kind),
                         },
@@ -355,6 +361,10 @@ impl S3Store {
                 .await;
             match done {
                 Ok(()) => deleted += 1,
+                Err(err) if err.kind == Kind::BucketLock => {
+                    tracing::debug!(destination = %self.label(), key = %name,
+                        "R2 bucket lock: probe left in place");
+                }
                 Err(err) if err.kind.refuses_keys() => {
                     tracing::debug!(
                         destination = %self.label(),
@@ -366,6 +376,14 @@ impl S3Store {
             }
         }
         Ok(deleted)
+    }
+
+    fn sweep_error(&self, err: &s3m_core::s3::Error) -> Kind {
+        if self.policy_error(err) {
+            Kind::BucketLock
+        } else {
+            Kind::of_denial(err)
+        }
     }
 
     async fn uploads_listing(
@@ -409,7 +427,10 @@ impl S3Store {
             if upload.key == name {
                 let abort = AbortMultipartUpload::new(&name, &upload.upload_id);
                 self.retrying(Op::Abort, key, || async {
-                    Ok(abort.request_if_open(self.s3()).await?)
+                    abort
+                        .request_if_open(self.s3())
+                        .await
+                        .map_err(|err| self.challenge_error(&name, &err))
                 })
                 .await?;
             }

@@ -36,6 +36,22 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use rand::Rng;
 
+/// One create-only probe per store, at enrollment or write admission.
+pub(super) fn probe_warning(store: &Store) -> Option<String> {
+    let Store::S3(s3) = store else { return None };
+    let name = s3.locked_probe()?;
+    Some(format!(
+        "{}: R2 bucket lock: probe {name} left in place; its upload may also remain",
+        s3.label()
+    ))
+}
+
+#[derive(Default)]
+pub(crate) struct Enrollment {
+    pub idents: Idents,
+    pub warnings: Vec<String>,
+}
+
 /// Enroll the local destinations `made`, each with the store that making its
 /// directories gave (held to the namespace that was made): write a marker
 /// with a new identity at each, or adopt the marker that is there. `active`
@@ -57,8 +73,8 @@ pub(crate) fn enroll(
     active: &[Kept],
     retention: &Retentions<'_>,
     on_failure: OnFailure,
-) -> Result<Idents> {
-    enroll_written(made, key, active, retention, on_failure).map(|(idents, _)| idents)
+) -> Result<Enrollment> {
+    enroll_written(made, key, active, retention, on_failure).map(|(enrolled, _)| enrolled)
 }
 
 /// Check, before anything is created, that each of the S3 destinations
@@ -136,9 +152,9 @@ pub(crate) fn enroll_written(
     active: &[Kept],
     retention: &Retentions<'_>,
     on_failure: OnFailure,
-) -> Result<(Idents, Written)> {
+) -> Result<(Enrollment, Written)> {
     if made.is_empty() {
-        return Ok((Idents::new(), Written(Vec::new())));
+        return Ok((Enrollment::default(), Written(Vec::new())));
     }
     on_a_thread(enroll_all(made, key, active, retention, on_failure))
 }
@@ -231,7 +247,7 @@ async fn enroll_all(
     active: &[Kept],
     retention: &Retentions<'_>,
     on_failure: OnFailure,
-) -> Result<(Idents, Written)> {
+) -> Result<(Enrollment, Written)> {
     // Every destination is settled with its bucket (its Object Lock, and the
     // explicit retention asked for) before any marker is written.
     let mut settled = Vec::with_capacity(made.len());
@@ -255,7 +271,7 @@ async fn enroll_all(
         .iter()
         .map(|kept| (kept.label.clone(), Some(kept.give_up.as_str()), kept.ident))
         .collect();
-    let mut idents = Idents::new();
+    let mut enrolled = Enrollment::default();
     let mut written: Vec<(String, Store)> = Vec::new();
     let mut failed = None;
     for (target, (store, existing)) in made {
@@ -266,6 +282,7 @@ async fn enroll_all(
                 break;
             }
         };
+        enrolled.warnings.extend(probe_warning(&store));
         if wrote {
             written.push((marker_location(&target, &store), store));
         }
@@ -284,10 +301,10 @@ async fn enroll_all(
             break;
         }
         known.push((target.clone(), None, ident));
-        idents.insert(target, ident);
+        enrolled.idents.insert(target, ident);
     }
     let Some(err) = failed else {
-        return Ok((idents, Written(written)));
+        return Ok((enrolled, Written(written)));
     };
     if on_failure == OnFailure::Keep {
         return Err(err);
@@ -1513,7 +1530,10 @@ mod tests {
             OnFailure::Keep,
         )?;
         set_destinations(&fx.cfg, "t", &[two, one, &three])?;
-        assert_eq!(fx.record(&three)?.ident, written.get(&target).copied());
+        assert_eq!(
+            fx.record(&three)?.ident,
+            written.idents.get(&target).copied()
+        );
 
         Ok(())
     }

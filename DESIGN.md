@@ -572,7 +572,8 @@ contract tests (`storage::contract`).
 - **Enrollment** (`new`, and `edit` for a destination that is added, a disk or
   S3) gives a destination its identity; at S3 it first proves that the
   provider refuses a second create, by PUT and by the completion of an upload
-  in parts (`prove_create_only`, on a probe `<root>.tmp/probe-<hex>`). The
+  in parts (`prove_create_only`, on a probe `<root>.tmp/probe-<hex>`,
+  with a sibling temporary prefix at R2 as described below). The
   identity is the marker `destination`, 16 random bytes
   tagged with the catalog key (so `edit` needs the key cache, or asks for the
   phrase, to add one). A marker that is there and is this backup's is
@@ -1150,7 +1151,13 @@ current format.
   are optional (without the abort grant they stay until the lifecycle rule
   aborts them), and a probe delete or abort refused by an access denial of
   the key (403 `AccessDenied`) ends that part of the admission sweep
-  without an error; keys that are not taken, an expired token, a clock too
+  without an error. At a direct R2 endpoint only, 409
+  `ObjectLockedByBucketPolicy` on a second probe PUT or completion proves
+  non-replacement, not on an initial probe write. On an archival PUT or
+  completion the same refusal calls for a comparison, like a 412: only
+  matching bytes confirm a create whose answer was lost. A lock on an abort or probe
+  delete leaves that item for a later admission, with a debug message.
+  Keys that are not taken, an expired token, a clock too
   far off or a missing bucket are the sweep's error as before. Its deletes
   are refused because of its policy: the same key on an unprotected bucket
   is refused them as well. Without a delete it writes no delete marker; a
@@ -1509,7 +1516,7 @@ current format.
   publication owed, a credit without evidence) stands, sealed or not. `--json` is a versioned object for monitoring
   (`schema: 1`). See [step 7](docs/design/step-7-status.md).
 - **Prune + retention (C, built):** under the writer lock, admit every
-  configured destination by marker and head. Before changing the catalog,
+  configured destination by marker and head. Before committing new retention,
   prove deletion at each destination with a synced canary journal and check
   the markers and tips again. A read-only preflight can finish an already
   clean invocation under that lock. Settle stopped writes, publications and
@@ -1553,6 +1560,28 @@ current format.
     s3m config with usable keys even with an override: prune compares both
     configurations before contacting a destination. The routine key needs
     get and list as well as write, but need not grant archival delete.
+  - **R2 bucket locks.** Classify the actual HTTPS account endpoint, not
+    its alias. The archive is `<prefix>/<namespace>/`; the probe and
+    canary use `<prefix>.tmp/<namespace>/` so a rule on `<prefix>/`
+    excludes them. Without a prefix these are `<namespace>/` and
+    `<namespace>.tmp/`. The canary's absence listing uses its own prefix.
+    Reject a stopped journal for the other layout rather than claiming
+    absence at a different key. A lock on a canary keeps the journal,
+    prevents new retention and excludes that site from dispatch. Other
+    sites can settle writes and clean up heads and catalog objects, but
+    cross-site pack proofs still require every site.
+    A single-key 409 `ObjectLockedByBucketPolicy` or that per-key error
+    in a 200 leaves the archival intent unconfirmed. Only acknowledged
+    siblings absent from the checked listing can settle after the fence.
+    Reauthenticate each pending, lock-refused old head after dispatch.
+    Pin its manifest and pieces from checked local state for that manifest
+    or open the remote manifest with a recipient key. Only then admit the
+    head to the sweep inventory. An inconclusive closure withholds the
+    sweep. These pins add no credit to the retained pair or pack proof.
+    Count locks once across barrier passes and reprove on the next prune.
+    Report the count and
+    an example name. Archival locks alone defer deletion successfully,
+    like age. A locked canary, denial or failed proof still exits 1.
   - **Disk exception.** An ordinary writable disk grants deletion through
     OS file permissions. Separating routine and prune access there takes
     an OS policy that makes routine access append-only and gives prune

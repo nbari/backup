@@ -332,12 +332,18 @@ pub(crate) fn derive_keys(
     catalog: &crate::db::sqlite::SqliteCatalog,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<Identity> {
+    Ok(derive_backup_keys(name, catalog, ask)?.identity)
+}
+
+pub(crate) fn derive_backup_keys(
+    name: &str,
+    catalog: &crate::db::sqlite::SqliteCatalog,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<crate::utils::crypto::BackupKeys> {
     let phrase = ask()?;
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
         .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
-    Ok(crate::engine::recipients::unlock(catalog, &mnemonic, name)?
-        .keys
-        .identity)
+    Ok(crate::engine::recipients::unlock(catalog, &mnemonic, name)?.keys)
 }
 
 /// The keys in the cache of a test backup, checked against the public key of

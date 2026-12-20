@@ -509,6 +509,32 @@ fn escape(text: &str) -> String {
 }
 
 impl State {
+    /// R2 answers captured 2026-12-20, with the requested keys substituted.
+    /// A locked overwrite is refused before the precondition is evaluated.
+    pub fn r2_rule(&mut self, request: &Request, locked: impl Fn(&str) -> bool) -> Option<Answer> {
+        if request.query.contains_key("delete") {
+            return Some(self.delete_objects(request, locked).into());
+        }
+        let overwrite = match request.method.as_str() {
+            "PUT" => !request.query.contains_key("partNumber"),
+            "POST" => request.query.contains_key("uploadId"),
+            "DELETE" => true,
+            _ => false,
+        };
+        if !overwrite || !self.objects.contains_key(&request.key) {
+            return None;
+        }
+        if locked(&request.key) {
+            return Some(Reply::new(409).body(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>ObjectLockedByBucketPolicy</Code><Message>The object is locked by the bucket policy.</Message></Error>"#,
+            ).into());
+        }
+        // Completion refused with 412 still leaves an upload to abort.
+        request.headers.contains_key("if-none-match").then(|| Reply::new(412).body(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold.</Message></Error>"#,
+        ).into())
+    }
+
     /// The bucket's own answer to `request`.
     pub fn answer(&mut self, request: &Request) -> Reply {
         let q = &request.query;
@@ -534,7 +560,7 @@ impl State {
                 Some(xml) => Reply::new(200).body(xml.clone()),
                 None => Reply::error(404, "ObjectLockConfigurationNotFoundError"),
             },
-            ("POST", true) if q.contains_key("delete") => self.delete_objects(request),
+            ("POST", true) if q.contains_key("delete") => self.delete_objects(request, |_| false),
             ("GET", true) => self.page(request),
             ("HEAD", false) => match self.objects.get(&request.key) {
                 Some(bytes) => Reply::new(200)
@@ -562,12 +588,15 @@ impl State {
         }
     }
 
-    fn delete_objects(&mut self, request: &Request) -> Reply {
+    fn delete_objects(&mut self, request: &Request, locked: impl Fn(&str) -> bool) -> Reply {
         let Ok(body) = std::str::from_utf8(&request.body) else {
             return Reply::error(400, "InvalidRequest");
         };
         let mut reader = quick_xml::Reader::from_str(body);
-        let mut xml = String::from("<DeleteResult>");
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+        );
+        let mut errors = String::new();
         loop {
             match reader.read_event() {
                 Ok(quick_xml::events::Event::Start(start)) if start.name().as_ref() == "Key" => {
@@ -577,6 +606,15 @@ impl State {
                     let Ok(key) = quick_xml::escape::unescape(&key) else {
                         return Reply::error(400, "InvalidRequest");
                     };
+                    if locked(&key) {
+                        let _ = write!(
+                            errors,
+                            "<Error><Key>{}</Key><Code>ObjectLockedByBucketPolicy</Code>\
+                            <Message>The object is locked by the bucket policy.</Message></Error>",
+                            escape(&key)
+                        );
+                        continue;
+                    }
                     self.objects.remove(key.as_ref());
                     let _ = write!(xml, "<Deleted><Key>{}</Key></Deleted>", escape(&key));
                 }
@@ -585,6 +623,7 @@ impl State {
                 Ok(_) => {}
             }
         }
+        xml.push_str(&errors);
         xml.push_str("</DeleteResult>");
         Reply::new(200).body(xml)
     }

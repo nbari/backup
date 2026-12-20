@@ -30,26 +30,75 @@ async fn another_barrier_pass_does_not_retry_a_locked_head() -> Result<()> {
     });
 
     let (result, summary) = fx.prune(None, 0).await?;
+    result?;
     let cleaned = summary
         .destinations
         .iter()
         .find(|at| at.label == disk.label())
         .context("disk report")?;
+    let remote = summary
+        .destinations
+        .iter()
+        .find(|at| at.label == fx.target)
+        .context("R2 report")?;
+    assert_eq!(remote.heads, 0, "{summary:?}");
     // The disk can only remove its two old heads on the second pass.
     assert_eq!(
-        (
-            result.is_err(),
-            cleaned.heads,
-            requests.load(Ordering::Relaxed)
-        ),
-        (true, 2, 1),
+        (cleaned.heads, requests.load(Ordering::Relaxed)),
+        (2, 1),
+        "{summary:?}"
+    );
+    let ident = catalog
+        .destinations()?
+        .into_iter()
+        .find(|at| at.target == fx.target)
+        .and_then(|at| at.ident)
+        .context("R2 marker")?;
+    let pending = catalog.delete_intents_name_page(ident, None, 2)?;
+    let [head] = pending.as_slice() else {
+        anyhow::bail!("expected the locked head to remain pending: {pending:?}");
+    };
+    let name = format!("{}/{}/{}", fx.prefix, fx.namespace, head.name);
+    assert!(matches!(head.key, ObjectKey::Head(_)) && !head.confirmed);
+    assert!(objects(cloud(), &name).contains_key(&name));
+    Ok(())
+}
+
+#[tokio::test]
+async fn locked_heads_do_not_hide_a_pack_delete_denial() -> Result<()> {
+    let _guard = BUCKET.lock().await;
+    let fx = history(&["cloud"]).await?;
+    answers(|request, _| {
+        let name = deleted_name(request)?;
+        if name.contains("/heads/") {
+            return Some(locked(name));
+        }
+        name.contains("/packs/")
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let (result, summary) = fx.prune(None, 2).await?;
+    let remote = summary
+        .destinations
+        .iter()
+        .find(|at| at.label == fx.target)
+        .context("R2")?;
+    assert!(
+        result.is_err()
+            && remote
+                .reasons
+                .iter()
+                .any(|why| why.contains("destination key"))
+            && remote
+                .locked
+                .as_ref()
+                .is_some_and(|why| why.contains("still locked")),
         "{summary:?}"
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn a_lock_on_the_first_page_stops_dispatch_and_settlement() -> Result<()> {
+async fn a_lock_on_the_first_page_does_not_stop_later_pages() -> Result<()> {
     let _guard = BUCKET.lock().await;
     answers(|_, _| None);
     let fx = Fixture::with_hosts(&["cloud"])?;
@@ -76,35 +125,29 @@ async fn a_lock_on_the_first_page_stops_dispatch_and_settlement() -> Result<()> 
         catalog.record_delete_intents(dest.id, ident, page, 1, 0)?;
     }
     let first = store.object_name(pieces.first().context("first piece")?);
-    answers(move |request, _| {
-        let name = deleted_name(request)?;
-        (name == first).then(|| locked(name))
-    });
+    let refused = first.clone();
+    answers(move |request, state| state.r2_rule(request, |key| key == refused));
     cloud().state().log.clear();
-    let error = crate::engine::prune::delete::resume_family(
+    crate::engine::prune::delete::resume_family(
         &catalog,
         &dest,
         &store,
         &cache.catalog_key,
         "piece",
     )
-    .await
-    .err()
-    .context("locked page passed")?;
+    .await?;
     let posts = cloud()
         .state()
         .log
         .iter()
         .filter(|line| line.ends_with("?delete"))
         .count();
-    assert_eq!(
-        (
-            posts,
-            catalog.pending_sweep_deletes(ident, "piece")?,
-            format!("{error:#}").contains("R2 bucket lock")
-        ),
-        (1, 2005, true),
-        "{error:#}"
+    let pending = catalog.delete_intents_name_page(ident, None, 2)?;
+    assert!(
+        matches!(pending.as_slice(), [row] if !row.confirmed
+        && row.reason.as_ref().is_some_and(|why| why.contains(&first))
+        && posts == 3),
+        "{pending:?}, {posts} posts"
     );
     Ok(())
 }

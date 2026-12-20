@@ -82,7 +82,7 @@ impl Published {
 /// Returns an error if the catalog cannot be read or written.
 pub(crate) async fn resume(publisher: &Publisher<'_>, outlets: &[Outlet<'_>]) -> Result<Troubles> {
     let troubles = paged::resume(publisher, outlets).await?;
-    publisher.settle(None).await?;
+    publisher.settle(None, outlets).await?;
     Ok(troubles)
 }
 
@@ -109,7 +109,18 @@ impl Publisher<'_> {
             .await
     }
 
-    async fn settle(&self, directory: Option<&PublicationDir>) -> Result<()> {
+    async fn settle(
+        &self,
+        directory: Option<&PublicationDir>,
+        outlets: &[Outlet<'_>],
+    ) -> Result<()> {
+        // Only an opened store can distinguish R2 from other S3 targets.
+        let ordinary: Vec<_> = outlets
+            .iter()
+            .filter_map(|at| {
+                matches!(at.store, Store::S3(s3) if !s3.prunes_r2()).then_some(at.dest_id)
+            })
+            .collect();
         let directory = match directory {
             Some(directory) => Some(directory.clone()),
             None => PublicationDir::open(self.config_dir, self.name, false).unwrap_or_else(|err| {
@@ -121,7 +132,7 @@ impl Publisher<'_> {
             .call(move |catalog| {
                 catalog.settle_publications()?;
                 if let Some(directory) = directory {
-                    sweep(&directory, catalog);
+                    sweep(&directory, catalog, &ordinary);
                 }
                 Ok(())
             })
@@ -208,7 +219,7 @@ fn open_kept_file(path: &Path) -> io::Result<Option<(fs::File, u64)>> {
 pub(super) fn cleanup_after_edit(config: &Path, name: &str, recorder: &Recorder) -> Result<()> {
     match PublicationDir::open(config, name, false) {
         Ok(Some(directory)) => recorder.call_inline(|catalog| {
-            sweep(&directory, catalog);
+            sweep(&directory, catalog, &[]);
             Ok(())
         }),
         Ok(None) => Ok(()),
@@ -219,14 +230,16 @@ pub(super) fn cleanup_after_edit(config: &Path, name: &str, recorder: &Recorder)
     }
 }
 
-fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) {
-    if let Err(err) = state::sweep(directory, catalog) {
+fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog, ordinary: &[i64]) {
+    if let Err(err) = state::sweep(directory, catalog, ordinary) {
         warn!(
             "Cannot clean up publication files in {}: {err:#}",
             escaped_path(&directory.path)
         );
     }
 }
+
+pub(super) use state::release_old_states;
 
 /// The publication directory of the backup `name` in `config_dir`.
 pub(crate) fn publication_dir(config_dir: &Path, name: &str) -> PathBuf {

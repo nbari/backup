@@ -380,7 +380,7 @@ An S3 destination (`storage::s3`, on s3m-core) is a target
 looked up in s3m's `config.yml` (`open::config_file`; in tests the loopback
 bucket `mock::shared`). It is enrolled like a disk, after
 `prove_create_only` (the provider refuses a second create, by PUT and by
-completion; the probe is `<root>.tmp/probe-<hex>`, swept at admission with
+completion; the probe is `<root>.tmp/probe-<hex>` except at R2 below, swept at admission with
 the uploads of stopped writes; the routine keys need no delete: an abort
 or probe delete refused by an access denial of the keys (403 `AccessDenied`,
 `error::Kind::of_denial`) ends that part of the sweep without an error, with
@@ -742,17 +742,27 @@ never set, MFA Delete absent and Object Lock off allow key-only deletion.
 versioned prune is not supported yet. Prune rechecks the recorded retention
 and bucket settings before each bucket's canary and again after the marker
 and tip fence, before opening the catalog to write.
-Before changing the catalog, prune proves deletion with a journaled canary at
+Before committing new retention, prune proves deletion with a journaled canary at
 every destination, including the S3 Object Lock and version checks, and
 rechecks the markers and tips. A read-only check can finish a prune that has
 no committed work, retention changes, or aged unpinned catalog objects
 without sending a create or delete.
 
-For live prune alone, `S3Store::for_prune` tells a direct Cloudflare R2
+`S3Store::new` tells a direct Cloudflare R2
 account endpoint once, from the URL s3m sends to, never the host alias
 (`storage::s3::r2::Mode`: https, standard port, the 32 hex digits of the
 account followed by `.r2.cloudflarestorage.com`, only the bucket in the
-path). Before a clean return as before a canary, `check_prune_bucket`
+path). At R2 alone, probes and the canary go under `<prefix>.tmp/<namespace>/`
+(`<namespace>.tmp/` without a prefix), outside a rule on `<prefix>/`.
+The `Place` checks in `new` and `edit` reserve the temporary prefix too.
+`prove_create_only` accepts 409 `ObjectLockedByBucketPolicy` on the
+second PUT and completion, never the first probe create. On an archival
+PUT or completion, compare the object on that refusal as on a 412: a
+lost answer can leave the right bytes under a lock. Enrollment and write
+admission report a locked probe as a warning unless `-q` is set.
+The sweep lists uploads in both places and leaves a locked
+upload or probe with a debug line, without failing or counting it.
+Before a clean return as before a canary, `check_prune_bucket`
 requires 403 `AccessDenied` in checked XML to both the Object Lock and
 versioning reads there, never `Lock::Off`. No recorded retention passes.
 At R2 `x-amz-version-id` identifies an upload on a PUT, completion or
@@ -760,12 +770,16 @@ read, including XML reads. A delete marker or a version signal on a
 delete is still refused. On other stores the canary PUT refuses a version
 ID. R2 deletes are final by contract: only there is the canary history
 listing omitted, never the checked listing for current absence. A clean return says
-deletion was not tested. R2 bucket rules are not read. A 409
-`ObjectLockedByBucketPolicy` on a create, challenge or delete, or that code for a
-key in a 200 delete result, keeps the canary journal or stops dispatch
-before settlement, with the destination label and object name. Each pin
-shares the first lock hit so a second barrier pass cannot retry it. The
-next invocation proves the pending work again.
+deletion was not tested. R2 bucket rules are not read. A locked canary
+keeps its journal (tags 11–13 instead of 8–10 for the old packs location;
+refuse a mismatch, no migration), blocks a new policy and dependent pack
+work, but allows independent cleanup elsewhere. A single-key lock refusal
+or that code per key in a 200 delete result leaves that archival intent
+pending, never confirmed. Continue dispatch and confirm only acknowledged,
+absent siblings after the fence. A locked older head pins its whole catalog
+closure, not packs. Pins share locked keys for
+one invocation: do not resend them on another barrier pass. Report the
+destination, a name and the count; the next prune proves and retries them.
 
 Prune reconciles pack writes and resumes pending publications, then settles
 earlier retirements and delete intents. With a positive rule it marks the
@@ -823,7 +837,9 @@ work, the number of known orphan packs to look for, and the pins in available
 local closure evidence. It opens no destination
 and takes no writer lock. Live prune reports expired versions, deleted packs
 and bytes, heads removed, catalog objects swept, and why work remains. Age
-alone is a successful deferral. Unsettled work that needs attention returns
+and R2 locks on archival deletes are successful deferrals. Report the
+locked count and an example even on success. A locked canary, a denied
+delete or a failed proof still fails. Unsettled work that needs attention returns
 status 1, and a busy lock returns 75.
 
 Each marker retains the local checked state of its two latest acknowledged
@@ -839,11 +855,18 @@ up, leaves no closure retained at the marker valid, and makes the next
 publication a fresh one that inherits nothing; credit stays until
 `verify --repair` withdraws it. An uncertain read leaves the attempt pending. Floors and exact head evidence remain on record.
 
-The catalog sweep follows completed older-head removal. It checks
-that every head left at a marker belongs to a retained or pending closure,
-including names that typed inventory cannot classify. It pins manifests and
+The catalog sweep follows older-head dispatch. It checks
+that every head left at a marker belongs to a retained, pending or pinned
+locked closure, including names that typed inventory cannot classify.
+It pins manifests and
 pieces from the checked local state of both retained heads, pending attempts
-and their exact reuse bases in indexed scratch. Pins use family and hash,
+and their exact reuse bases in indexed scratch. At R2, `sweep::locked`
+pages pending head intents, checks the current lock refusals and authenticates
+each head again before pinning its manifest and pieces. Publication cleanup
+keeps older R2 states until the sweep accounts for every head. Without checked
+state for the exact manifest, open it with a recipient's phrase, not the key
+cache. An unresolved closure withholds the sweep and fails prune. A lock alone
+does neither. Pins use family and hash,
 regardless of a listing's length. A timestamped S3 inventory or no-follow
 disk inventory supplies age; objects younger than `STAGING_IDLE` remain for
 retry. An old object outside every pin gets a synced delete intent before

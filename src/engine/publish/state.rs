@@ -278,7 +278,19 @@ pub(super) fn head_name(dest: i64, generation: u64) -> String {
     format!("{generation}.{dest}.head")
 }
 
-pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Result<()> {
+pub(super) fn sweep(
+    directory: &PublicationDir,
+    catalog: &SqliteCatalog,
+    ordinary: &[i64],
+) -> Result<()> {
+    // R2 can refuse an old head delete. Keep its map until prune knows
+    // which heads survived. An edit or a skipped store cannot rule R2 out.
+    let extra: HashSet<_> = catalog
+        .destinations()?
+        .into_iter()
+        .filter(|at| at.kind == crate::storage::DestinationKind::S3 && !ordinary.contains(&at.id))
+        .map(|at| at.id)
+        .collect();
     let mut kept = HashSet::new();
     let mut attempts = HashSet::new();
     for (dest, generation, pending) in catalog.kept_paged_publications()? {
@@ -295,7 +307,9 @@ pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Resu
         let name = entry.file_name();
         if name.to_str().is_some_and(|name| {
             is_copying(name)
-                || is_per_destination(name) && !kept.contains(name)
+                || is_per_destination(name)
+                    && !kept.contains(name)
+                    && !state_owner(name).is_some_and(|(dest, _)| extra.contains(&dest))
                 || piece_owner(name).is_some_and(|(generation, owner)| {
                     owner.is_none_or(|dest| !attempts.contains(&(generation, dest)))
                 })
@@ -304,6 +318,40 @@ pub(super) fn sweep(directory: &PublicationDir, catalog: &SqliteCatalog) -> Resu
                 Ok(()) => removed = true,
                 Err(err) => tracing::warn!("{err:#}"),
             }
+        }
+    }
+    if removed {
+        sync_directory(&directory.path)?;
+    }
+    Ok(())
+}
+
+fn state_owner(name: &str) -> Option<(i64, u64)> {
+    let (generation, dest) = name.strip_suffix(".state")?.split_once('.')?;
+    let dest = dest.parse().ok()?;
+    let generation = Generation::from_name(generation).ok()?.get();
+    (state_name(dest, generation) == name).then_some((dest, generation))
+}
+
+/// After a complete head inventory, only the checked heads need local
+/// evidence. Never touch another destination's files.
+pub(in crate::engine) fn release_old_states(
+    at: (&Path, &str),
+    dest: i64,
+    keep: impl Fn(u64) -> Result<bool>,
+) -> Result<()> {
+    let Some(directory) = PublicationDir::open(at.0, at.1, false)? else {
+        return Ok(());
+    };
+    let mut removed = false;
+    for entry in fs::read_dir(&directory.path)? {
+        let entry = entry?;
+        if let Some((owner, generation)) = entry.file_name().to_str().and_then(state_owner)
+            && owner == dest
+            && !keep(generation)?
+        {
+            remove_file(&entry.path())?;
+            removed = true;
         }
     }
     if removed {

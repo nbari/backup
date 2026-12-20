@@ -3,8 +3,8 @@
 //! completion of an upload in parts. Every write backup makes at an S3
 //! destination that must not replace what is there rests on that refusal: a
 //! provider that ignores the condition would write over a head, a catalog or
-//! the marker. The probe is an object of its own under the backup's prefix
-//! (`.tmp/probe-…`), deleted when the proof is done; one that could not be
+//! the marker. The probe is an object of its own in temporary storage,
+//! deleted when the proof is done; one that could not be
 //! deleted is swept when the destination is admitted.
 
 use super::{
@@ -50,12 +50,18 @@ impl S3Store {
                 match delete.request(self.s3()).await {
                     Ok(_) => Ok(()),
                     Err(err) if err.status() == Some(404) => Ok(()),
+                    Err(err) if self.policy_error(&err) => Err(Kind::BucketLock),
                     Err(err) => Err(Kind::of(&err)),
                 }
             })
             .await;
         if let Err(err) = deleted {
             tracing::debug!(destination = %self.label(), "the probe was not deleted: {err:#}");
+            if err.kind == Kind::BucketLock
+                && let r2::Mode::R2(locks) = &self.prune
+            {
+                locks.probe.get_or_init(|| name);
+            }
         }
         proved
     }
@@ -110,8 +116,8 @@ impl S3Store {
         *uncertain |= completion_uncertain;
         let abort = AbortMultipartUpload::new(&name, &started.upload_id);
         abort.request_if_open(self.s3()).await.map_err(|err| {
-            *uncertain = true;
-            self.error(Op::Abort, key, Kind::of(&err))
+            *uncertain |= !self.policy_error(&err);
+            self.error(Op::Abort, key, self.challenge_error(&name, &err))
         })?;
         completed
     }
@@ -154,8 +160,9 @@ impl S3Store {
     async fn prove_put(&self, name: &str, blob: &Spooled, uncertain: &mut bool) -> Result<()> {
         match self.put_if_none(name, blob, uncertain).await {
             Err(Kind::Precondition) => Ok(()),
+            Err(Kind::BucketLock) if self.root().is_probe(name) => Ok(()),
             Ok(_) => bail!(refused_nothing("a PUT")),
-            Err(Kind::BucketLock) => bail!(self.record_lock(name)),
+            Err(Kind::BucketLock) => bail!(self.locked_canary(name)),
             Err(kind) => bail!(self.error(Op::Create, WHAT, kind)),
         }
     }
@@ -191,6 +198,7 @@ impl S3Store {
             completion.request(self.s3()).await.map(|_| ())
         };
         match completed {
+            Err(err) if self.policy_error(&err) && self.root().is_probe(name) => (Ok(()), false),
             Err(err) if Kind::of(&err) == Kind::Precondition && !create_may_arrive(&err) => {
                 (Ok(()), false)
             }

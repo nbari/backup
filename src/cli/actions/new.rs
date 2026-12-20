@@ -1,6 +1,6 @@
 use crate::{
     cli::{actions::Action, globals::GlobalArgs},
-    engine::create::{CreateBackupRequest, create, exposed_catalog},
+    engine::create::{CreateBackupRequest, create_with_probes, exposed_catalog},
 };
 use anyhow::{Result, anyhow};
 use std::io::Write;
@@ -16,7 +16,17 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     };
     // Standard output is taken only once the backup is made: a destination
     // is enrolled on a thread of its own, which may log there meanwhile.
-    handle_to(action, || std::io::stdout().lock())?;
+    handle_to(
+        action,
+        || std::io::stdout().lock(),
+        |warnings| {
+            if !globals.quiet {
+                for warning in warnings {
+                    eprintln!("Warning: {warning}");
+                }
+            }
+        },
+    )?;
     if !globals.quiet
         && let Some((name, config)) = made
         && let Some(exposed) = exposed_catalog(&config, &name)
@@ -28,7 +38,11 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
 /// [`handle`], which gives the recovery phrase to what `out` gives once the
 /// backup is made.
-fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
+fn handle_to<W: Write>(
+    action: Action,
+    out: impl FnOnce() -> W,
+    probes: impl FnOnce(&[String]),
+) -> Result<()> {
     if let Action::New {
         name,
         config,
@@ -38,14 +52,17 @@ fn handle_to<W: Write>(action: Action, out: impl FnOnce() -> W) -> Result<()> {
         retention,
     } = action
     {
-        let created = create(CreateBackupRequest {
-            name,
-            config_dir: config,
-            directories: directory.unwrap_or_default(),
-            files: file.unwrap_or_default(),
-            destinations: destination,
-            retention,
-        })?;
+        let created = create_with_probes(
+            CreateBackupRequest {
+                name,
+                config_dir: config,
+                directories: directory.unwrap_or_default(),
+                files: file.unwrap_or_default(),
+                destinations: destination,
+                retention,
+            },
+            probes,
+        )?;
 
         // The backup is finished only once the phrase was given: without it,
         // nothing stored under its keys could ever be recovered.
@@ -143,7 +160,7 @@ mod tests {
             file,
             destination: vec![disk.to_string_lossy().into_owned()],
         };
-        assert!(handle_to(action, || Broken).is_err());
+        assert!(handle_to(action, || Broken, |_| {}).is_err());
         let markers: Vec<std::path::PathBuf> = std::fs::read_dir(&disk)?
             .map(|entry| Ok(entry?.path().join("destination")))
             .collect::<Result<_>>()?;
@@ -170,14 +187,14 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().to_path_buf();
 
-        let Err(err) = handle_to(new(&cfg), || Broken) else {
+        let Err(err) = handle_to(new(&cfg), || Broken, |_| {}) else {
             return Err(anyhow!("finished without giving the phrase"));
         };
         assert!(err.to_string().contains("was not finished"), "{err:#}");
         assert!(!cfg.join("t.db").exists());
 
         let mut out = Vec::new();
-        handle_to(new(&cfg), || &mut out)?;
+        handle_to(new(&cfg), || &mut out, |_| {})?;
         assert!(String::from_utf8(out)?.contains("Your recovery phrase is"));
         SqliteCatalog::open(&cfg.join("t.db"))?;
 

@@ -683,6 +683,7 @@ async fn prune_disk_stopped_canary_keeps_nonregular_obstruction_and_refuses() ->
     Canary {
         hash: digest.hash,
         state: State::Disk(0),
+        r2: false,
         modified: SystemTime::now(),
     }
     .save(&journal, &dir, true)?;
@@ -1446,6 +1447,10 @@ impl Fixture {
     }
 
     async fn recover_kept(&self, target: &str, slot: &str) -> Result<()> {
+        self.recover_since(target, slot, 2).await
+    }
+
+    async fn recover_since(&self, target: &str, slot: &str, first: i64) -> Result<()> {
         use crate::engine::{
             recover::Recovery,
             restore::{RestoreOptions, restore, select},
@@ -1475,6 +1480,10 @@ impl Fixture {
         }
         let mnemonic = bip39::Mnemonic::parse(&self.phrase)?;
         for (version, expected) in [(2, b"second".as_slice()), (3, b"third")] {
+            if version < first {
+                assert!(select(&config, "t", None, Some(version)).is_err());
+                continue;
+            }
             let into = self.root.path().join(format!("{slot}-restore-{version}"));
             fs::create_dir(&into)?;
             let selection = select(&config, "t", None, Some(version))?.context("kept version")?;

@@ -1,6 +1,6 @@
 use crate::{
     cli::{
-        actions::{Action, lock_backup, migrate_backup, run::ask_phrase},
+        actions::{Action, lock_backup, migrate_backup},
         globals::GlobalArgs,
     },
     db::sqlite::PruneRecord,
@@ -53,7 +53,17 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         let result = prune::run(
             &request,
             Arc::new(lock),
-            ask_phrase(&globals.home, &name),
+            || {
+                rpassword::prompt_password(format!(
+                    "Enter the recovery mnemonic for \"{name}\" to unlock: "
+                ))
+                .map(zeroize::Zeroizing::new)
+                .map_err(|err| {
+                    anyhow!(
+                        "Cannot ask for the recovery mnemonic ({err}); run prune from a terminal."
+                    )
+                })
+            },
             |event| {
                 if globals.quiet {
                     // The summary is hidden, but the error printed on stderr
@@ -63,7 +73,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                             failures.push(format!("Retention pending ({reason})"));
                         }
                         for at in &summary.destinations {
-                            for reason in &at.reasons {
+                            for reason in at.reasons.iter().chain(&at.locked) {
                                 failures.push(format!("{}: {reason}", at.label));
                             }
                         }
@@ -123,6 +133,13 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
                     "  Retained {} witness head(s), {} other head(s), and {} pinned catalog object(s).",
                     at.witnesses, at.foreign_heads, at.pinned
                 )?;
+                if at.locked_heads > 0 {
+                    writeln!(
+                        output,
+                        "  Pinned the catalogs of {} locked head(s).",
+                        at.locked_heads
+                    )?;
+                }
                 if at.young > 0 {
                     writeln!(
                         output,
@@ -136,6 +153,9 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
                         "  Kept {} retiring pack(s) and deferred {}.",
                         at.kept_packs, at.deferred_packs
                     )?;
+                }
+                if let Some(reason) = &at.locked {
+                    writeln!(output, "  Deferred ({reason})")?;
                 }
                 for reason in &at.reasons {
                     writeln!(output, "  Pending ({reason})")?;

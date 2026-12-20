@@ -1457,6 +1457,32 @@ impl SqliteCatalog {
         Ok(found)
     }
 
+    /// An old head is not credit. Its state can still protect the objects of
+    /// the exact manifest named by the authenticated head.
+    pub(crate) fn state_for_manifest(
+        &self,
+        dest: i64,
+        generation: u64,
+        manifest: BlobDigest,
+    ) -> Result<Option<[u8; 32]>> {
+        self.pool
+            .get()?
+            .query_row(
+                "SELECT state_digest FROM PublicationHeads WHERE dest_id = ?1 AND gen = ?2
+             AND manifest_digest = ?3 AND manifest_len = ?4 AND state_digest IS NOT NULL",
+                params![
+                    dest,
+                    i64::try_from(generation)?,
+                    manifest.hash.as_slice(),
+                    i64::try_from(manifest.len)?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map(digest_of)
+            .transpose()
+    }
+
     /// Page pending closures and the exact checked base named by each attempt.
     pub(crate) fn pending_sweep_closures(
         &self,

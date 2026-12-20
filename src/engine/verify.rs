@@ -107,6 +107,8 @@ pub struct VerifyReport {
     pub troubles: Sample,
     /// Scratch directories left in place and any trouble listing them.
     pub scratch_warnings: Vec<String>,
+    /// Temporary probes left by repair at locked destinations.
+    pub probe_warnings: Vec<String>,
     /// The newest head at each destination against what the catalog knows of
     /// it (a check), or the generation on record once a repair is done.
     pub heads: Vec<HeadReport>,
@@ -233,6 +235,7 @@ impl VerifyReport {
             republish_requested: Vec::new(),
             troubles: Sample::default(),
             scratch_warnings: Vec::new(),
+            probe_warnings: Vec::new(),
             heads: Vec::new(),
         }
     }
@@ -1137,6 +1140,11 @@ async fn ready_stores(
     report: &mut VerifyReport,
 ) -> Result<(Troubles, Troubles)> {
     report.scratch_warnings = work_scratch::existing_warnings(publisher.scratch.directory());
+    report.probe_warnings.extend(
+        stores
+            .iter()
+            .filter_map(|at| destination::probe_warning(&at.store)),
+    );
     let reconciled = reconcile_stores(
         publisher.recorder,
         stores,

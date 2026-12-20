@@ -1,54 +1,68 @@
-//! The names of a backup's objects in a bucket: everything under
+//! The names of a backup's objects in a bucket: archival objects under
 //! `<prefix>/<namespace>/`, with packs named by BLAKE3 (`packs/<ab>/<hash>`),
 //! catalog pieces and manifests by BLAKE3 in their own sharded directories,
-//! heads by generation,
-//! the marker, and the probes of an enrollment (`.tmp/probe-<128 bits in
-//! hex>`). Only these names are made, and only these are read back from a
-//! listing.
+//! heads by generation and the marker. Temporary probes have a sibling
+//! prefix at R2 and live under the namespace elsewhere.
 
-use crate::storage::{
-    CatalogObjects, Generation, Namespace, ObjectKey, PACK_DIR, digest_from_name,
-};
-use anyhow::{Result, anyhow};
+use crate::storage::{CatalogObjects, Generation, Namespace, ObjectKey, PACK_DIR};
+use anyhow::Result;
 
 const HEADS: &str = "heads/";
 const MARKER: &str = "destination";
-const PROBES: &str = ".tmp/probe-";
 
 /// Where a backup's objects are in a bucket.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Root(String);
+pub struct Root {
+    archive: String,
+    sibling: Option<String>,
+}
 
 impl Root {
     /// The objects of the backup of `namespace` under `prefix` (none: the
     /// top of the bucket). The prefix is a checked one (`S3Target`).
     #[must_use]
     pub fn new(prefix: Option<&str>, namespace: &Namespace) -> Self {
-        Self(match prefix {
+        let root = match prefix {
             Some(prefix) => format!("{prefix}/{namespace}/"),
             None => format!("{namespace}/"),
-        })
+        };
+        Self {
+            archive: root,
+            sibling: None,
+        }
     }
 
-    /// The prefix that every name of the backup has.
+    /// A rule on `prefix/` must not retain temporary writes. Keep probes
+    /// of different backups separate even when they use the same prefix.
+    pub(crate) fn r2(prefix: Option<&str>, namespace: &Namespace) -> Self {
+        let mut root = Self::new(prefix, namespace);
+        root.sibling = Some(match prefix {
+            Some(prefix) => format!("{prefix}.tmp/{namespace}/"),
+            None => format!("{namespace}.tmp/"),
+        });
+        root
+    }
+
+    /// The prefix of the backup's archival objects.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.archive
     }
 
     /// The object name of `key`.
     #[must_use]
     pub fn name(&self, key: &ObjectKey) -> String {
-        let root = &self.0;
+        let root = &self.archive;
         let sharded = |dir: &str, name: String| {
             let shard = name.get(..2).unwrap_or_default();
             format!("{root}{dir}/{shard}/{name}")
         };
         match key {
             ObjectKey::Pack(hash, _) => sharded(PACK_DIR, hash.to_hex()),
-            ObjectKey::PruneCanary(digest) => {
-                format!("{}.canary", sharded(PACK_DIR, hex::encode(digest.hash)))
-            }
+            ObjectKey::PruneCanary(digest) => match &self.sibling {
+                Some(prefix) => format!("{prefix}{}.canary", hex::encode(digest.hash)),
+                None => format!("{}.canary", sharded(PACK_DIR, hex::encode(digest.hash))),
+            },
             ObjectKey::CatalogPiece(digest) => {
                 sharded(CatalogObjects::Pieces.directory(), hex::encode(digest.hash))
             }
@@ -67,7 +81,7 @@ impl Root {
     }
 
     pub(super) fn sharded_prefix(&self, dir: &str) -> String {
-        format!("{}{dir}/", self.0)
+        format!("{}{dir}/", self.archive)
     }
 
     /// The digest spelled by a name under its own shard and prefix.
@@ -77,19 +91,29 @@ impl Root {
         if Some(shard) != hash.get(..2) {
             return None;
         }
-        digest_from_name(hash)
+        crate::storage::digest_from_name(hash)
     }
 
     /// The prefix that every head name has.
     #[must_use]
     pub fn heads(&self) -> String {
-        format!("{}{HEADS}", self.0)
+        format!("{}{HEADS}", self.archive)
+    }
+
+    pub(super) fn listing_prefix(&self, name: &str) -> &str {
+        self.sibling
+            .as_deref()
+            .filter(|prefix| name.starts_with(prefix))
+            .unwrap_or(&self.archive)
     }
 
     /// The prefix that every probe name has.
     #[must_use]
     pub fn probes(&self) -> String {
-        format!("{}{PROBES}", self.0)
+        match &self.sibling {
+            Some(prefix) => format!("{prefix}probe-"),
+            None => format!("{}.tmp/probe-", self.archive),
+        }
     }
 
     /// The name of the probe `nonce`.
@@ -151,7 +175,7 @@ impl Root {
         let prefix = self.heads();
         let rest = name
             .strip_prefix(&prefix)
-            .ok_or_else(|| anyhow!("an object listed outside of where it was asked for"))?;
+            .ok_or_else(|| anyhow::anyhow!("an object listed outside of where it was asked for"))?;
         Generation::from_name(rest)
     }
 }
@@ -200,8 +224,8 @@ mod tests {
     #[test]
     fn a_root_without_a_prefix_is_the_namespace() {
         let root = root(None);
-        assert!(!root.0.starts_with('/'));
-        assert_eq!(root.0.matches('/').count(), 1);
+        assert!(!root.as_str().starts_with('/'));
+        assert_eq!(root.as_str().matches('/').count(), 1);
     }
 
     #[test]
@@ -216,7 +240,7 @@ mod tests {
             assert!(root.generation(&stray).is_err(), "{stray}");
         }
         assert!(root.generation("other/5").is_err());
-        assert!(!root.is_ours(&format!("{}destination.bak", root.0)));
+        assert!(!root.is_ours(&format!("{}destination.bak", root.as_str())));
     }
 
     /// A probe's name is ours, and only one of 32 lowercase hex digits.

@@ -62,6 +62,9 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         })?;
 
         if !globals.quiet {
+            for warning in &result.warnings {
+                eprintln!("Warning: {warning}");
+            }
             for removal in &result.unmatched_removals {
                 eprintln!("Not in the backup, nothing removed: {removal}");
             }

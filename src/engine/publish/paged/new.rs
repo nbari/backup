@@ -126,7 +126,7 @@ pub(crate) async fn publish(
     #[cfg(test)]
     testing::hit(testing::Event::Kept)?;
     send_attempts(publisher, outlets, attempts, &failed, &mut outcome).await?;
-    publisher.settle(Some(&directory)).await?;
+    publisher.settle(Some(&directory), outlets).await?;
     #[cfg(test)]
     testing::hit(testing::Event::Cleaned)?;
     Ok(outcome)

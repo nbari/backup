@@ -331,24 +331,26 @@ async fn assert_resumes_at(point: Point) -> Result<()> {
             )?;
             assert_eq!(u64::try_from(earliest)?, catalog.catalog_generation()? + 1);
         }
-        let report = verify::verify(&backup.cfg, "t", None, None).await?;
-        assert_eq!(
-            (report.missing, report.damaged),
-            (0, 0),
-            "{point:?}: {:?}",
-            report.retention_pending
-        );
-        assert!(
-            report.lost_catalogs.is_empty(),
-            "{:?}",
-            report.lost_catalogs
-        );
-        assert!(
-            report
-                .retention_pending
-                .iter()
-                .all(|reason| reason.contains("retention publication is pending"))
-        );
+        {
+            let report = verify::verify(&backup.cfg, "t", None, None).await?;
+            assert_eq!(
+                (report.missing, report.damaged),
+                (0, 0),
+                "{point:?}: {:?}",
+                report.retention_pending
+            );
+            assert!(
+                report.lost_catalogs.is_empty(),
+                "{:?}",
+                report.lost_catalogs
+            );
+            assert!(
+                report
+                    .retention_pending
+                    .iter()
+                    .all(|reason| reason.contains("retention publication is pending"))
+            );
+        }
         let before = archive.load(Relaxed);
         let retained = [
             backup.path(original)?.exists(),

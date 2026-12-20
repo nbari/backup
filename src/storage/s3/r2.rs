@@ -1,4 +1,4 @@
-//! Prune at a direct Cloudflare R2 account endpoint. Finality comes from
+//! A direct Cloudflare R2 account endpoint. Finality comes from
 //! R2's contract, not from a denied read or an empty listing.
 
 use super::{
@@ -6,6 +6,7 @@ use super::{
     error::{Kind, Op},
     proof_xml::{check_xml, read_body},
 };
+use crate::storage::ObjectKey;
 use anyhow::{Result, ensure};
 use reqwest::StatusCode;
 use s3m_core::s3::{
@@ -15,7 +16,10 @@ use s3m_core::s3::{
     responses::ErrorResponse,
     tools,
 };
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, OnceLock},
+};
 use url::Url;
 
 pub(super) const LOCKED: &str = "ObjectLockedByBucketPolicy";
@@ -26,26 +30,38 @@ mod tests;
 #[derive(Clone)]
 pub(super) enum Mode {
     Strict,
-    // All pins of this destination share the first lock hit for this
-    // invocation. A second barrier pass must not retry a refused delete.
-    R2(Arc<OnceLock<String>>),
+    R2(Arc<Locks>),
+}
+
+// Shared by this invocation's pins. Only a canary lock stops the proof.
+// A later barrier pass skips individual refusals, not the destination.
+#[derive(Default)]
+pub(super) struct Locks {
+    pub(super) probe: OnceLock<String>,
+    canary: OnceLock<String>,
+    archival: Mutex<HashSet<ObjectKey>>,
 }
 
 impl Mode {
     pub(super) fn at(url: &Url) -> Self {
-        // s3m has already appended the bucket as one path segment.
-        if url.scheme() == "https"
-            && url.port().is_none()
-            && url.path_segments().is_some_and(|parts| parts.count() == 1)
-            && let Some((account, domain)) = url.domain().and_then(|host| host.split_once('.'))
-            && domain == "r2.cloudflarestorage.com"
-            && account.len() == 32
-            && account.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if Self::direct(url) {
             Self::R2(Arc::default())
         } else {
             Self::Strict
         }
+    }
+
+    pub(super) fn direct(url: &Url) -> bool {
+        // s3m has already appended the bucket as one path segment.
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.path_segments().is_some_and(|parts| parts.count() == 1)
+            && url
+                .domain()
+                .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
+                .is_some_and(|account| {
+                    account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
     }
 }
 
@@ -151,34 +167,73 @@ impl S3Store {
 
     pub(super) fn challenge_error(&self, name: &str, err: &Error) -> Kind {
         if self.policy_error(err) {
-            self.record_lock(name);
+            self.locked_canary(name);
             Kind::BucketLock
         } else {
             Kind::of(err)
         }
     }
 
-    pub(super) fn record_lock(&self, name: &str) -> String {
-        let message = if name.ends_with(".canary") {
-            format!("R2 bucket lock: {name} remains; retention not applied")
-        } else {
-            format!("R2 bucket lock: {name} pending; history may already have expired")
-        };
+    pub(super) fn locked_canary(&self, name: &str) -> String {
+        let message =
+            format!("R2 bucket lock: {name} remains; cannot prove deletion (locked canary)");
         self.remember_lock(message.clone());
         message
     }
 
     pub(super) fn remember_lock(&self, message: String) {
-        if let Mode::R2(first) = &self.prune {
-            first.get_or_init(|| message);
+        if let Mode::R2(locks) = &self.prune {
+            locks.canary.get_or_init(|| message);
         }
     }
 
-    pub(crate) fn bucket_lock(&self) -> Option<&str> {
+    pub(crate) fn canary_lock(&self) -> Option<&str> {
         match &self.prune {
             Mode::Strict => None,
-            Mode::R2(first) => first.get().map(String::as_str),
+            Mode::R2(locks) => locks.canary.get().map(String::as_str),
         }
+    }
+
+    pub(crate) fn locked_probe(&self) -> Option<&str> {
+        match &self.prune {
+            Mode::Strict => None,
+            Mode::R2(locks) => locks.probe.get().map(String::as_str),
+        }
+    }
+
+    pub(super) fn record_lock(&self, key: &ObjectKey) -> String {
+        let name = self.name(key);
+        if matches!(key, ObjectKey::PruneCanary(_)) {
+            return self.locked_canary(&name);
+        }
+        if let Mode::R2(locks) = &self.prune {
+            locks
+                .archival
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.clone());
+        }
+        format!("R2 bucket lock: {name} pending; history may already have expired")
+    }
+
+    pub(crate) fn locked(&self, key: &ObjectKey) -> bool {
+        matches!(&self.prune, Mode::R2(locks) if locks.archival.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).contains(key))
+    }
+
+    pub(crate) fn locked_summary(&self) -> Option<String> {
+        let Mode::R2(locks) = &self.prune else {
+            return None;
+        };
+        let keys = locks
+            .archival
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let example = keys.iter().map(|key| self.name(key)).min()?;
+        Some(format!(
+            "R2 bucket lock: {example} pending; {} object(s) still locked. The next prune will try them again.",
+            keys.len()
+        ))
     }
 }
 
