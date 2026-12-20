@@ -103,6 +103,10 @@ pub enum Kind {
     Conflict,
     /// A delete acknowledged a version or delete marker.
     VersionedDelete,
+    /// An object response contradicts R2's unversioned contract.
+    VersionedObject,
+    /// R2 refused a delete or create challenge under a bucket rule.
+    BucketLock,
     /// A redirect, which is never followed.
     Redirect(u16),
     /// Another refusal, with its code when the code is one that is kept.
@@ -270,6 +274,8 @@ impl fmt::Display for Kind {
             Self::Protocol(what) => write!(f, "{what}"),
             Self::Precondition => f.write_str("an object is at its name already"),
             Self::Conflict => f.write_str("another request for the name was under way"),
+            Self::BucketLock => f.write_str("R2 bucket lock"),
+            Self::VersionedObject => f.write_str("unexpected version evidence at R2"),
             Self::VersionedDelete => {
                 f.write_str("the delete result acknowledges a version or delete marker")
             }

@@ -159,6 +159,14 @@ async fn resume_for(
                     .note_delete_page(&page, "store returned the wrong number of delete results")?;
                 anyhow::bail!("store returned the wrong number of delete results");
             }
+            catalog.mark_delete_page(&page, &outcomes)?;
+            if let Store::S3(s3) = &pinned
+                && let Some(reason) = s3.bucket_lock()
+            {
+                // Leave the entire dispatch pending, including earlier
+                // replies. A later invocation fences and proves it anew.
+                anyhow::bail!("{}: {reason}", dest.label());
+            }
             // S3 reasons come from a fixed vocabulary. Keep each once so a
             // later denial isn't hidden. Disk errors can vary with every name.
             for reason in outcomes.iter().flatten() {
@@ -169,7 +177,6 @@ async fn resume_for(
                     denied.push(reason.clone());
                 }
             }
-            catalog.mark_delete_page(&page, &outcomes)?;
         }
         if let Err(error) = fence(catalog, dest, &pinned, key).await {
             note_all(catalog, ident, &format!("{error:#}"), family)?;

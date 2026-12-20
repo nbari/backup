@@ -28,6 +28,7 @@ use std::{
 };
 
 mod credentials;
+mod r2;
 
 fn config(dir: &Path, key: &str, endpoint: &str) -> Result<PathBuf> {
     let path = dir.join(format!("{key}.yml"));
@@ -94,15 +95,15 @@ struct Fixture {
 impl Fixture {
     /// A backup at a disk and at an S3 destination.
     fn new() -> Result<Self> {
-        Self::with_s3(true)
+        Self::with_hosts(&["mock"])
     }
 
     /// A backup at a disk alone.
     fn on_disk() -> Result<Self> {
-        Self::with_s3(false)
+        Self::with_hosts(&[])
     }
 
-    fn with_s3(s3: bool) -> Result<Self> {
+    fn with_hosts(hosts: &[&str]) -> Result<Self> {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let disk = tmp.path().join("disk");
@@ -112,11 +113,13 @@ impl Fixture {
         let file = source.join("file");
         fs::write(&file, b"first")?;
         let prefix = format!("prune-{:032x}", rand::random::<u128>());
-        let target = format!("s3://mock/bucket/{prefix}");
+        let target = format!("s3://{}/bucket/{prefix}", hosts.first().unwrap_or(&"mock"));
         let mut destinations = vec![disk.to_str().context("non-text disk path")?.to_owned()];
-        if s3 {
-            destinations.push(target.clone());
-        }
+        destinations.extend(
+            hosts
+                .iter()
+                .map(|host| format!("s3://{host}/bucket/{prefix}")),
+        );
         let backup = created(CreateBackupRequest {
             retention: Vec::new(),
             name: "t".into(),
@@ -831,6 +834,23 @@ async fn prune_canary_waits_for_a_late_put(
     assert_eq!(objects(&mock, ""), before);
     assert!(mock.state().uploads.is_empty());
     assert!(!staging.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_canary_put_version_id_outside_r2_stops_prune() -> Result<()> {
+    let (mock, s3) = mocked().await?;
+    mock.hook(|request, state| {
+        (request.method == "PUT" && request.query.is_empty()).then(|| {
+            state
+                .answer(request)
+                .header("x-amz-version-id", "upload-id")
+                .into()
+        })
+    });
+    let dir = tempfile::tempdir()?;
+    let proof = prove_delete(&Store::S3(s3), &dir.path().join("journal"), [6; 16]).await;
+    assert!(proof.is_err_and(|err| format!("{err:#}").contains("version ID")));
     Ok(())
 }
 

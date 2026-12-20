@@ -456,7 +456,8 @@ reject those writes. A 404 means no lock configuration only with
 `ObjectLockConfigurationNotFoundError`; a 404 with `AccessDenied` or
 any other code refuses writes. A recorded retention instead requires a successful
 lock read and a compatible bucket before any write, including a probe.
-R2 Bucket Locks are not S3 Object Lock.
+R2 bucket locks are not S3 Object Lock. See
+[Pruning at Cloudflare R2](#pruning-at-cloudflare-r2).
 
 This setup gives the key that `run` uses no delete right: whoever steals
 the backup host's S3 keys has their deletes refused, by that key's policy.
@@ -1119,7 +1120,8 @@ authentication failure or a missing bucket still is; see
 [A protected S3 bucket](#a-protected-s3-bucket) for the exact policy).
 Prune uses each destination's ordinary s3m config by default. The selected
 key needs the routine grants plus archival deletes (`DeleteObjects`, IAM
-`s3:DeleteObject`, including under `packs/` for the canary), version listing
+`s3:DeleteObject`, including under `packs/` for the canary). Except at
+[Cloudflare R2](#pruning-at-cloudflare-r2), it also needs version listing
 (`ListObjectVersions`, IAM `s3:ListBucketVersions`) and the bucket Object
 Lock configuration check (`GetObjectLockConfiguration`, IAM
 `s3:GetBucketObjectLockConfiguration`). An unsupported S3 operation prevents the
@@ -1213,7 +1215,7 @@ routine runs there never need it, and a key kept there gives whoever takes
 that host the deletion it is meant to withhold. Bring the file for the prune
 (from a password manager, for example) and remove it when the command ends.
 
-Prune requires the bucket's Object Lock check to show it is off or
+Except at R2, prune requires the bucket's Object Lock check to show it is off or
 unconfigured. Reclamation requires an unversioned bucket. During a prune
 that changes the backup, the command creates, reads and deletes a test
 object and checks it for versions and delete markers. Versioned deletes or
@@ -1224,6 +1226,49 @@ An ordinary writable disk is the exception. Its filesystem permissions grant
 deletion, so the routine user usually has the same deletion access as prune.
 To separate those rights on disk, use OS policy to make the routine user's
 access append-only and run prune with access that lifts the restriction.
+
+#### Pruning at Cloudflare R2
+
+Use the account endpoint `https://<account-id>.r2.cloudflarestorage.com`
+on the standard port in s3m's config. Prune goes by that endpoint, not
+the host name you give it in the config. No extra flag or token is needed.
+Other endpoints, including custom domains, still need the S3 checks above,
+even in the same backup. That includes R2's [jurisdiction endpoints](https://developers.cloudflare.com/r2/api/tokens/#specify-jurisdiction-specific-endpoints):
+`<account-id>.eu.r2.cloudflarestorage.com`,
+`<account-id>.fedramp.r2.cloudflarestorage.com` and
+`<account-id>.us.r2.cloudflarestorage.com`. They cannot pass those checks,
+so live prune does not run there yet.
+
+`R2: deletes are final; bucket rules not read.` is a notice, not a result.
+It appears before prune tests deletion, so a refusal can follow it.
+Prune relies on [R2 deletes being final](https://developers.cloudflare.com/r2/objects/delete-objects/):
+an upload ID does not mean there is an S3 version history to check.
+At the account endpoint alone, both
+[unsupported S3 reads](https://developers.cloudflare.com/r2/api/s3/api/)
+(`GetObjectLockConfiguration` and `GetBucketVersioning`) must answer
+`403 AccessDenied`. Any other answer or a recorded `--s3-retention` stops
+prune. With nothing to reclaim, prune succeeds and says deletion was not
+tested. Otherwise it still creates a test object (the canary), challenges
+the create condition, reads it back, deletes it and checks the listing
+for absence, as it checks each archival deletion.
+
+**Check [bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/)
+before pruning.** Prune does not read those rules. Check the full object
+names, including the prefix and namespace, and keep the rules stable during
+prune. A successful canary says nothing about a lock on another prefix.
+
+- `R2 bucket lock: create refused for KEY; retention not applied` means
+  the lock refused the initial canary write. `KEY remains` means it
+  stopped a later challenge or deletion of the canary. In either case
+  prune keeps its journal and checks that name first next time.
+  An age rule can lock every new canary, even if old packs can be deleted.
+- `R2 bucket lock: KEY pending; history may already have expired` means the
+  lock stopped a later deletion. The kept versions remain available. Prune
+  keeps the pending deletes and checks the evidence again on resume.
+
+Both report the destination and exit with status 1. Check the rule covering
+the named object. Once it allows deletion, run `backup prune mybackup`
+to settle the work before applying a retention policy again.
 
 ### Recovering a backup
 

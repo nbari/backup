@@ -44,13 +44,11 @@ fn prune_error(err: &s3m_core::s3::Error) -> Kind {
 
 impl S3Store {
     pub(super) async fn remove_batch(&self, keys: &[ObjectKey]) -> Result<()> {
-        if let Some(kind) = self
-            .delete_outcomes(keys)
-            .await?
-            .into_iter()
-            .flatten()
-            .next()
-        {
+        let outcomes = self.delete_outcomes(keys).await?;
+        if let Some(reason) = self.bucket_lock() {
+            anyhow::bail!("{}: {reason}", self.label());
+        }
+        if let Some(kind) = outcomes.into_iter().flatten().next() {
             return Err(self.delete_error(kind).into());
         }
         Ok(())
@@ -73,7 +71,13 @@ impl S3Store {
             .delete_outcomes(keys)
             .await?
             .into_iter()
-            .map(|reason| reason.map(|kind| self.delete_error(kind).kind.to_string()))
+            .zip(keys)
+            .map(|(reason, key)| {
+                reason.map(|kind| match kind {
+                    Kind::BucketLock => self.record_lock(&self.name(key)),
+                    _ => self.delete_error(kind).kind.to_string(),
+                })
+            })
             .collect())
     }
 
@@ -91,20 +95,22 @@ impl S3Store {
         names.sort_unstable();
         names.dedup();
         let mut confirmed = vec![Some(UNACKNOWLEDGED); names.len()];
-        let mut offset = 0;
         // Small sparse pages keep each confirmation window around its own key.
         let width = if names.len() <= 4 {
             1
         } else {
             DeleteObjects::MAX_OBJECTS
         };
-        for names in names.chunks(width) {
+        for (names, slots) in names.chunks(width).zip(confirmed.chunks_mut(width)) {
             let page = self.remove_page(names).await?;
-            for found in page {
-                if let Some(slot) = confirmed.get_mut(offset) {
-                    *slot = found;
+            for ((name, slot), found) in names.iter().zip(slots).zip(page) {
+                if found == Some(Kind::BucketLock) {
+                    self.record_lock(name);
                 }
-                offset += 1;
+                *slot = found;
+            }
+            if self.bucket_lock().is_some() {
+                break;
             }
         }
         keys.iter()
@@ -132,15 +138,14 @@ impl S3Store {
         payload.push_str("<Quiet>false</Quiet></Delete>");
         // A timed-out POST may have reached the provider. The caller fences
         // the marker and tip again before it can send another batch.
-        let (result, versioned) = async {
-            let (_, xml) = self
-                .xml_response(&request, Some(&payload), false)
-                .await
-                .map_err(|err| prune_error(&err))?;
-            delete_result(&xml)
-        }
-        .await
-        .map_err(|kind| self.delete_error(kind))?;
+        let xml = match self.xml_response(&request, Some(&payload), false).await {
+            Ok((_, xml)) => xml,
+            Err(err) if names.len() == 1 && self.policy_error(&err) => {
+                return Ok(vec![Some(Kind::BucketLock)]);
+            }
+            Err(err) => return Err(self.delete_error(prune_error(&err)).into()),
+        };
+        let (result, versioned) = delete_result(&xml).map_err(|kind| self.delete_error(kind))?;
         let invalid = |why| self.delete_error(Kind::Protocol(why));
         let first = names
             .first()
@@ -157,7 +162,12 @@ impl S3Store {
             );
         }
         for entry in result.errors {
+            ensure!(
+                !self.prunes_r2() || entry.version_id.is_none(),
+                self.delete_error(Kind::VersionedDelete)
+            );
             let kind = match entry.code.as_str() {
+                super::r2::LOCKED if self.prunes_r2() => Kind::BucketLock,
                 "AccessDenied" => Kind::AccessDenied,
                 code if unsupported(code) => Kind::Unsupported,
                 _ => Kind::Protocol("the provider reported a per-object deletion error"),
@@ -168,6 +178,15 @@ impl S3Store {
                     && refused.insert(entry.key, kind).is_none(),
                 invalid("an unexpected key in the delete result")
             );
+        }
+
+        if refused.values().any(|kind| *kind == Kind::BucketLock) {
+            // Stop here. No listing, no credit even for siblings marked
+            // Deleted. Preserve each refusal against its own name.
+            return Ok(names
+                .iter()
+                .map(|name| Some(refused.get(name).copied().unwrap_or(UNACKNOWLEDGED)))
+                .collect());
         }
 
         // Start strictly before the first key and read through the last.

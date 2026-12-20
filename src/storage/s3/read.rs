@@ -53,7 +53,18 @@ impl S3Store {
         let head = HeadObject::new(name, None);
         let headers = self
             .retrying(Op::Head, key, || async {
-                Ok(head.request(self.s3()).await?)
+                if !self.prunes_r2() {
+                    return Ok(head.request(self.s3()).await?);
+                }
+                // Even a HEAD miss can name a delete marker.
+                let answer = head.answer(self.s3()).await?;
+                if answer.headers.contains_key("x-amz-delete-marker") {
+                    return Err(Kind::VersionedObject);
+                }
+                if answer.status != 200 {
+                    return Err(Kind::of_status(answer.status, None));
+                }
+                Ok(answer.headers)
             })
             .await?;
         meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)))
@@ -122,6 +133,7 @@ impl S3Store {
             .retrying(Op::Get, key, || async {
                 let request = GetObject::new(&name, None).range(range.clone())?;
                 let mut response = request.request(self.s3(), &RequestOptions::new()).await?;
+                self.check_marker(response.headers())?;
                 check_range(&response, &range)?;
                 collect(&mut response, want).await
             })
@@ -143,6 +155,7 @@ impl S3Store {
         let mut response = self
             .retrying(Op::Get, key, || async {
                 let response = request.request(self.s3(), &RequestOptions::new()).await?;
+                self.check_marker(response.headers())?;
                 check_range(&response, &range)?;
                 Ok(response)
             })
@@ -211,6 +224,7 @@ impl S3Store {
                 let mut response = GetObject::new(&name, None)
                     .request(self.s3(), &RequestOptions::new())
                     .await?;
+                self.check_marker(response.headers())?;
                 identity(&response)?;
                 // A whole read asked for no range: an answer that names one
                 // holds a part of the object at most.
@@ -477,6 +491,7 @@ impl S3Store {
             Ok(response) => response,
             Err(err) => return Err(Failure::of(self, key, Kind::of(&err))),
         };
+        self.check_marker(response.headers()).map_err(final_error)?;
         identity(&response).map_err(final_error)?;
         // A whole read asked for no range: an answer that names one is not
         // an answer to it, whatever length it gives.
@@ -636,7 +651,7 @@ fn strong_tag(tag: &str) -> Option<&str> {
 }
 
 /// The `ETag` of `response`, when it has one that says something.
-fn answer_tag(response: &Response) -> Option<&str> {
+pub(super) fn answer_tag(response: &Response) -> Option<&str> {
     one_value(response, header::ETAG).filter(|tag| super::is_etag(tag))
 }
 

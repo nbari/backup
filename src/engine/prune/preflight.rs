@@ -270,7 +270,7 @@ impl Canary {
 
 async fn prove_delete(store: &Store, staging: &Path, ident: [u8; 16]) -> Result<()> {
     if let Store::S3(s3) = store {
-        s3.require_object_lock_off().await?;
+        s3.check_prune_bucket().await?;
     }
     let dir = private_staging(staging)?;
     let journal = staging.join(hex::encode(ident));
@@ -321,6 +321,11 @@ async fn prove_journaled(store: &Store, journal: &Path, dir: &File) -> Result<()
         };
         canary.modified = SystemTime::now();
         canary.save(journal, dir, false)?;
+        if let Some(reason) = s3.bucket_lock() {
+            // A lock can win over the create condition. Do not try to
+            // delete this name or clear its journal after that refusal.
+            anyhow::bail!("{reason}");
+        }
         result
     } else {
         store.create_spooled(&key, &blob).await
@@ -375,9 +380,10 @@ async fn remove_s3_canary(s3: &S3Store, key: &ObjectKey, present: bool) -> Resul
     if present && let Err(err) = s3.delete_batch(std::slice::from_ref(key)).await {
         // A versioned delete can be refused by the acknowledgment check.
         // Confirm both current absence and remnants before clearing its journal.
-        if err
-            .downcast_ref::<S3Error>()
-            .is_some_and(|err| err.kind == Kind::VersionedDelete)
+        if !s3.prunes_r2()
+            && err
+                .downcast_ref::<S3Error>()
+                .is_some_and(|err| err.kind == Kind::VersionedDelete)
             && matches!(s3.head(key).await, Ok(None))
         {
             return if s3.canary_has_versions(key).await? {
@@ -388,7 +394,13 @@ async fn remove_s3_canary(s3: &S3Store, key: &ObjectKey, present: bool) -> Resul
         }
         return Err(err);
     }
-    s3.canary_has_versions(key).await
+    if s3.prunes_r2() {
+        // The checked listing proves current absence. R2 has no S3
+        // version history; never infer that from a failed history read.
+        Ok(false)
+    } else {
+        s3.canary_has_versions(key).await
+    }
 }
 
 fn private_staging(path: &Path) -> Result<File> {

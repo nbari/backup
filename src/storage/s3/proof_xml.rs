@@ -23,6 +23,20 @@ impl S3Store {
         payload: Option<&str>,
         accept_not_found: bool,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
+        let also = if accept_not_found {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::OK
+        };
+        self.control_response(action, payload, also).await
+    }
+
+    pub(super) async fn control_response(
+        &self,
+        action: &impl Action,
+        payload: Option<&str>,
+        also: StatusCode,
+    ) -> Result<(StatusCode, Vec<u8>), Error> {
         let body = payload.unwrap_or_default();
         let sum = payload.map(|body| md5::compute(body.as_bytes()));
         let (url, headers) = action.sign(
@@ -33,6 +47,7 @@ impl S3Store {
         )?;
         let client = self.s3().client();
         let method = action.http_method()?;
+        let deleting = self.prunes_r2() && url.query_pairs().any(|(key, _)| key == "delete");
         let send = async {
             let response = match payload {
                 Some(body) => {
@@ -41,8 +56,13 @@ impl S3Store {
                 None => request::request(client, url, method, &headers, None, None, None).await?,
             };
             let status = response.status();
-            if status != StatusCode::OK && !(accept_not_found && status == StatusCode::NOT_FOUND) {
+            if status != StatusCode::OK && status != also {
                 return Err(response_error(response).await);
+            }
+            self.check_marker(response.headers())
+                .map_err(|kind| Error::Other(kind.to_string()))?;
+            if deleting && response.headers().contains_key("x-amz-version-id") {
+                return Err(Error::Other(Kind::VersionedDelete.to_string()));
             }
             Ok((status, read_body(response).await?))
         };
@@ -55,7 +75,7 @@ impl S3Store {
     }
 }
 
-async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
+pub(super) async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         if chunk.len() > LIMIT - body.len() {

@@ -18,6 +18,7 @@ use tokio::{
 };
 
 pub const BUCKET: &str = "bucket";
+pub const ACCOUNT: &str = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
 const MODIFIED: &str = "Tue, 01 Dec 2026 00:00:00 GMT";
 
 /// A request as the bucket got it.
@@ -211,7 +212,10 @@ pub fn shared() -> &'static (Mock, std::path::PathBuf) {
                  endpoint: {3}\n    region: us-east-1\n    access_key: AKIA\n    \
                  secret_key: secret\n  retainedmirror:\n    \
                  endpoint: {2}\n    region: us-east-1\n    access_key: AKIA\n    \
-                 secret_key: secret\n",
+                 secret_key: secret\n  cloud:\n    endpoint: https://{ACCOUNT}\n    \
+                 region: auto\n    access_key: CLOUD\n    secret_key: secret\n  \
+                 {ACCOUNT}:\n    endpoint: {0}\n    region: us-east-1\n    \
+                 access_key: ALIAS\n    secret_key: secret\n",
                 mock.endpoint(),
                 locked().endpoint(),
                 retained().endpoint(),
@@ -263,6 +267,33 @@ fn locked_mock() -> Mock {
         });
     });
     receiver.recv().unwrap()
+}
+
+/// A separate bucket for the R2 tests, including bucket-wide queries.
+pub fn cloud() -> &'static Mock {
+    static CLOUD: std::sync::OnceLock<Mock> = std::sync::OnceLock::new();
+    CLOUD.get_or_init(|| {
+        let mock = locked_mock();
+        mock.state().lock = None;
+        mock
+    })
+}
+
+/// Route only this test account to loopback, after the real s3m endpoint
+/// has been used for place checks and saved for prune classification.
+pub(super) fn route(client: s3m_core::s3::S3) -> s3m_core::s3::S3 {
+    use s3m_core::s3::{Credentials, Region, S3};
+    if client.endpoint().unwrap().domain() != Some(ACCOUNT) {
+        return client;
+    }
+    S3::new(
+        &Credentials::new("CLOUD", &secrecy::SecretString::new("secret".into())),
+        &Region::custom("auto", cloud().endpoint()),
+        client.bucket().map(str::to_owned),
+        false,
+    )
+    .strict_status()
+    .without_proxy()
 }
 
 /// The configuration of the bucket of [`locked`].

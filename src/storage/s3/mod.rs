@@ -20,6 +20,7 @@ pub mod open;
 mod probe;
 mod proof_xml;
 pub mod protection;
+mod r2;
 mod read;
 pub mod target;
 mod write;
@@ -132,6 +133,7 @@ pub struct S3Store {
     guard: Option<Arc<dyn Any + Send + Sync>>,
     restoring: bool,
     admin: bool,
+    prune: r2::Mode,
     /// Whether every create carries a SHA-256 checksum: the bucket has
     /// Object Lock on (`with_write_settings`).
     checksummed: bool,
@@ -268,27 +270,36 @@ impl S3Store {
         admin_config: Option<&std::path::Path>,
     ) -> anyhow::Result<Self> {
         let (routine, admin) = open::prune_clients(target, routine_config, admin_config)?;
-        let Some(admin) = admin else {
-            return Ok(Self::new(routine, target, namespace, Policy::default()));
-        };
-        let place = |client: &S3| -> anyhow::Result<Place> {
-            let url = client
+        let endpoint = |client: &S3| {
+            client
                 .endpoint()
-                .map_err(|_| anyhow::anyhow!("invalid S3 endpoint"))?;
-            Ok(Place::at(&url, target.prefix()))
+                .map_err(|_| anyhow::anyhow!("invalid S3 endpoint"))
         };
-        anyhow::ensure!(
-            place(&routine)? == place(&admin)?,
-            "the S3 admin endpoint does not match the routine destination"
+        let url = endpoint(admin.as_ref().unwrap_or(&routine))?;
+        if admin.is_some() {
+            anyhow::ensure!(
+                Place::at(&endpoint(&routine)?, target.prefix())
+                    == Place::at(&url, target.prefix()),
+                "the S3 admin endpoint does not match the routine destination"
+            );
+        }
+        let override_key = admin.is_some();
+        let mut store = Self::new(
+            admin.unwrap_or(routine),
+            target,
+            namespace,
+            Policy::default(),
         );
-        let mut store = Self::new(admin, target, namespace, Policy::default());
-        store.admin = true;
+        store.admin = override_key;
+        store.prune = r2::Mode::at(&url);
         Ok(store)
     }
 
     /// The store through `s3`, a client of the target's host and bucket
     /// that [`open`] made, with `policy`.
     fn new(s3: S3, target: &S3Target, namespace: &Namespace, policy: Policy) -> Self {
+        #[cfg(test)]
+        let s3 = mock::route(s3);
         let policy = Policy {
             tries: policy.tries.max(1),
             page: policy.page.max(1),
@@ -308,6 +319,7 @@ impl S3Store {
             guard: None,
             restoring: false,
             admin: false,
+            prune: r2::Mode::Strict,
             checksummed: false,
             retention: None,
             clock: Arc::new(SystemTime::now),

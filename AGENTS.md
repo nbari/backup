@@ -741,6 +741,25 @@ rechecks the markers and tips. A read-only check can finish a prune that has
 no committed work, retention changes, or aged unpinned catalog objects
 without sending a create or delete.
 
+For live prune alone, `S3Store::for_prune` tells a direct Cloudflare R2
+account endpoint once, from the URL s3m sends to, never the host alias
+(`storage::s3::r2::Mode`: https, standard port, the 32 hex digits of the
+account followed by `.r2.cloudflarestorage.com`, only the bucket in the
+path). Before a clean return as before a canary, `check_prune_bucket`
+requires 403 `AccessDenied` in checked XML to both the Object Lock and
+versioning reads there, never `Lock::Off`. No recorded retention passes.
+At R2 `x-amz-version-id` identifies an upload on a PUT, completion or
+read, including XML reads. A delete marker or a version signal on a
+delete is still refused. On other stores the canary PUT refuses a version
+ID. R2 deletes are final by contract: only there is the canary history
+listing omitted, never the checked listing for current absence. A clean return says
+deletion was not tested. R2 bucket rules are not read. A 409
+`ObjectLockedByBucketPolicy` on a create, challenge or delete, or that code for a
+key in a 200 delete result, keeps the canary journal or stops dispatch
+before settlement, with the destination label and object name. Each pin
+shares the first lock hit so a second barrier pass cannot retry it. The
+next invocation proves the pending work again.
+
 Prune reconciles pack writes and resumes pending publications, then settles
 earlier retirements and delete intents. With a positive rule it marks the
 union of kept versions using one time, always keeps the latest completed

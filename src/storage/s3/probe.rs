@@ -10,6 +10,7 @@
 use super::{
     S3Store, body,
     error::{Kind, Op},
+    r2,
     write::etagged,
 };
 use crate::storage::{ObjectKey, check_encoding, spool::Spooled};
@@ -23,6 +24,12 @@ use sha2::{Digest, Sha256};
 
 /// What a message calls the probe.
 const WHAT: &str = "the probe of the create condition";
+
+/// An acknowledged PUT. At R2 the upload ID is not a version.
+enum Put {
+    Unversioned,
+    Versioned,
+}
 
 impl S3Store {
     /// Prove that the provider refuses to create an object where one is,
@@ -60,7 +67,7 @@ impl S3Store {
         let first = Spooled::of(b"first".to_vec());
         self.retrying(Op::Create, &WHAT, || async {
             match self.put_if_none(name, &first, &mut false).await {
-                Ok(()) | Err(Kind::Precondition) => Ok(()),
+                Ok(_) | Err(Kind::Precondition) => Ok(()),
                 Err(kind) => Err(kind),
             }
         })
@@ -92,7 +99,7 @@ impl S3Store {
             .await
             .map_err(|err| {
                 *uncertain |= create_may_arrive(&err);
-                self.error(Op::Upload, key, Kind::of(&err))
+                self.error(Op::Upload, key, self.challenge_error(&name, &err))
             })?;
         if started.upload_id.trim().is_empty() {
             *uncertain = true;
@@ -120,9 +127,16 @@ impl S3Store {
         loop {
             tried += 1;
             let previous_uncertain = *uncertain;
-            let Err(kind) = self.put_if_none(name, blob, uncertain).await else {
-                return Ok(());
+            let kind = match self.put_if_none(name, blob, uncertain).await {
+                Ok(Put::Unversioned) => return Ok(()),
+                Ok(Put::Versioned) => Kind::Protocol("the S3 canary PUT returned a version ID"),
+                Err(kind) => kind,
             };
+            if kind == Kind::BucketLock {
+                self.remember_lock(format!(
+                    "R2 bucket lock: create refused for {name}; retention not applied"
+                ));
+            }
             if kind == Kind::Precondition && previous_uncertain {
                 // A previous attempt may have landed. The caller compares
                 // the bytes before deleting the canary.
@@ -140,7 +154,8 @@ impl S3Store {
     async fn prove_put(&self, name: &str, blob: &Spooled, uncertain: &mut bool) -> Result<()> {
         match self.put_if_none(name, blob, uncertain).await {
             Err(Kind::Precondition) => Ok(()),
-            Ok(()) => bail!(refused_nothing("a PUT")),
+            Ok(_) => bail!(refused_nothing("a PUT")),
+            Err(Kind::BucketLock) => bail!(self.record_lock(name)),
             Err(kind) => bail!(self.error(Op::Create, WHAT, kind)),
         }
     }
@@ -158,22 +173,37 @@ impl S3Store {
             Ok(parts) => parts,
             Err(err) => return (Err(err), false),
         };
-        let completed = CompleteMultipartUpload::new(name, upload, parts, None)
-            .if_none_match()
-            .request(self.s3())
-            .await;
+        let completion = CompleteMultipartUpload::new(name, upload, parts, None).if_none_match();
+        let completed = if self.prunes_r2() {
+            let xml = match quick_xml::se::to_string(&completion) {
+                Ok(xml) => xml,
+                Err(err) => return (Err(err.into()), false),
+            };
+            match self.r2_probe_upload(&completion, xml.as_bytes()).await {
+                Ok(response) => match r2::completion(response).await {
+                    Ok(()) => Ok(()),
+                    Err(Kind::Precondition) => return (Ok(()), false),
+                    Err(kind) => return (Err(self.error(Op::Complete, WHAT, kind).into()), true),
+                },
+                Err(err) => Err(err),
+            }
+        } else {
+            completion.request(self.s3()).await.map(|_| ())
+        };
         match completed {
             Err(err) if Kind::of(&err) == Kind::Precondition && !create_may_arrive(&err) => {
                 (Ok(()), false)
             }
-            Ok(_) => (
+            Ok(()) => (
                 Err(anyhow::anyhow!(refused_nothing(
                     "the completion of an upload in parts"
                 ))),
                 false,
             ),
             Err(err) => (
-                Err(self.error(Op::Complete, WHAT, Kind::of(&err)).into()),
+                Err(self
+                    .error(Op::Complete, WHAT, self.challenge_error(name, &err))
+                    .into()),
                 create_may_arrive(&err),
             ),
         }
@@ -186,21 +216,36 @@ impl S3Store {
         name: &str,
         blob: &Spooled,
         uncertain: &mut bool,
-    ) -> Result<(), Kind> {
+    ) -> Result<Put, Kind> {
         let len = blob.digest().len;
-        let sha256: [u8; 32] = Sha256::digest(blob.in_memory().unwrap_or_default()).into();
+        let bytes = blob.in_memory().ok_or(Kind::Local)?;
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
         let reader = body::PartReader::new(blob, 0..len);
-        match self
+        let put = self
             .checksummed_put(PutObjectReader::new(name, reader, len, sha256))
-            .if_none_match()
-            .request(self.s3(), &RequestOptions::new())
-            .await
-        {
-            Ok(answer) => {
-                let checked = etagged(answer.get("ETag").map(String::as_str));
+            .if_none_match();
+        let sent = if self.prunes_r2() {
+            self.r2_probe_upload(&put, bytes).await.map(|response| {
+                etagged(super::read::answer_tag(&response)).map(|()| Put::Unversioned)
+            })
+        } else {
+            put.request(self.s3(), &RequestOptions::new())
+                .await
+                .map(|answer| {
+                    etagged(answer.get("ETag").map(String::as_str))?;
+                    if answer.contains_key("Version ID") {
+                        Ok(Put::Versioned)
+                    } else {
+                        Ok(Put::Unversioned)
+                    }
+                })
+        };
+        match sent {
+            Ok(checked) => {
                 *uncertain |= checked.is_err();
                 checked
             }
+            Err(err) if self.policy_error(&err) => Err(Kind::BucketLock),
             Err(err) => {
                 *uncertain |= create_may_arrive(&err);
                 Err(Kind::of(&err))
@@ -250,10 +295,12 @@ fn refused_nothing(what: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        mock::{Mock, Request},
+        mock::{Answer, Mock, Reply, Request},
+        r2::Mode,
         tests::store,
     };
-    use anyhow::Result;
+    use super::{ObjectKey, Spooled};
+    use anyhow::{Context, Result};
 
     /// A request as the bucket would get it without the create condition.
     fn unconditional(request: &Request) -> Request {
@@ -273,6 +320,85 @@ mod tests {
     fn nothing_left(mock: &Mock) -> bool {
         let state = mock.state();
         state.objects.is_empty() && state.uploads.is_empty()
+    }
+
+    #[tokio::test]
+    async fn a_version_id_neither_confirms_a_put_nor_blocks_enrollment() -> Result<()> {
+        for acknowledged in [true, false] {
+            let (mock, store) = store().await?;
+            mock.hook(move |request, state| {
+                is_put(request).then(|| {
+                    let mut reply = state.answer(request);
+                    if !acknowledged {
+                        reply.headers.retain(|(name, _)| name != "ETag");
+                    }
+                    reply.header("x-amz-version-id", "version").into()
+                })
+            });
+            if acknowledged {
+                store.prove_create_only().await?;
+                assert!(nothing_left(&mock));
+            }
+            let blob = Spooled::of(b"canary".to_vec());
+            let key = ObjectKey::PruneCanary(blob.digest());
+            let mut uncertain = false;
+            let err = store
+                .prove_canary_create(&key, &blob, &mut uncertain)
+                .await
+                .err()
+                .context("versioned canary passed")?;
+            assert_eq!(uncertain, !acknowledged, "{err:#}");
+            assert!(mock.state().objects.contains_key(&store.name(&key)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r2_distinguishes_a_completed_overwrite_from_an_unreadable_answer() -> Result<()> {
+        let result =
+            b"<CompleteMultipartUploadResult><ETag>\xff</ETag></CompleteMultipartUploadResult>";
+        for mut reply in [
+            Some(Reply::new(200).into()),
+            Some(
+                Reply::new(200)
+                    .body("<CompleteMultipartUploadResult>")
+                    .into(),
+            ),
+            Some(Reply::new(200).body(result).into()),
+            Some(Answer::Cut(Reply::error(200, "PreconditionFailed"), 12)),
+            None,
+        ] {
+            let (mock, mut store) = store().await?;
+            store.prune = Mode::R2(std::sync::Arc::default());
+            let unreadable = reply.is_some();
+            mock.hook(move |request, state| {
+                is_completion(request).then(|| {
+                    reply
+                        .take()
+                        .unwrap_or_else(|| state.answer(&unconditional(request)).into())
+                })
+            });
+            let blob = Spooled::of(b"canary".to_vec());
+            let key = ObjectKey::PruneCanary(blob.digest());
+            let mut uncertain = false;
+            let err = store
+                .prove_canary_create(&key, &blob, &mut uncertain)
+                .await
+                .err()
+                .context("unproved completion passed")?;
+            assert_eq!(uncertain, unreadable, "{err:#}");
+            let message = format!("{err:#}");
+            if unreadable {
+                assert!(message.contains("did not confirm"), "{message}");
+            } else {
+                assert!(
+                    message.contains("wrote over an object")
+                        && message.contains("If-None-Match: *"),
+                    "{message}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A provider that refuses a second create passes, and the probe is

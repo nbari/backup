@@ -26,7 +26,7 @@ pub(crate) struct Request<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event<'a> {
-    Phase(&'static str),
+    Phase(&'a str),
     Summary(&'a Summary),
 }
 
@@ -92,9 +92,23 @@ pub(crate) async fn run(
         scratch: &scratch,
     };
     let mut prepared_mark = None;
-    if let Some(summary) =
-        already_clean(request, &admitted, &publisher, now, &mut prepared_mark).await?
-    {
+    let clean = already_clean(request, &admitted, &publisher, now, &mut prepared_mark).await?;
+    for at in admitted.outlets()? {
+        if let crate::storage::Store::S3(s3) = at.store
+            && s3.prunes_r2()
+        {
+            let outcome = if clean.is_some() {
+                " Nothing to reclaim; deletion not tested."
+            } else {
+                ""
+            };
+            emit(Event::Phase(&format!(
+                "{}: R2: deletes are final; bucket rules not read.{outcome}",
+                at.name
+            )))?;
+        }
+    }
+    if let Some(summary) = clean {
         return emit(Event::Summary(&summary));
     }
     admitted.prove(request.config, request.name).await?;
@@ -153,7 +167,7 @@ async fn already_clean(
             return Ok(None);
         };
         if let crate::storage::Store::S3(s3) = outlet.store {
-            s3.require_object_lock_off().await?;
+            s3.check_prune_bucket().await?;
         }
         summary.destinations.push(DestinationSummary {
             label: outlet.name.into(),
@@ -305,6 +319,7 @@ impl<'a> Prune<'a> {
     }
 
     async fn cleanup(&mut self, stopped: &Troubles) -> Result<()> {
+        let mut stopped = stopped.clone();
         for _ in 0..=2 {
             let selected: Vec<_> = self
                 .outlets
@@ -315,9 +330,16 @@ impl<'a> Prune<'a> {
             let published =
                 publish_barriers(self.publisher, &selected, &mut self.remaining_publications)
                     .await?;
-            let retry = self.clean_once(stopped, &published.troubles).await?;
+            let retry = self.clean_once(&stopped, &published.troubles).await?;
             if !retry || self.remaining_publications == 0 {
                 break;
+            }
+            for at in &selected {
+                if let crate::storage::Store::S3(s3) = at.store
+                    && let Some(reason) = s3.bucket_lock()
+                {
+                    stopped.push((at.dest_id, reason.into()));
+                }
             }
         }
         Ok(())
