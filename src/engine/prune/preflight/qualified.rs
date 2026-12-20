@@ -221,7 +221,7 @@ pub(super) async fn prove(
     clock: &Clock,
 ) -> Result<(Gate, Report)> {
     // No canary, including a resumed one, until every history is clear.
-    let gate = Gate::inspect(admitted, scratch).await?;
+    let gate = Gate::inspect(admitted, scratch, clock).await?;
     let dir = private_staging(staging)?;
     journal::remove_temporaries(&dir)?;
     let mut markers = admitted

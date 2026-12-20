@@ -53,7 +53,22 @@ pub(crate) struct DestinationSummary {
     pub kept_packs: u64,
     pub deferred_packs: u64,
     pub locked: Option<String>,
+    pub timed: u64,
+    pub earliest_retry: Option<i64>,
+    pub delete_samples: Vec<String>,
     pub reasons: Vec<String>,
+}
+
+impl DestinationSummary {
+    fn deferred_names(&mut self, unbound: &super::delete::Unbound) {
+        self.reasons.extend(unbound.iter().cloned());
+        if unbound.more() != 0 {
+            self.reasons.push(format!(
+                "{} more names deferred for manual review",
+                unbound.more()
+            ));
+        }
+    }
 }
 
 impl Summary {
@@ -132,7 +147,10 @@ pub(crate) async fn run(
     let outlets = admitted.outlets()?;
     let mut prune = Prune::new(&publisher, &outlets, &catalog, recipient);
     // What was removed before a later step failed is still told.
-    let done = prune.execute(request, now, &mut emit, prepared_mark).await;
+    // Admission remains key-only. Enable gate, canary and dispatch together.
+    let done = prune
+        .execute(request, now, &mut emit, prepared_mark, None)
+        .await;
     for (at, report) in outlets.iter().zip(&mut prune.summary.destinations) {
         if let crate::storage::Store::S3(s3) = at.store {
             report.locked = s3.locked_summary();
@@ -144,7 +162,7 @@ pub(crate) async fn run(
     Ok(())
 }
 
-struct PreparedMark {
+pub(super) struct PreparedMark {
     file: tempfile::NamedTempFile,
     plan: PlannedPrune,
 }
@@ -242,12 +260,13 @@ impl<'a> Prune<'a> {
         }
     }
 
-    async fn execute(
+    pub(super) async fn execute(
         &mut self,
         request: &Request<'_>,
         now: Timestamp,
         emit: &mut impl FnMut(Event<'_>) -> Result<()>,
         prepared_mark: Option<PreparedMark>,
+        history: Option<&preflight::history::Gate>,
     ) -> Result<()> {
         emit(Event::Phase("Settling stopped writes and publications"))?;
         let mut stopped = Troubles::new();
@@ -282,7 +301,7 @@ impl<'a> Prune<'a> {
         }
         if old_work {
             emit(Event::Phase("Settling earlier prune work"))?;
-            self.cleanup(&stopped).await?;
+            self.cleanup(&stopped, history).await?;
             if !active || !stopped.is_empty() {
                 return Ok(());
             }
@@ -311,7 +330,7 @@ impl<'a> Prune<'a> {
         emit(Event::Phase(
             "Publishing retention barriers and reclaiming objects",
         ))?;
-        self.cleanup(&stopped).await?;
+        self.cleanup(&stopped, history).await?;
         Ok(())
     }
 
@@ -354,7 +373,11 @@ impl<'a> Prune<'a> {
         Ok(())
     }
 
-    async fn cleanup(&mut self, stopped: &Troubles) -> Result<()> {
+    async fn cleanup(
+        &mut self,
+        stopped: &Troubles,
+        history: Option<&preflight::history::Gate>,
+    ) -> Result<()> {
         // Settling a previous mark may itself publish a newer pair. A new
         // mark needs two acknowledgments of its own, never the old proof.
         let mut remaining_publications = 2;
@@ -367,9 +390,9 @@ impl<'a> Prune<'a> {
                 .collect();
             let published =
                 publish_barriers(self.publisher, &selected, &mut remaining_publications).await?;
-            // Versioned admission stays off until qualified dispatch and
-            // resume land. No live cleanup can supply a history gate yet.
-            let retry = self.clean_once(stopped, &published.troubles, None).await?;
+            let retry = self
+                .clean_once(stopped, &published.troubles, history)
+                .await?;
             if !retry || remaining_publications == 0 {
                 break;
             }
@@ -388,12 +411,19 @@ impl<'a> Prune<'a> {
         let base = self.publisher.scratch.directory();
         if let Some(gate) = history {
             for at in self.outlets {
+                if gate.binding(at.dest_id).is_some() {
+                    self.catalog.reconcile_key_only_deletes(at.ident)?;
+                }
                 if let Err(error) = gate.recheck(at, base).await {
+                    if gate.binding(at.dest_id).is_some() {
+                        super::delete::withhold(self.catalog, at, "head", &format!("{error:#}"))?;
+                    }
                     failures.push((at.dest_id, format!("{error:#}")));
                 }
             }
         }
-        let heads = heads::remove_old_heads(self.publisher, self.outlets, &failures).await;
+        let heads =
+            heads::remove_with_history(self.publisher, self.outlets, &failures, history).await;
         #[cfg(test)]
         super::fault::check(super::fault::Point::BeforeSweep)?;
         let mut blocked = None;
@@ -405,29 +435,44 @@ impl<'a> Prune<'a> {
             .zip(&mut self.summary.destinations)
         {
             summary.reasons.clear();
+            summary.deferred_names(&head.unbound);
             summary.heads += head.removed;
             summary.witnesses = head.kept_witnesses;
             summary.pinned = 0;
             summary.locked_heads = 0;
             summary.young = 0;
             summary.foreign_heads = head.kept_invalid + head.kept_newer;
-            let mut proof_failed = false;
-            if let Some(reason) = &head.reason {
+            let withheld = if let Some(reason) = &head.reason {
                 retry |= head.publication_requested;
-                summary.reasons.push(format!("head cleanup: {reason}"));
-                proof_failed = true;
+                Some(format!("head cleanup: {reason}"))
             } else if !headless
                 && let Some(gate) = history
                 && let Err(error) = gate.recheck(at, base).await
             {
-                summary
-                    .reasons
-                    .push(format!("catalog sweep withheld: {error:#}"));
-                proof_failed = true;
-            } else if !headless {
-                proof_failed |=
-                    Self::sweep_at(self.publisher, at, head, summary, &mut self.recipient).await;
-            }
+                Some(format!("catalog sweep withheld: {error:#}"))
+            } else {
+                None
+            };
+            let proof_failed = if let Some(reason) = withheld {
+                if history.is_some_and(|gate| gate.binding(at.dest_id).is_some()) {
+                    for family in ["manifest", "piece"] {
+                        super::delete::withhold(self.catalog, at, family, &reason)?;
+                    }
+                }
+                summary.reasons.push(reason);
+                true
+            } else {
+                !headless
+                    && Self::sweep_at(
+                        self.publisher,
+                        at,
+                        head,
+                        summary,
+                        &mut self.recipient,
+                        history,
+                    )
+                    .await
+            };
             if proof_failed && blocked.is_none() {
                 blocked = Some(format!("pack deletion waits for proof at {}", at.name));
             }
@@ -447,7 +492,13 @@ impl<'a> Prune<'a> {
                 }
             }
         }
-        Ok(self.clean_packs(&heads, blocked, headless).await? || retry)
+        retry |= self.clean_packs(&heads, blocked, headless, history).await?;
+        if let Some(gate) = history {
+            for (at, summary) in self.outlets.iter().zip(&mut self.summary.destinations) {
+                super::delete::report(self.catalog, at, gate, summary)?;
+            }
+        }
+        Ok(retry)
     }
 
     async fn clean_packs(
@@ -455,6 +506,7 @@ impl<'a> Prune<'a> {
         heads: &[heads::HeadCleanupReport],
         mut blocked: Option<String>,
         headless: bool,
+        history: Option<&preflight::history::Gate>,
     ) -> Result<bool> {
         let mut retry = false;
         let mut prepared = Vec::with_capacity(self.outlets.len());
@@ -505,6 +557,13 @@ impl<'a> Prune<'a> {
             retry |= report.publication_asked_for.is_some();
             prepared.push((plan, report));
         }
+        if let (Some(reason), Some(gate)) = (&blocked, history) {
+            for at in self.outlets {
+                if gate.binding(at.dest_id).is_some() {
+                    super::delete::withhold(self.catalog, at, "pack", reason)?;
+                }
+            }
+        }
         for ((plan, mut report), summary) in
             prepared.into_iter().zip(&mut self.summary.destinations)
         {
@@ -512,7 +571,7 @@ impl<'a> Prune<'a> {
                 let result = if let Some(reason) = blocked.as_deref() {
                     plan.defer(reason, &mut report)
                 } else {
-                    plan.dispatch(&mut report).await
+                    plan.dispatch(&mut report, history).await
                 };
                 if let Err(error) = result {
                     report.deferred_reason = Some(format!("pack cleanup: {error:#}"));
@@ -522,6 +581,7 @@ impl<'a> Prune<'a> {
             summary.bytes += report.deleted_bytes;
             summary.kept_packs = report.kept;
             summary.deferred_packs = report.deferred;
+            summary.deferred_names(&report.unbound);
             summary.reasons.extend(report.kept_reason);
             summary.reasons.extend(report.deferred_reason);
         }
@@ -534,12 +594,16 @@ impl<'a> Prune<'a> {
         head: &heads::HeadCleanupReport,
         summary: &mut DestinationSummary,
         recipient: &mut sweep::Recipient<'_>,
+        history: Option<&preflight::history::Gate>,
     ) -> bool {
         let mut report = sweep::CatalogSweepReport::default();
-        if let Err(error) = sweep::sweep_at(publisher, at, head, &mut report, recipient).await {
+        if let Err(error) =
+            sweep::sweep_at(publisher, at, head, &mut report, recipient, history).await
+        {
             report.reason = Some(format!("{error:#}"));
         }
         summary.catalog += report.removed;
+        summary.deferred_names(&report.unbound);
         summary.locked_heads = report.locked_heads;
         summary.pinned = report.kept;
         summary.young = report.deferred_young;

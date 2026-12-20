@@ -26,6 +26,7 @@ pub(crate) struct HeadCleanupReport {
     pub kept_invalid: u64,
     pub kept_newer: u64,
     pub deferred: u64,
+    pub unbound: delete::Unbound,
     pub reason: Option<String>,
     proof: Option<PairProof>,
     headless_marker: Option<[u8; 16]>,
@@ -197,10 +198,20 @@ impl Index {
 }
 
 /// Prove the current retained pair and remove heads it supersedes.
+#[cfg(test)]
 pub(super) async fn remove_old_heads(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
     blocked: &[(i64, String)],
+) -> Vec<HeadCleanupReport> {
+    remove_with_history(publisher, outlets, blocked, None).await
+}
+
+pub(super) async fn remove_with_history(
+    publisher: &Publisher<'_>,
+    outlets: &[Outlet<'_>],
+    blocked: &[(i64, String)],
+    history: Option<&super::preflight::history::Gate>,
 ) -> Vec<HeadCleanupReport> {
     let mut reports = Vec::with_capacity(outlets.len());
     for outlet in outlets {
@@ -216,7 +227,7 @@ pub(super) async fn remove_old_heads(
             report.reason = Some(reason.clone());
         } else {
             let result = match pair {
-                Ok(pair) => clean_at(publisher, outlet, &pair, &mut report).await,
+                Ok(pair) => clean_at(publisher, outlet, &pair, &mut report, history).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
@@ -233,6 +244,7 @@ async fn clean_at(
     outlet: &Outlet<'_>,
     pair: &[RetainedClosure],
     report: &mut HeadCleanupReport,
+    history: Option<&super::preflight::history::Gate>,
 ) -> Result<()> {
     let id = outlet.dest_id;
     let [newer, older] = pair else {
@@ -276,9 +288,27 @@ async fn clean_at(
     }
     let (older_gen, newer_gen) = (older.publication.generation, newer.publication.generation);
     // Confirm the current tip before classifying or sending any deletes.
-    let catalog = super::open_catalog(publisher.config_dir, publisher.name)?;
+    let catalog = publisher.recorder.call(|db| Ok(db.clone())).await?;
     fence_at(&catalog, publisher, outlet).await?;
-    if let Some(reason) = resume_pending_heads(publisher, outlet, older_gen, report).await? {
+    let qualified = delete::Qualified::new(&catalog, publisher, outlet, history)?;
+    if let Some(site) = &qualified {
+        report.removed += site
+            .resume("head", |row| {
+                Ok(
+                    if matches!(row.key, ObjectKey::Head(g) if g.get() < older_gen) {
+                        delete::Reproof::Ready
+                    } else {
+                        delete::Reproof::Refused("head is not below the older retained witness")
+                    },
+                )
+            })
+            .await?;
+        report.deferred = catalog.pending_head_deletes(outlet.ident)?;
+        if report.deferred != 0 {
+            report.reason = Some("an earlier versioned head is still pending".into());
+            return Ok(());
+        }
+    } else if let Some(reason) = resume_pending_heads(publisher, outlet, older_gen, report).await? {
         report.reason = Some(reason);
         return Ok(());
     }
@@ -294,7 +324,17 @@ async fn clean_at(
         report.reason = Some("an old head could not be read conclusively".into());
         return Ok(());
     }
-    journal_heads(publisher, outlet, &index, older_gen, report).await?;
+    if let Some(site) = qualified {
+        send_versioned_heads(&site, &index, older_gen, report).await?;
+        report.deferred =
+            catalog.pending_head_deletes(outlet.ident)? + u64::try_from(report.unbound.len())?;
+        if report.deferred != 0 {
+            // Do not sweep even part of an old head's closure on a wait.
+            report.reason = Some("versioned head deletion pending".into());
+        }
+    } else {
+        journal_heads(publisher, outlet, &index, older_gen, report).await?;
+    }
     if report.reason.is_none() {
         report.proof = Some(PairProof {
             pair: [*newer, *older],
@@ -303,6 +343,28 @@ async fn clean_at(
         });
     }
     Ok(())
+}
+
+async fn send_versioned_heads(
+    site: &delete::Qualified<'_>,
+    index: &Index,
+    older: u64,
+    report: &mut HeadCleanupReport,
+) -> Result<()> {
+    let mut after = 0;
+    loop {
+        let page = index.eligible_page(after)?;
+        let Some(ObjectKey::Head(last)) = page.last() else {
+            return Ok(());
+        };
+        after = last.get();
+        for key in &page {
+            report.removed += u64::from(
+                site.candidate(key, i64::try_from(older)?, &mut report.unbound)
+                    .await?,
+            );
+        }
+    }
 }
 
 pub(super) async fn fence_at(

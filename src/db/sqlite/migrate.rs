@@ -42,7 +42,7 @@ const _: () = assert!(MIGRATIONS.len() as u64 == (CATALOG_FORMAT - OLDEST_FORMAT
 const _: Step = |tx, rebuild| rebuild.tables(tx, |tables| tables.table("", |_, _| Ok(())));
 
 const SCHEMAS: [&str; MIGRATIONS.len() + 1] = [include_str!(
-    "../../../tests/fixtures/catalog/schema-47.sql"
+    "../../../tests/fixtures/catalog/schema-48.sql"
 )];
 
 #[derive(Clone, Copy)]

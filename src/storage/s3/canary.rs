@@ -15,8 +15,7 @@ use anyhow::{Context, Result, ensure};
 use s3m_core::s3::{
     Error, RequestOptions,
     actions::{
-        AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, DeleteObject, Part,
-        PutObjectReader,
+        AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, Part, PutObjectReader,
     },
     checksum::{Checksum, ChecksumAlgorithm},
     object_lock::{ObjectLock, ObjectLockMode},
@@ -25,6 +24,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod evidence;
+
+impl Binding {
+    pub(crate) const fn locked(&self) -> bool {
+        matches!(self.lock, Lock::On(_))
+    }
+}
 
 // The journal format denotes enabled versioning only. MFA enabled, R2
 // and key-only stores cannot produce this binding.
@@ -240,17 +245,7 @@ impl Sample {
     }
 
     pub async fn delete(&self, id: &str) -> Result<()> {
-        ensure!(valid_id(id), "invalid bound version ID");
-        let answer = DeleteObject::new(&self.name())
-            .version_id(Some(id.to_owned()))
-            .request(self.store.s3())
-            .await
-            .map_err(|e| self.store.error(Op::Delete, &self.key, Kind::of(&e)))?;
-        ensure!(
-            answer.version_id.as_deref() == Some(id) && !answer.delete_marker,
-            "unconfirmed versioned canary delete"
-        );
-        Ok(())
+        self.store.delete_data_version(&self.key, id).await
     }
 }
 

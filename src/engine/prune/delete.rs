@@ -1,7 +1,11 @@
 //! Resume archival deletes from the synced catalog journal.
 
+mod version;
+pub(super) use crate::engine::verify::Sample as Unbound;
+pub(super) use version::{Qualified, Reproof};
+
 use crate::{
-    db::sqlite::{Destination, SqliteCatalog},
+    db::sqlite::{DeleteMode, DeleteWait, Destination, SqliteCatalog},
     engine::{destination, publish::Outlet},
     storage::{BlobStore, Store},
     utils::tag::CatalogKey,
@@ -26,7 +30,7 @@ pub(crate) async fn resume(
 /// Dispatch the journaled deletes of heads, and of nothing else: every one
 /// of a generation below `older`, the older of the two retained catalogs
 /// that the caller proved at the destination in this invocation. A delete
-/// of another head is given up in the journal, and nothing is sent by the
+/// of another head is refused in the journal, and nothing is sent by the
 /// call that finds one.
 pub(crate) async fn resume_heads(
     catalog: &SqliteCatalog,
@@ -40,13 +44,13 @@ pub(crate) async fn resume_heads(
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
     let reason = format!(
         "the delete named a head that is not below the older retained catalog \
-         (generation {older}) and was given up"
+         (generation {older})"
     );
     let refused = catalog.refuse_head_deletes(ident, older, &reason)?;
     if refused != 0 {
         return Err(anyhow::Error::new(HeadsRefused(refused)).context(format!(
             "{}: {refused} journaled delete(s) named a head that is not below the older \
-             retained catalog (generation {older}) and were given up; nothing was sent",
+             retained catalog (generation {older}); nothing was sent",
             dest.label()
         )));
     }
@@ -77,14 +81,14 @@ pub(super) async fn resume_packs(
     resume_for(catalog, dest, store, key, Some("pack")).await
 }
 
-/// How many journaled deletes of heads [`resume_heads`] gave up, sending
+/// How many journaled deletes of heads [`resume_heads`] refused, sending
 /// nothing.
 #[derive(Debug)]
 pub(crate) struct HeadsRefused(pub u64);
 
 impl std::fmt::Display for HeadsRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} deletes of heads were given up", self.0)
+        write!(f, "{} deletes of heads were refused", self.0)
     }
 }
 
@@ -99,6 +103,34 @@ fn start(family: Option<&str>) -> Option<(String, String, i64)> {
         Some(kind) => Some((kind.to_owned(), String::new(), 0)),
         None => Some(("head\0".to_owned(), String::new(), 0)),
     }
+}
+
+async fn check_unversioned(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    pinned: &Store,
+    page: &[crate::db::sqlite::DeleteIntent],
+) -> Result<()> {
+    if let Store::S3(s3) = pinned
+        && !s3.prunes_r2()
+    {
+        s3.check_prune_bucket(dest.retention).await?;
+    }
+    for row in page {
+        if !matches!(
+            (&row.mode, pinned),
+            (DeleteMode::Disk, Store::Local(_)) | (DeleteMode::KeyOnly, Store::S3(_))
+        ) {
+            catalog.park_delete(
+                row,
+                DeleteWait::ModeChanged,
+                "delete mode changed; inspect before --abandon-delete",
+            )?;
+            anyhow::bail!("delete mode changed at {}", dest.label());
+        }
+        ensure!(row.wait.is_none(), "delete is parked at {}", dest.label());
+    }
+    Ok(())
 }
 
 async fn resume_for(
@@ -138,11 +170,13 @@ async fn resume_for(
                 break;
             };
             cursor = Some(cursor_of(last));
+            check_unversioned(catalog, dest, &pinned, &page).await?;
             let keys: Vec<_> = page.iter().map(|intent| intent.key.clone()).collect();
             #[cfg(test)]
             if family == Some("pack") {
                 super::fault::check(super::fault::Point::BeforePackRequest)?;
             }
+            catalog.start_delete_page(&page)?;
             let outcomes = match pinned.delete_batch_reasons(&keys).await {
                 Ok(outcomes) => outcomes,
                 Err(error) => {
@@ -262,15 +296,20 @@ pub(super) fn pending_matches_locks(
             }
             continue;
         };
-        // Recording an attempt supersedes the previous one for that name,
-        // so membership and equal counts prove equality without a second set.
+        // The unique active-name index makes membership and equal counts
+        // sufficient. A family refusal is independent of a previous lock.
         let mut remaining = s3.locked_count();
         let mut cursor = None;
         loop {
             let page = name_page(catalog, at.ident, cursor.as_ref(), None)?;
             let Some(last) = page.last() else { break };
             if page.len() > remaining
-                || page.iter().any(|row| row.confirmed || !s3.locked(&row.key))
+                || page.iter().any(|row| {
+                    row.confirmed
+                        || row.wait.is_some()
+                        || row.mode != DeleteMode::KeyOnly
+                        || !s3.locked(&row.key)
+                })
             {
                 return Ok(false);
             }
@@ -282,6 +321,75 @@ pub(super) fn pending_matches_locks(
         }
     }
     Ok(true)
+}
+
+/// Work withheld before the per-object proof still owes that proof.
+/// Do not replace a more specific wait or a dispatched receipt.
+pub(super) fn withhold(
+    db: &SqliteCatalog,
+    at: &Outlet<'_>,
+    family: &str,
+    reason: &str,
+) -> Result<()> {
+    let family = Some(family);
+    let mut cursor = start(family);
+    loop {
+        let page = name_page(db, at.ident, cursor.as_ref(), family)?;
+        let Some(last) = page.last() else {
+            return Ok(());
+        };
+        cursor = Some(cursor_of(last));
+        for row in page {
+            // Key-only receipts were reconciled before the family proof.
+            if row.wait.is_none() {
+                db.park_delete(&row, DeleteWait::Proof, reason)?;
+            }
+        }
+    }
+}
+
+pub(super) fn report(
+    db: &SqliteCatalog,
+    at: &Outlet<'_>,
+    gate: &super::preflight::history::Gate,
+    summary: &mut super::live::DestinationSummary,
+) -> Result<()> {
+    if gate.binding(at.dest_id).is_none() {
+        return Ok(());
+    }
+    summary.timed = 0;
+    summary.earliest_retry = None;
+    summary.delete_samples.clear();
+    let mut cursor = None;
+    let mut blockers = 0_u64;
+    loop {
+        let page = name_page(db, at.ident, cursor.as_ref(), None)?;
+        let Some(last) = page.last() else { break };
+        cursor = Some(cursor_of(last));
+        for row in page {
+            if let Some(DeleteWait::Timed(until)) = row.wait {
+                summary.timed += 1;
+                summary.earliest_retry =
+                    Some(summary.earliest_retry.map_or(until, |old| old.min(until)));
+            } else {
+                blockers += 1;
+            }
+            if summary.delete_samples.len() < 20 {
+                let reason = row.reason.as_deref().unwrap_or("confirmation outstanding");
+                summary.delete_samples.push(format!(
+                    "{} (attempt {}): {reason}",
+                    at.store.object_name(&row.key),
+                    row.attempt
+                ));
+            }
+        }
+    }
+    if blockers != 0 {
+        summary
+            .reasons
+            .push(format!("{blockers} archival delete(s) need attention"));
+    }
+    Ok(())
 }
 
 fn note_all(

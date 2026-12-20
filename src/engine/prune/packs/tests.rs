@@ -386,17 +386,55 @@ fn barrier(catalog: &SqliteCatalog) -> Result<i64> {
 
 fn journal(catalog: &SqliteCatalog, hash: PackHash) -> Result<i64> {
     let dest = dest(catalog)?;
+    catalog.record_archival_deletes(
+        dest.id,
+        dest.ident.context("marker")?,
+        &[pack_key(catalog, hash)?],
+        barrier(catalog)?,
+    )
+}
+
+fn pack_key(catalog: &SqliteCatalog, hash: PackHash) -> Result<ObjectKey> {
     let len: u32 = Connection::open(catalog.db_path())?.query_row(
         "SELECT len FROM Packs WHERE hash = ?1",
         [hash.as_bytes().as_slice()],
         |r| r.get(0),
     )?;
-    catalog.record_archival_deletes(
-        dest.id,
-        dest.ident.context("marker")?,
-        &[ObjectKey::Pack(hash, u64::from(len))],
-        barrier(catalog)?,
-    )
+    Ok(ObjectKey::Pack(hash, u64::from(len)))
+}
+
+#[tokio::test]
+async fn refused_packs_do_not_count_parked_receipts_as_given_up() -> Result<()> {
+    use crate::db::sqlite::DeleteWait;
+
+    let backup = Backup::new(&[true])?;
+    let first = backup.seed(&[KEPT, DEAD]).await?;
+    let second = backup.seed(&[DEAD]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let pass = Pass::new(&backup).await?;
+    let heads = pass.clean_catalog(true).await?;
+    let db = &pass.catalog;
+    let dest = pass.first()?;
+    let ident = dest.ident.context("marker")?;
+    let attempt = journal(db, first)?;
+    db.start_delete_page(&db.delete_attempt_rows(ident, attempt)?)?;
+    db.reconcile_key_only_deletes(ident)?;
+    let key = pack_key(db, second)?;
+    let bound = db.record_version_delete(dest.id, ident, &key, barrier(db)?, "original")?;
+    Connection::open(db.db_path())?.execute("DELETE FROM HeldVersions", [])?;
+
+    let report = pass.packs(&heads).await?;
+    assert_eq!(report.intents_given_up, 0, "{report:?}");
+    assert_eq!(
+        db.delete_attempt(ident, attempt)?.wait,
+        Some(DeleteWait::ModeChanged)
+    );
+    assert_eq!(
+        db.delete_attempt(ident, bound.attempt)?.wait,
+        Some(DeleteWait::Proof)
+    );
+    Ok(())
 }
 
 #[tokio::test]

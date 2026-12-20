@@ -643,31 +643,38 @@ barrier, or a changed bucket mode). Dispatch loops select only `pending` rows
 that pass a fresh proof at the current fences, never a parked one, so
 suppressing deactivation cannot let the generic loop send an ineligible row.
 
-* A refusal parks instead of deactivating: the pack path (a failed survivor
+* A refusal parks a version-bound attempt instead of deactivating it:
+  the pack path (a failed survivor
   check that raises the barrier, today `recheck_pending`), the head path
   (`delete.rs` refusal) and the sweep path (`reprove_pending`: a new pin, a
   young object, a marker) keep the attempt, its ID, mode and version, and
   record the reason. `record_batch` supersession is suppressed for
-  `pending` rows with a version and for every `parked` row; a disk or
-  never-versioned key-only row without a dispatch keeps today's deactivation.
+  `pending` rows with a version and for every `parked` row. A refused disk
+  or never-versioned key-only row (including R2) is deactivated even after
+  dispatch. A fresh candidate still needs its own proof.
 * Unparking is a fresh proof of the same family under the current marker/tip
   fences, exact-name history and lock reads, under the writer lock: parked to
   `pending` with the same attempt, or settled by the absence-only path.
   A changed version or new history stays parked as a blocker.
-* A row whose mode no longer fits the bucket (a key-only row after the bucket
-  was enabled for versioning) is parked as `mode-changed`. It counts as an
-  outstanding retirement, so no second retention selection is applied; the
-  message names the way out.
+* When versioning is enabled, park a started key-only row as `mode-changed`
+  and give up unsent key-only rows automatically. A parked row counts as
+  an outstanding retirement, so no second retention selection is applied;
+  the message names the way out.
 * `prune --abandon-delete DESTINATION ATTEMPT`, under the writer lock, makes
   a permanently ineligible row `cancelled` (inactive). It never clears a
   pack map, never marks the copy `deleted` and never counts the replacement
   as removed: the pack stays retiring and its barrier pinned until a fresh
-  proof makes a new attempt with its own ID, mode and version. Refused for a
-  row whose dispatch was sent until a complete listing shows the exact version
-  present or absent; absence settles it instead. A delete that lands after a
-  cancellation is a copy lost on record and found like any gone copy.
+  proof makes a new attempt with its own ID, mode and version. A dispatched
+  version-bound row requires a complete listing showing the exact version
+  present or absence proved for settlement. A dispatched key-only row has no
+  bound ID; a complete listing allows cancellation, not settlement.
+  A delete that lands after a
+  cancellation lands on a versioned bucket and leaves a delete marker over
+  the pack's bytes: the copy stays retiring and is reported by name
+  (below); once the versions and the marker at that name are removed by
+  hand, the next prune settles it by confirmed absence, never repair.
 * Bound, waiting and uncertain rows survive candidate scans and barrier
-  changes, and the pack candidate logic keeps skipping accepted pending rows
+  changes, and the pack candidate logic skips accepted and parked names
   once waits, refusals or reproofs exist (tested with the actual pack, head
   and sweep refusal paths, a raised barrier, a crash before and after
   dispatch, and a key-only attempt that crosses a bucket-mode change).
@@ -713,6 +720,92 @@ Denial or uncertainty leaves the intent active. A fresh successful read
 of an extended lock can reclassify a denial as a timed wait; otherwise
 report it as an error. Keep existing copy/map reclamation and barrier
 clearing transactions. Run and repair never dispatch these requests.
+
+**Step 4a choices (still disabled).** Format 48 adds `delete_mode`,
+`version_id`, `dispatch_started`, `wait_kind` and `retry_at` to
+`DeleteIntents`. No migration; 0.5.1 is the first release to write it.
+These are local deletion evidence, not browse history. Parked means active
+and pending with a non-null wait kind: edit, retention, status and barrier
+queries must still see the debt. Only one active pending row can own a
+physical name. Each version gets its own attempt. The retry is a UTC Unix
+second rounded up, never authority to delete. A hold takes precedence over
+a date. Recheck both even on a retry before that date.
+
+Require a 204 with one matching version ID and no marker header, not
+even an explicit false, for both the canary and the archive. On 2026-12-20
+AWS echoed the ID for current, noncurrent, already gone and never issued
+versions alike. Only the fresh complete listing and ordinary absence proof
+can confirm removal. A marker delete and a key-only delete both returned
+`x-amz-delete-marker: true`; neither acknowledges a data-version delete.
+The versioned POST returned `Deleted` with `Key` and `VersionId` alone
+(`tests/fixtures/s3/aws-delete-version.xml`, representative prefix).
+It cannot acknowledge a key-only batch. Versioned dispatch uses single
+DELETEs only. A lost or invalid answer leaves the row for a
+fresh pass, never a blind resend. If a versioned head must wait, withhold
+the sweep there and dependent pack work rather than assume anything about
+its closure. No other site may infer that the head disappeared.
+
+On a versioned binding, before any family refusal, give up earlier key-only
+rows whose dispatch never started. The bit is committed before any send,
+so nothing can have landed. Only started key-only rows park as `mode-changed`.
+Neither case upgrades a receipt; a new candidate needs its own proof.
+Without a binding, give up a refused legacy row whether or not its send
+started. A parked pack reserves its name even when its attempt barrier
+is above the current proof.
+
+Under the writer lock, abandon checks every parked receipt of the named
+attempt at that destination, including a legacy batch. It sends no delete.
+Fence once before the batch and again before each cancellation following
+a listing. An incomplete check leaves that row parked without blocking its
+siblings.
+For a dispatched key-only row require a complete, well-formed version
+listing, then cancel regardless of its contents (including `null`, markers,
+other versions or an empty history). This exception never authorizes
+reclamation. For a dispatched version-bound row refuse a replacement or
+ambiguous history; settle complete absence only with fresh family proof.
+Cancellation alone leaves retiring copies and
+barriers in place. Keep `--abandon-delete` parsing and dispatch together
+in 4b: advertising a flag without a live gate would either promise an
+operation that cannot run or open a second way around admission. 4b
+enables qualification, both cleanup passes and that command together,
+with status JSON, presentation and exit decisions. Until then live prune
+supplies no history gate and refuses versioned buckets before mutation.
+
+An unbindable candidate is deferred by name with its reason. Continue
+the family without clearing ambiguous history. A head left behind still
+withholds the sweep and dependent pack work. An absent retiring pack
+without a bound receipt stays on record as retiring and is reported by
+name. Repair does not change it: it records losses only for counted copies,
+and a failed read of a retiring fallback leaves its row unchanged, as it
+must. Left so, the retiring row keeps earlier pack work pending and holds
+back new retention for the whole backup, so 4b must settle it in prune:
+when the candidate's complete, untruncated history has no entry at the
+exact name (no data version, no `null`, no marker) and the HEAD is 404,
+under the same gate proof the candidate passed in that pass (kept versions
+held and sealed there, both retained heads cover the retirement, other
+markers credited, survivors checked, no write intent for the pack), settle
+the retiring copy without a send, after a fence, as a confirmed delete is
+settled (the copy becomes deleted and its map goes once nothing else uses
+it), counted as settled rather than as removed bytes. The settling commit
+is guarded: either a journaled absence-only receipt (fence, read the
+history again, then settle through the receipt), or one transaction that
+checks the copy is still retiring with the `retired_gen` the gate proved
+against the barrier, so the map is never dropped for a row that changed
+between the proof and the commit. A crash before that
+commit leaves nothing done. If the history is not empty (a marker on top,
+`null` or extra versions), the copy stays retiring and is reported by name,
+never cleared; the message says that once the versions and markers at that
+name are removed by hand the next prune settles it, and status says that it
+holds back new retention. Every unbindable candidate is told today as
+"deferred for manual review"; 4b tells apart what needs the operator (a
+non-empty history at the name) from what settles by itself (an empty
+history) and from a transient read error, in the same pending-versus-
+actionable split as `delete::report`. Test a pack with a marker on top and
+one with extra versions.
+
+For 4b, distinguish an ordinary pending confirmation from an actionable
+blocker in `delete::report`, the versioned status JSON and exit-status
+tests. Do not count every non-timed receipt as needing operator attention.
 
 ### What commands say
 

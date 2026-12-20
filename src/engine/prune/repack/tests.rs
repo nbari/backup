@@ -524,6 +524,34 @@ fn loose_catalog_object(
 }
 
 #[tokio::test]
+async fn review_dispatched_sweep_row_whose_object_is_gone_does_not_wedge_disk() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.history().await?;
+    let head = backup.clean_heads(0).await?;
+    let catalog = backup.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .context("destination")?;
+    let ident = dest.ident.context("marker")?;
+    let (loose, path) = loose_catalog_object(&backup, "catalog-manifests", b"review loose", true)?;
+    catalog.record_archival_deletes(dest.id, ident, &[ObjectKey::CatalogManifest(loose)], 0)?;
+    let rows = catalog.delete_intents_name_page(ident, None, 10)?;
+    catalog.start_delete_page(&rows)?;
+    fs::remove_file(&path)?; // The unlink landed; stopped before mark.
+    let first = backup.sweep_catalog(0, head).await?;
+    let head = backup.clean_heads(0).await?;
+    let second = backup.sweep_catalog(0, head).await?;
+    assert!(
+        first.reason.is_none() && second.reason.is_none(),
+        "{first:?} / {second:?}"
+    );
+    assert_eq!(catalog.pending_sweep_deletes(ident, "manifest")?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn sweep_keeps_pins_and_young_objects_and_resumes_old_intents() -> Result<()> {
     let backup = Backup::new()?;
     backup.history().await?;
@@ -1006,6 +1034,7 @@ async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
         crate::storage::ObjectKey::Head(crate::storage::Generation::new(older)?),
     ];
     catalog.record_archival_deletes(dest.id, ident, &keys, 0)?;
+    catalog.start_delete_page(&catalog.delete_intents_name_page(ident, None, 10)?)?;
     let report = backup.clean_heads(0).await?;
     let reason = report.reason.as_deref().context("the cleanup went on")?;
     assert!(reason.contains("not below"), "{reason}");

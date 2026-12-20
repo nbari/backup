@@ -25,10 +25,19 @@ CREATE TABLE DeleteIntents (
     generation INTEGER NOT NULL CHECK (generation >= 0),
     attempt INTEGER NOT NULL CHECK (attempt >= 1),
     barrier_gen INTEGER NOT NULL CHECK (barrier_gen >= 0),
-    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'settled')),
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'settled', 'cancelled')),
     confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     reason TEXT,
+    delete_mode TEXT NOT NULL CHECK (delete_mode IN ('disk', 's3-key-only', 's3-version')),
+    version_id TEXT CHECK (version_id != '' AND version_id != 'null'
+        AND version_id NOT GLOB '*[^!-~]*' AND instr(version_id, char(0)) = 0),
+    dispatch_started INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_started IN (0, 1)),
+    wait_kind TEXT CHECK (wait_kind IN ('timed', 'hold', 'proof', 'mode-changed', 'uncertain')),
+    retry_at INTEGER,
+    CHECK ((delete_mode = 's3-version') = (version_id IS NOT NULL)),
+    CHECK ((wait_kind IS 'timed') = (retry_at IS NOT NULL)),
+    CHECK (state != 'cancelled' OR active = 0),
     UNIQUE (ident, kind, name, attempt),
     CHECK ((kind = 'head') = (generation > 0)),
     CHECK (kind != 'head' OR object_len = 0)
@@ -37,7 +46,12 @@ CREATE INDEX idx_delete_intents_page ON DeleteIntents(ident, active, state, inte
 CREATE INDEX idx_delete_intents_name ON DeleteIntents(ident, active, state, kind, name, intent_id);
 CREATE INDEX idx_delete_intents_archive ON DeleteIntents(ident, active, intent_id);
 CREATE INDEX idx_delete_intents_active ON DeleteIntents(active, state, kind, ident);
+CREATE UNIQUE INDEX idx_delete_intents_one ON DeleteIntents(ident, kind, name)
+    WHERE active = 1 AND state = 'pending';
 ";
+
+mod progress;
+pub(crate) use progress::{DeleteMode, DeleteWait};
 
 /// One journal row. Its identity is stable across a stopped dispatch.
 #[derive(Clone, Debug)]
@@ -51,6 +65,9 @@ pub(crate) struct DeleteIntent {
     pub barrier: i64,
     pub reason: Option<String>,
     pub confirmed: bool,
+    pub mode: DeleteMode,
+    pub started: bool,
+    pub wait: Option<DeleteWait>,
 }
 
 fn fields(key: &ObjectKey) -> Result<(&'static str, [u8; 32], i64, i64)> {
@@ -100,7 +117,43 @@ fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
 const PENDING_PACKS: &str = "SELECT count(*) FROM DeleteIntents
     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'pack'";
 
-const DEACTIVATE_PACK_DELETE: &str = "UPDATE DeleteIntents SET active = 0 WHERE intent_id = ?1";
+const DEACTIVATE_DELETE: &str = "UPDATE DeleteIntents SET active = 0, reason = ?10
+    WHERE intent_id = ?1 AND ident = ?2 AND receipt = ?3 AND kind = ?4
+      AND hash = ?5 AND object_len = ?6 AND generation = ?7 AND attempt = ?8
+      AND state = 'pending' AND active = 1 AND name = ?9 AND delete_mode = ?11
+      AND version_id IS NULL AND (delete_mode = 'disk' OR wait_kind IS NOT 'mode-changed')";
+
+// An unlink or key-only delete can be given up even after a possible send.
+// Only version bindings and key-only receipts stranded by a mode change survive.
+fn refuse_in(db: &rusqlite::Connection, row: &DeleteIntent, reason: &str) -> Result<bool> {
+    match row.mode {
+        DeleteMode::Version(_) => {
+            progress::wait_in(db, row, Some(DeleteWait::Proof), Some(reason))?;
+            return Ok(false);
+        }
+        DeleteMode::KeyOnly if row.wait == Some(DeleteWait::ModeChanged) => return Ok(false),
+        DeleteMode::Disk | DeleteMode::KeyOnly => {}
+    }
+    let (kind, hash, len, generation) = fields(&row.key)?;
+    let changed = db.execute(
+        DEACTIVATE_DELETE,
+        params![
+            row.id,
+            row.ident,
+            row.receipt,
+            kind,
+            hash,
+            len,
+            generation,
+            row.attempt,
+            row.name,
+            reason,
+            row.mode.name()
+        ],
+    )?;
+    ensure!(changed == 1, "delete intent changed before deactivation");
+    Ok(true)
+}
 
 const CLEAR_PACK_BARRIER: &str = "UPDATE Destinations AS d SET prune_barrier_gen = 0
     WHERE dest_id = ?1 AND ident = ?2 AND prune_barrier_gen > 0
@@ -117,25 +170,25 @@ impl SqliteCatalog {
         Ok(u64::try_from(count)?)
     }
 
-    /// Give up stopped pack intents whose current proof was refused.
+    /// Count only the legacy pack intents actually given up on refusal.
     pub(crate) fn deactivate_pack_deletes(
         &self,
         page: &[DeleteIntent],
         reason: &str,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         ensure!(page.len() <= 1000, "invalid pack intent page");
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut given_up = 0;
         for intent in page {
             ensure!(
                 matches!(intent.key, ObjectKey::Pack(..)),
                 "not a pack intent"
             );
-            note_in(&tx, intent, reason)?;
-            tx.execute(DEACTIVATE_PACK_DELETE, [intent.id])?;
+            given_up += u64::from(refuse_in(&tx, intent, reason)?);
         }
         tx.commit()?;
-        Ok(())
+        Ok(given_up)
     }
 
     pub(crate) fn clear_pack_barrier(&self, dest: i64, ident: [u8; 16]) -> Result<()> {
@@ -153,6 +206,43 @@ impl SqliteCatalog {
         keys: &[ObjectKey],
         barrier: i64,
     ) -> Result<i64> {
+        self.record_attempt(dest, ident, keys, barrier, None)
+    }
+
+    pub(crate) fn record_version_delete(
+        &self,
+        dest: i64,
+        ident: [u8; 16],
+        key: &ObjectKey,
+        barrier: i64,
+        version: &str,
+    ) -> Result<DeleteIntent> {
+        let attempt = self.record_attempt(
+            dest,
+            ident,
+            std::slice::from_ref(key),
+            barrier,
+            Some(version),
+        )?;
+        let (kind, hash, _, generation) = fields(key)?;
+        let row = self
+            .pending_delete(ident, kind, &physical_name(kind, &hash, generation))?
+            .ok_or_else(|| anyhow!("version binding missing"))?;
+        ensure!(
+            row.attempt == attempt,
+            "name already bound to another delete"
+        );
+        Ok(row)
+    }
+
+    fn record_attempt(
+        &self,
+        dest: i64,
+        ident: [u8; 16],
+        keys: &[ObjectKey],
+        barrier: i64,
+        version: Option<&str>,
+    ) -> Result<i64> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attempt: i64 = tx.query_row(
@@ -161,7 +251,7 @@ impl SqliteCatalog {
             [],
             |row| row.get(0),
         )?;
-        record_batch(&tx, dest, ident, keys, attempt, barrier)?;
+        record_batch(&tx, dest, ident, keys, attempt, barrier, version)?;
         tx.commit()?;
         Ok(attempt)
     }
@@ -177,9 +267,8 @@ impl SqliteCatalog {
         u64::try_from(count).map_err(Into::into)
     }
 
-    /// Give up every pending delete of a head of generation `older` or above
-    /// at the marker, with the reason: such a head is retained, pending or
-    /// the newest, and no delete of it is ever sent. How many there were.
+    /// Refuse heads at or above the older witness. A parked row stays
+    /// in the index, so page by ID.
     pub(crate) fn refuse_head_deletes(
         &self,
         ident: [u8; 16],
@@ -190,24 +279,23 @@ impl SqliteCatalog {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut refused = 0_u64;
+        let mut after = 0;
         loop {
-            // A row given up leaves this page, so there is no cursor to keep.
             let page = tx
                 .prepare_cached(
-                    "SELECT intent_id FROM DeleteIntents
+                    "SELECT * FROM DeleteIntents
                      WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'
-                       AND generation >= ?2 LIMIT 64",
+                       AND generation >= ?2 AND intent_id > ?3 ORDER BY intent_id LIMIT 64",
                 )?
-                .query_map(params![ident.as_slice(), older], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .query_and_then(params![ident.as_slice(), older, after], progress::decode)?
+                .collect::<Result<Vec<_>>>()?;
             if page.is_empty() {
                 break;
             }
-            for id in page {
-                refused += u64::try_from(tx.execute(
-                    "UPDATE DeleteIntents SET active = 0, reason = ?2 WHERE intent_id = ?1",
-                    params![id, reason],
-                )?)?;
+            for row in page {
+                after = row.id;
+                refuse_in(&tx, &row, reason)?;
+                refused += 1;
             }
         }
         tx.commit()?;
@@ -220,27 +308,14 @@ impl SqliteCatalog {
         intent: &DeleteIntent,
         reason: &str,
     ) -> Result<()> {
-        let (kind, hash, len, generation) = fields(&intent.key)?;
-        ensure!(kind == "manifest" || kind == "piece", "not a sweep intent");
-        let changed = self.pool.get()?.execute(
-            "UPDATE DeleteIntents SET active = 0, reason = ?10
-             WHERE intent_id = ?1 AND ident = ?2 AND receipt = ?3 AND kind = ?4
-               AND hash = ?5 AND object_len = ?6 AND generation = ?7 AND attempt = ?8
-               AND state = 'pending' AND active = 1 AND name = ?9",
-            params![
-                intent.id,
-                intent.ident.as_slice(),
-                intent.receipt.as_slice(),
-                kind,
-                hash.as_slice(),
-                len,
-                generation,
-                intent.attempt,
-                intent.name,
-                reason
-            ],
-        )?;
-        ensure!(changed == 1, "sweep intent changed before deactivation");
+        ensure!(
+            matches!(
+                intent.key,
+                ObjectKey::CatalogManifest(_) | ObjectKey::CatalogPiece(_)
+            ),
+            "not a sweep intent"
+        );
+        refuse_in(&*self.pool.get()?, intent, reason)?;
         Ok(())
     }
 
@@ -267,7 +342,7 @@ impl SqliteCatalog {
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        record_batch(&tx, dest, ident, keys, attempt, barrier)?;
+        record_batch(&tx, dest, ident, keys, attempt, barrier, None)?;
         tx.execute(
             "UPDATE DeleteAttemptCounter SET next_attempt = max(next_attempt, ?1 + 1)
              WHERE singleton = 1",
@@ -285,6 +360,7 @@ fn record_batch(
     keys: &[ObjectKey],
     attempt: i64,
     barrier: i64,
+    version: Option<&str>,
 ) -> Result<()> {
     ensure!(
         !keys.is_empty() && keys.len() <= 1000,
@@ -294,11 +370,21 @@ fn record_batch(
         attempt > 0 && barrier >= 0,
         "invalid delete attempt or barrier"
     );
-    let enrolled: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?1 AND ident = ?2 AND kind != 'detached')",
-            params![dest, ident.as_slice()], |row| row.get(0)
-        )?;
-    ensure!(enrolled, "destination marker is not active");
+    let mode: String = tx.query_row(
+        "SELECT CASE kind WHEN 'filesystem' THEN 'disk' WHEN 's3' THEN 's3-key-only' END
+         FROM Destinations WHERE dest_id = ?1 AND ident = ?2 AND kind != 'detached'",
+        params![dest, ident.as_slice()],
+        |row| row.get(0),
+    )?;
+    let mode = if version.is_some() {
+        ensure!(
+            mode == "s3-key-only" && keys.len() == 1,
+            "expected one S3 object"
+        );
+        "s3-version"
+    } else {
+        &mode
+    };
     for object in keys {
         let (kind, hash, len, generation) = fields(object)?;
         if kind == "pack" {
@@ -314,14 +400,17 @@ fn record_batch(
         let name = physical_name(kind, &hash, generation);
         tx.execute(
             "UPDATE DeleteIntents SET active = 0, reason = 'superseded by a new attempt'
-                 WHERE ident = ?1 AND kind = ?2 AND name = ?3 AND active = 1 AND state = 'pending'",
-            params![ident.as_slice(), kind, name],
+                 WHERE ident = ?1 AND kind = ?2 AND name = ?3 AND active = 1 AND state = 'pending'
+                 AND delete_mode = ?4 AND version_id IS NULL AND wait_kind IS NULL AND dispatch_started = 0",
+            params![ident.as_slice(), kind, name, mode],
         )?;
         tx.execute(
-                "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen, delete_mode, version_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(ident, kind, name) WHERE active = 1 AND state = 'pending'
+                 DO NOTHING",
                 params![ident.as_slice(), kind, name,
-                    rand::random::<[u8; 16]>().as_slice(), hash.as_slice(), len, generation, attempt, barrier],
+                    rand::random::<[u8; 16]>().as_slice(), hash.as_slice(), len, generation, attempt, barrier, mode, version],
             )?;
     }
     Ok(())
@@ -344,57 +433,15 @@ impl SqliteCatalog {
         );
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(
-            "SELECT intent_id, kind, hash, object_len, generation, attempt, barrier_gen, reason, receipt, name, confirmed
-             FROM DeleteIntents WHERE ident = ?1 AND active = ?2 AND state = ?3 AND intent_id > ?4
+            "SELECT * FROM DeleteIntents WHERE ident = ?1 AND active = ?2 AND state = ?3 AND intent_id > ?4
              ORDER BY intent_id LIMIT ?5",
         )?;
-        let rows = query.query_map(
-            params![ident.as_slice(), active, state, after, limit],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Vec<u8>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, bool>(10)?,
-                ))
-            },
-        )?;
-        rows.map(|row| {
-            let (
-                id,
-                kind,
-                hash,
-                len,
-                generation,
-                attempt,
-                barrier,
-                reason,
-                receipt,
-                name,
-                confirmed,
-            ) = row?;
-            Ok(DeleteIntent {
-                id,
-                ident,
-                receipt: receipt
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid delete receipt"))?,
-                name,
-                confirmed,
-                key: key(&kind, hash, len, generation)?,
-                attempt,
-                barrier,
-                reason,
-            })
-        })
-        .collect()
+        query
+            .query_and_then(
+                params![ident, active, state, after, limit],
+                progress::decode,
+            )?
+            .collect()
     }
 
     /// Page active work in physical object-name order.
@@ -408,55 +455,12 @@ impl SqliteCatalog {
         let (kind, name, id) = after.unwrap_or(("", "", 0));
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(
-            "SELECT intent_id, kind, hash, object_len, generation, attempt, barrier_gen, reason, receipt, name, confirmed
-             FROM DeleteIntents WHERE ident = ?1 AND active = 1 AND state = 'pending'
+            "SELECT * FROM DeleteIntents WHERE ident = ?1 AND active = 1 AND state = 'pending'
              AND (kind, name, intent_id) > (?2, ?3, ?4)
-             ORDER BY kind, name, intent_id LIMIT ?5"
+             ORDER BY kind, name, intent_id LIMIT ?5",
         )?;
-        let rows = query.query_map(params![ident.as_slice(), kind, name, id, limit], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Vec<u8>>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, bool>(10)?,
-            ))
-        })?;
-        let mut page = rows
-            .map(|row| {
-                let (
-                    id,
-                    kind,
-                    hash,
-                    len,
-                    generation,
-                    attempt,
-                    barrier,
-                    reason,
-                    receipt,
-                    name,
-                    confirmed,
-                ) = row?;
-                Ok(DeleteIntent {
-                    id,
-                    ident,
-                    receipt: receipt
-                        .try_into()
-                        .map_err(|_| anyhow!("invalid delete receipt"))?,
-                    name,
-                    key: key(&kind, hash, len, generation)?,
-                    attempt,
-                    barrier,
-                    reason,
-                    confirmed,
-                })
-            })
+        let mut page = query
+            .query_and_then(params![ident, kind, name, id, limit], progress::decode)?
             .collect::<Result<Vec<_>>>()?;
         // A page is of one object family, so what it names is one contiguous
         // run at the destination: the cursor orders by family first, and the
@@ -515,6 +519,32 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    pub(crate) fn start_delete_page(&self, page: &[DeleteIntent]) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for row in page {
+            ensure!(
+                tx.execute(
+                    "UPDATE DeleteIntents SET dispatch_started = 1, confirmed = 0
+                 WHERE intent_id = ?1 AND ident = ?2 AND receipt = ?3 AND attempt = ?4
+                 AND state = 'pending' AND active = 1 AND wait_kind IS NULL
+                 AND delete_mode = ?5 AND version_id IS ?6",
+                    params![
+                        row.id,
+                        row.ident,
+                        row.receipt,
+                        row.attempt,
+                        row.mode.name(),
+                        row.mode.version()
+                    ],
+                )? == 1,
+                "delete changed or parked before dispatch"
+            );
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn mark_delete_page(
         &self,
         page: &[DeleteIntent],
@@ -532,7 +562,7 @@ impl SqliteCatalog {
                 "UPDATE DeleteIntents SET confirmed = ?3, reason = ?10
                  WHERE intent_id = ?1 AND receipt = ?2 AND ident = ?4 AND kind = ?5 AND hash = ?6
                    AND object_len = ?7 AND generation = ?8 AND attempt = ?9
-                   AND state = 'pending' AND active = 1",
+                   AND state = 'pending' AND active = 1 AND delete_mode = ?11 AND version_id IS ?12",
                 params![
                     intent.id,
                     intent.receipt.as_slice(),
@@ -543,7 +573,9 @@ impl SqliteCatalog {
                     len,
                     generation,
                     intent.attempt,
-                    reason
+                    reason,
+                    intent.mode.name(),
+                    intent.mode.version()
                 ],
             )?;
             ensure!(changed == 1, "delete intent changed during dispatch");
@@ -593,10 +625,11 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
     let active: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE intent_id = ?1 AND ident = ?2
          AND receipt = ?3 AND kind = ?4 AND hash = ?5 AND object_len = ?6
-         AND generation = ?7 AND attempt = ?8 AND state = 'pending' AND active = 1)
+         AND generation = ?7 AND attempt = ?8 AND state = 'pending' AND active = 1
+         AND delete_mode = ?10 AND version_id IS ?11 AND (version_id IS NULL OR confirmed))
          AND EXISTS(SELECT 1 FROM Destinations WHERE dest_id = ?9 AND ident = ?2 AND kind != 'detached')",
         params![intent.id, intent.ident.as_slice(), intent.receipt.as_slice(), kind,
-            hash.as_slice(), len, generation, intent.attempt, dest], |row| row.get(0)
+            hash.as_slice(), len, generation, intent.attempt, dest, intent.mode.name(), intent.mode.version()], |row| row.get(0)
     )?;
     ensure!(active, "delete intent is no longer active");
     if kind == "pack" {
@@ -615,7 +648,7 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
         }
     }
     tx.execute(
-        "UPDATE DeleteIntents SET state = 'settled', reason = NULL WHERE intent_id = ?1",
+        "UPDATE DeleteIntents SET state = 'settled', reason = NULL, wait_kind = NULL, retry_at = NULL WHERE intent_id = ?1",
         [intent.id],
     )?;
     Ok(())
@@ -684,7 +717,7 @@ mod tests {
             &conn,
             [
                 ("pending packs", PENDING_PACKS),
-                ("deactivate a pack delete", DEACTIVATE_PACK_DELETE),
+                ("deactivate a pack delete", DEACTIVATE_DELETE),
                 ("clear a settled barrier", CLEAR_PACK_BARRIER),
                 (
                     "free an unreferenced chunk after settlement",
@@ -1101,14 +1134,14 @@ mod tests {
                 ),
                 (
                     "refused head page",
-                    "SELECT intent_id FROM DeleteIntents
+                    "SELECT * FROM DeleteIntents
                      WHERE ident = ?1 AND active = 1 AND state = 'pending' AND kind = 'head'
-                       AND generation >= ?2 LIMIT 64",
+                       AND generation >= ?2 AND intent_id > ?3 ORDER BY intent_id LIMIT 64",
                     false,
                 ),
                 (
                     "refuse head delete",
-                    "UPDATE DeleteIntents SET active = 0, reason = ?2 WHERE intent_id = ?1",
+                    DEACTIVATE_DELETE,
                     false,
                 ),
                 (
@@ -1163,8 +1196,9 @@ mod tests {
                 // SQLite may allocate a fixed-size uniqueness or FK workspace for it.
                 (
                     "insert intent",
-                    "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen, delete_mode, version_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(ident, kind, name) WHERE active = 1 AND state = 'pending' DO NOTHING",
                     true,
                 ),
                 (
@@ -1200,10 +1234,7 @@ mod tests {
                 ),
                 (
                     "stop sweep intent",
-                    "UPDATE DeleteIntents SET active = 0, reason = ?10
-                     WHERE intent_id = ?1 AND ident = ?2 AND receipt = ?3 AND kind = ?4
-                       AND hash = ?5 AND object_len = ?6 AND generation = ?7 AND attempt = ?8
-                       AND state = 'pending' AND active = 1 AND name = ?9",
+                    DEACTIVATE_DELETE,
                     true,
                 ),
                 (

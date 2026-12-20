@@ -626,9 +626,9 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
     for (n, reason) in [(1_u8, Some("denied by the provider")), (2, None)] {
         conn.execute(
             "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation,
-                                        attempt, barrier_gen, reason)
+                                        attempt, barrier_gen, reason, delete_mode)
              VALUES (x'01010101010101010101010101010101', 'pack', ?1, ?2, zeroblob(32), 10, 0,
-                     1, 0, ?3)",
+                     1, 0, ?3, 'disk')",
             params![format!("pack-{n}"), [n; 16].as_slice(), reason],
         )?;
     }

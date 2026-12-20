@@ -38,7 +38,7 @@ mod scan_files;
 mod status;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
-pub(crate) use delete_intents::DeleteIntent;
+pub(crate) use delete_intents::{DeleteIntent, DeleteMode, DeleteWait};
 pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 #[cfg(test)]
 pub(crate) use packs::EncodingSource;
@@ -98,8 +98,8 @@ pub use status::{
 ///
 /// The project is a prototype with no users: this binary opens its own format
 /// only, and refuses a catalog of any other one.
-pub(crate) const CATALOG_FORMAT: i64 = 47;
-pub(crate) const OLDEST_FORMAT: i64 = 47;
+pub(crate) const CATALOG_FORMAT: i64 = 48;
+pub(crate) const OLDEST_FORMAT: i64 = 48;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -7997,7 +7997,7 @@ mod tests {
     /// nothing.
     #[test]
     fn a_catalog_of_format_45_is_refused_and_has_to_be_made_again() -> Result<()> {
-        assert_eq!((OLDEST_FORMAT, CATALOG_FORMAT), (47, 47));
+        assert_eq!((OLDEST_FORMAT, CATALOG_FORMAT), (48, 48));
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("t.db");
         create_metadata_schema(&db_path)?;

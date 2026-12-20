@@ -1,7 +1,7 @@
 //! A version listing alone cannot establish current absence, and a HEAD
 //! miss alone cannot distinguish absence from a delete marker.
 
-use super::{Lock, Sample, valid_id};
+use super::{Lock, RetentionMode, Sample, valid_id};
 use crate::storage::s3::{
     error::{Kind, Op},
     proof_xml::check_xml,
@@ -172,7 +172,33 @@ impl Sample {
         Ok(Some(id))
     }
 
-    async fn metadata(&self, action: &impl Action) -> Result<Option<Vec<u8>>> {
+    pub async fn check_locks(&self, id: &str, dates: &[i64]) -> Result<()> {
+        if self.binding.lock == Lock::Off {
+            return Ok(());
+        }
+        let (hold, retention) = self.store.version_locks(&self.key, id).await?;
+        ensure!(!hold, "canary legal hold is active");
+        match retention {
+            Some((mode, date)) => ensure!(
+                self.short_lock()
+                    && mode == RetentionMode::Compliance
+                    && date == Timestamp::from_second(date.as_second())?
+                    && dates.contains(&date.as_second()),
+                "unexpected canary retention"
+            ),
+            None if self.short_lock() => bail!("missing canary COMPLIANCE retention"),
+            None => {}
+        }
+        Ok(())
+    }
+}
+
+impl super::S3Store {
+    async fn metadata(
+        &self,
+        key: &super::ObjectKey,
+        action: &impl Action,
+    ) -> Result<Option<Vec<u8>>> {
         // Decode every allowed scalar so duplicates and malformed text are
         // refused even in HostId, which the bucket error reader skips.
         #[derive(Deserialize)]
@@ -188,38 +214,40 @@ impl Sample {
         }
 
         let (status, xml) = self
-            .store
             .xml_response(action, None, true)
             .await
-            .map_err(|e| self.store.error(Op::Get, &self.key, Kind::of(&e)))?;
+            .map_err(|e| self.error(Op::Get, key, Kind::of(&e)))?;
         if status == StatusCode::OK {
             return Ok(Some(xml));
         }
         check_xml(&xml, "Error", &[], |parent, name| {
             parent == "Error" && matches!(name, "Code" | "Message" | "RequestId" | "HostId")
         })
-        .map_err(|kind| self.store.error(Op::Get, &self.key, kind))?;
+        .map_err(|kind| self.error(Op::Get, key, kind))?;
         let error: LockError = quick_xml::de::from_reader(xml.as_slice())
-            .map_err(|_| anyhow::anyhow!("unconfirmed canary lock metadata"))?;
+            .map_err(|_| anyhow::anyhow!("unconfirmed version lock metadata"))?;
         ensure!(
             status == StatusCode::NOT_FOUND && error.code == "NoSuchObjectLockConfiguration",
-            "unconfirmed canary lock metadata"
+            "unconfirmed version lock metadata"
         );
         Ok(None)
     }
 
-    pub async fn check_locks(&self, id: &str, dates: &[i64]) -> Result<()> {
-        if self.binding.lock == Lock::Off {
-            return Ok(());
-        }
-        let name = self.name();
+    /// Legal hold and fixed retention (COMPLIANCE or GOVERNANCE).
+    pub(crate) async fn version_locks(
+        &self,
+        key: &super::ObjectKey,
+        id: &str,
+    ) -> Result<(bool, Option<(RetentionMode, Timestamp)>)> {
+        ensure!(valid_id(id), "invalid version ID");
+        let name = self.name(key);
         let retention = self
-            .metadata(&GetObjectRetention::new(&name, Some(id.to_owned())))
+            .metadata(key, &GetObjectRetention::new(&name, Some(id.to_owned())))
             .await?;
         let hold = self
-            .metadata(&GetObjectLegalHold::new(&name, Some(id.to_owned())))
+            .metadata(key, &GetObjectLegalHold::new(&name, Some(id.to_owned())))
             .await?;
-        if let Some(xml) = hold {
+        let active = if let Some(xml) = hold {
             #[derive(Deserialize)]
             struct Hold {
                 #[serde(rename = "Status")]
@@ -228,14 +256,18 @@ impl Sample {
             check_xml(&xml, "LegalHold", &[], |p, n| {
                 p == "LegalHold" && n == "Status"
             })
-            .map_err(|kind| self.store.error(Op::Get, &self.key, kind))?;
-            let hold: Hold = quick_xml::de::from_reader(xml.as_slice())?;
-            ensure!(
-                hold.status == "OFF",
-                "canary legal hold is active or unknown"
-            );
-        }
-        match retention {
+            .map_err(|kind| self.error(Op::Get, key, kind))?;
+            let hold: Hold = quick_xml::de::from_reader(xml.as_slice())
+                .map_err(|_| anyhow::anyhow!("invalid legal hold"))?;
+            match hold.status.as_str() {
+                "ON" => true,
+                "OFF" => false,
+                _ => bail!("unknown legal hold"),
+            }
+        } else {
+            false
+        };
+        let until = match retention {
             Some(xml) => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "PascalCase")]
@@ -246,21 +278,27 @@ impl Sample {
                 check_xml(&xml, "Retention", &[], |p, n| {
                     p == "Retention" && matches!(n, "Mode" | "RetainUntilDate")
                 })
-                .map_err(|kind| self.store.error(Op::Get, &self.key, kind))?;
-                let r: Retention = quick_xml::de::from_reader(xml.as_slice())?;
-                let date = r.retain_until_date.parse::<Timestamp>()?;
+                .map_err(|kind| self.error(Op::Get, key, kind))?;
+                let r: Retention = quick_xml::de::from_reader(xml.as_slice())
+                    .map_err(|_| anyhow::anyhow!("invalid retention"))?;
+                let mode = match r.mode.as_str() {
+                    "COMPLIANCE" => RetentionMode::Compliance,
+                    "GOVERNANCE" => RetentionMode::Governance,
+                    _ => bail!("unsupported retention mode"),
+                };
                 ensure!(
-                    self.short_lock()
-                        && r.mode == "COMPLIANCE"
-                        && r.retain_until_date.ends_with('Z')
-                        && date == Timestamp::from_second(date.as_second())?
-                        && dates.contains(&date.as_second()),
-                    "unexpected canary retention"
+                    r.retain_until_date.ends_with('Z')
+                        && r.retain_until_date.as_bytes().get(10) == Some(&b'T'),
+                    "unsupported version retention"
                 );
+                let date = r
+                    .retain_until_date
+                    .parse::<Timestamp>()
+                    .map_err(|_| anyhow::anyhow!("invalid retention date"))?;
+                Some((mode, date))
             }
-            None if self.short_lock() => bail!("missing canary COMPLIANCE retention"),
-            None => {}
-        }
-        Ok(())
+            None => None,
+        };
+        Ok((active, until))
     }
 }

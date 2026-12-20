@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>ci/20261220T214500Z-delete-version/obj</Key><VersionId>.31145y2gKnwWurUkUsBt7giHKh_ZbMe</VersionId></Deleted></DeleteResult>

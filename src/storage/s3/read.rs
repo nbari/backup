@@ -745,7 +745,7 @@ fn drain<W: Write>(
 
 /// What a HEAD has to say for its answer to count: the length, the `ETag`
 /// and the date of the object.
-fn meta(headers: &BTreeMap<String, String>) -> Result<ObjectMeta, &'static str> {
+pub(super) fn meta(headers: &BTreeMap<String, String>) -> Result<ObjectMeta, &'static str> {
     // A look asks for the whole object: a range, or an encoded body, gives
     // the length of something else than the object as it is stored.
     if headers.contains_key("content-range") {

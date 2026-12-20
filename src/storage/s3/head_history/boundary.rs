@@ -22,6 +22,7 @@ impl Boundary {
                     bucket: &store.inner.bucket,
                     prefix: key,
                     max_keys: MAX_KEYS,
+                    purpose: super::Purpose::Reclaim,
                 };
                 let mut request = ListObjectVersions::new(key);
                 let rows = listing.fetch(store, &mut request).await?;

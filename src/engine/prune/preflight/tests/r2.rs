@@ -8,9 +8,11 @@ mod policy;
 mod sweep;
 
 // The two capability reads name no prefix. Only these tests share cloud().
-static BUCKET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static BUCKET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn answers(mut hook: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static) {
+pub(super) fn answers(
+    mut hook: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static,
+) {
     cloud().hook(move |request, state| {
         let answer = hook(request, state).unwrap_or_else(|| {
             if request.query.contains_key("object-lock") || request.query.contains_key("versioning")

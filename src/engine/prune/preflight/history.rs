@@ -13,7 +13,7 @@ struct Site {
     binding: Option<Binding>,
 }
 
-pub(in crate::engine::prune) struct Gate(BTreeMap<i64, Site>);
+pub(in crate::engine::prune) struct Gate(BTreeMap<i64, Site>, crate::storage::retention::Clock);
 
 impl Gate {
     /// Before a clean return or any canary, including on restart. Check
@@ -21,6 +21,7 @@ impl Gate {
     pub(in crate::engine::prune) async fn inspect(
         admitted: &Admitted,
         base: &Path,
+        clock: &crate::storage::retention::Clock,
     ) -> Result<Self> {
         let mut sites = BTreeMap::new();
         for (dest, label, store, _) in &admitted.entries {
@@ -41,7 +42,15 @@ impl Gate {
                 },
             );
         }
-        Ok(Self(sites))
+        Ok(Self(sites, clock.clone()))
+    }
+
+    pub(in crate::engine::prune) fn now(&self) -> Result<jiff::Timestamp> {
+        Ok(jiff::Timestamp::try_from((self.1)())?)
+    }
+
+    pub(in crate::engine::prune) fn binding(&self, id: i64) -> Option<&Binding> {
+        self.0.get(&id)?.binding.as_ref()
     }
 
     pub(in crate::engine::prune) async fn recheck(

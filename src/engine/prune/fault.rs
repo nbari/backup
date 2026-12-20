@@ -16,6 +16,9 @@ pub(in crate::engine) enum Point {
     AfterHeads,
     BeforePackRequest,
     AfterPackRequest,
+    Bound(&'static str),
+    Sent(&'static str),
+    Confirmed(&'static str),
     BeforeBarrierClear,
 }
 

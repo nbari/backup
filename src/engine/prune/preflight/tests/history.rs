@@ -18,6 +18,7 @@ use crate::{
 
 const OLD: &str = "2001-01-01T00:00:00Z";
 
+mod archive;
 mod inventory;
 mod recheck;
 mod rollback;
@@ -130,13 +131,39 @@ async fn stopped(fx: &Fixture, after_heads: bool) -> Result<()> {
 }
 
 async fn resume(fx: &Fixture, change: impl FnOnce(&mut Outlet<'_>)) -> Result<Summary> {
+    pass(fx, change, ActionAt::Clean, Arc::new(SystemTime::now)).await
+}
+
+enum ActionAt {
+    Clean,
+    Mark,
+    Abandon(i64),
+}
+
+async fn pass(
+    fx: &Fixture,
+    change: impl FnOnce(&mut Outlet<'_>),
+    action: ActionAt,
+    clock: Clock,
+) -> Result<Summary> {
+    use crate::engine::prune::{
+        RepackLimits, Request, Retention,
+        delete::{Qualified, Reproof},
+    };
     let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
     let catalog = SqliteCatalog::open(&fx.config.join("t.db"))?;
-    let admin = fx.admin()?;
+    let admin = fx.config.join(format!("admin-{}.yml", fx.prefix));
+    if !admin.try_exists()? {
+        fx.admin()?;
+    }
     let mut entries = Vec::new();
     let key = wkey::cached_keys(&fx.config, "t")?.catalog_key;
     for dest in catalog.destinations()? {
-        let store = open_store(&dest, &fx.namespace, Some(&admin))?;
+        let store = open_store(
+            &dest,
+            &fx.namespace,
+            (dest.target == fx.target).then_some(&admin),
+        )?;
         let (store, tip) = destination::pin_for_prune(&catalog, &dest, &store, &key).await?;
         entries.push((dest.clone(), dest.label(), store, tip));
     }
@@ -147,7 +174,6 @@ async fn resume(fx: &Fixture, change: impl FnOnce(&mut Outlet<'_>)) -> Result<Su
         entries,
     };
     let directory = scratch_directory(&fx.config)?;
-    let clock: Clock = Arc::new(SystemTime::now);
     let (gate, report) = qualified::prove(&sites, &fx.staging(), directory.path(), &clock).await?;
     for (label, outcome) in report {
         ensure!(
@@ -176,8 +202,38 @@ async fn resume(fx: &Fixture, change: impl FnOnce(&mut Outlet<'_>)) -> Result<Su
         &catalog,
         Recipient::new(|| anyhow::bail!("unexpected phrase")),
     );
-    prune
-        .clean_once(&Vec::new(), &Vec::new(), Some(&gate))
-        .await?;
+    match action {
+        ActionAt::Clean => {
+            prune
+                .clean_once(&Vec::new(), &Vec::new(), Some(&gate))
+                .await?;
+        }
+        ActionAt::Mark => {
+            let request = Request {
+                config: &fx.config,
+                name: "t",
+                admin: None,
+                deep: false,
+                policy: &Retention {
+                    last: 1,
+                    ..Default::default()
+                },
+                limits: RepackLimits::default(),
+            };
+            prune
+                .execute(&request, gate.now()?, &mut |_| Ok(()), None, Some(&gate))
+                .await?;
+        }
+        ActionAt::Abandon(attempt) => {
+            let at = outlets
+                .iter()
+                .find(|at| at.name == fx.target)
+                .context("missing destination")?;
+            Qualified::new(&catalog, &publisher, at, Some(&gate))?
+                .context("not versioned")?
+                .abandon(attempt, Reproof::Ready)
+                .await?;
+        }
+    }
     Ok(prune.summary)
 }

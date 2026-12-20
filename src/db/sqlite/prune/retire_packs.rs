@@ -232,6 +232,18 @@ impl PackRetirements {
         ])? == 1)
     }
 
+    /// A refused versioned attempt still owns the physical name, even
+    /// when its length or barrier no longer matches this retirement.
+    pub(crate) fn omit_candidate(&self, intent: &DeleteIntent) -> Result<()> {
+        let ObjectKey::Pack(hash, _) = intent.key else {
+            anyhow::bail!("not a pack intent");
+        };
+        self.0
+            .prepare_cached("UPDATE Retiring SET pending = 1 WHERE hash = ?1")?
+            .execute([hash.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
     pub(crate) fn candidates(&self, after: &[u8], barrier: i64) -> Result<Vec<ObjectKey>> {
         let mut stmt = self.0.prepare_cached(CANDIDATES)?;
         let rows = stmt.query_map(params![after, barrier], |row| {

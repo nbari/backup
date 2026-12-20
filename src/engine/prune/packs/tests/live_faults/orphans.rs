@@ -106,8 +106,8 @@ async fn live_prune_leaves_orphans_pinned_by_pack_intents() -> Result<()> {
     conn.execute("DELETE FROM WriteIntents", [])?;
     conn.execute(
         "INSERT INTO DeleteIntents
-            (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen, state, confirmed)
-         SELECT zeroblob(16), 'pack', 'archived', randomblob(16), hash, len, 0, 1, 1, 'settled', 1
+            (ident, kind, name, receipt, hash, object_len, generation, attempt, barrier_gen, state, confirmed, delete_mode, dispatch_started)
+         SELECT zeroblob(16), 'pack', 'archived', randomblob(16), hash, len, 0, 1, 1, 'settled', 1, 's3-key-only', 1
          FROM Packs WHERE hash = ?1",
         [hash],
     )?;

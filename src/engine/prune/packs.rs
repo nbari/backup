@@ -24,6 +24,7 @@ pub(crate) struct PackDeleteReport {
     pub kept_reason: Option<String>,
     pub deferred: u64,
     pub deferred_reason: Option<String>,
+    pub unbound: delete::Unbound,
     pub intents_given_up: u64,
     pub publication_asked_for: Option<u64>,
 }
@@ -79,8 +80,12 @@ pub(super) struct Prepared<'a> {
 }
 
 impl Prepared<'_> {
-    pub(super) async fn dispatch(self, report: &mut PackDeleteReport) -> Result<()> {
-        self.cleanup.dispatch(self.barrier, report).await
+    pub(super) async fn dispatch(
+        self,
+        report: &mut PackDeleteReport,
+        history: Option<&super::preflight::history::Gate>,
+    ) -> Result<()> {
+        self.cleanup.dispatch(self.barrier, report, history).await
     }
 
     pub(super) fn defer(self, reason: &str, report: &mut PackDeleteReport) -> Result<()> {
@@ -111,7 +116,7 @@ pub(crate) async fn remove_retiring_packs(
         if let Some(prepared) =
             prepare_at(publisher, &catalog, outlet, head, None, false, &mut report).await?
         {
-            prepared.dispatch(&mut report).await?;
+            prepared.dispatch(&mut report, None).await?;
         }
         reports.push(report);
     }
@@ -340,8 +345,7 @@ impl Cleanup<'_> {
                 }
             }
             if !refused.is_empty() {
-                given_up += u64::try_from(refused.len())?;
-                self.catalog.deactivate_pack_deletes(
+                given_up += self.catalog.deactivate_pack_deletes(
                     &refused,
                     refusal.unwrap_or(
                         "the stopped delete no longer matches a proved retiring copy and barrier",
@@ -352,12 +356,28 @@ impl Cleanup<'_> {
         Ok(given_up)
     }
 
-    async fn dispatch(&self, barrier: i64, report: &mut PackDeleteReport) -> Result<()> {
+    async fn dispatch(
+        &self,
+        barrier: i64,
+        report: &mut PackDeleteReport,
+        history: Option<&super::preflight::history::Gate>,
+    ) -> Result<()> {
         let (total, eligible) = self.work.counts(barrier)?;
         report.kept = total - eligible;
         if report.kept > 0 {
             report.kept_reason =
                 Some("a retained acknowledgment is below the pack retirement generation".into());
+        }
+        if let Some(site) =
+            delete::Qualified::new(self.catalog, self.publisher, self.outlet, history)?
+        {
+            let result = self.qualified(&site, barrier, &mut report.unbound).await;
+            (report.deleted, report.deleted_bytes) = self.work.deleted(self.dest.id)?;
+            report.deferred = eligible.saturating_sub(report.deleted);
+            result?;
+            return self
+                .catalog
+                .clear_pack_barrier(self.dest.id, self.outlet.ident);
         }
         if let Err(error) = self.journal(barrier, report).await {
             report.deferred = eligible;
@@ -385,6 +405,35 @@ impl Cleanup<'_> {
         }
         self.catalog
             .clear_pack_barrier(self.dest.id, self.outlet.ident)?;
+        Ok(())
+    }
+
+    async fn qualified(
+        &self,
+        site: &delete::Qualified<'_>,
+        barrier: i64,
+        unbound: &mut delete::Unbound,
+    ) -> Result<()> {
+        site.resume("pack", |row| {
+            Ok(if self.work.accept(row, barrier)? {
+                delete::Reproof::Ready
+            } else {
+                self.work.omit_candidate(row)?;
+                delete::Reproof::Refused("retirement or barrier no longer proved")
+            })
+        })
+        .await?;
+        let mut after = Vec::new();
+        loop {
+            let page = self.work.candidates(&after, barrier)?;
+            let Some(ObjectKey::Pack(hash, _)) = page.last() else {
+                break;
+            };
+            after = hash.as_bytes().to_vec();
+            for key in &page {
+                site.candidate(key, barrier, unbound).await?;
+            }
+        }
         Ok(())
     }
 

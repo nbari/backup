@@ -11,7 +11,9 @@ use serde::Deserialize;
 pub(super) const PAGE_LIMIT: usize = 1024;
 const MAX_KEYS: u16 = 1000;
 
+mod archive;
 mod boundary;
+pub(crate) use archive::Version;
 #[cfg(test)]
 mod tests;
 
@@ -164,10 +166,16 @@ impl Entry {
 
 // Check the wire order independently of whether the history permits
 // reclamation. A key may straddle pages; its first row alone is latest.
+enum Purpose {
+    Reclaim,
+    CancelKeyOnly,
+}
+
 struct Listing<'a> {
     bucket: &'a str,
     prefix: &'a str,
     max_keys: u16,
+    purpose: Purpose,
 }
 
 impl Listing<'_> {
@@ -205,7 +213,12 @@ impl Listing<'_> {
             ensure!(key.starts_with(self.prefix), "foreign head name");
             ensure!(key >= previous, "regressed head name");
             ensure!(
-                valid_id(&item.version_id)
+                item.version_id != "null" || matches!(self.purpose, Purpose::CancelKeyOnly),
+                "null version ID at {}",
+                escaped_text(key)
+            );
+            ensure!(
+                (valid_id(&item.version_id) || item.version_id == "null")
                     && item.is_latest == if key == previous { "false" } else { "true" },
                 "invalid version ID or latest flag at {}",
                 escaped_text(key)
@@ -243,6 +256,7 @@ impl S3Store {
             bucket: &self.inner.bucket,
             prefix: &prefix,
             max_keys: MAX_KEYS,
+            purpose: Purpose::Reclaim,
         };
         let mut request = ListObjectVersions::new(&prefix);
         let mut boundary = boundary::Boundary::default();

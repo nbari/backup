@@ -1,5 +1,47 @@
 use super::*;
 
+#[tokio::test]
+async fn aws_data_delete_echoes_even_missing_ids_but_never_a_marker() -> Result<()> {
+    // DELETE responses, 2026-12-20, in wire order. Case three is a stand-in,
+    // not the captured exchange: this reader sends a qualified request,
+    // but gets the marker response from the captured key-only DELETE.
+    const FIRST: &str = "O9c_B8zdvvj31SDuoy63nwkqkDRc4GLe";
+    const CURRENT: &str = "_emaftw86E41dqdHnF2HcI1fJQVdK2ak";
+    const MARKER: &str = "gvD49sIFyflLEC_TM1BmqGcmFkdFbZo3";
+    const NEVER: &str = "W8WWaE6Y4I9GlB7EexYTv2PtTtsrDrt6";
+    let (mock, s3) = store().await?;
+    let key = crate::storage::ObjectKey::Head(Generation::new(1)?);
+    let mut accepted = Vec::new();
+    for (requested, echoed, marker) in [
+        (FIRST, FIRST, false),
+        (FIRST, FIRST, false),
+        (CURRENT, MARKER, true),
+        (MARKER, MARKER, true),
+        (CURRENT, CURRENT, false),
+        (NEVER, NEVER, false),
+    ] {
+        let name = s3.name(&key);
+        mock.hook(move |r, _| {
+            if r.method != "DELETE"
+                || r.key != name
+                || r.query.get("versionId").map(String::as_str) != Some(requested)
+            {
+                return Some(Reply::error(400, "InvalidRequest").into());
+            }
+            let mut reply = Reply::new(204)
+                .header("Content-Length", "none")
+                .header("x-amz-version-id", echoed);
+            if marker {
+                reply = reply.header("x-amz-delete-marker", "true");
+            }
+            Some(reply.into())
+        });
+        accepted.push(s3.delete_data_version(&key, requested).await.is_ok());
+    }
+    assert_eq!(accepted, [true, true, false, false, true, true]);
+    Ok(())
+}
+
 // ListObjectVersions, 2026-12-20. Keep the two-row limit, the initial
 // empty echoes and the wire order, including the noncanonical test names.
 // The owner ID is a fake 64-hex value; the request URLs supplied the
@@ -8,6 +50,7 @@ const AWS: Listing<'static> = Listing {
     bucket: "s3m-test-7f3k",
     prefix: "ci/20261220T183918Z-list-versions/heads/",
     max_keys: 2,
+    purpose: Purpose::Reclaim,
 };
 const PAGES: [&str; 3] = [
     include_str!("../../../../../tests/fixtures/s3/aws-list-versions-1.xml"),

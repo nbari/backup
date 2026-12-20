@@ -206,7 +206,15 @@ impl S3Store {
         key: &ObjectKey,
         name: &str,
     ) -> Result<bool, S3Error> {
-        let mut found = false;
+        Ok(self.exact_entry(key, name).await?.is_some())
+    }
+
+    pub(super) async fn exact_entry(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+    ) -> Result<Option<Listed>, S3Error> {
+        let mut found = None;
         self.walk_list(
             name,
             2,
@@ -217,7 +225,9 @@ impl S3Store {
             },
             true,
             |entry| {
-                found |= entry.key == name;
+                if entry.key == name {
+                    found = Some(entry);
+                }
                 Ok(())
             },
         )

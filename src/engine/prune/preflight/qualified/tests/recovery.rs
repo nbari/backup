@@ -22,6 +22,29 @@ async fn failed_part_is_not_a_completion_in_flight() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_explicit_false_marker_is_not_a_canary_data_acknowledgement() -> Result<()> {
+    let mock = bucket(false).await;
+    let (_root, dir, sites) = versioned_sites(&[&mock])?;
+    mock.add_hook(|r, state| {
+        if r.method == "DELETE" && r.query.contains_key("versionId") {
+            return Some(
+                versioned(r, state)?
+                    .header("x-amz-delete-marker", "false")
+                    .into(),
+            );
+        }
+        None
+    });
+    let first = pass(&sites, &dir, 0).await;
+    let retry = pass(&sites, &dir, 1).await?;
+    assert_eq!(
+        (first.is_err(), retry, counts(&mock)),
+        (true, vec![Outcome::Proved], (2, 1, 1))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn lost_delete_reply_resumes_by_absence_without_another_send() -> Result<()> {
     let mock = bucket(false).await;
     let (_root, dir, sites) = versioned_sites(&[&mock])?;

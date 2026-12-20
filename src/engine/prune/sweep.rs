@@ -34,6 +34,7 @@ pub(crate) struct CatalogSweepReport {
     pub locked_closure_unreadable: bool,
     pub started: bool,
     pub deferred_delete: u64,
+    pub unbound: delete::Unbound,
     pub reason: Option<String>,
 }
 
@@ -179,6 +180,7 @@ pub(super) async fn sweep_at(
     head: &HeadCleanupReport,
     report: &mut CatalogSweepReport,
     recipient: &mut Recipient<'_>,
+    history: Option<&super::preflight::history::Gate>,
 ) -> Result<()> {
     if head.kept_invalid > 0 || head.kept_newer > 0 {
         report.deferred_heads = head.kept_invalid + head.kept_newer;
@@ -224,7 +226,9 @@ pub(super) async fn sweep_at(
         let (kept, young) = index.counts(family)?;
         report.kept += kept;
         report.deferred_young += young;
-        if let Some(reason) = sweep_family(publisher, outlet, &index, family, kind, report).await? {
+        if let Some(reason) =
+            sweep_family(publisher, outlet, &index, family, kind, report, history).await?
+        {
             report.reason = Some(reason);
             break;
         }
@@ -417,6 +421,7 @@ async fn sweep_family(
     family: i64,
     kind: &str,
     report: &mut CatalogSweepReport,
+    history: Option<&super::preflight::history::Gate>,
 ) -> Result<Option<String>> {
     let catalog =
         SqliteCatalog::open(&publisher.config_dir.join(format!("{}.db", publisher.name)))?;
@@ -425,6 +430,48 @@ async fn sweep_family(
         .into_iter()
         .find(|at| at.id == outlet.dest_id)
         .context("destination left the catalog")?;
+    if let Some(site) = delete::Qualified::new(&catalog, publisher, outlet, history)? {
+        report.removed += site
+            .resume(kind, |row| {
+                let (ObjectKey::CatalogManifest(d) | ObjectKey::CatalogPiece(d)) = row.key else {
+                    anyhow::bail!("not a catalog object");
+                };
+                if index.removable(family, d)? {
+                    index.omit_candidate(family, d)?;
+                    return Ok(delete::Reproof::Ready);
+                }
+                let protected = index.with(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM Pins WHERE family = ?1 AND hash = ?2)
+                     OR EXISTS(SELECT 1 FROM Inventory WHERE family = ?1 AND hash = ?2)",
+                        params![family, d.hash],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })?;
+                Ok(if protected {
+                    delete::Reproof::Refused("catalog object pinned or too young")
+                } else {
+                    delete::Reproof::AbsentOnly
+                })
+            })
+            .await?;
+        let mut after = Vec::new();
+        loop {
+            let page = index.candidates(family, &after)?;
+            if page.is_empty() {
+                break;
+            }
+            for key in &page {
+                let (ObjectKey::CatalogManifest(d) | ObjectKey::CatalogPiece(d)) = key else {
+                    anyhow::bail!("not a catalog object");
+                };
+                after = d.hash.to_vec();
+                report.removed += u64::from(site.candidate(key, 0, &mut report.unbound).await?);
+            }
+        }
+        report.deferred_delete += catalog.pending_sweep_deletes(outlet.ident, kind)?;
+        return Ok(None);
+    }
     reprove_pending(&catalog, outlet.ident, index, family, kind)?;
     let pending = catalog.pending_sweep_deletes(outlet.ident, kind)?;
     let mut pending_locks = 0;
@@ -529,7 +576,7 @@ pub(super) async fn sweep_catalog_objects(
             ..Default::default()
         };
         let mut recipient = Recipient::new(|| anyhow::bail!("unexpected phrase request"));
-        sweep_at(publisher, outlet, head, &mut report, &mut recipient).await?;
+        sweep_at(publisher, outlet, head, &mut report, &mut recipient, None).await?;
         reports.push(report);
     }
     Ok(reports)

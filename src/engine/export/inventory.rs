@@ -45,7 +45,7 @@ const fn to(to: &'static str) -> Disposition {
     }
 }
 
-/// The tables of catalog format 47, each with every one of its columns.
+/// The tables of catalog format 48, each with every one of its columns.
 pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     // Marker identities and head digests of removed destinations.
     (
@@ -107,6 +107,12 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("confirmed", Left(E)),
             ("active", Left(E)),
             ("reason", Left(E)),
+            // Provider identity and deletion progress, not browse history.
+            ("delete_mode", Left(E)),
+            ("version_id", Left(E)),
+            ("dispatch_started", Left(E)),
+            ("wait_kind", Left(E)),
+            ("retry_at", Left(E)),
         ],
     ),
     // A destination is its number and kind: never where it is or how it is

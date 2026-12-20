@@ -16,6 +16,56 @@ fn catalog_names(fx: &Fixture) -> BTreeSet<String> {
 }
 
 #[tokio::test]
+async fn dispatched_locked_piece_is_given_up_when_pinned() -> Result<()> {
+    let _guard = BUCKET.lock().await;
+    let fx = history(&["cloud"]).await?;
+    let dest = remote(&fx)?;
+    let ident = dest.ident.context("marker")?;
+    let store = open_store(&dest, &fx.namespace, None)?;
+    let db = SqliteCatalog::open(&fx.config.join("t.db"))?;
+    let at = db
+        .retained_closures(dest.id)?
+        .pop()
+        .context("witness")?
+        .publication;
+    let mut piece = None;
+    publish::visit_closure_objects(
+        (&fx.config, "t"),
+        &crate::storage::spool::Scratch::new(&fx.config),
+        (dest.id, at.generation, at.state_digest, at.manifest),
+        |key| {
+            if matches!(key, ObjectKey::CatalogPiece(_)) {
+                piece = Some(key);
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    let key = piece.context("retained piece")?;
+    db.record_archival_deletes(dest.id, ident, std::slice::from_ref(&key), 0)?;
+    answers(|request, state| state.r2_rule(request, |name| name.contains("/catalog-pieces/")));
+    crate::engine::prune::delete::resume_family(
+        &db,
+        &dest,
+        &store,
+        &wkey::cached_keys(&fx.config, "t")?.catalog_key,
+        "piece",
+    )
+    .await?;
+    let pending = db.delete_intents_name_page(ident, None, 2)?;
+    answers(|_, _| None);
+    let (result, summary) = fx.prune(None, 0).await?;
+    assert!(
+        matches!(pending.as_slice(), [row] if row.started && !row.confirmed)
+            && result.is_ok()
+            && db.pending_sweep_deletes(ident, "piece")? == 0
+            && store.head(&key).await?.is_some(),
+        "{pending:?}, {summary:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_pending_head_delete_needs_a_current_lock_refusal() -> Result<()> {
     use crate::{
         engine::{prune, publish::Publisher, write::Recorder},

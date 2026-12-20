@@ -415,8 +415,8 @@ fn writes_and_deletes_on_record_are_counted() -> Result<()> {
         let n = u8::try_from(n)?;
         conn.execute(
             "INSERT INTO DeleteIntents (ident, kind, name, receipt, hash, object_len, generation,
-                                        attempt, barrier_gen, state, active, reason)
-             VALUES (?1, 'pack', ?2, ?3, zeroblob(32), 10, 0, 1, 0, ?4, ?5, ?6)",
+                                        attempt, barrier_gen, state, active, reason, delete_mode)
+             VALUES (?1, 'pack', ?2, ?3, zeroblob(32), 10, 0, 1, 0, ?4, ?5, ?6, 'disk')",
             params![
                 ident_of(dest)?,
                 format!("pack-{n}"),

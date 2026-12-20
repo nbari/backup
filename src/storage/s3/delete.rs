@@ -409,6 +409,27 @@ mod tests {
     use super::*;
     use crate::storage::{BlobStore, Generation};
 
+    #[tokio::test]
+    async fn aws_versioned_post_is_not_a_key_only_acknowledgement() -> Result<()> {
+        // AWS, 2026-12-20. VersionId alone signals a versioned result;
+        // there was no DeleteMarker element. Substitute the loopback name.
+        let (mock, store) = store().await?;
+        let key = ObjectKey::Head(Generation::new(10)?);
+        let xml = include_str!("../../../tests/fixtures/s3/aws-delete-version.xml")
+            .replace("ci/20261220T214500Z-delete-version/obj", &store.name(&key));
+        mock.hook(move |r, _| {
+            r.query
+                .contains_key("delete")
+                .then(|| Reply::new(200).body(xml.clone()).into())
+        });
+        let result = store.delete_batch(&[key]).await;
+        assert_eq!(
+            result.as_ref().err().and_then(kind),
+            Some(Kind::VersionedDelete)
+        );
+        Ok(())
+    }
+
     #[test]
     fn s3_xml_delete_proof_refuses_mixed_content() {
         let xml = "<DeleteResult><Deleted><Key>one</Key><DeleteMarker>false</DeleteMarker></Deleted>\
