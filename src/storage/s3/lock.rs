@@ -9,11 +9,10 @@
 //! and sends each part's checksum and names it again at the completion. That
 //! is separate from `x-amz-content-sha256` and from the digest in the name of
 //! an object, and it reuses the SHA-256 the request is signed with. A bucket
-//! with the lock off, or at a provider that tells it does not implement the
-//! query (501 `NotImplemented`, as R2 does), keeps its requests as they were.
-//! Anything else (access denied, no bucket, malformed or unknown settings, no
-//! answer) is no answer: the destination is not written to, never taken as
-//! unlocked.
+//! with the lock off keeps its requests as they were. Without explicit
+//! retention, 501 `NotImplemented` and 403 `AccessDenied` also allow the
+//! ordinary requests, without claiming the lock is off: a bucket that needs
+//! a checksum will refuse them. Other failures refuse the destination.
 
 use super::{
     S3Store,
@@ -22,7 +21,7 @@ use super::{
     protection::{Lock, Period, RetentionMode},
 };
 use crate::storage::retention::Retention;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use s3m_core::s3::{
     Error as ClientError,
@@ -38,9 +37,8 @@ use tokio::io::AsyncRead;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Found {
     Lock(Lock),
-    /// The provider does not implement the query (501 `NotImplemented`). That
-    /// is not a proof that the bucket is unlocked, but nothing is configured
-    /// there that could require a checksum.
+    /// The provider does not implement the query (501 `NotImplemented`).
+    /// That is not proof that the bucket is unlocked.
     Unsupported,
 }
 
@@ -54,10 +52,12 @@ fn agreed(found: Found, wanted: Option<Retention>) -> Result<Option<Retention>> 
     };
     match found {
         Found::Unsupported => bail!(
-            "Cannot set a retention: the provider does not tell its Object Lock configuration"
+            "Cannot confirm the configured retention: the provider does not implement the \
+             Object Lock query; use a bucket with S3 Object Lock or clear the setting"
         ),
         Found::Lock(Lock::Off) => bail!(
-            "Cannot set a retention: the bucket has Object Lock off (backup never turns it on)"
+            "Cannot use the configured retention: the bucket has Object Lock off (backup never \
+             turns it on); restore the intended bucket or clear the setting"
         ),
         Found::Lock(Lock::On(None)) => Ok(Some(wanted)),
         Found::Lock(Lock::On(Some(default))) => match default.period {
@@ -88,18 +88,37 @@ impl S3Store {
     /// SHA-256 checksum.
     ///
     /// # Errors
-    /// Returns an [`S3Error`] when the configuration cannot be read as one of
-    /// the answers that are told.
+    /// Refuses a setting that cannot be confirmed or does not agree with the
+    /// bucket. Without a setting, an access denial allows ordinary writes.
     pub async fn with_write_settings(mut self, retention: Option<Retention>) -> Result<Self> {
-        let found = self.read_lock().await?;
+        let found = match self.read_lock().await {
+            Ok(found) => found,
+            Err(err) if retention.is_none() && err.kind == Kind::AccessDenied => {
+                self.retention = None;
+                self.checksummed = false;
+                return Ok(self);
+            }
+            Err(err) if retention.is_some() => {
+                let key = if self.admin {
+                    "admin key in the S3 admin config"
+                } else {
+                    "routine key"
+                };
+                return Err(err).context(format!(
+                    "Cannot confirm the configured retention: allow s3:GetBucketObjectLockConfiguration \
+                     for the {key}, or clear the setting if explicit retention is not wanted"
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
         self.retention = agreed(found, retention)?;
         self.checksummed = matches!(found, Found::Lock(Lock::On(_)));
         Ok(self)
     }
 
     /// The explicit lock of an archival create, with its retain-until date
-    /// from the clock now (each request tells it again).
-    fn object_lock(&self) -> Result<Option<ObjectLock>, Kind> {
+    /// from the clock now, kept for retries of this PUT or initiation.
+    pub(super) fn object_lock(&self) -> Result<Option<ObjectLock>, Kind> {
         let Some(retention) = self.retention else {
             return Ok(None);
         };
@@ -121,16 +140,17 @@ impl S3Store {
     pub(super) fn archival_put<'a, R: AsyncRead + Unpin + Send + 'static>(
         &self,
         put: PutObjectReader<'a, R>,
-    ) -> Result<PutObjectReader<'a, R>, Kind> {
+        lock: Option<ObjectLock>,
+    ) -> PutObjectReader<'a, R> {
         let put = self.checksummed_put(put);
-        Ok(match self.object_lock()? {
+        match lock {
             Some(lock) => put.object_lock(lock),
             None => put,
-        })
+        }
     }
 
     /// The initiation of an archival upload in parts: with the explicit
-    /// retention, dated from this initiation.
+    /// retention, dated once for this initiation.
     pub(super) fn archival_initiation<'a>(
         &self,
         name: &'a str,

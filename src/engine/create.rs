@@ -691,7 +691,14 @@ fn initialize(
         make_destination_directories(&request.config_dir, &request.destinations, &[], &namespace)?;
     made.extend(remote);
     // A marker written for a backup that is not made is of no backup.
-    let retention: destination::Retentions = request.retention.iter().cloned().collect();
+    let retention = destination::Retentions {
+        by_target: request
+            .retention
+            .iter()
+            .map(|(target, wanted)| (target.clone(), Some(*wanted)))
+            .collect(),
+        ..Default::default()
+    };
     let (idents, written) = destination::enroll_written(
         made,
         &keys.catalog_key,

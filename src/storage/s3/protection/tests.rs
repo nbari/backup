@@ -104,7 +104,7 @@ async fn keys_that_may_delete_are_warned_of() -> Result<()> {
     assert_eq!(found.left_behind().len(), 2);
     assert_eq!(
         found.versioning_words(),
-        "not read (this release cannot read it)"
+        "not read (this check does not request bucket versioning)"
     );
     assert_eq!(mock.state().objects.get(&head), Some(&b"head".to_vec()));
 

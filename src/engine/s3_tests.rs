@@ -1,5 +1,7 @@
 //! A backup at an S3 destination, from `new` to `verify`, against the
 //! bucket on loopback that the tests' s3m config names `mock`.
+mod retention;
+
 use crate::{
     db::sqlite::{CATALOG_FORMAT, SqliteCatalog},
     engine::{
@@ -1402,8 +1404,13 @@ fn a_new_that_fails_keeps_the_marker_at_a_bucket_and_reports_it() -> Result<()> 
         format!("{err:#}").contains("Cannot add the destination"),
         "{err:#}"
     );
+    let marker = names_under(&ok)
+        .into_iter()
+        .find(|key| key.ends_with("/destination"))
+        .ok_or_else(|| anyhow!("no marker left"))?;
     assert!(
-        format!("{err:#}").contains(&format!("the marker written at s3://mock/bucket/{ok}")),
+        format!("{err:#}").contains(&format!("the marker written at s3://mock/bucket/{ok}"))
+            && format!("{err:#}").contains(&marker),
         "{err:#}"
     );
     assert_eq!(names_under(&ok).len(), 1, "{:?}", names_under(&ok));
@@ -2460,11 +2467,14 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
     let prefix = prefix();
     let under = format!("{prefix}/");
     let readable = Arc::new(AtomicBool::new(true));
+    let lock_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads = Arc::clone(&lock_reads);
     let writes: Arc<Mutex<Vec<mock::Request>>> = Arc::default();
     let (open, kept, name) = (Arc::clone(&readable), Arc::clone(&writes), under.clone());
     mock::locked().add_hook(move |request, _| {
         if request.query.contains_key("object-lock") && !open.load(Ordering::Relaxed) {
-            return Some(mock::Reply::error(403, "AccessDenied").into());
+            reads.fetch_add(1, Ordering::Relaxed);
+            return Some(mock::Reply::error(403, "ExpiredToken").into());
         }
         if request.key.starts_with(&name) && matches!(request.method.as_str(), "PUT" | "POST") {
             kept.lock()
@@ -2473,14 +2483,15 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
         }
         None
     });
-    created(CreateBackupRequest {
+    let phrase = created(CreateBackupRequest {
         retention: Vec::new(),
         name: "t".to_string(),
         config_dir: cfg.clone(),
         directories: vec![src.clone()],
         files: Vec::new(),
         destinations: vec![format!("s3://locked/bucket/{prefix}")],
-    })?;
+    })?
+    .recovery_phrase;
     run(run_request(&cfg)?).await?;
     let keys = wkey::cached_keys(&cfg, "t")?;
     verify(
@@ -2504,11 +2515,8 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let creates: Vec<&mock::Request> = sent
-        .iter()
-        .filter(|request| request.method == "PUT")
-        .collect();
-    assert!(creates.len() > 3, "{}", creates.len());
+    let creates = sent.iter().filter(|request| request.method == "PUT");
+    assert!(creates.clone().count() > 3);
     for request in creates {
         assert_eq!(
             request.headers.get("x-amz-checksum-sha256"),
@@ -2529,6 +2537,14 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
     assert!(before.iter().any(|name| name.contains("/heads/")));
 
     readable.store(false, Ordering::Relaxed);
+    read_from_locked_bucket(tmp.path(), &cfg, &prefix, &phrase).await?;
+    assert_eq!(lock_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        writes.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        written,
+        "status, plain verify, restore and recover send no creates"
+    );
+
     std::fs::write(src.join("a.txt"), b"second")?;
     let shown = match run(run_request(&cfg)?).await {
         Ok(result) => format!("{:?}", result.destinations),
@@ -2541,6 +2557,26 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
         written
     );
     readable.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+async fn read_from_locked_bucket(
+    root: &std::path::Path,
+    cfg: &std::path::Path,
+    prefix: &str,
+    phrase: &str,
+) -> Result<()> {
+    crate::engine::status::status(cfg, "t", jiff::Timestamp::now().as_second(), None, None)?;
+    let key = wkey::cached_keys(cfg, "t")?;
+    verify(cfg, "t", None, Some(key)).await?;
+    restore_version(cfg, phrase, &root.join("out"), None).await?;
+    let target = format!("s3://locked/bucket/{prefix}");
+    let (generation, _) = SqliteCatalog::open_to_read(&cfg.join("t.db"))?
+        .destinations()?
+        .first()
+        .and_then(|dest| dest.heads.floor)
+        .ok_or_else(|| anyhow!("no published head"))?;
+    recovered_retentions(root, 1, &target, generation, phrase).await?;
     Ok(())
 }
 
@@ -2635,14 +2671,107 @@ async fn an_explicit_retention_is_on_every_archival_object_and_its_change_is_owe
     assert!(owed(&db)?, "a changed setting is owed a publication");
     assert_eq!(recorded_retention(&db)?, Some(sixty));
     drop(shown);
-    retention_edit(&cfg, vec![(target.clone(), None)])?;
+    let dest = SqliteCatalog::open_to_read(&db)?
+        .destinations()?
+        .first()
+        .ok_or_else(|| anyhow!("no destination"))?
+        .id;
+    run_stopped_at(
+        &cfg,
+        crate::engine::publish::paged_testing::Event::Manifest(dest),
+    )
+    .await?;
+    let pending = pending_heads(&db)?;
+    let [(old, _)] = pending.as_slice() else {
+        return Err(anyhow!("no stopped publication: {pending:?}"));
+    };
+    let at_stop = stored_under(&prefix);
+    retention_edit(&cfg, vec![(target, None)])?;
     assert_eq!(recorded_retention(&db)?, None);
+    assert_eq!(pending_heads(&db)?, pending);
+    std::fs::write(src.join("b"), b"after clearing the retention")?;
+    let outcome = run(run_request(&cfg)?).await?;
+    assert!(outcome.destinations.iter().any(|dest| dest.sealed));
+    let after = stored_under(&prefix);
+    for (name, object) in &at_stop {
+        if !name.contains("/.tmp/") {
+            assert_eq!(after.get(name), Some(object), "{name}");
+        }
+    }
+    let mut resumed_head = false;
+    for (name, (_, held)) in &after {
+        if !at_stop.contains_key(name) && !name.contains("/.tmp/") {
+            // The mock records explicit headers, not the inherited bucket
+            // default. It still requires checksums on all these writes.
+            assert_eq!(*held, (None, None), "{name}");
+            resumed_head |= name.ends_with(&format!("/heads/{old}"));
+        }
+    }
+    assert!(resumed_head, "the stopped head was not sent");
     Ok(())
 }
 
 /// A retention is refused where the bucket cannot take it, before anything
 /// is written: a bucket without Object Lock, or a shorter one than the
 /// bucket default, or one for a target that is not an S3 destination.
+#[test]
+fn moving_a_retained_destination_checks_its_new_bucket_before_writing() -> Result<()> {
+    use crate::storage::{retention::Retention, s3::protection::RetentionMode};
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    std::fs::create_dir(&cfg)?;
+    let prefix = prefix();
+    let from = format!("s3://retained/bucket/{prefix}");
+    let to = format!("s3://mock/bucket/{prefix}");
+    let policy = Retention::new(RetentionMode::Compliance, 30)?;
+    created(CreateBackupRequest {
+        retention: vec![(from.clone(), policy)],
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        directories: vec![tmp.path().to_path_buf()],
+        files: Vec::new(),
+        destinations: vec![from.clone()],
+    })?;
+    for (name, (bytes, _)) in stored_under(&prefix) {
+        mock::shared().0.state().objects.insert(name, bytes);
+    }
+    let writes = Arc::new(AtomicBool::new(false));
+    let sent = Arc::clone(&writes);
+    mock::shared().0.add_hook(move |request, _| {
+        if request.key.starts_with(&format!("{prefix}/"))
+            && matches!(request.method.as_str(), "PUT" | "POST")
+        {
+            sent.store(true, Ordering::Relaxed);
+        }
+        None
+    });
+    let moved = |retention| {
+        edit(EditBackupRequest {
+            retention,
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            add_directories: Vec::new(),
+            add_files: Vec::new(),
+            add_destinations: vec![to.clone()],
+            remove_directories: Vec::new(),
+            remove_files: Vec::new(),
+            remove_destinations: vec![from.clone()],
+            remove_destination_ids: Vec::new(),
+            ask_phrase: None,
+        })
+    };
+    let err = moved(Vec::new())
+        .err()
+        .ok_or_else(|| anyhow!("the move was accepted"))?;
+    assert!(format!("{err:#}").contains("Object Lock off"), "{err:#}");
+    assert!(!writes.load(Ordering::Relaxed));
+    let db = cfg.join("t.db");
+    assert_eq!(retentions(&db)?, [(from.clone(), Some(policy))]);
+    moved(vec![(to.clone(), None)])?;
+    assert_eq!(retentions(&db)?, [(to, None)]);
+    Ok(())
+}
+
 #[test]
 fn a_retention_that_cannot_be_taken_is_refused_before_a_marker_is_made() -> Result<()> {
     use crate::storage::{retention::Retention, s3::protection::RetentionMode};

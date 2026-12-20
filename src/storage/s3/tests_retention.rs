@@ -185,7 +185,7 @@ async fn the_date_of_an_upload_in_parts_is_the_one_of_its_initiation() -> Result
     let later = Arc::clone(&now);
     let seen = watch(&mock, move |request, _| {
         if request.query.contains_key("partNumber") {
-            later.store(NEW_YEAR + 3_600, Ordering::SeqCst);
+            later.store(NEW_YEAR + 3 * 86_400, Ordering::SeqCst);
         }
         None
     });
@@ -298,6 +298,114 @@ async fn a_provider_that_does_not_tell_its_lock_takes_no_retention() -> Result<(
             .is_err()
     );
     assert!(store.with_write_settings(None).await.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_denied_lock_read_allows_ordinary_writes_but_not_explicit_retention() -> Result<()> {
+    let (mock, store) = unlocked(SHORT_PART).await?;
+    let seen = watch(&mock, |request, _| {
+        request
+            .query
+            .contains_key("object-lock")
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let error = store
+        .clone()
+        .with_write_settings(Some(days(RetentionMode::Compliance, 1)))
+        .await
+        .err()
+        .ok_or_else(|| {
+            anyhow::anyhow!("explicit retention needs a confirmed lock configuration")
+        })?;
+    let words = format!("{error:#}");
+    assert!(
+        words.contains("Cannot confirm the configured retention"),
+        "{words}"
+    );
+    assert!(
+        words.contains("allow s3:GetBucketObjectLockConfiguration for the routine key")
+            && !words.contains("admin key"),
+        "{words}"
+    );
+    assert!(requests(&seen, |r| matches!(r.method.as_str(), "PUT" | "POST")).is_empty());
+    let ordinary = store.with_write_settings(None).await?;
+    create(&ordinary, &bytes(3)).await?;
+    create(&ordinary, &bytes(10)).await?;
+    let writes = requests(&seen, |r| {
+        is_put(r) || is_initiation(r) || is_part(r) || is_completion(r)
+    });
+    assert!(!writes.is_empty());
+    for write in writes {
+        assert_eq!(lock_of(&write), (None, None));
+        assert!(!write.headers.keys().any(|name| name.contains("checksum")));
+    }
+    // Denial was not proof that the bucket was unlocked.
+    mock.state().lock = Some(NO_DEFAULT.to_string());
+    let third = bytes(5);
+    assert!(create(&ordinary, &third).await.is_err());
+    assert!(
+        !mock
+            .state()
+            .objects
+            .contains_key(&ordinary.name(&pack_key(&third)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_archival_retry_keeps_its_original_date_even_past_that_date() -> Result<()> {
+    for part in [SHORT_PART, 1 << 20] {
+        let (mock, store, now) =
+            with_retention(part, NO_DEFAULT, days(RetentionMode::Compliance, 1)).await?;
+        let seen = watch(&mock, move |request, _| {
+            if !(is_put(request) || is_initiation(request)) {
+                return None;
+            }
+            let first = now.swap(NEW_YEAR + 2 * 86_400, Ordering::SeqCst) == NEW_YEAR;
+            Some(if first {
+                Reply::error(500, "InternalError").into()
+            } else {
+                Reply::error(400, "InvalidRequest").into()
+            })
+        });
+        assert!(create(&store, &bytes(10)).await.is_err());
+        assert!(mock.state().objects.is_empty());
+        let sent = requests(&seen, |request| is_put(request) || is_initiation(request));
+        let [first, retry] = sent.as_slice() else {
+            anyhow::bail!("{} archival requests", sent.len());
+        };
+        assert_eq!(
+            lock_of(first),
+            (Some("COMPLIANCE"), Some("2027-01-02T00:00:01Z"))
+        );
+        assert_eq!(lock_of(retry), lock_of(first));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spent_multipart_upload_gets_a_new_date_only_on_fresh_initiation() -> Result<()> {
+    let (mock, store, now) =
+        with_retention(SHORT_PART, NO_DEFAULT, days(RetentionMode::Compliance, 1)).await?;
+    let seen = watch(&mock, move |request, _| {
+        (is_completion(request) && now.swap(NEW_YEAR + 3 * 86_400, Ordering::SeqCst) == NEW_YEAR)
+            .then(|| Reply::error(409, "ConditionalRequestConflict").into())
+    });
+    let blob = bytes(10);
+    create(&store, &blob).await?;
+    let sent = requests(&seen, is_initiation);
+    let [first, fresh] = sent.as_slice() else {
+        anyhow::bail!("{} multipart initiations", sent.len());
+    };
+    assert_eq!(lock_of(first).1, Some("2027-01-02T00:00:01Z"));
+    assert_eq!(lock_of(fresh).1, Some("2027-01-05T00:00:01Z"));
+    assert_eq!(
+        mock.state().held[&store.name(&pack_key(&blob))]
+            .1
+            .as_deref(),
+        lock_of(fresh).1
+    );
     Ok(())
 }
 

@@ -55,7 +55,7 @@ pub(crate) fn enroll(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
     active: &[Kept],
-    retention: &Retentions,
+    retention: &Retentions<'_>,
     on_failure: OnFailure,
 ) -> Result<Idents> {
     enroll_written(made, key, active, retention, on_failure).map(|(idents, _)| idents)
@@ -71,7 +71,7 @@ pub(crate) fn enroll(
 pub(crate) fn check_retention(
     catalog: &SqliteCatalog,
     key: &CatalogKey,
-    checked: Vec<(Destination, Store, Retention)>,
+    checked: Vec<(&Destination, &Store, Option<Retention>)>,
 ) -> Result<()> {
     if checked.is_empty() {
         return Ok(());
@@ -79,21 +79,54 @@ pub(crate) fn check_retention(
     on_a_thread(async {
         for (destination, store, retention) in checked {
             let label = destination.label();
-            let (store, _) = pin_and_fence(catalog, &destination, &store, key)
+            let (store, _) = pin_and_fence(catalog, destination, store, key)
                 .await
-                .map_err(|err| anyhow!("Cannot set the retention of {label}: {err:#}"))?;
-            store
-                .with_write_settings(Some(retention))
-                .await
-                .map_err(|err| anyhow!("Cannot set the retention of {label}: {err:#}"))?;
+                .map_err(|err| anyhow!("Cannot change the retention of {label}: {err:#}"))?;
+            if retention.is_some() {
+                store
+                    .with_write_settings(retention)
+                    .await
+                    .map_err(|err| anyhow!("Cannot set the retention of {label}: {err:#}"))?;
+            }
         }
         Ok(())
     })
 }
 
-/// The explicit retention asked for the S3 destinations that are enrolled,
-/// by the target as it is stored.
-pub(crate) type Retentions = std::collections::BTreeMap<String, Retention>;
+/// Requested settings (including explicit clears) and settings carried
+/// when a destination is taken back by its authenticated marker.
+#[derive(Default)]
+pub(crate) struct Retentions<'a> {
+    pub by_target: std::collections::BTreeMap<String, Option<Retention>>,
+    pub by_marker: std::collections::BTreeMap<[u8; 16], (&'a SqliteCatalog, &'a Destination)>,
+}
+
+impl Retentions<'_> {
+    /// The marker has already authenticated `ident`. Check its recorded
+    /// floor here, not at the old target, before any enrollment can write.
+    async fn resolve(
+        &self,
+        target: &str,
+        store: &Store,
+        ident: Option<[u8; 16]>,
+        key: &CatalogKey,
+    ) -> Result<Option<Retention>> {
+        let requested = self.by_target.get(target).copied();
+        if let Store::S3(_) = store
+            && let Some(ident) = ident
+            && let Some(&(catalog, row)) = self.by_marker.get(&ident)
+        {
+            if requested.is_some() || row.retention.is_some() {
+                let mut here = row.clone();
+                here.target = target.to_owned();
+                here.kind = crate::storage::DestinationKind::S3;
+                take_tip(catalog, &here, store, key, ident, false).await?;
+            }
+            return Ok(requested.unwrap_or(row.retention));
+        }
+        Ok(requested.flatten())
+    }
+}
 
 /// [`enroll`], with the markers written now, which a `new` takes back if it
 /// fails before its catalog is in place.
@@ -101,7 +134,7 @@ pub(crate) fn enroll_written(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
     active: &[Kept],
-    retention: &Retentions,
+    retention: &Retentions<'_>,
     on_failure: OnFailure,
 ) -> Result<(Idents, Written)> {
     if made.is_empty() {
@@ -126,8 +159,7 @@ fn on_a_thread<T: Send>(work: impl std::future::Future<Output = Result<T>> + Sen
     })
 }
 
-/// The markers an enrollment wrote, each with its destination's label and
-/// store.
+/// The markers an enrollment wrote, each with its location and store.
 pub(crate) struct Written(Vec<(String, Store)>);
 
 impl Written {
@@ -163,8 +195,8 @@ fn left_markers(err: anyhow::Error, left: &[String]) -> anyhow::Error {
         err
     } else {
         err.context(format!(
-            "and the marker written at {} was left: it is of no backup (this one was not \
-             made), and can be removed",
+            "and the marker written at {} was left: the backup was not made. \
+             Check any retention before cleanup",
             left.join(", ")
         ))
     }
@@ -197,18 +229,24 @@ async fn enroll_all(
     made: Vec<(String, Store)>,
     key: &CatalogKey,
     active: &[Kept],
-    retention: &Retentions,
+    retention: &Retentions<'_>,
     on_failure: OnFailure,
 ) -> Result<(Idents, Written)> {
     // Every destination is settled with its bucket (its Object Lock, and the
     // explicit retention asked for) before any marker is written.
     let mut settled = Vec::with_capacity(made.len());
     for (target, store) in made {
-        let store = store
-            .with_write_settings(retention.get(&target).copied())
-            .await
-            .map_err(|err| anyhow!("Cannot add the destination {target}: {err:#}"))?;
-        settled.push((target, store));
+        let prepared = async {
+            let existing = existing_marker(&store, key).await?;
+            let wanted = retention
+                .resolve(&target, &store, existing.as_ref().map(|(id, _)| *id), key)
+                .await?;
+            let store = store.with_write_settings(wanted).await?;
+            Ok::<_, anyhow::Error>((store, existing))
+        }
+        .await
+        .map_err(|err| anyhow!("Cannot add the destination {target}: {err:#}"))?;
+        settled.push((target, prepared));
     }
     let made = settled;
     // Each destination by its label, with the command that gives it up when
@@ -220,8 +258,8 @@ async fn enroll_all(
     let mut idents = Idents::new();
     let mut written: Vec<(String, Store)> = Vec::new();
     let mut failed = None;
-    for (target, store) in &made {
-        let (ident, wrote) = match enroll_one(store, key).await {
+    for (target, (store, existing)) in made {
+        let (ident, wrote) = match enroll_one(&store, key, existing).await {
             Ok(enrolled) => enrolled,
             Err(err) => {
                 failed = Some(anyhow!("Cannot add the destination {target}: {err:#}"));
@@ -229,14 +267,14 @@ async fn enroll_all(
             }
         };
         if wrote {
-            written.push((target.clone(), store.clone()));
+            written.push((marker_location(&target, &store), store));
         }
         if let Some((other, give_up, _)) = known.iter().find(|(_, _, known)| *known == ident) {
             let moved = give_up.map_or_else(String::new, |give_up| {
                 format!(
                     ". If it is that disk at a new path, move it there with its records in one \
                      edit: `{give_up} --to {}`",
-                    crate::utils::format::shell_word(target)
+                    crate::utils::format::shell_word(&target)
                 )
             });
             failed = Some(anyhow!(
@@ -246,7 +284,7 @@ async fn enroll_all(
             break;
         }
         known.push((target.clone(), None, ident));
-        idents.insert(target.clone(), ident);
+        idents.insert(target, ident);
     }
     let Some(err) = failed else {
         return Ok((idents, Written(written)));
@@ -257,17 +295,28 @@ async fn enroll_all(
     Err(left_markers(err, &take_back(&written).await))
 }
 
+fn marker_location(target: &str, store: &Store) -> String {
+    match store {
+        Store::Local(_) => target.to_owned(),
+        Store::S3(_) => format!(
+            "{target} (object {})",
+            store.object_name(&ObjectKey::Marker)
+        ),
+    }
+}
+
 /// The identity of the destination of `store`, and whether its marker was
 /// written now: the one in its marker, which is confirmed on disk, or a new
 /// one in a marker that is written now.
-async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<([u8; 16], bool)> {
+async fn enroll_one(
+    store: &Store,
+    key: &CatalogKey,
+    existing: Option<([u8; 16], Vec<u8>)>,
+) -> Result<([u8; 16], bool)> {
     // Before anything is written there: a place that would let a create write
     // over what is there is no destination.
     store.prove_create_only().await?;
-    if store.head(&ObjectKey::Marker).await?.is_some() {
-        let bytes = read_marker_bytes(store).await?;
-        let ident = read_marker(key, &bytes)
-            .map_err(|err| anyhow!("{err:#}: it holds the marker of another backup"))?;
+    if let Some((ident, bytes)) = existing {
         // On disk with its name before the catalog records it: a marker
         // whose write stopped before that counts only now.
         store
@@ -293,10 +342,31 @@ async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<([u8; 16], bool)>
     }
     let mut ident = [0_u8; 16];
     rand::rng().fill_bytes(&mut ident);
-    store
+    let result = store
         .create_spooled(&ObjectKey::Marker, &Spooled::of(marker(key, &ident)))
-        .await?;
+        .await;
+    // A failed response does not establish absence. Unlike confirmed
+    // writes, this attempt must never enter disk rollback.
+    if let Err(err) = result {
+        if matches!(store, Store::S3(_)) && !err.is::<crate::storage::AlreadyThere>() {
+            return Err(err.context(format!(
+                "A marker may have been left at object {}; check its retention before cleanup",
+                store.object_name(&ObjectKey::Marker)
+            )));
+        }
+        return Err(err);
+    }
     Ok((ident, true))
+}
+
+async fn existing_marker(store: &Store, key: &CatalogKey) -> Result<Option<([u8; 16], Vec<u8>)>> {
+    if store.head(&ObjectKey::Marker).await?.is_none() {
+        return Ok(None);
+    }
+    let bytes = read_marker_bytes(store).await?;
+    let ident = read_marker(key, &bytes)
+        .map_err(|err| anyhow!("{err:#}: it holds the marker of another backup"))?;
+    Ok(Some((ident, bytes)))
 }
 
 /// The bytes of the marker of `store`, which is there: of the length of a
@@ -1435,7 +1505,13 @@ mod tests {
             &[],
             &Namespace::of(&fx.catalog()?.public_key()?),
         )?;
-        let written = enroll(made, &*fx.key()?, &[], &Retentions::new(), OnFailure::Keep)?;
+        let written = enroll(
+            made,
+            &*fx.key()?,
+            &[],
+            &Retentions::default(),
+            OnFailure::Keep,
+        )?;
         set_destinations(&fx.cfg, "t", &[two, one, &three])?;
         assert_eq!(fx.record(&three)?.ident, written.get(&target).copied());
 
@@ -1461,7 +1537,13 @@ mod tests {
         let away = fx.tmp.path().join("away");
         fs::rename(&three, &away)?;
         fs::create_dir_all(three.join(namespace.as_str()))?;
-        enroll(made, &*fx.key()?, &[], &Retentions::new(), OnFailure::Keep)?;
+        enroll(
+            made,
+            &*fx.key()?,
+            &[],
+            &Retentions::default(),
+            OnFailure::Keep,
+        )?;
 
         assert!(away.join(namespace.as_str()).join("destination").exists());
         assert!(!three.join(namespace.as_str()).join("destination").exists());

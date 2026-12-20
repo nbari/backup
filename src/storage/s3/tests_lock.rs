@@ -571,7 +571,15 @@ fn lock_answers() -> Vec<LockAnswer> {
         ),
         ("another 404", Reply::error(404, "NoSuchKey"), None),
         ("no bucket", Reply::error(404, "NoSuchBucket"), None),
-        ("a generic denial", Reply::error(403, "AccessDenied"), None),
+        ("R2", Reply::error(403, "AccessDenied"), Some(false)),
+        ("404 denial", Reply::error(404, "AccessDenied"), None),
+        ("404 key", Reply::error(404, "InvalidAccessKeyId"), None),
+        (
+            "404 signature",
+            Reply::error(404, "SignatureDoesNotMatch"),
+            None,
+        ),
+        ("a rejected token", Reply::error(403, "ExpiredToken"), None),
         ("a server error", Reply::error(500, "InternalError"), None),
         (
             "an answer that is not XML",
@@ -649,21 +657,37 @@ fn malformed_lock_answers() -> Vec<LockAnswer> {
 /// it writes with a checksum, or is not given the settings at all.
 #[tokio::test]
 async fn the_lock_configuration_is_read_as_told_and_nothing_else() -> Result<()> {
+    let mut mismatches = Vec::new();
     for (what, reply, expected) in lock_answers() {
         let (mock, store) = unlocked(1 << 20).await?;
-        mock.hook(move |request, _| {
+        let seen = watch(&mock, move |request, _| {
             request
                 .query
                 .contains_key("object-lock")
                 .then(|| reply.clone().into())
         });
-        let read = store.with_write_settings(None).await;
-        match (read, expected) {
-            (Ok(store), Some(checksummed)) => assert_eq!(store.checksummed, checksummed, "{what}"),
-            (Err(_), None) => {}
-            (read, expected) => anyhow::bail!("{what}: {read:?}, expected {expected:?}"),
+        let admitted = if let Ok(writer) = store.with_write_settings(None).await {
+            create(&writer, b"test").await?;
+            Some(writer.checksummed)
+        } else {
+            None
+        };
+        let puts = requests(&seen, is_put).len();
+        let checksums = requests(&seen, has_checksum_header).len();
+        if (admitted, puts, checksums)
+            != (
+                expected,
+                usize::from(expected.is_some()),
+                usize::from(expected == Some(true)),
+            )
+        {
+            mismatches.push((what, expected, admitted, puts, checksums));
         }
     }
+    assert!(
+        mismatches.is_empty(),
+        "case, expected, admitted, PUTs, checksums: {mismatches:?}"
+    );
     Ok(())
 }
 

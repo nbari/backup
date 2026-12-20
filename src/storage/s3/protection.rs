@@ -25,9 +25,8 @@
 //! nothing of the archive. The marker's own name is never probed: a delete
 //! there, if the keys may, would hide it.
 //!
-//! s3m-core 0.27 has no `GetBucketVersioning`: versioning is told only as
-//! Object Lock implies it (a bucket with Object Lock is versioned), and is
-//! not read otherwise.
+//! This check does not request `GetBucketVersioning`. It reports versioning
+//! only where Object Lock implies it (a bucket with Object Lock is versioned).
 
 use super::{
     S3Store, body,
@@ -159,10 +158,9 @@ impl Protection {
             LockRead::Read(Lock::On(Some(Retention { mode, period }))) => {
                 format!("on, default retention {mode}, {period}; {VERSIONS_UNREAD}")
             }
-            LockRead::Unsupported => format!(
-                "not read (the provider does not implement the query, so nothing is \
-                 configured there that backup could read); {VERSIONS_UNREAD}"
-            ),
+            LockRead::Unsupported => {
+                format!("not read (the provider does not implement the query); {VERSIONS_UNREAD}")
+            }
             LockRead::Refused => {
                 format!("not read (this key may not read the bucket's settings); {VERSIONS_UNREAD}")
             }
@@ -175,7 +173,7 @@ impl Protection {
     pub fn versioning_words(&self) -> &'static str {
         match self.lock {
             LockRead::Read(Lock::On(_)) => "on (Object Lock needs it)",
-            _ => "not read (this release cannot read it)",
+            _ => "not read (this check does not request bucket versioning)",
         }
     }
 

@@ -83,13 +83,14 @@ impl S3Store {
         name: &str,
         locked: bool,
     ) -> Result<String> {
+        let request = if locked {
+            self.archival_initiation(name)
+                .map_err(|kind| self.error(Op::Upload, key, kind))?
+        } else {
+            self.initiation(name)
+        };
         let started = self
             .retrying(Op::Upload, key, || async {
-                let request = if locked {
-                    self.archival_initiation(name)?
-                } else {
-                    self.initiation(name)
-                };
                 Ok(request.request(self.s3()).await?)
             })
             .await?;

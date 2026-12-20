@@ -1804,6 +1804,94 @@ async fn live_prune_at_a_disk_that_refuses_writes_changes_nothing() -> Result<()
         .await
 }
 
+async fn backup_with_recorded_retention() -> Result<Fixture> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    // The same marker and heads are reachable, but the endpoint now serves
+    // a bucket without Object Lock.
+    rusqlite::Connection::open(fx.config.join("t.db"))?.execute(
+        "UPDATE Destinations SET s3_retention_mode = 'COMPLIANCE', s3_retention_days = 30
+         WHERE target = ?1",
+        [&fx.target],
+    )?;
+    Ok(fx)
+}
+
+#[tokio::test]
+async fn prune_with_the_destination_key_refuses_a_recorded_retention() -> Result<()> {
+    let fx = backup_with_recorded_retention().await?;
+    let traffic = Traffic::watch(&fx);
+    for last in [1, 0] {
+        let error = fx
+            .prune(None, last)
+            .await
+            .err()
+            .context("prune accepted the unlocked bucket")?;
+        assert!(
+            format!("{error:#}").contains("--clear-s3-retention"),
+            "{error:#}"
+        );
+        assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_prune_refuses_a_recorded_retention_at_an_unlocked_bucket() -> Result<()> {
+    let fx = backup_with_recorded_retention().await?;
+    let admin = fx.admin()?;
+    let traffic = Traffic::watch(&fx);
+    for last in [1, 0] {
+        let result = crate::engine::prune::run(
+            &crate::engine::prune::Request {
+                config: &fx.config,
+                name: "t",
+                admin: Some(&admin),
+                policy: &crate::engine::prune::Retention {
+                    last,
+                    ..Default::default()
+                },
+                limits: crate::engine::prune::RepackLimits::default(),
+                deep: false,
+            },
+            Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
+            || anyhow::bail!("missing key"),
+            |_| Ok(()),
+        )
+        .await;
+        let error = result.err().context("prune accepted the unlocked bucket")?;
+        let words = format!("{error:#}");
+        assert!(words.contains("--clear-s3-retention"), "{words}");
+        assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_denied_lock_read_with_an_admin_config_names_the_admin_key() -> Result<()> {
+    let fx = backup_with_recorded_retention().await?;
+    let admin = fx.admin()?;
+    let key = format!("admin-{}", fx.prefix);
+    shared().0.add_hook(move |request, _| {
+        (request.query.contains_key("object-lock") && signed_by(request, &key))
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+
+    let error = fx
+        .live(Some(&admin))
+        .await
+        .err()
+        .context("prune accepted an unconfirmed retention")?;
+    let words = format!("{error:#}");
+    assert!(
+        words.contains(
+            "allow s3:GetBucketObjectLockConfiguration for the admin key in the S3 admin config"
+        ) && !words.contains("routine key"),
+        "{words}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn live_prune_clean_s3_path_checks_object_lock_without_a_version_canary() -> Result<()> {
     let fx = Fixture::new()?;

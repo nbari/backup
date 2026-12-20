@@ -292,7 +292,7 @@ fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> 
 /// rule; on, with its default retention if it has one, when it says
 /// `Enabled`. Anything else is an error: its state is not known.
 pub(super) fn object_lock(status: reqwest::StatusCode, xml: &[u8]) -> Result<Lock, Kind> {
-    parse_lock(status, xml, |code| Kind::of_status(404, Some(code)))
+    parse_lock(status, xml, |code| Kind::of_denial_status(404, Some(code)))
 }
 
 fn parse_lock(

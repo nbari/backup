@@ -140,6 +140,21 @@ pub(super) async fn open(
         let (store, tip) = destination::pin_for_prune(&catalog, &dest, &store, &key)
             .await
             .with_context(|| format!("Cannot admit {label}"))?;
+        if let (Store::S3(s3), Some(retention)) = (&store, dest.retention) {
+            // A retention must never be silently dropped by prune. Part 1
+            // cannot prune either a locked bucket or one that lost its lock.
+            s3.clone()
+                .with_write_settings(Some(retention))
+                .await
+                .with_context(|| {
+                    format!(
+                        "Cannot prune {label} with its recorded retention: restore its Object Lock \
+                     configuration for backups, or use --clear-s3-retention if the unlocked \
+                     bucket is intentional"
+                    )
+                })?;
+            anyhow::bail!("Cannot prune {label}: Object Lock is enabled");
+        }
         entries.push((dest, label, store, tip));
     }
     Ok(Admitted {

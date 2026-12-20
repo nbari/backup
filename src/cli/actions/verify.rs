@@ -7,13 +7,7 @@ use crate::{
         Depth, Found, HeadState, MarkerRead, ProtectionReport, Sample, VerifyReport, protection,
         verify_to,
     },
-    storage::{
-        retention::Retention,
-        s3::{
-            error::Kind,
-            protection::{Probe, Protection},
-        },
-    },
+    storage::{retention::Retention, s3::protection::Protection},
 };
 use anyhow::{Result, anyhow};
 use std::fmt::Write as _;
@@ -581,14 +575,11 @@ fn protection_text(name: &str, report: &ProtectionReport) -> String {
          just now:\n"
     );
     let mut probed = false;
-    let mut needs_checksum = false;
     for destination in &report.destinations {
         let label = &destination.label;
         let said = match &destination.found {
             Found::S3(marker, found) => {
                 probed = true;
-                needs_checksum |= found.retention().is_some()
-                    || matches!(found.overwrite, Probe::Failed(Kind::Status(400, _)));
                 let _ = write!(
                     text,
                     "  {label}:\n{}",
@@ -613,13 +604,6 @@ fn protection_text(name: &str, report: &ProtectionReport) -> String {
             ),
         };
         let _ = writeln!(text, "  {label}: {said}");
-    }
-    if needs_checksum {
-        text.push_str(
-            "AWS S3 refuses an upload into a bucket with a default retention unless it carries a \
-             Content-MD5 or checksum header, and this release sends neither: such a bucket is \
-             not supported at AWS S3 yet, only where the provider does not demand the header.\n",
-        );
     }
     if probed {
         text.push_str(PROBES_WRITE);

@@ -180,17 +180,20 @@ impl Kind {
     /// [`Kind::NotAccepted`]; anything else is what [`Kind::of`] says.
     #[must_use]
     pub fn of_denial(err: &ClientError) -> Self {
-        let code = err
-            .code()
-            .and_then(|code| CODES.into_iter().find(|kept| *kept == code));
-        match (Self::of(err), err) {
-            (Self::AccessDenied, ClientError::Api(api))
-                if api.status == 403 && code == Some("AccessDenied") =>
-            {
-                Self::AccessDenied
+        match err {
+            ClientError::Api(api) => Self::of_denial_status(api.status, err.code()),
+            _ => Self::of(err),
+        }
+    }
+
+    /// Apply the same strict rule to errors parsed from a control response.
+    pub(super) fn of_denial_status(status: u16, code: Option<&str>) -> Self {
+        match Self::of_status(status, code) {
+            Self::AccessDenied if (status, code) != (403, Some("AccessDenied")) => {
+                let kept = code.and_then(|code| CODES.into_iter().find(|kept| *kept == code));
+                Self::NotAccepted(status, kept)
             }
-            (Self::AccessDenied, ClientError::Api(api)) => Self::NotAccepted(api.status, code),
-            (kind, _) => kind,
+            kind => kind,
         }
     }
 

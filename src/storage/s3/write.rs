@@ -36,10 +36,16 @@ impl S3Store {
         let name = self.name(key);
         let len = blob.digest().len;
         let sha256 = self.sha256(blob).await?;
+        let lock = self
+            .object_lock()
+            .map_err(|kind| self.error(Op::Put, key, kind))?;
         self.retrying(Op::Put, key, || async {
             let reader = body::PartReader::new(blob, 0..len);
             let answer = self
-                .archival_put(PutObjectReader::new(&name, reader, len, sha256))?
+                .archival_put(
+                    PutObjectReader::new(&name, reader, len, sha256),
+                    lock.clone(),
+                )
                 .request(self.s3(), &RequestOptions::new())
                 .await?;
             etagged(answer.get("ETag").map(String::as_str))
@@ -74,14 +80,19 @@ impl S3Store {
         let name = self.name(key);
         let len = blob.digest().len;
         let sha256 = self.sha256(blob).await?;
+        let lock = self
+            .object_lock()
+            .map_err(|kind| self.error(Op::Create, key, kind))?;
         let mut tried = 0;
         let mut gone = false;
         loop {
             tried += 1;
             let reader = body::PartReader::new(blob, 0..len);
             let sent = self
-                .archival_put(PutObjectReader::new(&name, reader, len, sha256))
-                .map_err(|kind| self.error(Op::Create, key, kind))?
+                .archival_put(
+                    PutObjectReader::new(&name, reader, len, sha256),
+                    lock.clone(),
+                )
                 .if_none_match()
                 .request(self.s3(), &RequestOptions::new())
                 .await;

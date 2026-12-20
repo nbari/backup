@@ -53,7 +53,7 @@ pub struct EditBackupRequest {
     /// The explicit retention to set (`Some`) or to clear (`None`, back to the
     /// bucket default) at S3 destinations of the result, by target.
     pub retention: Vec<(String, Option<Retention>)>,
-    /// Asks for the recovery phrase when a destination is added whose marker
+    /// Asks for the recovery phrase when enrollment or a retention change
     /// needs the catalog key and the key cache is not there. `None` where
     /// nothing can be asked: the cache is needed then.
     pub ask_phrase: Option<AskPhrase>,
@@ -223,8 +223,8 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
 /// `destinations`: their identities. One that is in the way of a destination
 /// on record (of the kind on record) is refused.
 ///
-/// Only a destination that is added is enrolled, with the catalog key;
-/// for anything else no secret is needed. The key is had before anything is
+/// Enrollment and changes to retention need the catalog key to authenticate
+/// markers and heads. The key is had before anything is
 /// made: from the key cache, or from the phrase that `ask_phrase` asks for.
 fn enroll_added(
     (config_dir, name): (&Path, &str),
@@ -240,16 +240,15 @@ fn enroll_added(
             DestinationKind::Filesystem | DestinationKind::S3
         )
     };
-    // The destinations on record whose retention is set to another: checked
-    // against their markers and buckets before anything is created.
-    let changed: Vec<(crate::db::sqlite::Destination, Retention)> = catalog
-        .destinations()?
-        .into_iter()
+    let on_record = catalog.destinations()?;
+    // A clear changes the policy just as a set does. Moves are resolved by
+    // the marker at the new target during enrollment below.
+    let changed: Vec<_> = on_record
+        .iter()
         .filter(|row| row.kind == DestinationKind::S3 && destinations.contains(&row.target))
         .filter_map(|row| {
             let (_, wanted) = retention.iter().find(|(target, _)| *target == row.target)?;
-            let wanted = (*wanted).filter(|wanted| row.retention != Some(*wanted))?;
-            Some((row, wanted))
+            (row.retention != *wanted).then_some((row, *wanted))
         })
         .collect();
     if !added.iter().any(enrolled) && changed.is_empty() {
@@ -269,7 +268,6 @@ fn enroll_added(
     // up so); a disk is, even given up (a disk that is not mounted leaves
     // its mount point), unless its path cannot be used: it can only move,
     // with its records, to where its marker is.
-    let on_record = catalog.destinations()?;
     let stays = |kept: &&crate::db::sqlite::Destination| destinations.contains(&kept.target);
     let remote: Vec<_> = on_record.iter().filter(stays).cloned().collect();
     let local: Vec<_> = on_record
@@ -284,11 +282,14 @@ fn enroll_added(
         &keys.catalog_key,
         changed
             .into_iter()
-            .filter_map(|(row, wanted)| {
-                let (_, store) = checked.iter().find(|(target, _)| *target == row.target)?;
-                Some((row, store.clone(), wanted))
+            .map(|(row, wanted)| {
+                let (_, store) = checked
+                    .iter()
+                    .find(|(target, _)| *target == row.target)
+                    .ok_or_else(|| anyhow!("Cannot open {} to change retention", row.label()))?;
+                Ok((row, store, wanted))
             })
-            .collect(),
+            .collect::<Result<_>>()?,
     )?;
     let remote = open_s3_destinations(added.iter().copied(), &remote, &namespace)?;
     let mut made =
@@ -323,11 +324,22 @@ fn enroll_added(
         made,
         &keys.catalog_key,
         &active,
-        &retention
-            .iter()
-            .filter(|(target, _)| added.contains(&target))
-            .filter_map(|(target, wanted)| Some((target.clone(), (*wanted)?)))
-            .collect(),
+        &destination::Retentions {
+            by_target: retention
+                .iter()
+                .filter(|(target, _)| added.contains(&target))
+                .cloned()
+                .collect(),
+            by_marker: on_record
+                .iter()
+                .filter(|row| match row.kind {
+                    DestinationKind::Detached => destinations.contains(&row.target),
+                    DestinationKind::S3 => !destinations.contains(&row.target),
+                    DestinationKind::Filesystem => false,
+                })
+                .filter_map(|row| Some((row.ident?, (catalog, row))))
+                .collect(),
+        },
         destination::OnFailure::Keep,
     )
 }
