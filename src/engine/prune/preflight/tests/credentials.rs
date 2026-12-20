@@ -91,7 +91,7 @@ async fn failed_version_listing(status: u16, code: &'static str, reason: &str) -
             .contains_key("versions")
             .then(|| Reply::error(status, code).into())
     });
-    let err = prove_delete(&Store::S3(s3), &staging, ident)
+    let err = prove_delete(&Store::S3(s3), &staging, ident, None)
         .await
         .err()
         .context("unconfirmed versioned delete passed")?;

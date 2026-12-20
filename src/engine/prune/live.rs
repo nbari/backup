@@ -94,18 +94,18 @@ pub(crate) async fn run(
     let mut prepared_mark = None;
     let clean = already_clean(request, &admitted, &publisher, now, &mut prepared_mark).await?;
     for at in admitted.outlets()? {
-        if let crate::storage::Store::S3(s3) = at.store
-            && s3.prunes_r2()
-        {
+        if let crate::storage::Store::S3(s3) = at.store {
+            let bucket = if s3.prunes_r2() {
+                "R2: deletes are final; bucket rules not read."
+            } else {
+                "S3: versioning never set; MFA Delete absent; Object Lock off."
+            };
             let outcome = if clean.is_some() {
                 " Nothing to reclaim; deletion not tested."
             } else {
                 ""
             };
-            emit(Event::Phase(&format!(
-                "{}: R2: deletes are final; bucket rules not read.{outcome}",
-                at.name
-            )))?;
+            emit(Event::Phase(&format!("{}: {bucket}{outcome}", at.name)))?;
         }
     }
     if let Some(summary) = clean {
@@ -166,9 +166,6 @@ async fn already_clean(
         let Ok(Some(witnesses)) = sweep::already_clean(publisher, outlet, &mut report).await else {
             return Ok(None);
         };
-        if let crate::storage::Store::S3(s3) = outlet.store {
-            s3.check_prune_bucket().await?;
-        }
         summary.destinations.push(DestinationSummary {
             label: outlet.name.into(),
             witnesses,

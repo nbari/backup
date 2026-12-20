@@ -63,7 +63,7 @@ async fn both_capability_answers_must_be_exact_denials() -> Result<()> {
                 )
             });
             assert!(
-                s3.check_prune_bucket().await.is_err(),
+                s3.check_prune_bucket(None).await.is_err(),
                 "{operation}: {other:?}"
             );
         }

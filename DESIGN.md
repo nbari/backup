@@ -1206,12 +1206,10 @@ current format.
   heads (a delete marker; the locked versions stay) before the repair that
   publishes, or start a new backup at another prefix. The next publications
   can then take numbers that were used before, so the note of a known-good
-  generation carries its head's version ID. Prune on a protected bucket
-  is not supported. On a locked bucket prune
-  refuses before changing anything; on a versioned bucket without a lock
-  its refusal comes from the deletion proof, which makes its own canary and
-  leaves it hidden behind a delete marker, so it does change the bucket by
-  that. On disk the separation depends on OS policy.
+  generation carries its head's version ID. Versioned prune is not supported
+  yet. Prune checks all buckets before making any canary and refuses enabled
+  or suspended versioning even without Object Lock. On disk the separation
+  depends on OS policy.
 - Inherent leak (all dedup tools): the store sees **blob (later chunk) count
   and size distribution**, and from the heads how many catalogs were published
   and the number of the latest version. The length of a head tells how many
@@ -1545,10 +1543,11 @@ current format.
   - For S3 use each destination's routine configuration or optionally
     `--s3-admin-config FILE`, a private file with a distinct access key ID
     at the same place for every S3 host. A bad override never falls back.
-    The selected key must be allowed to delete archival objects, list
-    versions and check bucket Object Lock. Both AWS key overrides must be
-    unset. Prune refuses Object Lock and stops when it detects versioned
-    deletes or canary remnants. An unsupported API prevents the proof
+    The selected key must be allowed to delete archival objects and, outside
+    R2, list versions and check bucket versioning (`s3:GetBucketVersioning`)
+    and Object Lock. Both AWS key overrides must be unset. Prune refuses
+    Object Lock and stops when it detects versioned deletes or canary
+    remnants. An unsupported API prevents the proof
     independently of the key. The host running prune needs access to the
     catalog, its lock and configuration directory. It also needs the routine
     s3m config with usable keys even with an override: prune compares both

@@ -178,7 +178,7 @@ policy() {
       "Resource": "arn:aws:s3:::$bucket/$prefix/*" },
     { "Sid": "Listing", "Effect": "Allow",
       "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads",
-                 "s3:GetBucketObjectLockConfiguration"${extra:+, \"s3:ListBucketVersions\"}],
+                 "s3:GetBucketObjectLockConfiguration"${extra:+, \"s3:GetBucketVersioning\", \"s3:ListBucketVersions\"}],
       "Resource": "arn:aws:s3:::$bucket" }
   ]
 }
@@ -538,7 +538,8 @@ if "$bin" -c "$cfg" prune prot --keep-last 1 --s3-admin-config "$work/prune-conf
   >"$work/prune.log" 2>&1; then
   fail "prune ran on a bucket with Object Lock: $(cat "$work/prune.log")"
 fi
-grep -q "Object Lock" "$work/prune.log" || fail "prune said: $(cat "$work/prune.log")"
+grep -qE 'versioning is enabled, MFA Delete is (absent|disabled), Object Lock is enabled' \
+  "$work/prune.log" || fail "prune said: $(cat "$work/prune.log")"
 versions | sort >"$work/after-prune"
 diff "$work/before-prune" "$work/after-prune" || fail "prune changed the bucket"
 [[ "$(sha256sum <"$cfg/prot.db")" == "$catalog_before" ]] || fail "prune changed the catalog"

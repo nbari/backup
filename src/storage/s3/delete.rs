@@ -29,7 +29,7 @@ fn unsupported(code: &str) -> bool {
 
 // Only prune's proof and archival operations interpret these codes as a
 // provider limitation. Ordinary object reads still confirm a 404 by listing.
-fn prune_error(err: &s3m_core::s3::Error) -> Kind {
+pub(super) fn prune_error(err: &s3m_core::s3::Error) -> Kind {
     let kind = Kind::of_denial(err);
     let s3m_core::s3::Error::Api(api) = err else {
         return kind;
@@ -215,7 +215,7 @@ impl S3Store {
             .collect())
     }
 
-    pub(crate) async fn require_object_lock_off(&self) -> Result<()> {
+    pub(super) async fn prune_lock(&self) -> Result<Lock, S3Error> {
         let what = "the bucket Object Lock configuration (GetObjectLockConfiguration)";
         let request = GetObjectLockConfiguration::new();
         self.retrying(Op::Get, &what, || async {
@@ -223,10 +223,9 @@ impl S3Store {
                 .xml_response(&request, None, true)
                 .await
                 .map_err(|err| prune_error(&err))?;
-            object_lock_off(status, &xml)
+            prune_lock(status, &xml)
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Whether a complete, ungrouped listing has versions of this canary.
@@ -289,20 +288,14 @@ fn delete_result(xml: &[u8]) -> Result<(DeleteObjectsResult, bool), Kind> {
     Ok((result, versioned))
 }
 
-fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> {
-    let lock = parse_lock(status, xml, |code| {
+fn prune_lock(status: reqwest::StatusCode, xml: &[u8]) -> Result<Lock, Kind> {
+    parse_lock(status, xml, |code| {
         if unsupported(code) {
             Kind::Unsupported
         } else {
             Kind::of_status(404, Some(code))
         }
-    })?;
-    match lock {
-        Lock::Off => Ok(()),
-        Lock::On(_) => Err(Kind::Protocol(
-            "Object Lock is enabled or its state is unknown",
-        )),
-    }
+    })
 }
 
 /// The bucket's Object Lock configuration from the answer to
@@ -432,7 +425,7 @@ mod tests {
         let xml = b"<Error><Code>NotImplemented</Code></Error>";
         let status = reqwest::StatusCode::NOT_FOUND;
         assert_eq!(object_lock(status, xml), Err(Kind::NotFound));
-        assert_eq!(object_lock_off(status, xml), Err(Kind::Unsupported));
+        assert_eq!(prune_lock(status, xml), Err(Kind::Unsupported));
     }
 
     #[test]
@@ -442,7 +435,10 @@ mod tests {
                    <Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention>\
                    </Rule></ObjectLockConfiguration>";
         let absent = "<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>";
-        assert!(object_lock_off(StatusCode::NOT_FOUND, absent.as_bytes()).is_ok());
+        assert_eq!(
+            prune_lock(StatusCode::NOT_FOUND, absent.as_bytes()),
+            Ok(Lock::Off)
+        );
         for (status, xml, containers) in [
             (
                 StatusCode::OK,
@@ -454,7 +450,7 @@ mod tests {
             for container in containers {
                 for reply in mixed_content(xml, container) {
                     assert_eq!(
-                        object_lock_off(status, reply.as_bytes()),
+                        prune_lock(status, reply.as_bytes()),
                         Err(Kind::Protocol("an invalid S3 proof response")),
                         "{reply}"
                     );
@@ -903,18 +899,18 @@ mod tests {
     #[tokio::test]
     async fn prune_object_lock_must_be_off_or_explicitly_unconfigured() -> Result<()> {
         let (mock, store) = store().await?;
-        store.require_object_lock_off().await?;
+        store.check_prune_bucket(None).await?;
         mock.hook(|request, _| request.query.contains_key("object-lock").then(|| {
             Reply::new(200).body("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>").into()
         }));
-        assert!(store.require_object_lock_off().await.is_err());
+        assert!(store.check_prune_bucket(None).await.is_err());
         mock.hook(|request, _| {
             request
                 .query
                 .contains_key("object-lock")
                 .then(|| Reply::error(404, "NoSuchBucket").into())
         });
-        assert!(store.require_object_lock_off().await.is_err());
+        assert!(store.check_prune_bucket(None).await.is_err());
         Ok(())
     }
 }

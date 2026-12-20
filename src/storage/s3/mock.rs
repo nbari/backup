@@ -514,6 +514,13 @@ impl State {
         let q = &request.query;
         match (request.method.as_str(), request.key.is_empty()) {
             ("GET", true) if q.contains_key("uploads") => self.uploads_page(request),
+            ("GET", true) if q.contains_key("versioning") => {
+                Reply::new(200).body(if self.lock.is_some() {
+                    "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+                } else {
+                    "<VersioningConfiguration/>"
+                })
+            }
             ("GET", true) if q.contains_key("versions") => {
                 let prefix = q.get("prefix").cloned().unwrap_or_default();
                 Reply::new(200).body(format!(

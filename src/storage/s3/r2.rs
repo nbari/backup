@@ -101,10 +101,7 @@ impl S3Store {
             })?
     }
 
-    pub(crate) async fn check_prune_bucket(&self) -> Result<()> {
-        if !self.prunes_r2() {
-            return self.require_object_lock_off().await;
-        }
+    pub(super) async fn check_r2_capabilities(&self) -> Result<()> {
         self.expect_denial(
             &GetObjectLockConfiguration::new(),
             "GetObjectLockConfiguration",

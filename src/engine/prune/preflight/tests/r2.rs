@@ -100,9 +100,9 @@ async fn clean_checks_both_reads_but_does_not_test_deletion() -> Result<()> {
         },
     )
     .await?;
-    let state = cloud().state();
-    let evidence: Vec<_> = state
-        .log
+    // Drop the shared bucket guard before an assertion can poison it.
+    let log = cloud().state().log.clone();
+    let evidence: Vec<_> = log
         .iter()
         .filter(|line| {
             line.ends_with("?object-lock")
@@ -113,6 +113,48 @@ async fn clean_checks_both_reads_but_does_not_test_deletion() -> Result<()> {
     assert_eq!(evidence, ["GET ?object-lock", "GET ?versioning"]);
     assert!(phases.iter().any(|phase| phase.contains(&fx.target)
         && phase.contains("Nothing to reclaim; deletion not tested")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_protected_bucket_prevents_even_an_r2_canary() -> Result<()> {
+    let _guard = BUCKET.lock().await;
+    let fx = history(&["cloud", "locked"]).await?;
+    let protected = format!("s3://locked/bucket/{}", fx.prefix);
+    let error = fx
+        .live(None)
+        .await
+        .err()
+        .context("pruned a locked bucket")?;
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&protected) && message.contains("Object Lock is enabled"),
+        "{message}"
+    );
+    let log = cloud().state().log.clone();
+    assert!(
+        log.iter().any(|line| line == "GET ?versioning")
+            && log.iter().all(|line| !line.contains(".canary")
+                && (line.starts_with("GET ") || line.starts_with("HEAD "))),
+        "{log:?}"
+    );
+
+    answers(|request, _| {
+        request
+            .query
+            .contains_key("versioning")
+            .then(|| Reply::new(200).body("<VersioningConfiguration/>").into())
+    });
+    let error = fx
+        .live(None)
+        .await
+        .err()
+        .context("accepted an R2 mismatch")?;
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&fx.target) && message.contains(&protected),
+        "{message}"
+    );
     Ok(())
 }
 

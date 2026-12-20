@@ -29,6 +29,7 @@ use std::{
 
 mod credentials;
 mod r2;
+mod versioning;
 
 fn config(dir: &Path, key: &str, endpoint: &str) -> Result<PathBuf> {
     let path = dir.join(format!("{key}.yml"));
@@ -617,7 +618,7 @@ async fn prune_disk_stopped_canary_keeps_nonregular_obstruction_and_refuses() ->
     }
     .save(&journal, &dir, true)?;
 
-    let err = prove_delete(&store, &staging, ident)
+    let err = prove_delete(&store, &staging, ident, None)
         .await
         .err()
         .context("obstruction removed")?;
@@ -630,7 +631,7 @@ async fn prune_disk_stopped_canary_keeps_nonregular_obstruction_and_refuses() ->
     assert!(journal.is_file());
     fs::remove_dir(&path)?;
     let disk_before = disk_tree(&root)?;
-    prove_delete(&store, &staging, ident).await?;
+    prove_delete(&store, &staging, ident, None).await?;
     assert_eq!(disk_tree(&root)?, disk_before);
     assert!(!journal.exists());
     Ok(())
@@ -799,7 +800,7 @@ async fn prune_canary_waits_for_a_late_put(
         }
     });
     let before = objects(&mock, "");
-    let err = prove_delete(&store, &staging, ident)
+    let err = prove_delete(&store, &staging, ident, None)
         .await
         .err()
         .context("lost create passed")?;
@@ -817,7 +818,7 @@ async fn prune_canary_waits_for_a_late_put(
     // Apply the first request after preflight has attempted cleanup.
     assert_eq!(mock.state().answer(&request).status, 200);
     assert_hidden(&store, &canary.key()).await?;
-    let err = prove_delete(&store, &staging, ident)
+    let err = prove_delete(&store, &staging, ident, None)
         .await
         .err()
         .context("young journal released")?;
@@ -830,7 +831,7 @@ async fn prune_canary_waits_for_a_late_put(
         .write(true)
         .open(&journal)?
         .set_modified(SystemTime::now() - destination::STAGING_IDLE - Duration::from_secs(1))?;
-    prove_delete(&store, &staging, ident).await?;
+    prove_delete(&store, &staging, ident, None).await?;
     assert_eq!(objects(&mock, ""), before);
     assert!(mock.state().uploads.is_empty());
     assert!(!staging.exists());
@@ -849,7 +850,7 @@ async fn a_canary_put_version_id_outside_r2_stops_prune() -> Result<()> {
         })
     });
     let dir = tempfile::tempdir()?;
-    let proof = prove_delete(&Store::S3(s3), &dir.path().join("journal"), [6; 16]).await;
+    let proof = prove_delete(&Store::S3(s3), &dir.path().join("journal"), [6; 16], None).await;
     assert!(proof.is_err_and(|err| format!("{err:#}").contains("version ID")));
     Ok(())
 }
@@ -879,7 +880,7 @@ async fn prune_canary_versioned_delete_refuses_and_releases_the_journal() -> Res
         }
         None
     });
-    let err = prove_delete(&store, &staging, [6; 16])
+    let err = prove_delete(&store, &staging, [6; 16], None)
         .await
         .err()
         .context("versioned delete passed")?;
@@ -972,14 +973,14 @@ async fn prune_canary_keeps_the_journal_when_delete_evidence_is_uncertain() -> R
             None
         });
         assert!(
-            prove_delete(&store, &staging, ident).await.is_err(),
+            prove_delete(&store, &staging, ident, None).await.is_err(),
             "{field}"
         );
         assert!(read_journal(&journal, true)?.is_some(), "{field}");
         assert_eq!(objects(&mock, ""), before);
         assert!(mock.state().uploads.is_empty());
         mock.hook(|_, _| None);
-        prove_delete(&store, &staging, ident).await?;
+        prove_delete(&store, &staging, ident, None).await?;
         assert_eq!(objects(&mock, ""), before);
         assert!(!staging.exists());
     }
@@ -1000,7 +1001,7 @@ async fn s3_xml_canary_recovery_preserves_journal_and_bytes() -> Result<()> {
             .contains_key("delete")
             .then(|| Reply::error(403, "AccessDenied").into())
     });
-    assert!(prove_delete(&store, &staging, ident).await.is_err());
+    assert!(prove_delete(&store, &staging, ident, None).await.is_err());
     let saved = fs::read(&journal)?;
     let canary =
         read_journal(&journal, true)?.context("missing canary journal after delete refusal")?;
@@ -1032,7 +1033,7 @@ async fn s3_xml_canary_recovery_preserves_journal_and_bytes() -> Result<()> {
                  <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{field}</ListBucketResult>"
             )).into())
         });
-        let err = prove_delete(&store, &staging, ident)
+        let err = prove_delete(&store, &staging, ident, None)
             .await
             .err()
             .with_context(|| format!("the contradictory listing settled the journal: {field}"))?;
@@ -1087,14 +1088,14 @@ async fn s3_xml_canary_keeps_journal_after_false_delete_acknowledgment() -> Resu
             )).into())
         });
         assert!(
-            prove_delete(&store, &staging, ident).await.is_err(),
+            prove_delete(&store, &staging, ident, None).await.is_err(),
             "{field}"
         );
         let canary = read_journal(&journal, true)?.context("lost canary journal")?;
         let bytes = store.get_whole(&canary.key(), CANARY_LEN as u64).await?;
         assert_eq!(BlobDigest::of(&bytes).hash, canary.hash, "{field}");
         mock.hook(|_, _| None);
-        prove_delete(&store, &staging, ident).await?;
+        prove_delete(&store, &staging, ident, None).await?;
         assert!(!staging.exists());
     }
     Ok(())
@@ -1128,7 +1129,7 @@ async fn prune_refuses_contradictory_object_lock_responses() -> Result<()> {
                 .then(|| Reply::new(status).body(xml).into())
         });
         assert!(
-            prove_delete(&store, &staging, [3; 16]).await.is_err(),
+            prove_delete(&store, &staging, [3; 16], None).await.is_err(),
             "{xml}"
         );
     }
@@ -1148,7 +1149,7 @@ async fn prune_unsupported_lock_read_prevents_archival_deletion() -> Result<()> 
             .then(|| Reply::error(501, "NotImplemented").into())
     });
     let dir = tempfile::tempdir()?;
-    let refused = prove_delete(&Store::S3(s3), &dir.path().join("journal"), [3; 16]).await;
+    let refused = prove_delete(&Store::S3(s3), &dir.path().join("journal"), [3; 16], None).await;
     assert_eq!(mock.state().log, ["GET ?object-lock"]);
     let err = refused
         .err()

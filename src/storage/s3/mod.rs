@@ -23,6 +23,7 @@ pub mod protection;
 mod r2;
 mod read;
 pub mod target;
+mod versioning;
 mod write;
 
 #[cfg(test)]

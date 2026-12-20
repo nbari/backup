@@ -735,6 +735,13 @@ without Object Lock.
 Prune examines at most 64 candidate heads at or above the recorded floor
 and requires manual removal if all 64 are conclusively invalid and more
 candidates remain.
+Before `already_clean`, a canary at any destination or a writable open,
+`Admitted::check_buckets` checks all S3 buckets. Outside R2 only versioning
+never set, MFA Delete absent and Object Lock off allow key-only deletion.
+`storage::s3::versioning` reads `GetBucketVersioning` with strict status;
+versioned prune is not supported yet. Prune rechecks the recorded retention
+and bucket settings before each bucket's canary and again after the marker
+and tip fence, before opening the catalog to write.
 Before changing the catalog, prune proves deletion with a journaled canary at
 every destination, including the S3 Object Lock and version checks, and
 rechecks the markers and tips. A read-only check can finish a prune that has
@@ -903,8 +910,8 @@ allowed to do just now at a few names. First the marker is read whole and
 judged with `destination::judge_marker` when the key cache is there (of a
 marker's length when it is not); when that read fails for any reason no
 probe is sent and the destination could not be checked. Then the bucket's
-default retention (`delete::object_lock`, the parser prune's
-`require_object_lock_off` uses; never the lock of an object), a delete at
+default retention (`delete::object_lock`, sharing the parser with
+`delete::prune_lock`; never the lock of an object), a delete at
 four distinct new names, one in each archival family (`Root::delete_probe`:
 fresh, outside every grammar; never the marker), and a PUT without
 `If-None-Match` at one new probe under `.tmp/`. A probe is refused only by

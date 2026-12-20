@@ -5,6 +5,7 @@ use crate::{
     engine::{destination, lock::CatalogLock, publish::Outlet, scratch::SCRATCH_PREFIX, wkey},
     storage::{
         BlobStore, DestinationKind, Namespace, ObjectKey, Store,
+        retention::Retention,
         s3::{
             S3Store,
             error::{Kind, S3Error},
@@ -36,6 +37,21 @@ pub(super) struct Admitted {
 }
 
 impl Admitted {
+    // Check the whole set before even a disk canary. Report all refused
+    // buckets together, including on the path with nothing to reclaim.
+    async fn check_buckets(&self) -> Result<()> {
+        let mut refused = Vec::new();
+        for (dest, label, store, _) in &self.entries {
+            if let Store::S3(s3) = store
+                && let Err(error) = s3.check_prune_bucket(dest.retention).await
+            {
+                refused.push(format!("Cannot prune {label}: {error:#}"));
+            }
+        }
+        ensure!(refused.is_empty(), "{}", refused.join("\n"));
+        Ok(())
+    }
+
     pub(super) fn outlets(&self) -> Result<Vec<Outlet<'_>>> {
         self.entries
             .iter()
@@ -67,7 +83,7 @@ impl Admitted {
             let ident = dest
                 .ident
                 .context("missing authenticated destination identity")?;
-            prove_delete(store, &staging, ident)
+            prove_delete(store, &staging, ident, dest.retention)
                 .await
                 .with_context(|| format!("Cannot prove deletion at {label}"))?;
         }
@@ -77,7 +93,7 @@ impl Admitted {
                 .with_context(|| format!("Cannot recheck {label} after preflight"))?
                 .1;
         }
-        Ok(())
+        self.check_buckets().await
     }
 
     pub(super) fn persist_floors(&self, catalog: &SqliteCatalog) -> Result<()> {
@@ -140,29 +156,16 @@ pub(super) async fn open(
         let (store, tip) = destination::pin_for_prune(&catalog, &dest, &store, &key)
             .await
             .with_context(|| format!("Cannot admit {label}"))?;
-        if let (Store::S3(s3), Some(retention)) = (&store, dest.retention) {
-            // A retention must never be silently dropped by prune. Part 1
-            // cannot prune either a locked bucket or one that lost its lock.
-            s3.clone()
-                .with_write_settings(Some(retention))
-                .await
-                .with_context(|| {
-                    format!(
-                        "Cannot prune {label} with its recorded retention: restore its Object Lock \
-                     configuration for backups, or use --clear-s3-retention if the unlocked \
-                     bucket is intentional"
-                    )
-                })?;
-            anyhow::bail!("Cannot prune {label}: Object Lock is enabled");
-        }
         entries.push((dest, label, store, tip));
     }
-    Ok(Admitted {
+    let admitted = Admitted {
         catalog,
         key: Arc::new(key),
         public,
         entries,
-    })
+    };
+    admitted.check_buckets().await?;
+    Ok(admitted)
 }
 
 fn open_stores(
@@ -268,9 +271,14 @@ impl Canary {
     }
 }
 
-async fn prove_delete(store: &Store, staging: &Path, ident: [u8; 16]) -> Result<()> {
+async fn prove_delete(
+    store: &Store,
+    staging: &Path,
+    ident: [u8; 16],
+    retention: Option<Retention>,
+) -> Result<()> {
     if let Store::S3(s3) = store {
-        s3.check_prune_bucket().await?;
+        s3.check_prune_bucket(retention).await?;
     }
     let dir = private_staging(staging)?;
     let journal = staging.join(hex::encode(ident));

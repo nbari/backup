@@ -428,8 +428,8 @@ What backup assumes of a bucket, and what to set on it:
   nothing comes back for.
 - **Versioned buckets.** Packs, catalog pieces, manifests and heads stay at
   their original names with their original bytes. A replacement from a
-  repair gets a new object name. Reclaiming old objects in a versioned
-  bucket requires separate administration. See
+  repair gets a new object name. Versioned prune is not supported yet.
+  Reclaiming old objects there requires separate administration. See
   [Pruning a backup](#pruning-a-backup). Each run, repair and enrollment
   writes a small probe under `.tmp/probe-` in the backup's objects and
   deletes it when the key is allowed to. A key without delete rights
@@ -1121,7 +1121,8 @@ authentication failure or a missing bucket still is; see
 Prune uses each destination's ordinary s3m config by default. The selected
 key needs the routine grants plus archival deletes (`DeleteObjects`, IAM
 `s3:DeleteObject`, including under `packs/` for the canary). Except at
-[Cloudflare R2](#pruning-at-cloudflare-r2), it also needs version listing
+[Cloudflare R2](#pruning-at-cloudflare-r2), it also needs the bucket
+versioning check (`s3:GetBucketVersioning`), version listing
 (`ListObjectVersions`, IAM `s3:ListBucketVersions`) and the bucket Object
 Lock configuration check (`GetObjectLockConfiguration`, IAM
 `s3:GetBucketObjectLockConfiguration`). An unsupported S3 operation prevents the
@@ -1215,8 +1216,12 @@ routine runs there never need it, and a key kept there gives whoever takes
 that host the deletion it is meant to withhold. Bring the file for the prune
 (from a password manager, for example) and remove it when the command ends.
 
-Except at R2, prune requires the bucket's Object Lock check to show it is off or
-unconfigured. Reclamation requires an unversioned bucket. During a prune
+Except at R2, live prune requires versioning never set, no MFA Delete field
+and Object Lock off or unconfigured. Even with nothing to reclaim it checks
+every bucket before testing deletion anywhere. Enabled or suspended versioning,
+contradictory settings or an unreadable check stop prune. Keep these settings
+and permissions stable throughout prune and suspend other administrative
+writes and deletes: a check and a delete are separate requests. During a prune
 that changes the backup, the command creates, reads and deletes a test
 object and checks it for versions and delete markers. Versioned deletes or
 remnants stop pruning. If the command reports canary remnants, it gives
@@ -3137,7 +3142,8 @@ The project uses Rust 2024 and strict lint settings. Warnings, `unwrap()`,
 
 `just test` also runs the end-to-end scripts against an S3 service when
 their variables are set: `scripts/test-s3-e2e.sh` (`BACKUP_TEST_S3_*`, a
-bucket of its own) and `scripts/test-s3-protected.sh`
+never-versioned bucket of its own without Object Lock and a key with
+[prune access](#deletion-access)) and `scripts/test-s3-protected.sh`
 (`BACKUP_TEST_S3_ENDPOINT`, `BACKUP_TEST_S3_ADMIN_KEY`,
 `BACKUP_TEST_S3_ADMIN_SECRET`, `BACKUP_TEST_S3_PROTECTED_BUCKET`). The
 second one uses an administrator's key to make a bucket with Object Lock

@@ -6,11 +6,13 @@
 # `recover` with `--at-least` the generation that run printed, which asks
 # nothing. Then a second backup, kept on a disk alone for two runs, is given
 # a destination in the bucket under a prefix of its own: the next run fills
-# it from the disk, `verify --deep` finds it whole, and with the disk and the
-# configuration gone it is recovered from the bucket alone and restored.
+# it from the disk, `verify --deep` finds it whole, and `prune` keeps only
+# the latest version. With the disk and the configuration gone it is
+# recovered from the bucket alone and restored.
 #
 # It needs a service and a bucket of its own (RustFS in development, never a
-# bucket that holds anything else):
+# bucket that holds anything else), never versioned, without Object Lock,
+# and a key with prune access:
 #
 #   BACKUP_TEST_S3_ENDPOINT=http://127.0.0.1:19000 BACKUP_TEST_S3_KEY=… \
 #   BACKUP_TEST_S3_SECRET=… BACKUP_TEST_S3_BUCKET=backup-test \
@@ -214,6 +216,12 @@ grep -Eq "^Checked [1-9][0-9]* recorded pack copy" "$second/verify.log" ||
   fail "verify said: $(shown "$second/verify.log")"
 grep -q "across 2 destination(s)" "$second/verify.log" ||
   fail "verify said: $(shown "$second/verify.log")"
+
+"$bin" -c "$cfg" prune added --keep-last 1 >"$second/prune.log" ||
+  fail "prune failed: $(shown "$second/prune.log")"
+grep -qFx "$added: S3: versioning never set; MFA Delete absent; Object Lock off." "$second/prune.log" &&
+  grep -qFx "Removed 2 version(s)." "$second/prune.log" ||
+  fail "prune said: $(shown "$second/prune.log")"
 
 rm -rf "$cfg" "$second/disk"
 cfg="$second/recovered"
