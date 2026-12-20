@@ -123,18 +123,37 @@ async fn clean_checks_both_reads_but_does_not_test_deletion() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_later_protected_bucket_prevents_even_an_r2_canary() -> Result<()> {
+async fn a_later_mfa_protected_bucket_prevents_even_an_r2_canary() -> Result<()> {
     let _guard = BUCKET.lock().await;
     let fx = history(&["cloud", "locked"]).await?;
     let protected = format!("s3://locked/bucket/{}", fx.prefix);
+    let signer = format!("admin-{}", fx.prefix);
+    let admin = config(
+        &fx.config,
+        &signer,
+        &crate::storage::s3::mock::locked().endpoint(),
+    )?;
+    let yaml = fs::read_to_string(&admin)?.replace("  mock:", "  locked:");
+    fs::write(
+        &admin,
+        format!(
+            "{yaml}  cloud:\n    endpoint: https://{ACCOUNT}\n    region: auto\n    access_key: ADMIN\n    secret_key: private-secret\n"
+        ),
+    )?;
+    crate::storage::s3::mock::locked().add_hook(move |r, _| {
+        (signed_by(r, &signer) && r.query.contains_key("versioning")).then(||
+            Reply::new(200).body("<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>").into())
+    });
     let error = fx
-        .live(None)
+        .live(Some(&admin))
         .await
         .err()
         .context("pruned a locked bucket")?;
     let message = format!("{error:#}");
     assert!(
-        message.contains(&protected) && message.contains("Object Lock is enabled"),
+        message.contains(&protected)
+            && message.contains("Object Lock is enabled")
+            && message.contains("MFA Delete enabled"),
         "{message}"
     );
     let log = cloud().state().log.clone();
@@ -152,7 +171,7 @@ async fn a_later_protected_bucket_prevents_even_an_r2_canary() -> Result<()> {
             .then(|| Reply::new(200).body("<VersioningConfiguration/>").into())
     });
     let error = fx
-        .live(None)
+        .live(Some(&admin))
         .await
         .err()
         .context("accepted an R2 mismatch")?;

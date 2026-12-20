@@ -1036,6 +1036,8 @@ async fn the_pack_gate_rechecks_the_destination_marker_after_head_cleanup() -> R
 async fn live(backup: &Backup, last: u64, limits: RepackLimits) -> Result<()> {
     crate::cli::actions::prune::handle(
         crate::cli::actions::Action::Prune {
+            abandon: None,
+            json: false,
             name: "t".into(),
             policy: Retention {
                 last,

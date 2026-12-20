@@ -212,7 +212,8 @@ pub fn shared() -> &'static (Mock, std::path::PathBuf) {
                  endpoint: {3}\n    region: us-east-1\n    access_key: AKIA\n    \
                  secret_key: secret\n  retainedmirror:\n    \
                  endpoint: {2}\n    region: us-east-1\n    access_key: AKIA\n    \
-                 secret_key: secret\n  cloud:\n    endpoint: https://{ACCOUNT}\n    \
+                 secret_key: secret\n  versioned:\n    endpoint: {0}\n    region: us-east-1\n    \
+                 access_key: VERSIONED\n    secret_key: secret\n  cloud:\n    endpoint: https://{ACCOUNT}\n    \
                  region: auto\n    access_key: CLOUD\n    secret_key: secret\n  \
                  {ACCOUNT}:\n    endpoint: {0}\n    region: us-east-1\n    \
                  access_key: ALIAS\n    secret_key: secret\n",

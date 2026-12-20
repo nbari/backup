@@ -8,20 +8,19 @@ fn versioning(fields: &str) -> Reply {
     ))
 }
 
-fn refusals() -> [(Reply, bool, &'static str); 10] {
+fn refusals() -> [(Reply, bool, &'static str); 9] {
     let enabled = "<Status>Enabled</Status>";
     [
-        (
-            versioning(enabled),
-            false,
-            "Versioned prune is not supported yet",
-        ),
-        (versioning(enabled), true, "Object Lock is enabled"),
         (versioning(""), true, "versioning was never set"),
         (
-            versioning(&format!("{enabled}<MfaDelete>Disabled</MfaDelete>")),
-            false,
-            "MFA Delete is disabled",
+            versioning(&format!("{enabled}<MfaDelete>Enabled</MfaDelete>")),
+            true,
+            "MFA Delete enabled",
+        ),
+        (
+            versioning("<Status>Suspended</Status>"),
+            true,
+            "versioning is suspended",
         ),
         (
             versioning(&format!("{enabled}<MfaDelete>Enabled</MfaDelete>")),
@@ -83,6 +82,43 @@ async fn canary_rechecks_recorded_retention_before_writing_to_s3() -> Result<()>
         "{error:#}"
     );
     assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_recheck_refuses_versioning_enabled_after_the_canary() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let admin = fx.admin()?;
+    let signer = format!("admin-{}", fx.prefix);
+    // Don't mistake a reader's empty WAL for a writable catalog open.
+    rusqlite::Connection::open(fx.config.join("t.db"))?
+        .execute_batch("PRAGMA journal_mode = DELETE")?;
+    let before = catalog_files(&fx.config)?;
+    let mut deleted = false;
+    shared().0.add_hook(move |request, _| {
+        if !signed_by(request, &signer) {
+            return None;
+        }
+        // The legacy canary checks history after confirming current absence.
+        if request.query.contains_key("versions")
+            && request.query.get("prefix")?.ends_with(".canary")
+        {
+            deleted = true;
+        }
+        (deleted && request.query.contains_key("versioning"))
+            .then(|| versioning("<Status>Enabled</Status>").into())
+    });
+    let error = fx
+        .live(Some(&admin))
+        .await
+        .err()
+        .context("accepted a changed delete mode")?;
+    assert_eq!(
+        error.to_string(),
+        format!("Delete mode changed at {}", fx.target)
+    );
+    assert_eq!(catalog_files(&fx.config)?, before);
     Ok(())
 }
 

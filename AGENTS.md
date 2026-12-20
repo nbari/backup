@@ -730,8 +730,7 @@ only where grants can leave archival delete out of the routine key
 host. Routine writes still require get and list. A separate key adds nothing
 where all writers can delete. A stolen S3 key cannot decrypt backup contents;
 metadata such as counts and sizes remains visible. Bucket Object Lock protects
-retained versions from deletion. Reclamation requires an unversioned bucket
-without Object Lock.
+retained versions from deletion. One key suffices; the separate key is optional.
 Prune examines at most 64 candidate heads at or above the recorded floor
 and requires manual removal if all 64 are conclusively invalid and more
 candidates remain.
@@ -739,7 +738,9 @@ Before `already_clean`, a canary at any destination or a writable open,
 `Admitted::check_buckets` checks all S3 buckets. Outside R2 only versioning
 never set, MFA Delete absent and Object Lock off allow key-only deletion.
 `storage::s3::versioning` reads `GetBucketVersioning` with strict status;
-versioned prune is not supported yet. Prune rechecks the recorded retention
+Enabled with MFA Delete absent or disabled uses version-qualified deletes;
+Suspended, MFA Delete enabled and contradictory answers refuse preflight.
+Prune rechecks the recorded retention
 and bucket settings before each bucket's canary and again after the marker
 and tip fence, before opening the catalog to write.
 Before committing new retention, prune proves deletion with a journaled canary at
@@ -747,6 +748,26 @@ every destination, including the S3 Object Lock and version checks, and
 rechecks the markers and tips. A read-only check can finish a prune that has
 no committed work, retention changes, or aged unpinned catalog objects
 without sending a create or delete.
+
+For enabled buckets inspect the complete head history even before that
+return. `preflight::qualified::prove` supplies the gate to both cleanup
+passes. Require the routine grants and `s3:GetBucketVersioning`,
+`s3:GetBucketObjectLockConfiguration`, `s3:ListBucketVersions`,
+`s3:GetObjectVersion`, `s3:DeleteObjectVersion` and, when locked,
+`s3:GetObjectRetention` and `s3:GetObjectLegalHold`. With a bucket default
+allow short `s3:PutObjectRetention` only at `packs/*/*.canary` under the
+namespace: 60 seconds COMPLIANCE, synchronized clock, never bypass. Keep
+the synced journal; success receipts last 48 hours under identical bindings.
+Recheck settings and marker, ID, digest and locks before dispatch; no
+key-only fallback. Ambiguous history (markers, extra versions, null IDs)
+needs manual review and is never cleared. `prune --abandon-delete DESTINATION
+ATTEMPT` cancels parked receipts under lock without any delete, never a
+retiring copy. Ordinary prune alone settles an absent pack after complete
+empty history, ordinary listing and HEAD 404, survivor proof and fence;
+`PackRetirements::settle_absent` checks the exact retirement generation and
+barrier in the same pass, with no outstanding write. Count it separately
+from removed bytes. Count a dispatched versioned delete as removed when
+confirmed, even on resume. Retiring work can block new retention. Repair is unchanged.
 
 `S3Store::new` tells a direct Cloudflare R2
 account endpoint once, from the URL s3m sends to, never the host alias
@@ -767,7 +788,7 @@ requires 403 `AccessDenied` in checked XML to both the Object Lock and
 versioning reads there, never `Lock::Off`. No recorded retention passes.
 At R2 `x-amz-version-id` identifies an upload on a PUT, completion or
 read, including XML reads. A delete marker or a version signal on a
-delete is still refused. On other stores the canary PUT refuses a version
+delete is still refused. On never-versioned stores the canary PUT refuses a version
 ID. R2 deletes are final by contract: only there is the canary history
 listing omitted, never the checked listing for current absence. A clean return says
 deletion was not tested. R2 bucket rules are not read. A locked canary
@@ -830,7 +851,8 @@ with no credit and no retained head, in a catalog with a recovered
 publication, is told as not published since the recovery, not as a
 withdrawn credit. Text output escapes control characters
 (`utils::format::escaped_text`). `--json` is a versioned interface
-(`JSON_SCHEMA`) compared whole in a test.
+(`JSON_SCHEMA` 3) compared whole in a test. Count timed, overdue, held and
+other pending deletes locally; canary waits appear only in prune.
 
 `prune --dry-run` uses one read-only catalog snapshot and private scratch
 (a `.backup-scratch-*` directory in the configuration directory, or in the
@@ -842,7 +864,12 @@ work, the number of known orphan packs to look for, and the pins in available
 local closure evidence. It opens no destination
 and takes no writer lock. Live prune reports expired versions, deleted packs
 and bytes, heads removed, catalog objects swept, and why work remains. Age
-and R2 locks on archival deletes are successful deferrals. Without `-q`,
+and R2 locks on archival deletes, dated version retention and expected
+canary waits are successful deferrals. A legal hold takes precedence over
+a date on the same object and fails prune (exit 1). Name the held object
+and report independent dated waits too. Uncertain deletes also exit 1;
+report them separately as due for recheck. Live `--json` reports the
+summary even with `-q`. Without `-q`,
 report the locked count and an example even on success. A locked canary,
 a denied delete or a failed proof still fails. Unsettled work that needs
 attention returns status 1, and a busy lock returns 75.
@@ -920,7 +947,7 @@ an edit fences a policy change (including a clear) against the row's floor
 at the prospective location. An explicit setting needs Object Lock on and
 a default in days must be of the same mode and no longer. A default in
 years is used alone. An unconfirmed setting refuses writes, even probes;
-Part 1 prune cannot proceed with a recorded setting or a locked bucket.
+prune uses the checked setting for repacks and publications.
 A failed `new` names any S3 marker it left or may have left by its object
 key and never sends a DELETE for it.
 The mode and a date computed once per PUT or fresh multipart initiation

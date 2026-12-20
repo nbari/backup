@@ -93,6 +93,7 @@ pub(super) fn versioned_sites(mocks: &[&Mock]) -> Result<(TempRoot, PathBuf, Adm
         fx.root,
         staging,
         Admitted {
+            versioned: BTreeSet::new(),
             catalog,
             key: Arc::new(key),
             public,
@@ -236,6 +237,8 @@ impl Fixture {
     async fn live(&self, admin: Option<&Path>) -> Result<()> {
         actions::prune::handle(
             Action::Prune {
+                abandon: None,
+                json: false,
                 name: "t".into(),
                 policy: crate::engine::prune::Retention {
                     last: 1,
@@ -1573,6 +1576,8 @@ async fn live_prune_with_routine_key_reclaims_both_destinations_and_restores_kep
     );
     actions::prune::handle(
         Action::Prune {
+            abandon: None,
+            json: false,
             name: "t".into(),
             policy: crate::engine::prune::Retention {
                 last: 2,
@@ -1744,6 +1749,8 @@ async fn live_prune_refuses_aws_overrides_with_either_config_before_s3_requests(
         let cfg = PathBuf::from(cfg);
         let rejected = actions::prune::handle(
             Action::Prune {
+                abandon: None,
+                json: false,
                 name: "t".into(),
                 policy: crate::engine::prune::Retention::default(),
                 min_dead_percent: 50,
@@ -1886,6 +1893,8 @@ async fn live_prune_at_a_disk_that_refuses_writes_changes_nothing() -> Result<()
     let prune = || {
         actions::prune::handle(
             Action::Prune {
+                abandon: None,
+                json: false,
                 name: "t".into(),
                 policy: crate::engine::prune::Retention {
                     last: 2,

@@ -25,8 +25,18 @@ use std::{
 /// # Errors
 /// Returns an error when the lock, preflight or prune fails, or work needs another pass.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    live_to(action, globals, &mut io::stdout()).await
+}
+
+pub(crate) async fn live_to(
+    action: Action,
+    globals: &GlobalArgs,
+    output: &mut impl Write,
+) -> Result<()> {
     if let Action::Prune {
         name,
+        abandon,
+        json,
         policy,
         min_dead_percent,
         max_repack,
@@ -36,24 +46,23 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         dry_run: false,
     } = action
     {
-        let lock = lock_backup(globals, &name, wait).await?;
-        migrate_backup(globals, &name, wait, &lock).await?;
-        let request = Request {
-            config: &globals.home,
-            name: &name,
-            admin: s3_admin_config.as_deref(),
-            policy: &policy,
-            deep,
-            limits: RepackLimits {
-                min_dead_percent,
-                max_repack,
-            },
-        };
-        let mut failures = Vec::new();
-        let result = prune::run(
-            &request,
-            Arc::new(lock),
-            || {
+        let mut document = None;
+        let result = async {
+            let lock = lock_backup(globals, &name, wait).await?;
+            migrate_backup(globals, &name, wait, &lock).await?;
+            let request = Request {
+                config: &globals.home,
+                name: &name,
+                admin: s3_admin_config.as_deref(),
+                policy: &policy,
+                deep,
+                limits: RepackLimits {
+                    min_dead_percent,
+                    max_repack,
+                },
+            };
+            let mut failures = Vec::new();
+            let ask = || {
                 rpassword::prompt_password(format!(
                     "Enter the recovery mnemonic for \"{name}\" to unlock: "
                 ))
@@ -63,8 +72,14 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                         "Cannot ask for the recovery mnemonic ({err}); run prune from a terminal."
                     )
                 })
-            },
-            |event| {
+            };
+            let emit = |event: Event<'_>| {
+                if json {
+                    if let Event::Summary(summary) = event {
+                        document = Some(summary.clone());
+                    }
+                    return Ok(());
+                }
                 if globals.quiet {
                     // The summary is hidden, but the error printed on stderr
                     // still needs the reasons why cleanup could not finish.
@@ -80,23 +95,33 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                     }
                     Ok(())
                 } else {
-                    print_live(event, &mut io::stdout().lock())
+                    print_live(event, output)
                 }
-            },
-        )
+            };
+            let result = match abandon {
+                Some(ids) => prune::abandon(&request, Arc::new(lock), ids, ask, emit).await,
+                None => prune::run(&request, Arc::new(lock), ask, emit).await,
+            };
+            result.map_err(|err| {
+                if failures.is_empty() {
+                    err
+                } else {
+                    err.context(failures.join("\n"))
+                }
+            })
+        }
         .await;
-        return result.map_err(|err| {
-            if failures.is_empty() {
-                err
-            } else {
-                err.context(failures.join("\n"))
-            }
-        });
+        if json {
+            let error = result.as_ref().err().map(|e| format!("{e:#}"));
+            let value = serde_json::json!({"schema": 1, "ok": result.is_ok(), "error": error, "summary": document});
+            writeln!(output, "{value}")?;
+        }
+        return result;
     }
     if globals.quiet {
         handle_to(action, globals, io::sink())
     } else {
-        handle_to(action, globals, io::stdout().lock())
+        handle_to(action, globals, output)
     }
 }
 
@@ -105,6 +130,12 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
         Event::Phase(phase) => writeln!(output, "{phase}")?,
         Event::Summary(summary) => {
             writeln!(output, "Removed {} version(s).", summary.versions)?;
+            if summary.selection_deferred {
+                writeln!(
+                    output,
+                    "Retention policy not applied. Repeat it after earlier work settles."
+                )?;
+            }
             if let Some(reason) = &summary.retention_pending {
                 writeln!(output, "Retention pending ({reason})")?;
             }
@@ -123,45 +154,96 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
                 )?;
             }
             for at in &summary.destinations {
-                writeln!(
-                    output,
-                    "{} removed {} pack(s) ({} bytes), {} head(s), and {} catalog object(s).",
-                    at.label, at.packs, at.bytes, at.heads, at.catalog
-                )?;
-                writeln!(
-                    output,
-                    "  Retained {} witness head(s), {} other head(s), and {} pinned catalog object(s).",
-                    at.witnesses, at.foreign_heads, at.pinned
-                )?;
-                if at.locked_heads > 0 {
-                    writeln!(
-                        output,
-                        "  Pinned the catalogs of {} locked head(s).",
-                        at.locked_heads
-                    )?;
-                }
-                if at.young > 0 {
-                    writeln!(
-                        output,
-                        "  Deferred {} young catalog object(s) until the staging window passes.",
-                        at.young
-                    )?;
-                }
-                if at.kept_packs + at.deferred_packs > 0 {
-                    writeln!(
-                        output,
-                        "  Kept {} retiring pack(s) and deferred {}.",
-                        at.kept_packs, at.deferred_packs
-                    )?;
-                }
-                if let Some(reason) = &at.locked {
-                    writeln!(output, "  Deferred ({reason})")?;
-                }
-                for reason in &at.reasons {
-                    writeln!(output, "  Pending ({reason})")?;
-                }
+                print_destination(at, output)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) -> Result<()> {
+    if at.cancelled != 0 {
+        writeln!(
+            output,
+            "  Cancelled {} parked delete(s) at {}. No delete sent; run prune again for fresh proof.",
+            at.cancelled, at.label
+        )?;
+    }
+    if at.given_up != 0 || at.settled != 0 {
+        writeln!(
+            output,
+            "  {}: settled {} absent pack(s) without deleting bytes; gave up {} pack delete(s).",
+            at.label, at.settled, at.given_up
+        )?;
+    }
+    if let Some(name) = &at.canary {
+        writeln!(output, "  Destination {}: waiting for canary {name}", at.id)?;
+    }
+    if let Some(until) = at.earliest_retry {
+        writeln!(
+            output,
+            "  Earliest recheck at {}: {}",
+            at.label,
+            Timestamp::from_second(until)?
+        )?;
+    }
+    if at.waiting_for_heads {
+        writeln!(
+            output,
+            "  Pending heads at {} hold back the catalog sweep there and pack deletion everywhere.",
+            at.label
+        )?;
+    }
+    if !at.delete_samples.is_empty() {
+        writeln!(
+            output,
+            "  Destination {} ({}): {} retained, {} on legal hold, {} awaiting confirmation, {} blocked, {} to recheck.",
+            at.id, at.label, at.timed, at.held, at.confirmations, at.blockers, at.uncertain
+        )?;
+        for sample in &at.delete_samples {
+            writeln!(output, "    {}", crate::utils::format::escaped_text(sample))?;
+        }
+    }
+    writeln!(
+        output,
+        "{} removed {} pack(s) ({} bytes), {} head(s), and {} catalog object(s).",
+        at.label, at.packs, at.bytes, at.heads, at.catalog
+    )?;
+    writeln!(
+        output,
+        "  Retained {} witness head(s), {} other head(s), and {} pinned catalog object(s).",
+        at.witnesses, at.foreign_heads, at.pinned
+    )?;
+    if at.locked_heads > 0 {
+        writeln!(
+            output,
+            "  Pinned the catalogs of {} locked head(s).",
+            at.locked_heads
+        )?;
+    }
+    if at.young > 0 {
+        writeln!(
+            output,
+            "  Deferred {} young catalog object(s) until the staging window passes.",
+            at.young
+        )?;
+    }
+    if at.kept_packs + at.deferred_packs > 0 {
+        writeln!(
+            output,
+            "  Kept {} retiring pack(s) and deferred {}.",
+            at.kept_packs, at.deferred_packs
+        )?;
+    }
+    if let Some(reason) = &at.locked {
+        writeln!(output, "  Deferred ({reason})")?;
+    }
+    for reason in &at.reasons {
+        writeln!(
+            output,
+            "  Pending ({})",
+            crate::utils::format::escaped_text(reason)
+        )?;
     }
     Ok(())
 }
@@ -336,6 +418,28 @@ mod tests {
     };
     use anyhow::Context;
     use std::{fs, path::Path};
+
+    #[test]
+    fn destination_counts_rechecks_apart_from_confirmations_and_blockers() -> Result<()> {
+        let at = prune::DestinationSummary {
+            id: 2,
+            label: "remote".into(),
+            confirmations: 1,
+            uncertain: 2,
+            blockers: 3,
+            delete_samples: vec!["piece (attempt 7, uncertain): incomplete listing".into()],
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+        print_destination(&at, &mut output)?;
+        assert_eq!(
+            String::from_utf8(output)?.lines().next(),
+            Some(
+                "  Destination 2 (remote): 0 retained, 0 on legal hold, 1 awaiting confirmation, 3 blocked, 2 to recheck."
+            )
+        );
+        Ok(())
+    }
 
     fn action(config: &Path, dry_run: bool) -> Result<Action> {
         let mut args = vec!["backup", "prune", "t", "--keep-last", "1"];

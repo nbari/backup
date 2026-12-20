@@ -168,6 +168,7 @@ async fn pass(
         entries.push((dest.clone(), dest.label(), store, tip));
     }
     let sites = Admitted {
+        versioned: BTreeSet::new(),
         public: catalog.public_key()?,
         catalog: catalog.clone(),
         key,

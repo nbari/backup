@@ -101,7 +101,7 @@ fn key(kind: &str, hash: Vec<u8>, len: i64, generation: i64) -> Result<ObjectKey
     })
 }
 
-fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
+pub(super) fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
     if kind == "head" {
         return format!("heads/{generation}");
     }

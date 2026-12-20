@@ -807,6 +807,25 @@ For 4b, distinguish an ordinary pending confirmation from an actionable
 blocker in `delete::report`, the versioned status JSON and exit-status
 tests. Do not count every non-timed receipt as needing operator attention.
 
+**Step 4b choices (enabled).** Only Enabled, never Suspended. The check
+for a key-only send still refuses Enabled. An expected short canary wait
+is not a refusal; an unexpected lock, hold or denial at the canary fails.
+An archival legal hold takes precedence over a retention date. A waiting
+head withholds its sweep and all pack work, without turning that dependency
+into another failed proof. Live `prune --json` is schema 1; `status --json`
+is schema 3. Both give retry times in UTC Unix seconds. Prune counts
+uncertain deletes separately in the destination text and reports the
+count in `reasons`. A separate JSON field for that count is a later
+addition, not part of prune schema 1.
+
+Use the guarded transaction for absent retiring candidates: match the scratch
+generation and barrier, marker, hash, length, pack ID and still-retiring row,
+with no write or pending delete, before reclaiming the map. No format change.
+`--abandon-delete` takes positive destination and attempt numbers and runs
+the admission and history checks but no canary, publication or dispatch.
+It cannot supply fresh family proof for an absent dispatched version:
+refuse that cancellation and direct the operator to ordinary prune.
+
 ### What commands say
 
 `prune` reports versions expired in the catalog apart from bytes or

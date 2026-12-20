@@ -20,6 +20,8 @@ pub(crate) struct PackDeleteReport {
     pub dest_id: i64,
     pub deleted: u64,
     pub deleted_bytes: u64,
+    pub settled: u64,
+    absent_bytes: u64,
     pub kept: u64,
     pub kept_reason: Option<String>,
     pub deferred: u64,
@@ -371,9 +373,11 @@ impl Cleanup<'_> {
         if let Some(site) =
             delete::Qualified::new(self.catalog, self.publisher, self.outlet, history)?
         {
-            let result = self.qualified(&site, barrier, &mut report.unbound).await;
+            let result = self.qualified(&site, barrier, report).await;
             (report.deleted, report.deleted_bytes) = self.work.deleted(self.dest.id)?;
             report.deferred = eligible.saturating_sub(report.deleted);
+            report.deleted = report.deleted.saturating_sub(report.settled);
+            report.deleted_bytes = report.deleted_bytes.saturating_sub(report.absent_bytes);
             result?;
             return self
                 .catalog
@@ -412,17 +416,20 @@ impl Cleanup<'_> {
         &self,
         site: &delete::Qualified<'_>,
         barrier: i64,
-        unbound: &mut delete::Unbound,
+        report: &mut PackDeleteReport,
     ) -> Result<()> {
-        site.resume("pack", |row| {
-            Ok(if self.work.accept(row, barrier)? {
-                delete::Reproof::Ready
-            } else {
-                self.work.omit_candidate(row)?;
-                delete::Reproof::Refused("retirement or barrier no longer proved")
+        let resumed = site
+            .resume("pack", |row| {
+                Ok(if self.work.accept(row, barrier)? {
+                    delete::Reproof::Ready
+                } else {
+                    self.work.omit_candidate(row)?;
+                    delete::Reproof::Refused("retirement or barrier no longer proved")
+                })
             })
-        })
-        .await?;
+            .await?;
+        report.settled += resumed.absent;
+        report.absent_bytes += resumed.absent_bytes;
         let mut after = Vec::new();
         loop {
             let page = self.work.candidates(&after, barrier)?;
@@ -431,7 +438,14 @@ impl Cleanup<'_> {
             };
             after = hash.as_bytes().to_vec();
             for key in &page {
-                site.candidate(key, barrier, unbound).await?;
+                if site.candidate(key, barrier, &mut report.unbound).await?
+                    == delete::Candidate::Absent
+                {
+                    report.absent_bytes +=
+                        self.work
+                            .settle_absent(self.catalog, &self.dest, key, barrier)?;
+                    report.settled += 1;
+                }
             }
         }
         Ok(())

@@ -19,11 +19,6 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(test)]
 use super::kind_of;
 
-// Private until the CLI and the verified live gate are enabled together.
-const _: () = {
-    let _ = Qualified::abandon;
-};
-
 pub(in crate::engine::prune) struct Qualified<'a> {
     db: &'a SqliteCatalog,
     publisher: &'a Publisher<'a>,
@@ -110,14 +105,11 @@ impl<'a> Qualified<'a> {
         Ok(())
     }
 
-    async fn bindable(&self, key: &ObjectKey) -> Result<Version> {
-        let version = self.store.archive_version(key).await?.context(match key {
-            ObjectKey::Pack(..) => {
-                "retiring pack absent with no version history; its copy stays on record as retiring"
-            }
-            _ => "object absent before binding",
-        })?;
-        self.check(key, &version).await?;
+    async fn bindable(&self, key: &ObjectKey) -> Result<Option<Version>> {
+        let version = self.store.archive_version(key).await?;
+        if let Some(v) = &version {
+            self.check(key, v).await?;
+        }
         Ok(version)
     }
 
@@ -128,16 +120,20 @@ impl<'a> Qualified<'a> {
         key: &ObjectKey,
         barrier: i64,
         unbound: &mut super::Unbound,
-    ) -> Result<bool> {
+    ) -> Result<Candidate> {
         self.fence().await?;
         let version = match self.bindable(key).await {
-            Ok(version) => version,
+            Ok(Some(version)) => version,
+            Ok(None) => {
+                self.fence().await?;
+                return Ok(Candidate::Absent);
+            }
             Err(error) => {
                 unbound.push(format!(
-                    "{} deferred for manual review: {error:#}",
+                    "{} deferred: {error:#}",
                     self.at.store.object_name(key)
                 ));
-                return Ok(false);
+                return Ok(Candidate::Deferred);
             }
         };
         let row = self.db.record_version_delete(
@@ -156,9 +152,9 @@ impl<'a> Qualified<'a> {
         &self,
         family: &str,
         mut prove: impl FnMut(&DeleteIntent) -> Result<Reproof>,
-    ) -> Result<u64> {
+    ) -> Result<Resumed> {
         let mut cursor = super::start(Some(family));
-        let mut removed = 0;
+        let mut result = Resumed::default();
         loop {
             let page = name_page(self.db, self.at.ident, cursor.as_ref(), Some(family))?;
             let Some(last) = page.last() else { break };
@@ -166,7 +162,17 @@ impl<'a> Qualified<'a> {
             for row in page {
                 let proof = prove(&row)?;
                 match self.resume_one(&row, proof).await {
-                    Ok(settled) => removed += u64::from(settled),
+                    Ok(Candidate::Deferred) => {}
+                    // A dispatched delete can land before we record its
+                    // confirmation. Count those bytes when we settle it.
+                    Ok(Candidate::Absent) if family == "pack" && !row.started => {
+                        let ObjectKey::Pack(_, len) = row.key else {
+                            bail!("not a pack")
+                        };
+                        result.absent += 1;
+                        result.absent_bytes += len;
+                    }
+                    Ok(Candidate::Removed | Candidate::Absent) => result.removed += 1,
                     Err(error) => {
                         self.db
                             .park_delete(&row, DeleteWait::Proof, &format!("{error:#}"))?;
@@ -174,23 +180,23 @@ impl<'a> Qualified<'a> {
                 }
             }
         }
-        Ok(removed)
+        Ok(result)
     }
 
-    async fn resume_one(&self, row: &DeleteIntent, proof: Reproof) -> Result<bool> {
+    async fn resume_one(&self, row: &DeleteIntent, proof: Reproof) -> Result<Candidate> {
         let DeleteMode::Version(id) = &row.mode else {
             // Only started key-only rows survive reconciliation. Leave
             // their mode-change wait intact even on a failed reproof.
-            return Ok(false);
+            return Ok(Candidate::Deferred);
         };
         if let Reproof::Refused(reason) = proof {
             self.db.park_delete(row, DeleteWait::Proof, reason)?;
-            return Ok(false);
+            return Ok(Candidate::Deferred);
         }
         self.fence().await?;
         let Some(version) = self.store.archive_version(&row.key).await? else {
             self.confirm(row).await?;
-            return Ok(true);
+            return Ok(Candidate::Absent);
         };
         ensure!(
             version.id == *id && !row.confirmed,
@@ -231,14 +237,14 @@ impl<'a> Qualified<'a> {
         Ok(true)
     }
 
-    async fn dispatch(&self, row: &DeleteIntent, version: &Version) -> Result<bool> {
+    async fn dispatch(&self, row: &DeleteIntent, version: &Version) -> Result<Candidate> {
         match self.eligible(row, version).await {
             Ok(true) => {}
-            Ok(false) => return Ok(false),
+            Ok(false) => return Ok(Candidate::Deferred),
             Err(error) => {
                 self.db
                     .park_delete(row, DeleteWait::Proof, &format!("{error:#}"))?;
-                return Ok(false);
+                return Ok(Candidate::Deferred);
             }
         }
         if row.wait.is_some() {
@@ -251,7 +257,7 @@ impl<'a> Qualified<'a> {
         if let Err(error) = sent {
             self.db
                 .park_delete(row, DeleteWait::Uncertain, &format!("{error:#}"))?;
-            return Ok(false);
+            return Ok(Candidate::Deferred);
         }
         let absence = async {
             self.fence().await?;
@@ -265,10 +271,10 @@ impl<'a> Qualified<'a> {
         if let Err(error) = absence {
             self.db
                 .park_delete(row, DeleteWait::Uncertain, &format!("{error:#}"))?;
-            return Ok(false);
+            return Ok(Candidate::Deferred);
         }
         self.confirm(row).await?;
-        Ok(true)
+        Ok(Candidate::Removed)
     }
 
     async fn confirm(&self, row: &DeleteIntent) -> Result<()> {
@@ -314,7 +320,7 @@ impl<'a> Qualified<'a> {
                 None => {
                     ensure!(
                         !matches!(proof, Reproof::Refused(_)),
-                        "family proof withheld"
+                        "version absent; run prune without --abandon-delete to prove the family and settle it"
                     );
                     return self.confirm(row).await;
                 }
@@ -327,4 +333,18 @@ impl<'a> Qualified<'a> {
         self.fence().await?;
         self.db.cancel_delete(row)
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::engine::prune) enum Candidate {
+    Removed,
+    Absent,
+    Deferred,
+}
+
+#[derive(Default)]
+pub(in crate::engine::prune) struct Resumed {
+    pub removed: u64,
+    pub absent: u64,
+    pub absent_bytes: u64,
 }

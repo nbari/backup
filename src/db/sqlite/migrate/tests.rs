@@ -1026,6 +1026,8 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
     let limits = crate::engine::prune::RepackLimits::default();
     prune::handle(
         Action::Prune {
+            abandon: None,
+            json: false,
             name: "t".to_owned(),
             policy: crate::engine::prune::Retention::default(),
             min_dead_percent: limits.min_dead_percent,

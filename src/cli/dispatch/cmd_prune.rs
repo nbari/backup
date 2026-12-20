@@ -10,6 +10,16 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .context("Missing prune count")
     };
     Ok(Action::Prune {
+        json: matches.get_flag("json"),
+        abandon: matches
+            .get_many::<i64>("abandon-delete")
+            .map(|mut ids| {
+                Ok::<_, anyhow::Error>([
+                    *ids.next().context("Missing destination")?,
+                    *ids.next().context("Missing attempt")?,
+                ])
+            })
+            .transpose()?,
         name: matches
             .get_one::<String>("name")
             .cloned()

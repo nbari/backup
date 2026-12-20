@@ -75,7 +75,7 @@ const RETIRE: &str = "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_
 
 const CLEAR_ORPHAN: &str = "UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct OrphanSummary {
     pub(crate) without_survivors: u64,
     pub(crate) unidentified: u64,

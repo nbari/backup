@@ -26,6 +26,7 @@ pub(crate) struct HeadCleanupReport {
     pub kept_invalid: u64,
     pub kept_newer: u64,
     pub deferred: u64,
+    pub pending_version: bool,
     pub unbound: delete::Unbound,
     pub reason: Option<String>,
     proof: Option<PairProof>,
@@ -302,10 +303,11 @@ async fn clean_at(
                     },
                 )
             })
-            .await?;
+            .await?
+            .removed;
         report.deferred = catalog.pending_head_deletes(outlet.ident)?;
         if report.deferred != 0 {
-            report.reason = Some("an earlier versioned head is still pending".into());
+            report.pending_version = true;
             return Ok(());
         }
     } else if let Some(reason) = resume_pending_heads(publisher, outlet, older_gen, report).await? {
@@ -330,12 +332,12 @@ async fn clean_at(
             catalog.pending_head_deletes(outlet.ident)? + u64::try_from(report.unbound.len())?;
         if report.deferred != 0 {
             // Do not sweep even part of an old head's closure on a wait.
-            report.reason = Some("versioned head deletion pending".into());
+            report.pending_version = true;
         }
     } else {
         journal_heads(publisher, outlet, &index, older_gen, report).await?;
     }
-    if report.reason.is_none() {
+    if report.reason.is_none() && !report.pending_version {
         report.proof = Some(PairProof {
             pair: [*newer, *older],
             ident: outlet.ident,
@@ -361,7 +363,8 @@ async fn send_versioned_heads(
         for key in &page {
             report.removed += u64::from(
                 site.candidate(key, i64::try_from(older)?, &mut report.unbound)
-                    .await?,
+                    .await?
+                    == delete::Candidate::Removed,
             );
         }
     }

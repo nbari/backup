@@ -5,6 +5,7 @@ use std::time::UNIX_EPOCH;
 
 mod abandon;
 mod candidates;
+mod live;
 mod stops;
 mod transitions;
 mod wire;
@@ -59,9 +60,15 @@ fn piece(fx: &Fixture, bytes: &[u8]) -> Result<String> {
 // every unqualified delete and every lock read without the selected ID.
 fn serve(
     fx: &Fixture,
+    change: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static,
+) -> Arc<AtomicUsize> {
+    serve_signed(format!("admin-{}", fx.prefix), change)
+}
+
+fn serve_signed(
+    signer: String,
     mut change: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static,
 ) -> Arc<AtomicUsize> {
-    let signer = format!("admin-{}", fx.prefix);
     let bad = Arc::new(AtomicUsize::new(0));
     let violations = bad.clone();
     shared().0.add_hook(move |r, state| {
@@ -165,12 +172,17 @@ async fn per_version_holds_and_dates_survive_rechecks_and_mixed_reports() -> Res
     let last = clean(&fx, 20).await?;
     let remaining = pending(&fx)?;
     let present = |name: &&String| shared().0.state().objects.contains_key(*name);
+    // Exactly one object is held: the reason names it and no count.
+    let held = format!(
+        "legal hold prevents deletion of {}",
+        keys.get(4).context("held")?
+    );
     assert_eq!(
         (
             first.timed,
             first.earliest_retry,
             first.delete_samples.len(),
-            first.reasons.is_empty(),
+            first.reasons.contains(&held),
             second.timed,
             second.earliest_retry,
             last.timed,
@@ -180,7 +192,7 @@ async fn per_version_holds_and_dates_survive_rechecks_and_mixed_reports() -> Res
             2,
             Some(1_800_000_010),
             3,
-            false,
+            true,
             1,
             Some(1_800_000_020),
             0,

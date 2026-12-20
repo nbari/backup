@@ -651,7 +651,7 @@ fn expected_json() -> Value {
         })
     };
     json!({
-        "schema": 2,
+        "schema": 3,
         "name": "t",
         "ok": false,
         "reasons": [
@@ -683,6 +683,8 @@ fn expected_json() -> Value {
                     "barrier_pending": false,
                     "retiring": tally(1, 700),
                     "pending_deletes": 2,
+                    "timed_deletes": 0, "held_deletes": 0, "earliest_retry_unix": null,
+                    "overdue_deletes": 0, "other_pending_deletes": 2,
                     "refused_deletes": 1,
                     "refusals": ["pack: denied by the provider"],
                 },
@@ -701,6 +703,8 @@ fn expected_json() -> Value {
                     "barrier_pending": false,
                     "retiring": tally(0, 0),
                     "pending_deletes": 0,
+                    "timed_deletes": 0, "held_deletes": 0, "earliest_retry_unix": null,
+                    "overdue_deletes": 0, "other_pending_deletes": 0,
                     "refused_deletes": 0,
                     "refusals": [],
                 },
@@ -719,6 +723,8 @@ fn expected_json() -> Value {
                     "barrier_pending": false,
                     "retiring": tally(0, 0),
                     "pending_deletes": 0,
+                    "timed_deletes": 0, "held_deletes": 0, "earliest_retry_unix": null,
+                    "overdue_deletes": 0, "other_pending_deletes": 0,
                     "refused_deletes": 0,
                     "refusals": [],
                 },

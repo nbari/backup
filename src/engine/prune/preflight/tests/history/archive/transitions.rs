@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn live_prune_cannot_resume_even_a_bound_attempt() -> Result<()> {
+async fn live_prune_resumes_the_original_bound_attempt() -> Result<()> {
     let fx = retired().await?;
     let bad = serve(&fx, |_, _| None);
     HOOK.scope(
@@ -15,27 +15,32 @@ async fn live_prune_cannot_resume_even_a_bound_attempt() -> Result<()> {
     let row = pending(&fx)?.pop().context("missing bound row")?;
     let key = format!("admin-{}", fx.prefix);
     let admin = fx.config.join(format!("{key}.yml"));
-    let mutations = Arc::new(AtomicUsize::new(0));
-    let seen = mutations.clone();
+    // An enabled bucket need not have Object Lock. Neither metadata
+    // request is available there, even when resuming a bound row.
     shared().0.add_hook(move |r, _| {
-        if signed_by(r, &key)
-            && (r.query.contains_key("versions") || !matches!(r.method.as_str(), "HEAD" | "GET"))
-        {
-            seen.fetch_add(1, Ordering::Relaxed);
+        if !signed_by(r, &key) {
+            return None;
         }
-        None
+        if r.query.contains_key("object-lock") {
+            return Some(Reply::error(404, "ObjectLockConfigurationNotFoundError").into());
+        }
+        if r.query.contains_key("versioning") {
+            let body = "<VersioningConfiguration><Status>Enabled</Status>\
+                <MfaDelete>Disabled</MfaDelete></VersioningConfiguration>";
+            return Some(Reply::new(200).body(body).into());
+        }
+        (r.query.contains_key("retention") || r.query.contains_key("legal-hold"))
+            .then(|| Reply::error(403, "AccessDenied").into())
     });
-    let refused = fx
-        .prune(Some(&admin), 0)
-        .await
-        .err()
-        .context("live prune accepted a versioned site")?;
-    let unchanged = fx.catalog()?.delete_attempt(row.ident, row.attempt)?;
+    fx.prune(Some(&admin), 0).await?.0?;
+    let settled = fx
+        .catalog()?
+        .delete_intents_page(row.ident, "settled", true, 0, 1000)?;
     assert!(
-        format!("{refused:#}").contains("Versioned prune is not supported yet")
-            && !unchanged.started
-            && unchanged.receipt == row.receipt
-            && mutations.load(Ordering::Relaxed) == 0
+        settled
+            .iter()
+            .any(|r| r.receipt == row.receipt && r.started && r.confirmed)
+            && retiring(&fx)?.is_empty()
             && bad.load(Ordering::Relaxed) == 0
     );
     Ok(())
@@ -146,7 +151,15 @@ async fn earlier_r2_locks_and_the_new_mark_both_use_the_history_gate() -> Result
         }
         None
     });
-    let summary = pass(&fx, |_| {}, ActionAt::Mark, clock(0)).await?;
+    let admin = fx.admin()?;
+    let mut file = fs::OpenOptions::new().append(true).open(&admin)?;
+    writeln!(
+        file,
+        "  cloud:\n    endpoint: https://{}\n    region: auto\n    access_key: ADMIN\n    secret_key: private-secret",
+        crate::storage::s3::mock::ACCOUNT
+    )?;
+    let (result, summary) = fx.prune(Some(&admin), 1).await?;
+    result?;
     let sent = sends.lock().map_err(|_| anyhow::anyhow!("traffic"))?;
     let remote = summary
         .destinations

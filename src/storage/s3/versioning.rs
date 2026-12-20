@@ -42,12 +42,21 @@ impl S3Store {
     }
 
     pub(crate) async fn check_prune_bucket(&self, retention: Option<Retention>) -> Result<()> {
+        ensure!(
+            !self.versioned_prune(retention).await?,
+            "versioning is enabled; refusing a key-only delete"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn versioned_prune(&self, retention: Option<Retention>) -> Result<bool> {
         if self.prunes_r2() {
             ensure!(
                 retention.is_none(),
                 "R2 does not support the recorded retention"
             );
-            return self.check_r2_capabilities().await;
+            self.check_r2_capabilities().await?;
+            return Ok(false);
         }
         let locked = if let Some(setting) = retention {
             // A confirmed explicit setting requires Object Lock on. Keep
@@ -75,13 +84,7 @@ impl S3Store {
             Some(MfaDelete::Enabled) => "enabled",
         };
         match delete_mode(config, locked) {
-            Ok(DeleteMode::KeyOnly) => Ok(()),
-            // Enable only together with the head gate, durable canary and
-            // version-qualified dispatch and resume. Never fall back.
-            Ok(DeleteMode::Versioned) => bail!(
-                "versioning is enabled, MFA Delete is {mfa}, Object Lock is {lock}. \
-                 Versioned prune is not supported yet"
-            ),
+            Ok(mode) => Ok(mode == DeleteMode::Versioned),
             Err(reason) => bail!("{reason} (MFA Delete is {mfa}, Object Lock is {lock})"),
         }
     }

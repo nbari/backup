@@ -6,6 +6,16 @@ fn loose_manifest(store: &Store) {
     shared().0.state().objects.insert(name, bytes.to_vec());
 }
 
+fn retiring_totals(db: &rusqlite::Connection, dest: i64) -> Result<(u64, u64)> {
+    let (packs, bytes): (i64, i64) = db.query_row(
+        "SELECT count(*), sum(len) FROM PackCopies JOIN Packs USING(pack_id)
+         WHERE dest_id=? AND state='retiring'",
+        [dest],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((u64::try_from(packs)?, u64::try_from(bytes)?))
+}
+
 async fn interrupted(
     point: fn(&'static str) -> Point,
     started: bool,
@@ -75,7 +85,9 @@ async fn interrupted(
         );
         receipts.push((row.receipt, name));
     }
+    let expected = retiring_totals(&db, dest.id)?;
     let last = clean(&fx, 1).await?;
+    assert_eq!((last.packs, last.bytes), expected);
     let settled = fx
         .catalog()?
         .delete_intents_page(ident, "settled", true, 0, 1000)?;
@@ -89,6 +101,7 @@ async fn interrupted(
         let state = objects(&shared().0, &fx.prefix);
         assert!(
             cleared
+                && last.settled == 0
                 && last.reasons.is_empty()
                 && pending(&fx)?.is_empty()
                 && bad.load(Ordering::Relaxed) == 0

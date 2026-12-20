@@ -2,7 +2,7 @@
 
 mod version;
 pub(super) use crate::engine::verify::Sample as Unbound;
-pub(super) use version::{Qualified, Reproof};
+pub(super) use version::{Candidate, Qualified, Reproof};
 
 use crate::{
     db::sqlite::{DeleteMode, DeleteWait, Destination, SqliteCatalog},
@@ -358,36 +358,85 @@ pub(super) fn report(
         return Ok(());
     }
     summary.timed = 0;
+    summary.held = 0;
+    summary.confirmations = 0;
+    summary.uncertain = 0;
+    summary.blockers = 0;
     summary.earliest_retry = None;
     summary.delete_samples.clear();
+    let mut first_held = None;
     let mut cursor = None;
-    let mut blockers = 0_u64;
+    let mut examples = std::collections::BTreeSet::new();
     loop {
         let page = name_page(db, at.ident, cursor.as_ref(), None)?;
         let Some(last) = page.last() else { break };
         cursor = Some(cursor_of(last));
         for row in page {
-            if let Some(DeleteWait::Timed(until)) = row.wait {
-                summary.timed += 1;
-                summary.earliest_retry =
-                    Some(summary.earliest_retry.map_or(until, |old| old.min(until)));
-            } else {
-                blockers += 1;
-            }
-            if summary.delete_samples.len() < 20 {
+            let class = match row.wait {
+                Some(DeleteWait::Timed(until)) => {
+                    summary.timed += 1;
+                    summary.earliest_retry =
+                        Some(summary.earliest_retry.map_or(until, |old| old.min(until)));
+                    "timed"
+                }
+                Some(DeleteWait::Hold) => {
+                    first_held.get_or_insert_with(|| at.store.object_name(&row.key));
+                    summary.held += 1;
+                    "hold"
+                }
+                None => {
+                    summary.confirmations += 1;
+                    "confirmation"
+                }
+                Some(DeleteWait::Uncertain) => {
+                    summary.uncertain += 1;
+                    "uncertain"
+                }
+                Some(DeleteWait::ModeChanged) => {
+                    summary.blockers += 1;
+                    "mode changed"
+                }
+                Some(DeleteWait::Proof) => {
+                    summary.blockers += 1;
+                    "proof"
+                }
+            };
+            let first = examples.insert(class);
+            if first || summary.delete_samples.len() < 20 {
                 let reason = row.reason.as_deref().unwrap_or("confirmation outstanding");
-                summary.delete_samples.push(format!(
-                    "{} (attempt {}): {reason}",
+                let text = format!(
+                    "{} (attempt {}, {class}): {reason}",
                     at.store.object_name(&row.key),
                     row.attempt
-                ));
+                );
+                if first {
+                    summary.delete_samples.insert(0, text);
+                    summary.delete_samples.truncate(20);
+                } else {
+                    summary.delete_samples.push(text);
+                }
             }
         }
     }
-    if blockers != 0 {
-        summary
-            .reasons
-            .push(format!("{blockers} archival delete(s) need attention"));
+    if let Some(name) = first_held {
+        let more = summary.held - 1;
+        summary.reasons.push(if more == 0 {
+            format!("legal hold prevents deletion of {name}")
+        } else {
+            format!("legal hold prevents deletion of {name} (and {more} more)")
+        });
+    }
+    if summary.uncertain != 0 {
+        summary.reasons.push(format!(
+            "{} archival delete(s) will be rechecked",
+            summary.uncertain
+        ));
+    }
+    if summary.blockers != 0 {
+        summary.reasons.push(format!(
+            "{} archival delete(s) need attention",
+            summary.blockers
+        ));
     }
     Ok(())
 }

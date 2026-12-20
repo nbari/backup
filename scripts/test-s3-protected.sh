@@ -4,7 +4,7 @@
 # alone, never given to the tool) it makes a bucket with Object Lock and a
 # default COMPLIANCE retention of one day, the lifecycle rules of the README,
 # a routine key whose policy is the README's routine policy (no delete), and
-# a key for prune with the README's admin grants. With the routine key it
+# a key for prune with permission to inspect head history. With the routine key it
 # runs `new`, `run`, a second `run`, `verify`, `verify --deep`, `verify
 # --repair`, a `run` stopped while a pack is on its way and run again, and
 # `verify --protection`. With the administrator's key it shows that every
@@ -25,8 +25,10 @@
 # restore from it matches the source. It does not revoke a key, replace or
 # reinstate the marker, or recover an older generation. Then a real repair write with the routine
 # key: the administrator damages another pack, and `verify --repair --deep`
-# stores what it held under new names. Last, `prune` refuses the bucket and
-# changes nothing there or in the catalog.
+# stores what it held under new names. Last, `prune` refuses the reinstated
+# head's ambiguous history before the canary, leaving all versions, delete
+# markers, unfinished uploads and the catalog unchanged, with no canary
+# object or upload.
 #
 # What this script cannot show, and the README's checklist for AWS S3 lists:
 # - AWS S3 refuses an upload into a bucket with a default retention unless
@@ -165,20 +167,20 @@ cat >"$work/lock.xml" <<EOF
 EOF
 with_md5 "$work/lock.xml" must -X PUT "$endpoint/$bucket?object-lock"
 
-# The routine policy of the README, and the key for prune: the routine
-# grants and the admin ones.
+# The routine policy of the README and the extra grants for prune's
+# preflight through the head history check.
 policy() {
-  local extra="$1"
+  local bucket_extra="$1"
   cat <<EOF
 {
   "Version": "2012-10-17",
   "Statement": [
     { "Sid": "Objects", "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"$extra],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"],
       "Resource": "arn:aws:s3:::$bucket/$prefix/*" },
     { "Sid": "Listing", "Effect": "Allow",
       "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads",
-                 "s3:GetBucketObjectLockConfiguration"${extra:+, \"s3:GetBucketVersioning\", \"s3:ListBucketVersions\"}],
+                 "s3:GetBucketObjectLockConfiguration"$bucket_extra],
       "Resource": "arn:aws:s3:::$bucket" }
   ]
 }
@@ -202,7 +204,7 @@ routine_secret="$(secret)"
 prune_key="prune$RANDOM$RANDOM"
 prune_secret="$(secret)"
 user "$routine_key" "$routine_secret" ""
-user "$prune_key" "$prune_secret" ', "s3:DeleteObject"'
+user "$prune_key" "$prune_secret" ', "s3:GetBucketVersioning", "s3:ListBucketVersions"'
 printf 'user = "%s:%s"\n' "$routine_key" "$routine_secret" >"$work/routine.curl"
 
 export S3M_HOME="$work/s3m"
@@ -237,18 +239,18 @@ generation_of() {
   sed -n "s|^  $target: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
 }
 
-# The versions of every object of the backup, one `key version modified
-# latest` a line (delete markers as `key marker`), and a failure for a
-# listing cut short.
+# One `key version modified latest` a line (delete markers as `key marker
+# id modified latest`). Default to the backup prefix; pass "" for the whole
+# bucket. Fail on a listing cut short.
 versions() {
-  must "$endpoint/$bucket?versions&prefix=${1:-$prefix/}&max-keys=1000"
+  must "$endpoint/$bucket?versions&prefix=${1-$prefix/}&max-keys=1000"
   python3 -I - "$work/body" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
 root = ET.parse(sys.argv[1]).getroot()
 ns = root.tag[: root.tag.index("}") + 1] if root.tag.startswith("{") else ""
-if root.findtext(ns + "IsTruncated") == "true":
+if root.findtext(ns + "IsTruncated") != "false":
     sys.exit("the version listing is cut short")
 for version in root.findall(ns + "Version"):
     print(
@@ -258,7 +260,10 @@ for version in root.findall(ns + "Version"):
         version.findtext(ns + "IsLatest"),
     )
 for marker in root.findall(ns + "DeleteMarker"):
-    print(marker.findtext(ns + "Key"), "marker")
+    print(
+        marker.findtext(ns + "Key"), "marker", marker.findtext(ns + "VersionId"),
+        marker.findtext(ns + "LastModified"), marker.findtext(ns + "IsLatest"),
+    )
 PY
 }
 
@@ -271,8 +276,8 @@ one_version_each() {
   local listed="$work/versions-${1// /-}" key count expected
   versions | grep -v '/\.tmp/' | sort >"$listed"
   [[ -s "$listed" ]] || fail "$1: no object of the backup is in the bucket"
-  if grep -q ' marker$' "$listed"; then
-    fail "$1: a delete marker outside .tmp/: $(grep ' marker$' "$listed")"
+  if grep -q ' marker ' "$listed"; then
+    fail "$1: a delete marker outside .tmp/: $(grep ' marker ' "$listed")"
   fi
   while read -r count key; do
     expected="$(awk -v key="$key" '$1 == key { print $2 }' "$work/rewritten")"
@@ -530,18 +535,49 @@ grep -qF "  $target: $damaged_pack (damaged)" "$work/repair-write.log" ||
   fail "verify --deep after the repair said: $(cat "$work/repaired.log")"
 one_version_each "after a repair that wrote"
 
-# Prune refuses a bucket with Object Lock, before it changes anything there
-# or in the catalog.
-versions | sort >"$work/before-prune"
-catalog_before="$(sha256sum <"$cfg/prot.db")"
-if "$bin" -c "$cfg" prune prot --keep-last 1 --s3-admin-config "$work/prune-config.yml" \
-  >"$work/prune.log" 2>&1; then
-  fail "prune ran on a bucket with Object Lock: $(cat "$work/prune.log")"
+# Keep the entire bucket listing, including upload IDs for repeated keys.
+uploads() {
+  must "$endpoint/$bucket?uploads"
+  python3 -I - "$work/body" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+ns = root.tag[: root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+if root.findtext(ns + "IsTruncated") != "false":
+    sys.exit("incomplete upload listing")
+for upload in root.findall(ns + "Upload"):
+    if upload.findtext(ns + "Key").endswith(".canary"):
+        sys.exit("unexpected canary upload")
+PY
+  cp "$work/body" "$1"
+}
+
+# The reinstated head has extra versions. Refuse that history before
+# proving deletion, even though the bucket's versioning mode is supported.
+versions "" | sort >"$work/before-prune"
+uploads "$work/uploads-before"
+catalog_digest() {
+  sha256sum "$cfg/prot.db"
+  if [[ -s "$cfg/prot.db-wal" ]]; then
+    sha256sum "$cfg/prot.db-wal"
+  fi
+}
+catalog_before="$(catalog_digest)"
+status=0
+"$bin" -c "$cfg" prune prot --keep-last 1 --s3-admin-config "$work/prune-config.yml" \
+  >"$work/prune.log" 2>&1 || status=$?
+[[ "$status" == 1 ]] || fail "prune exited $status: $(cat "$work/prune.log")"
+grep -qF "Cannot confirm head history at $target" "$work/prune.log" &&
+  grep -qF "delete marker or extra version at $newest_head" "$work/prune.log" ||
+  fail "prune said: $(cat "$work/prune.log")"
+versions "" | sort >"$work/after-prune"
+if grep -qF '.canary ' "$work/after-prune"; then
+  fail "prune left a canary in the bucket"
 fi
-grep -qE 'versioning is enabled, MFA Delete is (absent|disabled), Object Lock is enabled' \
-  "$work/prune.log" || fail "prune said: $(cat "$work/prune.log")"
-versions | sort >"$work/after-prune"
+uploads "$work/uploads-after"
+cmp "$work/uploads-before" "$work/uploads-after" || fail "prune changed unfinished uploads"
 diff "$work/before-prune" "$work/after-prune" || fail "prune changed the bucket"
-[[ "$(sha256sum <"$cfg/prot.db")" == "$catalog_before" ]] || fail "prune changed the catalog"
+[[ "$(catalog_digest)" == "$catalog_before" ]] || fail "prune changed the catalog"
 
 echo "test-s3-protected: ok ($target)"

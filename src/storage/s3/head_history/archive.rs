@@ -76,16 +76,28 @@ impl S3Store {
     pub(crate) async fn archive_version(&self, key: &ObjectKey) -> Result<Option<Version>> {
         let name = self.name(key);
         let mut found = None;
-        for entry in self.archive_history(key, Purpose::Reclaim).await? {
+        for entry in self.archive_history(key, Purpose::Archive).await? {
             let data = matches!(entry, Entry::Version(_));
             let item = match entry {
                 Entry::Version(v) | Entry::DeleteMarker(v) => v,
             };
             if item.key == name {
-                ensure!(
-                    data && found.is_none() && item.is_latest == "true",
-                    "extra version or delete marker; inspect history manually"
-                );
+                let reason = if item.version_id == "null" {
+                    "null version ID"
+                } else if !data || found.is_some() || item.is_latest != "true" {
+                    "extra version or delete marker"
+                } else {
+                    ""
+                };
+                if !reason.is_empty() {
+                    let advice = if matches!(key, ObjectKey::Pack(..)) {
+                        "inspect history manually; once all versions and markers at this name \
+                         are removed by hand, the next prune settles the retiring pack"
+                    } else {
+                        "inspect history manually"
+                    };
+                    bail!("{reason}; {advice}");
+                }
                 found = Some(Version {
                     key: key.clone(),
                     id: item.version_id,

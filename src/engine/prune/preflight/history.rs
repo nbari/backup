@@ -79,12 +79,9 @@ impl Gate {
 }
 
 async fn check(s3: &S3Store, base: &Path) -> Result<()> {
-    let count = inventory(s3, base).await.with_context(|| {
-        format!(
-            "Cannot confirm head history at {}; inspect versions and delete markers manually",
-            s3.label()
-        )
-    })?;
+    let count = inventory(s3, base)
+        .await
+        .with_context(|| format!("Cannot confirm head history at {}", s3.label()))?;
     if count != 0 {
         tracing::debug!(
             destination = s3.label(),

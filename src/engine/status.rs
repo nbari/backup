@@ -18,7 +18,7 @@ mod tests;
 
 /// The version of the JSON object `status --json` prints. Its fields are a
 /// public interface: a change to them gets a new number.
-pub const JSON_SCHEMA: u32 = 2;
+pub const JSON_SCHEMA: u32 = 3;
 
 /// How far ahead of the clock the latest version may be dated before the
 /// backup is not ok: a little skew between hosts or after a clock step is
@@ -55,7 +55,7 @@ pub fn status(
     max_age: Option<Duration>,
     allow_behind: Option<Duration>,
 ) -> Result<Report> {
-    let catalog = open_catalog(config, name)?.status()?;
+    let catalog = open_catalog(config, name)?.status_at(now)?;
     Ok(Report::new(name, catalog, now, max_age, allow_behind))
 }
 
@@ -313,13 +313,32 @@ fn catalog_state(publication: Publication) -> String {
 }
 
 fn prune_state(destination: &DestinationStatus) -> String {
-    format!(
+    let d = &destination.deletes;
+    let mut state = format!(
         "{} retiring pack(s) ({}), {} delete(s) pending, {} with reasons",
         destination.retiring.count,
         bytes(destination.retiring.bytes),
         destination.deletes.pending,
         destination.deletes.refused
-    )
+    );
+    if d.held + d.timed != 0 {
+        state = format!(
+            "{state}; {} retained, {} on legal hold, {} overdue for recheck, {} other pending",
+            d.timed,
+            d.held,
+            d.overdue,
+            d.pending - d.timed - d.held
+        );
+        if let Some(time) = d.earliest_retry {
+            state = format!("{state}; earliest recorded retry {}", utc(time));
+        }
+    }
+    if destination.retiring.count != 0 {
+        state.push_str(
+            "; retiring work holds back new retention except for proved R2 lock deferrals",
+        );
+    }
+    state
 }
 
 /// How a reason names a destination: its number, kind and label.
@@ -651,6 +670,11 @@ struct JsonPrune<'a> {
     barrier_pending: bool,
     retiring: JsonTally,
     pending_deletes: u64,
+    timed_deletes: u64,
+    held_deletes: u64,
+    earliest_retry_unix: Option<i64>,
+    overdue_deletes: u64,
+    other_pending_deletes: u64,
     refused_deletes: u64,
     refusals: &'a [String],
 }
@@ -703,6 +727,13 @@ impl<'a> JsonDestination<'a> {
                 barrier_pending: publication.prune_barrier_pending,
                 retiring: destination.retiring.into(),
                 pending_deletes: destination.deletes.pending,
+                timed_deletes: destination.deletes.timed,
+                held_deletes: destination.deletes.held,
+                earliest_retry_unix: destination.deletes.earliest_retry,
+                overdue_deletes: destination.deletes.overdue,
+                other_pending_deletes: destination.deletes.pending
+                    - destination.deletes.timed
+                    - destination.deletes.held,
                 refused_deletes: destination.deletes.refused,
                 refusals: &destination.deletes.refusals,
             },

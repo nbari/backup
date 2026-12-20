@@ -5,8 +5,8 @@ use std::path::PathBuf;
 const S3_ADMIN_HELP: &str = "Optional private s3m config for S3 prune; defaults to the destination's key.\n\n\
      The pruning host needs the routine config too, to compare access key IDs \
      and destinations. For live S3 prune, unset both AWS_ACCESS_KEY_ID and \
-     AWS_SECRET_ACCESS_KEY. Reclamation needs an unversioned bucket without \
-     Object Lock.\n\n\
+     AWS_SECRET_ACCESS_KEY. Enabled versioning requires version-specific deletion; \
+     suspended versioning and enabled MFA Delete are refused.\n\n\
      A separate key helps only where the provider allows routine get, list and \
      write without archival delete (for example, AWS IAM). Keep the delete key \
      off the backup host. If every writer can delete, a second key adds no \
@@ -54,7 +54,26 @@ pub fn command() -> Command {
                 .value_parser(value_parser!(u64)),
         );
     }
+    options(command)
+}
+
+fn options(command: Command) -> Command {
     command
+        .arg(
+            Arg::new("abandon-delete")
+                .long("abandon-delete")
+                .num_args(2)
+                .value_names(["DESTINATION", "ATTEMPT"])
+                .value_parser(value_parser!(i64).range(1..))
+                .conflicts_with_all(["keep-last", "keep-hourly", "keep-daily", "keep-weekly",
+                    "keep-monthly", "keep-yearly", "keep-within", "max-repack", "min-dead-percent", "deep", "dry-run"])
+                .help("Cancel a parked attempt by destination and attempt number after inspection. Sends no delete; retiring packs still need a fresh prune."),
+        )
+        .arg(
+            Arg::new("json").long("json").action(ArgAction::SetTrue)
+                .conflicts_with("dry-run")
+                .help("Print the live prune result as JSON, including waits and blockers"),
+        )
         .arg(
             Arg::new("keep-within")
                 .long("keep-within")

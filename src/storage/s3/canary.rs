@@ -61,6 +61,17 @@ pub(crate) enum Answer<T> {
 }
 
 impl S3Store {
+    pub(crate) fn apply_prune_settings(
+        &mut self,
+        binding: &Binding,
+        setting: Option<Retention>,
+        clock: &crate::storage::retention::Clock,
+    ) {
+        self.checksummed = binding.locked();
+        self.retention = setting;
+        self.clock = clock.clone();
+    }
+
     pub(crate) async fn versioned_sample(
         &self,
         setting: Option<Retention>,

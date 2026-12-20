@@ -1,5 +1,4 @@
-//! The versioned leg of preflight, under the caller's writer lock. Not
-//! wired into live prune until the head gate and dispatch land together.
+//! The versioned leg of preflight, under the caller's writer lock.
 
 use super::{Admitted, Destination, Store, destination, history::Gate, private_staging};
 use crate::storage::{retention::Clock, s3::canary::Sample};
@@ -14,12 +13,6 @@ mod create;
 mod journal;
 #[cfg(test)]
 pub(super) mod tests;
-
-// Compile the private entry point in ordinary library builds without
-// exposing a way around the refusal in check_prune_bucket.
-const _: () = {
-    let _ = prove;
-};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -121,12 +114,41 @@ impl Attempt<'_> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum Outcome {
+pub(in crate::engine::prune) enum Outcome {
     Wait(SystemTime),
     Proved,
 }
 
-type Report = Vec<(String, Result<Outcome>)>;
+type Report = Vec<(i64, Result<Outcome>)>;
+
+pub(in crate::engine::prune) fn only_receipts(staging: &Path) -> Result<bool> {
+    if !staging.try_exists()? {
+        return Ok(true);
+    }
+    let dir = private_staging(staging)?;
+    for entry in std::fs::read_dir(staging)? {
+        let path = entry?.path();
+        if !matches!(
+            (Journal { path, dir: &dir }).read(),
+            Ok(Some(Record {
+                phase: Phase::Receipt { .. },
+                ..
+            }))
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(in crate::engine::prune) fn canary_name(staging: &Path, marker: [u8; 16]) -> Result<String> {
+    let dir = private_staging(staging)?;
+    let journal = Journal {
+        path: staging.join(hex::encode(marker)),
+        dir: &dir,
+    };
+    Ok(journal.read()?.context("missing waiting canary")?.name)
+}
 
 impl<'a> Site<'a> {
     async fn prepare(
@@ -214,7 +236,7 @@ impl<'a> Site<'a> {
 /// This is only the versioned proof; disk and key-only proofs are separate.
 /// Keep the original bindings for cleanup. The gate is not a receipt:
 /// every outcome must be proved before proceeding.
-pub(super) async fn prove(
+pub(in crate::engine::prune) async fn prove(
     admitted: &Admitted,
     staging: &Path,
     scratch: &Path,
@@ -248,7 +270,12 @@ pub(super) async fn prove(
                 dest,
                 store,
             };
-            let Some(mut attempt) = site.prepare(journal, cohort, clock).await? else {
+            let prepared = site.prepare(journal, cohort, clock).await?;
+            ensure!(
+                prepared.as_ref().map(|a| &a.row.binding) == gate.binding(dest.id),
+                "bucket binding changed before the canary at {label}"
+            );
+            let Some(mut attempt) = prepared else {
                 return Ok(None);
             };
             let result = attempt
@@ -262,7 +289,7 @@ pub(super) async fn prove(
         }
         .await;
         if let Some(result) = result.transpose() {
-            report.push((label.clone(), result));
+            report.push((dest.id, result));
         }
     }
     for (index, attempt) in &receipts {

@@ -31,29 +31,55 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(super) mod history;
-mod qualified;
+pub(super) mod qualified;
 
 pub(super) struct Admitted {
     pub(super) catalog: SqliteCatalog,
     pub(super) key: Arc<CatalogKey>,
     pub(super) public: x25519_dalek::PublicKey,
     entries: Vec<(Destination, String, Store, Option<destination::Tip>)>,
+    versioned: std::collections::BTreeSet<i64>,
 }
 
 impl Admitted {
     // Check the whole set before even a disk canary. Report all refused
     // buckets together, including on the path with nothing to reclaim.
-    async fn check_buckets(&self) -> Result<()> {
+    async fn check_buckets(&mut self) -> Result<()> {
         let mut refused = Vec::new();
         for (dest, label, store, _) in &self.entries {
-            if let Store::S3(s3) = store
-                && let Err(error) = s3.check_prune_bucket(dest.retention).await
-            {
-                refused.push(format!("Cannot prune {label}: {error:#}"));
+            if let Store::S3(s3) = store {
+                match s3.versioned_prune(dest.retention).await {
+                    Ok(true) => {
+                        self.versioned.insert(dest.id);
+                    }
+                    Ok(false) => {}
+                    Err(error) => refused.push(format!("Cannot prune {label}: {error:#}")),
+                }
             }
         }
         ensure!(refused.is_empty(), "{}", refused.join("\n"));
         Ok(())
+    }
+
+    pub(super) async fn inspect(
+        &mut self,
+        base: &Path,
+        clock: &crate::storage::retention::Clock,
+    ) -> Result<Option<history::Gate>> {
+        if self.versioned.is_empty() {
+            return Ok(None);
+        }
+        let gate = history::Gate::inspect(self, base, clock).await?;
+        for (dest, label, store, _) in &mut self.entries {
+            ensure!(
+                gate.binding(dest.id).is_some() == self.versioned.contains(&dest.id),
+                "Delete mode changed at {label}"
+            );
+            if let (Store::S3(s3), Some(binding)) = (store, gate.binding(dest.id)) {
+                s3.apply_prune_settings(binding, dest.retention, clock);
+            }
+        }
+        Ok(Some(gate))
     }
 
     pub(super) fn outlets(&self) -> Result<Vec<Outlet<'_>>> {
@@ -81,9 +107,12 @@ impl Admitted {
         })
     }
 
-    pub(super) async fn prove(&mut self, config: &Path, name: &str) -> Result<()> {
+    pub(super) async fn prove_legacy(&self, config: &Path, name: &str) -> Result<()> {
         let staging = staging(config, name);
         for (dest, label, store, _) in &self.entries {
+            if self.versioned.contains(&dest.id) {
+                continue;
+            }
             let ident = dest
                 .ident
                 .context("missing authenticated destination identity")?;
@@ -96,13 +125,31 @@ impl Admitted {
                 return Err(error.context(format!("Cannot prove deletion at {label}")));
             }
         }
+        Ok(())
+    }
+
+    pub(super) async fn recheck(&mut self) -> Result<()> {
         for (dest, label, store, tip) in &mut self.entries {
             *tip = destination::pin_for_prune(&self.catalog, dest, store, &self.key)
                 .await
                 .with_context(|| format!("Cannot recheck {label} after preflight"))?
                 .1;
         }
-        self.check_buckets().await
+        for (dest, label, store, _) in &self.entries {
+            if let Store::S3(s3) = store {
+                ensure!(
+                    s3.versioned_prune(dest.retention).await? == self.versioned.contains(&dest.id),
+                    "Delete mode changed at {label}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn prove(&mut self, config: &Path, name: &str) -> Result<()> {
+        self.prove_legacy(config, name).await?;
+        self.recheck().await
     }
 
     pub(super) fn persist_floors(&self, catalog: &SqliteCatalog) -> Result<()> {
@@ -169,11 +216,12 @@ pub(super) async fn open(
             .with_context(|| format!("Cannot admit {label}"))?;
         entries.push((dest, label, store, tip));
     }
-    let admitted = Admitted {
+    let mut admitted = Admitted {
         catalog,
         key: Arc::new(key),
         public,
         entries,
+        versioned: std::collections::BTreeSet::new(),
     };
     admitted.check_buckets().await?;
     Ok(admitted)

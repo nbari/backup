@@ -99,6 +99,8 @@ pub enum Action {
     },
     Prune {
         name: String,
+        abandon: Option<[i64; 2]>,
+        json: bool,
         policy: crate::engine::prune::Retention,
         min_dead_percent: u8,
         max_repack: u64,

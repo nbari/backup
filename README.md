@@ -431,8 +431,8 @@ What backup assumes of a bucket, and what to set on it:
   nothing comes back for.
 - **Versioned buckets.** Packs, catalog pieces, manifests and heads stay at
   their original names with their original bytes. A replacement from a
-  repair gets a new object name. Versioned prune is not supported yet.
-  Reclaiming old objects there requires separate administration. See
+  repair gets a new object name. Prune removes only individually proved
+  versions, never ambiguous history. See
   [Pruning a backup](#pruning-a-backup). Each run, repair and enrollment
   writes a small probe under `.tmp/probe-` in the backup's objects
   (at [R2](#pruning-at-cloudflare-r2), under `<prefix>.tmp/<namespace>/`) and
@@ -559,11 +559,9 @@ bucket.
 **An optional key for prune** is useful with AWS IAM or another policy that
 allows routine writes without archival deletes. Keep that delete-capable key
 off the backup host and supply it with `--s3-admin-config` when pruning a
-supported, unversioned bucket without Object Lock (see [Deletion access](#deletion-access)).
+supported bucket (see [Deletion access](#deletion-access)).
 If a provider's write keys can all delete, a second key adds no protection.
-**Prune does not run on a
-protected bucket yet**: it refuses any bucket with Object Lock before it
-changes anything, so prune reclaims nothing there. Noncurrent versions and
+Prune waits for protected objects. Noncurrent versions and
 delete markers are removed automatically by nothing but the lifecycle rules
 below; an administrator who may delete versions can remove them by hand.
 The uploads of stopped writes are aborted by the tool's own sweep at the
@@ -858,7 +856,7 @@ recover an older generation.
   locks, are outside what backup can check.
 - A disk destination gets whatever its OS permissions give the user
   running backup.
-- Prune refuses a protected bucket, so prune reclaims nothing there.
+- Prune does not remove ambiguous history, including reinstated heads.
   Noncurrent versions and delete markers are removed automatically by
   nothing but the lifecycle rules; an administrator who may delete
   versions can remove them by hand.
@@ -911,7 +909,7 @@ bucket default and the probe results; it does not read any object's
 retention. If `new` fails before installation, it names any S3 marker it
 left or may have left, even when the write response was incomplete.
 It never sends a DELETE for that marker. Check the version's retention
-before cleanup. Live prune still refuses Object Lock buckets or a
+before cleanup. Live prune refuses a
 destination with recorded retention whose bucket no longer has Object Lock.
 
 **Explicit-retention routine key.** Use this profile only when the
@@ -1105,11 +1103,14 @@ objects still have a catalog that needs them. Young objects wait for the
 deletion check or completion. `Retention pending` and `Pending` give the
 reasons work remains.
 
-- Status `0` means the command succeeded. Young catalog objects and archival
-  deletes deferred by an R2 bucket lock are not errors. Run prune again
-  after the staging window or lock expires to reclaim them.
-- Status `1` means an error or pending work needs attention. Read the reason,
-  correct the problem and retry. If prune reports missing or damaged data
+- Status `0` includes waits, not just finished cleanup. Young catalog objects,
+  timed canaries, and archival deletes deferred by dated retention or
+  an R2 bucket lock are not errors. Repeat the command after the wait ends.
+- Status `1` means an error or work that needs attention, including a legal
+  hold (even alongside a dated wait) and deletes that will be rechecked.
+  Prune lists holds and dated waits separately, naming the first held
+  object and counting any others. Read the reason, correct the problem
+  and retry. If prune reports missing or damaged data
   needed by the kept versions, use `backup verify mybackup --repair` before
   trying again. The first prune can already have removed versions or objects.
 - Status `75` means another writer holds the lock and prune changed nothing.
@@ -1123,8 +1124,8 @@ their own probes under the temporary prefix is optional, and a
 probe delete refused by an access denial of the key is no error (an
 authentication failure or a missing bucket still is; see
 [A protected S3 bucket](#a-protected-s3-bucket) for the exact policy).
-Prune uses each destination's ordinary s3m config by default. The selected
-key needs the routine grants plus archival deletes (`DeleteObjects`, IAM
+Prune uses each destination's ordinary s3m config by default. On a
+never-versioned bucket or R2 the key needs the routine grants plus archival deletes (`DeleteObjects`, IAM
 `s3:DeleteObject`, including the canary under `packs/` or, at R2,
 `<prefix>.tmp/<namespace>/`, or `<namespace>.tmp/` without a prefix). Except at
 [Cloudflare R2](#pruning-at-cloudflare-r2), it also needs the bucket
@@ -1134,7 +1135,7 @@ Lock configuration check (`GetObjectLockConfiguration`, IAM
 `s3:GetBucketObjectLockConfiguration`). An unsupported S3 operation prevents the
 proof; a different key does not make the provider implement it.
 
-**One config.** For a supported unversioned, unlocked bucket, put a key with
+**One config.** For a supported bucket, put a key with
 the required grants in the ordinary s3m config. For example, for the
 destination `s3://store/backups`:
 
@@ -1222,21 +1223,85 @@ routine runs there never need it, and a key kept there gives whoever takes
 that host the deletion it is meant to withhold. Bring the file for the prune
 (from a password manager, for example) and remove it when the command ends.
 
-Except at R2, live prune requires versioning never set, no MFA Delete field
-and Object Lock off or unconfigured. Even with nothing to reclaim it checks
-every bucket before testing deletion anywhere. Enabled or suspended versioning,
+Except at R2, key-only deletion requires versioning never set, no MFA Delete
+field and Object Lock off. Even with nothing to reclaim, live prune checks
+every bucket before testing deletion anywhere. Suspended versioning, enabled MFA Delete,
 contradictory settings or an unreadable check stop prune. Keep these settings
 and permissions stable throughout prune and suspend other administrative
 writes and deletes: a check and a delete are separate requests. During a prune
 that changes the backup, the command creates, reads and deletes a test
-object and checks it for versions and delete markers. Versioned deletes or
-remnants stop pruning. If the command reports canary remnants, it gives
-the prefix to list and remove by version ID.
+object and checks it for versions and delete markers. Never resume an
+old key-only canary as a versioned delete.
 
 An ordinary writable disk is the exception. Its filesystem permissions grant
 deletion, so the routine user usually has the same deletion access as prune.
 To separate those rights on disk, use OS policy to make the routine user's
 access append-only and run prune with access that lifts the restriction.
+
+#### Pruning a versioned S3 bucket
+
+Use **Enabled** versioning with MFA Delete absent or disabled. Object Lock
+can be on or off. One key is enough; a separate prune key is optional.
+In addition to the routine grants and bucket checks above, allow
+`s3:ListBucketVersions` on the bucket and `s3:GetObjectVersion` and
+`s3:DeleteObjectVersion` on the backup's objects, including the canary.
+With Object Lock, allow `s3:GetObjectRetention` and `s3:GetObjectLegalHold`.
+Explicit retention on new packs and catalogs needs the same `s3:PutObjectRetention`
+grant as routine writes. No key-only archive delete, hold change or
+governance bypass is needed or requested.
+
+With a bucket default, allow **60-second COMPLIANCE** retention for
+`s3:PutObject` and `s3:PutObjectRetention` **only at the test name**
+`<namespace>/packs/<shard>/<hash>.canary` under the destination prefix.
+Keep ordinary retention bounds on the archive. Use a synchronized clock.
+The short lock prevents the canary from inheriting a days-long default.
+Prune records the attempt locally; repeat the same command at the reported
+UTC time. A lost create reply can require a 24-hour wait. Each successful
+proof is reusable for 48 hours, only for the same destinations, marker,
+location, key and settings. A refused or unexpectedly locked canary fails
+the proof. Do not discard its journal or shorten a lock.
+
+Prune checks all head histories even on a no-op. For each archive object it
+requires a single current data version with a real ID, checks its bytes and
+any locks, and deletes **only that ID**. It confirms absence independently
+of the delete reply. A future date or legal hold parks the attempt. A hold
+takes precedence: there is no retry date for that object while the hold is
+in force. Run prune again after expiry or release; it checks again, never bypasses.
+A waiting head holds back its catalog sweep and pack cleanup at every site.
+If a policy was not applied, repeat it after earlier work settles.
+
+A `null` ID (for example, an object from before versioning), a delete marker
+or extra versions can hide originals or incident evidence. **Prune never
+clears ambiguous history.** Inspect the named versions off-host before
+deciding what to keep. An unresolved retiring pack holds back new retention.
+Once all versions and markers at that pack name have been removed by hand,
+the next prune can settle confirmed absence without sending a delete or
+claiming removed bytes. If prune already sent a versioned delete, it counts
+the pack and bytes when it confirms removal, even on a later run.
+A failed read is not absence: retry the check.
+
+For a permanently ineligible parked attempt, use the numbers in the report:
+
+```bash
+backup prune mybackup --abandon-delete 2 17
+backup prune mybackup --json
+```
+
+`--abandon-delete` runs the usual admission and head history checks.
+If **any** S3 destination has ambiguous head history, inspect and clean
+it up by hand first, even when cancelling at a different destination.
+The command checks and cancels parked rows of that attempt at the named
+destination, possibly a batch from before versioning. It sends no delete,
+does not release retiring copies, and cannot redirect an old attempt to
+a replacement. An absent dispatched version needs ordinary prune to settle
+it. The second command resumes with fresh proof. Live `--json` (schema 1)
+prints `ok`, `error` and `summary` (null on early failure). Per destination
+it includes counts, example names and `earliest_retry` in UTC Unix seconds.
+An ordinary pending confirmation is not a refusal. An uncertain delete
+gives exit 1 and is rechecked on the next prune. A legal hold, denial,
+failed proof or ambiguous name also gives exit 1 alongside any dated waits.
+`status` reports only catalog observations, not canary waits; none changes
+backup health.
 
 #### Pruning at Cloudflare R2
 
@@ -2649,7 +2714,7 @@ differ.
 
 ```text
 Backup "mybackup": not ok
-Catalog format:       47
+Catalog format:       48
 Versions:             2 completed, 0 pruned
 Latest version:       2, completed 2026-12-19 19:02:30 UTC (0s ago)
 
@@ -2719,13 +2784,13 @@ output stays empty:
 
 ```json
 {
-  "schema": 2,
+  "schema": 3,
   "name": "mybackup",
   "ok": false,
   "reasons": [
     "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there"
   ],
-  "catalog_format": 47,
+  "catalog_format": 48,
   "versions": {
     "completed": 2,
     "pruned": 0
@@ -2767,6 +2832,8 @@ output stays empty:
         "barrier_pending": false,
         "retiring": { "count": 0, "bytes": 0 },
         "pending_deletes": 0,
+        "timed_deletes": 0, "held_deletes": 0, "earliest_retry_unix": null,
+        "overdue_deletes": 0, "other_pending_deletes": 0,
         "refused_deletes": 0,
         "refusals": []
       }
@@ -2801,6 +2868,8 @@ output stays empty:
         "barrier_pending": false,
         "retiring": { "count": 0, "bytes": 0 },
         "pending_deletes": 0,
+        "timed_deletes": 0, "held_deletes": 0, "earliest_retry_unix": null,
+        "overdue_deletes": 0, "other_pending_deletes": 0,
         "refused_deletes": 0,
         "refusals": []
       }
@@ -2810,12 +2879,12 @@ output stays empty:
 ```
 
 The object is an interface for monitoring: its fields keep their names and
-meaning while `schema` is 2. Every field is always there; a fact the catalog
+meaning while `schema` is 3. Every field is always there; a fact the catalog
 does not have is `null`.
 
 | Field | Meaning |
 |---|---|
-| `schema` | The version of this object: 2 (1 had no `s3_retention`). |
+| `schema` | The version of this object: 3 adds delete waits; 2 added `s3_retention`. |
 | `name`, `ok`, `reasons` | The backup, the verdict, and why it is not ok (empty when it is). |
 | `catalog_format` | The catalog format. |
 | `versions.completed`, `versions.pruned` | How many versions are completed, and how many prune removed. |
@@ -2833,6 +2902,7 @@ does not have is `null`.
 | `catalog.publication_owed`, `fresh_publication_required`, `credit_withdrawn` | A publication would give it credit it lacks; the catalog published there is to be replaced by a fresh one that reuses nothing there (the backup is then not ok); a catalog was confirmed there and `verify` withdrew its credit. |
 | `catalog.recovered_generation` | The generation of the published catalog this catalog was recovered from, while it has not published there since (the next run or `verify --repair` publishes there once it admits the destination; `backup verify NAME` tells whether it is the one on record); `null` otherwise. |
 | `prune.barrier_pending`, `retiring`, `pending_deletes`, `refused_deletes`, `refusals` | Prune waits for a publication there; copies it retires; deletes it recorded and has not settled, how many carry the reason their last attempt failed, and the first three of those reasons. |
+| `prune.timed_deletes`, `held_deletes`, `earliest_retry_unix`, `overdue_deletes`, `other_pending_deletes` | Recorded retention waits, legal holds, earliest retry in UTC Unix seconds, timed waits ready for recheck, and pending deletes with neither wait (including ordinary confirmations). |
 
 From `cron`, a check each morning that mails only when there is something to
 do (the backup is not ok, or 36 hours passed without a version):
@@ -2865,7 +2935,7 @@ at a time (for example under `flock`).
 
 ### Catalog format
 
-This release writes and opens catalog format 47, with heads of format 3 and
+This release writes and opens catalog format 48, with heads of format 3 and
 catalog pieces and manifests of envelope format 2, and no other format. A
 backup made by an earlier release (0.5.0 included) cannot be opened by this
 one: every command refuses its catalog (format 45 or older) with a message

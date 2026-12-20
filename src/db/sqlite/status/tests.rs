@@ -461,6 +461,7 @@ fn writes_and_deletes_on_record_are_counted() -> Result<()> {
             pending: 2,
             refused: 1,
             refusals: vec!["pack: denied by the provider".to_owned()],
+            ..Default::default()
         }
     );
     Ok(())

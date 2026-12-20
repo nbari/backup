@@ -28,7 +28,13 @@ async fn an_echoed_id_without_a_complete_listing_never_settles() -> Result<()> {
         }
         None
     });
-    clean(&fx, 0).await?;
+    let (code, doc) = live::command(&fx, 0, &[]).await?;
+    assert_eq!(code, 1, "{doc}");
+    assert_eq!(
+        live::site(&doc)["reasons"],
+        serde_json::json!(["1 archival delete(s) will be rechecked"])
+    );
+    assert_eq!(live::site(&doc)["blockers"], 0);
     let rows = pending(&fx)?;
     let retry = clean(&fx, 1).await?;
     assert!(
@@ -87,6 +93,7 @@ async fn junk_acknowledgements_need_fresh_absence_even_when_the_delete_landed() 
         Some(answer.clone().into())
     });
     let first = clean(&fx, 0).await?;
+    assert_eq!(first.uncertain, u64::try_from(count)?);
     let before = pending(&fx)?;
     let store = open_store(&remote(&fx)?, &fx.namespace, None)?;
     let absent = before

@@ -454,7 +454,8 @@ async fn sweep_family(
                     delete::Reproof::AbsentOnly
                 })
             })
-            .await?;
+            .await?
+            .removed;
         let mut after = Vec::new();
         loop {
             let page = index.candidates(family, &after)?;
@@ -466,7 +467,10 @@ async fn sweep_family(
                     anyhow::bail!("not a catalog object");
                 };
                 after = d.hash.to_vec();
-                report.removed += u64::from(site.candidate(key, 0, &mut report.unbound).await?);
+                report.removed += u64::from(
+                    site.candidate(key, 0, &mut report.unbound).await?
+                        == delete::Candidate::Removed,
+                );
             }
         }
         report.deferred_delete += catalog.pending_sweep_deletes(outlet.ident, kind)?;

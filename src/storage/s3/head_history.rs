@@ -168,6 +168,7 @@ impl Entry {
 // reclamation. A key may straddle pages; its first row alone is latest.
 enum Purpose {
     Reclaim,
+    Archive,
     CancelKeyOnly,
 }
 
@@ -213,8 +214,10 @@ impl Listing<'_> {
             ensure!(key.starts_with(self.prefix), "foreign head name");
             ensure!(key >= previous, "regressed head name");
             ensure!(
-                item.version_id != "null" || matches!(self.purpose, Purpose::CancelKeyOnly),
-                "null version ID at {}",
+                item.version_id != "null"
+                    || matches!(self.purpose, Purpose::CancelKeyOnly)
+                    || (matches!(self.purpose, Purpose::Archive) && key == self.prefix),
+                "null version ID at {}; inspect history manually",
                 escaped_text(key)
             );
             ensure!(

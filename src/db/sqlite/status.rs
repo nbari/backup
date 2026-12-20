@@ -146,6 +146,10 @@ impl Publication {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Deletes {
     pub pending: u64,
+    pub timed: u64,
+    pub held: u64,
+    pub earliest_retry: Option<i64>,
+    pub overdue: u64,
     /// How many of them carry the reason their last attempt failed.
     pub refused: u64,
     /// The first [`REFUSALS_SHOWN`] of those reasons, each with the kind of
@@ -174,9 +178,13 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the catalog cannot be read.
     pub fn status(&self) -> Result<CatalogStatus> {
+        self.status_at(jiff::Timestamp::now().as_second())
+    }
+
+    pub(crate) fn status_at(&self, now: i64) -> Result<CatalogStatus> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let status = read_status(&tx)?;
+        let status = read_status(&tx, now)?;
         tx.commit()?;
         Ok(status)
     }
@@ -308,13 +316,17 @@ pub(super) const WRITES: &str = "SELECT
     CROSS JOIN Packs AS p USING (pack_id)
     WHERE w.dest_id = ?1";
 
-pub(super) const DELETES: &str = "SELECT count(*), count(reason)
+pub(super) const DELETES: &str = "SELECT count(*),
+        count(reason) FILTER (WHERE wait_kind IS NOT 'timed' AND wait_kind IS NOT 'hold'),
+        count(retry_at), min(retry_at), count(*) FILTER (WHERE retry_at <= ?2),
+        count(*) FILTER (WHERE wait_kind = 'hold')
     FROM DeleteIntents INDEXED BY idx_delete_intents_page
     WHERE ident = ?1 AND active = 1 AND state = 'pending'";
 
-pub(super) const REFUSALS: &str = "SELECT kind, reason
+pub(super) const REFUSALS: &str = "SELECT kind, reason, wait_kind, attempt, name
     FROM DeleteIntents INDEXED BY idx_delete_intents_page
     WHERE ident = ?1 AND active = 1 AND state = 'pending' AND reason IS NOT NULL
+      AND wait_kind IS NOT 'timed' AND wait_kind IS NOT 'hold'
     ORDER BY intent_id LIMIT ?2";
 
 /// The distinct chunks of the latest completed version, whose names are
@@ -343,7 +355,7 @@ pub(super) const COVERAGE: &str = "SELECT count(*), coalesce(sum(size), 0),
         LIMIT -1
     )";
 
-fn read_status(conn: &Connection) -> Result<CatalogStatus> {
+fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
     let format = format_number(conn)?;
     let (completed, pruned) = conn.query_row(VERSION_COUNTS, [], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
@@ -379,7 +391,7 @@ fn read_status(conn: &Connection) -> Result<CatalogStatus> {
         let (packs, retiring) = tallies(conn, COPIES, dest_id)?;
         let (unconfirmed_writes, conflicts) = tallies(conn, WRITES, dest_id)?;
         let deletes = match &ident {
-            Some(ident) => deletes(conn, ident)?,
+            Some(ident) => deletes(conn, ident, now)?,
             None => Deletes::default(),
         };
         let mut publication = publication(conn, row, owed.contains(&dest_id))?;
@@ -496,13 +508,37 @@ fn coverage(conn: &Connection, dest_id: i64) -> Result<Coverage> {
 
 /// The deletes pending at the destination whose marker identity is `ident`:
 /// the journal is kept by marker, not by destination row.
-fn deletes(conn: &Connection, ident: &[u8]) -> Result<Deletes> {
-    let (pending, refused): (i64, i64) = conn
+fn deletes(conn: &Connection, ident: &[u8], now: i64) -> Result<Deletes> {
+    let (pending, refused, timed, earliest_retry, overdue, held): (
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+    ) = conn
         .prepare_cached(DELETES)?
-        .query_row([ident], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        .query_row(params![ident, now], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })?;
     let refusals = conn
         .prepare_cached(REFUSALS)?
         .query_map(params![ident, i64::try_from(REFUSALS_SHOWN)?], |row| {
+            if row.get::<_, Option<String>>(2)?.is_some() {
+                return Ok(format!(
+                    "{} (attempt {}): {}",
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(1)?
+                ));
+            }
             Ok(format!(
                 "{}: {}",
                 row.get::<_, String>(0)?,
@@ -512,6 +548,10 @@ fn deletes(conn: &Connection, ident: &[u8]) -> Result<Deletes> {
         .collect::<rusqlite::Result<_>>()?;
     Ok(Deletes {
         pending: u64::try_from(pending)?,
+        timed: u64::try_from(timed)?,
+        held: u64::try_from(held)?,
+        earliest_retry,
+        overdue: u64::try_from(overdue)?,
         refused: u64::try_from(refused)?,
         refusals,
     })

@@ -16,7 +16,7 @@ mod repack;
 mod sweep;
 
 pub(crate) use crate::db::sqlite::RepackLimits;
-pub(crate) use live::{Event, Request, run};
+pub(crate) use live::{DestinationSummary, Event, Request, abandon, run};
 
 #[cfg(test)]
 use heads::HeadCleanupReport;

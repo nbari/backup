@@ -10,10 +10,15 @@ use crate::{
     },
     storage::spool::Scratch,
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use std::{path::Path, sync::Arc};
 use zeroize::Zeroizing;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static CLOCK: crate::storage::retention::Clock;
+}
 
 pub(crate) struct Request<'a> {
     pub config: &'a Path,
@@ -30,16 +35,18 @@ pub(crate) enum Event<'a> {
     Summary(&'a Summary),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct Summary {
     pub versions: u64,
     pub orphans: OrphanSummary,
     pub destinations: Vec<DestinationSummary>,
     pub retention_pending: Option<String>,
+    pub selection_deferred: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct DestinationSummary {
+    pub id: i64,
     pub label: String,
     pub heads: u64,
     pub witnesses: u64,
@@ -49,24 +56,65 @@ pub(crate) struct DestinationSummary {
     pub pinned: u64,
     pub young: u64,
     pub packs: u64,
+    pub settled: u64,
+    pub given_up: u64,
+    pub cancelled: u64,
     pub bytes: u64,
     pub kept_packs: u64,
     pub deferred_packs: u64,
     pub locked: Option<String>,
+    pub locked_count: usize,
     pub timed: u64,
+    pub held: u64,
+    pub confirmations: u64,
+    #[serde(skip_serializing)]
+    pub uncertain: u64,
+    pub blockers: u64,
+    pub waiting_for_heads: bool,
+    pub canary: Option<String>,
     pub earliest_retry: Option<i64>,
     pub delete_samples: Vec<String>,
     pub reasons: Vec<String>,
 }
 
 impl DestinationSummary {
+    fn canary(
+        at: &Outlet<'_>,
+        gate: &preflight::history::Gate,
+        staging: &Path,
+        results: &[(i64, Result<preflight::qualified::Outcome>)],
+    ) -> Result<Self> {
+        use preflight::qualified::{self, Outcome};
+        let mut report = Self::at(at);
+        match results
+            .iter()
+            .find(|(id, _)| *id == at.dest_id)
+            .map(|(_, result)| result)
+        {
+            Some(Ok(Outcome::Proved)) => {}
+            Some(Ok(Outcome::Wait(until))) => {
+                report.canary = Some(qualified::canary_name(staging, at.ident)?);
+                report.earliest_retry = Some(Timestamp::try_from(*until)?.as_second());
+            }
+            Some(Err(error)) => report.reasons.push(format!("Canary failed: {error:#}")),
+            None => ensure!(gate.binding(at.dest_id).is_none(), "missing canary result"),
+        }
+        Ok(report)
+    }
+
+    fn at(at: &Outlet<'_>) -> Self {
+        Self {
+            id: at.dest_id,
+            label: at.name.into(),
+            ..Default::default()
+        }
+    }
+
     fn deferred_names(&mut self, unbound: &super::delete::Unbound) {
         self.reasons.extend(unbound.iter().cloned());
         if unbound.more() != 0 {
-            self.reasons.push(format!(
-                "{} more names deferred for manual review",
-                unbound.more()
-            ));
+            self.reasons
+                .push(format!("{} more names deferred", unbound.more()));
         }
     }
 }
@@ -86,13 +134,78 @@ pub(super) fn scratch_directory(config: &Path) -> std::io::Result<tempfile::Temp
         .tempdir_in(config)
 }
 
+/// Cancellation has no canary, publication or dispatch. In particular,
+/// absence of a dispatched version needs a normal pass with family proof.
+pub(crate) async fn abandon(
+    request: &Request<'_>,
+    lock: Arc<CatalogLock>,
+    [dest, attempt]: [i64; 2],
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+    mut emit: impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut recipient = sweep::Recipient::new(ask);
+    let mut admitted = preflight::open(
+        request.config,
+        request.name,
+        request.admin,
+        lock.clone(),
+        |catalog| recipient.unlock(request.name, catalog),
+    )
+    .await?;
+    let directory = scratch_directory(request.config)?;
+    let clock: crate::storage::retention::Clock = Arc::new(std::time::SystemTime::now);
+    let gate = admitted
+        .inspect(directory.path(), &clock)
+        .await?
+        .context("No versioned destination")?;
+    let outlets = admitted.outlets()?;
+    let at = outlets
+        .iter()
+        .find(|at| at.dest_id == dest)
+        .context("Unknown destination number")?;
+    ensure!(gate.binding(dest).is_some(), "{} is not versioned", at.name);
+    let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
+    let publisher = Publisher {
+        recorder: &Recorder::new(catalog.clone(), lock),
+        config_dir: request.config,
+        name: request.name,
+        key: &admitted.key,
+        public_key: admitted.public,
+        scratch: &Scratch::ready(directory.path())?,
+    };
+    let site = super::delete::Qualified::new(&catalog, &publisher, at, Some(&gate))?
+        .context("missing binding")?;
+    let count = || {
+        catalog
+            .delete_attempt_rows(at.ident, attempt)
+            .map(|v| v.len())
+    };
+    let before = count()?;
+    let result = site
+        .abandon(attempt, super::delete::Reproof::Refused("no family proof"))
+        .await;
+    let mut report = DestinationSummary::at(at);
+    report.cancelled = u64::try_from(before - count()?)?;
+    if let Err(error) = &result {
+        report.reasons.push(format!("Attempt {attempt}: {error:#}"));
+    }
+    emit(Event::Summary(&Summary {
+        destinations: vec![report],
+        ..Default::default()
+    }))?;
+    result
+}
+
 pub(crate) async fn run(
     request: &Request<'_>,
     lock: Arc<CatalogLock>,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
     mut emit: impl FnMut(Event<'_>) -> Result<()>,
 ) -> Result<()> {
-    let now = Timestamp::now();
+    let clock: crate::storage::retention::Clock = Arc::new(std::time::SystemTime::now);
+    #[cfg(test)]
+    let clock = CLOCK.try_with(Clone::clone).unwrap_or(clock);
+    let now = Timestamp::try_from(clock())?;
     let mut recipient = sweep::Recipient::new(ask);
     emit(Event::Phase("Checking prune destinations"))?;
     let mut admitted = preflight::open(
@@ -105,6 +218,7 @@ pub(crate) async fn run(
     .await?;
     let directory = scratch_directory(request.config)?;
     let scratch = Scratch::ready(directory.path())?;
+    let inspected = admitted.inspect(directory.path(), &clock).await?;
     let readonly = Recorder::new(admitted.catalog.clone(), lock.clone());
     let key = admitted.key.clone();
     let publisher = Publisher {
@@ -117,25 +231,49 @@ pub(crate) async fn run(
     };
     let mut prepared_mark = None;
     let clean = already_clean(request, &admitted, &publisher, now, &mut prepared_mark).await?;
-    for at in admitted.outlets()? {
-        if let crate::storage::Store::S3(s3) = at.store {
-            let bucket = if s3.prunes_r2() {
-                "R2: deletes are final; bucket rules not read."
-            } else {
-                "S3: versioning never set; MFA Delete absent; Object Lock off."
-            };
-            let outcome = if clean.is_some() {
-                " Nothing to reclaim; deletion not tested."
-            } else {
-                ""
-            };
-            emit(Event::Phase(&format!("{}: {bucket}{outcome}", at.name)))?;
-        }
-    }
+    describe_buckets(&admitted, inspected.as_ref(), clean.is_some(), &mut emit)?;
     if let Some(summary) = clean {
         return emit(Event::Summary(&summary));
     }
-    admitted.prove(request.config, request.name).await?;
+    admitted.prove_legacy(request.config, request.name).await?;
+    let history = if let Some(initial) = inspected {
+        use preflight::qualified;
+        let staging = preflight::staging(request.config, request.name);
+        let (gate, results) =
+            qualified::prove(&admitted, &staging, directory.path(), &clock).await?;
+        let outlets = admitted.outlets()?;
+        let mut summary = Summary::default();
+        for at in &outlets {
+            ensure!(
+                gate.binding(at.dest_id) == initial.binding(at.dest_id),
+                "Bucket settings changed at {}",
+                at.name
+            );
+            summary
+                .destinations
+                .push(DestinationSummary::canary(at, &gate, &staging, &results)?);
+        }
+        if summary.pending() || summary.destinations.iter().any(|d| d.canary.is_some()) {
+            for (at, report) in outlets.iter().zip(&mut summary.destinations) {
+                if let crate::storage::Store::S3(s3) = at.store
+                    && let Some(reason) = s3.canary_lock()
+                {
+                    report.reasons.push(reason.to_owned());
+                }
+            }
+            summary.selection_deferred = Selection::new(request.policy, now).active();
+            emit(Event::Summary(&summary))?;
+            ensure!(!summary.pending(), "Cannot prove deletion.");
+            return Ok(());
+        }
+        for at in &outlets {
+            gate.recheck(at, directory.path()).await?;
+        }
+        Some(gate)
+    } else {
+        None
+    };
+    admitted.recheck().await?;
     let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
     admitted.persist_floors(&catalog)?;
     let recorder = Recorder::new(catalog.clone(), lock);
@@ -147,18 +285,44 @@ pub(crate) async fn run(
     let outlets = admitted.outlets()?;
     let mut prune = Prune::new(&publisher, &outlets, &catalog, recipient);
     // What was removed before a later step failed is still told.
-    // Admission remains key-only. Enable gate, canary and dispatch together.
     let done = prune
-        .execute(request, now, &mut emit, prepared_mark, None)
+        .execute(request, now, &mut emit, prepared_mark, history.as_ref())
         .await;
     for (at, report) in outlets.iter().zip(&mut prune.summary.destinations) {
         if let crate::storage::Store::S3(s3) = at.store {
             report.locked = s3.locked_summary();
+            report.locked_count = s3.locked_count();
         }
     }
     emit(Event::Summary(&prune.summary))?;
     done?;
     anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
+    Ok(())
+}
+
+fn describe_buckets(
+    admitted: &preflight::Admitted,
+    history: Option<&preflight::history::Gate>,
+    clean: bool,
+    emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
+    let outcome = if clean {
+        " Nothing to reclaim; deletion not tested."
+    } else {
+        ""
+    };
+    for at in admitted.outlets()? {
+        if let crate::storage::Store::S3(s3) = at.store {
+            let bucket = if s3.prunes_r2() {
+                "R2: deletes are final; bucket rules not read."
+            } else if history.and_then(|g| g.binding(at.dest_id)).is_some() {
+                "S3: versioning enabled; deletes by version ID only."
+            } else {
+                "S3: versioning never set; MFA Delete absent; Object Lock off."
+            };
+            emit(Event::Phase(&format!("{}: {bucket}{outcome}", at.name)))?;
+        }
+    }
     Ok(())
 }
 
@@ -174,7 +338,9 @@ async fn already_clean(
     now: Timestamp,
     prepared_mark: &mut Option<PreparedMark>,
 ) -> Result<Option<Summary>> {
-    if admitted.raised_tip() || preflight::staging(request.config, request.name).try_exists()? {
+    if admitted.raised_tip()
+        || !preflight::qualified::only_receipts(&preflight::staging(request.config, request.name))?
+    {
         return Ok(None);
     }
     let outlets = admitted.outlets()?;
@@ -199,11 +365,10 @@ async fn already_clean(
             return Ok(None);
         };
         summary.destinations.push(DestinationSummary {
-            label: outlet.name.into(),
             witnesses,
             pinned: report.kept,
             young: report.deferred_young,
-            ..Default::default()
+            ..DestinationSummary::at(outlet)
         });
     }
     if active {
@@ -248,13 +413,7 @@ impl<'a> Prune<'a> {
             catalog,
             recipient,
             summary: Summary {
-                destinations: outlets
-                    .iter()
-                    .map(|at| DestinationSummary {
-                        label: at.name.into(),
-                        ..Default::default()
-                    })
-                    .collect(),
+                destinations: outlets.iter().map(DestinationSummary::at).collect(),
                 ..Default::default()
             },
         }
@@ -312,6 +471,17 @@ impl<'a> Prune<'a> {
                 || !super::delete::pending_matches_locks(self.catalog, self.outlets)?
                 || self.summary.pending()
             {
+                // A deferred selection and a failure can coexist. The
+                // destination reasons still determine the exit status.
+                if self
+                    .summary
+                    .destinations
+                    .iter()
+                    .any(|d| d.timed + d.held + d.confirmations > 0)
+                {
+                    self.summary.selection_deferred = true;
+                    return Ok(());
+                }
                 self.summary.retention_pending = Some(
                     "apply the policy in a later invocation after earlier work settles".into(),
                 );
@@ -400,6 +570,25 @@ impl<'a> Prune<'a> {
         Ok(())
     }
 
+    async fn check_heads(
+        &self,
+        gate: &preflight::history::Gate,
+        failures: &mut Troubles,
+    ) -> Result<()> {
+        for at in self.outlets {
+            if gate.binding(at.dest_id).is_some() {
+                self.catalog.reconcile_key_only_deletes(at.ident)?;
+            }
+            if let Err(error) = gate.recheck(at, self.publisher.scratch.directory()).await {
+                if gate.binding(at.dest_id).is_some() {
+                    super::delete::withhold(self.catalog, at, "head", &format!("{error:#}"))?;
+                }
+                failures.push((at.dest_id, format!("{error:#}")));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn clean_once(
         &mut self,
         stopped: &Troubles,
@@ -410,17 +599,7 @@ impl<'a> Prune<'a> {
         let mut failures: Vec<_> = stopped.iter().chain(publications).cloned().collect();
         let base = self.publisher.scratch.directory();
         if let Some(gate) = history {
-            for at in self.outlets {
-                if gate.binding(at.dest_id).is_some() {
-                    self.catalog.reconcile_key_only_deletes(at.ident)?;
-                }
-                if let Err(error) = gate.recheck(at, base).await {
-                    if gate.binding(at.dest_id).is_some() {
-                        super::delete::withhold(self.catalog, at, "head", &format!("{error:#}"))?;
-                    }
-                    failures.push((at.dest_id, format!("{error:#}")));
-                }
-            }
+            self.check_heads(gate, &mut failures).await?;
         }
         let heads =
             heads::remove_with_history(self.publisher, self.outlets, &failures, history).await;
@@ -442,6 +621,12 @@ impl<'a> Prune<'a> {
             summary.locked_heads = 0;
             summary.young = 0;
             summary.foreign_heads = head.kept_invalid + head.kept_newer;
+            summary.waiting_for_heads = head.pending_version;
+            if head.pending_version {
+                // A waiting head pins its closure. Do not invent a failed
+                // proof for every dependent delete: report the actual row.
+                continue;
+            }
             let withheld = if let Some(reason) = &head.reason {
                 retry |= head.publication_requested;
                 Some(format!("head cleanup: {reason}"))
@@ -481,7 +666,9 @@ impl<'a> Prune<'a> {
         super::fault::check(super::fault::Point::AfterHeads)?;
         // Credit at a different destination cannot rule out a dependency
         // on a hidden head. Recheck the whole cohort before any pack work.
-        if blocked.is_none()
+        let waiting = heads.iter().any(|head| head.pending_version);
+        if !waiting
+            && blocked.is_none()
             && let Some(gate) = history
             && self.has_pack_work()?
         {
@@ -492,7 +679,9 @@ impl<'a> Prune<'a> {
                 }
             }
         }
-        retry |= self.clean_packs(&heads, blocked, headless, history).await?;
+        if !waiting || blocked.is_some() {
+            retry |= self.clean_packs(&heads, blocked, headless, history).await?;
+        }
         if let Some(gate) = history {
             for (at, summary) in self.outlets.iter().zip(&mut self.summary.destinations) {
                 super::delete::report(self.catalog, at, gate, summary)?;
@@ -578,6 +767,8 @@ impl<'a> Prune<'a> {
                 }
             }
             summary.packs += report.deleted;
+            summary.settled += report.settled;
+            summary.given_up += report.intents_given_up;
             summary.bytes += report.deleted_bytes;
             summary.kept_packs = report.kept;
             summary.deferred_packs = report.deferred;

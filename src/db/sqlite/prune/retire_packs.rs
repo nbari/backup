@@ -148,6 +148,45 @@ impl SqliteCatalog {
 }
 
 impl PackRetirements {
+    /// There is no version to journal and no request to send. Match the
+    /// exact retirement from this pass, not a new copy at the same name.
+    pub(crate) fn settle_absent(
+        &self,
+        catalog: &SqliteCatalog,
+        dest: &super::super::Destination,
+        key: &ObjectKey,
+        barrier: i64,
+    ) -> Result<u64> {
+        let ObjectKey::Pack(hash, len) = key else {
+            anyhow::bail!("not a retiring pack");
+        };
+        let (pack, generation) = self.pair(
+            "SELECT pack_id, gen FROM Retiring
+             WHERE hash = ?1 AND len = ?2 AND gen <= ?3 AND pending = 0",
+            params![hash.as_bytes(), i64::try_from(*len)?, barrier],
+        )?;
+        let mut conn = catalog.pool.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE PackCopies SET state = 'deleted'
+             WHERE dest_id = ?1 AND pack_id = ?2 AND state = 'retiring' AND retired_gen = ?3
+               AND EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1 AND ident = ?4 AND kind = 's3')
+               AND EXISTS (SELECT 1 FROM Packs WHERE pack_id = ?2 AND hash = ?5 AND len = ?6)
+               AND NOT EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?2)
+               AND NOT EXISTS (SELECT 1 FROM DeleteIntents WHERE ident = ?4 AND active = 1
+                   AND state = 'pending' AND kind = 'pack' AND name = ?7)",
+            params![dest.id, pack, generation, dest.ident, hash.as_bytes(), i64::try_from(*len)?,
+                super::super::delete_intents::physical_name("pack", hash.as_bytes(), 0)],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "retiring pack {hash} changed before absence settlement"
+        );
+        super::super::packs::drop_settled_pack(&tx, pack)?;
+        tx.commit()?;
+        Ok(*len)
+    }
+
     pub(crate) fn deleted(&self, dest: i64) -> Result<(u64, u64)> {
         let (packs, bytes): (i64, i64) = self
             .0
