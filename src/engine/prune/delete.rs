@@ -113,7 +113,7 @@ async fn resume_for(
         .ok_or_else(|| anyhow::anyhow!("destination has no marker"))?;
     let held = store.pinned().await?;
     let mut cursor = start(family);
-    let mut denied = None;
+    let mut denied = Vec::new();
     loop {
         let first = name_page(catalog, ident, cursor.as_ref(), family)?;
         if first.is_empty() {
@@ -159,8 +159,15 @@ async fn resume_for(
                     .note_delete_page(&page, "store returned the wrong number of delete results")?;
                 anyhow::bail!("store returned the wrong number of delete results");
             }
-            if denied.is_none() {
-                denied = outcomes.iter().find_map(Clone::clone);
+            // S3 reasons come from a fixed vocabulary. Keep each once so a
+            // later denial isn't hidden. Disk errors can vary with every name.
+            for reason in outcomes.iter().flatten() {
+                if !denied.is_empty() && matches!(store, Store::Local(_)) {
+                    break;
+                }
+                if !denied.contains(reason) {
+                    denied.push(reason.clone());
+                }
             }
             catalog.mark_delete_page(&page, &outcomes)?;
         }
@@ -186,10 +193,11 @@ async fn resume_for(
             catalog.settle_delete_page(dest.id, &page, &outcomes)?;
         }
     }
-    if let Some(reason) = denied {
+    if !denied.is_empty() {
         anyhow::bail!(
-            "{}: one or more deletes remain pending ({reason})",
-            dest.label()
+            "{}: one or more deletes remain pending ({})",
+            dest.label(),
+            denied.join("; ")
         );
     }
     Ok(())

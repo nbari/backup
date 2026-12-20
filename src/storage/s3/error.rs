@@ -72,10 +72,16 @@ pub enum Kind {
     AccessDenied,
     /// The S3 admin credentials were refused or lack the required grant.
     AdminAccessDenied,
+    /// Prune's delete was denied with the destination's configured key.
+    DestinationDeleteDenied,
+    /// The provider does not implement the requested operation.
+    Unsupported,
     /// A refusal that is not an access denial of keys the provider
     /// authenticated (see [`Kind::of_denial`]): its status, and its code when
     /// the code is one that is kept.
     NotAccepted(u16, Option<&'static str>),
+    /// The same refusal when using the explicit prune credentials.
+    AdminNotAccepted(u16, Option<&'static str>),
     /// The server asks to slow down.
     Throttled,
     /// An error of the server (5xx).
@@ -237,16 +243,21 @@ impl fmt::Display for Kind {
             Self::AdminAccessDenied => f.write_str(
                 "access denied by S3: check the credentials and grants in the S3 admin config",
             ),
-            Self::NotAccepted(status, Some(code)) => write!(
-                f,
-                "the keys were not accepted ({status} {code}): check the keys of the host in \
-                 s3m's config.yml"
+            Self::DestinationDeleteDenied => f.write_str(
+                "S3 refused deletion with the destination key; retry with --s3-admin-config FILE",
             ),
-            Self::NotAccepted(status, None) => write!(
-                f,
-                "the keys were not accepted ({status}): check the keys of the host in s3m's \
-                 config.yml"
-            ),
+            Self::Unsupported => f.write_str("the S3 provider does not support this operation"),
+            Self::NotAccepted(status, code) | Self::AdminNotAccepted(status, code) => {
+                write!(f, "the keys were not accepted ({status}")?;
+                if let Some(code) = code {
+                    write!(f, " {code}")?;
+                }
+                if matches!(self, Self::AdminNotAccepted(..)) {
+                    f.write_str("): check the credentials in the S3 admin config")
+                } else {
+                    f.write_str("): check the keys of the host in s3m's config.yml")
+                }
+            }
             Self::Throttled => f.write_str("the server asks to slow down"),
             Self::Server(status) => write!(f, "an error of the server ({status})"),
             Self::Timeout => f.write_str("no answer in time"),

@@ -49,12 +49,25 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                 max_repack,
             },
         };
-        return prune::run(
+        let mut failures = Vec::new();
+        let result = prune::run(
             &request,
             Arc::new(lock),
             ask_phrase(&globals.home, &name),
             |event| {
                 if globals.quiet {
+                    // The summary is hidden, but the error printed on stderr
+                    // still needs the reasons why cleanup could not finish.
+                    if let Event::Summary(summary) = event {
+                        if let Some(reason) = &summary.retention_pending {
+                            failures.push(format!("Retention pending ({reason})"));
+                        }
+                        for at in &summary.destinations {
+                            for reason in &at.reasons {
+                                failures.push(format!("{}: {reason}", at.label));
+                            }
+                        }
+                    }
                     Ok(())
                 } else {
                     print_live(event, &mut io::stdout().lock())
@@ -62,6 +75,13 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             },
         )
         .await;
+        return result.map_err(|err| {
+            if failures.is_empty() {
+                err
+            } else {
+                err.context(failures.join("\n"))
+            }
+        });
     }
     if globals.quiet {
         handle_to(action, globals, io::sink())

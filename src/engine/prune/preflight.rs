@@ -183,7 +183,6 @@ fn open_store(dest: &Destination, namespace: &Namespace, admin: Option<&Path>) -
     );
     ensure!(dest.ident.is_some(), "the destination is not enrolled");
     if dest.kind == DestinationKind::S3 {
-        let admin = admin.context("S3 prune requires --s3-admin-config FILE")?;
         let parsed = S3Target::parse(&dest.target)?;
         return Ok(Store::S3(S3Store::for_prune(
             &parsed,
@@ -365,9 +364,12 @@ async fn remove_s3_canary(s3: &S3Store, key: &ObjectKey, present: bool) -> Resul
             .downcast_ref::<S3Error>()
             .is_some_and(|err| err.kind == Kind::VersionedDelete)
             && matches!(s3.head(key).await, Ok(None))
-            && matches!(s3.canary_has_versions(key).await, Ok(true))
         {
-            return Ok(true);
+            return if s3.canary_has_versions(key).await? {
+                Ok(true)
+            } else {
+                Err(err)
+            };
         }
         return Err(err);
     }

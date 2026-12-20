@@ -106,6 +106,14 @@ destination is refused when it is added and a run fails for that
 destination (it exits 1; the other destinations are still supplied)
 (README, "A protected S3 bucket").
 
+A stolen S3 key alone cannot decrypt backup contents. Object counts, sizes,
+publication history and recipient counts remain visible. Keeping a separate
+delete-capable key off the backup host limits what a stolen routine key can
+delete only when the provider can grant routine writes without archival
+deletes (AWS IAM, for example). Where every write key can delete, a second
+key adds no protection. Bucket Object Lock protects retained versions from
+deletion; COMPLIANCE, unlike GOVERNANCE, has no key-based bypass.
+
 | Actor | Can do | Stopped by | Not stopped |
 |---|---|---|---|
 | A store that lies or loses data | Serve an older genuine state, replay, delete selectively, truncate a listing, read what it holds | Sealed content and catalog (C); encoding digests, keyed content ids, head tags, manifest and image checks (I); the floor at each writer and at `verify` (H); `verify` finds losses, `verify --repair` refills them from other destinations (A) | A store that controls every reachable destination can serve a consistent older catalog to a fresh `recover`, which takes it unless `--at-least` is given or the time shown is rejected; data lost at every destination; counts, sizes, timing and the numbers in clear heads (M) |
@@ -793,8 +801,8 @@ happen here, **not** at `run`.
   of s3m's `config.yml` (`$S3M_HOME`, otherwise `~/.config/s3m`). **Credentials
   are never stored in the catalog**: static keys from that file, which
   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` override for routine commands
-  when set. Live S3 prune requires both variables unset and a separate
-  private configuration with delete access (§8).
+  when set. Live S3 prune requires both variables unset and reads that file
+  even when given a separate private configuration (§8).
 - A **version is sealed per destination** — recoverable from a destination
   alone only once **all its chunks have landed there** and a catalog that has
   the version is published there. With several destinations, S3 may be sealed
@@ -1527,13 +1535,18 @@ current format.
     Each delete is journaled and synced before dispatch and settles only
     on confirmed absence. The last copy's settlement frees the map and any
     unused encodings and wraps when no other record pins them.
-  - For S3 use a private admin configuration at the same place as the
-    routine configuration, with a distinct key allowed to delete archival
-    objects, list versions and check bucket Object Lock. Both AWS key
-    overrides must be unset. Prune refuses Object Lock and stops when it
-    detects versioned deletes or canary remnants. The host running prune
-    has the admin key during the command and needs access to the catalog,
-    its lock and configuration directory.
+  - For S3 use each destination's routine configuration or optionally
+    `--s3-admin-config FILE`, a private file with a distinct access key ID
+    at the same place for every S3 host. A bad override never falls back.
+    The selected key must be allowed to delete archival objects, list
+    versions and check bucket Object Lock. Both AWS key overrides must be
+    unset. Prune refuses Object Lock and stops when it detects versioned
+    deletes or canary remnants. An unsupported API prevents the proof
+    independently of the key. The host running prune needs access to the
+    catalog, its lock and configuration directory. It also needs the routine
+    s3m config with usable keys even with an override: prune compares both
+    configurations before contacting a destination. The routine key needs
+    get and list as well as write, but need not grant archival delete.
   - **Disk exception.** An ordinary writable disk grants deletion through
     OS file permissions. Separating routine and prune access there takes
     an OS policy that makes routine access append-only and gives prune
@@ -1717,7 +1730,7 @@ the least risk; nothing in a later phase blocks an earlier one.
       and re-hashes every recorded copy (§8)
 - [ ] Ordered catalog migrations, before the first release meant for real
       backups (§4, #25)
-- [x] `prune` + GFS retention, with a separate delete-capable S3 credential (§8, #44)
+- [x] `prune` + GFS retention, with an optional separate delete-capable S3 credential (§8, #44, #57)
       Versioned and Object Lock reclamation remains #39.
 
 ### Phase 4 — chunking & packs

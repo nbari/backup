@@ -2,6 +2,17 @@ use super::validators;
 use clap::{Arg, ArgAction, Command, value_parser};
 use std::path::PathBuf;
 
+const S3_ADMIN_HELP: &str = "Optional private s3m config for S3 prune; defaults to the destination's key.\n\n\
+     The pruning host needs the routine config too, to compare access key IDs \
+     and destinations. For live S3 prune, unset both AWS_ACCESS_KEY_ID and \
+     AWS_SECRET_ACCESS_KEY. Reclamation needs an unversioned bucket without \
+     Object Lock.\n\n\
+     A separate key helps only where the provider allows routine get, list and \
+     write without archival delete (for example, AWS IAM). Keep the delete key \
+     off the backup host. If every writer can delete, a second key adds no \
+     protection. A stolen S3 key cannot decrypt backup contents, but object \
+     counts and sizes are visible. Object Lock protects retained versions from deletion.";
+
 pub fn command() -> Command {
     let mut command = Command::new("prune")
         .about("Remove expired versions and reclaim their space (preview with --dry-run)")
@@ -71,7 +82,8 @@ pub fn command() -> Command {
             Arg::new("s3-admin-config")
                 .long("s3-admin-config")
                 .value_name("FILE")
-                .help("Private s3m config with a separate key for S3 prune")
+                .help("Optional private s3m config for S3 prune; defaults to the destination's key")
+                .long_help(S3_ADMIN_HELP)
                 .value_parser(value_parser!(PathBuf)),
         )
         .arg(

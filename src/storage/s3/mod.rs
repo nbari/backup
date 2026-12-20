@@ -244,9 +244,12 @@ impl S3Store {
         target: &S3Target,
         namespace: &Namespace,
         routine_config: &std::path::Path,
-        admin_config: &std::path::Path,
+        admin_config: Option<&std::path::Path>,
     ) -> anyhow::Result<Self> {
         let (routine, admin) = open::prune_clients(target, routine_config, admin_config)?;
+        let Some(admin) = admin else {
+            return Ok(Self::new(routine, target, namespace, Policy::default()));
+        };
         let place = |client: &S3| -> anyhow::Result<Place> {
             let url = client
                 .endpoint()
@@ -331,10 +334,12 @@ impl S3Store {
             op,
             destination: self.inner.label.clone(),
             object: object.to_string(),
-            kind: if self.admin && kind == Kind::AccessDenied {
-                Kind::AdminAccessDenied
-            } else {
-                kind
+            kind: match kind {
+                Kind::AccessDenied if self.admin => Kind::AdminAccessDenied,
+                Kind::NotAccepted(status, code) if self.admin => {
+                    Kind::AdminNotAccepted(status, code)
+                }
+                other => other,
             },
         }
     }

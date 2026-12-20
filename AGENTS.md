@@ -719,9 +719,19 @@ objects after it proves the retained closures.
 
 `prune` takes the writer lock before opening the catalog. It pins every
 configured destination, authenticates its marker and fences its tip. It uses
-the catalog key from the cache or derives it in memory. S3 requires a private
-`--s3-admin-config` with a different key at the same place and both AWS
-credential override variables unset, even if their value would be empty.
+the catalog key from the cache or derives it in memory. S3 uses each
+destination's ordinary s3m config unless given a private `--s3-admin-config`
+with a different access key ID at the same place for every S3 host; a bad
+override never falls back. The pruning host needs the usable routine config
+too, for comparison. Both AWS credential override variables must be
+unset, even if their value would be empty. A separate key adds protection
+only where grants can leave archival delete out of the routine key
+(AWS IAM, for example) and the delete-capable key stays off the backup
+host. Routine writes still require get and list. A separate key adds nothing
+where all writers can delete. A stolen S3 key cannot decrypt backup contents;
+metadata such as counts and sizes remains visible. Bucket Object Lock protects
+retained versions from deletion. Reclamation requires an unversioned bucket
+without Object Lock.
 Prune examines at most 64 candidate heads at or above the recorded floor
 and requires manual removal if all 64 are conclusively invalid and more
 candidates remain.

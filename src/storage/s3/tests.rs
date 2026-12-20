@@ -200,6 +200,27 @@ async fn a_pack_listing_filters_names_and_requires_every_page() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_get_404_with_an_unsupported_code_still_needs_absence_confirmation() -> Result<()> {
+    let (mock, store) = store().await?;
+    mock.hook(|request, _| {
+        (request.method == "GET" && !request.key.is_empty())
+            .then(|| Reply::error(404, "NotImplemented").into())
+    });
+    let err = store
+        .get_whole_into(&ObjectKey::Marker, 32, Vec::new())
+        .await
+        .unwrap_err();
+    assert!(err.is::<crate::storage::Absent>(), "{err:#}");
+    assert!(
+        mock.state()
+            .log
+            .iter()
+            .any(|line| line.contains("list-type"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_absence_is_one_that_a_listing_confirms() -> Result<()> {
     let (mock, store) = store().await?;
     let marker = ObjectKey::Marker;
@@ -1115,13 +1136,18 @@ async fn a_sweep_is_quiet_only_for_a_policy_denial() -> Result<()> {
             answer(aborts, status, code);
             let err = store.sweep_exclusive(Duration::ZERO).await.unwrap_err();
             assert_eq!(kind(&err), Some(failed), "{status} {code} aborts: {aborts}");
+            if matches!(failed, Kind::NotAccepted(..)) {
+                assert!(format!("{err:#}").contains("s3m's config.yml"), "{err:#}");
+            }
         }
     }
 
-    // A probe delete answered 404 NoSuchKey is done: both are counted.
-    leave(false);
-    answer(false, 404, "NoSuchKey");
-    assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
+    // A probe delete answered 404 is done unless the bucket is missing.
+    for code in ["NoSuchKey", "NotImplemented"] {
+        leave(false);
+        answer(false, 404, code);
+        assert_eq!(store.sweep_exclusive(Duration::ZERO).await?, 2);
+    }
     mock.hook(|_, _| None);
     Ok(())
 }

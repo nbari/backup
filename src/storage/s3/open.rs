@@ -98,6 +98,10 @@ pub fn config_file() -> PathBuf {
 /// # Errors
 /// Returns an [`OpenError`].
 pub fn client(target: &S3Target, config: &Path) -> Result<S3, OpenError> {
+    configured(target, config).map(|(client, _)| client)
+}
+
+fn configured(target: &S3Target, config: &Path) -> Result<(S3, Credentials), OpenError> {
     let host = target.host();
     let config_read = read_config(config)?;
     let entry = config_read
@@ -109,7 +113,7 @@ pub fn client(target: &S3Target, config: &Path) -> Result<S3, OpenError> {
     let region = entry
         .get_region()
         .map_err(|_| OpenError::NoEndpoint(host.to_owned()))?;
-    with(target, &credentials, &region)
+    Ok((with(target, &credentials, &region)?, credentials))
 }
 
 fn read_config(config: &Path) -> Result<Config, OpenError> {
@@ -121,20 +125,22 @@ fn read_config(config: &Path) -> Result<Config, OpenError> {
 pub(super) fn prune_clients(
     target: &S3Target,
     routine: &Path,
-    admin: &Path,
-) -> AnyResult<(S3, S3)> {
+    admin: Option<&Path>,
+) -> AnyResult<(S3, Option<S3>)> {
     let host = target.host();
-    let routine_file = read_config(routine)?;
+    let (client, routine_keys) = configured(target, routine).map_err(|err| match err {
+        OpenError::NoKeys(host) => anyhow!(
+            "host {host} has no access key or secret key: set both in s3m's routine config.yml"
+        ),
+        other => other.into(),
+    })?;
+    let Some(admin) = admin else {
+        return Ok((client, None));
+    };
     let admin_file = read_private_config(admin)?;
-    let routine_entry = routine_file
-        .get_host(host)
-        .map_err(|_| OpenError::NoHost(routine.to_path_buf(), host.to_owned()))?;
     let admin_entry = admin_file
         .get_host(host)
         .map_err(|_| anyhow!("host {host} is not in the S3 admin config"))?;
-    let routine_keys = routine_entry
-        .presign_credentials(host)
-        .map_err(|_| OpenError::NoKeys(host.to_owned()))?;
 
     // Credentials::new reads AWS overrides. Check the effective values until
     // s3m-core offers a constructor that takes explicit keys.
@@ -150,21 +156,10 @@ pub(super) fn prune_clients(
         admin_keys.aws_access_key_id() != routine_keys.aws_access_key_id(),
         "the S3 admin access key ID must differ from the routine access key ID"
     );
-    let no_endpoint = |_| OpenError::NoEndpoint(host.to_owned());
-    Ok((
-        with(
-            target,
-            &routine_keys,
-            &routine_entry.get_region().map_err(no_endpoint)?,
-        )?,
-        with(
-            target,
-            &admin_keys,
-            &admin_entry.get_region().map_err(|_| {
-                anyhow!("host {host} has neither an endpoint nor a region in the S3 admin config")
-            })?,
-        )?,
-    ))
+    let region = admin_entry.get_region().map_err(|_| {
+        anyhow!("host {host} has neither an endpoint nor a region in the S3 admin config")
+    })?;
+    Ok((client, Some(with(target, &admin_keys, &region)?)))
 }
 
 fn read_private_config(path: &Path) -> AnyResult<Config> {

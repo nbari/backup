@@ -2,7 +2,7 @@
 
 use super::{
     S3Store,
-    error::{Kind, Op},
+    error::{Kind, Op, S3Error},
     proof_xml::{Field, INVALID_LISTING, check_listing, check_xml},
     protection::{Lock, Period, Retention, RetentionMode},
 };
@@ -12,23 +12,85 @@ use s3m_core::s3::{
     actions::{DeleteObjects, GetObjectLockConfiguration, ListObjectVersions},
     responses::{DeleteObjectsResult, ErrorResponse, ListVersionsResult, ObjectLockConfiguration},
 };
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
+
+const BATCH: &str = "the delete batch";
+const UNACKNOWLEDGED: Kind = Kind::Protocol("deletion was not acknowledged");
+
+fn unsupported(code: &str) -> bool {
+    matches!(
+        code,
+        "NotImplemented" | "UnsupportedOperation" | "MethodNotAllowed"
+    )
+}
+
+// Only prune's proof and archival operations interpret these codes as a
+// provider limitation. Ordinary object reads still confirm a 404 by listing.
+fn prune_error(err: &s3m_core::s3::Error) -> Kind {
+    let kind = Kind::of_denial(err);
+    let s3m_core::s3::Error::Api(api) = err else {
+        return kind;
+    };
+    match (api.status, kind) {
+        (_, Kind::AccessDenied | Kind::NotAccepted(..)) => kind,
+        (405 | 501, _) => Kind::Unsupported,
+        (400 | 404, _) if err.code().is_some_and(unsupported) => Kind::Unsupported,
+        _ => kind,
+    }
+}
 
 impl S3Store {
     pub(super) async fn remove_batch(&self, keys: &[ObjectKey]) -> Result<()> {
-        let results = self.remove_batch_confirmed(keys).await?;
-        ensure!(
-            results.iter().all(|result| *result),
-            self.error(Op::Delete, "the delete batch", Kind::AccessDenied)
-        );
+        if let Some(kind) = self
+            .delete_outcomes(keys)
+            .await?
+            .into_iter()
+            .flatten()
+            .next()
+        {
+            return Err(self.delete_error(kind).into());
+        }
         Ok(())
     }
 
     pub(super) async fn remove_batch_confirmed(&self, keys: &[ObjectKey]) -> Result<Vec<bool>> {
+        Ok(self
+            .delete_outcomes(keys)
+            .await?
+            .into_iter()
+            .map(|reason| reason.is_none())
+            .collect())
+    }
+
+    pub(super) async fn remove_batch_reasons(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<String>>> {
+        Ok(self
+            .delete_outcomes(keys)
+            .await?
+            .into_iter()
+            .map(|reason| reason.map(|kind| self.delete_error(kind).kind.to_string()))
+            .collect())
+    }
+
+    fn delete_error(&self, kind: Kind) -> S3Error {
+        let kind = if !self.admin && kind == Kind::AccessDenied {
+            Kind::DestinationDeleteDenied
+        } else {
+            kind
+        };
+        self.error(Op::Delete, BATCH, kind)
+    }
+
+    async fn delete_outcomes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<Kind>>> {
         let mut names: Vec<_> = keys.iter().map(|key| self.name(key)).collect();
         names.sort_unstable();
         names.dedup();
-        let mut confirmed = vec![false; names.len()];
+        let mut confirmed = vec![Some(UNACKNOWLEDGED); names.len()];
         let mut offset = 0;
         // Small sparse pages keep each confirmation window around its own key.
         let width = if names.len() <= 4 {
@@ -59,8 +121,7 @@ impl S3Store {
             .collect()
     }
 
-    async fn remove_page(&self, names: &[String]) -> Result<Vec<bool>> {
-        let what = "the delete batch";
+    async fn remove_page(&self, names: &[String]) -> Result<Vec<Option<Kind>>> {
         let request = DeleteObjects::new(Vec::new(), false);
         let mut payload =
             String::from(r#"<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#);
@@ -72,30 +133,39 @@ impl S3Store {
         // A timed-out POST may have reached the provider. The caller fences
         // the marker and tip again before it can send another batch.
         let (result, versioned) = async {
-            let (_, xml) = self.xml_response(&request, Some(&payload), false).await?;
+            let (_, xml) = self
+                .xml_response(&request, Some(&payload), false)
+                .await
+                .map_err(|err| prune_error(&err))?;
             delete_result(&xml)
         }
         .await
-        .map_err(|kind| self.error(Op::Delete, what, kind))?;
-        let invalid = |why| self.error(Op::Delete, what, Kind::Protocol(why));
+        .map_err(|kind| self.delete_error(kind))?;
+        let invalid = |why| self.delete_error(Kind::Protocol(why));
         let first = names
             .first()
             .ok_or_else(|| invalid("an empty delete batch"))?;
         let last = names
             .last()
             .ok_or_else(|| invalid("an empty delete batch"))?;
-        let mut mentioned: BTreeSet<_> = BTreeSet::new();
         let mut acknowledged: BTreeSet<_> = BTreeSet::new();
+        let mut refused = BTreeMap::new();
         for entry in result.deleted {
             ensure!(
-                names.binary_search(&entry.key).is_ok() && mentioned.insert(entry.key.clone()),
+                names.binary_search(&entry.key).is_ok() && acknowledged.insert(entry.key),
                 invalid("an unexpected key in the delete result")
             );
-            acknowledged.insert(entry.key);
         }
         for entry in result.errors {
+            let kind = match entry.code.as_str() {
+                "AccessDenied" => Kind::AccessDenied,
+                code if unsupported(code) => Kind::Unsupported,
+                _ => Kind::Protocol("the provider reported a per-object deletion error"),
+            };
             ensure!(
-                names.binary_search(&entry.key).is_ok() && mentioned.insert(entry.key),
+                names.binary_search(&entry.key).is_ok()
+                    && !acknowledged.contains(&entry.key)
+                    && refused.insert(entry.key, kind).is_none(),
                 invalid("an unexpected key in the delete result")
             );
         }
@@ -106,7 +176,7 @@ impl S3Store {
         self.list_window(
             self.root().as_str(),
             self.inner.policy.page,
-            &what,
+            &BATCH,
             Some((start, last)),
             |entry| {
                 if acknowledged.contains(&entry.key) {
@@ -116,21 +186,24 @@ impl S3Store {
             },
         )
         .await?;
-        ensure!(
-            !versioned,
-            self.error(Op::Delete, what, Kind::VersionedDelete)
-        );
+        ensure!(!versioned, self.delete_error(Kind::VersionedDelete));
         Ok(names
             .iter()
-            .map(|name| acknowledged.contains(name))
+            .map(|name| {
+                (!acknowledged.contains(name))
+                    .then(|| refused.get(name).copied().unwrap_or(UNACKNOWLEDGED))
+            })
             .collect())
     }
 
     pub(crate) async fn require_object_lock_off(&self) -> Result<()> {
-        let what = "the bucket Object Lock configuration";
+        let what = "the bucket Object Lock configuration (GetObjectLockConfiguration)";
         let request = GetObjectLockConfiguration::new();
         self.retrying(Op::Get, &what, || async {
-            let (status, xml) = self.xml_response(&request, None, true).await?;
+            let (status, xml) = self
+                .xml_response(&request, None, true)
+                .await
+                .map_err(|err| prune_error(&err))?;
             object_lock_off(status, &xml)
         })
         .await?;
@@ -141,9 +214,13 @@ impl S3Store {
     pub(crate) async fn canary_has_versions(&self, key: &ObjectKey) -> Result<bool> {
         let name = self.name(key);
         let request = ListObjectVersions::new(&name);
+        let what = format!("versions of {key} (ListObjectVersions)");
         let page: ListVersionsResult = self
-            .retrying(Op::List, key, || async {
-                let (_, xml) = self.xml_response(&request, None, false).await?;
+            .retrying(Op::List, &what, || async {
+                let (_, xml) = self
+                    .xml_response(&request, None, false)
+                    .await
+                    .map_err(|err| prune_error(&err))?;
                 version_page(xml)
             })
             .await?;
@@ -194,7 +271,14 @@ fn delete_result(xml: &[u8]) -> Result<(DeleteObjectsResult, bool), Kind> {
 }
 
 fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> {
-    match object_lock(status, xml)? {
+    let lock = parse_lock(status, xml, |code| {
+        if unsupported(code) {
+            Kind::Unsupported
+        } else {
+            Kind::of_status(404, Some(code))
+        }
+    })?;
+    match lock {
         Lock::Off => Ok(()),
         Lock::On(_) => Err(Kind::Protocol(
             "Object Lock is enabled or its state is unknown",
@@ -208,6 +292,14 @@ fn object_lock_off(status: reqwest::StatusCode, xml: &[u8]) -> Result<(), Kind> 
 /// rule; on, with its default retention if it has one, when it says
 /// `Enabled`. Anything else is an error: its state is not known.
 pub(super) fn object_lock(status: reqwest::StatusCode, xml: &[u8]) -> Result<Lock, Kind> {
+    parse_lock(status, xml, |code| Kind::of_status(404, Some(code)))
+}
+
+fn parse_lock(
+    status: reqwest::StatusCode,
+    xml: &[u8],
+    not_found: fn(&str) -> Kind,
+) -> Result<Lock, Kind> {
     let invalid = Kind::Protocol("an invalid Object Lock configuration");
     if status == reqwest::StatusCode::NOT_FOUND {
         check_xml(xml, "Error", &[], |parent, name| {
@@ -221,7 +313,7 @@ pub(super) fn object_lock(status: reqwest::StatusCode, xml: &[u8]) -> Result<Loc
         return if error.code == "ObjectLockConfigurationNotFoundError" {
             Ok(Lock::Off)
         } else {
-            Err(Kind::of_status(status.as_u16(), Some(&error.code)))
+            Err(not_found(&error.code))
         };
     }
     check_xml(
@@ -314,6 +406,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_prune_reports_an_unsupported_lock_api_on_404() {
+        let xml = b"<Error><Code>NotImplemented</Code></Error>";
+        let status = reqwest::StatusCode::NOT_FOUND;
+        assert_eq!(object_lock(status, xml), Err(Kind::NotFound));
+        assert_eq!(object_lock_off(status, xml), Err(Kind::Unsupported));
     }
 
     #[test]

@@ -545,10 +545,12 @@ Even then, a holder of the routine key can add new names, take the names
 of future heads (which blocks the backup's next publications) and fill the
 bucket.
 
-**The key for prune** has the routine grants plus `s3:DeleteObject` and
-`s3:ListBucketVersions` (see [Deletion access](#deletion-access)). Keep it
-off the backup host, in the private file you give to
-`--s3-admin-config` only when you prune. **Prune does not run on a
+**An optional key for prune** is useful with AWS IAM or another policy that
+allows routine writes without archival deletes. Keep that delete-capable key
+off the backup host and supply it with `--s3-admin-config` when pruning a
+supported, unversioned bucket without Object Lock (see [Deletion access](#deletion-access)).
+If a provider's write keys can all delete, a second key adds no protection.
+**Prune does not run on a
 protected bucket yet**: it refuses any bucket with Object Lock before it
 changes anything, so prune reclaims nothing there. Noncurrent versions and
 delete markers are removed automatically by nothing but the lifecycle rules
@@ -985,49 +987,72 @@ list and abort multipart uploads. They need no delete at all: deleting
 their own probes under the backup's `.tmp/` prefix is optional, and a
 probe delete refused by an access denial of the key is no error (an
 authentication failure or a missing bucket still is; see
-[A protected S3 bucket](#a-protected-s3-bucket) for the exact policy). Keep
-deletion of packs and catalogs out of the routine grant. The admin credential needs those routine grants plus archival deletes
-(including under `packs/` for the canary), version listing
-(`ListObjectVersions`) and the bucket Object Lock configuration check
-(`GetObjectLockConfiguration`).
+[A protected S3 bucket](#a-protected-s3-bucket) for the exact policy).
+Prune uses each destination's ordinary s3m config by default. The selected
+key needs the routine grants plus archival deletes (`DeleteObjects`, IAM
+`s3:DeleteObject`, including under `packs/` for the canary), version listing
+(`ListObjectVersions`, IAM `s3:ListBucketVersions`) and the bucket Object
+Lock configuration check (`GetObjectLockConfiguration`, IAM
+`s3:GetBucketObjectLockConfiguration`). An unsupported S3 operation prevents the
+proof; a different key does not make the provider implement it.
 
-`FILE` is a separate s3m configuration file. It must be a private regular
-file (for example mode `0600`) with an entry for each configured S3 host,
-pointing to the same place as the routine configuration and using a
-different access key ID. Keep the routine keys in the ordinary s3m config
-and invoke prune with both AWS overrides unset:
+**One config.** For a supported unversioned, unlocked bucket, put a key with
+the required grants in the ordinary s3m config. For example, for the
+destination `s3://store/backups`:
 
-```sh
-env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY backup prune NAME --s3-admin-config FILE
+```yaml
+# ~/.config/s3m/config.yml (or $S3M_HOME/config.yml)
+hosts:
+  store:
+    endpoint: https://s3.example.net
+    access_key: KEY-ID
+    secret_key: secret
 ```
 
-The overrides can replace keys from the config files. Prune refuses either
-variable even if it is set to an empty value. Use a trusted host with access
-to the catalog, its lock and its configuration directory. The admin key is
-exposed to that host for the length of the command.
+```sh
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY \
+    backup prune mybackup --keep-last 30
+```
 
-For example, a backup with the destination `s3://rustfs/backups`, whose
-routine key is in s3m's `config.yml` on the backup host:
+Live S3 prune refuses either AWS credential override even if set to an
+empty value, with or without a separate config.
+
+**Two configs (AWS IAM, for example).** If the provider can grant writes
+without archival deletes, keep the delete-capable key off the backup host.
+A “write-only” routine key here means no archival delete; it still needs
+get and list permissions. With a provider whose only choices
+are read-only and read/write, a second key adds no protection: a stolen
+write key can delete directly. A stolen S3 key can read encrypted backup
+data but cannot decrypt it without a recovery phrase. Metadata such as
+object sizes, counts and publication times remains visible. Bucket Object Lock,
+not the number of keys, protects retained versions from deletion; use
+COMPLIANCE for retention that a key cannot bypass.
+
+For an AWS destination such as `s3://aws/backups`, keep the routine key in
+s3m's `config.yml` on the backup host:
 
 ```yaml
 # ~/.config/s3m/config.yml (or $S3M_HOME/config.yml): the routine key
 hosts:
-  rustfs:
-    endpoint: https://s3.example.net
+  aws:
+    region: us-east-1
     access_key: ROUTINE-KEY-ID
     secret_key: routine-secret
 ```
 
-The admin file has an entry under the same host name (`rustfs`, the host of
-the target) that leads to the same place (the same `endpoint`, or `region`
-for AWS), with the other key, whose access key ID differs from the routine
-one; neither of its keys may be empty:
+The trusted pruning host needs access to the catalog, its lock and configuration
+directory **and** its own copy of the routine s3m `config.yml` with usable
+keys for every S3 host. Prune compares that file's endpoints and access key
+IDs with those in `--s3-admin-config FILE`. The private regular file must
+have an entry for every configured S3 host, at the same place as the
+routine configuration, with a different access key ID and a nonempty
+secret. A bad override never falls back to the routine key:
 
 ```yaml
 # prune-admin.yml: the admin key, brought for the prune only
 hosts:
-  rustfs:
-    endpoint: https://s3.example.net
+  aws:
+    region: us-east-1
     access_key: ADMIN-KEY-ID
     secret_key: admin-secret
 ```
