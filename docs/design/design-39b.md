@@ -798,13 +798,23 @@ GOVERNANCE (COMPLIANCE in examples, unset inherits), both IAM profiles with
    of a prune, and a version under retention waits until it expires. One
    key is enough (the destination's own, #57); a separate one stays
    optional, as for every prune.
-2. **Short canary (blocks Part 2):** may it write a 60-second COMPLIANCE
-   canary in a default-locked bucket? Recommend yes, limited to the canary
-   name. If no, protected prune stays off there.
-3. **Old incident history (blocks Part 2):** should prune ever clear
-   ambiguous history (markers, extra versions)? Recommend no; leave it for
-   manual review.
-4. **Receipt validity (blocks Part 2):** 48 hours per canary receipt, enough
-   for one full late-create wait and a retry? Recommend yes, or give hours.
-5. **Abandon command (blocks Part 2):** add `prune --abandon-delete` as the
-   only way out of a permanently ineligible delete row? Recommend yes.
+2. **Short canary: decided 2026-12-20, yes.** Prune may write a 60-second
+   COMPLIANCE canary in a default-locked bucket, limited to the canary name.
+3. **Old incident history: decided 2026-12-20, no.** Prune never clears
+   ambiguous history (markers, extra versions it did not make); it reports
+   them for manual review.
+4. **Receipt validity: decided 2026-12-20, 48 hours** per canary receipt.
+5. **Abandon command: decided 2026-12-20, yes.** `prune --abandon-delete` is
+   the only way out of a permanently ineligible delete row.
+6. **Cloudflare R2 (#58): decided 2026-12-20, automatic.** R2 has no S3
+   versioning (a delete is final) and cannot answer the Object Lock and
+   versioning reads; its bucket locks are rules the S3 API enforces but
+   does not expose. Prune recognises R2 by its documented account endpoint
+   (`https://<account-id>.r2.cloudflarestorage.com`, not the s3m alias),
+   classifies it before any no-work return, canary or writable open, takes
+   only the exact observed denials as R2's capability answers, skips the
+   version checks by contract (never on error), and keeps the whole canary
+   proof. A delete refused by a bucket lock (409 `ObjectLockedByBucketPolicy`,
+   or that code per key in a 200 `DeleteObjects`) stops the prune, names the
+   destination and key, and keeps every intent; kept versions are never
+   touched. No flag and no second token. Notes: backup-design/design-58.md.
