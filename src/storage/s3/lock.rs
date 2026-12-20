@@ -46,7 +46,7 @@ pub(super) enum Found {
 /// without a setting; with one, a bucket with Object Lock on, and where it has
 /// a default in days, the same mode and no fewer days. A default in years is
 /// not approximated.
-fn agreed(found: Found, wanted: Option<Retention>) -> Result<Option<Retention>> {
+pub(super) fn agreed(found: Found, wanted: Option<Retention>) -> Result<Option<Retention>> {
     let Some(wanted) = wanted else {
         return Ok(None);
     };

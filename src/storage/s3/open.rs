@@ -126,7 +126,7 @@ pub(super) fn prune_clients(
     target: &S3Target,
     routine: &Path,
     admin: Option<&Path>,
-) -> AnyResult<(S3, Option<S3>)> {
+) -> AnyResult<(S3, Option<S3>, [u8; 32])> {
     let host = target.host();
     let (client, routine_keys) = configured(target, routine).map_err(|err| match err {
         OpenError::NoKeys(host) => anyhow!(
@@ -134,8 +134,10 @@ pub(super) fn prune_clients(
         ),
         other => other.into(),
     })?;
+    // Identify the signer of a prune receipt without persisting the key ID.
+    let signer = |keys: &Credentials| *blake3::hash(keys.aws_access_key_id().as_bytes()).as_bytes();
     let Some(admin) = admin else {
-        return Ok((client, None));
+        return Ok((client, None, signer(&routine_keys)));
     };
     let admin_file = read_private_config(admin)?;
     let admin_entry = admin_file
@@ -159,7 +161,11 @@ pub(super) fn prune_clients(
     let region = admin_entry.get_region().map_err(|_| {
         anyhow!("host {host} has neither an endpoint nor a region in the S3 admin config")
     })?;
-    Ok((client, Some(with(target, &admin_keys, &region)?)))
+    Ok((
+        client,
+        Some(with(target, &admin_keys, &region)?),
+        signer(&admin_keys),
+    ))
 }
 
 fn read_private_config(path: &Path) -> AnyResult<Config> {

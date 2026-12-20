@@ -15,7 +15,7 @@ use s3m_core::s3::{
 };
 
 #[derive(Debug, Eq, PartialEq)]
-enum DeleteMode {
+pub(super) enum DeleteMode {
     KeyOnly,
     Versioned,
 }
@@ -24,7 +24,7 @@ enum DeleteMode {
 mod tests;
 
 impl S3Store {
-    async fn versioning(&self) -> Result<VersioningConfiguration, S3Error> {
+    pub(super) async fn versioning(&self) -> Result<VersioningConfiguration, S3Error> {
         let request = GetBucketVersioning::new();
         // The client uses strict status. This action also checks the entire
         // XML document, including unknown, empty and repeated fields.
@@ -87,7 +87,10 @@ impl S3Store {
     }
 }
 
-fn delete_mode(config: VersioningConfiguration, locked: bool) -> Result<DeleteMode, Kind> {
+pub(super) fn delete_mode(
+    config: VersioningConfiguration,
+    locked: bool,
+) -> Result<DeleteMode, Kind> {
     match (config.status, config.mfa_delete) {
         (None, Some(_)) => Err(Kind::Protocol("MFA Delete without a versioning status")),
         (None, None) if locked => Err(Kind::Protocol(

@@ -29,6 +29,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod qualified;
+
 pub(super) struct Admitted {
     pub(super) catalog: SqliteCatalog,
     pub(super) key: Arc<CatalogKey>,

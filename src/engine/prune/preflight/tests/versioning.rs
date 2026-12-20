@@ -131,6 +131,9 @@ async fn live_refusals_leave_even_the_first_disk_and_catalog_untouched() -> Resu
                 message.contains(&fx.target) && message.contains(reason),
                 "{message}"
             );
+            // Even a pass that only checks for versioned receipts opens
+            // private staging first. Neither live entry may start one.
+            assert!(!fx.staging().try_exists()?, "{message}");
             assert_eq!(traffic.writes.load(Ordering::Relaxed), 0, "{message}");
             assert_eq!(tmp.metadata()?.modified()?, changed, "{message}");
             assert!(catalog_files(&fx.config)? == before, "{message}");

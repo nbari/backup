@@ -1,0 +1,273 @@
+//! The versioned leg of preflight, under the caller's writer lock. Not
+//! wired into live prune until the head gate and dispatch land together.
+
+use super::{Admitted, Destination, Store, destination, private_staging};
+use crate::storage::{retention::Clock, s3::canary::Sample};
+use anyhow::{Context, Result, bail, ensure};
+use journal::{Journal, Phase, Record};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+mod create;
+mod journal;
+#[cfg(test)]
+mod tests;
+
+// Compile the private entry point in ordinary library builds without
+// exposing a way around the refusal in check_prune_bucket.
+const _: () = {
+    let _ = prove;
+};
+
+#[cfg(test)]
+tokio::task_local! {
+    static STOP: Box<dyn Fn(&Phase) -> Result<()> + Send + Sync>;
+}
+
+struct Site<'a> {
+    admitted: &'a Admitted,
+    dest: &'a Destination,
+    store: &'a Store,
+}
+
+struct Attempt<'a> {
+    site: Site<'a>,
+    journal: Journal<'a>,
+    row: Record,
+    sample: Sample,
+    clock: &'a Clock,
+}
+
+impl Attempt<'_> {
+    fn save(&mut self, phase: Phase) -> Result<()> {
+        self.row.phase = phase;
+        self.journal.save(&self.row, false)
+    }
+
+    async fn fence(&self) -> Result<()> {
+        let site = &self.site;
+        destination::pin_for_prune(
+            &site.admitted.catalog,
+            site.dest,
+            site.store,
+            &site.admitted.key,
+        )
+        .await?;
+        let checked = self
+            .sample
+            .store
+            .versioned_sample(site.dest.retention, &self.row.bytes)
+            .await?;
+        ensure!(
+            checked.is_some_and(|s| s.binding == self.row.binding),
+            "canary binding changed"
+        );
+        Ok(())
+    }
+
+    async fn advance(&mut self) -> Result<Outcome> {
+        self.fence().await?;
+        if let Some(until) = self.create().await? {
+            return Ok(Outcome::Wait(until));
+        }
+        let Phase::Bound { id, dispatched, .. } = self.row.phase.clone() else {
+            ensure!(self.row.valid((self.clock)()), "canary receipt expired");
+            return Ok(Outcome::Proved);
+        };
+        if let Some(current) = self.sample.inventory().await? {
+            ensure!(current == id, "bound canary version changed");
+            self.sample.check_locks(&id, &self.row.dates).await?;
+            self.fence().await?;
+            ensure!(
+                self.sample.inventory().await?.as_ref() == Some(&id),
+                "canary changed after lock reads"
+            );
+            if let Some(&latest) = self.row.dates.iter().max() {
+                let until = UNIX_EPOCH
+                    .checked_add(Duration::from_secs(u64::try_from(latest)?))
+                    .context("invalid canary wait")?;
+                if (self.clock)() < until {
+                    self.save(Phase::Bound {
+                        id,
+                        wait: Some(until),
+                        dispatched,
+                    })?;
+                    return Ok(Outcome::Wait(until));
+                }
+            }
+            self.save(Phase::Bound {
+                id: id.clone(),
+                wait: None,
+                dispatched: true,
+            })?;
+            self.sample.delete(&id).await?;
+        } else {
+            ensure!(dispatched, "bound canary disappeared before dispatch");
+        }
+        self.fence().await?;
+        ensure!(
+            self.sample.inventory().await?.is_none(),
+            "canary remains after dispatch"
+        );
+        self.fence().await?;
+        self.save(Phase::Receipt {
+            id,
+            at: (self.clock)(),
+        })?;
+        Ok(Outcome::Proved)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Outcome {
+    Wait(SystemTime),
+    Proved,
+}
+
+type Report = Vec<(String, Result<Outcome>)>;
+
+impl<'a> Site<'a> {
+    async fn prepare(
+        self,
+        journal: Journal<'a>,
+        cohort: [u8; 32],
+        clock: &'a Clock,
+    ) -> Result<Option<Attempt<'a>>> {
+        let Store::S3(s3) = self.store else {
+            return Ok(None);
+        };
+        let marker = self.dest.ident.context("missing marker")?;
+        let setting = self.dest.retention;
+        let bytes = rand::random();
+        let checked = s3
+            .versioned_sample(setting, &bytes)
+            .await
+            .with_context(|| match journal.read() {
+                Ok(Some(record)) => record.report(),
+                _ => "Cannot check the versioned canary binding".to_owned(),
+            })?;
+        let Some(mut sample) = checked else {
+            if super::read_journal(&journal.path, true).is_err()
+                && let Some(old) = journal.read()?
+            {
+                bail!("Incompatible mode: {}", old.manual(&journal.path));
+            }
+            return Ok(None);
+        };
+        journal.legacy(&sample)?;
+        let existing = journal.read()?;
+        let new = existing.is_none();
+        let row = match existing {
+            Some(mut old)
+                if !matches!(old.phase, Phase::Receipt { .. })
+                    || (old.valid(clock())
+                        && old.cohort == cohort
+                        && old.binding == sample.binding) =>
+            {
+                ensure!(
+                    old.binding == sample.binding,
+                    "Incompatible binding: {}",
+                    old.manual(&journal.path)
+                );
+                sample = sample.for_bytes(&old.bytes);
+                ensure!(
+                    sample.name() == old.name,
+                    "Incompatible canary: {}",
+                    old.manual(&journal.path)
+                );
+                // Only a completed proof depends on the other destinations.
+                if old.cohort != cohort {
+                    old.cohort = cohort;
+                    journal.save(&old, false)?;
+                }
+                old
+            }
+            _ => {
+                let row = Record {
+                    marker,
+                    cohort,
+                    binding: sample.binding.clone(),
+                    bytes,
+                    name: sample.name(),
+                    created: None,
+                    dates: Vec::new(),
+                    late: None,
+                    phase: Phase::Intended,
+                };
+                journal.save(&row, new)?;
+                row
+            }
+        };
+        Ok(Some(Attempt {
+            site: self,
+            journal,
+            row,
+            sample,
+            clock,
+        }))
+    }
+}
+
+/// Visit every versioned destination once, even after a wait or refusal.
+/// This is only the versioned proof; disk and key-only proofs are separate.
+pub(super) async fn prove(admitted: &Admitted, staging: &Path, clock: &Clock) -> Result<Report> {
+    let dir = private_staging(staging)?;
+    journal::remove_temporaries(&dir)?;
+    let mut markers = admitted
+        .entries
+        .iter()
+        .map(|(dest, ..)| dest.ident.context("missing prune marker"))
+        .collect::<Result<Vec<_>>>()?;
+    markers.sort_unstable();
+    ensure!(
+        markers.windows(2).all(|pair| pair.first() != pair.last()),
+        "duplicate prune marker"
+    );
+    let cohort = *blake3::hash(markers.as_flattened()).as_bytes();
+    journal::check_abandoned(staging, &dir, &markers)?;
+    let mut report = Vec::new();
+    let mut receipts = Vec::new();
+    for (dest, label, store, _) in &admitted.entries {
+        let marker = dest.ident.context("missing marker")?;
+        let path = staging.join(hex::encode(marker));
+        let journal = Journal { path, dir: &dir };
+        let result = async {
+            let site = Site {
+                admitted,
+                dest,
+                store,
+            };
+            let Some(mut attempt) = site.prepare(journal, cohort, clock).await? else {
+                return Ok(None);
+            };
+            let result = attempt
+                .advance()
+                .await
+                .with_context(|| attempt.row.report())?;
+            if result == Outcome::Proved {
+                receipts.push((report.len(), attempt));
+            }
+            Ok(Some(result))
+        }
+        .await;
+        if let Some(result) = result.transpose() {
+            report.push((label.clone(), result));
+        }
+    }
+    for (index, attempt) in &receipts {
+        if let Err(error) = attempt.fence().await {
+            report.get_mut(*index).context("missing receipt")?.1 = Err(error);
+        }
+    }
+    let now = clock();
+    for (_, attempt) in receipts {
+        ensure!(
+            attempt.row.valid(now),
+            "canary receipt expired during preflight at {}",
+            attempt.sample.store.label()
+        );
+    }
+    Ok(report)
+}

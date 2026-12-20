@@ -9,6 +9,7 @@
 //! [`S3Error`], which shows nothing of an answer.
 
 mod body;
+pub(crate) mod canary;
 mod delete;
 pub mod error;
 mod list;
@@ -135,6 +136,7 @@ pub struct S3Store {
     restoring: bool,
     admin: bool,
     prune: r2::Mode,
+    prune_signer: Option<[u8; 32]>,
     /// Whether every create carries a SHA-256 checksum: the bucket has
     /// Object Lock on (`with_write_settings`).
     checksummed: bool,
@@ -270,7 +272,7 @@ impl S3Store {
         routine_config: &std::path::Path,
         admin_config: Option<&std::path::Path>,
     ) -> anyhow::Result<Self> {
-        let (routine, admin) = open::prune_clients(target, routine_config, admin_config)?;
+        let (routine, admin, signer) = open::prune_clients(target, routine_config, admin_config)?;
         let endpoint = |client: &S3| {
             client
                 .endpoint()
@@ -292,6 +294,7 @@ impl S3Store {
             Policy::default(),
         );
         store.admin = override_key;
+        store.prune_signer = Some(signer);
         store.prune = r2::Mode::at(&url);
         Ok(store)
     }
@@ -321,6 +324,7 @@ impl S3Store {
             restoring: false,
             admin: false,
             prune: r2::Mode::Strict,
+            prune_signer: None,
             checksummed: false,
             retention: None,
             clock: Arc::new(SystemTime::now),

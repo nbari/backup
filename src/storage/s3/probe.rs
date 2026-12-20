@@ -254,7 +254,7 @@ impl S3Store {
     }
 }
 
-fn create_may_arrive(err: &Error) -> bool {
+pub(super) fn create_may_arrive(err: &Error) -> bool {
     // A gateway can lose the answer after forwarding the request. Check
     // the HTTP status even when the body gives a more specific error code.
     let kind = Kind::of(err);

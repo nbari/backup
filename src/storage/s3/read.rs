@@ -772,7 +772,7 @@ fn meta(headers: &BTreeMap<String, String>) -> Result<ObjectMeta, &'static str> 
 
 /// An answer whose body is the object as it is stored, not encoded: every
 /// coding it names, in every `Content-Encoding`, is `identity`.
-fn identity(response: &Response) -> Result<(), Kind> {
+pub(super) fn identity(response: &Response) -> Result<(), Kind> {
     let plain = response
         .headers()
         .get_all(header::CONTENT_ENCODING)
@@ -810,7 +810,7 @@ fn number(text: &str) -> Option<u64> {
 }
 
 /// The body of `response`, which is `len` bytes long.
-async fn collect(response: &mut Response, len: u64) -> Result<Vec<u8>, Kind> {
+pub(super) async fn collect(response: &mut Response, len: u64) -> Result<Vec<u8>, Kind> {
     let len = usize::try_from(len).map_err(|_| Kind::Protocol("an answer too long to hold"))?;
     let mut bytes = Vec::new();
     bytes

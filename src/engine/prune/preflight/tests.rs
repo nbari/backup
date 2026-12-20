@@ -31,6 +31,75 @@ mod credentials;
 mod r2;
 mod versioning;
 
+// Copy only each authenticated marker to a private loopback bucket. Tests
+// can now change bucket-wide policy without affecting other fixtures.
+pub(super) fn versioned_sites(mocks: &[&Mock]) -> Result<(TempRoot, PathBuf, Admitted)> {
+    let hosts = if mocks.len() == 1 {
+        &["mock"][..]
+    } else {
+        &["mock", "locked"][..]
+    };
+    let fx = Fixture::with_hosts(hosts)?;
+    let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
+    let catalog = fx.catalog()?;
+    let public = catalog.public_key()?;
+    let key = wkey::load_keys(&fx.config, "t", &public)?
+        .context("missing key")?
+        .catalog_key;
+    let mut entries = Vec::new();
+    let mut servers = mocks.iter();
+    for dest in catalog.destinations()? {
+        let store = if dest.kind == DestinationKind::S3 {
+            let mock = servers.next().context("missing private bucket")?;
+            let target = S3Target::parse(&dest.target)?;
+            let config = config(&fx.config, &format!("key-{}", dest.id), &mock.endpoint())?;
+            let config = if target.host() == "mock" {
+                config
+            } else {
+                fs::write(
+                    &config,
+                    fs::read_to_string(&config)?.replace("  mock:", "  locked:"),
+                )?;
+                config
+            };
+            let s3 = S3Store::for_prune(&target, &fx.namespace, &config, None)?;
+            let marker = s3.name(&ObjectKey::Marker);
+            let original = if target.host() == "mock" {
+                &shared().0
+            } else {
+                crate::storage::s3::mock::locked()
+            };
+            let bytes = original
+                .state()
+                .objects
+                .get(&marker)
+                .context("missing marker")?
+                .clone();
+            mock.state().objects.insert(marker, bytes);
+            Store::S3(s3)
+        } else {
+            open_store(&dest, &fx.namespace, None)?
+        };
+        entries.push((
+            dest.clone(),
+            dest.label(),
+            store.holding(lock.clone()),
+            None,
+        ));
+    }
+    let staging = fx.staging();
+    Ok((
+        fx.root,
+        staging,
+        Admitted {
+            catalog,
+            key: Arc::new(key),
+            public,
+            entries,
+        },
+    ))
+}
+
 fn config(dir: &Path, key: &str, endpoint: &str) -> Result<PathBuf> {
     let path = dir.join(format!("{key}.yml"));
     let mut file = fs::OpenOptions::new()

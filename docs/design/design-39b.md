@@ -412,7 +412,12 @@ name, expected bytes and any upload IDs needed for reconciliation:
 
 If the bucket has a default, use a short *explicit* COMPLIANCE retention
 for that canary only (60 seconds from the checked clock), so it does not
-inherit a days-long default. Apply the exception to every create-capable
+inherit a days-long default. The date comes from the local clock, which
+must be synchronized: a fast clock lengthens the canary's lock by its
+error (bounded by the request signature's skew limit of about 15 minutes),
+and a clock more than 60 seconds slow gives a past date that the provider
+refuses. No server time is compared, because the answer before the create
+(a listing, a versioned read or an abort) does not reliably carry one. Apply the exception to every create-capable
 path at that name, including multipart initiation for the completion
 challenge, and use Part 1 checksums. Restrict the grant to the namespace's
 canary suffix. Verify actual mode and expiry against the recorded request;
@@ -447,6 +452,30 @@ The administrator inspects versions and uploads off-host, waits out any
 lock, cleans only verified canary versions and uploads, then explicitly
 retires the local journal under the writer lock after confirming absence.
 The `.tmp/` lifecycle policy does not clean completed `packs/` canaries.
+
+**Step 2 choices (still disabled).** The versioned proof is private library
+code, with no call from live prune. It uses the same private staging directory
+and marker filename as the older proof, with a distinct checksummed record.
+The random 16 bytes identify the attempt and determine its `.canary` name.
+Each record carries the digest of the sorted set of all destination markers;
+the file format implies enabled versioning. A completed record with a changed
+binding or destination set needs a new proof. For an unfinished attempt,
+sync a changed set and resume the same attempt if its own binding is
+unchanged. A changed binding or an abandoned attempt blocks the proof
+and requires manual review. No command retires that journal yet.
+No archive journal or catalog format change is needed.
+
+Treat a stopped send as ambiguous from first recovery. Finding the exact
+bytes resolves the sole unanswered initial PUT and ends its late window.
+If absent, wait the full window before retrying the create. Neither outcome
+skips either challenge or the wait to the latest recorded lock date.
+An unanswered challenge still requires both a retry and the full window.
+Only a conditional 412 proves a refusal; a 409 stops the pass without a
+late-arrival wait and the challenge must be made again. A lost delete
+answer leaves dispatch recorded for the next pass. Before dispatch,
+absence is a blocker, not a receipt. Clock rollback before the receipt's
+timestamp invalidates it. The canary accepts the unset retention and legal
+hold replies recorded on AWS on 2026-12-20, under the rule below.
 
 For archive requests the key prune uses (the destination's own by
 default, or the optional `--s3-admin-config` key, #57) needs
@@ -544,14 +573,16 @@ one `Retention` with a recognized mode and a fixed UTC instant, or one
 fields, event-based retention included. The only answer taken as unset,
 for either read, is HTTP 404 with a well-formed S3 `Error` whose single
 `Code` is `NoSuchObjectLockConfiguration`, for the metadata asked, on a
-version freshly proved current with the same ID after the reads. Confirm
-that status and body for each read on AWS before enabling it; if AWS
-answers otherwise, keep that case refused until the observed shape has a
-reviewed fixture. Keep these apart, as errors: the bucket-level
+version freshly proved current with the same ID after the reads. The only
+other children allowed are `Message`, `RequestId` and `HostId`, each at
+most once. AWS returned the same body for both reads, by version and
+current. Keep these apart, as errors: the bucket-level
 `ObjectLockConfigurationNotFoundError`, `NoSuchKey`, `NoSuchVersion`,
 `InvalidRequest`, a denial, a malformed reply, an empty 200 and a bare
-404. Do not extend the exception to another provider without
-qualification. A future retain-until is a timed wait; `ON` is an operator
+404. The exception is qualified at AWS and accepted from any provider that
+gives exactly this shape: a misread can only ever lead to a delete that the
+provider still enforces, and where the canary must carry its COMPLIANCE date
+an unset retention refuses the proof whatever the provider says. A future retain-until is a timed wait; `ON` is an operator
 blocker even when retention is absent or expired. Never infer a date from
 age, the current default, local policy or a bare `AccessDenied`. The
 delete itself is still subject to the provider's enforcement.
