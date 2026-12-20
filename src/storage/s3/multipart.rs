@@ -20,10 +20,7 @@ use anyhow::{Result, bail};
 use futures::{StreamExt, stream::FuturesUnordered};
 use s3m_core::s3::{
     RequestOptions,
-    actions::{
-        AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, Part,
-        UploadPartReader,
-    },
+    actions::{AbortMultipartUpload, CompleteMultipartUpload, Part, UploadPartReader},
 };
 use std::collections::BTreeMap;
 
@@ -85,7 +82,7 @@ impl S3Store {
         key: &(dyn std::fmt::Display + Sync),
         name: &str,
     ) -> Result<String> {
-        let request = CreateMultipartUpload::new(name, None, None, None, None);
+        let request = self.initiation(name);
         let started = self
             .retrying(Op::Upload, key, || async {
                 Ok(request.request(self.s3()).await?)
@@ -131,17 +128,10 @@ impl S3Store {
             let range = index * size..((index + 1) * size).min(len);
             async move {
                 let number = u16::try_from(index + 1)?;
-                let etag = self
+                let part = self
                     .send_part(key, name, upload, blob, number, range, sha256)
                     .await?;
-                Ok::<_, anyhow::Error>((
-                    number,
-                    Part {
-                        etag,
-                        number,
-                        checksum: None,
-                    },
-                ))
+                Ok::<_, anyhow::Error>((number, part))
             }
         };
         let mut under_way = FuturesUnordered::new();
@@ -179,23 +169,29 @@ impl S3Store {
         number: u16,
         range: std::ops::Range<u64>,
         sha256: Option<[u8; 32]>,
-    ) -> Result<String> {
+    ) -> Result<Part> {
         let _permit = self.inner.parts.acquire().await?;
         let sha256 = match sha256 {
             Some(sha256) => sha256,
             None => body::sha256(blob, range.clone()).await?,
         };
         let len = range.end - range.start;
-        Ok(self
+        let etag = self
             .retrying(Op::Upload, key, || async {
                 let reader = body::PartReader::new(blob, range.clone());
-                Ok(
-                    UploadPartReader::new(name, upload, number, reader, len, sha256)
-                        .request(self.s3(), &RequestOptions::new())
-                        .await?,
-                )
+                Ok(self
+                    .checksummed_part(UploadPartReader::new(
+                        name, upload, number, reader, len, sha256,
+                    ))
+                    .request(self.s3(), &RequestOptions::new())
+                    .await?)
             })
-            .await?)
+            .await?;
+        Ok(Part {
+            etag,
+            number,
+            checksum: self.part_checksum(&sha256),
+        })
     }
 
     /// Complete `upload`, counting each try in `completing`, the budget that

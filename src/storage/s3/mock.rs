@@ -96,6 +96,36 @@ type Hook = Box<dyn FnMut(&Request, &mut State) -> Option<Answer> + Send>;
 pub struct Upload {
     pub key: String,
     pub parts: BTreeMap<u16, Vec<u8>>,
+    /// Whether it was created for SHA-256 (`x-amz-checksum-algorithm`).
+    pub sha256: bool,
+    /// The SHA-256 each part was sent with, in base64.
+    pub checksums: BTreeMap<u16, String>,
+}
+
+/// The SHA-256 of `body` in base64, as `x-amz-checksum-sha256` carries it.
+fn sha256_of(body: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(body))
+}
+
+/// What a bucket with Object Lock requires of a write, as AWS does: the
+/// SHA-256 checksum and its algorithm named, which the body has to match. An
+/// upload in parts is created for SHA-256, sends the checksum of each part,
+/// and names each one again at the completion. The refusal, if there is one.
+fn checksum_refused(request: &Request) -> Option<Reply> {
+    let Some(sent) = request.headers.get("x-amz-checksum-sha256") else {
+        return Some(Reply::error(400, "InvalidRequest"));
+    };
+    if request
+        .headers
+        .get("x-amz-sdk-checksum-algorithm")
+        .map(String::as_str)
+        != Some("SHA256")
+    {
+        return Some(Reply::error(400, "InvalidRequest"));
+    }
+    (*sent != sha256_of(&request.body)).then(|| Reply::error(400, "BadDigest"))
 }
 
 /// What the bucket holds, and what it was asked.
@@ -108,6 +138,10 @@ pub struct State {
     pub log: Vec<String>,
     /// The late answers that are not sent yet.
     pub late: usize,
+    /// The answer to `GetObjectLockConfiguration`: the XML of a bucket with
+    /// Object Lock, which then requires a checksum of every write; none
+    /// answers that the bucket has no configuration.
+    pub lock: Option<String>,
 }
 
 /// The bucket that every test can reach as the host `mock` of s3m's config
@@ -120,6 +154,7 @@ pub struct State {
 pub fn shared() -> &'static (Mock, std::path::PathBuf) {
     static SHARED: std::sync::OnceLock<(Mock, std::path::PathBuf)> = std::sync::OnceLock::new();
     SHARED.get_or_init(|| {
+        let _ = locked();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -140,14 +175,46 @@ pub fn shared() -> &'static (Mock, std::path::PathBuf) {
             format!(
                 "hosts:\n  mock:\n    endpoint: {0}\n    region: us-east-1\n    \
                  access_key: AKIA\n    secret_key: secret\n  mirror:\n    endpoint: {0}\n    \
-                 region: us-east-1\n    access_key: AKIA\n    secret_key: secret\n",
-                mock.endpoint()
+                 region: us-east-1\n    access_key: AKIA\n    secret_key: secret\n  locked:\n    \
+                 endpoint: {1}\n    region: us-east-1\n    access_key: AKIA\n    \
+                 secret_key: secret\n",
+                mock.endpoint(),
+                locked().endpoint()
             ),
         )
         .unwrap();
         (mock, config)
     })
 }
+
+/// A second bucket, as the host `locked` of the same config: one with Object
+/// Lock on and a default retention, which requires a checksum of every
+/// write. Tests that use it name prefixes of their own, as on [`shared`].
+pub fn locked() -> &'static Mock {
+    static LOCKED: std::sync::OnceLock<Mock> = std::sync::OnceLock::new();
+    LOCKED.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mock = Mock::start().await;
+                mock.state().lock = Some(DEFAULT_RETENTION.to_string());
+                sender.send(mock).unwrap();
+                std::future::pending::<()>().await;
+            });
+        });
+        receiver.recv().unwrap()
+    })
+}
+
+/// The configuration of the bucket of [`locked`].
+pub const DEFAULT_RETENTION: &str = "<ObjectLockConfiguration>\
+    <ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>\
+    <Mode>COMPLIANCE</Mode><Days>7</Days></DefaultRetention></Rule></ObjectLockConfiguration>";
 
 /// The bucket and its server.
 #[derive(Clone)]
@@ -371,9 +438,10 @@ impl State {
                     escape(&prefix)
                 ))
             }
-            ("GET", true) if q.contains_key("object-lock") => {
-                Reply::error(404, "ObjectLockConfigurationNotFoundError")
-            }
+            ("GET", true) if q.contains_key("object-lock") => match &self.lock {
+                Some(xml) => Reply::new(200).body(xml.clone()),
+                None => Reply::error(404, "ObjectLockConfigurationNotFoundError"),
+            },
             ("POST", true) if q.contains_key("delete") => self.delete_objects(request),
             ("GET", true) => self.page(request),
             ("HEAD", false) => match self.objects.get(&request.key) {
@@ -459,6 +527,11 @@ impl State {
     }
 
     fn put(&mut self, request: &Request) -> Reply {
+        if self.lock.is_some()
+            && let Some(refused) = checksum_refused(request)
+        {
+            return refused;
+        }
         if request.headers.get("if-none-match").map(String::as_str) == Some("*")
             && self.objects.contains_key(&request.key)
         {
@@ -471,6 +544,13 @@ impl State {
     }
 
     fn create_upload(&mut self, request: &Request) -> Reply {
+        let sha256 = request
+            .headers
+            .get("x-amz-checksum-algorithm")
+            .is_some_and(|algorithm| algorithm == "SHA256");
+        if self.lock.is_some() && !sha256 {
+            return Reply::error(400, "InvalidRequest");
+        }
         self.next_upload += 1;
         let id = format!("upload-{}", self.next_upload);
         self.uploads.insert(
@@ -478,6 +558,8 @@ impl State {
             Upload {
                 key: request.key.clone(),
                 parts: BTreeMap::new(),
+                sha256,
+                checksums: BTreeMap::new(),
             },
         );
         Reply::new(200).body(format!(
@@ -492,6 +574,12 @@ impl State {
         let Some(upload) = self.uploads.get_mut(&request.query["uploadId"]) else {
             return Reply::error(404, "NoSuchUpload");
         };
+        if upload.sha256 {
+            if let Some(refused) = checksum_refused(request) {
+                return refused;
+            }
+            upload.checksums.insert(number, sha256_of(&request.body));
+        }
         upload.parts.insert(number, request.body.clone());
         Reply::new(200).header("ETag", etag(&request.body))
     }
@@ -514,6 +602,31 @@ impl State {
             .filter_map(|rest| rest.split('<').next()?.parse().ok())
             .collect();
         let upload = self.uploads.remove(id).unwrap_or_default();
+        if upload.sha256 {
+            let named: Vec<(u16, Option<String>)> = body
+                .split("<Part>")
+                .skip(1)
+                .filter_map(|part| {
+                    let number = part.split("<PartNumber>").nth(1)?.split('<').next()?;
+                    let checksum = part
+                        .split("<ChecksumSHA256>")
+                        .nth(1)
+                        .and_then(|rest| rest.split('<').next())
+                        .map(str::to_string);
+                    Some((number.parse().ok()?, checksum))
+                })
+                .collect();
+            let consecutive = numbers
+                .iter()
+                .zip(1_u16..)
+                .all(|(number, expected)| *number == expected);
+            let matching = named
+                .iter()
+                .all(|(number, checksum)| checksum.as_ref() == upload.checksums.get(number));
+            if !consecutive || named.len() != numbers.len() || !matching {
+                return Reply::error(400, "InvalidPart");
+            }
+        }
         let mut bytes = Vec::new();
         for number in numbers {
             match upload.parts.get(&number) {

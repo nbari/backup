@@ -30,8 +30,13 @@
 #
 # What this script cannot show, and the README's checklist for AWS S3 lists:
 # - AWS S3 refuses an upload into a bucket with a default retention unless
-#   it carries Content-MD5 or a checksum header, which this release's
-#   uploads do not; RustFS does not demand one, so the runs here pass.
+#   it carries a checksum header. The tool reads the bucket's Object Lock
+#   configuration when it adds the destination and when a command admits
+#   it, and then sends the signed SHA-256 checksum with every create. RustFS
+#   does not demand one and takes an upload without it, so the runs here
+#   pass whether or not it was sent: they are no evidence that it was, or
+#   that AWS accepts the request (the loopback tests, whose bucket refuses a
+#   missing or wrong checksum, and the AWS qualification show that).
 # - Create-only writes enforced by policy (`s3:if-none-match`): RustFS
 #   rejects that condition key, so `verify --protection` sees overwrites
 #   accepted here.

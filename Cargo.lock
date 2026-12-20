@@ -177,7 +177,7 @@ dependencies = [
  "scheduled-thread-pool",
  "secrecy",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 2.2.0",
  "serde_json",
  "sha2",
  "tempfile",
@@ -802,6 +802,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
 dependencies = [
  "arraydeque",
+ "smallvec",
+]
+
+[[package]]
+name = "granit-parser"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
+dependencies = [
  "smallvec",
 ]
 
@@ -1915,9 +1924,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "s3m-core"
-version = "0.27.0"
+version = "0.29.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37f17eb58ffe3f1cccb06b0faeb381aa81773cf3a1510d655926e15445570349"
+checksum = "664c26e80709fbb19014be1ca33fd8ab06f86e375904783f5f068d8a056bdb71"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1944,7 +1953,7 @@ dependencies = [
  "rustls-platform-verifier",
  "secrecy",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_path_to_error",
  "socket2",
  "thiserror",
@@ -1953,7 +1962,7 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "url",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2044,7 +2053,24 @@ dependencies = [
  "annotate-snippets",
  "base64",
  "encoding_rs_io",
- "granit-parser",
+ "granit-parser 2.2.0",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
+ "smallvec",
+ "zmij",
+]
+
+[[package]]
+name = "serde-saphyr"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
+dependencies = [
+ "annotate-snippets",
+ "base64",
+ "encoding_rs_io",
+ "granit-parser 3.1.1",
  "nohash-hasher",
  "num-traits",
  "serde_core",

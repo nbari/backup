@@ -12,6 +12,7 @@ mod body;
 mod delete;
 pub mod error;
 mod list;
+mod lock;
 mod multipart;
 pub mod names;
 mod objects;
@@ -29,6 +30,8 @@ pub(crate) mod mock;
 mod tests;
 #[cfg(test)]
 mod tests_answers;
+#[cfg(test)]
+mod tests_lock;
 
 use self::{
     error::{Kind, Op, S3Error},
@@ -118,6 +121,9 @@ pub struct S3Store {
     guard: Option<Arc<dyn Any + Send + Sync>>,
     restoring: bool,
     admin: bool,
+    /// Whether every create carries a SHA-256 checksum: the bucket has
+    /// Object Lock on (`with_write_settings`).
+    checksummed: bool,
 }
 
 impl fmt::Debug for S3Store {
@@ -287,6 +293,7 @@ impl S3Store {
             guard: None,
             restoring: false,
             admin: false,
+            checksummed: false,
         }
     }
 

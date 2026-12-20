@@ -210,8 +210,10 @@ async fn enroll_all(
 /// written now: the one in its marker, which is confirmed on disk, or a new
 /// one in a marker that is written now.
 async fn enroll_one(store: &Store, key: &CatalogKey) -> Result<([u8; 16], bool)> {
-    // Before anything is written there: a place that would let a create
-    // write over what is there is no destination.
+    // Before anything is written there: how the bucket wants a write made,
+    // and a place that would let a create write over what is there is no
+    // destination.
+    let store = &store.clone().with_write_settings().await?;
     store.prove_create_only().await?;
     if store.head(&ObjectKey::Marker).await?.is_some() {
         let bytes = read_marker_bytes(store).await?;
@@ -312,6 +314,16 @@ pub(crate) async fn admit(
     {
         return Err(anyhow::Error::new(Identified { error, store }));
     }
+
+    // How the bucket wants a write made (its Object Lock), read for this
+    // command only, before anything is probed or written there.
+    let store = match store.clone().with_write_settings().await {
+        Ok(store) => store,
+        Err(err) => {
+            let error = anyhow!("{target}: {err:#}");
+            return Err(anyhow::Error::new(Identified { error, store }));
+        }
+    };
 
     // Every write there that must not replace what is there rests on the
     // provider's refusal of a second create: proved when the destination was

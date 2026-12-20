@@ -38,7 +38,8 @@ impl S3Store {
         let sha256 = self.sha256(blob).await?;
         self.retrying(Op::Put, key, || async {
             let reader = body::PartReader::new(blob, 0..len);
-            let answer = PutObjectReader::new(&name, reader, len, sha256)
+            let answer = self
+                .checksummed_put(PutObjectReader::new(&name, reader, len, sha256))
                 .request(self.s3(), &RequestOptions::new())
                 .await?;
             etagged(answer.get("ETag").map(String::as_str))
@@ -78,7 +79,8 @@ impl S3Store {
         loop {
             tried += 1;
             let reader = body::PartReader::new(blob, 0..len);
-            let sent = PutObjectReader::new(&name, reader, len, sha256)
+            let sent = self
+                .checksummed_put(PutObjectReader::new(&name, reader, len, sha256))
                 .if_none_match()
                 .request(self.s3(), &RequestOptions::new())
                 .await;

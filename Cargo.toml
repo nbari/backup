@@ -64,7 +64,7 @@ rpassword = "7"
 rusqlite = { version = "0.43", features = ["backup", "bundled", "unlock_notify"] }
 # The S3 client. Without its `stream` feature: the client and the host
 # configuration alone.
-s3m-core = { version = "0.27.0", default-features = false }
+s3m-core = { version = "0.29.1", default-features = false }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2.2"

@@ -31,14 +31,14 @@
 
 use super::{
     S3Store, body,
-    delete::object_lock,
     error::{Kind, Op},
+    lock::Found,
 };
 use crate::storage::{CatalogObjects, PACK_DIR, spool::Spooled};
 use rand::Rng;
 use s3m_core::s3::{
     RequestOptions,
-    actions::{DeleteObject, GetObjectLockConfiguration, PutObjectReader},
+    actions::{DeleteObject, PutObjectReader},
 };
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -107,6 +107,8 @@ pub enum Lock {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockRead {
     Read(Lock),
+    /// The provider does not implement the query (501 `NotImplemented`).
+    Unsupported,
     /// An access denial of the keys: they may not read the bucket's settings.
     Refused,
     Failed(Kind),
@@ -157,6 +159,10 @@ impl Protection {
             LockRead::Read(Lock::On(Some(Retention { mode, period }))) => {
                 format!("on, default retention {mode}, {period}; {VERSIONS_UNREAD}")
             }
+            LockRead::Unsupported => format!(
+                "not read (the provider does not implement the query, so nothing is \
+                 configured there that backup could read); {VERSIONS_UNREAD}"
+            ),
             LockRead::Refused => {
                 format!("not read (this key may not read the bucket's settings); {VERSIONS_UNREAD}")
             }
@@ -326,7 +332,14 @@ impl S3Store {
         for dir in FAMILIES {
             deletes.push((dir, self.delete_probe(dir).await));
         }
-        let overwrite = self.overwrite_probe().await;
+        let overwrite = match lock {
+            LockRead::Read(Lock::On(_)) => self.overwrite_probe(true).await,
+            LockRead::Read(Lock::Off) | LockRead::Unsupported => self.overwrite_probe(false).await,
+            LockRead::Refused | LockRead::Failed(_) => Probe::Failed(Kind::Protocol(
+                "not tried: the bucket's Object Lock settings could not be read, so whether \
+                 the PUT needs a checksum is not known",
+            )),
+        };
         Protection {
             lock,
             deletes,
@@ -335,18 +348,9 @@ impl S3Store {
     }
 
     async fn lock_read(&self) -> LockRead {
-        let request = GetObjectLockConfiguration::new();
-        let read = self
-            .retrying(Op::Get, &"the bucket Object Lock configuration", || async {
-                let (status, xml) = self
-                    .xml_response(&request, None, true)
-                    .await
-                    .map_err(|err| Kind::of_denial(&err))?;
-                object_lock(status, &xml)
-            })
-            .await;
-        match read {
-            Ok(lock) => LockRead::Read(lock),
+        match self.read_lock().await {
+            Ok(Found::Lock(lock)) => LockRead::Read(lock),
+            Ok(Found::Unsupported) => LockRead::Unsupported,
             Err(err) if err.kind == Kind::AccessDenied => LockRead::Refused,
             Err(err) => LockRead::Failed(err.kind),
         }
@@ -372,7 +376,7 @@ impl S3Store {
     /// A PUT of five bytes without `If-None-Match` at a new probe name: a
     /// provider that enforces create-only refuses it whatever is at the
     /// name.
-    async fn overwrite_probe(&self) -> Probe {
+    async fn overwrite_probe(&self, checksum: bool) -> Probe {
         let name = self.root().probe(nonce());
         let bytes = b"probe";
         let blob = Spooled::of(bytes.to_vec());
@@ -381,10 +385,9 @@ impl S3Store {
         let sent = self
             .retrying(Op::Put, &"the overwrite probe", || async {
                 let reader = body::PartReader::new(&blob, 0..len);
-                match PutObjectReader::new(&name, reader, len, sha256)
-                    .request(self.s3(), &RequestOptions::new())
-                    .await
-                {
+                let put = PutObjectReader::new(&name, reader, len, sha256);
+                let put = if checksum { put.checksum_sha256() } else { put };
+                match put.request(self.s3(), &RequestOptions::new()).await {
                     Ok(_) => Ok(Probe::Allowed),
                     Err(err) => refused(&err),
                 }

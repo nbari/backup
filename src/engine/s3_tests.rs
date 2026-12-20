@@ -2395,3 +2395,102 @@ async fn a_recovery_reads_the_source_marker_without_a_head_request() -> Result<(
     );
     Ok(())
 }
+
+/// A bucket with Object Lock (a default retention) is a destination: it is
+/// added, written to and verified, and every create there carries the
+/// SHA-256 checksum the bucket demands. Where its lock configuration cannot
+/// be read at the next run, nothing is written there.
+#[tokio::test]
+async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&cfg)?;
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(src.join("a.txt"), b"first")?;
+    let prefix = prefix();
+    let under = format!("{prefix}/");
+    let readable = Arc::new(AtomicBool::new(true));
+    let writes: Arc<Mutex<Vec<mock::Request>>> = Arc::default();
+    let (open, kept, name) = (Arc::clone(&readable), Arc::clone(&writes), under.clone());
+    mock::locked().add_hook(move |request, _| {
+        if request.query.contains_key("object-lock") && !open.load(Ordering::Relaxed) {
+            return Some(mock::Reply::error(403, "AccessDenied").into());
+        }
+        if request.key.starts_with(&name) && matches!(request.method.as_str(), "PUT" | "POST") {
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.clone());
+        }
+        None
+    });
+    created(CreateBackupRequest {
+        name: "t".to_string(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![format!("s3://locked/bucket/{prefix}")],
+    })?;
+    run(run_request(&cfg)?).await?;
+    let keys = wkey::cached_keys(&cfg, "t")?;
+    verify(
+        &cfg,
+        "t",
+        Some(CatalogLock::try_acquire(&cfg, "t")?),
+        Some(keys),
+    )
+    .await?;
+
+    let objects = || -> Vec<String> {
+        mock::locked()
+            .state()
+            .objects
+            .keys()
+            .filter(|name| name.starts_with(&under))
+            .cloned()
+            .collect()
+    };
+    let sent = writes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let creates: Vec<&mock::Request> = sent
+        .iter()
+        .filter(|request| request.method == "PUT")
+        .collect();
+    assert!(creates.len() > 3, "{}", creates.len());
+    for request in creates {
+        assert_eq!(
+            request.headers.get("x-amz-checksum-sha256"),
+            Some(&STANDARD.encode(Sha256::digest(&request.body))),
+            "{}",
+            request.key
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("x-amz-sdk-checksum-algorithm")
+                .map(String::as_str),
+            Some("SHA256")
+        );
+    }
+    let (before, written) = (objects(), sent.len());
+    assert!(before.iter().any(|name| name.contains("/packs/")));
+    assert!(before.iter().any(|name| name.contains("/heads/")));
+
+    readable.store(false, Ordering::Relaxed);
+    std::fs::write(src.join("a.txt"), b"second")?;
+    let shown = match run(run_request(&cfg)?).await {
+        Ok(result) => format!("{:?}", result.destinations),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(shown.contains("Object Lock configuration"), "{shown}");
+    assert_eq!(objects(), before);
+    assert_eq!(
+        writes.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        written
+    );
+    Ok(())
+}

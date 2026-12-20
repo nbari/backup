@@ -1356,6 +1356,20 @@ impl Store {
         }
     }
 
+    /// This store with the write settings of its place: a bucket with Object
+    /// Lock is written with checksums ([`s3::S3Store::with_write_settings`]);
+    /// a directory has none.
+    ///
+    /// # Errors
+    /// Returns an error if the bucket's Object Lock configuration cannot be
+    /// read.
+    pub async fn with_write_settings(self) -> Result<Self> {
+        match self {
+            Self::Local(_) => Ok(self),
+            Self::S3(store) => Ok(Self::S3(Box::pin(store.with_write_settings()).await?)),
+        }
+    }
+
     /// Tie `guard` to what this store writes: a share of it lives until each
     /// object the store has begun to put in place or to remove is dealt with
     /// (see [`LocalStore::holding`]).

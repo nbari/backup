@@ -17,10 +17,7 @@ use anyhow::{Result, bail};
 use rand::Rng;
 use s3m_core::s3::{
     Error, RequestOptions,
-    actions::{
-        AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, DeleteObject,
-        PutObjectReader,
-    },
+    actions::{AbortMultipartUpload, CompleteMultipartUpload, DeleteObject, PutObjectReader},
 };
 use sha2::{Digest, Sha256};
 
@@ -89,11 +86,14 @@ impl S3Store {
         let name = self.name(key);
         self.create_canary(key, &name, blob, uncertain).await?;
         self.prove_put(&name, blob, uncertain).await?;
-        let request = CreateMultipartUpload::new(&name, None, None, None, None);
-        let started = request.request(self.s3()).await.map_err(|err| {
-            *uncertain |= create_may_arrive(&err);
-            self.error(Op::Upload, key, Kind::of(&err))
-        })?;
+        let started = self
+            .initiation(&name)
+            .request(self.s3())
+            .await
+            .map_err(|err| {
+                *uncertain |= create_may_arrive(&err);
+                self.error(Op::Upload, key, Kind::of(&err))
+            })?;
         if started.upload_id.trim().is_empty() {
             *uncertain = true;
             bail!("the canary upload has no id");
@@ -190,7 +190,8 @@ impl S3Store {
         let len = blob.digest().len;
         let sha256: [u8; 32] = Sha256::digest(blob.in_memory().unwrap_or_default()).into();
         let reader = body::PartReader::new(blob, 0..len);
-        match PutObjectReader::new(name, reader, len, sha256)
+        match self
+            .checksummed_put(PutObjectReader::new(name, reader, len, sha256))
             .if_none_match()
             .request(self.s3(), &RequestOptions::new())
             .await
