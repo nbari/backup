@@ -846,6 +846,36 @@ nothing: once no other copy and no write of the pack is left, its map goes in
 that transaction with the encodings and wraps nothing else uses. The barrier clears after the last retiring copy and pending
 pack intent are settled. Run and repair do not send archival deletes.
 
+Before an S3 destination is probed at enrollment, and on each write
+admission after the marker and head fence, `storage::s3::lock` reads the
+bucket's Object Lock configuration into that command's store. With Object
+Lock on, PUT and each part carry signed SHA-256; initiation names the
+algorithm and completion names each part's checksum. With no retention
+on record, `403 AccessDenied` or `501 NotImplemented` allow ordinary
+writes, not a conclusion that the lock is off. Other unreadable settings
+refuse writes. Plain verify, recover and restore neither ask for the
+bucket lock configuration nor write to a destination.
+
+`new` and `edit --s3-retention TARGET MODE DAYS` set an S3 destination's
+COMPLIANCE or GOVERNANCE retention (1–365 whole days);
+`edit --clear-s3-retention TARGET` returns it to the bucket default, if any.
+Format 47 records the pair in `Destinations`; the export leaves it out.
+The setting follows its authenticated marker on a move, detachment or
+reattachment unless the edit overrides it. Before probes or marker writes,
+an edit fences a policy change (including a clear) against the row's floor
+at the prospective location. An explicit setting needs Object Lock on and
+a default in days must be of the same mode and no longer. A default in
+years is used alone. An unconfirmed setting refuses writes, even probes;
+Part 1 prune cannot proceed with a recorded setting or a locked bucket.
+A failed `new` names any S3 marker it left or may have left by its object
+key and never sends a DELETE for it.
+The mode and a date computed once per PUT or fresh multipart initiation
+go on archival creates, not staging or probes. Retries preserve the date;
+parts and completion do not extend it. Matching writes never change an
+existing object's retention. Changing the setting owes a new publication
+without replacing pending attempts or kept bytes. Resumed creates use the
+currently admitted policy. `show` and `status` tell the setting on record.
+
 `verify --protection` (`engine::verify::protection`,
 `storage::s3::protection`) reads the destinations and the key cache (the
 catalog's reader lock for a moment, no writer lock, no mnemonic), lets the
@@ -863,10 +893,12 @@ fresh, outside every grammar; never the marker), and a PUT without
 anything else is a probe that could not be made. The summary
 (`Protection::summary`) says what was sent and how it was answered and
 draws no conclusion about the objects that are there (they were not
-tried); the lock line (`lock_words`) says what was read of the default and
-always that the retention of each version is not read. Versioning is told
-only as Object Lock implies it (s3m-core 0.27 has no
-`GetBucketVersioning`). Disks are not checked. A missing backup is exit 1
+tried); the configured retention is told apart from the bucket default.
+The PUT carries a checksum if Object Lock is on and is not tried after a
+failed or denied lock read. The lock line (`lock_words`) always says that
+the retention of each version is not read. Versioning is told only as
+Object Lock implies it; the check sends no `GetBucketVersioning`.
+Disks are not checked. A missing backup is exit 1
 before any probe; otherwise it exits 1 only when a destination could not
 be checked. It writes, so it is opt-in and not to be scheduled: an
 accepted delete may leave a delete marker at its name on a versioned

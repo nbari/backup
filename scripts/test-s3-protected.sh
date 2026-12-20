@@ -9,9 +9,9 @@
 # --repair`, a `run` stopped while a pack is on its way and run again, and
 # `verify --protection`. With the administrator's key it shows that every
 # object outside `.tmp/` has exactly one version and no delete marker
-# (nothing was written over or hidden), that real archive objects (a pack, a
-# head, the marker) carry a COMPLIANCE retain-until date, and that the
-# routine key is refused what it must not do.
+# (nothing was written over or hidden), that the marker, each archival
+# family and `.tmp/` probes inherit a COMPLIANCE retain-until date, and
+# that the routine key is refused what it must not do.
 #
 # Then an attack and part of the README's way back ("After an attack"),
 # with the backup host's own catalog: the administrator's key, standing in
@@ -344,10 +344,11 @@ printf 'changed\n' >"$src/a.txt"
   fail "verify --repair said: $(cat "$work/repair.log")"
 one_version_each "after two runs and a repair"
 
-# Real archive objects carry the lock, not only the bucket's default.
-first_pack="$(versions "$root/packs/" | cut -d' ' -f1 | sort | head -n 1)"
-[[ -n "$first_pack" ]] || fail "no pack in the bucket"
-for key in "$first_pack" "$root/heads/1" "$root/destination"; do
+# The default applies to every archival family and to a completed probe,
+# even though the routine key cannot request explicit retention.
+for family in destination packs/ heads/ catalog-manifests/ catalog-pieces/ .tmp/; do
+  key="$(versions "$root/$family" | awk '$2 != "marker" && !found++ { print $1 }')"
+  [[ -n "$key" ]] || fail "no object under $root/$family"
   retained "$key"
 done
 

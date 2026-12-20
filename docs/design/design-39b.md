@@ -18,8 +18,8 @@ adds the columns of its delete journal in a format bump of its own, later
 
 ### Dependency and release
 
-s3m-core 0.29.0 carries #130, #131, #132 and #134. Backup takes it from
-crates.io (`s3m-core = "0.29.0"`, the dependency's features kept, `Cargo.lock`
+s3m-core 0.29 carries #130, #131, #132 and #134. Backup takes 0.29.1 from
+crates.io (default features disabled, `Cargo.lock`
 committed); no git pin is needed. Part 1 uses #130 and #132, Part 2 also
 #131 and #134; one dependency serves both. The commits are on s3m
 `sandbox` (`5177967` for #130/#132, `d03086a` and later for #131 and the
@@ -53,7 +53,7 @@ and each write admission. Do it before the first probe or archival write.
 In admission keep the marker and head checks first. Carry the result on the
 admitted store for the command, not in the catalog or a process-wide cache.
 Prune uses the same write settings for repacks and publication. A read-only
-restore, ordinary verify and recover do not need this request. A change
+restore, ordinary verify, status and recover do not need this request. A change
 made at the bucket during a command is not synchronized with the catalog;
 if the provider rejects a write, fail it and read settings afresh on the
 next admission. Do not retry without a requested checksum or lock.
@@ -66,7 +66,10 @@ that names an archival object. Recognize the exact no-lock response and
 explicit, tested unsupported responses for the lock query when no explicit
 retention is set. Unsupported is not proof that a bucket is unlocked.
 Refuse an explicit setting on an unsupported provider. Do not interpret
-generic 403, missing bucket, malformed XML or a timeout as lock off.
+a denial, missing bucket, malformed XML or a timeout as lock off. R2
+answers `403 AccessDenied` to the lock query; with no explicit setting
+that exact denial permits ordinary writes, just like `501 NotImplemented`.
+A bucket requiring checksums can refuse the request.
 This design handles fixed-date retention only. Reject event-based holds
 and unrecognized configuration or metadata rather than treating them as
 no default, an expiry date or an unset hold. Add
@@ -140,8 +143,10 @@ fractions, calendar months or indefinite holds. The limits keep mistakes
 bounded; a bucket can impose a narrower range.
 
 Under the writer lock, validate all requested changes before creating any
-marker. Check existing destinations by their marker and fence before changing
-their policy. Explicit retention requires `Lock::On`; never enable a bucket
+marker or sending a probe. Authenticate the marker and fence the newest
+head against the resolved row's floor at the prospective location, even
+when clearing or overriding on a move or reattachment. Clearing does not
+require the former policy to agree. Explicit retention requires `Lock::On`; never enable a bucket
 feature on the user's behalf. Validate the combination on every write
 admission, not just on edit. If there is a bucket default, explicit retention
 would override it at AWS, not add to it. For the first implementation:
@@ -196,16 +201,18 @@ multipart probe at initiation. Bucket defaults still apply to completed
 probes; an unfinished multipart upload is not a completed object version.
 Prune's administrative canary is a separate case below. Prevalidate all
 destinations to reduce failures after marker creation; report any protected
-S3 marker left by an unsuccessful `new`. Carry the rollback disposition
+S3 marker left by an unsuccessful `new` by its exact object name, including
+a possible leftover after an uncertain create. Carry the rollback disposition
 into `Written::taken_back` through every failed-`new` path, including
 failures after enrollment completes. Skip the DELETE for all S3 enrollment
 markers: Part 1 does not read versioning and cannot prove a rollback DELETE
 would not add a delete marker. Keep disk rollback and the existing
 failed-`edit` marker rule.
 
-Compute a checked UTC retain-until from a fresh wall clock at each actual
-single PUT request and each fresh multipart initiation. Use RFC 3339 with
-whole seconds rounded up. Do not recompute it for parts or completion of
+Compute a checked UTC retain-until from a fresh wall clock before a
+single PUT or a fresh multipart initiation. Use RFC 3339 with whole
+seconds rounded up and keep it for retries, even past that date. Do not
+recompute it for parts or completion of
 the same upload. Multipart retention starts from initiation for the
 explicit date, not completion; the upload time uses part of the window.
 Require a synchronized clock. Refuse an invalid date; a failure to write
@@ -238,16 +245,18 @@ bucket policy for archival PUT and multipart completion:
   Explicit dates override the default. Bound every route that can set a
   lock, not only mode and date: a create (single PUT and multipart
   initiation) and a direct `PutObjectRetention` both accept a fixed date
-  as a minimum with settings beside it, among them an event (legal) hold.
-  Denying `s3:PutObjectLegalHold` covers another API, so the example also
-  denies any request that carries a legal-hold setting
-  (`s3:object-lock-legal-hold`) on those three routes, and allows only the
-  approved mode (`s3:object-lock-mode`) with remaining days within the
-  approved range (`s3:object-lock-remaining-retention-days`). Backup's
-  fixed-date parser would refuse a version carrying a hold past its date,
-  and reclamation would need manual work. Qualify the deployed policy on
-  both create paths and on a direct retention update, each with a hold
-  set, a disallowed mode and a date past the maximum. An unconstrained
+  as a minimum alongside an event hold that can extend it indefinitely.
+  Deny `s3:PutObject` and `s3:PutObjectRetention` when either
+  `s3:object-lock-event-hold` (ON or OFF) or
+  `s3:object-lock-event-hold-duration-days` is present. Use separate
+  `Null: false` denials so neither field requires the other. Independently
+  deny `s3:object-lock-legal-hold` on uploads and `s3:PutObjectLegalHold`.
+  Allow only the approved mode (`s3:object-lock-mode`) with remaining days
+  within the approved range (`s3:object-lock-remaining-retention-days`).
+  Qualify both create paths and a direct retention update, each with an
+  event hold alongside an allowed date, a disallowed mode and a date past
+  the maximum. Test legal holds on both creates and the legal-hold API.
+  The bound is per request; repeated extensions remain possible. An unconstrained
   grant can let the key choose a weaker date or another mode for new
   versions and separately extend existing locks, increasing costs. Backup
   does not update retention in place; the grant itself is not create-only.
@@ -317,7 +326,7 @@ rolling recovery window on all live bytes.
    subset; its success does not prove AWS semantics. Qualify locked B2
    separately before making that claim.
 5. Run the locked checks and the packaging gate above against s3m-core
-   0.29.0. Part 1 ships with the existing prune refusals, test through both
+   0.29.1. Part 1 ships with the existing prune refusals, test through both
    live entry paths, and keeps their baseline caveat: a versioned, unlocked
    bucket can still be refused after the old canary has left a delete
    marker.

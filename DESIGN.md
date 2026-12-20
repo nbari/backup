@@ -74,14 +74,14 @@ Three choices define it:
   knows of, a backup whose every destination it can write stops its runs, and
   such a head is taken by neither `--at-least` nor the other destinations for
   a forgery. **Malicious deletion / ransomware** is resisted at S3 by a
-  routine credential without delete rights on a versioned bucket with an
+  default-only routine credential without delete rights on a versioned bucket with an
   Object Lock default retention (#39, §7). A compromised backup runner can
   then add objects, and replace current ones where the provider does not
   enforce create-only writes; its credential's policy refuses its deletes
   and gives it no retention rights, so it cannot delete a version or unlock
   one. A replaced original stays as a noncurrent version: a retention it
-  inherited from a default in force when it was written (the only kind the
-  tool's uploads get) holds until its retain-until date, an administrator
+  inherited from a default in force when it was written holds until its
+  retain-until date, an administrator
   can give a version a retention or a legal hold of its own, and the
   README's lifecycle rules make it eligible for removal once both that date
   and their noncurrent days have passed. That is no minimum lifetime
@@ -99,12 +99,12 @@ Three choices define it:
 
 What each actor can do, what stops it, and what does not. A **protected
 bucket** is a versioned S3 bucket with an Object Lock default retention
-and the routine policy of the README (no delete of any kind). At AWS S3
-such a bucket does not work with this release: uploads with a default
-retention need a checksum header that it does not send yet, so the
-destination is refused when it is added and a run fails for that
-destination (it exits 1; the other destinations are still supplied)
-(README, "A protected S3 bucket").
+and the routine policy of the README (no delete of any kind). When the
+bucket reports Object Lock on, backup sends SHA-256 checksums. The
+default-only policy in the table relies on the bucket default. The
+explicit profile also grants bounded `PutObjectRetention` on archival
+objects, including direct updates. It denies event holds and legal holds
+but cannot prevent repeated extensions within the allowed window.
 
 A stolen S3 key alone cannot decrypt backup contents. Object counts, sizes,
 publication history and recipient counts remain visible. Keeping a separate
@@ -1162,11 +1162,13 @@ current format.
   by someone other than the backup host. `verify --protection` reports
   what the routine key was allowed to do just now at a few names: after
   the marker is read whole (and judged with the key cache when there is
-  one; no probe is sent when that read fails), the bucket's default
+  one; no probe is sent when that read fails), the configured retention
+  from the catalog, the bucket's default
   retention (never the lock of an object), a delete in each archival
   family at one new name outside the grammar, and an unconditional PUT at
   one new name under `.tmp/` (an unconditional PUT, unlike the tool's
-  archival creates). The deletes go to four distinct new names, one per
+  archival creates). A denied or failed lock read skips that PUT; a
+  `501 NotImplemented` allows it without checksums. The deletes go to four distinct new names, one per
   directory. A probe is refused by 403 `AccessDenied`, accepted by a 2xx
   answer, and could not be probed for any other answer. The summary says
   what was sent and how it was answered, and draws no conclusion about the
@@ -1204,9 +1206,8 @@ current format.
   heads (a delete marker; the locked versions stay) before the repair that
   publishes, or start a new backup at another prefix. The next publications
   can then take numbers that were used before, so the note of a known-good
-  generation carries its head's version ID. Not yet: a default retention at AWS S3
-  (the uploads lack the checksum header AWS requires there, which waits for
-  s3m-core), and prune on a protected bucket. On a locked bucket prune
+  generation carries its head's version ID. Prune on a protected bucket
+  is not supported. On a locked bucket prune
   refuses before changing anything; on a versioned bucket without a lock
   its refusal comes from the deletion proof, which makes its own canary and
   leaves it hidden behind a delete marker, so it does change the bucket by
@@ -1717,8 +1718,8 @@ the least risk; nothing in a later phase blocks an earlier one.
       `config.yml`, overridden by `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (§6.7)
 - [~] Append-only credential + Object Lock/WORM support (ransomware defense) (§7, #39):
       a routine key without delete rights, a protected-bucket guide and
-      `verify --protection`; a default retention at AWS S3 (checksum on
-      uploads) and prune on a versioned bucket remain
+      `verify --protection`; checksummed writes and per-destination retention.
+      Prune on a versioned bucket remains.
 - [x] `status` command (§8, #40)
 - [x] Automatic sealed-catalog upload + store layout + DR pull (`recover`) (§7, #35)
 - [x] Incremental catalog publication by SQLite page (§7, #46)
