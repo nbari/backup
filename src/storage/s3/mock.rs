@@ -498,7 +498,7 @@ async fn write_reply(
     stream.shutdown().await
 }
 
-fn etag(bytes: &[u8]) -> String {
+pub(crate) fn etag(bytes: &[u8]) -> String {
     format!("\"{}\"", &blake3::hash(bytes).to_hex()[..32])
 }
 

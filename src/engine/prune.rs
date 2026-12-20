@@ -78,12 +78,7 @@ pub(crate) fn open_catalog(config: &Path, name: &str) -> Result<SqliteCatalog> {
 /// directory, where a later command reports what a killed one left, or in the
 /// system's temporary directory when that one cannot be written.
 pub(crate) fn preview_scratch(config: &Path) -> Result<tempfile::TempDir> {
-    let make = |base: &Path| {
-        tempfile::Builder::new()
-            .prefix(crate::engine::scratch::SCRATCH_PREFIX)
-            .tempdir_in(base)
-    };
-    match make(config) {
+    match live::scratch_directory(config) {
         Ok(directory) => Ok(directory),
         Err(err)
             if matches!(
@@ -91,7 +86,7 @@ pub(crate) fn preview_scratch(config: &Path) -> Result<tempfile::TempDir> {
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
             ) =>
         {
-            Ok(make(&std::env::temp_dir())?)
+            Ok(live::scratch_directory(&std::env::temp_dir())?)
         }
         Err(err) => Err(err.into()),
     }
@@ -262,6 +257,10 @@ mod tests {
         let config = tempfile::tempdir()?;
         let scratch = preview_scratch(config.path())?;
         assert_eq!(scratch.path().parent(), Some(config.path()));
+        assert_eq!(
+            scratch.path().metadata()?.permissions().mode() & 0o777,
+            0o700
+        );
         let name = scratch.path().file_name().and_then(|name| name.to_str());
         assert!(name.is_some_and(|name| name.starts_with(".backup-scratch-")));
         let place = scratch.path().to_path_buf();
@@ -272,6 +271,10 @@ mod tests {
         // preview: the scratch then goes to the system's directory.
         std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o500))?;
         let elsewhere = preview_scratch(config.path())?;
+        assert_eq!(
+            elsewhere.path().metadata()?.permissions().mode() & 0o777,
+            0o700
+        );
         let fell_back = elsewhere.path().parent() != Some(config.path());
         drop(elsewhere);
         std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700))?;

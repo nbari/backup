@@ -12,6 +12,7 @@ pub(in crate::engine) enum Point {
     SurvivorRead(i64),
     BeforeMark,
     BarrierAcknowledged,
+    BeforeSweep,
     AfterHeads,
     BeforePackRequest,
     AfterPackRequest,

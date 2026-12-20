@@ -36,6 +36,7 @@ struct Asked<'a> {
 #[derive(Clone, Copy)]
 enum Cursor<'a> {
     Tokens,
+    HeadProof,
     // Prune works under the writer lock and resumes at the last checked
     // name. A bounded window is used to prove absence after deletion.
     Names {
@@ -45,6 +46,15 @@ enum Cursor<'a> {
 }
 
 impl S3Store {
+    pub(super) async fn current_heads(
+        &self,
+        prefix: &str,
+        take: impl FnMut(Listed) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.walk_list(prefix, 1000, &"heads", Cursor::HeadProof, true, take)
+            .await
+    }
+
     /// Every object whose name begins with `prefix`, page by page, given to
     /// `take` in the order of their names. `object` says in a message what
     /// is listed.
@@ -111,15 +121,29 @@ impl S3Store {
         mut take: impl FnMut(Listed) -> Result<(), E>,
     ) -> Result<(), E> {
         let (mut last, through) = match cursor {
-            Cursor::Tokens => (None, None),
+            Cursor::Tokens | Cursor::HeadProof => (None, None),
             Cursor::Names { after, through } => (after.map(str::to_owned), through),
         };
         let mut token: Option<String> = None;
         let mut seen = HashSet::new();
+        let mut pages = 0;
         loop {
             let start_after = match cursor {
                 Cursor::Tokens => None,
                 Cursor::Names { .. } => last.as_deref(),
+                Cursor::HeadProof => {
+                    pages += 1;
+                    if pages >= super::head_history::PAGE_LIMIT {
+                        return Err(self
+                            .error(
+                                Op::List,
+                                object,
+                                Kind::Protocol("head inventory page limit"),
+                            )
+                            .into());
+                    }
+                    last.as_deref()
+                }
             };
             let mut request = ListObjectsV2::new(
                 Some(prefix.to_string()),
@@ -139,10 +163,13 @@ impl S3Store {
                 max_keys,
                 token: token.as_deref(),
                 start_after,
-                by_name: matches!(cursor, Cursor::Names { .. }),
+                by_name: !matches!(cursor, Cursor::Tokens),
             };
             let next = check(&asked, &page, last.as_deref())
                 .map_err(|what| self.error(Op::List, object, Kind::Protocol(what)))?;
+            if matches!(cursor, Cursor::HeadProof) && last.is_some() && page.contents.is_empty() {
+                return Err(self.error(Op::List, object, INVALID_LISTING).into());
+            }
             last = page.contents.last().map(|entry| entry.key.clone()).or(last);
             for entry in page.contents {
                 if through.is_some_and(|end| entry.key.as_str() > end) {
@@ -157,7 +184,7 @@ impl S3Store {
             }
             match next {
                 None => return Ok(()),
-                Some(_) if matches!(cursor, Cursor::Names { .. }) => {}
+                Some(_) if !matches!(cursor, Cursor::Tokens) => {}
                 Some(next) if !seen.insert(next.clone()) => {
                     return Err(self
                         .error(

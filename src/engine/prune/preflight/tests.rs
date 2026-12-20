@@ -28,6 +28,7 @@ use std::{
 };
 
 mod credentials;
+mod history;
 mod r2;
 mod versioning;
 
@@ -255,6 +256,40 @@ impl Fixture {
     fn staging(&self) -> PathBuf {
         self.config.join(".backup-scratch-prune-t")
     }
+}
+
+async fn restore_head(fx: &Fixture, generation: u64, expected: &[u8]) -> Result<()> {
+    use crate::engine::{
+        recover::Recovery,
+        restore::{RestoreOptions, restore, select},
+    };
+    let config = fx.root.path().join(format!("recovered-{generation}"));
+    fs::create_dir(&config)?;
+    Recovery::begin(&config, "t")?
+        .recover(
+            &fx.target,
+            Some(generation),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+    let into = fx.root.path().join(format!("out-{generation}"));
+    fs::create_dir(&into)?;
+    let selected = select(&config, "t", None, None)?.context("recovered version")?;
+    let restored = restore(
+        selected,
+        &bip39::Mnemonic::parse(&fx.phrase)?,
+        &RestoreOptions {
+            into: into.clone(),
+            overwrite: false,
+            wider_modes: false,
+            temp_dir: None,
+        },
+    )
+    .await?;
+    assert_eq!(fs::read(into.join(fx.file.strip_prefix("/")?))?, expected);
+    assert!(restored.is_complete(), "{restored:?}");
+    Ok(())
 }
 
 fn disk_tree(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {

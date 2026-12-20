@@ -1,7 +1,7 @@
 //! The versioned leg of preflight, under the caller's writer lock. Not
 //! wired into live prune until the head gate and dispatch land together.
 
-use super::{Admitted, Destination, Store, destination, private_staging};
+use super::{Admitted, Destination, Store, destination, history::Gate, private_staging};
 use crate::storage::{retention::Clock, s3::canary::Sample};
 use anyhow::{Context, Result, bail, ensure};
 use journal::{Journal, Phase, Record};
@@ -13,7 +13,7 @@ use std::{
 mod create;
 mod journal;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 // Compile the private entry point in ordinary library builds without
 // exposing a way around the refusal in check_prune_bucket.
@@ -212,7 +212,16 @@ impl<'a> Site<'a> {
 
 /// Visit every versioned destination once, even after a wait or refusal.
 /// This is only the versioned proof; disk and key-only proofs are separate.
-pub(super) async fn prove(admitted: &Admitted, staging: &Path, clock: &Clock) -> Result<Report> {
+/// Keep the original bindings for cleanup. The gate is not a receipt:
+/// every outcome must be proved before proceeding.
+pub(super) async fn prove(
+    admitted: &Admitted,
+    staging: &Path,
+    scratch: &Path,
+    clock: &Clock,
+) -> Result<(Gate, Report)> {
+    // No canary, including a resumed one, until every history is clear.
+    let gate = Gate::inspect(admitted, scratch).await?;
     let dir = private_staging(staging)?;
     journal::remove_temporaries(&dir)?;
     let mut markers = admitted
@@ -269,5 +278,5 @@ pub(super) async fn prove(admitted: &Admitted, staging: &Path, clock: &Clock) ->
             attempt.sample.store.label()
         );
     }
-    Ok(report)
+    Ok((gate, report))
 }

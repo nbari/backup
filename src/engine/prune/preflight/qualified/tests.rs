@@ -18,11 +18,11 @@ fn at(seconds: u64) -> SystemTime {
 
 async fn pass(admitted: &Admitted, staging: &Path, seconds: u64) -> Result<Vec<Outcome>> {
     let clock: Clock = Arc::new(move || at(seconds));
-    prove(admitted, staging, &clock)
-        .await?
-        .into_iter()
-        .map(|(_, result)| result)
-        .collect()
+    let scratch = crate::engine::prune::live::scratch_directory(
+        staging.parent().context("missing staging parent")?,
+    )?;
+    let (_, report) = prove(admitted, staging, scratch.path(), &clock).await?;
+    report.into_iter().map(|(_, result)| result).collect()
 }
 
 fn row(staging: &Path) -> Result<Record> {
@@ -61,7 +61,7 @@ async fn bucket(locked: bool) -> Mock {
     mock
 }
 
-fn versioned(r: &Request, s: &mut State) -> Option<Reply> {
+pub(in crate::engine::prune::preflight) fn versioned(r: &Request, s: &mut State) -> Option<Reply> {
     let q = &r.query;
     if q.contains_key("versioning") {
         return Some(

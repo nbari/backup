@@ -187,6 +187,15 @@ async fn mixed_prune_reclaims_packs_and_checks_history_only_at_the_other_bucket(
         .find(|at| at.label == fx.target)
         .context("R2")?;
     assert!(remote.packs > 0 && remote.bytes > 0);
+    assert_eq!(
+        summary
+            .destinations
+            .iter()
+            .filter(|at| at.packs > 0 && at.bytes > 0)
+            .count(),
+        3,
+        "{summary:?}"
+    );
     assert_eq!(versions.load(Ordering::Relaxed), 1);
     let log = cloud().state().log.clone();
     assert!(!log.iter().any(|line| line.contains("versions")));

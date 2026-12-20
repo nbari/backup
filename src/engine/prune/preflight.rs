@@ -30,6 +30,7 @@ use std::{
 #[cfg(test)]
 use zeroize::Zeroizing;
 
+pub(super) mod history;
 mod qualified;
 
 pub(super) struct Admitted {

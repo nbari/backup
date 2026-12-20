@@ -1,9 +1,5 @@
 use super::*;
-use crate::engine::{
-    publish::{self, Evidence},
-    recover::Recovery,
-    restore::{RestoreOptions, restore, select},
-};
+use crate::engine::publish::{self, Evidence};
 
 fn remote(fx: &Fixture) -> Result<Destination> {
     fx.catalog()?
@@ -17,36 +13,6 @@ fn catalog_names(fx: &Fixture) -> BTreeSet<String> {
     objects(cloud(), &format!("{}/{}/catalog-", fx.prefix, fx.namespace))
         .into_keys()
         .collect()
-}
-
-async fn restore_head(fx: &Fixture, generation: u64, expected: &[u8]) -> Result<()> {
-    let config = fx.root.path().join(format!("recovered-{generation}"));
-    fs::create_dir(&config)?;
-    Recovery::begin(&config, "t")?
-        .recover(
-            &fx.target,
-            Some(generation),
-            || Ok(Zeroizing::new(fx.phrase.clone())),
-            crate::engine::recover::CONFIRMED,
-        )
-        .await?;
-    let into = fx.root.path().join(format!("out-{generation}"));
-    fs::create_dir(&into)?;
-    let selected = select(&config, "t", None, None)?.context("recovered version")?;
-    let restored = restore(
-        selected,
-        &bip39::Mnemonic::parse(&fx.phrase)?,
-        &RestoreOptions {
-            into: into.clone(),
-            overwrite: false,
-            wider_modes: false,
-            temp_dir: None,
-        },
-    )
-    .await?;
-    assert_eq!(fs::read(into.join(fx.file.strip_prefix("/")?))?, expected);
-    assert!(restored.is_complete(), "{restored:?}");
-    Ok(())
 }
 
 #[tokio::test]

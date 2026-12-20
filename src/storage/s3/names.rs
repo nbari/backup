@@ -137,6 +137,13 @@ impl Root {
         format!("{}{shard}/protection-{hex}", self.sharded_prefix(dir))
     }
 
+    /// Accept only the exact spelling the diagnostic would have written.
+    pub(super) fn is_head_delete_probe(&self, name: &str) -> bool {
+        name.rsplit_once('-')
+            .and_then(|(_, suffix)| u128::from_str_radix(suffix, 16).ok())
+            .is_some_and(|nonce| self.delete_probe("heads", nonce) == name)
+    }
+
     /// Whether `name` is that of a probe: the probe prefix and 32 lowercase
     /// hex digits, nothing else.
     #[must_use]

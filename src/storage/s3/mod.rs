@@ -12,6 +12,7 @@ mod body;
 pub(crate) mod canary;
 mod delete;
 pub mod error;
+pub(crate) mod head_history;
 mod list;
 mod lock;
 mod multipart;

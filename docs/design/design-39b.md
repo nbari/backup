@@ -537,12 +537,47 @@ cursor or a foreign entry. Reaching a bound is not completion. Version IDs
 are opaque: compare them for equality only, and check progress by the key
 order and the (key, ID) pairs seen.
 
+**Step 3 choices (still disabled).** Apply the page budget independently
+to history and to the ordinary, name-ordered inventory. Require completion
+before page 1,024; a full 1,000-row page is complete only with an explicit
+final flag and neither next marker. Refuse an empty continuation. Check
+canonical names, byte lengths, ETags and modification instants in both
+directions, not just generation counts. Only an exact lowercase probe
+spelling with marker-only history is diagnostic. Keep the pair index for
+those markers and the unmatched heads in disposable SQLite scratch; never
+reuse an inventory for another phase. A failed recheck withholds that
+destination's dependent cleanup and all pack deletes, not independent head
+or catalog cleanup elsewhere. No version is removed to resolve ambiguity.
+
+The AWS capture of 2026-12-20 (`tests/fixtures/s3/aws-list-versions-*.xml`,
+`max-keys=2`) shows both kinds of continuation. The fixtures use a fake
+64-hex owner ID and reconstruct the redacted prefix from the request URLs.
+After the marker and first data version of `heads/0001`, the next page
+starts with its older version, then gives `heads/00010`. The last page
+starts at a new key, `heads/0002`.
+The captured marker itself blocks reclamation regardless of what follows it.
+
+Require both cursor echoes and check `IsLatest` across the boundary. A
+server can echo `version-id-marker` but ignore it and skip older versions.
+When a truncated page ends at `(K, v)`, keep the rows for `K`, including
+diagnostic markers. Include each continuation's leading rows for `K`.
+Defer the check only while the continuation is itself truncated at `K`.
+As soon as a page moves past `K` or ends the listing, make one extra
+`ListObjectVersions` request with `prefix=K` and no markers. Read it with
+the same strict checks. The rows for exactly `K` precede any longer name
+with that prefix and must match the combined run in order, field for field.
+Keep at most 1,001 rows: that many cannot match a 1,000-row check page.
+Refuse truncation at `K` on the check page; truncation at a suffix neighbor
+is fine. Do not follow the check page's cursors or count its rows again.
+
 **Strict, lossless reads.** The proof boundary does not rely on the typed
 results of s3m-core. The listing's raw XML goes through
 `storage::s3::proof_xml` (no defaulted field, mixed content refused), which
 keeps data versions and delete markers in the order the document gives
-them; the typed result splits them into two vectors and loses the order at a
-page boundary. The retention and legal-hold answers are read as raw status
+them; the ordinary typed result splits them into two vectors and loses the
+order at a page boundary. The ordered reader in 0.29.1 keeps that order
+but skips unknown entries, so the gate checks the raw document and decodes
+its ordered entries itself. The retention and legal-hold answers are read as raw status
 and body and checked as below, never as deserialized values. Pin fixtures
 for a cursor pair that straddles a version/marker boundary, and for strict
 success and error envelopes of each read.

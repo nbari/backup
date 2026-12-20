@@ -103,6 +103,20 @@ async fn live_refusals_leave_even_the_first_disk_and_catalog_untouched() -> Resu
     let tmp = File::open(fx.disk.join(fx.namespace.as_str()).join(".tmp"))?;
     tmp.set_modified(SystemTime::UNIX_EPOCH)?;
     let changed = tmp.metadata()?.modified()?;
+    let histories = Arc::new(AtomicUsize::new(0));
+    let seen = histories.clone();
+    let heads = format!("{}/{}/heads/", fx.prefix, fx.namespace);
+    shared().0.add_hook(move |request, _| {
+        if request.query.contains_key("versions")
+            && request
+                .query
+                .get("prefix")
+                .is_some_and(|p| p.starts_with(&heads))
+        {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    });
     for (reply, locked, reason) in refusals() {
         let key = format!("admin-{}", fx.prefix);
         shared().0.add_hook(move |request, state| {
@@ -137,6 +151,7 @@ async fn live_refusals_leave_even_the_first_disk_and_catalog_untouched() -> Resu
             // Even a pass that only checks for versioned receipts opens
             // private staging first. Neither live entry may start one.
             assert!(!fx.staging().try_exists()?, "{message}");
+            assert_eq!(histories.load(Ordering::Relaxed), 0, "{message}");
             assert_eq!(traffic.writes.load(Ordering::Relaxed), 0, "{message}");
             assert_eq!(tmp.metadata()?.modified()?, changed, "{message}");
             assert!(catalog_files(&fx.config)? == before, "{message}");

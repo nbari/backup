@@ -63,6 +63,14 @@ impl Summary {
     }
 }
 
+pub(super) fn scratch_directory(config: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(crate::engine::scratch::SCRATCH_PREFIX)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(config)
+}
+
 pub(crate) async fn run(
     request: &Request<'_>,
     lock: Arc<CatalogLock>,
@@ -80,9 +88,7 @@ pub(crate) async fn run(
         |catalog| recipient.unlock(request.name, catalog),
     )
     .await?;
-    let directory = tempfile::Builder::new()
-        .prefix(crate::engine::scratch::SCRATCH_PREFIX)
-        .tempdir_in(request.config)?;
+    let directory = scratch_directory(request.config)?;
     let scratch = Scratch::ready(directory.path())?;
     let readonly = Recorder::new(admitted.catalog.clone(), lock.clone());
     let key = admitted.key.clone();
@@ -203,17 +209,17 @@ async fn already_clean(
     Ok(Some(summary))
 }
 
-struct Prune<'a> {
+pub(super) struct Prune<'a> {
     publisher: &'a Publisher<'a>,
     outlets: &'a [Outlet<'a>],
     catalog: &'a SqliteCatalog,
-    summary: Summary,
+    pub(super) summary: Summary,
     remaining_publications: u8,
     recipient: sweep::Recipient<'a>,
 }
 
 impl<'a> Prune<'a> {
-    fn new(
+    pub(super) fn new(
         publisher: &'a Publisher<'a>,
         outlets: &'a [Outlet<'a>],
         catalog: &'a SqliteCatalog,
@@ -350,7 +356,9 @@ impl<'a> Prune<'a> {
             let published =
                 publish_barriers(self.publisher, &selected, &mut self.remaining_publications)
                     .await?;
-            let retry = self.clean_once(stopped, &published.troubles).await?;
+            // Versioned admission stays off until qualified dispatch and
+            // resume land. No live cleanup can supply a history gate yet.
+            let retry = self.clean_once(stopped, &published.troubles, None).await?;
             if !retry || self.remaining_publications == 0 {
                 break;
             }
@@ -358,10 +366,25 @@ impl<'a> Prune<'a> {
         Ok(())
     }
 
-    async fn clean_once(&mut self, stopped: &Troubles, publications: &Troubles) -> Result<bool> {
+    pub(super) async fn clean_once(
+        &mut self,
+        stopped: &Troubles,
+        publications: &Troubles,
+        history: Option<&preflight::history::Gate>,
+    ) -> Result<bool> {
         let headless = self.catalog.never_published()?;
-        let failures: Vec<_> = stopped.iter().chain(publications).cloned().collect();
+        let mut failures: Vec<_> = stopped.iter().chain(publications).cloned().collect();
+        let base = self.publisher.scratch.directory();
+        if let Some(gate) = history {
+            for at in self.outlets {
+                if let Err(error) = gate.recheck(at, base).await {
+                    failures.push((at.dest_id, format!("{error:#}")));
+                }
+            }
+        }
         let heads = heads::remove_old_heads(self.publisher, self.outlets, &failures).await;
+        #[cfg(test)]
+        super::fault::check(super::fault::Point::BeforeSweep)?;
         let mut blocked = None;
         let mut retry = false;
         for ((at, head), summary) in self
@@ -382,6 +405,14 @@ impl<'a> Prune<'a> {
                 retry |= head.publication_requested;
                 summary.reasons.push(format!("head cleanup: {reason}"));
                 proof_failed = true;
+            } else if !headless
+                && let Some(gate) = history
+                && let Err(error) = gate.recheck(at, base).await
+            {
+                summary
+                    .reasons
+                    .push(format!("catalog sweep withheld: {error:#}"));
+                proof_failed = true;
             } else if !headless {
                 proof_failed |=
                     Self::sweep_at(self.publisher, at, head, summary, &mut self.recipient).await;
@@ -392,6 +423,19 @@ impl<'a> Prune<'a> {
         }
         #[cfg(test)]
         super::fault::check(super::fault::Point::AfterHeads)?;
+        // Credit at a different destination cannot rule out a dependency
+        // on a hidden head. Recheck the whole cohort before any pack work.
+        if blocked.is_none()
+            && let Some(gate) = history
+            && self.has_pack_work()?
+        {
+            for at in self.outlets {
+                if let Err(error) = gate.recheck(at, base).await {
+                    blocked = Some(format!("pack cleanup withheld: {error:#}"));
+                    break;
+                }
+            }
+        }
         Ok(self.clean_packs(&heads, blocked, headless).await? || retry)
     }
 

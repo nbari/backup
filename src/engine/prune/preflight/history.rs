@@ -1,0 +1,148 @@
+//! A history check is good for one phase only. Keep the bucket bindings,
+//! not the inventories, between phases.
+
+use super::{Admitted, Outlet, Path, Retention, S3Store, Store};
+use crate::storage::s3::{canary::Binding, head_history::Observation};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, params};
+use std::collections::BTreeMap;
+
+struct Site {
+    marker: [u8; 16],
+    setting: Option<Retention>,
+    binding: Option<Binding>,
+}
+
+pub(in crate::engine::prune) struct Gate(BTreeMap<i64, Site>);
+
+impl Gate {
+    /// Before a clean return or any canary, including on restart. Check
+    /// every S3 site, even when admission found no current head.
+    pub(in crate::engine::prune) async fn inspect(
+        admitted: &Admitted,
+        base: &Path,
+    ) -> Result<Self> {
+        let mut sites = BTreeMap::new();
+        for (dest, label, store, _) in &admitted.entries {
+            let Store::S3(s3) = store else { continue };
+            let binding = s3
+                .versioned_binding(dest.retention)
+                .await
+                .with_context(|| format!("Cannot classify {label}"))?;
+            if binding.is_some() {
+                check(s3, base).await?;
+            }
+            sites.insert(
+                dest.id,
+                Site {
+                    marker: dest.ident.context("missing authenticated marker")?,
+                    setting: dest.retention,
+                    binding,
+                },
+            );
+        }
+        Ok(Self(sites))
+    }
+
+    pub(in crate::engine::prune) async fn recheck(
+        &self,
+        at: &Outlet<'_>,
+        base: &Path,
+    ) -> Result<()> {
+        let Store::S3(s3) = at.store else {
+            ensure!(!self.0.contains_key(&at.dest_id), "S3 destination changed");
+            return Ok(());
+        };
+        let site = self
+            .0
+            .get(&at.dest_id)
+            .context("unclassified S3 destination")?;
+        ensure!(
+            site.marker == at.ident && s3.versioned_binding(site.setting).await? == site.binding,
+            "head history binding changed at {}",
+            at.name
+        );
+        if site.binding.is_some() {
+            check(s3, base).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn check(s3: &S3Store, base: &Path) -> Result<()> {
+    let count = inventory(s3, base).await.with_context(|| {
+        format!(
+            "Cannot confirm head history at {}; inspect versions and delete markers manually",
+            s3.label()
+        )
+    })?;
+    if count != 0 {
+        tracing::debug!(
+            destination = s3.label(),
+            count,
+            "diagnostic delete markers under heads/"
+        );
+    }
+    Ok(())
+}
+
+/// Match the inventories in both directions. A generation has just one
+/// canonical name. Only diagnostic names can have a second row, and IDs
+/// there are opaque, unique within that name, not ordered.
+pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
+    let file = tempfile::NamedTempFile::new_in(base)?;
+    let db = Connection::open(file.path())?;
+    db.execute_batch(
+        "PRAGMA journal_mode = OFF;
+         PRAGMA synchronous = OFF;
+         PRAGMA cache_size = -2048;
+         CREATE TABLE Heads (gen INTEGER PRIMARY KEY, size INTEGER, modified TEXT, etag TEXT) STRICT;
+         CREATE TABLE Diagnostics (name TEXT, id TEXT, PRIMARY KEY(name, id)) WITHOUT ROWID;",
+    )?;
+    let mut diagnostics = 0;
+    s3.head_history(|entry| {
+        match entry {
+            Observation::Diagnostic { name, id } => {
+                ensure!(
+                    db.prepare_cached("INSERT OR IGNORE INTO Diagnostics VALUES (?, ?)")?
+                        .execute([name, id])?
+                        == 1,
+                    "duplicate diagnostic version ID"
+                );
+                diagnostics += 1;
+            }
+            Observation::Version(head) => {
+                db.prepare_cached("INSERT INTO Heads VALUES (?, ?, ?, ?)")?
+                    .execute(params![
+                        i64::try_from(head.generation.get())?,
+                        i64::try_from(head.size)?,
+                        head.modified.to_string(),
+                        head.etag
+                    ])?;
+            }
+            Observation::Current(head) => {
+                ensure!(
+                    db.prepare_cached(
+                        "DELETE FROM Heads WHERE gen = ? AND size = ? AND modified = ? AND etag = ?"
+                    )?
+                    .execute(params![
+                        i64::try_from(head.generation.get())?,
+                        i64::try_from(head.size)?,
+                        head.modified.to_string(),
+                        head.etag
+                    ])? == 1,
+                    "current head {} disagrees with its history",
+                    head.generation
+                );
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    ensure!(
+        !db.query_row("SELECT EXISTS(SELECT 1 FROM Heads)", [], |row| row
+            .get::<_, bool>(0))?,
+        "a head version is missing from the current inventory"
+    );
+    Ok(diagnostics)
+}

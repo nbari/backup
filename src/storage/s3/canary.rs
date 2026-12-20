@@ -61,6 +61,24 @@ impl S3Store {
         setting: Option<Retention>,
         bytes: &[u8; 16],
     ) -> Result<Option<Sample>> {
+        let Some(binding) = self.versioned_binding(setting).await? else {
+            return Ok(None);
+        };
+        let mut store = self.clone();
+        store.checksummed = binding.lock != Lock::Off;
+        let blob = Spooled::of(bytes.to_vec());
+        Ok(Some(Sample {
+            store,
+            binding,
+            key: ObjectKey::PruneCanary(blob.digest()),
+            blob,
+        }))
+    }
+
+    pub(crate) async fn versioned_binding(
+        &self,
+        setting: Option<Retention>,
+    ) -> Result<Option<Binding>> {
         if self.prunes_r2() {
             return Ok(None);
         }
@@ -74,9 +92,7 @@ impl S3Store {
         {
             return Ok(None);
         }
-        let mut store = self.clone();
-        store.checksummed = lock != Lock::Off;
-        let binding = Binding {
+        Ok(Some(Binding {
             place: self
                 .s3()
                 .endpoint()
@@ -87,13 +103,6 @@ impl S3Store {
             mfa_disabled,
             lock,
             setting: setting.map(|s| (s.mode(), s.days())),
-        };
-        let blob = Spooled::of(bytes.to_vec());
-        Ok(Some(Sample {
-            store,
-            binding,
-            key: ObjectKey::PruneCanary(blob.digest()),
-            blob,
         }))
     }
 }
@@ -245,6 +254,6 @@ impl Sample {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id != "null" && id.bytes().all(|c| c.is_ascii_graphic())
 }

@@ -170,7 +170,7 @@ async fn bound_history_and_hold_are_rechecked_after_expiry() -> Result<()> {
     });
     let held = pass(&sites, &dir, 60).await;
     mock.add_hook(|r, s| {
-        if !r.query.contains_key("versions") {
+        if !r.query.contains_key("versions") || !r.query.get("prefix")?.ends_with(".canary") {
             return None;
         }
         let xml = String::from_utf8(versioned(r, s)?.body).ok()?;
