@@ -214,7 +214,6 @@ pub(super) struct Prune<'a> {
     outlets: &'a [Outlet<'a>],
     catalog: &'a SqliteCatalog,
     pub(super) summary: Summary,
-    remaining_publications: u8,
     recipient: sweep::Recipient<'a>,
 }
 
@@ -229,7 +228,6 @@ impl<'a> Prune<'a> {
             publisher,
             outlets,
             catalog,
-            remaining_publications: 2,
             recipient,
             summary: Summary {
                 destinations: outlets
@@ -264,39 +262,50 @@ impl<'a> Prune<'a> {
             }
         }
         stopped.extend(repack::settle(self.publisher, &proved).await?);
-        let old_work = self.outlets.iter().try_fold(false, |pending, at| {
-            Ok::<_, anyhow::Error>(
-                pending
-                    || self.catalog.pack_cleanup_pending(at.dest_id, at.ident)?
-                    || self.catalog.archival_pending(at.ident)?,
-            )
-        })?;
+        let mut old_work = false;
+        let mut only_r2_work = true;
+        for at in self.outlets {
+            if self.catalog.pack_cleanup_pending(at.dest_id, at.ident)?
+                || self.catalog.archival_pending(at.ident)?
+            {
+                old_work = true;
+                only_r2_work &= matches!(at.store, crate::storage::Store::S3(s3) if s3.prunes_r2());
+            }
+        }
         let active = Selection::new(request.policy, now).active();
+        if active && !stopped.is_empty() {
+            self.summary.retention_pending = Some(if proved.len() == self.outlets.len() {
+                "a destination with stopped work must settle before applying the policy".into()
+            } else {
+                "a locked R2 canary prevented proof of deletion; retention not applied".into()
+            });
+        }
         if old_work {
             emit(Event::Phase("Settling earlier prune work"))?;
             self.cleanup(&stopped).await?;
-            if active {
+            if !active || !stopped.is_empty() {
+                return Ok(());
+            }
+            // Only earlier work confined to R2 may share this invocation
+            // with a new mark. Settlement must have no failures and leave
+            // exactly the keys locked this time at each destination.
+            if !only_r2_work
+                || !super::delete::pending_matches_locks(self.catalog, self.outlets)?
+                || self.summary.pending()
+            {
                 self.summary.retention_pending = Some(
                     "apply the policy in a later invocation after earlier work settles".into(),
                 );
+                return Ok(());
             }
-            return Ok(());
         }
-        if active {
-            if stopped.is_empty() {
-                emit(Event::Phase("Checking and applying the retention policy"))?;
-                if let Err(error) = self.retire(request, now, prepared_mark).await {
-                    self.summary.retention_pending = Some(format!("{error:#}"));
-                } else {
-                    #[cfg(test)]
-                    super::fault::check(super::fault::Point::AfterMark)?;
-                }
+        if active && stopped.is_empty() {
+            emit(Event::Phase("Checking and applying the retention policy"))?;
+            if let Err(error) = self.retire(request, now, prepared_mark).await {
+                self.summary.retention_pending = Some(format!("{error:#}"));
             } else {
-                self.summary.retention_pending = Some(if proved.len() == self.outlets.len() {
-                    "a destination with stopped work must settle before applying the policy".into()
-                } else {
-                    "a locked R2 canary prevented proof of deletion; retention not applied".into()
-                });
+                #[cfg(test)]
+                super::fault::check(super::fault::Point::AfterMark)?;
             }
         }
         emit(Event::Phase(
@@ -346,6 +355,9 @@ impl<'a> Prune<'a> {
     }
 
     async fn cleanup(&mut self, stopped: &Troubles) -> Result<()> {
+        // Settling a previous mark may itself publish a newer pair. A new
+        // mark needs two acknowledgments of its own, never the old proof.
+        let mut remaining_publications = 2;
         for _ in 0..=2 {
             let selected: Vec<_> = self
                 .outlets
@@ -354,12 +366,11 @@ impl<'a> Prune<'a> {
                 .filter(|at| !stopped.iter().any(|(id, _)| *id == at.dest_id))
                 .collect();
             let published =
-                publish_barriers(self.publisher, &selected, &mut self.remaining_publications)
-                    .await?;
+                publish_barriers(self.publisher, &selected, &mut remaining_publications).await?;
             // Versioned admission stays off until qualified dispatch and
             // resume land. No live cleanup can supply a history gate yet.
             let retry = self.clean_once(stopped, &published.troubles, None).await?;
-            if !retry || self.remaining_publications == 0 {
+            if !retry || remaining_publications == 0 {
                 break;
             }
         }

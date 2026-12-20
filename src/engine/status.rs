@@ -5,7 +5,7 @@
 use crate::{
     db::sqlite::{CatalogStatus, DestinationStatus, LatestVersion, Publication, Tally},
     engine::prune::open_catalog,
-    storage::DestinationKind,
+    storage::{DestinationKind, s3::S3Store},
     utils::format::{escaped_text, format_duration, utc},
 };
 use anyhow::Result;
@@ -222,10 +222,16 @@ impl Report {
         if destination.retiring.count > 0 || destination.deletes.pending > 0 {
             field(out, "  Prune", &prune_state(destination))?;
         }
-        // A refusal is the error a destination gave, as it was stored: its
-        // control characters are escaped so it stays on its line.
-        for refusal in &destination.deletes.refusals {
-            field(out, "  Refused delete", &escaped_text(refusal))?;
+        for notice in &destination.deletes.refusals {
+            let locked = notice
+                .split_once(": ")
+                .is_some_and(|(_, reason)| reason.starts_with(S3Store::LOCK_REASON));
+            let label = if locked {
+                "  Locked delete"
+            } else {
+                "  Refused delete"
+            };
+            field(out, label, &escaped_text(notice))?;
         }
         Ok(())
     }
@@ -308,7 +314,7 @@ fn catalog_state(publication: Publication) -> String {
 
 fn prune_state(destination: &DestinationStatus) -> String {
     format!(
-        "{} retiring pack(s) ({}), {} delete(s) pending, {} refused",
+        "{} retiring pack(s) ({}), {} delete(s) pending, {} with reasons",
         destination.retiring.count,
         bytes(destination.retiring.bytes),
         destination.deletes.pending,

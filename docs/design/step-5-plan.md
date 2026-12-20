@@ -59,6 +59,28 @@ as amended below. [Issue #44](https://github.com/nbari/backup/issues/44) ·
   that lifts the restriction. A canary proves rights on its own key. A later
   denial leaves work pending.
 
+## Scheduled retention under an R2 bucket rule (#59)
+
+Settle first. If any disk or unversioned S3 destination had earlier prune
+work, apply the policy in a later invocation, even in a backup with R2.
+When only R2 had earlier work, continue if every canary passed, settlement
+succeeded and each marker's pending archival keys equal the keys refused
+by `ObjectLockedByBucketPolicy` in this invocation. Both sets can be empty
+after a rule is lifted. A saved reason is not proof of a lock. A denial,
+uncertain answer, stopped write or publication, or failed proof still
+blocks the mark.
+
+Keep the writer lock and pinned stores, not the previous deletion proofs.
+The new mark checks its own inventory, repack baseline and counted coverage
+outside the new retirement set. Earlier retiring copies never count; their
+maps still pin encodings and wraps. The mark can only raise the barrier.
+Allow two barrier publications per mark: settling the earlier one can
+itself need a newer pair. Prove the resulting pair and all survivors again
+before deleting packs, including retries. A pending pack keeps its barrier
+until settlement. Authenticate locked old heads and pin their closures
+again before sweeping; recheck pending manifests and pieces against age
+and the new pins. Do not resend locked keys in the same invocation.
+
 ## Mark and retire
 
 - Mark kept versions, entry intervals, live contents and live chunks in
@@ -202,9 +224,10 @@ Budget inventory and confirmation LISTs by page and family, one authentication
 GET per eligible old head and digest reads deduplicated within each marker
 and attempt. Count closure and inherited-piece reads, mark witness reads,
 dispatch proofs and repack reads separately from creates. Allow one baseline
-and two clean-path barrier publications. For 100,000 pack deletes, batches
-and their absence pages cost about 200 requests plus initial inventory and
-retries. Measure RSS, scratch disk, requests, bytes and time at 10⁶ entries
+and up to two barrier publications per mark: up to four barrier publications
+when settling a previous mark and applying a new one. For 100,000 pack
+deletes, batches and their absence pages cost about 200 requests plus initial
+inventory and retries. Measure RSS, scratch disk, requests, bytes and time at 10⁶ entries
 and 10⁵ packs before setting concurrency defaults.
 
 ## Commits

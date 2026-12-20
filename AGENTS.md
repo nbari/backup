@@ -796,8 +796,13 @@ Prune publishes retirement barriers, removes
 older heads, sweeps unreachable catalog objects, and proves retiring packs
 can go. Each pass uses the same marker-pinned stores. If the survivor proof
 requires newer retained catalogs, prune can repeat those stages within two
-barrier publications for the invocation. A stopped pass resumes with fresh
-proof even without a policy. A failure at one destination does not stop
+barrier publications per mark. After settling earlier prune work, a policy
+can run in the same invocation only if every destination with earlier work
+was R2, settlement succeeded and each marker's pending archival keys match
+exactly its lock refusals in this invocation (both sets may be empty).
+Give the new mark its own publication budget and repeat
+the closure and survivor proofs. A stopped pass resumes with fresh proof
+even without a policy. A failure at one destination does not stop
 another destination from cleaning up its catalog. A failed proof of credit
 or surviving data keeps the pack deletes that depend on it pending.
 
@@ -837,10 +842,10 @@ work, the number of known orphan packs to look for, and the pins in available
 local closure evidence. It opens no destination
 and takes no writer lock. Live prune reports expired versions, deleted packs
 and bytes, heads removed, catalog objects swept, and why work remains. Age
-and R2 locks on archival deletes are successful deferrals. Report the
-locked count and an example even on success. A locked canary, a denied
-delete or a failed proof still fails. Unsettled work that needs attention returns
-status 1, and a busy lock returns 75.
+and R2 locks on archival deletes are successful deferrals. Without `-q`,
+report the locked count and an example even on success. A locked canary,
+a denied delete or a failed proof still fails. Unsettled work that needs
+attention returns status 1, and a busy lock returns 75.
 
 Each marker retains the local checked state of its two latest acknowledged
 heads. `PublicationHeads.retained` selects them, and `closure_valid` is cleared

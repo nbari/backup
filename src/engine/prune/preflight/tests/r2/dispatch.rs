@@ -149,5 +149,19 @@ async fn a_lock_on_the_first_page_does_not_stop_later_pages() -> Result<()> {
         && posts == 3),
         "{pending:?}, {posts} posts"
     );
+    let outlets = [Outlet {
+        dest_id: dest.id,
+        name: &fx.target,
+        store: &store,
+        ident,
+        seen: 0,
+    }];
+    let matches = || crate::engine::prune::delete::pending_matches_locks(&catalog, &outlets);
+    assert!(matches()?);
+    catalog.deactivate_sweep_intent(pending.first().context("locked piece")?, "now pinned")?;
+    assert!(!matches()?, "the lock has no pending intent");
+    let other = pieces.last().context("another piece")?;
+    catalog.record_archival_deletes(dest.id, ident, std::slice::from_ref(other), 0)?;
+    assert!(!matches()?, "one intent and one lock, but different keys");
     Ok(())
 }

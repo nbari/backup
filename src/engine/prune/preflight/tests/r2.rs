@@ -4,6 +4,7 @@ use crate::storage::s3::mock::{ACCOUNT, State, cloud};
 mod dispatch;
 mod locks;
 mod places;
+mod policy;
 mod sweep;
 
 // The two capability reads name no prefix. Only these tests share cloud().

@@ -2,7 +2,7 @@
 
 use crate::{
     db::sqlite::{Destination, SqliteCatalog},
-    engine::destination,
+    engine::{destination, publish::Outlet},
     storage::{BlobStore, Store},
     utils::tag::CatalogKey,
 };
@@ -247,6 +247,41 @@ fn kind_of(key: &crate::storage::ObjectKey) -> &'static str {
         ObjectKey::CatalogPiece(..) => "piece",
         _ => "",
     }
+}
+
+/// Compare active intents to the refusals held by these pinned stores,
+/// never to reasons saved during an earlier invocation.
+pub(super) fn pending_matches_locks(
+    catalog: &SqliteCatalog,
+    outlets: &[Outlet<'_>],
+) -> Result<bool> {
+    for at in outlets {
+        let Store::S3(s3) = at.store else {
+            if catalog.archival_pending(at.ident)? {
+                return Ok(false);
+            }
+            continue;
+        };
+        // Recording an attempt supersedes the previous one for that name,
+        // so membership and equal counts prove equality without a second set.
+        let mut remaining = s3.locked_count();
+        let mut cursor = None;
+        loop {
+            let page = name_page(catalog, at.ident, cursor.as_ref(), None)?;
+            let Some(last) = page.last() else { break };
+            if page.len() > remaining
+                || page.iter().any(|row| row.confirmed || !s3.locked(&row.key))
+            {
+                return Ok(false);
+            }
+            remaining -= page.len();
+            cursor = Some(cursor_of(last));
+        }
+        if remaining != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn note_all(

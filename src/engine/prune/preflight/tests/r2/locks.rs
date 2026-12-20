@@ -279,6 +279,10 @@ async fn an_unreadable_locked_closure_does_not_hold_back_a_released_pack() -> Re
         (0, 1, 0)
     );
     // The kept version is still whole after that pack is gone.
+    deep_verify_and_restore(&fx, "after-unreadable").await
+}
+
+pub(super) async fn deep_verify_and_restore(fx: &Fixture, slot: &str) -> Result<()> {
     actions::verify::handle(
         Action::Verify {
             name: "t".into(),
@@ -291,7 +295,7 @@ async fn an_unreadable_locked_closure_does_not_hold_back_a_released_pack() -> Re
         &GlobalArgs::new(&fx.config, true),
     )
     .await?;
-    fx.recover_since(&fx.target, "after-unreadable", 3).await
+    fx.recover_since(&fx.target, slot, 3).await
 }
 
 #[tokio::test]
@@ -343,17 +347,5 @@ async fn a_prefix_lock_defers_only_locked_deletes_then_deep_verify_and_restore_p
     answers(|request, state| state.r2_rule(request, |_| false));
     fx.prune(None, 0).await?.0?;
     assert!(!fx.catalog()?.archival_pending(ident)?);
-    actions::verify::handle(
-        Action::Verify {
-            name: "t".into(),
-            repair: false,
-            temp_dir: None,
-            deep: true,
-            wait: false,
-            protection: false,
-        },
-        &GlobalArgs::new(&fx.config, true),
-    )
-    .await?;
-    fx.recover_since(&fx.target, "after-retention", 3).await
+    deep_verify_and_restore(&fx, "after-retention").await
 }

@@ -1281,9 +1281,15 @@ Object Lock. Keep the rules stable during prune.
 
 Prune can expire versions before it can free their space. It skips locked
 objects, reports the destination, an object name and how many remain
-locked, and continues with other eligible deletes. Run
-`backup prune mybackup` without a new policy to retry pending work. Space returns when
-the object's lock has expired and a prune confirms deletion.
+locked, and continues with other eligible deletes. Keep the same command
+on your schedule, for example `backup prune mybackup --keep-last 7`.
+Each prune retries earlier deletes first. If only R2 had earlier work,
+prune can then apply the policy even if the rule still protects some
+objects. Those locks alone give exit `0`. If a disk or another S3 provider
+also had earlier work, prune settles it and asks you to run the policy
+again (exit `1`). A locked canary, a denied or unacknowledged delete or
+a failed proof also gives exit `1`. Space returns when a prune confirms
+deletion after the lock expires or the rule is lifted.
 
 A locked old head keeps its manifest and every catalog piece it names.
 Prune reports how many such heads it pinned. It can still reclaim unlocked
@@ -1291,6 +1297,12 @@ manifests and pieces more than 24 hours old that no retained, pending or
 locked catalog or pending reuse base needs. Once prune deletes an old head,
 it can reclaim those objects in the same pass, subject to the same checks.
 Keeping a catalog does not keep file data from expired versions.
+
+Under a standing rule, each scheduled prune can publish up to four
+barrier heads per destination: two to settle the previous policy and two
+for the new one. The rule locks each new head, manifest and catalog piece
+for its full term. Budget for catalog storage that grows with how often
+you prune times the length of the lock period.
 
 For unattended pruning, the configuration directory keeps a local page
 map for each R2 publication until prune accounts for the remaining heads.

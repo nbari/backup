@@ -201,6 +201,8 @@ impl S3Store {
         }
     }
 
+    pub(crate) const LOCK_REASON: &str = "R2 bucket lock: ";
+
     pub(super) fn record_lock(&self, key: &ObjectKey) -> String {
         let name = self.name(key);
         if matches!(key, ObjectKey::PruneCanary(_)) {
@@ -213,12 +215,26 @@ impl S3Store {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(key.clone());
         }
-        format!("R2 bucket lock: {name} pending; history may already have expired")
+        format!(
+            "{}{name} pending; the next prune tries it again",
+            Self::LOCK_REASON
+        )
     }
 
     pub(crate) fn locked(&self, key: &ObjectKey) -> bool {
         matches!(&self.prune, Mode::R2(locks) if locks.archival.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).contains(key))
+    }
+
+    pub(crate) fn locked_count(&self) -> usize {
+        match &self.prune {
+            Mode::Strict => 0,
+            Mode::R2(locks) => locks
+                .archival
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+        }
     }
 
     pub(crate) fn locked_summary(&self) -> Option<String> {

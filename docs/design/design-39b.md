@@ -884,3 +884,5 @@ GOVERNANCE (COMPLIANCE in examples, unset inherits), both IAM profiles with
    or that code per key in a 200 `DeleteObjects`) stops the prune, names the
    destination and key, and keeps every intent; kept versions are never
    touched. No flag and no second token. Notes: backup-design/design-58.md.
+   **#59 supersedes “stops the prune”:** prune defers and retries a locked
+   archival delete, and a scheduled policy keeps applying under a standing rule.
