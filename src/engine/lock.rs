@@ -510,9 +510,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn check_gate_opens(lock_name: &str, take: impl Fn(&Path) -> Result<()>) -> Result<()> {
-        use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
-        use std::mem::MaybeUninit;
-
         for alias in [None, Some("t.db"), Some("t.db-journal")] {
             let tmp = config_dir()?;
             let dir = tmp.path();
@@ -527,24 +524,7 @@ mod tests {
                 lock.clone()
             };
 
-            // Watch the inode, not the directory: a close through its other
-            // name must be visible. No setup write is in the observation.
-            let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
-            let wd = inotify::add_watch(&watch, &watched, WatchFlags::CLOSE_WRITE)?;
-            let mut buf = [MaybeUninit::uninit(); 256];
-            let mut events = Reader::new(watch, &mut buf);
-            let mut closed_writable = || -> Result<bool> {
-                match events.next() {
-                    Ok(event) => {
-                        assert_eq!(event.wd(), wd);
-                        assert!(event.events().contains(ReadFlags::CLOSE_WRITE));
-                        Ok(true)
-                    }
-                    Err(Errno::AGAIN) => Ok(false),
-                    Err(err) => Err(err.into()),
-                }
-            };
-
+            let closed_writable = crate::engine::testing::writable_close(&watched)?;
             let result = take(dir);
             if let Some(name) = alias {
                 assert!(!closed_writable()?, "{lock_name} opened {name} for write");

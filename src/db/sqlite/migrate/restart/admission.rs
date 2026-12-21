@@ -1,6 +1,6 @@
 //! Exercise named admission on the actual interrupted DELETE-mode transaction.
 
-mod opens;
+pub(super) mod opens;
 mod preflight;
 
 use super::{STEP, interrupt};
@@ -24,7 +24,15 @@ use rusqlite::{Connection, ffi};
 use std::{cell::Cell, fs, path::Path};
 
 const CHILD: &str = "BACKUP_TEST_HOT_ADMISSION_DIR";
-const RECOGNIZED: &str = "This release cannot yet recover";
+/// What production still says of a pair whose private rollback is supported.
+pub(super) const RECOGNIZED: &str = "this release does not yet apply it to the live catalog";
+
+/// The whole sentence, after the catalog's path, for the format it rolled back to.
+pub(super) fn supported_reason(format: i64) -> String {
+    format!(
+        "a private rollback of a copy gives a supported catalog of format {format}; {RECOGNIZED}."
+    )
+}
 
 thread_local! {
     static REPLACE: Cell<bool> = const { Cell::new(false) };
@@ -81,7 +89,7 @@ impl Hot<'_> {
             assert!(message.contains(&escaped_path(self.path)), "{message}");
             assert_eq!(
                 message.contains(RECOGNIZED),
-                condition == RECOGNIZED,
+                condition.contains(RECOGNIZED),
                 "{message}"
             );
         }
@@ -134,7 +142,7 @@ async fn exercise(dir: &Path) -> Result<()> {
     let busy = reader_lock(&path, false)?;
     assert_eq!(exit::status(&locked.refused("in use", 1)?), 75);
     drop(busy);
-    let err = locked.refused(RECOGNIZED, 2)?;
+    let err = locked.refused(&supported_reason(STEP.oldest), 2)?;
     assert!(sqlite::needs_rollback(&err), "{err:#}");
     restrictions(&locked, dir, &original)?;
     retries(&locked, dir, &main, &original)

@@ -3,8 +3,10 @@
 mod admission;
 mod hot;
 mod reuse;
+mod trial;
 
 pub(super) use admission::before_retry;
+pub(super) use trial::{copied, trial_classified};
 
 use super::*;
 use crate::db::sqlite::{SqliteCatalog, create_metadata_schema};
@@ -18,6 +20,8 @@ use tokio::{
 const CHILD: &str = "BACKUP_TEST_MIGRATION_DIR";
 const STOP: &str = "BACKUP_TEST_MIGRATION_STOP";
 const MODE: &str = "BACKUP_TEST_MIGRATION_MODE";
+const STATE: &str = "BACKUP_TEST_MIGRATION_STATE";
+const WRITER: &str = "db::sqlite::migrate::restart::migration_writer_process";
 const LIMIT: Duration = Duration::from_secs(30);
 const STEP: Formats = Formats {
     oldest: CATALOG_FORMAT - 1,
@@ -70,19 +74,67 @@ fn migration_writer_process() -> Result<()> {
     let dir = Path::new(&dir);
     let lock = CatalogLock::try_acquire(dir, "t")?;
     seed(dir, &std::env::var(MODE)?)?;
+    if let Some(state) = std::env::var_os(STATE) {
+        return spill_committed(dir, state.to_str().context("Invalid committed state")?);
+    }
     let _formats = test_formats(STEP);
     bring_forward(&dir.join("t.db"), &lock)
 }
 
+/// Commit what a catalog of this kind holds before its transaction starts.
+/// The names say what the pair rolls back to, so a test reads its outcome.
+fn commit_state(dir: &Path, state: &str) -> Result<()> {
+    let conn = Connection::open(dir.join("t.db"))?;
+    match state {
+        "supported" => {}
+        "current" => conn.pragma_update(None, "user_version", STEP.current)?,
+        "newer" => conn.pragma_update(None, "user_version", STEP.current + 1)?,
+        "below" => conn.pragma_update(None, "user_version", STEP.oldest - 1)?,
+        "foreign" => conn.pragma_update(None, "application_id", 0x0bad_f00d)?,
+        "unmarked" => conn.pragma_update(None, "application_id", 0)?,
+        "legacy" => {
+            conn.pragma_update(None, "application_id", 0)?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE \"{}\" (x)",
+                crate::db::sqlite::EARLIER_VERSIONS_TABLE
+            ))?;
+        }
+        other => return Err(anyhow!("Unknown committed state {other}")),
+    }
+    Ok(())
+}
+
+/// The same spilled transaction as the migration's, over a catalog committed
+/// in `state`. Nothing is migrated: only the pair on disk is of interest.
+fn spill_committed(dir: &Path, state: &str) -> Result<()> {
+    commit_state(dir, state)?;
+    let conn = Connection::open(dir.join("t.db"))?;
+    conn.execute_batch(
+        "PRAGMA cache_size = 5;
+         BEGIN IMMEDIATE;
+         PRAGMA user_version = 9876;
+         UPDATE Config SET value = value || ':applied' WHERE name LIKE 'spill-%';",
+    )?;
+    stop_at("spill")
+}
+
 fn spawn(dir: &Path, mode: &str, point: &str) -> Result<Child> {
+    spawn_test(WRITER, dir, mode, point, None)
+}
+
+fn spawn_test(
+    test: &str,
+    dir: &Path,
+    mode: &str,
+    point: &str,
+    state: Option<&str>,
+) -> Result<Child> {
     Ok(Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "db::sqlite::migrate::restart::migration_writer_process",
-        ])
+        .args(["--exact", test])
         .env(CHILD, dir)
         .env(MODE, mode)
         .env(STOP, point)
+        .envs(state.map(|state| (STATE, state)))
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -107,8 +159,19 @@ async fn kill_and_wait(child: &mut Child) -> Result<()> {
 }
 
 async fn interrupt(dir: &Path, mode: &str, point: &str) -> Result<()> {
+    interrupt_test(WRITER, dir, mode, point, None).await
+}
+
+/// Run the named child test until it reports `point`, then kill it there.
+async fn interrupt_test(
+    test: &str,
+    dir: &Path,
+    mode: &str,
+    point: &str,
+    state: Option<&str>,
+) -> Result<()> {
     use std::os::unix::process::ExitStatusExt as _;
-    let mut child = spawn(dir, mode, point)?;
+    let mut child = spawn_test(test, dir, mode, point, state)?;
     let mut signal = vec![0; point.len()];
     let ready = timeout(LIMIT, async {
         let pipe = child.stderr.as_mut().context("Missing child pipe")?;

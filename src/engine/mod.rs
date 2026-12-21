@@ -19,6 +19,7 @@ pub mod run;
 #[cfg(test)]
 mod s3_tests;
 mod scratch;
+pub(crate) use scratch::{ROLLBACK_PREFIX, rollback_remnants};
 pub(crate) mod seal;
 pub mod show;
 pub mod status;

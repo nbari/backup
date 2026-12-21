@@ -3132,7 +3132,9 @@ leave a hot rollback journal. A writer retries the read-only probe while
 holding both backup locks. Before opening either lock file for writing,
 it refuses a lock that names the catalog or its rollback journal. Readers
 and writers check the journal name without following links before probing:
-if present it must be a regular file. When run as root they also require
+if present it must be a regular file. A reader can still open a catalog
+whose journal name is too long to exist in its directory. Other lookup
+errors are not treated as absence. When run as root they also require
 the journal to match the catalog's owner and group, with neither set-user-ID
 nor set-group-ID set. This keeps a read-only probe from changing the journal's
 ownership or permissions. The check and the open are separate: the
@@ -3146,9 +3148,21 @@ link. The journal must have a recognizable first header, supported page
 and sector sizes, a plausible original size, and no trailer that could
 name a super-journal.
 
-Even a pair that passes these checks is refused (exit 1): this release
-does not copy it, replay the journal, or open the live catalog to write.
-The checks cannot tell whether the journal came from this catalog. Keep
+For a pair on the configuration filesystem that passes these checks, the
+writer tries rollback **on a private copy only**, under both locks. It
+needs space in the configuration directory for both files, possible growth
+of the recovered catalog and filesystem overhead. It reports the input
+size and available space when known, even if closing an input fails; this is
+not a reservation. If the
+copy needs the same rollback and the recovered catalog is marked and
+supported, it reports its exact format. Even then it stops (exit 1):
+neither live file is opened for writing. A trusted link above the configuration
+directory is allowed. Cleanup tries each owned file independently and reports
+any remaining entries it can identify. A failed trial is not reused.
+If the process is killed, its private `.backup-scratch-rollback-*`
+directory may remain; a later trial reports it and starts afresh.
+
+The result cannot tell whether the journal came from this catalog. Keep
 the files together for offline recovery if their origin is uncertain;
 do not remove the journal or replace the catalog with the migration copy.
 

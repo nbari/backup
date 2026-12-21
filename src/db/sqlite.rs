@@ -3424,9 +3424,15 @@ fn unchanging_connection(db_path: &Path, refused: anyhow::Error) -> Result<(Read
     for (suffix, waiting) in BESIDE_A_DATABASE {
         let mut beside = file.clone().into_os_string();
         beside.push(suffix);
-        let pending = match std::fs::metadata(&beside) {
-            Ok(metadata) => metadata.len() > 0,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        let pending = match rustix::fs::stat(Path::new(&beside)) {
+            Ok(stat) => stat.st_size > 0,
+            Err(rustix::io::Errno::NOENT) => false,
+            Err(err)
+                if suffix == "-journal"
+                    && probe::impossible_journal(err, rustix::fs::CWD, Path::new(&beside)) =>
+            {
+                false
+            }
             Err(err) => {
                 return Err(refused.context(format!(
                     "Cannot tell whether the catalog {} has {waiting}: {err}",

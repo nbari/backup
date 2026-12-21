@@ -1,4 +1,7 @@
-//! Recognize the two inputs to a single-database rollback. Do not replay them.
+//! Pin the two inputs to a single-database rollback. Replay only private copies.
+
+mod scratch;
+mod trial;
 
 #[cfg(test)]
 mod tests;
@@ -11,7 +14,13 @@ use rustix::{
 };
 use std::{fs::File, os::unix::fs::FileExt as _, path::Path};
 
-pub(super) fn inspect(path: &Path, directory: &OwnedFd) -> Result<()> {
+pub(super) struct Inputs {
+    main: Input,
+    journal: Input,
+    original_bytes: u64,
+}
+
+pub(super) fn inspect(path: &Path, directory: &OwnedFd) -> Result<Inputs> {
     let parent = path.parent().context("Missing configuration directory")?;
     let name = path
         .file_name()
@@ -28,7 +37,7 @@ pub(super) fn inspect(path: &Path, directory: &OwnedFd) -> Result<()> {
         "Journal aliases catalog"
     );
     anyhow::ensure!(main.before.st_nlink == 1, "Catalog has another hard link");
-    check_journal(
+    let original_bytes = check_journal(
         &journal.file,
         u64::try_from(journal.before.st_size)?,
         u64::try_from(main.before.st_size)?,
@@ -44,7 +53,15 @@ pub(super) fn inspect(path: &Path, directory: &OwnedFd) -> Result<()> {
     for suffix in ["-wal", "-shm"] {
         exclude(directory, &format!("{name}{suffix}"), suffix)?;
     }
-    Ok(())
+    anyhow::ensure!(
+        base.st_dev == main.before.st_dev && base.st_dev == journal.before.st_dev,
+        "Catalog or journal is on another filesystem"
+    );
+    Ok(Inputs {
+        main,
+        journal,
+        original_bytes,
+    })
 }
 
 fn exclude(directory: &OwnedFd, name: &str, suffix: &str) -> Result<()> {
@@ -59,14 +76,14 @@ fn same_file(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
-struct Input<'a> {
+struct Input {
     file: File,
-    name: &'a str,
+    name: String,
     before: Stat,
 }
 
-impl<'a> Input<'a> {
-    fn open(directory: &OwnedFd, name: &'a str, uid: u32) -> Result<Self> {
+impl Input {
+    fn open(directory: &OwnedFd, name: &str, uid: u32) -> Result<Self> {
         let file = File::from(
             fs::openat(
                 directory,
@@ -82,12 +99,16 @@ impl<'a> Input<'a> {
             "{name} is not a regular file"
         );
         anyhow::ensure!(before.st_uid == uid, "Wrong owner of {name}");
-        Ok(Self { file, name, before })
+        Ok(Self {
+            file,
+            name: name.to_owned(),
+            before,
+        })
     }
 
     fn check(&self, directory: &OwnedFd) -> Result<()> {
         let after = fs::fstat(&self.file)?;
-        let named = fs::statat(directory, self.name, AtFlags::SYMLINK_NOFOLLOW)
+        let named = fs::statat(directory, &self.name, AtFlags::SYMLINK_NOFOLLOW)
             .with_context(|| format!("Cannot recheck {}", self.name))?;
         anyhow::ensure!(
             same_file(&after, &named),
@@ -96,7 +117,9 @@ impl<'a> Input<'a> {
         );
         let before = &self.before;
         anyhow::ensure!(
-            before.st_uid == after.st_uid
+            same_file(before, &after)
+                && before.st_gid == after.st_gid
+                && before.st_uid == after.st_uid
                 && before.st_mode == after.st_mode
                 && before.st_nlink == after.st_nlink
                 && before.st_size == after.st_size
@@ -115,7 +138,7 @@ impl<'a> Input<'a> {
 // header uses 512 (Unix VFS with POWERSAFE_OVERWRITE); only then does
 // the pager read the recorded geometry. We require a recognizable first
 // batch, not a complete last batch. Only the pager interprets records.
-fn check_journal(file: &File, len: u64, main: u64) -> Result<()> {
+fn check_journal(file: &File, len: u64, main: u64) -> Result<u64> {
     const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
     anyhow::ensure!(len >= 512, "Short initial journal header");
     let mut magic = [0; 8];
@@ -157,5 +180,5 @@ fn check_journal(file: &File, len: u64, main: u64) -> Result<()> {
         (1..u64::from(u32::MAX)).contains(&pages) && pages <= main / page + capacity,
         "Implausible original catalog size"
     );
-    Ok(())
+    Ok(pages * page)
 }

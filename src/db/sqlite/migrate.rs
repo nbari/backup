@@ -171,16 +171,18 @@ pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
                 Ok((_, None)) => return Ok(()),
                 Ok((source, Some(from))) => (source, from, gate),
                 Err(retry) if super::needs_rollback(&retry) => {
-                    rollback::inspect(&path, &directory).with_context(|| {
-                        format!(
-                            "Cannot recover {}. Leave the catalog and its sidecars together",
-                            escaped_path(&path)
-                        )
-                    })?;
+                    let (format, space) = rollback::inspect(&path, &directory)
+                        .and_then(|inputs| inputs.trial(parent, &directory, formats))
+                        .with_context(|| {
+                            format!(
+                                "Cannot recover {}. Leave the catalog and its sidecars together",
+                                escaped_path(&path)
+                            )
+                        })?;
                     return Err(retry.context(format!(
-                        "{}\nThis release cannot yet recover {}.",
-                        super::rollback_advice(&path),
-                        escaped_path(&path)
+                        "{}: a private rollback of a copy gives a supported catalog of format {format}; this release does not yet apply it to the live catalog.\n{space}.\n{}",
+                        escaped_path(&path),
+                        super::rollback_advice(&path)
                     )));
                 }
                 Err(other) => return Err(other),

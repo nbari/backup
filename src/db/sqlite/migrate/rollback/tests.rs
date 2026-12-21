@@ -1,5 +1,7 @@
+mod copying;
 use super::*;
 use crate::db::sqlite::migrate::tests::refusal;
+pub(super) use copying::{begin_journal, fault, sink, source};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::symlink,
@@ -44,7 +46,7 @@ impl Pair {
         let main = self.path(MAIN);
         let journal = self.path(JOURNAL);
         let before = (fs::read(&main)?, fs::read(&journal)?);
-        let result = inspect(&main, &self.directory);
+        let result = inspect(&main, &self.directory).map(drop);
         assert_eq!((fs::read(main)?, fs::read(journal)?), before);
         if let Some(expected) = error {
             refused(result, expected)

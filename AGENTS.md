@@ -1093,7 +1093,10 @@ probe. Before a writable open of either lock, compare its no-follow device
 and inode against the catalog and rollback journal relative to the pinned
 directory. Keep the later descriptor and link checks. Before each plain
 read-only probe (readers and writers), `sqlite::probe` refuses any
-nonregular journal by no-follow lookup. For effective UID 0, require matching
+nonregular journal by no-follow lookup. For an overlong name, accept
+absence only if the directory component limit proves the journal name
+cannot exist there; the immutable fallback uses the same proof for `-journal`
+only. For effective UID 0, require matching
 main/journal UID and GID and no set-ID bits on the journal: the bundled
 Unix VFS can chown even a read-only journal and thereby clear those bits.
 The pre-open checks and the opens are not atomic: the trusted directory
@@ -1104,11 +1107,26 @@ nonblocking without following links, and unchanged name bindings. Require
 a nonempty, singly linked main, no entry at `-wal` or `-shm` (only ENOENT
 means absent), a recognizable first rollback header and plausible original
 size. Reject a possible super-journal trailer without following it.
-Recognition is not proof of provenance; it assumes trusted ancestors and
-an undisturbed, correctly paired catalog and journal. Both recognized and
-excluded pairs are refused, including a stopped first WAL switch on a
-0.5.1 catalog. Private trial and live recovery are later steps; this
-release performs neither. A saved migration copy never authorizes rollback.
+Under both locks, `rollback::Inputs` streams the held files at their exact
+lengths, including a partial final sector, into new mode-0600 files in a
+fresh mode-0700 `.backup-scratch-rollback-*` directory on the configuration
+filesystem; neither an input nor the trial may be on another filesystem.
+Check EOF, output lengths, sync and close, then recheck both descriptors and
+names. Resolve the trusted configuration directory, match its device and inode to
+the pinned directory, and append the private names without resolving them. All
+private pager opens use that spelling with NOFOLLOW and without CREATE. Report
+failed pager operations by phase and extended code, without the raw pathname.
+Keep the space estimate through both inspected input closes. Once the directory
+identity is established, try each owned entry independently and report removal
+errors and identifiable remnants. Use neither a `--temp-dir` substitute nor a previous trial. Report
+leftovers without reusing them. Only exact 776 on a plain private read
+permits a writable open of the copy (no CREATE, no change of journal mode).
+Fetch `PRAGMA main.application_id`, close and classify on a fresh plain
+read-only handle. Only Current or Supported gives a supported format. The
+writer reports that number and still refuses; it never applies the trial
+to the live pair. The result assumes trusted ancestors and an undisturbed,
+correctly paired catalog and journal: it identifies a supported catalog,
+not a particular backup. A saved migration copy never authorizes rollback.
 Scans skip the lock and the copy. Only the owner writes (`ownership::writer`).
 Scratch defaults to the configuration directory unless it or the catalog is foreign:
 then use system temp and keep scratch, export and key outside by directory identity.

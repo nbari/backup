@@ -90,6 +90,17 @@ pub(super) fn temporary_directories(
     paths
 }
 
+pub(crate) const ROLLBACK_PREFIX: &str = ".backup-scratch-rollback-";
+
+pub(crate) fn rollback_remnants(base: &Path, warn: impl FnMut(String)) -> Option<String> {
+    let mut paths = existing_scratch(base, warn);
+    paths.retain(|p| {
+        p.file_name()
+            .is_some_and(|n| n.as_bytes().starts_with(ROLLBACK_PREFIX.as_bytes()))
+    });
+    left_behind(&paths)
+}
+
 pub(super) fn existing_warnings(config: &Path, base: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
     let paths = temporary_directories(config, base, |warning| warnings.push(warning));

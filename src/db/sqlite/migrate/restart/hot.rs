@@ -1,4 +1,8 @@
-use super::{STEP, interrupt, seed};
+use super::{
+    STEP,
+    admission::{RECOGNIZED, supported_reason},
+    interrupt, seed,
+};
 use crate::{
     cli::{actions, actions::Action, commands, dispatch, exit, globals::GlobalArgs},
     db::sqlite::{self, SqliteCatalog, migrate::tests::refusal},
@@ -48,8 +52,6 @@ fn owner_advice(err: &anyhow::Error, case: &str) {
     }
 }
 
-const RECOGNIZED: &str = "This release cannot yet recover";
-
 fn advised(err: &anyhow::Error, case: &str) {
     owner_advice(err, case);
     assert!(!format!("{err:#}").contains(RECOGNIZED), "{case}: {err:#}");
@@ -57,7 +59,13 @@ fn advised(err: &anyhow::Error, case: &str) {
 
 fn recognized(err: &anyhow::Error, case: &str) {
     owner_advice(err, case);
-    assert!(format!("{err:#}").contains(RECOGNIZED), "{case}: {err:#}");
+    let message = format!("{err:#}");
+    assert!(message.contains(RECOGNIZED), "{case}: {message}");
+    // The pair rolls back to the oldest format, which is supported but not applied.
+    assert!(
+        message.contains(&supported_reason(STEP.oldest)),
+        "{case}: {message}"
+    );
 }
 
 async fn discover_hot_peer(dir: &Path) -> Result<anyhow::Error> {

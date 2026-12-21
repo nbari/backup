@@ -35,14 +35,14 @@ unsafe extern "C" fn count(path: *const c_char, flags: c_int, mode: c_int) -> c_
     unsafe { libc::open(path, flags, mode) }
 }
 
-pub(super) fn take() -> (usize, usize) {
+pub(in crate::db::sqlite::migrate::restart) fn take() -> (usize, usize) {
     (
         READS.swap(0, Ordering::Relaxed),
         WRITES.swap(0, Ordering::Relaxed),
     )
 }
 
-pub(super) fn install(path: &Path) -> Result<()> {
+pub(in crate::db::sqlite::migrate::restart) fn install(path: &Path) -> Result<()> {
     ensure!(
         MAIN.set(path.canonicalize()?.as_os_str().as_bytes().to_owned())
             .is_ok()

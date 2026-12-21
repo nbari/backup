@@ -321,3 +321,27 @@ pub(crate) fn record_test_contents(
     }
     Ok(())
 }
+
+/// Watch the inode (including opens through aliases), not its directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn writable_close(path: &Path) -> Result<impl Fn() -> Result<bool> + use<>> {
+    use rustix::{
+        fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags},
+        io::Errno,
+    };
+    use std::mem::MaybeUninit;
+    let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+    let wd = inotify::add_watch(&watch, path, WatchFlags::CLOSE_WRITE)?;
+    Ok(move || {
+        let mut buf = [MaybeUninit::uninit(); 256];
+        match Reader::new(&watch, &mut buf).next() {
+            Ok(event) => {
+                assert_eq!(event.wd(), wd);
+                assert!(event.events().contains(ReadFlags::CLOSE_WRITE));
+                Ok(true)
+            }
+            Err(Errno::AGAIN) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    })
+}
