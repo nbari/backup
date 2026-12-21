@@ -32,6 +32,7 @@ mod holding;
 pub(crate) mod migrate;
 mod pack_supply;
 mod packs;
+mod probe;
 mod prune;
 mod recipients;
 mod scan_files;
@@ -718,7 +719,7 @@ impl SqliteCatalog {
         // Look before touching anything: the pool switches the database to WAL,
         // and a database that is not a catalog in this format stays as it is.
         {
-            let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+            let conn = probe::open(db_path)?;
             check_catalog_format(&conn, db_path)?;
         }
         let pool = create_connection_pool(db_path)?;
@@ -766,7 +767,7 @@ impl SqliteCatalog {
         }
         .map(Arc::new);
         let conn = match reading {
-            Reading::Shared => Connection::open_with_flags(&path, READ_ONLY)?,
+            Reading::Shared => probe::open(&path)?,
             Reading::Unchanging => {
                 unchanging_connection(&path, anyhow!("Catalog directory is unwritable"))?.1
             }
@@ -1271,7 +1272,7 @@ impl SqliteCatalog {
         // Looked at first, as `open` does: a database that is not a catalog in
         // this format is not changed, its journal mode included.
         {
-            let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+            let conn = probe::open(db_path)?;
             check_catalog_format(&conn, db_path)?;
         }
         let beside = |suffix: &str| {
@@ -2908,7 +2909,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     // catalog in this format, and a writable connection would change it (it
     // checkpoints a write-ahead log, for one).
     if std::fs::metadata(db_path).is_ok_and(|metadata| metadata.len() > 0) {
-        let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+        let conn = probe::open(db_path)?;
         return check_catalog_format(&conn, db_path);
     }
 
@@ -3177,7 +3178,7 @@ fn check_catalog_format(conn: &Connection, path: &Path) -> Result<()> {
 /// Returns an error if the database cannot be read or the stored key is invalid.
 pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
     let db_path = &catalog_file(db_path)?;
-    let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
+    let conn = probe::open(db_path)?;
     check_catalog_format(&conn, db_path)?;
 
     public_key_in(&conn).map_err(|err| read_error(db_path, err))
@@ -3370,6 +3371,10 @@ fn read_error(path: &Path, err: anyhow::Error) -> anyhow::Error {
     if !needs_rollback(&err) {
         return err;
     }
+    err.context(rollback_advice(path))
+}
+
+fn rollback_advice(path: &Path) -> String {
     let mut advice =
         String::from("SQLite says this catalog needs rollback processing before it can be read. ");
     if let Some(name) = path
@@ -3382,13 +3387,13 @@ fn read_error(path: &Path, err: anyhow::Error) -> anyhow::Error {
         advice.push_str("` in a writable configuration. ");
     }
     advice.push_str("Leave the catalog and its sidecars together, including the rollback journal.");
-    err.context(advice)
+    advice
 }
 
 // A rollback refusal must survive the first read, even in a directory
 // where ordinary WAL readers would fall back to the immutable file.
 fn read_probe<T>(path: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<(Reading, T)> {
-    let conn = Connection::open_with_flags(path, READ_ONLY)?;
+    let conn = probe::open(path)?;
     match read(&conn) {
         Ok(value) => Ok((Reading::Shared, value)),
         Err(err) if needs_rollback(&err) => Err(read_error(path, err)),

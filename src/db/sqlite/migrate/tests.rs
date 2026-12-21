@@ -830,8 +830,8 @@ fn migration_step_commits_once_with_its_format() -> Result<()> {
     Ok(())
 }
 
-/// What root makes beside a catalog is the catalog owner's, the copy as the
-/// reader lock. Without root the owner is the one who runs the test.
+/// Admission rechecks the owner under the lock; the copy preserves the
+/// admitted catalog's ownership, including a different group.
 #[test]
 fn migration_copy_belongs_to_the_catalog_owner() -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -841,6 +841,10 @@ fn migration_copy_belongs_to_the_catalog_owner() -> Result<()> {
         let nobody = rustix::fs::Uid::from_raw(65534);
         let group = rustix::fs::Gid::from_raw(65534);
         rustix::fs::chown(&path, Some(nobody), Some(group))?;
+        let err = refusal(bring_forward(&path, &lock))?;
+        assert!(err.is::<crate::engine::ownership::Refused>(), "{err:#}");
+        assert!(!dir.path().join("t.db.format-43").try_exists()?);
+        rustix::fs::chown(&path, Some(rustix::process::geteuid()), None)?;
     }
     let _test = test_formats(ONE_STEP);
     bring_forward(&path, &lock)?;
@@ -859,6 +863,15 @@ fn migration_needs_the_lock_of_its_own_backup() -> Result<()> {
     fs::copy(&path, dir.path().join("other.db"))?;
     let _test = test_formats(TWO_STEPS);
     let other = CatalogLock::try_acquire(dir.path(), "other")?;
+    // A matching stem alone does not make a path the locked catalog.
+    let other_image = dir.path().join("other.image");
+    fs::copy(&path, &other_image)?;
+    let err = refusal(bring_forward(&other_image, &other))?;
+    assert!(
+        format!("{err:#}").contains("Not the locked catalog"),
+        "{err:#}"
+    );
+    assert_eq!(fs::read(other_image)?, before);
     let err = refusal(bring_forward(&path, &other))?;
     assert!(
         format!("{err:#}").contains("not the lock of backup"),

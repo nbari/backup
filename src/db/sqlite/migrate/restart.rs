@@ -1,7 +1,10 @@
 //! Restart the original catalog, not the saved copy, after losing a writer.
 
+mod admission;
 mod hot;
 mod reuse;
+
+pub(super) use admission::before_retry;
 
 use super::*;
 use crate::db::sqlite::{SqliteCatalog, create_metadata_schema};

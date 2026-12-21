@@ -23,6 +23,11 @@
 
 use crate::utils::format::escaped_path;
 use anyhow::{Context, Result, anyhow};
+use rustix::{
+    fd::OwnedFd,
+    fs::{AtFlags, Mode, OFlags, openat, statat},
+    io::Errno,
+};
 use std::{
     fmt,
     fs::{File, OpenOptions, TryLockError},
@@ -183,29 +188,35 @@ impl CatalogLock {
         Self::take(&directory, &config_dir, name)
     }
 
-    fn take(directory: &rustix::fd::OwnedFd, config_dir: &Path, name: &str) -> Result<Self> {
-        use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
-        use rustix::io::Errno;
+    fn take(directory: &OwnedFd, config_dir: &Path, name: &str) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
 
         let path = lock_path(config_dir, name);
         let cannot_lock = || format!("Cannot lock {}", escaped_path(&path));
         let uid = rustix::process::geteuid().as_raw();
         let entry = format!("{name}.lock");
-        let mut file = match openat(
-            directory,
-            &entry,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        ) {
-            Ok(file) => File::from(file),
-            Err(err) => {
-                if matches!(err, Errno::ACCESS | Errno::PERM)
-                    && let Ok(stat) = statat(directory, &entry, AtFlags::SYMLINK_NOFOLLOW)
-                {
-                    super::ownership::check_owner(&path, stat.st_uid, uid)?;
+        let catalog = format!("{name}.db");
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut file = loop {
+            let create =
+                match check_lock_identity(directory, Path::new(&entry), Path::new(&catalog)) {
+                    Ok(()) => OFlags::empty(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        OFlags::CREATE | OFlags::EXCL
+                    }
+                    Err(err) => return Err(err).with_context(cannot_lock),
+                };
+            match openat(directory, &entry, flags | create, Mode::RUSR | Mode::WUSR) {
+                Ok(file) => break File::from(file),
+                Err(Errno::EXIST) if create.contains(OFlags::EXCL) => {}
+                Err(err) => {
+                    if matches!(err, Errno::ACCESS | Errno::PERM)
+                        && let Ok(stat) = statat(directory, &entry, AtFlags::SYMLINK_NOFOLLOW)
+                    {
+                        super::ownership::check_owner(&path, stat.st_uid, uid)?;
+                    }
+                    return Err(err).with_context(cannot_lock);
                 }
-                return Err(err).with_context(cannot_lock);
             }
         };
         let metadata = file.metadata()?;
@@ -256,18 +267,55 @@ impl CatalogLock {
     }
 }
 
+/// Look before opening for write: even a descriptor rejected immediately
+/// afterwards would have opened the catalog or its rollback journal for write.
+fn check_lock_identity(directory: &OwnedFd, lock: &Path, catalog: &Path) -> std::io::Result<()> {
+    let metadata = |entry: &Path| statat(directory, entry, AtFlags::SYMLINK_NOFOLLOW);
+    let lock = metadata(lock)?;
+    let mut journal = catalog.as_os_str().to_owned();
+    journal.push("-journal");
+    for entry in [catalog, Path::new(&journal)] {
+        match metadata(entry) {
+            Ok(stat) if (stat.st_dev, stat.st_ino) == (lock.st_dev, lock.st_ino) => {
+                return Err(std::io::Error::other(format!(
+                    "The lock is another name for {}",
+                    escaped_path(entry)
+                )));
+            }
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 /// The independent lock held by readers, and exclusively by a migration.
 pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<File> {
+    if exclusive {
+        let parent = db
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let flags = super::walk::search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let directory = rustix::fs::open(parent, flags, Mode::empty())?;
+        return exclusive_reader_lock(&directory, db);
+    }
     let path = db.with_extension("read");
-    let file = open_reader_lock(db, &path, exclusive)?;
-    lock_reader_file(db, &path, file, exclusive)
+    let file = open_reader_lock(db, &path, None)?;
+    lock_reader_file(db, &path, file, false)
+}
+
+pub(crate) fn exclusive_reader_lock(directory: &OwnedFd, db: &Path) -> Result<File> {
+    let path = db.with_extension("read");
+    let file = open_reader_lock(db, &path, Some(directory))?;
+    lock_reader_file(db, &path, file, true)
 }
 
 /// When a catalog is already being read as immutable, its directory may
 /// prevent opening the lock file. An opened file must still be locked.
 pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<File>> {
     let path = db.with_extension("read");
-    let Ok(file) = open_reader_lock(db, &path, false) else {
+    let Ok(file) = open_reader_lock(db, &path, None) else {
         return Ok(None);
     };
     lock_reader_file(db, &path, file, false).map(Some)
@@ -295,7 +343,7 @@ fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Resu
 
 /// Open or establish the permanent file before the catalog is installed.
 pub(crate) fn prepare_reader_lock(db: &Path, staged: &Path) -> Result<()> {
-    open_reader_lock(staged, &db.with_extension("read"), false)?;
+    open_reader_lock(staged, &db.with_extension("read"), None)?;
     Ok(())
 }
 
@@ -303,28 +351,24 @@ pub(crate) fn prepare_reader_lock(db: &Path, staged: &Path) -> Result<()> {
 /// migration opens it to write as well where it may: a filesystem that keeps
 /// `flock` as a byte-range lock (NFS) gives an exclusive one only to a
 /// descriptor that can write.
-fn open_reader_lock(db: &Path, path: &Path, exclusive: bool) -> Result<File> {
+fn open_reader_lock(db: &Path, path: &Path, exclusive: Option<&OwnedFd>) -> Result<File> {
     use std::io::ErrorKind;
-    let options = |write: bool| {
-        let mut options = OpenOptions::new();
-        options.read(true).write(write).custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
-                .bits()
-                .cast_signed(),
-        );
-        options
-    };
-    let open = || match options(exclusive).open(path) {
-        Err(err)
-            if exclusive
-                && matches!(
-                    err.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                ) =>
-        {
-            options(false).open(path)
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let open = || -> std::io::Result<File> {
+        if let Some(directory) = exclusive {
+            let entry = path.file_name().ok_or(ErrorKind::InvalidInput)?;
+            let catalog = db.file_name().ok_or(ErrorKind::InvalidInput)?;
+            check_lock_identity(directory, Path::new(entry), Path::new(catalog))?;
+            let open = |access| openat(directory, entry, access | flags, Mode::empty());
+            return Ok(File::from(match open(OFlags::RDWR) {
+                Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => open(OFlags::RDONLY)?,
+                result => result?,
+            }));
         }
-        result => result,
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits().cast_signed())
+            .open(path)
     };
     let file = match open() {
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -462,6 +506,78 @@ mod tests {
         let dir = crate::engine::testing::temp_config()?;
         std::fs::write(dir.path().join("t.db"), "")?;
         Ok(dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_gate_opens(lock_name: &str, take: impl Fn(&Path) -> Result<()>) -> Result<()> {
+        use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
+        use std::mem::MaybeUninit;
+
+        for alias in [None, Some("t.db"), Some("t.db-journal")] {
+            let tmp = config_dir()?;
+            let dir = tmp.path();
+            std::fs::write(dir.join("t.db-journal"), "")?;
+            let lock = dir.join(lock_name);
+            let watched = if let Some(name) = alias {
+                let target = dir.join(name);
+                std::fs::hard_link(&target, &lock)?;
+                target
+            } else {
+                std::fs::write(&lock, "")?;
+                lock.clone()
+            };
+
+            // Watch the inode, not the directory: a close through its other
+            // name must be visible. No setup write is in the observation.
+            let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+            let wd = inotify::add_watch(&watch, &watched, WatchFlags::CLOSE_WRITE)?;
+            let mut buf = [MaybeUninit::uninit(); 256];
+            let mut events = Reader::new(watch, &mut buf);
+            let mut closed_writable = || -> Result<bool> {
+                match events.next() {
+                    Ok(event) => {
+                        assert_eq!(event.wd(), wd);
+                        assert!(event.events().contains(ReadFlags::CLOSE_WRITE));
+                        Ok(true)
+                    }
+                    Err(Errno::AGAIN) => Ok(false),
+                    Err(err) => Err(err.into()),
+                }
+            };
+
+            let result = take(dir);
+            if let Some(name) = alias {
+                assert!(!closed_writable()?, "{lock_name} opened {name} for write");
+                let err = result.err().context("accepted a lock alias")?;
+                assert!(format!("{err:#}").contains(name), "{err:#}");
+
+                // Sensitivity control on the same empty fixture: a writable
+                // descriptor need not write any bytes to cause this event.
+                drop(OpenOptions::new().write(true).open(&lock)?);
+                assert!(closed_writable()?);
+            } else {
+                result?;
+                assert!(closed_writable()?, "ordinary {lock_name} was not writable");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writer_lock_refuses_catalog_and_journal_before_writable_open() -> Result<()> {
+        check_gate_opens("t.lock", |dir| {
+            CatalogLock::try_acquire_existing(dir, "t").map(drop)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exclusive_reader_lock_refuses_catalog_and_journal_before_writable_open() -> Result<()> {
+        check_gate_opens("t.read", |dir| {
+            let directory = crate::engine::ownership::writer(dir, "t")?;
+            exclusive_reader_lock(&directory, &dir.join("t.db")).map(drop)
+        })
     }
 
     #[test]

@@ -5,16 +5,21 @@ mod copy;
 pub(crate) mod fixture;
 #[cfg(test)]
 mod restart;
+mod rollback;
 mod schema;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use super::READ_ONLY;
 use super::{
-    APPLICATION_ID, CATALOG_FORMAT, CatalogFormat, OLDEST_FORMAT, READ_ONLY, application_id,
-    catalog_cache, classify, format_number, has_table,
+    APPLICATION_ID, CATALOG_FORMAT, CatalogFormat, OLDEST_FORMAT, application_id, catalog_cache,
+    classify, format_number, has_table,
 };
+#[cfg(test)]
+use crate::engine::lock::reader_lock;
 use crate::{
-    engine::lock::{CatalogLock, reader_lock},
+    engine::lock::{CatalogLock, exclusive_reader_lock},
     utils::format::escaped_path,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -132,21 +137,57 @@ fn older(conn: &Connection, path: &Path, formats: Formats) -> Result<Option<i64>
     }
 }
 
-/// Run after acquiring the writer lock, before opening any reader of this catalog.
+/// Admit a named writer before its first reader, key lookup or pool.
 pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
     let path = super::catalog_file(db_path)?;
     let name = path
         .file_stem()
         .and_then(std::ffi::OsStr::to_str)
         .context("Invalid backup name")?;
-    lock.ensure_covers(path.parent().context("Catalog has no directory")?, name)?;
+    let parent = path.parent().context("Catalog has no directory")?;
+    lock.ensure_covers(parent, name)?;
+    ensure!(
+        path == parent.join(format!("{name}.db")),
+        "Not the locked catalog: {}",
+        escaped_path(&path)
+    );
+    let directory = crate::engine::ownership::writer(parent, name)?;
     let formats = formats();
-    let source = Connection::open_with_flags(&path, READ_ONLY)?;
-    let Some(from) = older(&source, &path, formats).map_err(|err| super::read_error(&path, err))?
-    else {
-        return Ok(());
+    let probe = || -> Result<_> {
+        let conn = super::probe::open_at(&directory, Path::new(&format!("{name}.db")), &path)?;
+        let from = older(&conn, &path, formats)?;
+        Ok((conn, from))
     };
-    let _reader_gate = reader_lock(&std::fs::canonicalize(&path)?, true)?;
+    let exclusive = || exclusive_reader_lock(&directory, &path);
+    let (source, from, _reader_gate) = match probe() {
+        Ok((_, None)) => return Ok(()),
+        Ok((source, Some(from))) => (source, from, exclusive()?),
+        Err(err) if super::needs_rollback(&err) => {
+            // The failed connection is already closed. Never upgrade a shared gate.
+            let gate = exclusive()?;
+            #[cfg(test)]
+            restart::before_retry(&path)?;
+            match probe() {
+                Ok((_, None)) => return Ok(()),
+                Ok((source, Some(from))) => (source, from, gate),
+                Err(retry) if super::needs_rollback(&retry) => {
+                    rollback::inspect(&path, &directory).with_context(|| {
+                        format!(
+                            "Cannot recover {}. Leave the catalog and its sidecars together",
+                            escaped_path(&path)
+                        )
+                    })?;
+                    return Err(retry.context(format!(
+                        "{}\nThis release cannot yet recover {}.",
+                        super::rollback_advice(&path),
+                        escaped_path(&path)
+                    )));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(err) => return Err(err),
+    };
     catalog_cache(&source)?;
     check_source(&source, formats, from)?;
     let copy = copy::keep_copy(&source, &path, from)
@@ -174,7 +215,7 @@ pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
 pub(crate) fn bring_forward_private(path: &Path) -> Result<()> {
     let path = super::catalog_file(path)?;
     let formats = formats();
-    let source = Connection::open_with_flags(&path, READ_ONLY)?;
+    let source = super::probe::open(&path)?;
     let Some(from) = older(&source, &path, formats)? else {
         return Ok(());
     };

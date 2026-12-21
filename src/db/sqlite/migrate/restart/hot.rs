@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use std::{fs, path::Path};
 
-async fn command(dir: &Path, args: &str) -> Result<()> {
+pub(super) async fn command(dir: &Path, args: &str) -> Result<()> {
     let globals = GlobalArgs::new(dir, true);
     let matches = commands::new(dir.to_owned())
         .try_get_matches_from(std::iter::once("backup").chain(args.split_whitespace()))?;
@@ -41,11 +41,23 @@ fn preservation_advice(err: &anyhow::Error, case: &str) -> String {
     message
 }
 
-fn advised(err: &anyhow::Error, case: &str) {
+fn owner_advice(err: &anyhow::Error, case: &str) {
     let message = preservation_advice(err, case);
     for part in ["`backup run t`", "writable configuration"] {
         assert!(message.contains(part), "{case}: {message}");
     }
+}
+
+const RECOGNIZED: &str = "This release cannot yet recover";
+
+fn advised(err: &anyhow::Error, case: &str) {
+    owner_advice(err, case);
+    assert!(!format!("{err:#}").contains(RECOGNIZED), "{case}: {err:#}");
+}
+
+fn recognized(err: &anyhow::Error, case: &str) {
+    owner_advice(err, case);
+    assert!(format!("{err:#}").contains(RECOGNIZED), "{case}: {err:#}");
 }
 
 async fn discover_hot_peer(dir: &Path) -> Result<anyhow::Error> {
@@ -100,11 +112,27 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         Ok(())
     };
     let _formats = sqlite::migrate::test_formats(STEP);
-    advised(&refusal(command(dir, "run t").await)?, "with valid copy");
+    let held = reader_lock(&path, false)?;
+    assert_eq!(exit::status(&refusal(command(dir, "run t").await)?), 75);
+    let mut waiting = std::pin::pin!(command(dir, "run t --wait"));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(
+        exit::status(&refusal(super::CatalogLock::try_acquire_existing(
+            dir, "t"
+        ))?),
+        75
+    );
+    drop(held);
+    recognized(
+        &refusal(tokio::time::timeout(super::LIMIT, waiting).await?)?,
+        "--wait after reader released",
+    );
+    unchanged("reader contention")?;
+    recognized(&refusal(command(dir, "run t").await)?, "with valid copy");
     unchanged("with valid copy")?;
     let copy = dir.join(format!("t.db.format-{}", STEP.oldest));
     fs::write(&copy, "conflict")?;
-    advised(&refusal(command(dir, "run t").await)?, "with invalid copy");
+    recognized(&refusal(command(dir, "run t").await)?, "with invalid copy");
     unchanged("with invalid copy")?;
     assert_eq!(fs::read(&copy)?, b"conflict");
     fs::remove_file(copy)?;
@@ -118,15 +146,28 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         "view t",
         "run t --dry-run",
         "edit t",
-        "run t",
-        "verify t --repair",
-        "prune t",
-        "edit t -d /",
     ] {
         let err = refusal(command(dir, args).await)?;
         unchanged(args)?;
         advised(&err, args);
     }
+    let recipient =
+        crate::utils::recipient::recipient_string(&x25519_dalek::PublicKey::from([5; 32]));
+    for args in [
+        "run t",
+        "verify t --repair",
+        "prune t",
+        "edit t -d /",
+        &format!("edit t --add-recipient {recipient}"),
+        &format!("edit t --rm-recipient {recipient}"),
+    ] {
+        let err = refusal(command(dir, args).await)?;
+        unchanged(args)?;
+        recognized(&err, args);
+    }
+    let private = refusal(sqlite::migrate::bring_forward_private(&path))?;
+    assert!(sqlite::needs_rollback(&private), "{private:#}");
+    assert!(!format!("{private:#}").contains(RECOGNIZED));
     let ask = || Err(anyhow!("unexpected phrase request"));
     advised(&refusal(wkey::unlock(dir, "t", ask))?, "unlock");
     advised(&refusal(wkey::preview_keys(dir, "t", ask))?, "preview");

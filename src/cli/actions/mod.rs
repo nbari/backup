@@ -65,7 +65,7 @@ pub(crate) async fn migrate_backup(
                 if !told && !globals.quiet {
                     let _ = writeln!(
                         std::io::stderr(),
-                        "Waiting for readers of \"{name}\" before migrating..."
+                        "Waiting for readers of \"{name}\" before opening the catalog to write..."
                     );
                     told = true;
                 }

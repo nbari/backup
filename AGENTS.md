@@ -1085,10 +1085,30 @@ Read-only commands never migrate; they name `backup run NAME` when they
 find a supported older format. Before even the mark can be read, typed
 `SQLITE_READONLY_ROLLBACK` (776) on a direct probe gives the owner
 rollback advice, not immutable fallback or a format diagnosis. Keep the
-catalog, sidecars and any copy together. A live hot rollback journal
-(including a stopped first WAL switch on a DELETE catalog installed by
-0.5.1) is still refused by writers too, exit 1. No live rollback in
-#60 A2a; a saved copy never authorizes one.
+catalog, sidecars and any copy together. At named writer admission only
+(`migrate::bring_forward`), check the writer token, pin the configuration
+directory through `ownership::writer`, and on exact 776 drop the failed
+probe, take the exclusive reader gate and repeat the plain read-only
+probe. Before a writable open of either lock, compare its no-follow device
+and inode against the catalog and rollback journal relative to the pinned
+directory. Keep the later descriptor and link checks. Before each plain
+read-only probe (readers and writers), `sqlite::probe` refuses any
+nonregular journal by no-follow lookup. For effective UID 0, require matching
+main/journal UID and GID and no set-ID bits on the journal: the bundled
+Unix VFS can chown even a read-only journal and thereby clear those bits.
+The pre-open checks and the opens are not atomic: the trusted directory
+and its ancestors must not be changed between them.
+Only a second 776 triggers pair inspection. Relative to the held
+directory require two distinct regular files of the caller, opened
+nonblocking without following links, and unchanged name bindings. Require
+a nonempty, singly linked main, no entry at `-wal` or `-shm` (only ENOENT
+means absent), a recognizable first rollback header and plausible original
+size. Reject a possible super-journal trailer without following it.
+Recognition is not proof of provenance; it assumes trusted ancestors and
+an undisturbed, correctly paired catalog and journal. Both recognized and
+excluded pairs are refused, including a stopped first WAL switch on a
+0.5.1 catalog. Private trial and live recovery are later steps; this
+release performs neither. A saved migration copy never authorizes rollback.
 Scans skip the lock and the copy. Only the owner writes (`ownership::writer`).
 Scratch defaults to the configuration directory unless it or the catalog is foreign:
 then use system temp and keep scratch, export and key outside by directory identity.

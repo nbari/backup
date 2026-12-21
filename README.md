@@ -3128,9 +3128,29 @@ catalog, its sidecars (including `NAME.db-journal`) and any migration copy
 together. The owner can try `backup run NAME` in a writable configuration.
 Catalogs installed by 0.5.1 can still be in DELETE mode before their first
 writer. An interrupted switch to WAL or a migration in DELETE mode can
-leave a hot rollback journal. This release refuses it even for a writer
-(exit 1). If the refusal persists, seek recovery guidance; do not remove
-the journal or replace the catalog with the copy.
+leave a hot rollback journal. A writer retries the read-only probe while
+holding both backup locks. Before opening either lock file for writing,
+it refuses a lock that names the catalog or its rollback journal. Readers
+and writers check the journal name without following links before probing:
+if present it must be a regular file. When run as root they also require
+the journal to match the catalog's owner and group, with neither set-user-ID
+nor set-group-ID set. This keeps a read-only probe from changing the journal's
+ownership or permissions. The check and the open are separate: the
+configuration directory and its ancestors must be trusted not to replace
+the checked names in between.
+If SQLite still asks for rollback, the writer
+looks for an isolated pair: a nonempty catalog with no other hard link
+and a distinct rollback journal, both regular files owned by the caller.
+There must be no `-wal` or `-shm` entry, even an empty file or dangling
+link. The journal must have a recognizable first header, supported page
+and sector sizes, a plausible original size, and no trailer that could
+name a super-journal.
+
+Even a pair that passes these checks is refused (exit 1): this release
+does not copy it, replay the journal, or open the live catalog to write.
+The checks cannot tell whether the journal came from this catalog. Keep
+the files together for offline recovery if their origin is uncertain;
+do not remove the journal or replace the catalog with the migration copy.
 
 **A newer format needs a newer release.**
 
