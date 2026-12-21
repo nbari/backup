@@ -1,11 +1,13 @@
 //! Write and read back a catalog made by the engine, including stopped cleanup.
 
-use super::{CATALOG_FORMAT, OLDEST_FORMAT, bring_forward, formats, schema, sequence};
-use crate::{
-    db::sqlite::SqliteCatalog,
-    engine::lock::CatalogLock,
-    utils::{format::escaped_path, stat::Special},
+mod writer;
+pub(crate) use writer::{prepare_fixtures, write_schema_fixture};
+
+use super::{
+    CATALOG_FORMAT, Formats, Migration, OLDEST_FORMAT, OLDEST_RELEASE, bring_forward, formats,
+    schema, sequence,
 };
+use crate::{db::sqlite::SqliteCatalog, engine::lock::CatalogLock, utils::stat::Special};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -20,75 +22,64 @@ const CONTENTS: &str = "SELECT hash FROM Contents ORDER BY hash";
 const CHUNKS: &str = "SELECT hash FROM Chunks ORDER BY hash";
 const TABLES: &str = "SELECT name FROM main.sqlite_schema
     WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_' ORDER BY name";
+const RELEASE_SCHEMA: &str = include_str!("../../../../tests/fixtures/catalog/schema-48.sql");
+
+// One independent change to the release listing per step, in migration order.
+type Change = fn(&mut String) -> Result<()>;
+const CHANGES: &[Change] = &[];
+
+fn check_formats(chain: Formats, changes: &[Change]) -> Result<()> {
+    ensure!(chain.oldest == 48, "The catalog floor moved from 48");
+    let count = chain.offset(chain.current)?;
+    ensure!(
+        chain.steps.len() == count,
+        "Expected {count} migration steps"
+    );
+    ensure!(chain.schemas.len() == count + 1, "Missing or extra schema");
+    ensure!(
+        chain.schemas.first() == Some(&RELEASE_SCHEMA),
+        "Wrong initial schema"
+    );
+    ensure!(changes.len() == count, "Expected {count} listing changes");
+    Ok(())
+}
+
+#[test]
+fn migration_fixture_only_the_ceiling_can_move_with_a_step() -> Result<()> {
+    let next = Formats {
+        oldest: 48,
+        current: 49,
+        schemas: &[RELEASE_SCHEMA, RELEASE_SCHEMA],
+        steps: &[Migration {
+            release: "test",
+            apply: |_, _| Ok(()),
+        }],
+    };
+    let moved = Formats {
+        oldest: 49,
+        schemas: &[RELEASE_SCHEMA],
+        steps: &[],
+        ..next
+    };
+    let unchanged: &[Change] = &[|_| Ok(())];
+    assert!(check_formats(moved, &[]).is_err());
+    assert!(check_formats(Formats { steps: &[], ..next }, unchanged).is_err());
+    assert!(
+        check_formats(
+            Formats {
+                schemas: &[RELEASE_SCHEMA],
+                ..next
+            },
+            unchanged
+        )
+        .is_err()
+    );
+    assert!(check_formats(next, &[]).is_err());
+    check_formats(next, unchanged)
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalog")
-}
-
-pub(crate) fn write_schema_fixture() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("fresh.db");
-    super::super::create_metadata_schema(&path)?;
-    let text = schema::text(&Connection::open(&path)?)?;
-    let path = fixtures().join(format!("schema-{CATALOG_FORMAT}.sql"));
-    match fs::read_to_string(&path) {
-        Ok(old) => ensure!(old == text, "Refusing to replace {}", escaped_path(&path)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?
-                .write_all(text.as_bytes())?;
-        }
-        Err(err) => return Err(err.into()),
-    }
-    Ok(())
-}
-
-pub(crate) fn write_catalog_fixture(path: &Path) -> Result<()> {
-    let stem = format!("format-{OLDEST_FORMAT}");
-    let database = fixtures().join(format!("{stem}.db"));
-    let expected = fixtures().join(format!("{stem}.expected"));
-    let dir = tempfile::tempdir_in(fixtures())?;
-    let image = dir.path().join("fixture.db");
-    SqliteCatalog::open_to_read(path)?.paged_snapshot_into(&image)?;
-    let reader = SqliteCatalog::open_private_image(&image)?;
-    let listing = dir.path().join("listing");
-    let mut out = fs::File::create_new(&listing)?;
-    write_listing(&reader, &mut out)?;
-    drop(out);
-    drop(reader);
-    fs::rename(image, database)?;
-    fs::rename(listing, expected)?;
-    Ok(())
-}
-
-pub(crate) fn prepare_fixtures() -> Result<()> {
-    write_schema_fixture()?;
-    for entry in fs::read_dir(fixtures())? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let obsolete = name
-            .to_str()
-            .and_then(|name| {
-                if let Some(number) = name
-                    .strip_prefix("schema-")
-                    .and_then(|n| n.strip_suffix(".sql"))
-                {
-                    number.parse::<i64>().ok()
-                } else {
-                    let (number, ext) = name.strip_prefix("format-")?.split_once('.')?;
-                    matches!(ext, "db" | "expected")
-                        .then(|| number.parse::<i64>().ok())
-                        .flatten()
-                }
-            })
-            .is_some_and(|number| number < OLDEST_FORMAT);
-        if obsolete {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
 }
 
 fn write_listing(catalog: &SqliteCatalog, mut out: impl Write) -> Result<()> {
@@ -165,8 +156,8 @@ fn write_rows(conn: &Connection, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// The listing without the rows of the tables a step changed, which the test
-/// of that step reads itself.
+/// Isolate a deliberate edit in the test of the listing itself. Migration
+/// comparisons always include every table.
 fn without(listing: &str, changed: &[&str]) -> String {
     let mut left_out = false;
     let mut kept = String::with_capacity(listing.len());
@@ -291,22 +282,25 @@ fn write_locations(catalog: &SqliteCatalog, conn: &Connection, out: &mut impl Wr
     Ok(())
 }
 
-fn copy() -> Result<(tempfile::TempDir, PathBuf, Vec<u8>)> {
+fn copy() -> Result<(tempfile::TempDir, PathBuf, String)> {
     let dir = crate::engine::testing::temp_config()?;
     let path = dir.path().join("t.db");
-    let stem = format!("format-{OLDEST_FORMAT}");
-    fs::copy(fixtures().join(format!("{stem}.db")), &path)?;
-    let expected = fs::read(fixtures().join(format!("{stem}.expected")))?;
+    fs::copy(fixtures().join("format-48.db"), &path)?;
+    let expected = fs::read_to_string(fixtures().join("format-48.expected"))?;
     let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     assert_eq!(
         conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?,
         "delete"
     );
-    assert_eq!(super::format_number(&conn)?, OLDEST_FORMAT);
+    assert_eq!(super::format_number(&conn)?, 48);
     Ok((dir, path, expected))
 }
 
-fn compare(path: &Path, expected: &[u8], changed: &[&str]) -> Result<()> {
+fn compare(path: &Path, mut expected: String, changes: &[Change]) -> Result<()> {
+    check_formats(formats(), changes)?;
+    for change in changes {
+        change(&mut expected)?;
+    }
     let catalog = SqliteCatalog::open_to_read(path)?;
     catalog.check()?;
     let conn = catalog.pool.get()?;
@@ -318,8 +312,9 @@ fn compare(path: &Path, expected: &[u8], changed: &[&str]) -> Result<()> {
     let mut actual = Vec::new();
     write_listing(&catalog, &mut actual)?;
     assert_eq!(
-        without(std::str::from_utf8(&actual)?, changed),
-        without(std::str::from_utf8(expected)?, changed)
+        String::from_utf8(actual)?,
+        expected,
+        "Migrated history differs"
     );
     Ok(())
 }
@@ -373,7 +368,6 @@ fn migration_fixture_listing_sees_every_row() -> Result<()> {
         let mut actual = Vec::new();
         write_rows(&conn, &mut actual)?;
         let actual = String::from_utf8(actual)?;
-        let expected = std::str::from_utf8(&expected)?;
         let rows = expected
             .find("table ")
             .and_then(|at| expected.get(at..))
@@ -388,27 +382,47 @@ fn migration_fixture_listing_sees_every_row() -> Result<()> {
     Ok(())
 }
 
+/// The release files and the writer that must still open them are independent
+/// of the fixture generator and of any synthetic format override.
 #[test]
 fn migration_fixture_opens_and_matches_its_expected_history() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(OLDEST_FORMAT, 48);
+    assert_eq!(OLDEST_RELEASE, "0.5.1");
+    const { assert!(CATALOG_FORMAT >= 48) };
+    for (name, digest) in [
+        (
+            "schema-48.sql",
+            "b7bf0b700050381549c8248b22fe857438bc62b8ba4fe07ae6b3dac1b56fe1bc",
+        ),
+        (
+            "format-48.db",
+            "ef2ccd9f783f79a15fbbd86c13ca403b2c28d782818a2aa5460894e30f6f939f",
+        ),
+        (
+            "format-48.expected",
+            "e2b22281374356e233cd8e53695db751ca9e438bd9c6d9ef2f8942a107c8fa90",
+        ),
+    ] {
+        let bytes = fs::read(fixtures().join(name))?;
+        assert_eq!(hex::encode(Sha256::digest(bytes)), digest, "{name}");
+    }
     let (dir, path, expected) = copy()?;
     let lock = CatalogLock::try_acquire(dir.path(), "t")?;
     let before = fs::read(&path)?;
     bring_forward(&path, &lock)?;
     if OLDEST_FORMAT == CATALOG_FORMAT {
         assert_eq!(fs::read(&path)?, before);
-        assert!(
-            !dir.path()
-                .join(format!("t.db.format-{OLDEST_FORMAT}"))
-                .exists()
-        );
+        assert!(!dir.path().join("t.db.format-48").exists());
     }
-    compare(&path, &expected, &[])
+    assert_eq!(SqliteCatalog::open(&path)?.format()?, CATALOG_FORMAT);
+    compare(&path, expected, CHANGES)
 }
 
 #[test]
 fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids() -> Result<()> {
-    use super::{Formats, Migration, test_formats};
-    const SCHEMA: &str = include_str!("../../../../tests/fixtures/catalog/schema-48.sql");
+    use super::test_formats;
     const ADD: &str = "CREATE TABLE History (completed INTEGER NOT NULL) STRICT";
     const TARGET: &str = concat!(
         include_str!("../../../../tests/fixtures/catalog/schema-48.sql"),
@@ -416,16 +430,10 @@ fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids()
     );
     let (dir, path, expected) = copy()?;
     let lock = CatalogLock::try_acquire(dir.path(), "t")?;
-    // Keep using the format-48 fixture for the synthetic rebuild while it
-    // remains the oldest supported format.
-    ensure!(
-        OLDEST_FORMAT == 48,
-        "Update the fixture rebuild for the new oldest format"
-    );
     let _formats = test_formats(Formats {
         oldest: 48,
         current: 50,
-        schemas: &[SCHEMA, SCHEMA, TARGET],
+        schemas: &[RELEASE_SCHEMA, RELEASE_SCHEMA, TARGET],
         steps: &[
             Migration {
                 release: "rebuild test",
@@ -461,6 +469,20 @@ fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids()
             .get::<_, i64>(0))?,
         4
     );
-    // The table the second step added is the only one the fixture lacks.
-    compare(&path, &expected, &["History"])
+    // The rebuild preserves all rows. The next step adds a single table
+    // after HeldVersions, with the four completed versions of the fixture.
+    compare(
+        &path,
+        expected,
+        &[
+            |_| Ok(()),
+            |listing| {
+                let at = listing
+                    .find("table KeyWraps ")
+                    .context("Missing KeyWraps")?;
+                listing.insert_str(at, "table History completed\n  4\n");
+                Ok(())
+            },
+        ],
+    )
 }

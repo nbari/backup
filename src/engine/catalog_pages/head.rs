@@ -148,22 +148,14 @@ impl Head {
     }
 }
 
-/// Refuse what does not start with the head magic and format 3. A head of
-/// another format is told by its number: one of an earlier release is not
-/// read by this one.
+/// Refuse what does not start with the head magic and format 3.
 fn check_format(bytes: &[u8]) -> Result<()> {
     let (magic, rest) = bytes
         .split_first_chunk::<8>()
         .context("invalid paged head length")?;
     let format = rest.first().context("invalid paged head length")?;
     ensure!(*magic == MAGIC, "unexpected paged head format");
-    ensure!(
-        *format == FORMAT,
-        "a paged head of format {format} is not supported by this release of backup, which reads \
-         format {FORMAT} only. A backup made by an earlier release cannot be opened by this one: \
-         make it again with `backup new`."
-    );
-    Ok(())
+    super::require_format("paged head", *format, FORMAT)
 }
 
 impl AuthenticatedHead<'_> {
@@ -382,6 +374,8 @@ mod tests {
         retag(&mut later, HEAD_DOMAIN);
         let err = decode(&later).err().context("accepted format 4")?;
         assert!(err.to_string().contains("format 4"), "{err:#}");
+        assert!(err.to_string().contains("newer release"), "{err:#}");
+        assert!(!err.to_string().contains("backup new"), "{err:#}");
 
         let mut other = head.encode(&key(), &[])?;
         *other.first_mut().context("short head")? ^= 1;

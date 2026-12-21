@@ -265,18 +265,25 @@ fn check_digest(sealed: &Spooled, expected: BlobDigest) -> Result<()> {
     Ok(())
 }
 
-/// Read the magic and the format of an envelope. One of another format is
-/// told by its number: one of an earlier release is not read by this one.
+/// Read the magic and the format of an envelope.
 fn read_format(reader: &mut impl Read, magic: [u8; 8]) -> Result<()> {
     let found = array::<8>(reader)? == magic;
     let [format] = array(reader)?;
     ensure!(found, "unexpected catalog object format");
-    ensure!(
-        format == FORMAT,
-        "a catalog object of format {format} is not supported by this release of backup, which \
-         reads format {FORMAT} only. A backup made by an earlier release cannot be opened by \
-         this one: make it again with `backup new`."
-    );
+    require_format("catalog object", format, FORMAT)
+}
+
+fn require_format(kind: &str, format: u8, current: u8) -> Result<()> {
+    if format != current {
+        let advice = if format > current {
+            "Use a newer release."
+        } else {
+            "Use the earlier release to read its history. To start a new history, make it again with `backup new`."
+        };
+        anyhow::bail!(
+            "a {kind} of format {format} is not supported by this release of backup. {advice}"
+        );
+    }
     Ok(())
 }
 

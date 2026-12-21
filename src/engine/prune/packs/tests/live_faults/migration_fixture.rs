@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::sqlite::migrate::fixture::{prepare_fixtures, write_catalog_fixture};
+use crate::db::sqlite::migrate::fixture::prepare_fixtures;
 use std::{
     fs::FileTimes,
     os::unix::{ffi::OsStrExt, fs::symlink},
@@ -9,17 +9,16 @@ use std::{
 #[tokio::test]
 #[ignore = "write the catalog migration fixture"]
 async fn migration_write_catalog_fixture() -> Result<()> {
-    prepare_fixtures()?;
-    if crate::db::sqlite::OLDEST_FORMAT != crate::db::sqlite::CATALOG_FORMAT {
-        return Ok(());
-    }
+    let output = std::env::var_os("BACKUP_CATALOG_FIXTURE_DIR")
+        .context("Set BACKUP_CATALOG_FIXTURE_DIR to an empty directory")?;
+    let pair = prepare_fixtures(Path::new(&output))?;
     let backup = Backup::new(&[false, false])?;
     make_history(&backup).await?;
     stop_second_pack_delete(&backup).await?;
     let conn = backup.db()?;
     check_interrupted_cleanup(&conn)?;
     drop(conn);
-    write_catalog_fixture(&backup.cfg.join("t.db"))
+    pair.write_catalog_fixture(&backup.cfg.join("t.db"))
 }
 
 async fn make_history(backup: &Backup) -> Result<()> {

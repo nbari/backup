@@ -1777,9 +1777,8 @@ never leaves a backup locked and there is nothing to clean up: leave the
 read-only commands such as `show`, `status`, `view`, `restore`, `verify`
 without `--repair`, `prune --dry-run` and `edit` without changes share a separate
 `.read` lock. They can run while another command backs up or checks the same
-catalog. In a release that brings catalogs of an earlier format forward (this
-one has no such step: it opens its own format only), a migration needs
-exclusive use of the reader lock. If a reader holds it, the migration exits
+catalog. A [catalog migration](#catalog-format) needs exclusive use of the
+reader lock. If a reader holds it, the migration exits
 with status 75, or waits with `--wait` on `run`, `verify --repair` or
 `prune`. Overlapping readers can prolong the wait. Leave both lock files in
 place.
@@ -2919,9 +2918,10 @@ characters escaped as `\xNN`.
 the catalog and the key cache as they are and takes no writer lock, so it can
 run while `run` is at work (it
 reports what that run has committed). Like any reader it shares the
-catalog's readers' lock, so a migration (in a release that has one; this one
-has none) waits for it as for any reader. It does not keep a
-log of runs: what it tells as trouble is what the catalog has on record. To
+catalog's readers' lock, so a migration cannot start while `status` holds
+it. (A reader of a catalog in a directory it cannot write may go on without
+that lock when the lock file cannot be opened.)
+`status` does not keep a log of runs: it reports what the catalog has on record. To
 check the copies themselves, run `verify`. A first reader may leave the
 empty readers' lock (`mybackup.read`, kept for the next reader), SQLite's
 shared-memory file and an empty write-ahead log beside the catalog. In a
@@ -3096,12 +3096,30 @@ at a time (for example under `flock`).
 
 ### Catalog format
 
-This release writes and opens catalog format 48, with heads of format 3 and
-catalog pieces and manifests of envelope format 2, and no other format. A
-backup made by an earlier release (0.5.0 included) cannot be opened by this
-one: every command refuses its catalog (format 45 or older) with a message
-that says so (`show` lists the backup with that message, beside the others).
-`backup recover` refuses earlier formats and installs nothing. It names
+**From 0.5.1 on, you keep your backup and its history when you upgrade.**
+Catalog format 48 (0.5.1) and later formats are carried forward by migration
+steps. Published heads of format 3, catalog pieces and manifests with
+envelope framing 2, and the destination marker of 0.5.1 stay readable.
+This release still writes format 48, so there is no migration yet.
+
+When an upgrade needs a migration, the first command that writes the
+catalog, such as `backup run NAME`, takes the writer lock and exclusive
+use of the reader lock. It keeps a standalone copy of the starting catalog
+beside it as `NAME.db.format-N`, where N is the starting format. Each step
+commits its changes and format number together. If migration stops, run the
+writing command again: once the catalog can be opened, it resumes from the
+last committed format. (A migration killed while SQLite had a rollback
+journal open can leave a journal that a reader must roll back first; that
+restart is not handled yet.) Read-only
+commands do not migrate: they tell you to run `backup run NAME`. Recovery
+brings a supported older catalog forward in staging before installing it.
+**A newer format needs a newer release.**
+
+Formats before 0.5.1 (including catalog format 45 of 0.5.0) are not carried
+forward. Keep the earlier release to read that history. To start a new
+history, use `backup new` and `backup run`. `show` lists an unsupported
+catalog with its refusal beside the other backups.
+`backup recover` refuses unsupported formats and installs nothing. It names
 the unsupported format of a catalog piece or manifest. The authenticated
 head reader (used first with the founding phrase) also reads a 145-byte
 head and names format 2 (the head of 0.5.0) when refusing it. It refuses a
@@ -3109,12 +3127,13 @@ head and names format 2 (the head of 0.5.0) when refusing it. It refuses a
 Recovery with an added recipient's phrase reads slots first and accepts
 only current head lengths in that read, so both older heads instead give
 a length error. `run`, `verify` and `prune` also refuse those heads by
-length without naming their format. A catalog of 0.5.0 left in the
-configuration directory does not stop recovery of another backup there,
-but stops recovery of its own backup (that would make two catalogs of one
-backup). Make such a backup again with `backup new` and `backup run`; keep
-the earlier release for as long as you need what it wrote. A newer format
-needs a newer release.
+length without naming their format.
+
+Recovery can still read the **identity alone** from a marked catalog of
+format 45 or later, even one this release cannot open. If such a catalog
+in the configuration directory belongs to another backup, it does not block
+recovery. If it belongs to the same backup, recovery refuses to install a
+second copy.
 
 Files added with `-f/--file` are scanned together with the directories. If one
 no longer exists, the run still completes and lists it in the skipped log:

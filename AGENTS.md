@@ -62,16 +62,15 @@ A content id is a `utils::hash::ContentId` (32 bytes) end to end, and the
 catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 `src/db/sqlite.rs`. Use lowercase hex (`to_hex`) for textual output.
 
-The project is a prototype with no users. A catalog format change bumps
-`CATALOG_FORMAT` and `OLDEST_FORMAT` in `src/db/sqlite.rs` together, with no
-migration step: a catalog of another format is refused, and a backup made by
-an earlier release is made again with `backup new`. Name the first release
-that writes the format in `OLDEST_RELEASE` (`src/db/sqlite/migrate.rs`) and
-embed the new schema with `include_str!`. The migration runner (`MIGRATIONS`,
-empty while the two formats coincide) stays for the day formats have to be
-carried forward. Heads and catalog envelopes follow the same rule: one
-format of each is read and written. An envelope of another format is
-refused by its format byte. A head is refused by its length first:
+From 0.5.1 on, carry catalog format 48 and every later format forward by
+migration. Keep heads of format 3, catalog manifests and pieces of framing 2
+and the destination marker of 0.5.1 readable. Formats before 0.5.1 keep
+their refusals: read that history with the earlier release and start a new
+backup with `backup new`. A newer format needs a newer release, never a
+new backup.
+
+An unsupported envelope is refused by its format byte. A head is refused
+by its length first:
 admission, verify and prune read only the lengths of a head of format 3
 (`HEAD_LENGTHS`) and refuse any other as a head they cannot read, without
 naming a format. The authenticated recovery reader also reads the 145
@@ -88,16 +87,28 @@ them) or later, a format this release does not open included, so an
 unrelated catalog of an earlier release does not stop a recovery and one
 of the same backup does.
 
-Regenerate the schema and oldest-catalog fixtures with the ignored
-`migration_write_catalog_fixture` test. It removes the fixtures of formats
-below `OLDEST_FORMAT`, writes `schema-<N>.sql` (it refuses a changed schema
-at an existing number) and, while the oldest and current formats coincide,
-builds the oldest catalog `format-<N>.db` and its expected listing through
-the engine. The listing ends with every row of every table of that catalog.
+Next format change:
 
-A new catalog table or column is classified in `engine::export::inventory`
-(exported or left out, and why) in the commit that adds it; the inventory test
-fails otherwise. An export format change bumps `EXPORT_FORMAT` in
+- Raise `CATALOG_FORMAT` alone in `src/db/sqlite.rs`. Never raise
+  `OLDEST_FORMAT` (48), change `OLDEST_RELEASE` (0.5.1), or remove or
+  replace a fixture.
+- Append one step per format to `MIGRATIONS` in `src/db/sqlite/migrate.rs`,
+  with its first release. Append its schema to `SCHEMAS` with `include_str!`.
+  The ignored `migration_write_schema_fixture` writes `schema-N.sql` and
+  refuses a changed schema at an existing number.
+- Declare each step's expected change to the release listing in `CHANGES`
+  (`src/db/sqlite/migrate/fixture.rs`), including an explicit identity
+  transformation if nothing changes. Test each
+  transition and the full chain from the 0.5.1 fixtures. Compare every
+  row, then exercise run, verify, prune and restore on an upgraded backup.
+  To capture a new number only, set `BACKUP_CATALOG_FIXTURE_DIR` to an
+  empty directory and run the ignored `migration_write_catalog_fixture`.
+- Classify new tables and columns in `engine::export::inventory` in the
+  same commit (exported or left out, and why). Its test fails otherwise.
+- At a wire format change keep the old readers, including their length
+  checks, and add frozen bytes for the new format.
+
+An export format change bumps `EXPORT_FORMAT` in
 `src/engine/export/build.rs` and adds its schema fixture
 (`tests/fixtures/export/schema-<N>.sql`, written by the ignored
 `export_write_schema_fixture` test, which refuses a changed schema at an
@@ -1048,12 +1059,18 @@ admission. `without_latest_catalog` checks the latest version by the seal rule.
 A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `prune`, `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`
-take it themselves. When `MIGRATIONS` has steps (none today), a writing
-command brings a supported older catalog forward under that lock before
-opening it: the migration takes the exclusive `{name}.read` lock (a
+take it themselves. The first writing command brings a supported older
+catalog forward under that lock before opening it (`MIGRATIONS` is empty
+at format 48). The migration takes the exclusive `{name}.read` lock (a
 reader holding it makes the command exit with 75, or wait with `--wait`)
 and keeps a pre-migration SQLite copy as
-`{name}.db.format-{N}`. Scans skip both. Only the owner writes (`ownership::writer`).
+`{name}.db.format-{N}`. Each step commits `user_version` with its changes;
+after a stop the next writer resumes from the last committed format once
+the catalog can be opened: a hot rollback journal left by a killed step
+blocks the read-only probe in `bring_forward` (not yet handled, #60 step
+A2).
+Read-only commands never migrate; they name `backup run NAME` to do it.
+Scans skip the lock and the copy. Only the owner writes (`ownership::writer`).
 Scratch defaults to the configuration directory unless it or the catalog is foreign:
 then use system temp and keep scratch, export and key outside by directory identity.
 Stage `NAME.read` with catalog ownership and mode before no-replace publication;
@@ -1064,9 +1081,9 @@ lifetime, including pooled connections and scratch attachments. They leave
 the catalog's journal mode as it is. A reader that uses the immutable mode
 in an unwritable directory can continue when the lock file cannot be
 opened. Leave the reader and writer lock files in place. Private images use
-no reader lock. When `MIGRATIONS` has steps (none today), recovery migrates
-a fetched image in staging and records the commitment it fetched; today it
-refuses a fetched image of another format and installs nothing. Restore
+no reader lock. Recovery migrates a supported older image in staging,
+checks it before installation and records the commitment it fetched.
+It installs nothing for an unsupported format. Restore
 uses replan images in its starting format.
 A `verify` that finds a copy missing fails, like a repair that cannot supply
 an owed chunk. Work that can go on

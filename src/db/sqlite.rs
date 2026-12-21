@@ -96,8 +96,8 @@ pub use status::{
 /// Format 44 adds a persistent archival delete attempt counter.
 /// Format 45 (0.5.0) gave a recipient neither a state nor a slot.
 ///
-/// The project is a prototype with no users: this binary opens its own format
-/// only, and refuses a catalog of any other one.
+/// Format 48 (0.5.1) is the permanent floor. Raise only the current format
+/// and add a migration and embedded schema for each new format.
 pub(crate) const CATALOG_FORMAT: i64 = 48;
 pub(crate) const OLDEST_FORMAT: i64 = 48;
 
@@ -3071,7 +3071,7 @@ fn check_catalog_mark(conn: &Connection) -> Result<()> {
     if application_id(conn)? == APPLICATION_ID {
         return Ok(());
     }
-    unmarked_format(conn)?.require_current(Path::new(""), CATALOG_FORMAT)
+    unmarked_format(conn)?.require_current(Path::new(""), migrate::formats())
 }
 
 #[derive(Debug)]
@@ -3107,7 +3107,7 @@ impl std::fmt::Display for UnsupportedFormat {
 impl std::error::Error for UnsupportedFormat {}
 
 impl CatalogFormat {
-    fn require_current(self, path: &Path, current: i64) -> Result<()> {
+    fn require_current(self, path: &Path, formats: migrate::Formats) -> Result<()> {
         match self {
             Self::Current => Ok(()),
             Self::Supported(format) => Err(NeedsMigration {
@@ -3118,11 +3118,13 @@ impl CatalogFormat {
             }
             .into()),
             Self::TooOld(format) => Err(UnsupportedFormat(format!(
-                "Catalog format {format} is not supported by this release of backup, which reads format {current} only. A backup made by an earlier release cannot be opened by this one: make it again with `backup new`."
+                "Catalog format {format} is not supported by this release of backup. The oldest supported format is {}. Use the earlier release to read its history. To start a new history, make it again with `backup new`.",
+                formats.oldest
             ))
             .into()),
             Self::Newer(format) => Err(UnsupportedFormat(format!(
-                "Catalog format {format} is not supported by this version of backup, which uses format {current}. Use a newer release."
+                "Catalog format {format} is not supported by this version of backup. The newest supported format is {}. Use a newer release.",
+                formats.current
             ))
             .into()),
             Self::Legacy => Err(UnsupportedFormat(
@@ -3136,7 +3138,7 @@ impl CatalogFormat {
 
 fn check_catalog_format(conn: &Connection, path: &Path) -> Result<()> {
     let formats = migrate::formats();
-    classify(conn, formats.oldest, formats.current)?.require_current(path, formats.current)
+    classify(conn, formats.oldest, formats.current)?.require_current(path, formats)
 }
 
 /// Read the backup public key from a `SQLite` database.
@@ -3153,10 +3155,10 @@ pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
 /// The first catalog format whose mark, `Config(name, value)` table and
 /// base64 `public_key` row are as they are today (format 45, 0.5.0). They are
 /// kept fixed from it on, so the backup a catalog of such a format belongs to
-/// can be told even where this release opens no other format than its own:
+/// can be told even when this release cannot open that format:
 /// recovery must not stop at an unrelated catalog of an earlier release, nor
 /// install a second catalog of a backup whose earlier catalog is there.
-/// Not `OLDEST_FORMAT`, which is the oldest format this release opens.
+/// Not `OLDEST_FORMAT`, the oldest format we carry forward.
 const IDENTITY_FORMAT: i64 = 45;
 
 // Read only for the backup a catalog belongs to, from IDENTITY_FORMAT on (a
@@ -7997,7 +7999,7 @@ mod tests {
     /// nothing.
     #[test]
     fn a_catalog_of_format_45_is_refused_and_has_to_be_made_again() -> Result<()> {
-        assert_eq!((OLDEST_FORMAT, CATALOG_FORMAT), (48, 48));
+        assert!(45 < migrate::formats().oldest);
         let dir = crate::engine::testing::temp_config()?;
         let db_path = dir.path().join("t.db");
         create_metadata_schema(&db_path)?;

@@ -32,9 +32,8 @@ pub(crate) struct Migration {
 }
 
 // Entry i writes OLDEST_FORMAT + i + 1. A shipped entry and its schema stay fixed.
-// No step is shipped: the oldest format is the current one, and a catalog of
-// another format is refused. The runner stays for the day formats have to be
-// carried forward.
+// Carry every format from 0.5.1 forward. Append each new format's step with
+// its first release and append its schema below; never move the floor.
 const OLDEST_RELEASE: &str = "0.5.1";
 const MIGRATIONS: [Migration; 0] = [];
 const _: () = assert!(MIGRATIONS.len() as u64 == (CATALOG_FORMAT - OLDEST_FORMAT).cast_unsigned());
@@ -44,6 +43,13 @@ const _: Step = |tx, rebuild| rebuild.tables(tx, |tables| tables.table("", |_, _
 const SCHEMAS: [&str; MIGRATIONS.len() + 1] = [include_str!(
     "../../../tests/fixtures/catalog/schema-48.sql"
 )];
+
+// Fresh catalogs stamped one format behind still have the current schema.
+#[cfg(test)]
+pub(crate) const CURRENT_SCHEMA: &str = {
+    let [.., current] = SCHEMAS;
+    current
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Formats {
@@ -121,7 +127,7 @@ fn older(conn: &Connection, path: &Path, formats: Formats) -> Result<Option<i64>
     match classify(conn, formats.oldest, formats.current)? {
         CatalogFormat::Supported(from) => Ok(Some(from)),
         other => {
-            other.require_current(path, formats.current)?;
+            other.require_current(path, formats)?;
             Ok(None)
         }
     }

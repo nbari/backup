@@ -635,6 +635,18 @@ fn objects_of_earlier_formats_are_refused_by_their_format() -> Result<()> {
 }
 
 #[test]
+fn a_newer_envelope_needs_a_newer_release_not_a_new_backup() -> Result<()> {
+    for magic in [PIECE_MAGIC, MANIFEST_MAGIC] {
+        let mut header = magic.to_vec();
+        header.push(FORMAT + 1);
+        let err = error(read_format(&mut header.as_slice(), magic))?;
+        assert!(err.contains("newer release"), "{err}");
+        assert!(!err.contains("backup new"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_rewrapped_piece_still_needs_the_original_frame_context() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path());

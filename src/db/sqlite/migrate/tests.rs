@@ -257,6 +257,19 @@ fn migration_refuses_wrong_formats_and_bad_source_without_a_copy() -> Result<()>
         let listed = names()?;
         let err = refusal(bring_forward(&path, &lock))?;
         assert!(format!("{err:#}").contains(message), "{err:#}");
+        if sql == "PRAGMA user_version=42" {
+            assert!(
+                err.to_string().contains("oldest supported format is 43"),
+                "{err:#}"
+            );
+        }
+        if sql == "PRAGMA user_version=46" {
+            assert!(
+                err.to_string().contains("newest supported format is 45"),
+                "{err:#}"
+            );
+            assert!(!err.to_string().contains("backup new"), "{err:#}");
+        }
         // A reader and an ordinary open refuse it as well, and write as little.
         refusal(SqliteCatalog::open_to_read(&path))?;
         refusal(SqliteCatalog::open(&path))?;
@@ -930,7 +943,7 @@ fn migration_status_refuses_an_older_catalog_and_is_busy_during_a_migration() ->
 const BEHIND: Formats = Formats {
     oldest: CATALOG_FORMAT - 1,
     current: CATALOG_FORMAT,
-    schemas: &[super::SCHEMAS[0], super::SCHEMAS[0]],
+    schemas: &[CURRENT_SCHEMA; 2],
     steps: &[Migration {
         release: "test release",
         apply: |_, _| Ok(()),

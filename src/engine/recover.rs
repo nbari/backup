@@ -2631,12 +2631,11 @@ mod tests {
         use crate::{
             db::sqlite::{
                 CATALOG_FORMAT,
-                migrate::{Formats, Migration, test_formats},
+                migrate::{CURRENT_SCHEMA, Formats, Migration, test_formats},
             },
             engine::{catalog_pages::testing as pages, lock::reader_lock, testing::tree},
         };
         // The image is of the current schema, stamped one format older.
-        const SCHEMA: &str = include_str!("../../tests/fixtures/catalog/schema-48.sql");
         let fx = fixture().await?;
         let cfg = fx.other_host("migrated-recovery")?;
         let peer = cfg.join("peer.db");
@@ -2671,7 +2670,7 @@ mod tests {
         let _formats = test_formats(Formats {
             oldest: CATALOG_FORMAT - 1,
             current: CATALOG_FORMAT,
-            schemas: &[SCHEMA, SCHEMA],
+            schemas: &[CURRENT_SCHEMA; 2],
             steps: &[Migration {
                 release: "test",
                 apply: |tx, _| {
