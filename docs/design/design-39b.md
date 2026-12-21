@@ -1044,6 +1044,48 @@ RustFS does not establish AWS policy semantics, lifecycle timing or the
 guarantees AWS enforces against administrators. These are acceptance
 checks, not results of this design.
 
+### Step 5: RustFS qualification choices
+
+Keep the strict readers. On the local RustFS service an unset retention
+returned 200 with an empty `Retention` element. That is not evidence of
+no retention. With Object Lock and no default, even the canary stops
+there. RustFS answers a data DELETE with 204, the requested version ID
+and `x-amz-delete-marker: false`. Require the fresh absence proofs in
+that pass. An uncertain delete fails the test; never retry it silently.
+
+Use a separate disposable bucket, one namespace per case. After three
+runs, give the retiring packs and old heads explicit GOVERNANCE dates
+by version ID. Set a one-day GOVERNANCE default before prune and keep it
+stable through settlement. This exercises the built-in 60-second canary
+exception. Most dates expire after 30 seconds, during that wait. Give
+the timed pack and the objects tested under hold 210-second dates. Before
+each pre-expiry prune, require time for its full 60-second timeout.
+The administrator sets no COMPLIANCE dates and never requests bypass.
+Test a held pack separately from a held head: the head must keep retiring
+packs at **both** destinations until its removal is confirmed.
+
+Repeat `--keep-last 1` every time. A hold fails (exit 1); releasing it
+before expiry exposes the dated wait (exit 0, exact retry time). This
+distinguishes a dated wait from a hold alone, which cannot authorize a
+new selection. For a dated wait, require settlement and policy application
+together after expiry, exit 0 without `Retention pending`. In a separate
+backup, hold head 1 past expiry and include `--keep-within 3m` every time.
+This keeps all three versions during the hold: the dates are 210 seconds
+out and every pass before them starts more than 60 seconds early, so the
+window, the dates and the per-pass timeout change together. After release require only
+head 1 removed and exit 1 with `Retention pending`. The identical command
+must then expire two versions and exit 0.
+Each run wrote one distinct pack, so no repack baseline intervenes
+between heads 1–3 and the barrier pair 4 and 5. Check the exact pair
+and restore with both the recovered and original catalogs.
+
+After the checks remove the test default, not any individual retention.
+Allow only the identified new barrier publications still under a future
+GOVERNANCE date to remain. Make them eligible for lifecycle cleanup in
+that disposable bucket only. Never expire current objects this way in a
+backup bucket. Neither accepting this rule nor seeing locks expire in
+seconds qualifies lifecycle timing at AWS.
+
 ## Questions for the owner
 
 Each is answerable with yes, no or a number. Decided and not asked: s3m-core

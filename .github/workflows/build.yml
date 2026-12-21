@@ -153,12 +153,11 @@ jobs:
           bash scripts/test-s3-e2e.sh 2>&1 | tee s3-e2e.log
           grep -q '^test-s3-e2e: ok' s3-e2e.log
 
-  # A protected bucket against RustFS: Object Lock with a default COMPLIANCE
-  # retention of a day, a routine key without delete rights, and the whole
-  # routine suite through the binary (`scripts/test-s3-protected.sh`): one
-  # version per object outside `.tmp/`, `verify --protection`, and prune
-  # refused with nothing changed. The administrator's key (the container's
-  # own) makes the bucket and the keys; the tool never gets it.
+  # Two disposable RustFS buckets in scripts/test-s3-protected.sh:
+  # backup-protected-pr-<hex> tests scheduled versioned prune and keeps
+  # one-day GOVERNANCE barrier publications. The incident drill uses
+  # backup-protected-<time>-<n> and leaves one-day COMPLIANCE versions.
+  # The script alone uses the administrator's key, never the binary.
   s3-protected:
     name: S3 protected bucket (RustFS)
     runs-on: ubuntu-latest

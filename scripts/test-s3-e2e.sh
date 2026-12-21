@@ -34,6 +34,7 @@ for name in ENDPOINT KEY SECRET BUCKET; do
 done
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo/scripts/s3-checks.bash"
 cargo build --locked -q --manifest-path "$repo/Cargo.toml"
 # Where cargo puts what it builds (`CARGO_TARGET_DIR`, a configuration), never
 # a binary another build left in the repository.
@@ -169,7 +170,7 @@ grep -q "^  $target: .*version 2 can be recovered from here alone" "$work/run.lo
 grep -qFx "  $target: generation 2 (version 2), as on record" "$work/verify.log" ||
   fail "verify told no catalog head of the bucket: $(cat "$work/verify.log")"
 if grep -F "$target" "$work/verify.log" |
-  grep -vqFx "  $target: generation 2 (version 2), as on record" ||
+  grep -vFx "  $target: generation 2 (version 2), as on record" >/dev/null ||
   grep -Eq '^(Gone or damaged pack copies|Missing chunk copies)' "$work/verify.log"; then
   fail "verify said: $(cat "$work/verify.log")"
 fi
@@ -217,11 +218,14 @@ grep -Eq "^Checked [1-9][0-9]* recorded pack copy" "$second/verify.log" ||
 grep -q "across 2 destination(s)" "$second/verify.log" ||
   fail "verify said: $(shown "$second/verify.log")"
 
-"$bin" -c "$cfg" prune added --keep-last 1 >"$second/prune.log" ||
-  fail "prune failed: $(shown "$second/prune.log")"
-grep -qFx "$added: S3: versioning never set; MFA Delete absent; Object Lock off." "$second/prune.log" &&
-  grep -qFx "Removed 2 version(s)." "$second/prune.log" ||
+status=0
+timeout 60 "$bin" -c "$cfg" prune added --keep-last 1 >"$second/prune.log" 2>&1 || status=$?
+check_prune added "$second/prune.log"
+[[ "$status" == 0 ]] || fail "prune exited $status: $(shown "$second/prune.log")"
+if ! grep -qFx "$added: S3: versioning never set; MFA Delete absent; Object Lock off." "$second/prune.log" ||
+  ! grep -qFx "Removed 2 version(s)." "$second/prune.log"; then
   fail "prune said: $(shown "$second/prune.log")"
+fi
 
 rm -rf "$cfg" "$second/disk"
 cfg="$second/recovered"

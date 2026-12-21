@@ -1280,9 +1280,14 @@ was unsent dated deletes and the pack cleanup prune recorded as waiting
 on those heads, the pass that finishes it also applies the policy. This
 includes packs waiting on a disk or another bucket. R2 locks do not
 prevent that selection if the only deletes still pending are the exact
-ones R2 refused because of a lock on this pass. A stopped mark,
-a previously dispatched delete or a released legal hold can still require
-a separate pass. If prune says the policy was not applied, repeat it.
+ones R2 refused because of a lock on this pass. A stopped mark or a
+previously dispatched delete can still require a separate pass. If prune
+says the policy was not applied, repeat it.
+
+If you release a legal hold after the version's retention date, the first
+prune after release settles the delete but exits 1 with `Retention pending
+(apply the policy in a later invocation after earlier work settles)`.
+Repeat the same command. The next pass applies the policy.
 
 A `null` ID (for example, an object from before versioning), a delete marker
 or extra versions can hide originals or incident evidence. **Prune never
@@ -1316,6 +1321,29 @@ gives exit 1 and is rechecked on the next prune. A legal hold, denial,
 failed proof or ambiguous name also gives exit 1 alongside any dated waits.
 `status` reports only catalog observations, not canary waits; none changes
 backup health.
+
+**What we checked on RustFS.** With Object Lock and a bucket default,
+`scripts/test-s3-protected.sh` pruned with one key and with a separate
+prune key. It compared version IDs before and after, found no new delete
+marker, ran `verify --deep`, then recovered and restored the kept version
+from the bucket alone. A held pack stayed while another was removed. A
+held older head kept retiring packs on both disk and S3. Each hold gave
+exit 1. Releasing it before the GOVERNANCE date gave exit 0 and the exact
+retry time. After expiry the same `--keep-last 1` command finished cleanup
+and applied the policy in one pass. In a separate backup, a head's hold
+outlasted its date. The first pass after release removed the head and
+exited 1 with `Retention pending`. Repeating `--keep-last 1 --keep-within 3m`
+expired two versions and exited 0. A denied
+preflight and the reinstated head in the incident drill each left versions,
+delete markers, uploads and the catalog unchanged.
+
+On RustFS we observed an empty `Retention` element with HTTP 200 for
+unset retention. Without a bucket default we observed prune refuse
+that answer even for the canary. The script uses explicit dates on the
+candidates rather than assuming empty means unlocked. RustFS returned
+HTTP 204 with `x-amz-delete-marker: false` on version deletes. Prune
+confirmed absence in the same pass. These results do not qualify AWS
+policies, lifecycle timing or protection against administrators.
 
 #### Prune canary journal
 
@@ -3306,9 +3334,14 @@ never-versioned bucket of its own without Object Lock and a key with
 [prune access](#deletion-access)) and `scripts/test-s3-protected.sh`
 (`BACKUP_TEST_S3_ENDPOINT`, `BACKUP_TEST_S3_ADMIN_KEY`,
 `BACKUP_TEST_S3_ADMIN_SECRET`, `BACKUP_TEST_S3_PROTECTED_BUCKET`). The
-second one uses an administrator's key to make a bucket with Object Lock
-and a key without delete rights, then runs the routine commands with that
-key alone. CI runs both against RustFS.
+second one needs a disposable RustFS service. It makes separate Object
+Lock buckets for versioned prune and the incident drill. It removes the
+test users and policies. The incident bucket keeps its locked versions;
+in the prune bucket only new catalog publications still locked by the
+one-day default may remain, with a lifecycle rule for that test bucket
+alone. CI runs both scripts against RustFS. Both scripts require a
+loopback endpoint (`127.0.0.1`, `localhost` or `[::1]`) unless you set
+`BACKUP_TEST_S3_DISPOSABLE=1` for a disposable service.
 
 Some things about a protected bucket cannot be checked against RustFS.
 Check them by hand at AWS S3 for each release that changes the S3 code:
@@ -3337,6 +3370,26 @@ Check them by hand at AWS S3 for each release that changes the S3 code:
    version delete and bypass are refused. Check unconditional multipart
    completion against the create-only policy, and check that a
    never-versioned bucket still accepts ordinary writes.
+8. In a disposable versioned AWS bucket, repeat
+   [versioned prune](#pruning-a-versioned-s3-bucket) under the actual IAM
+   policies, first with one authorized key, then with a separate prune
+   key. With a default, test the 60-second canary exception on PUT and
+   multipart initiation and verify that it cannot weaken archive locks.
+   Without a default, record the exact status and error body for an unset
+   retention and an unset legal hold by version ID. Check that MFA Delete
+   enabled refuses prune before a canary or catalog change.
+9. On disposable versions, check that a version-qualified delete under
+   retention is refused without bypass and that a key-only delete leaves
+   a marker, not reclaimed bytes. Keep that history separate. Check the
+   administrator limits of COMPLIANCE independently. For the expiry
+   drill, set a short **GOVERNANCE** date on one retiring version and a
+   legal hold on another. Repeat `--keep-last 1` every time. Check the
+   named hold and exit 1. Release it before expiry and check the dated
+   wait and retry time. After expiry the settling pass must apply the
+   policy and exit 0 without `Retention pending`. Compare all version IDs
+   and delete markers before and after, verify deeply, recover and restore
+   from S3 alone. Check lifecycle separately over days, not by the clock
+   on a single retained version.
 
 Diagnostic tracing is disabled by default. Use `RUST_LOG`, for example
 `RUST_LOG=backup=debug cargo run -- run mybackup`, when debugging internals.

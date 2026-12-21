@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# A backup in a protected bucket, end to end through the binary, with a key
+# First qualify versioned prune in a separate bucket (s3-versioned-prune.bash).
+# Then a backup in a protected bucket, end to end through the binary, with a key
 # that may not delete. With an administrator's key (used by this script
 # alone, never given to the tool) it makes a bucket with Object Lock and a
 # default COMPLIANCE retention of one day, the lifecycle rules of the README,
@@ -51,11 +52,11 @@
 #
 # It is for disposable services only. It needs a service that has the RustFS
 # admin API and an administrator's key there (RustFS in development). It
-# makes a bucket of its own, named `$BACKUP_TEST_S3_PROTECTED_BUCKET-<time>-<n>`,
-# whose objects stay locked for a day: that bucket cannot be removed, and it
-# stays. The users and policies it makes are removed when it ends, as far as
-# the service still answers: that cleanup is best effort, and its errors are
-# ignored.
+# makes two buckets under `$BACKUP_TEST_S3_PROTECTED_BUCKET`: `-pr-<hex>`
+# keeps barrier publications under one-day GOVERNANCE, and `-<time>-<n>`
+# keeps the incident versions under one-day COMPLIANCE. Both buckets stay.
+# Failure to remove users or policies fails the test. Non-loopback services
+# require BACKUP_TEST_S3_DISPOSABLE=1.
 #
 #   BACKUP_TEST_S3_ENDPOINT=http://127.0.0.1:19000 BACKUP_TEST_S3_ADMIN_KEY=… \
 #   BACKUP_TEST_S3_ADMIN_SECRET=… BACKUP_TEST_S3_PROTECTED_BUCKET=backup-protected \
@@ -80,6 +81,7 @@ for name in ENDPOINT ADMIN_KEY ADMIN_SECRET PROTECTED_BUCKET; do
 done
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo/scripts/s3-checks.bash"
 cargo build --locked -q --manifest-path "$repo/Cargo.toml"
 target_dir="$(cargo metadata --locked --no-deps --format-version 1 \
   --manifest-path "$repo/Cargo.toml" |
@@ -132,17 +134,17 @@ must() {
   [[ "$status" == 2* ]] || fail "the administrator's $* answered $status: $(cat "$work/body")"
 }
 
-# The users and policies this script made are removed when it ends, best
-# effort (an error of the service is ignored); the bucket holds locked
-# objects and stays.
+# Try every removal even on failure.
 cleanup() {
-  local key
+  local key status failed=0
   for key in ${made[@]+"${made[@]}"}; do
-    admin -X DELETE "$endpoint/rustfs/admin/v3/remove-user?accessKey=$key" >/dev/null 2>&1 || true
-    admin -X DELETE "$endpoint/rustfs/admin/v3/remove-canned-policy?name=$key" \
-      >/dev/null 2>&1 || true
+    status="$(admin -X DELETE "$endpoint/rustfs/admin/v3/remove-user?accessKey=$key")" || failed=1
+    [[ "$status" == 2* ]] || failed=1
+    status="$(admin -X DELETE "$endpoint/rustfs/admin/v3/remove-canned-policy?name=$key")" || failed=1
+    [[ "$status" == 2* ]] || failed=1
   done
   rm -rf "$work"
+  ((failed == 0)) || fail "could not remove all fixture users and policies"
 }
 trap cleanup EXIT
 
@@ -161,23 +163,25 @@ for _ in $(seq 60); do
   [[ "$code" != 000 ]] && break
   sleep 1
 done
-must -X PUT -H "x-amz-bucket-object-lock-enabled: true" "$endpoint/$bucket"
-cat >"$work/lock.xml" <<EOF
-<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>
-EOF
-with_md5 "$work/lock.xml" must -X PUT "$endpoint/$bucket?object-lock"
 
-# The routine policy of the README and the extra grants for prune's
-# preflight through the head history check.
+# Only the versioned prune fixture needs version deletes and the short
+# canary exception. The incident drill stops at the history check.
 policy() {
-  local bucket_extra="$1"
+  local bucket_extra="$1" objects="" canary=""
+  if [[ "$bucket_extra" == versioned ]]; then
+    bucket_extra=', "s3:GetBucketVersioning", "s3:ListBucketVersions"'
+    objects=', "s3:GetObjectVersion", "s3:DeleteObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold"'
+    canary="{ \"Effect\": \"Allow\", \"Action\": [\"s3:PutObjectRetention\"],
+      \"Resource\": \"arn:aws:s3:::$bucket/$prefix/*/packs/*/*.canary\" },"
+  fi
   cat <<EOF
 {
   "Version": "2012-10-17",
   "Statement": [
     { "Sid": "Objects", "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"],
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"$objects],
       "Resource": "arn:aws:s3:::$bucket/$prefix/*" },
+    $canary
     { "Sid": "Listing", "Effect": "Allow",
       "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads",
                  "s3:GetBucketObjectLockConfiguration"$bucket_extra],
@@ -203,9 +207,6 @@ routine_key="routine$RANDOM$RANDOM"
 routine_secret="$(secret)"
 prune_key="prune$RANDOM$RANDOM"
 prune_secret="$(secret)"
-user "$routine_key" "$routine_secret" ""
-user "$prune_key" "$prune_secret" ', "s3:GetBucketVersioning", "s3:ListBucketVersions"'
-printf 'user = "%s:%s"\n' "$routine_key" "$routine_secret" >"$work/routine.curl"
 
 export S3M_HOME="$work/s3m"
 mkdir -p "$S3M_HOME"
@@ -298,6 +299,65 @@ retained() {
   [[ -n "$until" ]] || fail "$key carries no retain-until date: $(cat "$work/headers")"
   (($(date -d "$until" +%s) > $(date +%s))) || fail "$key is retained until $until, gone by"
 }
+
+# Keep the entire bucket listing, including upload IDs for repeated keys.
+uploads() {
+  must "$endpoint/$bucket?uploads"
+  python3 -I - "$work/body" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+ns = root.tag[: root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+if root.findtext(ns + "IsTruncated") != "false":
+    sys.exit("incomplete upload listing")
+for upload in root.findall(ns + "Upload"):
+    if upload.findtext(ns + "Key").endswith(".canary"):
+        sys.exit("unexpected canary upload")
+PY
+  cp "$work/body" "$1"
+}
+
+catalog_digest() {
+  sha256sum "$cfg/prot.db"
+  if [[ -s "$cfg/prot.db-wal" ]]; then
+    sha256sum "$cfg/prot.db-wal"
+  fi
+}
+
+unchanged_on_refusal() {
+  local status=0 catalog_before
+  versions "" | sort >"$work/before-prune"
+  uploads "$work/uploads-before"
+  catalog_before="$(catalog_digest)"
+  timeout 60 "$bin" -c "$cfg" prune prot --keep-last 1 "$@" >"$work/prune.log" 2>&1 || status=$?
+  check_prune prot "$work/prune.log"
+  [[ "$status" == 1 ]] || fail "prune exited $status: $(cat "$work/prune.log")"
+  versions "" | sort >"$work/after-prune"
+  if grep -qF '.canary ' "$work/after-prune"; then
+    fail "prune left a canary in the bucket"
+  fi
+  uploads "$work/uploads-after"
+  cmp "$work/uploads-before" "$work/uploads-after" || fail "prune changed unfinished uploads"
+  diff "$work/before-prune" "$work/after-prune" || fail "prune changed the bucket"
+  [[ "$(catalog_digest)" == "$catalog_before" ]] || fail "prune changed the catalog"
+}
+
+default_lock() {
+  cat >"$work/lock.xml" <<EOF
+<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>$1</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>
+EOF
+  with_md5 "$work/lock.xml" must -X PUT "$endpoint/$bucket?object-lock"
+}
+
+source "$repo/scripts/s3-versioned-prune.bash"
+qualify_prune
+
+must -X PUT -H "x-amz-bucket-object-lock-enabled: true" "$endpoint/$bucket"
+default_lock COMPLIANCE
+user "$routine_key" "$routine_secret" ""
+user "$prune_key" "$prune_secret" ', "s3:GetBucketVersioning", "s3:ListBucketVersions"'
+printf 'user = "%s:%s"\n' "$routine_key" "$routine_secret" >"$work/routine.curl"
 
 phrase="$("$bin" -c "$cfg" new prot -d "$src" -t "$target" |
   sed -n 's/^\[ \(.*\) \]$/\1/p')"
@@ -535,49 +595,11 @@ grep -qF "  $target: $damaged_pack (damaged)" "$work/repair-write.log" ||
   fail "verify --deep after the repair said: $(cat "$work/repaired.log")"
 one_version_each "after a repair that wrote"
 
-# Keep the entire bucket listing, including upload IDs for repeated keys.
-uploads() {
-  must "$endpoint/$bucket?uploads"
-  python3 -I - "$work/body" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
-
-root = ET.parse(sys.argv[1]).getroot()
-ns = root.tag[: root.tag.index("}") + 1] if root.tag.startswith("{") else ""
-if root.findtext(ns + "IsTruncated") != "false":
-    sys.exit("incomplete upload listing")
-for upload in root.findall(ns + "Upload"):
-    if upload.findtext(ns + "Key").endswith(".canary"):
-        sys.exit("unexpected canary upload")
-PY
-  cp "$work/body" "$1"
-}
-
 # The reinstated head has extra versions. Refuse that history before
 # proving deletion, even though the bucket's versioning mode is supported.
-versions "" | sort >"$work/before-prune"
-uploads "$work/uploads-before"
-catalog_digest() {
-  sha256sum "$cfg/prot.db"
-  if [[ -s "$cfg/prot.db-wal" ]]; then
-    sha256sum "$cfg/prot.db-wal"
-  fi
-}
-catalog_before="$(catalog_digest)"
-status=0
-"$bin" -c "$cfg" prune prot --keep-last 1 --s3-admin-config "$work/prune-config.yml" \
-  >"$work/prune.log" 2>&1 || status=$?
-[[ "$status" == 1 ]] || fail "prune exited $status: $(cat "$work/prune.log")"
-grep -qF "Cannot confirm head history at $target" "$work/prune.log" &&
-  grep -qF "delete marker or extra version at $newest_head" "$work/prune.log" ||
+unchanged_on_refusal --s3-admin-config "$work/prune-config.yml"
+if ! grep -qF "Cannot confirm head history at $target" "$work/prune.log" ||
+  ! grep -qF "delete marker or extra version at $newest_head" "$work/prune.log"; then
   fail "prune said: $(cat "$work/prune.log")"
-versions "" | sort >"$work/after-prune"
-if grep -qF '.canary ' "$work/after-prune"; then
-  fail "prune left a canary in the bucket"
 fi
-uploads "$work/uploads-after"
-cmp "$work/uploads-before" "$work/uploads-after" || fail "prune changed unfinished uploads"
-diff "$work/before-prune" "$work/after-prune" || fail "prune changed the bucket"
-[[ "$(catalog_digest)" == "$catalog_before" ]] || fail "prune changed the catalog"
-
 echo "test-s3-protected: ok ($target)"
