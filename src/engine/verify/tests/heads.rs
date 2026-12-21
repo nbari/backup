@@ -197,7 +197,7 @@ async fn verify_reports_an_unknown_newer_head() -> Result<()> {
             report.heads
         ));
     };
-    assert!(why.contains("by others than its owner"), "{why}");
+    assert!(why.contains("mode 644"), "{why}");
     fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
 
     put(

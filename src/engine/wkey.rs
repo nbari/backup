@@ -110,13 +110,14 @@ impl std::error::Error for CacheRefusal {}
 
 /// Load the cached keys of a backup whose public key is `public_key`.
 ///
-/// Only a cache that is not there is `None`. The cache is a regular file that
-/// only its owner can read or write: a link, or a file that others can read,
-/// is refused (and not followed or read).
+/// Only a cache that is not there is `None`. The cache is a regular file on
+/// which only its owner has any permission: a link, or a file with any group
+/// or other permission bit set, is refused (and not followed or read).
 ///
 /// # Errors
 /// Returns an error if the cache cannot be read, if it is not a regular file
-/// readable by its owner only, or if it is damaged or belongs to another backup.
+/// with permissions for its owner only, or if it is damaged or belongs to
+/// another backup.
 pub fn load_keys(
     config_dir: &Path,
     name: &str,
@@ -164,9 +165,9 @@ pub fn load_keys(
     let mode = metadata.permissions().mode();
     if mode & 0o077 != 0 {
         return Err(CacheRefusal::Invalid(format!(
-            "The key cache {} can be read or written by others than its owner (mode {:o}): \
-             remove it, and the next run asks for the recovery phrase of \"{name}\" and \
-             writes it again.",
+            "The key cache {} has group or other permissions set (mode {:o}); only its owner \
+             may have permissions on it. Remove it, and the next run asks for the recovery \
+             phrase of \"{name}\" and writes it again.",
             escaped_path(&path),
             mode & 0o7777
         ))
@@ -593,7 +594,8 @@ mod tests {
         Ok(())
     }
 
-    /// Only a regular file that its owner alone can read is taken: a link (to
+    /// Only a regular file with permissions for its owner alone is taken
+    /// (any group or other bit is refused): a link (to
     /// a cache or to nothing) is not followed, a pipe does not hold the read,
     /// and nothing of that is taken for a cache that is not there.
     #[test]
@@ -639,6 +641,17 @@ mod tests {
             return Err(anyhow!("took a cache that others can read"));
         };
         assert!(err.to_string().contains("mode 644"), "{err:#}");
+        // Any group or other bit is refused, one that lets nobody read or
+        // write included, and told as a permission, not as reading.
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o610))?;
+        let Err(err) = load() else {
+            return Err(anyhow!("took a cache with a group permission"));
+        };
+        let said = err.to_string();
+        assert!(
+            said.contains("has group or other permissions set (mode 610)"),
+            "{said}"
+        );
         std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o600))?;
         assert!(load()?.is_some());
 

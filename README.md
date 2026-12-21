@@ -3346,7 +3346,9 @@ content-decryption (private) key.
   another user's backup. The configuration directory must belong to the
   effective user, must not be a link and must not allow group or other
   writes. An existing `NAME.db` must be that user's regular file, not a
-  link. To back up files only root can read, create a separate backup as
+  link. Let `new` or `recover` make the directory, or make it with
+  `mkdir -m 700`; for one of yours that group or other users can write,
+  run `chmod go-w` on that directory and retry. To back up files only root can read, create a separate backup as
   root in root's default configuration directory, with its own destination.
 
   Root can still use `show`, `status`, `view`, `verify` (including

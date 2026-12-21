@@ -1021,7 +1021,7 @@ mod tests {
              checked without the key cache."
         );
         let refused_one = "has to be corrected or removed before a command can write it again";
-        let open = "The key cache /c/t.wkey can be read or written by others than its owner";
+        let open = "The key cache /c/t.wkey has group or other permissions set (mode 644)";
         let refused = VerifyReport {
             heads: vec![head("/mnt/a", Some(open)), head("/mnt/b", Some(open))],
             ..report()
