@@ -1255,6 +1255,35 @@ Explicit retention on new packs and catalogs needs the same `s3:PutObjectRetenti
 grant as routine writes. No key-only archive delete, hold change or
 governance bypass is needed or requested.
 
+For the optional separate prune key at a bucket with Object Lock and no
+default retention, this is the policy prune ran under at AWS (bucket
+`BUCKET`, prefix `PREFIX`; drop `/PREFIX` for a whole bucket). It has no
+`s3:DeleteObject`, no `s3:BypassGovernanceRetention` and no
+`s3:PutObjectLegalHold`. Its bucket grants let the key list the whole
+bucket, not only the prefix:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "Bucket", "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads",
+                 "s3:ListBucketVersions", "s3:GetBucketVersioning",
+                 "s3:GetBucketObjectLockConfiguration"],
+      "Resource": "arn:aws:s3:::BUCKET" },
+    { "Sid": "Objects", "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload",
+                 "s3:GetObjectVersion", "s3:DeleteObjectVersion",
+                 "s3:GetObjectRetention", "s3:GetObjectLegalHold"],
+      "Resource": "arn:aws:s3:::BUCKET/PREFIX/*" }
+  ]
+}
+```
+
+With a bucket default, add the canary's `s3:PutObjectRetention` described
+next; with explicit retention on the destination, add the same
+`s3:PutObjectRetention` grant as the routine key.
+
 With a bucket default, allow **60-second COMPLIANCE** retention for
 `s3:PutObject` and `s3:PutObjectRetention` **only at the test name**
 `<namespace>/packs/<shard>/<hash>.canary` under the destination prefix.
@@ -1344,6 +1373,51 @@ candidates rather than assuming empty means unlocked. RustFS returned
 HTTP 204 with `x-amz-delete-marker: false` on version deletes. Prune
 confirmed absence in the same pass. These results do not qualify AWS
 policies, lifecycle timing or protection against administrators.
+
+**What we checked at AWS** (sandbox builds before 0.5.1, in a disposable
+bucket with Enabled versioning, MFA Delete disabled, Object Lock on and
+no default retention):
+
+- With one key, an administrator set GOVERNANCE dates of a few minutes on
+  three packs and a legal hold on the oldest head. A version-qualified
+  delete of a retained pack version was refused (403) without bypass.
+  Prune exited 1 naming the held head. Released while two packs were
+  still retained, the head went and prune exited 0 with the retry time.
+  After expiry the two packs went. The inventory by key showed exactly
+  two packs and three heads removed and no delete marker added. That
+  build's pass after expiry still exited 1 with the policy pending. The
+  drill was not repeated with the later build of the next item.
+- With one key, and again with the separate prune key and the policy
+  above (no `s3:DeleteObject`, no bypass), an administrator dated the
+  new pack, head and catalog versions with GOVERNANCE retention of a few
+  minutes in three batches (12, 13 and 3 versions): after three runs,
+  after the first prune and a fourth run, and after the second prune. The same
+  `prune --keep-last 1` exited 0 three times: it parked the dated heads
+  with the retry time, held the policy back while newer dates were
+  pending, then settled the earlier work and expired one more backup
+  version in the same pass. Those runs report counts, not a
+  version-by-version inventory. Each gained one delete marker over a span
+  that included the fourth run; a separate check found that `new` and
+  each `run` leave one at their probe under `.tmp/` when their key may
+  delete (a key that cannot delete leaves the probe object instead).
+- `verify --deep` and a restore from the bucket alone passed, with the
+  catalog the backup already had.
+- An unset retention and an unset legal hold read by version ID answered
+  404 `NoSuchObjectLockConfiguration`, the answer prune takes as unset. A
+  key-only delete wrote a delete marker.
+
+Not checked at AWS: retention the tool requests on upload
+(`--s3-retention`) or that objects take from a bucket default, as
+opposed to dates an administrator adds; the 60-second canary under a
+bucket default, on PUT and multipart initiation, and the IAM grants for
+it and for explicit retention; administrator limits under COMPLIANCE; a
+held object with its own date, released before or after that date
+(checked on RustFS and in tests); a settling pass after a hold with the
+later build; a version-by-version comparison in the scheduled runs;
+`recover` followed by a restore; MFA Delete enabled (prune refuses it
+before any canary or change at a destination; covered by tests); and
+lifecycle rules over days. Items 5, 7, 8 and 9 of the AWS checklist
+below are the related release checks.
 
 #### Prune canary journal
 
