@@ -604,9 +604,10 @@ directory others can write is not protected against them.
 `export` (`src/engine/export`) writes a browse-only copy of a backup's history:
 a new SQLite file with a schema and a format number of its own (`build`),
 made from one snapshot of the catalog. It opens the catalog with
-`open_to_read` (the shared reader lock, no writer lock: a run at work goes on;
-when `MIGRATIONS` has steps (none today), 75 while a migration holds the
-reader lock) and builds the export in a
+`open_to_read` (the shared reader lock, no writer lock: an ordinary run goes
+on; 1 with rollback advice when its first read still finds a hot journal,
+75 when it reaches the reader lock while a migrating or recovering writer
+holds it exclusively; neither creates the export) and builds the export in a
 private scratch directory through `open_work`, in one transaction, reading
 the entries through `idx_entries_path_history` a row at a time with no
 temporary b-tree (its plan test). Only columns `inventory` marks exported go
@@ -1123,10 +1124,27 @@ leftovers without reusing them. Only exact 776 on a plain private read
 permits a writable open of the copy (no CREATE, no change of journal mode).
 Fetch `PRAGMA main.application_id`, close and classify on a fresh plain
 read-only handle. Only Current or Supported gives a supported format. The
-writer reports that number and still refuses; it never applies the trial
-to the live pair. The result assumes trusted ancestors and an undisturbed,
-correctly paired catalog and journal: it identifies a supported catalog,
-not a particular backup. A saved migration copy never authorizes rollback.
+format is reported only if the whole trial succeeds, including cleanup and
+both inspected input closes. After scratch cleanup, revalidate both supplied
+and resolved parent spellings against the pinned directory. Compare each
+no-follow name to its still-open descriptor and the descriptor to its pre-copy
+identity, owner, group, mode/type, link count, exact length and nanosecond
+mtime and ctime. Require no `-wal` or `-shm` again. Only then close the inputs
+and use the checked resolved parent plus the original basename for a single
+writable live open with the private pager’s flags. Fetch page one, close with
+error propagation, and freshly classify read-only. Require exactly the trial’s
+Current or Supported format. Failure from the live open through agreement is
+a post-write failure: the catalog may have been rolled back. Leave it and its
+sidecars together; never retry or reinstall a copy. On agreement, the named
+writer retains both locks for ordinary migration, pool and command work;
+its own readers share the retained gate. Enrollment and effective retention
+changes open their key reader through the matching writer lock even on a clean
+catalog, taking the ordinary shared gate unless that writer retained it.
+Other readers blocked by the exclusive gate during migration or rollback must
+wait or retry (75); `show` lists the busy catalog instead. A still-hot first
+probe refuses with rollback advice (1), before gate contention. Readers never play back.
+The result is the pager’s recovered state of an undisturbed, correctly paired
+marked supported catalog, not proof of this backup. A saved migration copy never authorizes rollback.
 Scans skip the lock and the copy. Only the owner writes (`ownership::writer`).
 Scratch defaults to the configuration directory unless it or the catalog is foreign:
 then use system temp and keep scratch, export and key outside by directory identity.

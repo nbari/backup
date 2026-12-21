@@ -12,7 +12,8 @@ use std::{
 pub struct BackupDefinition {
     pub name: String,
     /// Why nothing else of the backup is listed: its catalog is of a format
-    /// this release does not open, or is being brought to a newer one.
+    /// this release does not open, or another command holds it exclusively
+    /// (a migration, or a writer that finished a rollback).
     pub note: Option<String>,
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
@@ -23,7 +24,7 @@ pub struct BackupDefinition {
 
 /// List configured backups in a config directory. A backup whose catalog is
 /// of a format this release does not open is listed with the refusal, as one
-/// that is being brought forward is, and the others are listed all the same.
+/// whose reader lock is busy is, and the others are listed all the same.
 ///
 /// # Errors
 /// Returns an error if backup databases cannot be listed or read for another
@@ -40,16 +41,13 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
         ));
         let catalog = match SqliteCatalog::open_to_read(&db_file) {
             Ok(catalog) => catalog,
-            // One that is being brought forward right now is busy, no more;
-            // one of another format is told with its refusal.
             Err(err)
                 if err.is::<NeedsMigration>()
                     || err.is::<CatalogBusy>()
                     || err.is::<UnsupportedFormat>() =>
             {
                 let note = if err.is::<CatalogBusy>() {
-                    "Another command is bringing this catalog to a newer format. Try again \
-                     when it has finished."
+                    "Another command is using this catalog. Try again when it has finished."
                         .to_owned()
                 } else {
                     err.to_string()

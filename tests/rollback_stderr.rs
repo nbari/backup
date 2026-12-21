@@ -4,6 +4,17 @@ use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _, process::Comman
 #[test]
 fn private_pager_errors_do_not_print_raw_paths() -> Result<()> {
     let home = tempfile::tempdir()?;
+    // Leave room for the ancestor, configuration, private trial and its journal.
+    let home = if home.path().canonicalize()?.as_os_str().len()
+        + b"/ancestor\nwith\ttab/cfg".len()
+        + 64
+        + b"-journal".len()
+        >= 512
+    {
+        tempfile::tempdir_in("/tmp")?
+    } else {
+        home
+    };
     let ancestor = home.path().canonicalize()?.join("ancestor\nwith\ttab");
     fs::create_dir(&ancestor)?;
     let cfg = ancestor.join("cfg");

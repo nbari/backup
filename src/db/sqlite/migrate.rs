@@ -171,7 +171,7 @@ pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
                 Ok((_, None)) => return Ok(()),
                 Ok((source, Some(from))) => (source, from, gate),
                 Err(retry) if super::needs_rollback(&retry) => {
-                    let (format, space) = rollback::inspect(&path, &directory)
+                    let (format, live, space) = rollback::inspect(&path, &directory)
                         .and_then(|inputs| inputs.trial(parent, &directory, formats))
                         .with_context(|| {
                             format!(
@@ -179,20 +179,33 @@ pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
                                 escaped_path(&path)
                             )
                         })?;
-                    return Err(retry.context(format!(
-                        "{}: a private rollback of a copy gives a supported catalog of format {format}; this release does not yet apply it to the live catalog.\n{space}.\n{}",
-                        escaped_path(&path),
-                        super::rollback_advice(&path)
-                    )));
+                    return (|| -> Result<()> {
+                        let source = rollback::finish(&live, formats, format)?;
+                        #[cfg(test)]
+                        restart::live_classified(&live)?;
+                        lock.rollback_gate.get_or_init(|| std::sync::Arc::new(gate));
+                        let _ = writeln!(std::io::stderr(), "Finished rollback of {} at format {format}.\n{space}.", escaped_path(&path));
+                        if format < formats.current {
+                            migrate_from(source, &path, formats, format)?;
+                        }
+                        Ok(())
+                    })().with_context(|| format!(
+                        "Post-write failure at {}: the live catalog may have been rolled back. Leave the catalog and its sidecars together. Nothing is retried. Private trial: format {format}.\n{space}.",
+                        escaped_path(&path)
+                    ));
                 }
                 Err(other) => return Err(other),
             }
         }
         Err(err) => return Err(err),
     };
+    migrate_from(source, &path, formats, from)
+}
+
+fn migrate_from(source: Connection, path: &Path, formats: Formats, from: i64) -> Result<()> {
     catalog_cache(&source)?;
     check_source(&source, formats, from)?;
-    let copy = copy::keep_copy(&source, &path, from)
+    let copy = copy::keep_copy(&source, path, from)
         .with_context(|| format!("Cannot keep a copy of catalog format {from}"))?;
     #[cfg(test)]
     restart::stop_at("copy")?;
@@ -205,7 +218,7 @@ pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
         "Copy of format {from} kept at {}. {release}",
         escaped_path(&copy)
     );
-    execute(&path, formats, from).with_context(|| saved.clone())?;
+    execute(path, formats, from).with_context(|| saved.clone())?;
     let _ = writeln!(
         std::io::stderr(),
         "Brought the catalog from format {from} to {}. {saved}.",

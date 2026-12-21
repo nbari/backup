@@ -14,7 +14,7 @@
 //! (its latest completed version is sealed at every configured destination,
 //! and not older than `--max-age`), 1 when it is not (after the report and its
 //! reasons) or when the catalog cannot be read, and 75 while another command
-//! brings the catalog to a newer format.
+//! holds the catalog's reader lock exclusively.
 
 use crate::engine::lock::CatalogBusy;
 
@@ -43,10 +43,10 @@ pub fn status(error: &anyhow::Error) -> u8 {
 mod tests {
     use super::*;
     use crate::engine::lock::CatalogLock;
-    use anyhow::{Result, anyhow};
+    use anyhow::anyhow;
 
     #[test]
-    fn a_held_lock_has_its_own_status() -> Result<()> {
+    fn a_held_lock_has_its_own_status() -> anyhow::Result<()> {
         let dir = crate::engine::testing::temp_config()?;
         let _held = CatalogLock::try_acquire(dir.path(), "t")?;
 

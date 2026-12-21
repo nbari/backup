@@ -1,9 +1,5 @@
 //! Compare the result of named admission to independent playback of the same spill.
-use super::{
-    CHILD, STATE, STEP, WRITER,
-    admission::{opens, supported_reason},
-    interrupt_test, rows, stop_at,
-};
+use super::{CHILD, STATE, STEP, WRITER, admission::opens, interrupt_test, rows, stop_at};
 use crate::{
     cli::exit,
     db::sqlite::migrate::{bring_forward, test_formats, tests::refusal},
@@ -33,7 +29,7 @@ pub(in crate::db::sqlite::migrate) fn copied(path: &Path) -> Result<()> {
 }
 
 pub(in crate::db::sqlite::migrate) fn trial_classified(path: &Path) -> Result<()> {
-    if let Some(control) = CONTROL.take() {
+    if let Some(control) = CONTROL.with_borrow(Clone::clone) {
         ensure!(
             rows(path)? == rows(&control)?,
             "Private trial rows differ from independent rollback"
@@ -41,6 +37,25 @@ pub(in crate::db::sqlite::migrate) fn trial_classified(path: &Path) -> Result<()
         ensure!(
             fs::read(path)? == fs::read(control)?,
             "Recovered database images differ"
+        );
+    }
+    Ok(())
+}
+
+pub(in crate::db::sqlite::migrate) fn live_classified(path: &Path) -> Result<()> {
+    if let Some(control) = CONTROL.take() {
+        assert_eq!(
+            opens::take(),
+            (3, 1),
+            "admission must open live writable exactly once"
+        );
+        ensure!(
+            rows(path)? == rows(&control)?,
+            "Live rows differ from independent rollback"
+        );
+        ensure!(
+            fs::read(path)? == fs::read(control)?,
+            "Live image differs from independent rollback"
         );
     }
     Ok(())
@@ -99,7 +114,7 @@ fn hot_trial_writer() -> Result<()> {
                     STEP.oldest
                 }
             );
-            supported_reason(committed)
+            String::new()
         }
         "newer" => {
             assert_eq!(committed, STEP.current + 1);
@@ -122,15 +137,29 @@ fn hot_trial_writer() -> Result<()> {
     ];
     let _formats = test_formats(STEP);
     let lock = CatalogLock::try_acquire_existing(dir, "t")?;
-    let err = refusal(bring_forward(&main, &lock))?;
-    let message = format!("{err:#}");
-    assert!(message.contains(&expected), "{state}: {message}");
-    assert!(
-        message.contains(&escaped_path(&main)) && message.contains("sidecars together"),
-        "{message}"
-    );
-    assert_eq!(exit::status(&err), 1);
-    assert_eq!(opens::take(), (2, 0));
+    let result = bring_forward(&main, &lock);
+    if recoverable {
+        result?;
+        let busy = refusal(crate::engine::lock::reader_lock(&main, false))?;
+        assert_eq!(
+            exit::status(&busy),
+            75,
+            "rollback gate released before ordinary work"
+        );
+        assert_eq!(lock.read_catalog()?.format()?, STEP.current);
+        assert!(!dir.join("t.db-journal").try_exists()?);
+    } else {
+        let err = refusal(result)?;
+        let message = format!("{err:#}");
+        assert!(message.contains(&expected), "{state}: {message}");
+        assert!(
+            message.contains(&escaped_path(&main)) && message.contains("sidecars together"),
+            "{message}"
+        );
+        assert_eq!(exit::status(&err), 1);
+        assert_eq!(opens::take(), (2, 0));
+        ensure!(pair(dir, "t.db")? == original, "{state}: changed live pair");
+    }
     assert!(CONTROL.take().is_none(), "no row comparison");
     let copy = PRIVATE.take().context("Private pair was not copied")?;
     let scratch = copy.parent().context("Missing scratch parent")?;
@@ -138,10 +167,17 @@ fn hot_trial_writer() -> Result<()> {
     if let Some(old) = std::env::var_os(REMNANT) {
         assert_ne!(scratch, Path::new(&old));
     }
-    ensure!(pair(dir, "t.db")? == original, "{state}: changed live pair");
     #[cfg(target_os = "linux")]
     for (closed, path) in watches.into_iter().zip([&main, &journal]) {
-        assert!(!closed()?, "writable live open on {}", escaped_path(path));
+        assert_eq!(
+            closed()?,
+            recoverable,
+            "writable open on {}",
+            escaped_path(path)
+        );
+        if recoverable {
+            continue;
+        }
         drop(fs::OpenOptions::new().write(true).open(path)?);
         assert!(closed()?, "missed positive control");
     }
@@ -209,13 +245,16 @@ async fn named_trial_through_linked_and_canonical_ancestors() -> Result<()> {
     let config = testing::temp_config_in(&real)?;
     let via = root.path().join("via");
     std::os::unix::fs::symlink(&real, &via)?;
-    interrupt_test(WRITER, config.path(), "delete", "spill", Some("current")).await?;
-    fresh(config.path(), "current", None)?;
-    fresh(
-        &via.join(config.path().file_name().context("missing config name")?),
-        "current",
-        None,
-    )
+    let linked_config = testing::temp_config_in(&real)?;
+    for (config, spelling) in [(&config, real.as_path()), (&linked_config, via.as_path())] {
+        interrupt_test(WRITER, config.path(), "delete", "spill", Some("current")).await?;
+        fresh(
+            &spelling.join(config.path().file_name().context("missing config name")?),
+            "current",
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -247,7 +286,7 @@ async fn interrupted_trial_is_reported_and_not_reused() -> Result<()> {
     let before = pair(old, "x.db")?;
     fresh(dir, state, Some(old))?;
     ensure!(
-        pair(old, "x.db")? == before && pair(dir, "t.db")? == original,
+        pair(old, "x.db")? == before,
         "Fresh command changed prior files"
     );
     Ok(())

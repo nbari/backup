@@ -1,8 +1,4 @@
-use super::{
-    STEP,
-    admission::{RECOGNIZED, supported_reason},
-    interrupt, seed,
-};
+use super::{STEP, interrupt, seed};
 use crate::{
     cli::{actions, actions::Action, commands, dispatch, exit, globals::GlobalArgs},
     db::sqlite::{self, SqliteCatalog, migrate::tests::refusal},
@@ -52,18 +48,14 @@ fn owner_advice(err: &anyhow::Error, case: &str) {
     }
 }
 
-fn advised(err: &anyhow::Error, case: &str) {
-    owner_advice(err, case);
-    assert!(!format!("{err:#}").contains(RECOGNIZED), "{case}: {err:#}");
-}
-
-fn recognized(err: &anyhow::Error, case: &str) {
-    owner_advice(err, case);
+fn below_floor(err: &anyhow::Error, case: &str) {
     let message = format!("{err:#}");
-    assert!(message.contains(RECOGNIZED), "{case}: {message}");
-    // The pair rolls back to the oldest format, which is supported but not applied.
+    assert_eq!(exit::status(err), 1, "{case}: {message}");
     assert!(
-        message.contains(&supported_reason(STEP.oldest)),
+        message.contains(&format!(
+            "below the supported floor (format {})",
+            STEP.oldest
+        )),
         "{case}: {message}"
     );
 }
@@ -87,7 +79,7 @@ async fn hot_journal_discovery_only_suggests_runnable_names() -> Result<()> {
     let home = testing::temp_config()?;
     let dir = home.path();
     interrupt(dir, "delete", "spill").await?;
-    advised(&discover_hot_peer(dir).await?, "recovery of a legal peer");
+    owner_advice(&discover_hot_peer(dir).await?, "recovery of a legal peer");
     for suffix in [".db", ".db-journal"] {
         fs::rename(
             dir.join(format!("t{suffix}")),
@@ -119,7 +111,10 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         assert!(fs::read(&journal)? == hot, "{case}: journal changed");
         Ok(())
     };
-    let _formats = sqlite::migrate::test_formats(STEP);
+    let _floor = sqlite::migrate::test_formats(sqlite::migrate::Formats {
+        oldest: STEP.current,
+        ..STEP
+    });
     let held = reader_lock(&path, false)?;
     assert_eq!(exit::status(&refusal(command(dir, "run t").await)?), 75);
     let mut waiting = std::pin::pin!(command(dir, "run t --wait"));
@@ -131,16 +126,16 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         75
     );
     drop(held);
-    recognized(
+    below_floor(
         &refusal(tokio::time::timeout(super::LIMIT, waiting).await?)?,
         "--wait after reader released",
     );
     unchanged("reader contention")?;
-    recognized(&refusal(command(dir, "run t").await)?, "with valid copy");
+    below_floor(&refusal(command(dir, "run t").await)?, "with valid copy");
     unchanged("with valid copy")?;
     let copy = dir.join(format!("t.db.format-{}", STEP.oldest));
     fs::write(&copy, "conflict")?;
-    recognized(&refusal(command(dir, "run t").await)?, "with invalid copy");
+    below_floor(&refusal(command(dir, "run t").await)?, "with invalid copy");
     unchanged("with invalid copy")?;
     assert_eq!(fs::read(&copy)?, b"conflict");
     fs::remove_file(copy)?;
@@ -157,7 +152,7 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
     ] {
         let err = refusal(command(dir, args).await)?;
         unchanged(args)?;
-        advised(&err, args);
+        owner_advice(&err, args);
     }
     let recipient =
         crate::utils::recipient::recipient_string(&x25519_dalek::PublicKey::from([5; 32]));
@@ -171,23 +166,22 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
     ] {
         let err = refusal(command(dir, args).await)?;
         unchanged(args)?;
-        recognized(&err, args);
+        below_floor(&err, args);
     }
     let private = refusal(sqlite::migrate::bring_forward_private(&path))?;
     assert!(sqlite::needs_rollback(&private), "{private:#}");
-    assert!(!format!("{private:#}").contains(RECOGNIZED));
     let ask = || Err(anyhow!("unexpected phrase request"));
-    advised(&refusal(wkey::unlock(dir, "t", ask))?, "unlock");
-    advised(&refusal(wkey::preview_keys(dir, "t", ask))?, "preview");
-    advised(&refusal(SqliteCatalog::open(&path))?, "pool probe");
-    advised(&refusal(sqlite::get_public_key(&path))?, "get_public_key");
-    advised(
+    owner_advice(&refusal(wkey::unlock(dir, "t", ask))?, "unlock");
+    owner_advice(&refusal(wkey::preview_keys(dir, "t", ask))?, "preview");
+    owner_advice(&refusal(SqliteCatalog::open(&path))?, "pool probe");
+    owner_advice(&refusal(sqlite::get_public_key(&path))?, "get_public_key");
+    owner_advice(
         &refusal(sqlite::recovery_public_key(&path))?,
         "recovery peer",
     );
     let _unwritable = testing::Unwritable::new(dir)?;
-    advised(&refusal(SqliteCatalog::open_to_read(&path))?, "unwritable");
-    advised(
+    owner_advice(&refusal(SqliteCatalog::open_to_read(&path))?, "unwritable");
+    owner_advice(
         &refusal(sqlite::recovery_public_key(&path))?,
         "unwritable peer",
     );

@@ -197,7 +197,7 @@ pub(super) async fn open(
     unlock: impl FnOnce(&SqliteCatalog) -> Result<CatalogKey>,
 ) -> Result<Admitted> {
     lock.ensure_covers(config, name)?;
-    let catalog = SqliteCatalog::open_to_read(&config.join(format!("{name}.db")))?;
+    let catalog = lock.read_catalog()?;
     let destinations = catalog.destinations()?;
     let public = catalog.public_key()?;
     let namespace = Namespace::of(&public);

@@ -258,8 +258,7 @@ async fn baseline(
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
 ) -> Result<()> {
-    let catalog =
-        SqliteCatalog::open_to_read(&publisher.config_dir.join(format!("{}.db", publisher.name)))?;
+    let catalog = publisher.recorder.lock.read_catalog()?;
     let credits = catalog.credited_publications()?;
     let destinations = catalog.destinations()?;
     let mut needed = Vec::new();

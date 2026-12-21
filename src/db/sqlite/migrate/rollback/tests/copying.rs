@@ -171,7 +171,7 @@ fn unexpected_entry_is_reported_not_removed() -> Result<()> {
         anyhow::bail!("failed trial")
     });
     FAULT.set("");
-    let error = refusal(result as Result<((), String)>)?;
+    let error = refusal(result as Result<((), PathBuf, String)>)?;
     let remnant = remnant.context("no private trial")?;
     let msg = format!("{error:#}");
     assert!(
@@ -235,7 +235,7 @@ fn closes_after_a_successful_private_fetch() -> Result<()> {
             formats(),
         )
     };
-    let (format, space) = run()?;
+    let (format, _, space) = run()?;
     assert_eq!(format, formats().current);
     for (point, expected) in [
         ("pager-close", "injected pager-close"),

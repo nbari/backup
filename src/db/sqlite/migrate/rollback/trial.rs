@@ -1,10 +1,10 @@
-//! Only a checked page-one read on the private writable connection performs playback.
+//! Private and live playback use the same non-creating open and page-one read.
 use super::{super::Formats, Inputs};
 use crate::db::sqlite::{self, CatalogFormat, READ_ONLY};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OpenFlags};
 use rustix::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Inputs {
     pub(in crate::db::sqlite::migrate) fn trial(
@@ -12,7 +12,7 @@ impl Inputs {
         parent: &Path,
         directory: &OwnedFd,
         formats: Formats,
-    ) -> Result<(i64, String)> {
+    ) -> Result<(i64, PathBuf, String)> {
         self.on_copy(parent, directory, |path| recovered_format(path, formats))
     }
 }
@@ -57,20 +57,61 @@ fn reproduce(path: &Path) -> Result<()> {
     super::scratch::after(result, close(conn, "Cannot close first private read"))
 }
 
-pub(super) fn recovered_format(path: &Path, formats: Formats) -> Result<i64> {
-    reproduce(path)?;
+fn playback(path: &Path, site: &str) -> Result<i64> {
     let conn = open(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE,
-        "Cannot open private copy for rollback",
+        &format!("Cannot open {site} catalog for rollback"),
     )?;
     let mark = conn.query_row("PRAGMA main.application_id", [], |row| row.get::<_, i64>(0));
-    let mark =
-        mark.map_err(|err| failure("Cannot read page one during private rollback", &err.into()));
-    let closed = close(conn, "Cannot close private rollback connection");
+    let mark = mark.map_err(|err| {
+        failure(
+            &format!("Cannot read page one during {site} rollback"),
+            &err.into(),
+        )
+    });
+    let closed = close(conn, &format!("Cannot close {site} rollback connection"));
     #[cfg(test)]
-    let closed = closed.and_then(|()| Ok(super::tests::fault("pager-close")?));
-    let mark = super::scratch::after(mark, closed)?;
+    let closed = closed.and_then(|()| {
+        if site == "live" {
+            super::super::restart::boundary::live_closed()
+        } else {
+            Ok(super::tests::fault("pager-close")?)
+        }
+    });
+    super::scratch::after(mark, closed)
+}
+
+pub(in crate::db::sqlite::migrate) fn finish(
+    path: &Path,
+    formats: Formats,
+    trial: i64,
+) -> Result<Connection> {
+    playback(path, "live")?;
+    let fresh = open(
+        path,
+        READ_ONLY,
+        "Cannot reopen live catalog for classification",
+    )?;
+    let found = sqlite::classify(&fresh, formats.oldest, formats.current)
+        .map_err(|err| failure("Cannot classify catalog after live rollback", &err))?;
+    #[cfg(test)]
+    let found = super::super::restart::boundary::live_classification(found);
+    let expected = if trial == formats.current {
+        CatalogFormat::Current
+    } else {
+        CatalogFormat::Supported(trial)
+    };
+    anyhow::ensure!(
+        found == expected,
+        "Live rollback classification {found:?} differs from private trial {expected:?} (format {trial})"
+    );
+    Ok(fresh)
+}
+
+pub(super) fn recovered_format(path: &Path, formats: Formats) -> Result<i64> {
+    reproduce(path)?;
+    let mark = playback(path, "private")?;
     let fresh = open(
         path,
         READ_ONLY,

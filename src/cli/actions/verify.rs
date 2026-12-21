@@ -49,8 +49,8 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // Resealing data missing at every destination reads the source files
         // and uses the naming key to confirm they still match. Resolving the
         // key may prompt for the mnemonic. A check needs no secret.
-        let keys = if repair {
-            Some(resolve_keys(&globals.home, &name)?)
+        let keys = if let Some(lock) = &lock {
+            Some(resolve_keys(&globals.home, &name, lock)?)
         } else {
             None
         };

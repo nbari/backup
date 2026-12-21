@@ -754,18 +754,26 @@ impl SqliteCatalog {
     /// Returns an error if the catalog cannot be read, or if it is not in the
     /// format this version supports.
     pub fn open_to_read(db_path: &Path) -> Result<Self> {
+        Self::read_with_gate(db_path, None)
+    }
+
+    pub(crate) fn read_with_gate(db_path: &Path, gate: Option<Arc<std::fs::File>>) -> Result<Self> {
         use crate::engine::lock::{reader_lock, unchanging_reader_lock};
 
         let path = catalog_file(db_path)?;
         // No lock file for a foreign database. Reopen after locking so even
         // an immutable connection starts with the protected catalog.
         let (reading, ()) = read_probe(&path, check_catalog_mark)?;
-        let canonical = std::fs::canonicalize(&path)?;
-        let reader = match reading {
-            Reading::Shared => Some(reader_lock(&canonical, false)?),
-            Reading::Unchanging => unchanging_reader_lock(&canonical)?,
-        }
-        .map(Arc::new);
+        let reader = if let Some(gate) = gate {
+            Some(gate)
+        } else {
+            let canonical = std::fs::canonicalize(&path)?;
+            match reading {
+                Reading::Shared => Some(reader_lock(&canonical, false)?),
+                Reading::Unchanging => unchanging_reader_lock(&canonical)?,
+            }
+            .map(Arc::new)
+        };
         let conn = match reading {
             Reading::Shared => probe::open(&path)?,
             Reading::Unchanging => {

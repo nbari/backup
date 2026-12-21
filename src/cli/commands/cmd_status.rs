@@ -29,8 +29,9 @@ pub fn command() -> Command {
              other reason of the destination stays.\n\n\
              The command exits with status 0 when it is ok and 1 when it is not, after the reasons (also on \
              standard error); 1 when the backup is missing or its catalog cannot be read, \
-             2 on a wrong command line, 75 while another command brings the catalog to a \
-             newer format. With --json, standard output is empty on such an error.\n\n\
+             2 on a wrong command line, 75 while another command holds the catalog \
+             exclusively (bringing it to a newer format, or finishing a rollback). \
+             With --json, standard output is empty on such an error.\n\n\
              It only reads the catalog: it opens no destination, asks for no mnemonic, \
              leaves the catalog and the key cache as they are, takes no writer lock (a \
              migration waits for it as for any reader), and can run while a run is at \

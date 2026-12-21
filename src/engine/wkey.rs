@@ -336,6 +336,15 @@ pub fn unlock(
     // The catalog is opened first: one of another format is told as such,
     // whatever the cache holds.
     let catalog = crate::db::sqlite::SqliteCatalog::open_to_read(&db_file)?;
+    unlock_catalog(config_dir, name, &catalog, ask)
+}
+
+pub(crate) fn unlock_catalog(
+    config_dir: &Path,
+    name: &str,
+    catalog: &crate::db::sqlite::SqliteCatalog,
+    ask: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<Keys> {
     let public_key = catalog.public_key()?;
 
     remove_leftover(config_dir, name)?;
@@ -343,7 +352,7 @@ pub fn unlock(
         return Ok(Keys::from(keys));
     }
 
-    let keys = derive_keys(name, &catalog, ask)?;
+    let keys = derive_keys(name, catalog, ask)?;
 
     write_keys(
         config_dir,

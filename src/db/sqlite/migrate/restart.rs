@@ -1,12 +1,13 @@
 //! Restart the original catalog, not the saved copy, after losing a writer.
 
 mod admission;
+pub(super) mod boundary;
 mod hot;
 mod reuse;
 mod trial;
 
 pub(super) use admission::before_retry;
-pub(super) use trial::{copied, trial_classified};
+pub(super) use trial::{copied, live_classified, trial_classified};
 
 use super::*;
 use crate::db::sqlite::{SqliteCatalog, create_metadata_schema};
@@ -238,18 +239,27 @@ fn writer(dir: &Path) -> Result<Vec<u8>> {
 
 #[tokio::test]
 async fn migration_restarts_after_wal_spill_commit_and_copy() -> Result<()> {
+    compare_restart("wal", &["spill", "commit", "copy"]).await
+}
+
+#[tokio::test]
+async fn migration_restarts_after_delete_spill() -> Result<()> {
+    compare_restart("delete", &["spill"]).await
+}
+
+async fn compare_restart(mode: &str, stops: &[&str]) -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     let control = crate::engine::testing::temp_config()?;
-    seed(control.path(), "wal")?;
+    seed(control.path(), mode)?;
     let before = rows(&control.path().join("t.db"))?;
     let _formats = test_formats(STEP);
     let expected = writer(control.path())?;
     assert!(expected.windows(8).any(|bytes| bytes == b":applied"));
 
-    for point in ["spill", "commit", "copy"] {
+    for &point in stops {
         let home = crate::engine::testing::temp_config()?;
         let dir = home.path();
-        interrupt(dir, "wal", point).await?;
+        interrupt(dir, mode, point).await?;
         // Until the ordinary writer restarts, inspect only raw files.
         let copy = dir.join(format!("t.db.format-{}", STEP.oldest));
         let held = fs::File::open(&copy)?;
@@ -262,7 +272,11 @@ async fn migration_restarts_after_wal_spill_commit_and_copy() -> Result<()> {
                     .try_exists()?
             );
         }
-        if point != "copy" {
+        if mode == "delete" {
+            assert!(dir.join("t.db-journal").metadata()?.len() > 0);
+            let main = fs::read(dir.join("t.db"))?;
+            assert!(main.windows(8).any(|bytes| bytes == b":applied"));
+        } else if point != "copy" {
             let log = fs::read(dir.join("t.db-wal"))?;
             assert!(log.windows(8).any(|bytes| bytes == b":applied"), "{point}");
         }

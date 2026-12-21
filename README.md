@@ -1778,7 +1778,11 @@ read-only commands such as `show`, `status`, `view`, `restore`, `verify`
 without `--repair`, `prune --dry-run` and `edit` without changes share a separate
 `.read` lock. They can run while another command backs up or checks the same
 catalog. A [catalog migration](#catalog-format) needs exclusive use of the
-reader lock. If a reader holds it, the migration exits
+reader lock, as does a writer finishing a rollback. After rollback the writer
+keeps that lock until its command ends. Readers blocked by the lock must wait
+or try again (exit 75); `show` instead lists that catalog as busy. A reader
+whose first probe still finds a hot journal exits 1 with rollback advice.
+If a reader holds the lock, the writer needing exclusive use exits
 with status 75, or waits with `--wait` on `run`, `verify --repair` or
 `prune`. Overlapping readers can prolong the wait. Leave both lock files in
 place.
@@ -2480,10 +2484,11 @@ specify `--temp-dir`, it uses the configuration directory if you own both
 that directory and the catalog, and the system's temporary directory
 otherwise. The command removes the scratch directory when it ends, but
 killing it can leave the export there, unsealed. `export` only reads the
-catalog: it runs while `run` is at work
-(and leaves out the version that run has not completed). In a release that
-brings catalogs forward (not this one), it exits with status 75 while another
-command brings the catalog to a newer format.
+catalog: it can run alongside an ordinary backup and leaves out its unfinished
+version. If its first read still finds a catalog left with a rollback journal,
+`export` exits 1 with rollback advice; if it reaches the reader lock while a
+writer holds it exclusively (for a migration, or after finishing a rollback),
+it exits 75. Neither case creates the export.
 
 By default the export is **sealed to a view key**: 32 random bytes, unrelated
 to the recovery mnemonic. With `--key-file PATH` the key is kept in that file:
@@ -2918,8 +2923,8 @@ characters escaped as `\xNN`.
 the catalog and the key cache as they are and takes no writer lock, so it can
 run while `run` is at work (it
 reports what that run has committed). Like any reader it shares the
-catalog's readers' lock, so a migration cannot start while `status` holds
-it. (A reader of a catalog in a directory it cannot write may go on without
+catalog's readers' lock, so neither a migration nor live rollback can start
+while `status` holds it. (A reader of a catalog in a directory it cannot write may go on without
 that lock when the lock file cannot be opened.)
 `status` does not keep a log of runs: it reports what the catalog has on record. To
 check the copies themselves, run `verify`. A first reader may leave the
@@ -2933,7 +2938,7 @@ or root can be the first reader.
 | `0` | The backup is ok. |
 | `1` | The backup is not ok (after the report and its reasons), or the backup is missing or its catalog could not be read. |
 | `2` | The command line is wrong (an unknown option, a `--max-age` it does not take). |
-| `75` | Another command is bringing the catalog to a newer format; try again (only in a release that brings catalogs forward; this one does not). |
+| `75` | Another command holds the reader lock exclusively (migration or rollback); try again. |
 
 When the backup is not ok, standard error also gets one line,
 `Error: Backup "NAME" is not ok: ` and the reasons, with or without `-q`.
@@ -3149,20 +3154,37 @@ and sector sizes, a plausible original size, and no trailer that could
 name a super-journal.
 
 For a pair on the configuration filesystem that passes these checks, the
-writer tries rollback **on a private copy only**, under both locks. It
+writer first tries rollback on a private copy under both locks. It
 needs space in the configuration directory for both files, possible growth
 of the recovered catalog and filesystem overhead. It reports the input
 size and available space when known, even if closing an input fails; this is
-not a reservation. If the
-copy needs the same rollback and the recovered catalog is marked and
-supported, it reports its exact format. Even then it stops (exit 1):
-neither live file is opened for writing. A trusted link above the configuration
-directory is allowed. Cleanup tries each owned file independently and reports
+not a reservation. Only a complete, successful trial yields a supported format
+for live recovery: the copy must reproduce the same read-only rollback error,
+roll back on a writable page-one read, close, and classify as marked and
+supported on a fresh read-only connection. A trusted link above the
+configuration directory is allowed. Cleanup tries each owned file independently and reports
 any remaining entries it can identify. A failed trial is not reused.
 If the process is killed, its private `.backup-scratch-rollback-*`
 directory may remain; a later trial reports it and starts afresh.
 
-The result cannot tell whether the journal came from this catalog. Keep
+Before writing, the owner’s command checks that both spellings of the
+configuration directory still name the directory it holds. It checks the catalog
+and journal names without following links against the open files and their
+original identities, ownership, modes, link counts, lengths and nanosecond
+modification and change times. It again requires both `-wal` and `-shm` to be
+absent. A failed check or input close stops before a writable live open.
+
+The writer then opens the original catalog name once for rollback, without
+creating it, following a link or switching modes. It reads page one, closes,
+and classifies the live catalog afresh, read-only. Only exact agreement with
+the trial permits migration (if needed) and the command’s ordinary work, with
+both locks still held. If this live attempt fails, **the catalog may already
+have been rolled back**. Keep it and its sidecars together. The command does not
+retry playback or reinstall a copy. Readers only give advice; they never try
+rollback, including `run --dry-run` and an `edit` that changes nothing.
+
+This identifies the pager’s recovered state of an undisturbed, correctly paired
+marked supported catalog, not a particular backup. Keep
 the files together for offline recovery if their origin is uncertain;
 do not remove the journal or replace the catalog with the migration copy.
 

@@ -203,8 +203,17 @@ fn progress_renderer(quiet: bool) -> Result<Option<RunProgressRenderer>> {
 /// Deleting `{name}.wkey` therefore both forces this prompt and acts as a
 /// self-test that the mnemonic is the one of the backup. Called under the
 /// backup's lock.
-pub(crate) fn resolve_keys(config_dir: &Path, name: &str) -> Result<Keys> {
-    wkey::unlock(config_dir, name, ask_phrase(config_dir, name))
+pub(crate) fn resolve_keys(
+    config_dir: &Path,
+    name: &str,
+    lock: &crate::engine::lock::CatalogLock,
+) -> Result<Keys> {
+    wkey::unlock_catalog(
+        config_dir,
+        name,
+        &lock.read_catalog()?,
+        ask_phrase(config_dir, name),
+    )
 }
 
 /// Ask for the recovery phrase of the backup `name` at the terminal.
@@ -392,7 +401,7 @@ async fn prepare_run(
         wkey::preview_keys(&globals.home, name, ask_phrase(&globals.home, name))?
     } else {
         migrate_backup(globals, name, wait, &lock).await?;
-        resolve_keys(&globals.home, name)?
+        resolve_keys(&globals.home, name, &lock)?
     };
     if !globals.quiet
         && let Some(exposed) = crate::engine::create::exposed_catalog(&globals.home, name)

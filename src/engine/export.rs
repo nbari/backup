@@ -109,8 +109,8 @@ pub struct Exported {
 /// in this format, the file exists, there is no completed version to export
 /// (or `version` is not one), the export cannot be made or written, or
 /// `give_key` fails; the typed
-/// [`CatalogBusy`](crate::engine::lock::CatalogBusy) while a migration holds
-/// the catalog. After an error, nothing this export made is left at `file`
+/// [`CatalogBusy`](crate::engine::lock::CatalogBusy) while a migration, or a
+/// writer that finished a rollback, holds the catalog. After an error, nothing this export made is left at `file`
 /// (what took its name meanwhile is left, and the error says so).
 pub fn export(
     request: &ExportRequest,

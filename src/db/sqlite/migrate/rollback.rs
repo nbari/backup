@@ -1,7 +1,8 @@
-//! Pin the two inputs to a single-database rollback. Replay only private copies.
+//! Pin the inputs to an isolated rollback; authorize live playback by private trial.
 
 mod scratch;
 mod trial;
+pub(super) use trial::finish;
 
 #[cfg(test)]
 mod tests;
@@ -117,16 +118,18 @@ impl Input {
         );
         let before = &self.before;
         anyhow::ensure!(
-            same_file(before, &after)
-                && before.st_gid == after.st_gid
-                && before.st_uid == after.st_uid
-                && before.st_mode == after.st_mode
-                && before.st_nlink == after.st_nlink
-                && before.st_size == after.st_size
-                && before.st_mtime == after.st_mtime
-                && before.st_mtime_nsec == after.st_mtime_nsec
-                && before.st_ctime == after.st_ctime
-                && before.st_ctime_nsec == after.st_ctime_nsec,
+            [&after, &named]
+                .into_iter()
+                .all(|after| same_file(before, after)
+                    && before.st_gid == after.st_gid
+                    && before.st_uid == after.st_uid
+                    && before.st_mode == after.st_mode
+                    && before.st_nlink == after.st_nlink
+                    && before.st_size == after.st_size
+                    && before.st_mtime == after.st_mtime
+                    && before.st_mtime_nsec == after.st_mtime_nsec
+                    && before.st_ctime == after.st_ctime
+                    && before.st_ctime_nsec == after.st_ctime_nsec),
             "{} changed during rollback checks",
             self.name
         );

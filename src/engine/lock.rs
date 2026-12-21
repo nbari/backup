@@ -90,6 +90,8 @@ impl std::error::Error for CatalogBusy {}
 pub struct CatalogLock {
     path: PathBuf,
     file: File,
+    /// Only the exceptional rollback path keeps the reader gate for the command.
+    pub(crate) rollback_gate: std::sync::OnceLock<std::sync::Arc<File>>,
     /// The process that took the lock.
     owner: u32,
 }
@@ -245,7 +247,14 @@ impl CatalogLock {
             path,
             file,
             owner: std::process::id(),
+            rollback_gate: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Open for reading under this writer, sharing its existing gate after live rollback.
+    pub(crate) fn read_catalog(&self) -> Result<crate::db::sqlite::SqliteCatalog> {
+        let db = self.path.with_extension("db");
+        crate::db::sqlite::SqliteCatalog::read_with_gate(&db, self.rollback_gate.get().cloned())
     }
 
     /// Check that this is the lock of backup `name` in `config_dir`, as that

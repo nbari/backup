@@ -195,6 +195,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         let enrolled = enroll_added(
             (&request.config_dir, &request.name),
             request.ask_phrase.take(),
+            &lock,
             &catalog,
             &added,
             &destinations,
@@ -234,6 +235,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
 fn enroll_added(
     (config_dir, name): (&Path, &str),
     ask_phrase: Option<AskPhrase>,
+    lock: &CatalogLock,
     catalog: &SqliteCatalog,
     added: &[&String],
     destinations: &[String],
@@ -259,13 +261,18 @@ fn enroll_added(
     if !added.iter().any(enrolled) && changed.is_empty() {
         return Ok(destination::Enrollment::default());
     }
-    let keys = wkey::unlock(config_dir, name, || match ask_phrase {
-        Some(ask) => ask(),
-        None => Err(anyhow!(
-            "The key cache {} is missing, and the recovery phrase cannot be asked for here",
-            escaped_path(&wkey::wkey_path(config_dir, name))
-        )),
-    })?;
+    let keys = wkey::unlock_catalog(
+        config_dir,
+        name,
+        &lock.read_catalog()?,
+        || match ask_phrase {
+            Some(ask) => ask(),
+            None => Err(anyhow!(
+                "The key cache {} is missing, and the recovery phrase cannot be asked for here",
+                escaped_path(&wkey::wkey_path(config_dir, name))
+            )),
+        },
+    )?;
     let namespace = Namespace::of(&catalog.public_key()?);
     // Nothing is sent to open them: before a directory is made.
     // The destinations on record, by the kind on record. An S3 destination

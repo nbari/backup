@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[derive(Clone)]
 pub(crate) struct Recorder {
     catalog: SqliteCatalog,
-    _lock: Arc<CatalogLock>,
+    pub(super) lock: Arc<CatalogLock>,
     turn: Arc<Mutex<()>>,
 }
 
@@ -35,7 +35,7 @@ impl Recorder {
     pub(crate) fn new(catalog: SqliteCatalog, lock: Arc<CatalogLock>) -> Self {
         Self {
             catalog,
-            _lock: lock,
+            lock,
             turn: Arc::default(),
         }
     }

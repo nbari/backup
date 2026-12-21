@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::{self, Read as _, Write as _},
     os::fd::IntoRawFd as _,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const MAIN: &str = "x.db";
@@ -24,7 +24,7 @@ impl Inputs {
         parent: &Path,
         base: &OwnedFd,
         read: impl FnOnce(&Path) -> Result<T>,
-    ) -> Result<(T, String)> {
+    ) -> Result<(T, PathBuf, String)> {
         let input = i128::from(self.main.before.st_size) + i128::from(self.journal.before.st_size);
         let playback = i128::from(self.journal.before.st_size) + i128::from(self.original_bytes);
         let required = playback.max(input);
@@ -36,7 +36,30 @@ impl Inputs {
             "Rollback trial: {input} input bytes, {} original catalog bytes; allow {required} bytes for both files before overhead; {available} bytes available before copying (filesystem overhead and quotas not included)",
             self.original_bytes
         );
-        let result = self.copy_and_read(parent, base, read);
+        let result = (|| {
+            let resolved = parent.canonicalize()?;
+            let pin = fs::fstat(base)?;
+            anyhow::ensure!(
+                super::same_file(&pin, &fs::lstat(&resolved)?),
+                "Configuration directory changed before rollback trial"
+            );
+            let found = self.copy_and_read(&resolved, base, read)?;
+            #[cfg(test)]
+            super::super::restart::boundary::before_live(parent, &resolved)?;
+            anyhow::ensure!(
+                super::same_file(&pin, &fs::lstat(parent)?)
+                    && super::same_file(&pin, &fs::lstat(&resolved)?),
+                "Configuration directory changed before live rollback"
+            );
+            self.main.check(base)?;
+            self.journal.check(base)?;
+            for suffix in ["-wal", "-shm"] {
+                super::exclude(base, &format!("{}{suffix}", self.main.name), suffix)?;
+            }
+            Ok((found, resolved.join(&self.main.name)))
+        })();
+        // Last pre-write operations: do not authorize playback if an inspected
+        // input fails to close. Neither pathname is resolved or reopened here.
         let main = close(self.main.file);
         #[cfg(test)]
         let main = main.and_then(|()| super::tests::fault("input-close"));
@@ -45,7 +68,8 @@ impl Inputs {
             result,
             close(self.journal.file).context("Cannot close inspected journal"),
         );
-        Ok((result.with_context(|| space.clone())?, space))
+        let (found, path) = result.with_context(|| space.clone())?;
+        Ok((found, path, space))
     }
 
     fn copy_and_read<T>(
@@ -54,13 +78,8 @@ impl Inputs {
         base: &OwnedFd,
         read: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
-        let parent = parent.canonicalize()?;
-        anyhow::ensure!(
-            super::same_file(&fs::fstat(base)?, &fs::lstat(&parent)?),
-            "Configuration directory changed before rollback trial"
-        );
         let mut stderr = io::stderr();
-        if let Some(warning) = engine::rollback_remnants(&parent, |w| {
+        if let Some(warning) = engine::rollback_remnants(parent, |w| {
             let _ = writeln!(stderr, "{w}");
         }) {
             writeln!(stderr, "{warning}")?;

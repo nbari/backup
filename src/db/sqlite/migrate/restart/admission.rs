@@ -24,16 +24,6 @@ use rusqlite::{Connection, ffi};
 use std::{cell::Cell, fs, path::Path};
 
 const CHILD: &str = "BACKUP_TEST_HOT_ADMISSION_DIR";
-/// What production still says of a pair whose private rollback is supported.
-pub(super) const RECOGNIZED: &str = "this release does not yet apply it to the live catalog";
-
-/// The whole sentence, after the catalog's path, for the format it rolled back to.
-pub(super) fn supported_reason(format: i64) -> String {
-    format!(
-        "a private rollback of a copy gives a supported catalog of format {format}; {RECOGNIZED}."
-    )
-}
-
 thread_local! {
     static REPLACE: Cell<bool> = const { Cell::new(false) };
 }
@@ -87,11 +77,6 @@ impl Hot<'_> {
         if !err.is::<CatalogBusy>() {
             assert_eq!(exit::status(&err), 1);
             assert!(message.contains(&escaped_path(self.path)), "{message}");
-            assert_eq!(
-                message.contains(RECOGNIZED),
-                condition.contains(RECOGNIZED),
-                "{message}"
-            );
         }
         Ok(err)
     }
@@ -142,8 +127,13 @@ async fn exercise(dir: &Path) -> Result<()> {
     let busy = reader_lock(&path, false)?;
     assert_eq!(exit::status(&locked.refused("in use", 1)?), 75);
     drop(busy);
-    let err = locked.refused(&supported_reason(STEP.oldest), 2)?;
-    assert!(sqlite::needs_rollback(&err), "{err:#}");
+    {
+        let _floor = test_formats(super::Formats {
+            oldest: STEP.current,
+            ..STEP
+        });
+        locked.refused("below the supported floor", 2)?;
+    }
     restrictions(&locked, dir, &original)?;
     retries(&locked, dir, &main, &original)
 }
@@ -269,18 +259,38 @@ fn restrictions(hot: &Hot<'_>, dir: &Path, original: &[u8]) -> Result<()> {
     fs::remove_file(&copy)?;
     fs::rename(saved, &copy)?;
 
+    ordinary_probes(hot, dir, &copy, original.len())
+}
+
+fn ordinary_probes(hot: &Hot<'_>, dir: &Path, copy: &Path, journal_len: usize) -> Result<()> {
     // Start from the committed copy, not the spilled main without its journal.
     let clean = dir.join("replacement");
-    fs::copy(&copy, &clean)?;
+    fs::copy(copy, &clean)?;
     Connection::open(&clean)?.pragma_update(None, "user_version", STEP.current)?;
     fs::rename(clean, hot.path)?;
-    fs::write(hot.journal, vec![0; original.len()])?;
+    fs::write(hot.journal, vec![0; journal_len])?;
     let before = fs::read(hot.path)?;
     let _shared = reader_lock(hot.path, false)?;
     hot.admit()?;
     assert_eq!(opens::take(), (1, 0), "zeroed journal took the hot path");
     assert!(before == fs::read(hot.path)?);
     assert!(fs::read(hot.journal)?.iter().all(|&b| b == 0));
+    fs::remove_file(hot.journal)?;
+    let wal = Connection::open(hot.path)?;
+    let mode: String = wal.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    assert_eq!(mode, "wal");
+    wal.close().map_err(|(_, err)| err)?;
+    assert_eq!(opens::take().1, 1);
+    #[cfg(target_os = "linux")]
+    let closed = testing::writable_close(hot.path)?;
+    hot.admit()?;
+    assert_eq!(
+        opens::take(),
+        (1, 0),
+        "WAL catalog entered rollback admission"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(!closed()?);
     // A first probe with another SQLite failure also keeps its own meaning,
     // rather than failing with CatalogBusy at the exclusive reader gate.
     fs::write(hot.path, [0x5a; 512])?;
