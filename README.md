@@ -1269,7 +1269,9 @@ the proof. Do not discard its journal or shorten a lock.
 Prune checks all head histories even on a no-op. For each archive object it
 requires a single current data version with a real ID, checks its bytes and
 any locks, and deletes **only that ID**. It confirms absence independently
-of the delete reply. A future date or legal hold parks the attempt. A hold
+of the delete reply. For a version delete, prune accepts the single
+`x-amz-delete-marker: false` header RustFS sends, or no marker header.
+Neither proves removal. A future date or legal hold parks the attempt. A hold
 takes precedence: there is no retry date for that object while the hold is
 in force. Run prune again after expiry or release; it checks again, never bypasses.
 A waiting head holds back its catalog sweep and pack cleanup at every site.

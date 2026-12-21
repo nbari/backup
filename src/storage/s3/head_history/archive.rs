@@ -245,7 +245,8 @@ impl S3Store {
                     .iter()
                     .map(reqwest::header::HeaderValue::as_bytes)
                     .eq([id.as_bytes()])
-                && !headers.contains_key("x-amz-delete-marker")
+                && (!headers.contains_key("x-amz-delete-marker")
+                    || headers.get_all("x-amz-delete-marker").iter().eq(["false"]))
                 && !headers.contains_key("transfer-encoding")
                 && (!headers.contains_key("content-length")
                     || headers.get_all("content-length").iter().eq(["0"])),

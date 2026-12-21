@@ -694,8 +694,9 @@ Start with bounded name-ordered work pages and version-qualified single
 deletes. Use the version ID as opaque data and let s3m-core encode it.
 Parse the delete answer strictly at the proof boundary: the accepted
 status, no duplicate or malformed header, the exact version ID. A qualified
-data delete is normally 204 with that ID and no marker flag, which is
-allowed beside the absence proof. s3m-core 0.29.0 carries the #134 fix for the
+data delete requires 204 with that ID and either no marker flag or exactly
+one `false`, as RustFS sends. Neither replaces the absence proof.
+s3m-core 0.29.0 carries the #134 fix for the
 `x-amz-delete-marker` header (the earlier client read it as a boolean by
 comparing it to `true`, so junk looked like a valid false); fixtures pin a
 junk, duplicate and missing header. Do not trust a 2xx or 404
@@ -731,8 +732,13 @@ physical name. Each version gets its own attempt. The retry is a UTC Unix
 second rounded up, never authority to delete. A hold takes precedence over
 a date. Recheck both even on a retry before that date.
 
-Require a 204 with one matching version ID and no marker header, not
-even an explicit false, for both the canary and the archive. On 2026-12-20
+For both canary and archive, require a 204 with one matching version ID.
+As of 2026-12-21, accept no `x-amz-delete-marker` or exactly one with
+the bytes `false` (lowercase only). RustFS explicitly says the deleted
+version was not a marker; that agrees with a data DELETE. Reject every
+other value and duplicates. This applies only to version-qualified DELETE
+answers. On GET and HEAD any marker header still invalidates the data
+proof. On 2026-12-20
 AWS echoed the ID for current, noncurrent, already gone and never issued
 versions alike. Only the fresh complete listing and ordinary absence proof
 can confirm removal. A marker delete and a key-only delete both returned

@@ -22,25 +22,42 @@ async fn failed_part_is_not_a_completion_in_flight() -> Result<()> {
 }
 
 #[tokio::test]
-async fn an_explicit_false_marker_is_not_a_canary_data_acknowledgement() -> Result<()> {
-    let mock = bucket(false).await;
-    let (_root, dir, sites) = versioned_sites(&[&mock])?;
-    mock.add_hook(|r, state| {
-        if r.method == "DELETE" && r.query.contains_key("versionId") {
-            return Some(
-                versioned(r, state)?
-                    .header("x-amz-delete-marker", "false")
-                    .into(),
-            );
+async fn only_one_lowercase_false_marker_allows_same_pass_canary_proof() -> Result<()> {
+    let mut proved = Vec::new();
+    for markers in [
+        &["false"][..],
+        &["true"],
+        &["False"],
+        &["FALSE"],
+        &["junk"],
+        &[""],
+        &["false", "false"],
+    ] {
+        let mock = bucket(false).await;
+        let (_root, dir, sites) = versioned_sites(&[&mock])?;
+        mock.add_hook(move |r, state| {
+            if r.method != "DELETE" || !r.query.contains_key("versionId") {
+                return None;
+            }
+            let mut reply = versioned(r, state)?;
+            for marker in markers {
+                reply = reply.header("x-amz-delete-marker", *marker);
+            }
+            Some(reply.into())
+        });
+        match pass(&sites, &dir, 0).await {
+            Ok(outcomes) => {
+                assert_eq!(outcomes, [Outcome::Proved]);
+                proved.push(markers);
+            }
+            Err(error) => {
+                assert!(format!("{error:#}").contains("unconfirmed version delete (HTTP 204)"));
+                assert_eq!(pass(&sites, &dir, 1).await?, [Outcome::Proved]);
+            }
         }
-        None
-    });
-    let first = pass(&sites, &dir, 0).await;
-    let retry = pass(&sites, &dir, 1).await?;
-    assert_eq!(
-        (first.is_err(), retry, counts(&mock)),
-        (true, vec![Outcome::Proved], (2, 1, 1))
-    );
+        assert_eq!(counts(&mock), (2, 1, 1), "{markers:?}");
+    }
+    assert_eq!(proved, [&["false"][..]]);
     Ok(())
 }
 

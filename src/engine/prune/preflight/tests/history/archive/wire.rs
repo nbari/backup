@@ -49,6 +49,57 @@ async fn an_echoed_id_without_a_complete_listing_never_settles() -> Result<()> {
 }
 
 #[tokio::test]
+async fn explicit_false_never_settles_a_version_still_listed() -> Result<()> {
+    let fx = retired().await?;
+    let name = piece(&fx, b"still listed")?;
+    let bad = serve(&fx, move |r, _| {
+        (r.method == "DELETE" && r.key == name).then(|| {
+            Reply::new(204)
+                .header("x-amz-version-id", ID)
+                .header("x-amz-delete-marker", "false")
+                .into()
+        })
+    });
+    let (code, doc) = live::command(&fx, 0, &[]).await?;
+    let rows = pending(&fx)?;
+    assert!(
+        matches!(rows.as_slice(), [r] if r.started && !r.confirmed
+            && r.wait == Some(DeleteWait::Uncertain)
+            && r.reason.as_deref() == Some("version or replacement remains"))
+            && code == 1
+            && bad.load(Ordering::Relaxed) == 0,
+        "{rows:?}, {doc}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_false_settles_archive_deletes_in_one_prune() -> Result<()> {
+    let fx = retired().await?;
+    let bad = serve(&fx, |r, state| {
+        (r.method == "DELETE").then(|| {
+            state
+                .answer(r)
+                .header("x-amz-version-id", ID)
+                .header("x-amz-delete-marker", "false")
+                .into()
+        })
+    });
+    let (code, doc) = live::command(&fx, 0, &[]).await?;
+    assert_eq!(
+        (
+            code,
+            live::site(&doc)["packs"].as_u64(),
+            pending(&fx)?.len(),
+            bad.load(Ordering::Relaxed)
+        ),
+        (0, Some(2), 0, 0),
+        "{doc}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn junk_acknowledgements_need_fresh_absence_even_when_the_delete_landed() -> Result<()> {
     let fx = retired().await?;
     let valid = Reply::new(204).header("x-amz-version-id", ID);
@@ -58,7 +109,9 @@ async fn junk_acknowledgements_need_fresh_absence_even_when_the_delete_landed() 
         Reply::new(204).header("x-amz-version-id", "another"),
         valid.clone().header("x-amz-version-id", ID),
         valid.clone().header("x-amz-delete-marker", "true"),
-        valid.clone().header("x-amz-delete-marker", "false"),
+        valid.clone().header("x-amz-delete-marker", "False"),
+        valid.clone().header("x-amz-delete-marker", "FALSE"),
+        valid.clone().header("x-amz-delete-marker", ""),
         valid.clone().header("x-amz-delete-marker", "junk"),
         valid
             .header("x-amz-delete-marker", "false")
