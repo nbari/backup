@@ -15,17 +15,27 @@ use std::{
     ffi::{CStr, CString, OsStr},
     fs::{self, Permissions},
     io,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 
 /// The prefix of a private work directory.
 pub(super) const SCRATCH_PREFIX: &str = ".backup-scratch-";
+pub(super) const PRUNE_JOURNAL_PREFIX: &str = ".backup-scratch-prune-";
 
 pub(super) fn is_scratch_name(name: &[u8]) -> bool {
     name.strip_prefix(SCRATCH_PREFIX.as_bytes())
         .is_some_and(|suffix| !suffix.is_empty())
+}
+
+fn is_prune_journal(name: &[u8]) -> bool {
+    name.strip_prefix(PRUNE_JOURNAL_PREFIX.as_bytes())
+        .and_then(|name| std::str::from_utf8(name).ok())
+        .is_some_and(|name| super::create::check_name(name).is_ok())
 }
 
 /// The directories in `base` whose names have the scratch prefix: what
@@ -63,9 +73,30 @@ pub(super) fn existing_scratch(base: &Path, mut warn: impl FnMut(String)) -> Vec
     paths
 }
 
-pub(super) fn existing_warnings(base: &Path) -> Vec<String> {
+/// Only the configuration directory reserves canary journal names.
+/// An explicit temporary base can be another spelling of that directory.
+pub(super) fn temporary_directories(
+    config: &Path,
+    base: &Path,
+    warn: impl FnMut(String),
+) -> Vec<PathBuf> {
+    let mut paths = existing_scratch(base, warn);
+    if base == config
+        || matches!((fs::metadata(base), fs::metadata(config)), (Ok(a), Ok(b))
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    {
+        paths.retain(|path| {
+            !path
+                .file_name()
+                .is_some_and(|name| is_prune_journal(name.as_bytes()))
+        });
+    }
+    paths
+}
+
+pub(super) fn existing_warnings(config: &Path, base: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
-    let paths = existing_scratch(base, |warning| warnings.push(warning));
+    let paths = temporary_directories(config, base, |warning| warnings.push(warning));
     warnings.extend(left_behind(&paths));
     warnings
 }
@@ -425,11 +456,17 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let base = tempfile::tempdir()?;
-        assert_eq!(existing_warnings(base.path()), Vec::<String>::new());
+        assert_eq!(
+            existing_warnings(base.path(), base.path()),
+            Vec::<String>::new()
+        );
         let odd = base
             .path()
             .join(std::ffi::OsStr::from_bytes(b".backup-scratch-z\nline"));
-        let plain = base.path().join(format!("{SCRATCH_PREFIX}plain"));
+        // Not a journal: a backup name cannot contain a hyphen.
+        let plain = base
+            .path()
+            .join(format!("{SCRATCH_PREFIX}prune-not-a-journal"));
         fs::create_dir(&odd)?;
         fs::create_dir(&plain)?;
         // A regular file and a link with the prefix are no scratch: neither
@@ -438,7 +475,7 @@ mod tests {
         fs::write(&regular, b"x")?;
         let link = base.path().join(format!("{SCRATCH_PREFIX}link"));
         std::os::unix::fs::symlink(&plain, &link)?;
-        let warnings = existing_warnings(base.path());
+        let warnings = existing_warnings(base.path(), base.path());
         let [told] = warnings.as_slice() else {
             anyhow::bail!("told {warnings:?}");
         };

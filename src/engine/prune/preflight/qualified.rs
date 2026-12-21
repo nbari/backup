@@ -121,20 +121,60 @@ pub(in crate::engine::prune) enum Outcome {
 
 type Report = Vec<(i64, Result<Outcome>)>;
 
+fn cohort(markers: &mut [[u8; 16]]) -> Result<[u8; 32]> {
+    markers.sort_unstable();
+    ensure!(
+        markers.windows(2).all(|pair| pair.first() != pair.last()),
+        "duplicate prune marker"
+    );
+    Ok(*blake3::hash(markers.as_flattened()).as_bytes())
+}
+
+/// Check the saved proofs after the last network fence, not against
+/// the time at which the command started or the policy was evaluated.
+pub(in crate::engine::prune) fn recheck_receipts(
+    staging: &Path,
+    outlets: &[super::Outlet<'_>],
+    gate: &Gate,
+) -> Result<()> {
+    let dir = private_staging(staging)?;
+    let cohort = cohort(&mut outlets.iter().map(|at| at.ident).collect::<Vec<_>>())?;
+    for at in outlets {
+        if let Some(binding) = gate.binding(at.dest_id) {
+            let journal = Journal {
+                path: staging.join(hex::encode(at.ident)),
+                dir: &dir,
+            };
+            ensure!(
+                journal.read()?.is_some_and(|row| {
+                    row.cohort == cohort && &row.binding == binding && row.valid(gate.time())
+                }),
+                "Missing, changed or expired canary receipt at {}",
+                at.name
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::engine::prune) fn only_receipts(staging: &Path) -> Result<bool> {
+    only_receipts_or_waits(staging, &[])
+}
+
+pub(in crate::engine::prune) fn only_receipts_or_waits(
+    staging: &Path,
+    waiting: &[[u8; 16]],
+) -> Result<bool> {
     if !staging.try_exists()? {
         return Ok(true);
     }
     let dir = private_staging(staging)?;
     for entry in std::fs::read_dir(staging)? {
         let path = entry?.path();
-        if !matches!(
-            (Journal { path, dir: &dir }).read(),
-            Ok(Some(Record {
-                phase: Phase::Receipt { .. },
-                ..
-            }))
-        ) {
+        let Ok(Some(row)) = (Journal { path, dir: &dir }).read() else {
+            return Ok(false);
+        };
+        if !matches!(row.phase, Phase::Receipt { .. }) && !waiting.contains(&row.marker) {
             return Ok(false);
         }
     }
@@ -251,12 +291,7 @@ pub(in crate::engine::prune) async fn prove(
         .iter()
         .map(|(dest, ..)| dest.ident.context("missing prune marker"))
         .collect::<Result<Vec<_>>>()?;
-    markers.sort_unstable();
-    ensure!(
-        markers.windows(2).all(|pair| pair.first() != pair.last()),
-        "duplicate prune marker"
-    );
-    let cohort = *blake3::hash(markers.as_flattened()).as_bytes();
+    let cohort = cohort(&mut markers)?;
     journal::check_abandoned(staging, &dir, &markers)?;
     let mut report = Vec::new();
     let mut receipts = Vec::new();

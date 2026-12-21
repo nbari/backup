@@ -826,6 +826,81 @@ the admission and history checks but no canary, publication or dispatch.
 It cannot supply fresh family proof for an absent dispatched version:
 refuse that cancellation and direct the operator to ordinary prune.
 
+**Step 4c — scheduled retention after a wait.** Classify earlier work
+under the writer lock before cleanup can erase the distinction between a
+wait and an interruption. Keep the R2 rule (#59). Normally an enabled
+bucket qualifies with a nonempty set of pending, version-bound, unsent,
+unconfirmed timed attempts. Match the pack attempts to **all** retiring
+copies there by hash and length. A bare barrier, an unjournaled retirement,
+a plain confirmation, a hold, a failed proof or a dispatched attempt
+(even one since parked as timed) does not qualify.
+
+There is one other way to account for the pack work. A waiting versioned
+head pins its sweep and prevents pack cleanup **at every site**. No pack
+intents are made then, even on a disk. Only when cleanup actually skips
+that phase without another failure does it record `prune_dated_head_wait`
+in `Config`. This optional scheduling hint is a BLAKE3 digest in catalog
+order of tagged, fixed-width records: every attached marker and barrier,
+every retiring pack ID and retirement generation, and, outside R2, every
+pending receipt (the identity of an immutable attempt). Require a dated
+head and only unsent, unconfirmed, timed version-bound non-pack attempts
+outside R2. Require each retirement at its site's barrier, including at
+R2. The mark sets barriers even at sites with no packs to retire.
+
+Use the pinned outlets to identify R2 when recording and consuming the
+hint. An R2 lock refusal has no date, and retrying it can replace its
+receipt. It must neither veto the skip nor count as a dated wait. R2
+already qualifies by kind before settlement, independently of the hint.
+After settlement its pending keys must still match this invocation's
+lock refusals exactly. An old refusal alone cannot satisfy that check.
+
+Consume the hint before settlement and require the same typed state and
+digest. Thus a disk, never-versioned bucket or R2 site can have its pack
+work covered by the skip, but no extra non-R2 intent can ride along. Check for
+pending writes and publications before resuming them. A stop after the
+mark, even after journaling timed heads but before the skip, leaves no
+such evidence. A later clean wait can record its own evidence. Losing the
+hint costs a separate pass; matching it never authorizes deletion.
+
+Settle normally. A date is not evidence of absence. If only dated waits
+and their dependencies remain, defer the selection, report the earliest
+recheck and exit 0. A blocker still fails. For a new selection in this
+invocation require successful settlement and compare the whole pending
+set at each marker to this invocation's R2 lock refusals (empty elsewhere).
+Require no work left at any non-R2 destination, including no retiring
+copy or barrier. Version-bound attempts cannot be superseded or abandoned
+by ordinary prune: under this lock an empty set after settlement means
+every such receipt passed fresh proof and was settled, not just that
+there was no error message. An interrupted pass outside this rule still
+settles first and asks for the policy in a later invocation. A confirmation
+alone gives no retry time: it is not an operator blocker, but a policy
+withheld for that alone still needs another pass (exit 1). A confirmation
+blocked by a dated head waits with that head (exit 0).
+
+Immediately before starting retention, including on a first pass, recheck
+the S3 markers, tips and bucket settings, the enabled head histories and
+each versioned journal receipt against the cohort, binding and current
+clock. A stop here leaves settlement committed and no new selection:
+the next invocation starts normally. The checks are not atomic with
+the mark or with dispatch.
+
+Use a fresh mark. The clean-path preview stops at outstanding work, so
+there is no earlier plan to reuse. As at R2, coverage comes only from
+counted copies outside the new retirements. Barriers only rise until the
+last retirement and pack intent clear; each copy still has to pass its
+own generation check. Give the mark its own two barrier publications and
+repeat the head history, retained closure and survivor proofs before
+dispatch. Neither a wait nor an earlier settlement supplies those proofs.
+
+Keep successful canary receipts across invocations in the same private
+`.backup-scratch-prune-<name>` journal, subject to the binding checks and
+48-hour lifetime above. Removing a completed receipt loses reuse, not
+deletion evidence for an archival object. An unfinished attempt still
+needs reconciliation. Skip these names silently only in the configuration
+directory. Ordinary live text prune reports a waiting canary with its
+retry time. Point to manual cleanup only for an unreadable entry or an
+unfinished attempt not accounted for by a wait at that marker in this pass.
+
 ### What commands say
 
 `prune` reports versions expired in the catalog apart from bytes or

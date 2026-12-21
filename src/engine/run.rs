@@ -395,7 +395,8 @@ pub(crate) async fn run_with_probes(
     // at is told before anything is changed too.
     let mut key_caches = KeyCaches::of(&request.config_dir).await?;
     key_caches.scratch_base = tokio::fs::canonicalize(scratch.directory()).await.ok();
-    let scratch_warnings = work_scratch::existing_warnings(scratch.directory());
+    let scratch_warnings =
+        work_scratch::existing_warnings(&request.config_dir, scratch.directory());
 
     let directories = catalog.configured_directories()?;
     let files = catalog.configured_files()?;

@@ -46,7 +46,11 @@ impl Gate {
     }
 
     pub(in crate::engine::prune) fn now(&self) -> Result<jiff::Timestamp> {
-        Ok(jiff::Timestamp::try_from((self.1)())?)
+        Ok(jiff::Timestamp::try_from(self.time())?)
+    }
+
+    pub(super) fn time(&self) -> std::time::SystemTime {
+        (self.1)()
     }
 
     pub(in crate::engine::prune) fn binding(&self, id: i64) -> Option<&Binding> {

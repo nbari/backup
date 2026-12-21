@@ -8,6 +8,7 @@ pub(in crate::engine) enum Point {
     AfterPlan,
     MarkRebuilt,
     BeforeHeadNames,
+    BeforeSelection,
     AfterMark,
     SurvivorRead(i64),
     BeforeMark,

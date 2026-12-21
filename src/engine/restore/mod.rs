@@ -87,7 +87,11 @@ impl Selection {
         temp_dir: Option<&Path>,
         warn: impl FnMut(String),
     ) -> Vec<PathBuf> {
-        crate::engine::scratch::existing_scratch(temp_dir.unwrap_or(&self.config_dir), warn)
+        crate::engine::scratch::temporary_directories(
+            &self.config_dir,
+            temp_dir.unwrap_or(&self.config_dir),
+            warn,
+        )
     }
 
     /// What a restore tells, once, of the scratch entries already present in

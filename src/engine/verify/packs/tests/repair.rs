@@ -2370,6 +2370,55 @@ async fn weak_or_missing_s3_evidence_tags_keep_the_only_copy_and_its_map() -> Re
 }
 
 #[tokio::test]
+async fn prune_journal_is_silent_only_in_the_configuration_directory() -> Result<()> {
+    let backup = Backup::new()?;
+    let other = TempRoot::new()?;
+    let alias = other.path().join("config");
+    std::os::unix::fs::symlink(backup.root(), &alias)?;
+    let name = ".backup-scratch-prune-owner_1";
+    let journal = backup.root().join(name);
+    let stale = other.path().join(name);
+    fs::create_dir(&journal)?;
+    fs::create_dir(&stale)?;
+    for (base, expected) in [
+        (None, false),
+        (Some(alias.as_path()), false),
+        (Some(other.path()), true),
+    ] {
+        let mut request = backup.request()?;
+        request.temp_dir = base.map(Path::to_path_buf);
+        let scan = run(request).await?;
+        let repair = verify_to(
+            backup.root(),
+            "t",
+            Some(CatalogLock::try_acquire(backup.root(), "t")?),
+            Some(wkey::cached_keys(backup.root(), "t")?),
+            Depth::Size,
+            base,
+        )
+        .await?;
+        let selected = crate::engine::restore::select(backup.root(), "t", None, None)?
+            .context("no version")?;
+        let mut restore = Vec::new();
+        let message = selected.scratch_left_behind(base, |warning| restore.push(warning));
+        restore.extend(message);
+        for warnings in [scan.scratch_warnings, repair.scratch_warnings, restore] {
+            assert!(
+                if expected {
+                    matches!(warnings.as_slice(), [warning] if warning.contains(&escaped_path(&stale))
+                        && warning.contains("temporary directory"))
+                } else {
+                    warnings.is_empty()
+                } && journal.is_dir()
+                    && stale.is_dir(),
+                "{base:?}: {warnings:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn deep_repair_of_intact_packs_needs_no_scratch_writes() -> Result<()> {
     let backup = Backup::new()?;
     let first = backup.run().await?.version;

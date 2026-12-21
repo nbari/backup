@@ -2,23 +2,48 @@ use super::*;
 use crate::cli::{commands, dispatch, exit};
 use serde_json::{Value, json};
 
+mod notice;
+mod schedule;
+
 pub(super) async fn command(fx: &Fixture, delta: u64, args: &[&str]) -> Result<(u8, Value)> {
     let admin = fx.config.join(format!("admin-{}.yml", fx.prefix));
     if !admin.try_exists()? {
         fx.admin()?;
     }
+    invoke(fx, delta, args, Some(admin)).await
+}
+
+async fn invoke(
+    fx: &Fixture,
+    delta: u64,
+    args: &[&str],
+    admin: Option<PathBuf>,
+) -> Result<(u8, Value)> {
+    invoke_at(fx, clock(delta), args, admin).await
+}
+
+async fn invoke_at(
+    fx: &Fixture,
+    now: Clock,
+    args: &[&str],
+    admin: Option<PathBuf>,
+) -> Result<(u8, Value)> {
     let matches = commands::new(fx.config.clone()).try_get_matches_from(
-        ["backup", "prune", "t", "--json", "--s3-admin-config"]
+        ["backup", "prune", "t", "--json"]
             .into_iter()
             .map(OsString::from)
-            .chain([admin.into_os_string()])
+            .chain(
+                admin
+                    .into_iter()
+                    .flat_map(|path| [OsString::from("--s3-admin-config"), path.into_os_string()]),
+            )
             .chain(args.iter().map(OsString::from)),
     )?;
     let mut output = Vec::new();
     let globals = GlobalArgs::new(&fx.config, true);
     let result = crate::engine::prune::live::CLOCK
         .scope(
-            clock(delta),
+            now,
             actions::prune::live_to(dispatch::handler(&matches)?, &globals, &mut output),
         )
         .await;
@@ -284,11 +309,36 @@ async fn canary_wait_and_hold_are_distinct_and_neither_applies_retention() -> Re
     let args = ["--keep-last", "2"];
     let (wait, first) = command(&fx, 0, &args).await?;
     let canary = site(&first)["canary"].as_str().context("waiting canary")?;
+    let (waiting, text) = canary_text(&fx, 1, false).await?;
+    let (quiet_wait, quiet) = canary_text(&fx, 2, true).await?;
     hold.store(1, Ordering::Relaxed);
     let (failed, blocked) = command(&fx, 60, &args).await?;
+    let (blocked_code, notice) = canary_text(&fx, 60, false).await?;
+    let (quiet_hold, silent) = canary_text(&fx, 60, true).await?;
     let versions = fx.catalog()?.status()?.completed;
     hold.store(0, Ordering::Relaxed);
     let (done, last) = command(&fx, 61, &args).await?;
+    let (proved, completed) = canary_text(&fx, 62, false).await?;
+    let path = escaped_path(&fx.staging());
+    assert!(
+        waiting == 0
+            && text.contains(canary)
+            && !text.contains(&path)
+            && quiet_wait == 0
+            && quiet.is_empty()
+            && proved == 0
+            && !completed.contains(&path),
+        "{text}, {quiet}, {completed}"
+    );
+    assert!(
+        blocked_code == 1
+            && notice.contains(&path)
+            && notice.contains("README")
+            && !notice.contains("docs/")
+            && quiet_hold == 1
+            && silent.is_empty(),
+        "{notice}, {silent}"
+    );
     assert!(
         wait == 0
             && site(&first)["earliest_retry"] == NOW + 60
@@ -306,6 +356,30 @@ async fn canary_wait_and_hold_are_distinct_and_neither_applies_retention() -> Re
         "{first}, {blocked}, {last}"
     );
     Ok(())
+}
+
+async fn canary_text(fx: &Fixture, delta: u64, quiet: bool) -> Result<(u8, String)> {
+    let admin = fx.config.join(format!("admin-{}.yml", fx.prefix));
+    let matches = commands::new(fx.config.clone()).try_get_matches_from([
+        OsString::from("backup"),
+        "prune".into(),
+        "t".into(),
+        "--s3-admin-config".into(),
+        admin.into_os_string(),
+    ])?;
+    let mut output = Vec::new();
+    let result = crate::engine::prune::live::CLOCK
+        .scope(
+            clock(delta),
+            actions::prune::live_to(
+                dispatch::handler(&matches)?,
+                &GlobalArgs::new(&fx.config, quiet),
+                &mut output,
+            ),
+        )
+        .await;
+    let status = result.as_ref().err().map_or(0, exit::status);
+    Ok((status, String::from_utf8(output)?))
 }
 
 #[tokio::test]

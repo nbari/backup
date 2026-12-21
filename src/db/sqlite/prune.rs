@@ -6,6 +6,7 @@ use rusqlite::{Connection, Transaction, params};
 
 mod retention;
 mod retire_packs;
+mod waiting;
 pub(crate) use retention::{OrphanSummary, RepackLimits, RetentionMark};
 pub(crate) use retire_packs::PackRetirements;
 
@@ -60,6 +61,22 @@ const PENDING_PRUNE_INPUT: &str = "SELECT
     EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1 AND state = 'intended')
     OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1 AND state = 'pending')";
 
+// Count the intersection by pack identity. Each active name is unique,
+// as is each pack hash. A stopped mark can have retiring copies for which
+// dispatch never got as far as recording an intent.
+const ONLY_DATED_WAITS: &str = "SELECT count(*) > 0
+    AND count(*) = count(*) FILTER (WHERE i.delete_mode = 's3-version'
+        AND i.wait_kind = 'timed' AND NOT i.confirmed AND NOT i.dispatch_started)
+    AND count(pc.pack_id) = count(*) FILTER (WHERE i.kind = 'pack')
+    AND count(pc.pack_id) = (SELECT count(*) FROM PackCopies
+        WHERE dest_id = ?1 AND state = 'retiring')
+    AND (count(pc.pack_id) > 0 OR (SELECT prune_barrier_gen = 0
+        FROM Destinations WHERE dest_id = ?1))
+    FROM DeleteIntents i
+    LEFT JOIN Packs p ON i.kind = 'pack' AND p.hash = i.hash AND p.len = i.object_len
+    LEFT JOIN PackCopies pc ON pc.pack_id = p.pack_id AND pc.dest_id = ?1 AND pc.state = 'retiring'
+    WHERE i.ident = ?2 AND i.active = 1 AND i.state = 'pending'";
+
 const NO_HISTORY_OR_HEADS: &str = "SELECT
     NOT EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL OR pruned = 1)
     AND NOT EXISTS (SELECT 1 FROM Destinations WHERE floor_gen > 0)
@@ -103,6 +120,13 @@ pub(crate) enum PruneRecord {
 }
 
 impl SqliteCatalog {
+    pub(crate) fn only_dated_waits(&self, dest: i64, ident: [u8; 16]) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()?
+            .query_row(ONLY_DATED_WAITS, params![dest, ident], |r| r.get(0))?)
+    }
+
     pub(crate) fn pack_cleanup_pending(&self, dest: i64, ident: [u8; 16]) -> Result<bool> {
         Ok(self
             .pool
@@ -120,10 +144,14 @@ impl SqliteCatalog {
     pub(crate) fn prune_work_pending(&self, dest: i64, ident: [u8; 16]) -> Result<bool> {
         Ok(self.archival_pending(ident)?
             || self.pack_cleanup_pending(dest, ident)?
-            || self
-                .pool
-                .get()?
-                .query_row(PENDING_PRUNE_INPUT, [dest], |r| r.get(0))?)
+            || self.prune_input_pending(dest)?)
+    }
+
+    pub(crate) fn prune_input_pending(&self, dest: i64) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()?
+            .query_row(PENDING_PRUNE_INPUT, [dest], |r| r.get(0))?)
     }
 
     pub(crate) fn would_expire(

@@ -2,7 +2,7 @@
 
 use super::delete;
 use crate::{
-    db::sqlite::{RetainedClosure, SqliteCatalog},
+    db::sqlite::{Destination, RetainedClosure, SqliteCatalog},
     engine::{
         catalog_pages::head::{HEAD_MAX, Head, is_head_len, stored_len},
         publish::{self, Evidence, Outlet, Publisher},
@@ -374,14 +374,14 @@ pub(super) async fn fence_at(
     catalog: &SqliteCatalog,
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
-) -> Result<()> {
+) -> Result<Destination> {
     let dest = catalog
         .destinations()?
         .into_iter()
         .find(|at| at.id == outlet.dest_id && at.ident == Some(outlet.ident))
         .context("head cleanup destination is no longer enrolled")?;
     delete::fence(catalog, &dest, outlet.store, publisher.key).await?;
-    Ok(())
+    Ok(dest)
 }
 
 async fn request_publication(

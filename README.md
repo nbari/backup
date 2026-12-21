@@ -203,6 +203,11 @@ may be the scratch of a backup command that is still at work: remove one
 and no `backup` command is running; no command removes them itself. A run does not back them up when they are in the configuration
 directory or in its `--temp-dir`.
 
+In the configuration directory only, `.backup-scratch-prune-<name>` is
+the [prune canary journal](#prune-canary-journal). Prune keeps it on purpose: it records
+unfinished deletion tests and reuses successful receipts for up to 48
+hours. Run, repair and restore skip it silently.
+
 **Each destination is kept up to date on its own.** The catalog records which
 destination holds each pack, and every run supplies the chunks of the current
 version to each destination that lacks them:
@@ -1268,7 +1273,14 @@ of the delete reply. A future date or legal hold parks the attempt. A hold
 takes precedence: there is no retry date for that object while the hold is
 in force. Run prune again after expiry or release; it checks again, never bypasses.
 A waiting head holds back its catalog sweep and pack cleanup at every site.
-If a policy was not applied, repeat it after earlier work settles.
+Repeat the same policy at the reported recheck time. If the only work
+was unsent dated deletes and the pack cleanup prune recorded as waiting
+on those heads, the pass that finishes it also applies the policy. This
+includes packs waiting on a disk or another bucket. R2 locks do not
+prevent that selection if the only deletes still pending are the exact
+ones R2 refused because of a lock on this pass. A stopped mark,
+a previously dispatched delete or a released legal hold can still require
+a separate pass. If prune says the policy was not applied, repeat it.
 
 A `null` ID (for example, an object from before versioning), a delete marker
 or extra versions can hide originals or incident evidence. **Prune never
@@ -1302,6 +1314,28 @@ gives exit 1 and is rechecked on the next prune. A legal hold, denial,
 failed proof or ambiguous name also gives exit 1 alongside any dated waits.
 `status` reports only catalog observations, not canary waits; none changes
 backup health.
+
+#### Prune canary journal
+
+Leave `.backup-scratch-prune-<name>` in the configuration directory for
+retries. If prune says it is waiting for a canary, keep the journal
+and retry at the reported time, even though the command succeeded.
+
+To tell whether you can remove it, run `backup prune <name>` normally
+(not `-q`, `--json`, `--dry-run` or `--abandon-delete`). If it succeeds
+without a canary wait or an unfinished or unreadable canary notice, the
+journal holds at most completed receipts. Only then, with no command
+running and no intervening attempt, is it safe to remove: the next prune
+that needs proof will test again and may have to wait.
+
+Discarding an unfinished attempt can leave a stray `.canary` version
+under `packs/`. A create can even arrive late. Neither the `.tmp/`
+lifecycle rule nor ordinary prune reclaims that stray version. Retry
+prune with the journal intact. If it cannot resume, follow the
+[manual canary procedure](docs/design/design-39b.md#admin-proof): inspect
+versions and uploads off-host, allow for late creates, wait out locks,
+clean only verified canaries and confirm absence before retiring the
+affected journal entry under the backup's writer lock.
 
 #### Pruning at Cloudflare R2
 

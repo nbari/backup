@@ -1139,7 +1139,8 @@ async fn ready_stores(
     outlets: &[Outlet<'_>],
     report: &mut VerifyReport,
 ) -> Result<(Troubles, Troubles)> {
-    report.scratch_warnings = work_scratch::existing_warnings(publisher.scratch.directory());
+    report.scratch_warnings =
+        work_scratch::existing_warnings(publisher.config_dir, publisher.scratch.directory());
     report.probe_warnings.extend(
         stores
             .iter()

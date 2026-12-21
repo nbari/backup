@@ -2,7 +2,9 @@
 
 use crate::{
     db::sqlite::{Destination, SqliteCatalog},
-    engine::{destination, lock::CatalogLock, publish::Outlet, scratch::SCRATCH_PREFIX, wkey},
+    engine::{
+        destination, lock::CatalogLock, publish::Outlet, scratch::PRUNE_JOURNAL_PREFIX, wkey,
+    },
     storage::{
         BlobStore, DestinationKind, Namespace, ObjectKey, Store,
         retention::Retention,
@@ -168,7 +170,7 @@ impl Admitted {
 }
 
 pub(super) fn staging(config: &Path, name: &str) -> std::path::PathBuf {
-    config.join(format!("{SCRATCH_PREFIX}prune-{name}"))
+    config.join(format!("{PRUNE_JOURNAL_PREFIX}{name}"))
 }
 
 #[cfg(test)]

@@ -417,7 +417,13 @@ Run, repair and restore make a private
 when they first need a plan. They remove it when done. Restore removes it
 before settling directory attributes. A killed command can leave its
 directory behind. The next restore, run or repair reports existing entries
-with a nonempty suffix in its temporary base and leaves them in place. A run
+with a nonempty suffix in its temporary base and leaves them in place.
+In the configuration directory only, silently skip
+`.backup-scratch-prune-<valid backup name>` (the canary journal). Elsewhere
+the same name is ordinary scratch. Live text prune without `-q` reports
+canary waits with their retry times. Point to manual cleanup for unreadable
+entries or unfinished attempts other than the waits reported at those
+markers this pass. Successful receipts stay silently for reuse. A run
 skips those entries directly inside the configuration directory or its
 selected temporary base. A run records its scan through one connection to a
 private scan database in scratch. It unlinks the database once opened and
@@ -817,10 +823,21 @@ Prune publishes retirement barriers, removes
 older heads, sweeps unreachable catalog objects, and proves retiring packs
 can go. Each pass uses the same marker-pinned stores. If the survivor proof
 requires newer retained catalogs, prune can repeat those stages within two
-barrier publications per mark. After settling earlier prune work, a policy
-can run in the same invocation only if every destination with earlier work
-was R2, settlement succeeded and each marker's pending archival keys match
-exactly its lock refusals in this invocation (both sets may be empty).
+barrier publications per mark. Classify before settlement. Apart from R2,
+require unsent, unconfirmed timed versioned attempts with pack intents
+matching **all** retiring copies by hash and length (`only_dated_waits`).
+The exception is pack cleanup actually withheld everywhere for a dated
+head: `Config.prune_dated_head_wait` is a one-use digest of the marker
+set, barriers, retiring packs and generations at all sites, and unsent
+timed non-pack receipts including a head outside R2. The pinned R2 outlets
+qualify by kind; their intents neither supply nor veto a dated wait.
+A missing intent alone never qualifies. Consume
+before settlement; a stop before the skip has no such record. Require
+successful settlement, no remaining non-R2 work and each marker's pending
+keys exactly its R2 lock refusals this invocation (both sets may be empty).
+A remaining date defers selection; a confirmation alone is no known wait.
+Recheck S3 fences and settings, enabled history and bound 48-hour receipts
+immediately before the selection on both the first and settling paths.
 Give the new mark its own publication budget and repeat
 the closure and survivor proofs. A stopped pass resumes with fresh proof
 even without a policy. A failure at one destination does not stop
