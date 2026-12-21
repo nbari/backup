@@ -756,11 +756,9 @@ impl SqliteCatalog {
         use crate::engine::lock::{reader_lock, unchanging_reader_lock};
 
         let path = catalog_file(db_path)?;
-        let (reading, probe) = how_to_read(&path)?;
         // No lock file for a foreign database. Reopen after locking so even
         // an immutable connection starts with the protected catalog.
-        check_catalog_mark(&probe)?;
-        drop(probe);
+        let (reading, ()) = read_probe(&path, check_catalog_mark)?;
         let canonical = std::fs::canonicalize(&path)?;
         let reader = match reading {
             Reading::Shared => Some(reader_lock(&canonical, false)?),
@@ -847,7 +845,7 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the public key cannot be read or decoded.
     pub fn public_key(&self) -> Result<PublicKey> {
-        public_key_in(&*self.pool.get()?)
+        public_key_in(&*self.pool.get()?).map_err(|err| read_error(&self.db_path, err))
     }
 
     /// Save the backup public key.
@@ -1226,6 +1224,37 @@ impl SqliteCatalog {
             ours: ours.map(digest_of).transpose()?,
             image_commitment: image_commitment.map(digest_of).transpose()?,
         })
+    }
+
+    /// Finish the private staging file, after dropping every catalog handle.
+    /// Folding waits for the pool to let go. Switch back here, not on the
+    /// first live write: the switch itself uses a rollback journal.
+    pub(crate) fn finish_install(db_path: &Path) -> Result<()> {
+        Self::fold_into_file(db_path)?;
+        let path = catalog_file(db_path)?;
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
+        enable_wal(&conn)?;
+        let (busy, frames, written): (i64, i64, i64) =
+            conn.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        anyhow::ensure!(
+            busy == 0 && frames >= 0 && written == frames,
+            "Cannot finish the staged catalog: checkpoint wrote {written} of {frames} frames (busy: {busy})"
+        );
+        conn.close().map_err(|(_, err)| err)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut beside = path.as_os_str().to_owned();
+            beside.push(suffix);
+            match std::fs::symlink_metadata(beside) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+                Ok(_) => return Err(anyhow!("Staged catalog still has a {suffix} file")),
+            }
+        }
+        std::fs::File::open(path)?.sync_all()?;
+        Ok(())
     }
 
     /// Fold the write-ahead log of the catalog at `db_path`, which nothing has
@@ -3138,7 +3167,9 @@ impl CatalogFormat {
 
 fn check_catalog_format(conn: &Connection, path: &Path) -> Result<()> {
     let formats = migrate::formats();
-    classify(conn, formats.oldest, formats.current)?.require_current(path, formats)
+    classify(conn, formats.oldest, formats.current)
+        .map_err(|err| read_error(path, err))?
+        .require_current(path, formats)
 }
 
 /// Read the backup public key from a `SQLite` database.
@@ -3149,7 +3180,7 @@ pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
     let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
     check_catalog_format(&conn, db_path)?;
 
-    public_key_in(&conn)
+    public_key_in(&conn).map_err(|err| read_error(db_path, err))
 }
 
 /// The first catalog format whose mark, `Config(name, value)` table and
@@ -3168,26 +3199,17 @@ const RECOVERY_PUBLIC_KEY: &str = "SELECT value FROM main.Config WHERE name = 'p
     AND (SELECT application_id FROM pragma_application_id) = ?1
     AND (SELECT user_version FROM pragma_user_version) >= ?2";
 
+fn recovery_public_key_in(conn: &Connection) -> Result<PublicKey> {
+    let key: String = conn.query_row(
+        RECOVERY_PUBLIC_KEY,
+        params![APPLICATION_ID, IDENTITY_FORMAT],
+        |row| row.get(0),
+    )?;
+    decode_public_key(&key)
+}
+
 pub(crate) fn recovery_public_key(path: &Path) -> Result<PublicKey> {
-    let path = catalog_file(path)?;
-    let read = |conn: &Connection| -> Result<PublicKey> {
-        let key: String = conn.query_row(
-            RECOVERY_PUBLIC_KEY,
-            params![APPLICATION_ID, IDENTITY_FORMAT],
-            |row| row.get(0),
-        )?;
-        decode_public_key(&key)
-    };
-    let conn = Connection::open_with_flags(&path, READ_ONLY)?;
-    match read(&conn) {
-        Err(err)
-            if wants_to_write(&err) && directory_unwritable(&std::fs::canonicalize(&path)?) =>
-        {
-            drop(conn);
-            read(&unchanging_connection(&path, err)?.1)
-        }
-        result => result,
-    }
+    Ok(read_probe(&catalog_file(path)?, recovery_public_key_in)?.1)
 }
 
 /// The public key that a catalog holds.
@@ -3248,26 +3270,43 @@ impl ManageConnection for CatalogManager {
     }
 }
 
-fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<CatalogManager>>> {
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let mode: String = conn.query_row("PRAGMA main.journal_mode = WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!(
+                "Cannot enable WAL for the catalog: journal mode is {mode}"
+            )),
+        ));
+    }
+    Ok(())
+}
+
+fn writable_manager(db_file: &Path) -> SqliteConnectionManager {
     // A commit is on disk when it returns (`synchronous = FULL`): what a command
     // does next relies on it. The pack map, wraps and write intent must survive
     // a power failure before a pack is sent. Its copy counts once the commit
     // recording it is durable.
     // On macOS a sync reaches the disk only with `fullfsync` (elsewhere the
     // setting does nothing).
-    let manager = SqliteConnectionManager::file(db_file).with_init(|conn| {
-        catalog_cache(conn)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA fullfsync = ON;
-             PRAGMA foreign_keys = ON;",
-        )
-    });
+    SqliteConnectionManager::file(db_file)
+        .with_flags(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_init(|conn| {
+            catalog_cache(conn)?;
+            enable_wal(conn)?;
+            conn.execute_batch(
+                "PRAGMA synchronous = FULL;
+                 PRAGMA fullfsync = ON;
+                 PRAGMA foreign_keys = ON;",
+            )
+        })
+}
 
+fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<CatalogManager>>> {
     pool_of(
         CatalogManager {
-            sqlite: manager,
+            sqlite: writable_manager(db_file),
             reader: None,
         },
         Arc::new(pool_threads()),
@@ -3319,16 +3358,44 @@ const BESIDE_A_DATABASE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Open for a look at the catalog mark without reading its format.
-fn how_to_read(db_path: &Path) -> Result<(Reading, Connection)> {
-    let conn = Connection::open_with_flags(db_path, READ_ONLY)?;
-    match application_id(&conn) {
-        Ok(_) => Ok((Reading::Shared, conn)),
-        Err(err)
-            if wants_to_write(&err) && directory_unwritable(&std::fs::canonicalize(db_path)?) =>
-        {
+fn needs_rollback(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+    )
+}
+
+fn read_error(path: &Path, err: anyhow::Error) -> anyhow::Error {
+    if !needs_rollback(&err) {
+        return err;
+    }
+    let mut advice =
+        String::from("SQLite says this catalog needs rollback processing before it can be read. ");
+    if let Some(name) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|name| crate::engine::create::check_name(name).is_ok())
+    {
+        advice.push_str("Its owner can try `backup run ");
+        advice.push_str(name);
+        advice.push_str("` in a writable configuration. ");
+    }
+    advice.push_str("Leave the catalog and its sidecars together, including the rollback journal.");
+    err.context(advice)
+}
+
+// A rollback refusal must survive the first read, even in a directory
+// where ordinary WAL readers would fall back to the immutable file.
+fn read_probe<T>(path: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<(Reading, T)> {
+    let conn = Connection::open_with_flags(path, READ_ONLY)?;
+    match read(&conn) {
+        Ok(value) => Ok((Reading::Shared, value)),
+        Err(err) if needs_rollback(&err) => Err(read_error(path, err)),
+        Err(err) if wants_to_write(&err) && directory_unwritable(&std::fs::canonicalize(path)?) => {
             drop(conn);
-            unchanging_connection(db_path, err)
+            let (reading, conn) = unchanging_connection(path, err)?;
+            Ok((reading, read(&conn).map_err(|err| read_error(path, err))?))
         }
         Err(err) => Err(err),
     }
@@ -8100,6 +8167,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         true
+    }
+
+    #[test]
+    fn writable_pool_refuses_non_wal_and_never_creates_a_missing_file() -> Result<()> {
+        let result = writable_manager(Path::new(":memory:")).connect();
+        assert!(result.is_err(), "lent a connection in memory journal mode");
+        let err = result.err().ok_or_else(|| anyhow!("missing WAL refusal"))?;
+        assert!(err.to_string().contains("Cannot enable WAL"), "{err}");
+        assert!(err.to_string().contains("memory"), "{err}");
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing.db");
+        assert!(writable_manager(&missing).connect().is_err());
+        assert!(!missing.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_advice_is_not_for_other_read_failures() {
+        use rusqlite::ffi;
+        for code in [
+            ffi::SQLITE_READONLY,
+            ffi::SQLITE_READONLY_RECOVERY,
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_CANTOPEN,
+        ] {
+            let failure = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            let err = read_error(Path::new("t.db"), failure.into());
+            assert!(
+                !err.to_string().contains("rollback processing"),
+                "{code}: {err:#}"
+            );
+            assert!(err.is::<rusqlite::Error>());
+        }
     }
 
     fn journal_mode(db: &Path) -> Result<String> {

@@ -75,6 +75,20 @@ fn integers(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
 }
 
 #[test]
+fn retention_writer_refuses_non_wal_before_attaching_scratch() -> Result<()> {
+    let scratch = NamedTempFile::new()?;
+    let result = RetentionMark::new(Connection::open_in_memory()?, scratch.path());
+    assert!(
+        result.is_err(),
+        "accepted a retention writer in memory journal mode"
+    );
+    let err = result.err().context("missing WAL refusal")?;
+    assert!(err.to_string().contains("Cannot enable WAL"), "{err:#}");
+    assert!(err.to_string().contains("memory"), "{err:#}");
+    Ok(())
+}
+
+#[test]
 fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result<()> {
     let (dir, catalog) = fixture()?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;

@@ -754,7 +754,7 @@ fn initialize(
         )
         .and_then(|()| {
             drop(catalog);
-            SqliteCatalog::fold_into_file(&db_path)
+            SqliteCatalog::finish_install(&db_path)
         });
     if let Err(err) = recorded {
         return Err(written.taken_back(err));

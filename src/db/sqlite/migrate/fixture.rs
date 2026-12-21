@@ -114,7 +114,7 @@ fn write_listing(catalog: &SqliteCatalog, mut out: impl Write) -> Result<()> {
 /// Every row of every table, in the order of its columns: what the catalog's
 /// own queries leave out (an owner, a copy on its way out, a pending delete,
 /// a head, a mount point) shows here when a step loses or changes it.
-fn write_rows(conn: &Connection, out: &mut impl Write) -> Result<()> {
+pub(super) fn write_rows(conn: &Connection, out: &mut impl Write) -> Result<()> {
     use rusqlite::types::ValueRef;
     let tables = conn
         .prepare(TABLES)?

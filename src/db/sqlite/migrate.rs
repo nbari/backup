@@ -1,14 +1,17 @@
 //! Bring a catalog through the supported formats one durable step at a time.
 
+mod copy;
 #[cfg(test)]
 pub(crate) mod fixture;
+#[cfg(test)]
+mod restart;
 mod schema;
 #[cfg(test)]
 mod tests;
 
 use super::{
-    APPLICATION_ID, CATALOG_FORMAT, CatalogFormat, OLDEST_FORMAT, READ_ONLY, READ_UNCHANGING,
-    application_id, catalog_cache, classify, format_number, has_table, unchanging,
+    APPLICATION_ID, CATALOG_FORMAT, CatalogFormat, OLDEST_FORMAT, READ_ONLY, application_id,
+    catalog_cache, classify, format_number, has_table,
 };
 use crate::{
     engine::lock::{CatalogLock, reader_lock},
@@ -17,11 +20,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use schema::{Schema, quote};
-use std::{
-    fs::File,
-    io::Write as _,
-    path::{Path, PathBuf},
-};
+use std::{io::Write as _, path::Path};
 
 type Step = fn(&Transaction<'_>, &Rebuild<'_>) -> Result<()>;
 
@@ -143,14 +142,17 @@ pub(crate) fn bring_forward(db_path: &Path, lock: &CatalogLock) -> Result<()> {
     lock.ensure_covers(path.parent().context("Catalog has no directory")?, name)?;
     let formats = formats();
     let source = Connection::open_with_flags(&path, READ_ONLY)?;
-    let Some(from) = older(&source, &path, formats)? else {
+    let Some(from) = older(&source, &path, formats).map_err(|err| super::read_error(&path, err))?
+    else {
         return Ok(());
     };
     let _reader_gate = reader_lock(&std::fs::canonicalize(&path)?, true)?;
     catalog_cache(&source)?;
     check_source(&source, formats, from)?;
-    let copy = keep_copy(&source, &path, from)
+    let copy = copy::keep_copy(&source, &path, from)
         .with_context(|| format!("Cannot keep a copy of catalog format {from}"))?;
+    #[cfg(test)]
+    restart::stop_at("copy")?;
     drop(source);
     let release = formats.release_for(from)?.map_or_else(
         || "No release opens this intermediate format directly".to_owned(),
@@ -264,6 +266,8 @@ fn run_step_with(
     }
     tx.pragma_update(None, "user_version", to)?;
     tx.commit()?;
+    #[cfg(test)]
+    restart::stop_at("commit")?;
     Ok(())
 }
 
@@ -368,59 +372,4 @@ impl TableRebuild<'_, '_> {
         }
         Ok(())
     }
-}
-
-const PAGE_COUNT: &str = "PRAGMA main.page_count";
-
-fn keep_copy(source: &Connection, path: &Path, from: i64) -> Result<PathBuf> {
-    use rusqlite::backup::{Backup, StepResult};
-    use rustix::fs::{Mode, fchmod};
-    let mut name = path
-        .file_name()
-        .context("Catalog has no file name")?
-        .to_os_string();
-    name.push(format!(".format-{from}"));
-    let dir = path.parent().context("Catalog has no directory")?;
-    let copy = dir.join(&name);
-    name.push("-tmp-");
-    let tmp = tempfile::Builder::new().prefix(&name).tempfile_in(dir)?;
-    fchmod(tmp.as_file(), Mode::RUSR | Mode::WUSR)?;
-    // Like the reader lock: what root makes here is the catalog owner's.
-    crate::utils::stat::give_to_catalog_owner(tmp.as_file(), &rustix::fs::stat(path)?)?;
-    let pages: i64 = source.query_row(PAGE_COUNT, [], |row| row.get(0))?;
-    {
-        let mut dest = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        catalog_cache(&dest)?;
-        dest.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
-        {
-            let backup = Backup::new(source, &mut dest)?;
-            loop {
-                match backup.step(1024)? {
-                    StepResult::Done => break,
-                    StepResult::More => {}
-                    _ => return Err(anyhow!("Catalog is busy while making the copy")),
-                }
-            }
-        }
-        let mode: String = dest.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
-        ensure!(
-            mode.eq_ignore_ascii_case("delete"),
-            "Cannot make the copy a single file"
-        );
-        dest.close().map_err(|(_, err)| err)?;
-    }
-    tmp.as_file().sync_all()?;
-    {
-        let check = Connection::open_with_flags(unchanging(tmp.path()), READ_UNCHANGING)?;
-        ensure!(
-            application_id(&check)? == APPLICATION_ID
-                && format_number(&check)? == from
-                && check.query_row(PAGE_COUNT, [], |row| row.get::<_, i64>(0))? == pages,
-            "The copy does not match the catalog mark, format and page count"
-        );
-    }
-    // The error would keep the temporary copy for as long as it lives.
-    tmp.persist(&copy).map_err(|err| err.error)?;
-    File::open(dir)?.sync_all()?;
-    Ok(copy)
 }

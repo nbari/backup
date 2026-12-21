@@ -25,7 +25,11 @@ pub(crate) struct TempRoot {
 
 impl TempRoot {
     pub(crate) fn new() -> Result<Self> {
-        let dir = temp_config()?;
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub(crate) fn new_in(base: &Path) -> Result<Self> {
+        let dir = temp_config_in(base)?;
         let path = std::fs::canonicalize(dir.path())?;
         Ok(Self { _dir: dir, path })
     }

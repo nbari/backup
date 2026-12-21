@@ -3,7 +3,7 @@
 use super::{PruneRecord, visit_versions};
 use crate::db::sqlite::{
     GENERATION_MAX, SqliteCatalog, catalog_cache, catalog_uri, check::pages, check_catalog_format,
-    prune::LATEST_COMPLETED,
+    enable_wal, prune::LATEST_COMPLETED,
 };
 #[cfg(test)]
 use crate::{db::sqlite::PackToCheck, storage::PackHash};
@@ -117,11 +117,18 @@ impl SqliteCatalog {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         check_catalog_format(&conn, &self.db_path)?;
+        RetentionMark::new(conn, scratch)
+    }
+}
+
+impl RetentionMark {
+    fn new(conn: Connection, scratch: &Path) -> Result<Self> {
         catalog_cache(&conn)?;
+        enable_wal(&conn)?;
         conn.execute_batch(
             "PRAGMA main.synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA foreign_keys = ON;",
         )?;
-        Ok(RetentionMark {
+        Ok(Self {
             data_version: data_version(&conn)?,
             conn,
             scratch: scratch.canonicalize()?,

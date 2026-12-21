@@ -1064,12 +1064,31 @@ catalog forward under that lock before opening it (`MIGRATIONS` is empty
 at format 48). The migration takes the exclusive `{name}.read` lock (a
 reader holding it makes the command exit with 75, or wait with `--wait`)
 and keeps a pre-migration SQLite copy as
-`{name}.db.format-{N}`. Each step commits `user_version` with its changes;
-after a stop the next writer resumes from the last committed format once
-the catalog can be opened: a hot rollback journal left by a killed step
-blocks the read-only probe in `bring_forward` (not yet handled, #60 step
-A2).
-Read-only commands never migrate; they name `backup run NAME` to do it.
+`{name}.db.format-{N}`. Publish without replacement. Reuse only a
+regular file opened without following links, distinct from the live
+device/inode pair, same owner, standalone DELETE without sidecars, with
+the mark, exact N and matching founding key. Sync its directory before
+step one on reuse too. A conflict beside a readable catalog calls for
+checking its origin and preserving it separately. Each step commits
+`user_version` with its changes. After a WAL interruption the next
+writer resumes from the committed format, never from the copy.
+
+`new` and `recover` drop their staging pools and call `finish_install`:
+fold to drain connections, switch to WAL in staging, check a full
+checkpoint, close, require no sidecar entry and sync the file before
+rename and directory sync. Every writable catalog pool connection opens
+without CREATE and requires `journal_mode=WAL` to return `wal`. Published
+snapshots, pre-migration copies and the image entering private migration
+in recovery remain DELETE.
+
+Read-only commands never migrate; they name `backup run NAME` when they
+find a supported older format. Before even the mark can be read, typed
+`SQLITE_READONLY_ROLLBACK` (776) on a direct probe gives the owner
+rollback advice, not immutable fallback or a format diagnosis. Keep the
+catalog, sidecars and any copy together. A live hot rollback journal
+(including a stopped first WAL switch on a DELETE catalog installed by
+0.5.1) is still refused by writers too, exit 1. No live rollback in
+#60 A2a; a saved copy never authorizes one.
 Scans skip the lock and the copy. Only the owner writes (`ownership::writer`).
 Scratch defaults to the configuration directory unless it or the catalog is foreign:
 then use system temp and keep scratch, export and key outside by directory identity.

@@ -3102,17 +3102,36 @@ steps. Published heads of format 3, catalog pieces and manifests with
 envelope framing 2, and the destination marker of 0.5.1 stay readable.
 This release still writes format 48, so there is no migration yet.
 
+`new` and `recover` install one closed catalog file already in write-ahead
+log (WAL) mode. The first writer need not change modes. Published snapshots
+and pre-migration copies remain standalone files in DELETE mode.
+
 When an upgrade needs a migration, the first command that writes the
 catalog, such as `backup run NAME`, takes the writer lock and exclusive
 use of the reader lock. It keeps a standalone copy of the starting catalog
-beside it as `NAME.db.format-N`, where N is the starting format. Each step
-commits its changes and format number together. If migration stops, run the
-writing command again: once the catalog can be opened, it resumes from the
-last committed format. (A migration killed while SQLite had a rollback
-journal open can leave a journal that a reader must roll back first; that
-restart is not handled yet.) Read-only
-commands do not migrate: they tell you to run `backup run NAME`. Recovery
-brings a supported older catalog forward in staging before installing it.
+beside it as `NAME.db.format-N`, where N is the starting format. It never
+replaces an existing copy. It checks that the copy is a separate regular
+file with the same owner, catalog mark, starting format and backup key,
+in DELETE mode without sidecars. If the catalog is readable but the copy
+conflicts, check where the conflicting files came from and preserve them
+separately before retrying.
+
+Each step commits its changes and format number together. After an
+interruption in WAL mode, run the writing command again. It resumes from
+the last committed format, not from the copy. Read-only commands never
+migrate. When they find a supported older format, they tell you to run
+`backup run NAME`. Recovery brings a supported older catalog forward in
+staging before installing it.
+
+**If SQLite says the catalog needs rollback processing**, leave the
+catalog, its sidecars (including `NAME.db-journal`) and any migration copy
+together. The owner can try `backup run NAME` in a writable configuration.
+Catalogs installed by 0.5.1 can still be in DELETE mode before their first
+writer. An interrupted switch to WAL or a migration in DELETE mode can
+leave a hot rollback journal. This release refuses it even for a writer
+(exit 1). If the refusal persists, seek recovery guidance; do not remove
+the journal or replace the catalog with the copy.
+
 **A newer format needs a newer release.**
 
 Formats before 0.5.1 (including catalog format 45 of 0.5.0) are not carried

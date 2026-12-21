@@ -18,7 +18,7 @@ fn migration_write_schema_fixture() -> Result<()> {
 
 use crate::db::sqlite::{NeedsMigration, SqliteCatalog};
 use crate::engine::lock::CatalogBusy;
-use std::fs;
+use std::{fs, path::PathBuf};
 
 const BEFORE: &str = "
 CREATE TABLE A (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL);
@@ -100,11 +100,11 @@ fn value(path: &Path) -> Result<String> {
     Ok(conn.query_row("SELECT value FROM A WHERE id = 1", [], |r| r.get(0))?)
 }
 
-fn format_at(path: &Path) -> Result<i64> {
+pub(super) fn format_at(path: &Path) -> Result<i64> {
     format_number(&Connection::open_with_flags(path, READ_ONLY)?)
 }
 
-fn refusal(result: Result<impl Sized>) -> Result<anyhow::Error> {
+pub(super) fn refusal(result: Result<impl Sized>) -> Result<anyhow::Error> {
     result.err().context("Expected refusal")
 }
 
@@ -117,6 +117,12 @@ fn migration_steps_are_ordered_and_copy_is_single_file() -> Result<()> {
     let lock = CatalogLock::try_acquire(dir.path(), "t")?;
     let copy = dir.path().join("t.db.format-43");
     fs::write(&copy, "previous attempt")?;
+    let err = refusal(bring_forward(&path, &lock))?;
+    assert!(format!("{err:#}").contains(&escaped_path(&copy)), "{err:#}");
+    assert!(format!("{err:#}").contains("separately"), "{err:#}");
+    assert_eq!(fs::read(&copy)?, b"previous attempt");
+    assert_eq!(fs::read(&path)?, before);
+    fs::remove_file(&copy)?;
     bring_forward(&path, &lock)?;
     assert_eq!(format_at(&path)?, 45);
     assert_eq!(value(&path)?, "migrated");
@@ -420,7 +426,7 @@ fn migration_queries_do_not_use_temporary_btrees() -> Result<()> {
             ("raise sequence", RAISE_SEQUENCE),
             ("insert sequence", INSERT_SEQUENCE),
             ("foreign keys", "PRAGMA main.foreign_key_check"),
-            ("page count", PAGE_COUNT),
+            ("page count", copy::PAGE_COUNT),
         ],
     )
 }

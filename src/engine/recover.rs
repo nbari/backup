@@ -1095,10 +1095,10 @@ fn catalog_of(config_dir: &Path, keys: &Identity) -> Result<Option<String>> {
         ) else {
             continue;
         };
-        let key = recovery_public_key(&path).map_err(|err| {
-            anyhow!(
+        let key = recovery_public_key(&path).with_context(|| {
+            format!(
                 "Cannot tell whether the backup \"{name}\" in this configuration directory \
-                     is this one: {err:#}"
+                     is this one"
             )
         })?;
         if key.as_bytes() == keys.public_key.as_bytes() {
@@ -1662,7 +1662,7 @@ impl Found {
         let (completed_at, completed_versions) =
             catalog.completion(i64::try_from(self.head.version)?)?;
         drop(catalog);
-        SqliteCatalog::fold_into_file(&path)?;
+        SqliteCatalog::finish_install(&path)?;
         // By its label: the path on record that leads to it may be one an
         // earlier release took, which may name S3.
         let shown = destinations
@@ -1936,7 +1936,10 @@ mod tests {
 
     /// The backup of [`fixture`], at `count` destinations.
     async fn fixture_of(count: usize) -> Result<Fixture> {
-        let tmp = TempRoot::new()?;
+        fixture_in(TempRoot::new()?, count).await
+    }
+
+    async fn fixture_in(tmp: TempRoot, count: usize) -> Result<Fixture> {
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
         crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(src.join("dir"))?;
@@ -2625,6 +2628,118 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn installed_catalog_reader_process() -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let Some(path) = std::env::var_os("BACKUP_TEST_INSTALLED_CATALOG") else {
+            return Ok(());
+        };
+        // Drop privileges after exec: the build directory may be private and
+        // /tmp may be mounted noexec.
+        // SAFETY: setgid takes a numeric ID by value. Only this reader runs
+        // in the child selected by --exact.
+        if unsafe { libc::setgid(1) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("setgid");
+        }
+        // SAFETY: setuid likewise changes only the dedicated reader process.
+        if unsafe { libc::setuid(1) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("setuid");
+        }
+        assert_ne!(
+            fs::metadata(&path)?.uid(),
+            rustix::process::geteuid().as_raw()
+        );
+        let _key = SqliteCatalog::open_to_read(Path::new(&path))?.public_key()?;
+        std::io::Write::write_all(&mut std::io::stderr(), b"read")?;
+        Ok(())
+    }
+
+    fn installation_root() -> Result<TempRoot> {
+        // The UID 1 reader must reach the catalog even with a private TMPDIR.
+        if rustix::process::geteuid().is_root() {
+            TempRoot::new_in(Path::new("/tmp"))
+        } else {
+            TempRoot::new()
+        }
+    }
+
+    async fn first_access(cfg: &Path) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = cfg.join("t.db");
+        assert_eq!(fs::read(&path)?.get(18..20), Some(&[2, 2][..]));
+        let standalone = || {
+            for sidecar in ["t.db-wal", "t.db-shm", "t.db-journal"] {
+                assert!(
+                    cfg.join(sidecar)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                    "{sidecar}"
+                );
+            }
+        };
+        standalone();
+        {
+            let _read_only = crate::engine::testing::Unwritable::new(cfg)?;
+            if rustix::process::geteuid().is_root() {
+                let parent = cfg.parent().context("missing test root")?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o711))?;
+                for file in [&path, &cfg.join("t.read")] {
+                    fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+                }
+                let result = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "engine::recover::tests::installed_catalog_reader_process",
+                    ])
+                    .env("BACKUP_TEST_INSTALLED_CATALOG", &path)
+                    .output()?;
+                assert!(result.status.success(), "{result:?}");
+                assert_eq!(result.stderr, b"read");
+                for file in [&path, &cfg.join("t.read")] {
+                    fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+                }
+            } else {
+                let _key = SqliteCatalog::open_to_read(&path)?.public_key()?;
+            }
+        }
+        standalone();
+        fs::set_permissions(cfg, fs::Permissions::from_mode(0o700))?;
+        let before = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mode: String = before.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+        drop(before);
+        run_in(cfg).await
+    }
+
+    #[tokio::test]
+    async fn new_installs_a_closed_wal_catalog() -> Result<()> {
+        let tmp = installation_root()?;
+        let cfg = tmp.path().join("new");
+        crate::engine::create::make_config_dir(&cfg)?;
+        let src = tmp.path().join("src");
+        fs::create_dir(&src)?;
+        create(CreateBackupRequest {
+            name: "t".to_owned(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: Vec::new(),
+            retention: Vec::new(),
+        })?;
+        first_access(&cfg).await
+    }
+
+    #[tokio::test]
+    async fn recovery_installs_a_closed_wal_catalog() -> Result<()> {
+        let fx = fixture_in(installation_root()?, 1).await?;
+        let cfg = fx.other_host("recovered")?;
+        fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+        first_access(&cfg).await
+    }
+
     #[tokio::test]
     async fn migration_in_recovery_preserves_the_fetched_image_and_reads_an_older_peer()
     -> Result<()> {
@@ -2674,6 +2789,8 @@ mod tests {
             steps: &[Migration {
                 release: "test",
                 apply: |tx, _| {
+                    let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                    assert_eq!(mode, "delete", "private image in recovery staging");
                     anyhow::ensure!(
                         tx.execute("DELETE FROM StatCache", [])? > 0,
                         "The image has no cache"
