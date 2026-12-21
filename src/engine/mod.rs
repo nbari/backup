@@ -4,6 +4,7 @@ pub(crate) mod destination;
 pub mod edit;
 pub mod export;
 pub mod lock;
+pub(crate) mod ownership;
 // The run starts building packs in a later step.
 pub(crate) mod pack;
 pub mod prune;
@@ -39,9 +40,10 @@ fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
         .is_some_and(|name| !name.is_empty())
     {
         Some("Catalog being published left out")
-    } else if name
-        .strip_suffix(b".read")
-        .is_some_and(|name| !name.is_empty())
+    } else if name.starts_with(lock::READER_STAGE.as_bytes())
+        || name
+            .strip_suffix(b".read")
+            .is_some_and(|name| !name.is_empty())
     {
         Some("Catalog reader lock left out")
     } else if name

@@ -23,7 +23,7 @@ async fn incomplete_two_host_override_sends_no_requests() -> Result<()> {
     let root = TempRoot::new()?;
     let cfg = root.path().join("cfg");
     let src = root.path().join("src");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     fs::create_dir(&src)?;
     created(CreateBackupRequest {
         name: "t".into(),

@@ -87,13 +87,23 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
 }
 
 fn get_db_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    if !dir.is_dir() {
-        return Err(anyhow!("Directory does not exist"));
-    }
-
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A trailing slash would make even lstat follow a dangling link.
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && matches!(
+                    rustix::fs::lstat(dir.components().collect::<PathBuf>()),
+                    Err(rustix::io::Errno::NOENT)
+                ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err).with_context(|| format!("Cannot list {}", escaped_path(dir))),
+    };
     let mut db_files = Vec::new();
 
-    for entry in fs::read_dir(dir)? {
+    for entry in entries {
         let entry = entry?;
         let path = entry.path();
 
@@ -119,7 +129,7 @@ mod tests {
     /// Listing the backups writes nothing to their catalogs.
     #[test]
     fn backups_are_listed_where_nothing_can_be_written() -> Result<()> {
-        let dir = tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         crate::engine::create::created(crate::engine::create::CreateBackupRequest {
             retention: Vec::new(),
             name: "demo".to_string(),
@@ -140,7 +150,7 @@ mod tests {
     /// are listed in full.
     #[test]
     fn a_catalog_of_another_format_is_listed_with_its_refusal() -> Result<()> {
-        let dir = tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         for name in ["old", "fresh"] {
             crate::engine::create::created(crate::engine::create::CreateBackupRequest {
                 retention: Vec::new(),
@@ -186,10 +196,22 @@ mod tests {
     }
 
     #[test]
-    fn test_get_db_files_no_dir() {
-        let dir = PathBuf::from("/tmp-non-existent");
-        let result = get_db_files(&dir);
-        assert!(result.is_err());
+    fn show_treats_only_a_missing_directory_as_empty() -> Result<()> {
+        let tmp = tempdir()?;
+        let dir = tmp.path().join("config");
+        assert!(list(&dir)?.is_empty());
+        File::create(&dir)?;
+        assert!(list(&dir).is_err());
+        let link = tmp.path().join("broken\nlink");
+        std::os::unix::fs::symlink("missing", &link)?;
+        for path in [&link, &link.join("")] {
+            let err = list(path).err().context("listed a broken link")?;
+            assert_eq!(
+                err.to_string(),
+                format!("Cannot list {}", escaped_path(path))
+            );
+        }
+        Ok(())
     }
 
     #[test]

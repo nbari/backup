@@ -4,7 +4,7 @@ use crate::{
     utils::format::escaped_path,
 };
 use anyhow::{Context, Result};
-use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::PathBuf};
 
 /// Default configuration directory: `~/.backup` (or `/tmp/.backup` if the home
 /// directory cannot be determined).
@@ -32,14 +32,12 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
         .get_one::<String>("config")
         .map_or_else(default_config_dir, PathBuf::from);
 
-    // Prune, status and export only read the configuration directory before
-    // they find the backup there, and unseal and recipient need none: a
-    // missing one stays missing.
-    if !matches!(
-        matches.subcommand_name(),
-        Some("prune" | "status" | "export" | "unseal" | "recipient")
-    ) {
-        make_config_dir(&config_dir).with_context(|| {
+    if matches!(matches.subcommand_name(), Some("new" | "recover"))
+        && config_dir
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
+        crate::engine::create::make_config_dir(&config_dir).with_context(|| {
             format!(
                 "failed to create config directory {}",
                 escaped_path(&config_dir)
@@ -48,17 +46,6 @@ fn resolve_config_dir(matches: &clap::ArgMatches) -> Result<PathBuf> {
     }
 
     Ok(config_dir)
-}
-
-/// Make the configuration directory `config_dir` (and what is missing above
-/// it) the owner's alone, whatever the umask: the catalog in it holds every
-/// path in plain text. One that is there is left as it is.
-pub(crate) fn make_config_dir(config_dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(config_dir)
 }
 
 /// Start the CLI
@@ -170,6 +157,7 @@ fn s3_in_a_path(matches: &clap::ArgMatches) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// A value that may name S3 where a path is taken is refused, whether
     /// clap takes it (then it is told at start) or not (then clap's error is
@@ -280,7 +268,7 @@ mod tests {
         }
         let cfg_str = cfg.to_str().context("non-UTF-8 temp path")?;
         let matches = commands::new(default_config_dir())
-            .try_get_matches_from(["backup", "-c", cfg_str, "show"])?;
+            .try_get_matches_from(["backup", "-c", cfg_str, "new", "t"])?;
         assert_eq!(resolve_config_dir(&matches)?, cfg);
         crate::engine::create::created(crate::engine::create::CreateBackupRequest {
             retention: Vec::new(),
@@ -388,7 +376,7 @@ mod tests {
 
         // `-c` placed before the subcommand (it is a global flag).
         let matches = commands::new(default_config_dir())
-            .try_get_matches_from(vec!["backup", "-c", custom_str, "show"])?;
+            .try_get_matches_from(vec!["backup", "-c", custom_str, "new", "t"])?;
 
         let resolved = resolve_config_dir(&matches)?;
         assert_eq!(resolved, custom);
@@ -416,6 +404,7 @@ mod tests {
         let missing = tmp.path().join("missing");
         let path = missing.to_str().context("non-utf8 temp path")?;
         for args in [
+            vec!["backup", "-c", path, "show"],
             vec!["backup", "-c", path, "prune", "t"],
             vec!["backup", "-c", path, "prune", "t", "--dry-run"],
             vec!["backup", "-c", path, "status", "t"],
@@ -435,8 +424,7 @@ mod tests {
         let matches =
             commands::new(default_config_dir()).try_get_matches_from(vec!["backup", "show"])?;
 
-        // The parsed value falls back to the default (don't call resolve_config_dir
-        // here — it would create ~/.backup as a side effect).
+        // The parsed value falls back to the default.
         let parsed = matches.get_one::<String>("config").map(PathBuf::from);
         assert_eq!(parsed, Some(default_config_dir()));
         Ok(())

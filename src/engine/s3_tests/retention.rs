@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow};
 use std::path::Path;
 
 fn retained(root: &Path, name: &str) -> Result<CreateBackupRequest> {
-    std::fs::create_dir(root.join("cfg"))?;
+    crate::engine::create::make_config_dir(&root.join("cfg"))?;
     let src = root.join("src");
     std::fs::create_dir(&src)?;
     std::fs::write(src.join("file"), b"before")?;

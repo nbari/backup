@@ -23,7 +23,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
         let secret = StaticSecret::from([17; 32]);
         catalog.save_public_key(&PublicKey::from(&secret))?;

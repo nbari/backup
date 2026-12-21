@@ -201,10 +201,14 @@ pub(super) async fn open(
     let destinations = catalog.destinations()?;
     let public = catalog.public_key()?;
     let namespace = Namespace::of(&public);
+    let owner = rustix::fs::stat(catalog.db_path())?.st_uid;
     let stores = open_stores(
         &destinations,
         |var| std::env::var_os(var),
-        |dest| open_store(dest, &namespace, admin).map(|store| store.holding(lock.clone())),
+        |dest| {
+            open_store(dest, &namespace, admin)
+                .map(|store| store.for_owner(owner).holding(lock.clone()))
+        },
     )?;
     let key = match wkey::load_keys(config, name, &public)? {
         Some(keys) => keys.catalog_key,

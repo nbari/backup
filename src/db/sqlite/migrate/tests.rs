@@ -85,7 +85,7 @@ fn update_a(tx: &Transaction<'_>, _: &Rebuild<'_>) -> Result<()> {
 }
 
 fn fixture() -> Result<(tempfile::TempDir, PathBuf)> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::engine::testing::temp_config()?;
     let path = dir.path().join("t.db");
     let conn = Connection::open(&path)?;
     conn.execute_batch(BEFORE)?;
@@ -817,13 +817,13 @@ fn migration_step_commits_once_with_its_format() -> Result<()> {
 fn migration_copy_belongs_to_the_catalog_owner() -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let (dir, path) = fixture()?;
+    let lock = CatalogLock::try_acquire(dir.path(), "t")?;
     if rustix::process::geteuid().is_root() {
         let nobody = rustix::fs::Uid::from_raw(65534);
         let group = rustix::fs::Gid::from_raw(65534);
         rustix::fs::chown(&path, Some(nobody), Some(group))?;
     }
     let _test = test_formats(ONE_STEP);
-    let lock = CatalogLock::try_acquire(dir.path(), "t")?;
     bring_forward(&path, &lock)?;
     let catalog = fs::metadata(&path)?;
     let copy = fs::metadata(dir.path().join("t.db.format-43"))?;
@@ -971,7 +971,8 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
     let cfg = dir.path().join("cfg");
     let src = dir.path().join("src");
     let disk = dir.path().join("disk");
-    for made in [&cfg, &src, &disk, &dir.path().join("more")] {
+    crate::engine::create::make_config_dir(&cfg)?;
+    for made in [&src, &disk, &dir.path().join("more")] {
         fs::create_dir(made)?;
     }
     fs::write(src.join("a.txt"), b"hello")?;

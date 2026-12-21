@@ -8,17 +8,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fd::OwnedFd,
-    fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat, unlinkat},
+    fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, open, openat, statat, unlinkat},
     io::Errno,
 };
 use std::{
     ffi::{CStr, CString, OsStr},
-    fs::{self, Permissions},
-    io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
-    },
+    fs, io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
@@ -208,7 +204,8 @@ impl ScratchDirectory {
         let stat = fstat(&self.directory)?;
         ensure!(
             stat.st_uid == rustix::process::geteuid().as_raw()
-                && !Mode::from_raw_mode(stat.st_mode).intersects(Mode::RWXG | Mode::RWXO),
+                && Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO)
+                    == Mode::RWXU,
             "new scratch directory is not private"
         );
         // A writer of the base can substitute another empty private
@@ -283,30 +280,55 @@ impl ScratchDirectory {
 }
 
 pub(super) fn scratch(base: &Path) -> Result<(ScratchDirectory, Scratch)> {
-    prepare_scratch(base, |path| Scratch::ready(path))
+    prepare_scratch(base, None, |path| Scratch::ready(path))
+}
+
+impl super::ownership::ReaderBase {
+    pub(super) fn scratch(&self) -> Result<(ScratchDirectory, Scratch)> {
+        prepare_scratch(&self.path, self.external.as_ref(), |path| {
+            Scratch::ready(path)
+        })
+    }
+}
+
+/// A preview or check has only self-cleaning scratch files, no held database.
+pub(crate) struct Temporary(pub(super) ScratchDirectory);
+
+impl Temporary {
+    pub(crate) fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.close() {
+            tracing::warn!(error = %err, "cannot remove reader scratch");
+        }
+    }
 }
 
 fn prepare_scratch(
     base: &Path,
+    checked: Option<&OwnedFd>,
     probe: impl FnOnce(&Path) -> io::Result<Scratch>,
 ) -> Result<(ScratchDirectory, Scratch)> {
     let prepare = || -> Result<_> {
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let parent = open(
-            base,
-            flags | crate::engine::walk::search_only(),
-            Mode::empty(),
-        )?;
-        let path = tempfile::Builder::new()
-            .prefix(SCRATCH_PREFIX)
-            .permissions(Permissions::from_mode(0o700))
-            .disable_cleanup(true)
-            .tempdir_in(base)?
-            .keep();
-        let name = path.file_name().context("scratch name is missing")?;
+        let parent = match checked {
+            Some(parent) => parent.try_clone()?,
+            None => open(
+                base,
+                flags | crate::engine::walk::search_only(),
+                Mode::empty(),
+            )?,
+        };
+        let name = format!("{SCRATCH_PREFIX}{:032x}", rand::random::<u128>());
+        mkdirat(&parent, &name, Mode::RWXU).map_err(io::Error::from)?;
+        let path = base.join(&name);
         let directory = openat(
             &parent,
-            name,
+            &name,
             flags | OFlags::RDONLY | OFlags::NOFOLLOW,
             Mode::empty(),
         )
@@ -414,6 +436,7 @@ pub(super) fn close_work(directory: &ScratchDirectory) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     const PLAN_FILE: &str = "plan.sqlite";
 
@@ -581,7 +604,7 @@ mod tests {
     fn a_probe_runs_inside_private_scratch_and_failure_cleans_it_up() -> Result<()> {
         let base = tempfile::tempdir()?;
         let mut probed = None;
-        let result = prepare_scratch(base.path(), |path| {
+        let result = prepare_scratch(base.path(), None, |path| {
             probed = Some(path.to_path_buf());
             Scratch::ready(path)?;
             Err(io::Error::other("probe failed"))

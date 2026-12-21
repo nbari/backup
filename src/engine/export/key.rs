@@ -4,11 +4,15 @@
 //! by the user in a key file they name.
 
 use super::made::Made;
-use crate::utils::{crypto::generate_file_key, format::escaped_path};
+use crate::{
+    engine::ownership::ReaderBase,
+    utils::{crypto::generate_file_key, format::escaped_path},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::{
-    fs::{FileType, Mode, OFlags, fstat, open},
+    fd::OwnedFd,
+    fs::{FileType, Mode, OFlags, fstat, open, openat},
     io::Errno,
 };
 use std::{
@@ -76,9 +80,23 @@ impl ViewKey {
     /// Returns an error if the file is refused, cannot be read or made, or
     /// does not hold a key.
     pub fn from_file(path: &Path) -> Result<(Self, bool)> {
-        match Self::read(path)? {
+        Self::from_file_outside(path, None)
+    }
+
+    pub(super) fn from_file_outside(path: &Path, excluded: Option<&Path>) -> Result<(Self, bool)> {
+        let directory = if let Some(config) = excluded {
+            // Even an existing key must be outside. Creation checks its own fd.
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Some(ReaderBase::checked_directory(config, parent)?)
+        } else {
+            None
+        };
+        match Self::read(path, directory.as_ref())? {
             Some(key) => Ok((key, false)),
-            None => Ok((Self::create(path)?, true)),
+            None => Ok((Self::create_with(path, excluded, write_key)?, true)),
         }
     }
 
@@ -89,13 +107,18 @@ impl ViewKey {
     /// Returns an error if there is no such file, it is refused or cannot be
     /// read, or does not hold a key.
     pub fn in_file(path: &Path) -> Result<Self> {
-        Self::read(path)?.ok_or_else(|| anyhow!("There is no key file {}", escaped_path(path)))
+        Self::read(path, None)?
+            .ok_or_else(|| anyhow!("There is no key file {}", escaped_path(path)))
     }
 
     /// The key in the key file `path`; `None` when there is no file there.
-    fn read(path: &Path) -> Result<Option<Self>> {
+    fn read(path: &Path, directory: Option<&OwnedFd>) -> Result<Option<Self>> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = match open(path, flags, Mode::empty()) {
+        let opened = match directory {
+            Some(dir) => openat(dir, super::made::file_name(path)?, flags, Mode::empty()),
+            None => open(path, flags, Mode::empty()),
+        };
+        let file = match opened {
             Ok(file) => File::from(file),
             Err(Errno::NOENT) => return Ok(None),
             // A link at the end of the path: ELOOP, or EMLINK on FreeBSD.
@@ -132,17 +155,13 @@ impl ViewKey {
 
     /// A fresh key in a new file at `path`, owner-only; a file that cannot be
     /// written whole is removed (as [`Made`] removes a file).
-    fn create(path: &Path) -> Result<Self> {
-        Self::create_with(path, write_key)
-    }
-
-    /// [`ViewKey::create`], with the key written to the file by `write`.
     fn create_with(
         path: &Path,
+        excluded: Option<&Path>,
         write: impl FnOnce(&File, &Self) -> io::Result<()>,
     ) -> Result<Self> {
         let trouble = || format!("Cannot make the key file {}", escaped_path(path));
-        let made = Made::create(path).with_context(trouble)?;
+        let made = Made::create_outside(path, excluded).with_context(trouble)?;
         let key = Self::random();
         let written = write(made.file(), &key)
             .map_err(anyhow::Error::from)
@@ -221,6 +240,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn existing_key_is_read_from_the_checked_parent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&config)?;
+        fs::create_dir(&outside)?;
+        let path = outside.join("view.key");
+        let (key, _) = ViewKey::from_file(&path)?;
+        ViewKey::from_file(&config.join("view.key"))?;
+        let held = ReaderBase::checked_directory(&config, &outside)?;
+        fs::rename(&outside, tmp.path().join("moved"))?;
+        std::os::unix::fs::symlink(&config, &outside)?;
+        let found = ViewKey::read(&path, Some(&held))?.context("lost the key")?;
+        assert_eq!(found.bytes(), key.bytes());
+        Ok(())
+    }
+
     /// A key file that cannot be written is removed, but what took its name
     /// meanwhile is not.
     #[test]
@@ -228,7 +265,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("view.key");
         let failed = |_: &File, _: &ViewKey| Err(io::Error::other("the disk is full"));
-        assert!(ViewKey::create_with(&path, failed).is_err());
+        assert!(ViewKey::create_with(&path, None, failed).is_err());
         assert!(!path.exists());
 
         let other = dir.path().join("other");
@@ -237,7 +274,7 @@ mod tests {
             fs::rename(&other, &path)?;
             Err(io::Error::other("the disk is full"))
         };
-        let err = ViewKey::create_with(&path, replaced)
+        let err = ViewKey::create_with(&path, None, replaced)
             .err()
             .ok_or_else(|| anyhow!("a key file was made"))?;
         assert!(format!("{err:#}").contains("was left in place"), "{err:#}");

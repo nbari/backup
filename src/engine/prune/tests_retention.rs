@@ -34,7 +34,7 @@ impl Backup {
         let cfg = root.path().join("cfg");
         let src = root.path().join("src");
         let dest = root.path().join("dest");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         let backup = created(CreateBackupRequest {
             retention: Vec::new(),

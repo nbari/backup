@@ -345,7 +345,7 @@ mod tests {
             tmp.path().join("src"),
             tmp.path().join("dest"),
         );
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(src.join("sub"))?;
         fs::write(src.join("sub/gone"), b"removed after the restore")?;
         fs::write(src.join("kept"), b"in place")?;

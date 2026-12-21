@@ -17,6 +17,16 @@ use std::{
 };
 use tracing::debug;
 
+/// Make the configuration directory `config_dir` (and what is missing above
+/// it) the owner's alone, whatever the umask: the catalog in it holds every
+/// path in plain text. One that is there is left as it is.
+pub(crate) fn make_config_dir(config_dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(config_dir)
+}
+
 /// What `new`, `run` and `recover` tell, once, when the catalog of the backup
 /// `name` in `config_dir` can be read by other users than its owner: it holds
 /// every path in plain text. A catalog the tool makes is not, but one made
@@ -565,7 +575,10 @@ pub(crate) fn make_destination_directories<'a>(
     for (target, existing) in to_make {
         let store = LocalStore::made_at(target.as_str(), namespace, existing)
             .map_err(|err| anyhow!("Cannot make the destination directory {target}: {err:#}"))?;
-        made.push((target.clone(), Store::Local(store)));
+        made.push((
+            target.clone(),
+            Store::Local(store.for_owner(rustix::process::geteuid().as_raw())),
+        ));
     }
     Ok(made)
 }
@@ -1114,7 +1127,7 @@ mod tests {
     fn a_catalog_that_cannot_be_put_in_place_leaves_nothing() -> Result<()> {
         let tmp = crate::engine::testing::TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        std::fs::create_dir_all(&cfg)?;
+        make_config_dir(&cfg)?;
         std::fs::create_dir_all(&src)?;
         let made = create(CreateBackupRequest {
             retention: Vec::new(),
@@ -1150,7 +1163,7 @@ mod tests {
             tmp.path().join("src"),
             tmp.path().join("dest"),
         );
-        std::fs::create_dir_all(&cfg)?;
+        make_config_dir(&cfg)?;
         std::fs::create_dir_all(&src)?;
         std::fs::write(src.join("a.txt"), b"hello")?;
         let request = || CreateBackupRequest {
@@ -1374,7 +1387,7 @@ mod tests {
 
     #[test]
     fn create_writes_wkey_and_naming_key_recovers_from_mnemonic() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = crate::engine::testing::temp_config()?;
         let name = "demo";
 
         let result = created(CreateBackupRequest {
@@ -1406,7 +1419,7 @@ mod tests {
     /// it can be tried again.
     #[test]
     fn a_new_that_fails_can_be_tried_again() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = crate::engine::testing::temp_config()?;
         let request = || CreateBackupRequest {
             retention: Vec::new(),
             name: "demo".to_string(),
@@ -1483,7 +1496,7 @@ mod tests {
     fn create_is_refused_while_the_name_is_locked() -> Result<()> {
         use crate::engine::lock::CatalogBusy;
 
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = crate::engine::testing::temp_config()?;
         let request = || CreateBackupRequest {
             retention: Vec::new(),
             name: "demo".to_string(),

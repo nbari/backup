@@ -150,7 +150,7 @@ struct PublicationDir {
 
 impl PublicationDir {
     /// The publication directory of the backup `name`: a directory of its
-    /// own, not a link, that only this user has. It is made if it is not
+    /// own, not a link, that only its owner has. It is made if it is not
     /// there when `make`; otherwise there is none.
     fn open(config_dir: &Path, name: &str, make: bool) -> Result<Option<Self>> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -175,13 +175,14 @@ impl PublicationDir {
                 return Err(anyhow!("Cannot look at {}: {err}", escaped_path(&path)));
             }
         };
-        if !metadata.is_dir()
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || metadata.permissions().mode() & 0o077 != 0
-        {
+        if metadata.is_dir() {
+            let owner = super::ownership::catalog_uid(config_dir, name)?;
+            super::ownership::check_owner(&path, metadata.uid(), owner)?;
+        }
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(anyhow!(
-                "{} is not a publication directory of this backup (a directory of your own \
-                 that only you can use)",
+                "{} is not a publication directory of this backup (a private directory \
+                 of the catalog's owner)",
                 escaped_path(&path)
             ));
         }
@@ -210,7 +211,17 @@ fn open_kept_file(path: &Path) -> io::Result<Option<(fs::File, u64)>> {
             Ok(metadata.is_file().then_some((file, metadata.len())))
         }
         // The name can have changed since the first look.
-        Err(err) if is_file().unwrap_or(true) => Err(err),
+        Err(err) if is_file().unwrap_or(true) => {
+            use std::os::unix::fs::MetadataExt;
+            if err.kind() == io::ErrorKind::PermissionDenied
+                && let Some(parent) = path.parent()
+                && let (Ok(file), Ok(dir)) = (path.symlink_metadata(), parent.symlink_metadata())
+                && let Err(advice) = super::ownership::check_owner(path, file.uid(), dir.uid())
+            {
+                return Err(io::Error::new(err.kind(), advice));
+            }
+            Err(err)
+        }
         Err(_) => Ok(None),
     }
 }

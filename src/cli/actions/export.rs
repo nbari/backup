@@ -165,7 +165,7 @@ mod tests {
         let dir = TempRoot::new()?;
         let cfg = dir.path().join("cfg");
         let src = dir.path().join("src");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         fs::write(src.join("notes.txt"), b"notes")?;
         created(CreateBackupRequest {

@@ -692,7 +692,7 @@ mod tests {
         let root = TempRoot::new()?;
         let cfg = root.path().join("cfg");
         let source = root.path().join("source");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&source)?;
         let prefix = format!("sweep-lie-{:016x}", rand::random::<u64>());
         created(CreateBackupRequest {

@@ -74,22 +74,27 @@ pub(crate) fn open_catalog(config: &Path, name: &str) -> Result<SqliteCatalog> {
     SqliteCatalog::open_to_read(&path)
 }
 
-/// A private directory for the scratch of a dry run: in the configuration
-/// directory, where a later command reports what a killed one left, or in the
-/// system's temporary directory when that one cannot be written.
-pub(crate) fn preview_scratch(config: &Path) -> Result<tempfile::TempDir> {
-    match live::scratch_directory(config) {
-        Ok(directory) => Ok(directory),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) =>
-        {
-            Ok(live::scratch_directory(&std::env::temp_dir())?)
+/// Root and foreign readers always preview outside the configuration.
+pub(crate) fn preview_scratch(db: &Path) -> Result<super::scratch::Temporary> {
+    use std::io::{Error, ErrorKind};
+    let config = db
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Catalog has no directory"))?;
+    if !rustix::process::geteuid().is_root() && super::ownership::owns(db)? {
+        match super::scratch::scratch(config) {
+            Ok((directory, _)) => return Ok(super::scratch::Temporary(directory)),
+            Err(err)
+                if err.downcast_ref::<Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                    )
+                }) => {}
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err.into()),
     }
+    let base = super::ownership::ReaderBase::external(config, std::env::temp_dir())?;
+    Ok(super::scratch::Temporary(base.scratch()?.0))
 }
 
 #[cfg(test)]
@@ -255,8 +260,16 @@ mod tests {
     fn a_dry_run_keeps_its_scratch_in_the_configuration_directory() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let config = tempfile::tempdir()?;
-        let scratch = preview_scratch(config.path())?;
-        assert_eq!(scratch.path().parent(), Some(config.path()));
+        let db = config.path().join("t.db");
+        std::fs::write(&db, "")?;
+        let scratch = preview_scratch(&db)?;
+        let system = std::env::temp_dir();
+        let expected = if rustix::process::geteuid().is_root() {
+            &system
+        } else {
+            config.path()
+        };
+        assert_eq!(scratch.path().parent(), Some(expected));
         assert_eq!(
             scratch.path().metadata()?.permissions().mode() & 0o777,
             0o700
@@ -270,7 +283,7 @@ mod tests {
         // A configuration directory that cannot be written still gets a
         // preview: the scratch then goes to the system's directory.
         std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o500))?;
-        let elsewhere = preview_scratch(config.path())?;
+        let elsewhere = preview_scratch(&db)?;
         assert_eq!(
             elsewhere.path().metadata()?.permissions().mode() & 0o777,
             0o700
@@ -278,8 +291,7 @@ mod tests {
         let fell_back = elsewhere.path().parent() != Some(config.path());
         drop(elsewhere);
         std::fs::set_permissions(config.path(), std::fs::Permissions::from_mode(0o700))?;
-        // Root writes anywhere, and then the directory itself is used.
-        assert!(fell_back || rustix::process::geteuid().is_root());
+        assert!(fell_back);
         Ok(())
     }
     use rusqlite::Connection;

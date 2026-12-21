@@ -58,7 +58,7 @@ async fn run_and_repair_report_their_own_locked_probe_as_a_warning() -> Result<(
 async fn failed_install_still_reports_the_enrollment_probe() -> Result<()> {
     let _guard = BUCKET.lock().await;
     answers(|request, state| state.r2_rule(request, |_| true));
-    let config = tempfile::tempdir()?;
+    let config = crate::engine::testing::temp_config()?;
     let prefix = format!("install-{:016x}", rand::random::<u64>());
     let target = format!("s3://cloud/bucket/{prefix}");
     let mut warnings = Vec::new();

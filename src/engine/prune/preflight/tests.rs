@@ -180,7 +180,7 @@ impl Fixture {
         let cfg = tmp.path().join("cfg");
         let disk = tmp.path().join("disk");
         let source = tmp.path().join("src");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&source)?;
         let file = source.join("file");
         fs::write(&file, b"first")?;
@@ -267,7 +267,7 @@ async fn restore_head(fx: &Fixture, generation: u64, expected: &[u8]) -> Result<
         restore::{RestoreOptions, restore, select},
     };
     let config = fx.root.path().join(format!("recovered-{generation}"));
-    fs::create_dir(&config)?;
+    crate::engine::create::make_config_dir(&config)?;
     Recovery::begin(&config, "t")?
         .recover(
             &fx.target,
@@ -763,7 +763,7 @@ async fn prune_can_derive_the_catalog_key_without_writing_a_cache() -> Result<()
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     let disk = tmp.path().join("disk");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     fs::create_dir(&src)?;
     let backup = created(CreateBackupRequest {
         retention: Vec::new(),
@@ -1494,7 +1494,7 @@ impl Fixture {
             restore::{RestoreOptions, restore, select},
         };
         let config = self.root.path().join(slot);
-        fs::create_dir(&config)?;
+        crate::engine::create::make_config_dir(&config)?;
         let recovered = Recovery::begin(&config, "t")?
             .recover(
                 target,

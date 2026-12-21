@@ -407,13 +407,14 @@ New packs target 32 MiB. A builder reserves space from the process-wide
 256 MiB budget for pack bodies, including those ready to send, or starts
 on disk. Scratch also holds unencrypted chunk hashes and lengths for
 manifests. Spools on disk use unnamed files under `--temp-dir` (the
-configuration directory by default).
+configuration directory by default; system temp for readers who do not
+own both the directory and the catalog).
 `Scratch::ready` checks the directory before work starts. The spool computes
 the stored-byte digest as it writes. Pack copies stream through the spool.
 Restore prefetches one merged range or a pack that shares no still-needed
 chunks with the pack it is decoding. Each spool spills above 4 MiB.
 Run, repair and restore make a private
-`.backup-scratch-*` directory in `--temp-dir` or the configuration directory
+`.backup-scratch-*` directory in `--temp-dir` or the default base (see ownership below)
 when they first need a plan. They remove it when done. Restore removes it
 before settling directory attributes. A killed command can leave its
 directory behind. The next restore, run or repair reports existing entries
@@ -433,7 +434,7 @@ by device and file number, and cleanup removes it once it is empty.
 Scratch cleanup checks the files through the held
 directory descriptor and removes only the database it created, but SQLite
 opens the plan by path, as the catalog and the key cache are opened by path
-in the configuration directory: `--temp-dir`, the configuration directory
+in the configuration directory: the temporary base, the configuration directory
 and the directories above them must be writable only by the user (a sticky
 `/tmp` is fine), or whoever can rename them can redirect what is opened.
 
@@ -872,8 +873,8 @@ withdrawn credit. Text output escapes control characters
 other pending deletes locally; canary waits appear only in prune.
 
 `prune --dry-run` uses one read-only catalog snapshot and private scratch
-(a `.backup-scratch-*` directory in the configuration directory, or in the
-system's temporary directory when that one cannot be written; the mark of a
+(a `.backup-scratch-*` directory in the configuration directory; system temp
+for root, foreign readers or an unwritable configuration; the mark of a
 preview is a file there, as is the one a live prune makes before it decides
 that nothing is to do).
 It streams expired versions, pack candidates and repack input costs, recorded
@@ -1052,8 +1053,11 @@ command brings a supported older catalog forward under that lock before
 opening it: the migration takes the exclusive `{name}.read` lock (a
 reader holding it makes the command exit with 75, or wait with `--wait`)
 and keeps a pre-migration SQLite copy as
-`{name}.db.format-{N}`. Both names are excluded from scans, and both files
-are given to the catalog's owner when root makes them. A restore does not
+`{name}.db.format-{N}`. Scans skip both. Only the owner writes (`ownership::writer`).
+Scratch defaults to the configuration directory unless it or the catalog is foreign:
+then use system temp and keep scratch, export and key outside by directory identity.
+Stage `NAME.read` with catalog ownership and mode before no-replace publication;
+ignore interrupted `.backup-reader-*`. SQLite handles sidecars. A restore does not
 write over the reader lock. Connections from
 `SqliteCatalog::open_to_read` share `{name}.read` with each other for their full
 lifetime, including pooled connections and scratch attachments. They leave

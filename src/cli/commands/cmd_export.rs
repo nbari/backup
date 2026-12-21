@@ -66,7 +66,7 @@ pub fn command() -> Command {
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")
-                .help("Where the private .backup-scratch-* directory holds the export while it is made [default: the configuration directory]")
+                .help("Where the private .backup-scratch-* directory holds the export while it is made. Defaults to the configuration directory if you own both that directory and the catalog. Otherwise it defaults to system temp and any explicit directory must be outside the configuration directory")
                 .value_parser(value_parser!(PathBuf)),
         )
 }

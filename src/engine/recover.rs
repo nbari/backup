@@ -186,6 +186,7 @@ impl Recovery {
     /// backup of that name is there.
     pub fn begin(config_dir: &Path, name: &str) -> Result<Self> {
         check_name(name).map_err(|err| anyhow!("{err}"))?;
+        super::ownership::writer(config_dir, name)?;
         // Where it really is, once: a link on the way to it that leads
         // elsewhere later does not take the recovery with it.
         let config_dir = std::fs::canonicalize(config_dir).map_err(|err| {
@@ -1200,12 +1201,12 @@ pub(in crate::engine) async fn stage_reader_image(
     store: &Store,
     keys: &Identity,
     private_key: &StaticSecret,
-    temp_dir: &Path,
+    temp_dir: &super::ownership::ReaderBase,
     version: i64,
     head: Head,
     format: i64,
 ) -> Result<ReaderImage> {
-    let (directory, scratch) = crate::engine::scratch::scratch(temp_dir)?;
+    let (directory, scratch) = temp_dir.scratch()?;
     let mut staging = ReaderStaging(Some(directory));
     staging
         .directory()?
@@ -1937,7 +1938,7 @@ mod tests {
     async fn fixture_of(count: usize) -> Result<Fixture> {
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(src.join("dir"))?;
         fs::write(src.join("a.txt"), b"the first file")?;
         let long: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
@@ -1999,7 +2000,7 @@ mod tests {
         /// A configuration directory of a host that has nothing of the backup.
         fn other_host(&self, name: &str) -> Result<PathBuf> {
             let cfg = self.tmp.path().join(name);
-            fs::create_dir_all(&cfg)?;
+            crate::engine::create::make_config_dir(&cfg)?;
             Ok(cfg)
         }
 
@@ -2736,7 +2737,7 @@ mod tests {
             &store,
             &keys.identity,
             &keys.private_key,
-            &fx.cfg,
+            &crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
             1,
             head,
             CATALOG_FORMAT,
@@ -3044,12 +3045,18 @@ mod tests {
     #[tokio::test]
     async fn a_recovery_stays_in_the_directory_it_began_in() -> Result<()> {
         let fx = fixture().await?;
-        let (first, second) = (fx.other_host("first")?, fx.other_host("second")?);
+        let (one, two) = (fx.other_host("first")?, fx.other_host("second")?);
+        let (first, second) = (one.join("cfg"), two.join("cfg"));
+        crate::engine::create::make_config_dir(&first)?;
+        crate::engine::create::make_config_dir(&second)?;
         let link = fx.tmp.path().join("config");
-        std::os::unix::fs::symlink(&first, &link)?;
-        let recovery = Recovery::begin(&link, "t")?;
+        std::os::unix::fs::symlink(&one, &link)?;
+        assert!(
+            matches!(Recovery::begin(&link, "t"), Err(e) if e.is::<super::super::ownership::Refused>())
+        );
+        let recovery = Recovery::begin(&link.join("cfg"), "t")?;
         fs::remove_file(&link)?;
-        std::os::unix::fs::symlink(&second, &link)?;
+        std::os::unix::fs::symlink(&two, &link)?;
         let phrase = Zeroizing::new(fx.phrase.clone());
         let recovered = recovery
             .recover(
@@ -3172,7 +3179,7 @@ mod tests {
             &store,
             &keys.identity,
             &keys.private_key,
-            &fx.cfg,
+            &crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
             1,
             head,
             crate::db::sqlite::CATALOG_FORMAT,
@@ -3211,13 +3218,14 @@ mod tests {
             started: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
         });
+        let base = crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?;
         let mut stage = Box::pin(READER_PIECE_PAUSE.scope(
             pause.clone(),
             stage_reader_image(
                 &store,
                 &keys.identity,
                 &keys.private_key,
-                &fx.cfg,
+                &base,
                 1,
                 head,
                 crate::db::sqlite::CATALOG_FORMAT,

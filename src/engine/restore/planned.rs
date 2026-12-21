@@ -264,7 +264,7 @@ impl Execution<'_, '_> {
                 &source.store,
                 keys,
                 &self.context.private_key,
-                self.context.temp_dir,
+                &self.context.temp_dir,
                 version,
                 head,
                 self.plan.format,

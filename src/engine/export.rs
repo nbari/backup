@@ -30,7 +30,7 @@ pub use unseal::{Unsealed, unseal};
 
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::scratch::{ScratchDirectory, close_work, scratch},
+    engine::scratch::{ScratchDirectory, close_work},
     utils::format::escaped_path,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -124,8 +124,9 @@ pub fn export(
         );
     }
     let catalog = SqliteCatalog::open_to_read(&db)?;
-    let output = Made::create(&request.file)?;
-    match write_export(&catalog, request, &output, give_key) {
+    let excluded = (!super::ownership::owns(&db)?).then_some(request.config_dir.as_path());
+    let output = Made::create_outside(&request.file, excluded)?;
+    match write_export(&catalog, request, &output, excluded, give_key) {
         Ok(exported) => Ok(exported),
         Err(err) => Err(output.discard(err)),
     }
@@ -135,18 +136,19 @@ fn write_export(
     catalog: &SqliteCatalog,
     request: &ExportRequest,
     output: &Made,
+    excluded: Option<&std::path::Path>,
     give_key: impl FnOnce(&ViewKey) -> Result<()>,
 ) -> Result<Exported> {
     let (key, key_file) = match &request.sealing {
         Sealing::Plain => (None, None),
         Sealing::FreshKey => (Some(ViewKey::random()), None),
         Sealing::KeyFile(path) => {
-            let (key, created) = ViewKey::from_file(path)?;
+            let (key, created) = ViewKey::from_file_outside(path, excluded)?;
             (Some(key), Some((path.clone(), created)))
         }
     };
-    let base = request.temp_dir.as_deref().unwrap_or(&request.config_dir);
-    let (mut directory, _) = scratch(base)?;
+    let base = super::ownership::reader_base(catalog.db_path(), request.temp_dir.as_deref())?;
+    let (mut directory, _) = base.scratch()?;
     let written = in_scratch(catalog, request, output, key.as_ref(), &mut directory);
     let scratch_left = close_work(&directory);
     let built = match (written, &scratch_left) {

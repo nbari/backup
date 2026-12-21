@@ -34,7 +34,7 @@ impl Backup {
         let root = TempRoot::new()?;
         let cfg = root.path().join("cfg");
         let src = root.path().join("src");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         let disks: Vec<PathBuf> = (0..disks)
             .map(|i| root.path().join(format!("disk-{i}")))

@@ -383,6 +383,7 @@ async fn prepare_run(
     wait: bool,
 ) -> Result<(crate::engine::lock::CatalogLock, Keys)> {
     if dry_run {
+        crate::engine::ownership::writer(&globals.home, name)?;
         // Refuse a catalog of another format before changing the writer lock.
         crate::db::sqlite::SqliteCatalog::open_to_read(&globals.home.join(format!("{name}.db")))?;
     }
@@ -555,7 +556,7 @@ mod tests {
     fn the_keys_come_from_the_cache_or_the_backups_own_phrase() -> Result<()> {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         let new = |name: &str| {
             create(CreateBackupRequest {
                 retention: Vec::new(),
@@ -691,7 +692,7 @@ mod tests {
     async fn allow_absent_fails_a_run_that_seals_nowhere() -> Result<()> {
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"first")?;
         create(CreateBackupRequest {
@@ -773,7 +774,7 @@ mod tests {
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
         let dest = tmp.path().join("dest");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"hello")?;
         create(CreateBackupRequest {
@@ -836,7 +837,7 @@ mod tests {
         let src = tmp.path().join("src");
         let dest = tmp.path().join("dest");
         let broken = tmp.path().join("broken");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"hello")?;
         create(CreateBackupRequest {
@@ -904,7 +905,7 @@ mod tests {
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
         let dests = [tmp.path().join("one"), tmp.path().join("two")];
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"first")?;
         create(CreateBackupRequest {
@@ -1311,7 +1312,7 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         create(CreateBackupRequest {
             retention: Vec::new(),

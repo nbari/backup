@@ -7998,7 +7998,7 @@ mod tests {
     #[test]
     fn a_catalog_of_format_45_is_refused_and_has_to_be_made_again() -> Result<()> {
         assert_eq!((OLDEST_FORMAT, CATALOG_FORMAT), (48, 48));
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let db_path = dir.path().join("t.db");
         create_metadata_schema(&db_path)?;
         Connection::open(&db_path)?.pragma_update(None, "user_version", 45)?;

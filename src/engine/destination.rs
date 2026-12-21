@@ -1063,7 +1063,7 @@ mod tests {
             let tmp = TempRoot::new()?;
             let cfg = tmp.path().join("cfg");
             let src = tmp.path().join("src");
-            fs::create_dir_all(&cfg)?;
+            crate::engine::create::make_config_dir(&cfg)?;
             fs::create_dir_all(&src)?;
             let dests = [tmp.path().join("one"), tmp.path().join("two")];
             let created = create(CreateBackupRequest {

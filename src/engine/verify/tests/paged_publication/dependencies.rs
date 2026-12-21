@@ -121,7 +121,7 @@ async fn restore_through(fx: &Fixture, generation: u64, latest: i64) -> Result<(
 
 async fn restore_from(fx: &Fixture, disk: &Path, generation: u64, latest: i64) -> Result<()> {
     let cfg = fx.tmp.path().join("recovered");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let phrase = zeroize::Zeroizing::new(fx.mnemonic.to_string());
     let recovered = Recovery::begin(&cfg, "t")?
         .recover(
@@ -288,7 +288,7 @@ async fn cancel_and_restart(loss: Loss, stop: bool) -> Result<()> {
             vec![1, 3]
         }
     );
-    assert_repaired(&fx, &old_pieces).await?;
+    Box::pin(assert_repaired(&fx, &old_pieces)).await?;
     Ok(())
 }
 

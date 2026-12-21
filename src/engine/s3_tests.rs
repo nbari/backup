@@ -33,7 +33,7 @@ async fn run_and_repair_leave_archival_delete_intents_alone() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir(&src)?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
@@ -181,7 +181,7 @@ async fn a_backup_is_kept_at_an_s3_destination_with_empty_heads_delimiter() -> R
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"hello world")?;
     let prefix = prefix();
@@ -364,7 +364,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"kept in a bucket")?;
     let prefix = prefix();
@@ -409,7 +409,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     std::fs::remove_dir_all(&cfg)?;
 
     let other = tmp.path().join("other");
-    std::fs::create_dir_all(&other)?;
+    crate::engine::create::make_config_dir(&other)?;
     let given = Zeroizing::new(phrase.clone());
     let deny_metadata = refuse_head_metadata(&prefix);
     let recovered = Recovery::begin(&other, "t")?
@@ -470,9 +470,9 @@ async fn a_recovery_at_s3_tells_another_phrase_from_a_missing_marker() -> Result
     use crate::engine::recover::Recovery;
     use zeroize::Zeroizing;
     let tmp = crate::engine::testing::TempRoot::new()?;
-    let cfg = tmp.path().join("cfg");
-    let src = tmp.path().join("src");
-    [&cfg, &src].iter().try_for_each(std::fs::create_dir_all)?;
+    let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
+    crate::engine::create::make_config_dir(&cfg)?;
+    std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"kept in a bucket")?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
@@ -504,7 +504,7 @@ async fn a_recovery_at_s3_tells_another_phrase_from_a_missing_marker() -> Result
     .await?;
 
     let other = tmp.path().join("other");
-    std::fs::create_dir_all(&other)?;
+    crate::engine::create::make_config_dir(&other)?;
     let recover = |phrase: String| {
         let other = other.clone();
         let target = target.clone();
@@ -584,7 +584,7 @@ async fn explicit_recovery_reads_its_head_at_each_check(
     use zeroize::Zeroizing;
 
     let explicit_dir = root.join("explicit");
-    std::fs::create_dir_all(&explicit_dir)?;
+    crate::engine::create::make_config_dir(&explicit_dir)?;
     let before = mock::shared().0.state().log.len();
     Recovery::begin(&explicit_dir, "t")?
         .recover(
@@ -658,9 +658,9 @@ async fn retired_head_during_recovery(explicit: bool) -> Result<()> {
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     let other = tmp.path().join("other");
-    for path in [&cfg, &src, &other] {
-        std::fs::create_dir_all(path)?;
-    }
+    crate::engine::create::make_config_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&other)?;
+    std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a"), b"head that is retired during assembly")?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
@@ -746,9 +746,9 @@ async fn final_head_check_failure(forbidden: bool) -> Result<()> {
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     let other = tmp.path().join("other");
-    for path in [&cfg, &src, &other] {
-        std::fs::create_dir_all(path)?;
-    }
+    crate::engine::create::make_config_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&other)?;
+    std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a"), b"catalog for a final empty listing")?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
@@ -841,9 +841,9 @@ async fn cancelling_recovery_removes_its_staged_catalog() -> Result<()> {
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     let other = tmp.path().join("other");
-    for path in [&cfg, &src, &other] {
-        std::fs::create_dir_all(path)?;
-    }
+    crate::engine::create::make_config_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&other)?;
+    std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a"), b"catalog for a cancelled recovery")?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
@@ -927,9 +927,9 @@ async fn a_failed_final_head_list_removes_recovery_staging() -> Result<()> {
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     let other = tmp.path().join("other");
-    for path in [&cfg, &src, &other] {
-        std::fs::create_dir_all(path)?;
-    }
+    crate::engine::create::make_config_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&other)?;
+    std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a"), b"catalog for the final check")?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
@@ -1002,9 +1002,9 @@ async fn a_refused_fourth_recovery_advance_removes_staging() -> Result<()> {
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     let other = tmp.path().join("other");
-    for path in [&cfg, &src, &other] {
-        std::fs::create_dir_all(path)?;
-    }
+    crate::engine::create::make_config_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&other)?;
+    std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a"), b"five authenticated heads")?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
@@ -1163,7 +1163,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
 
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(tmp.path().join("src"))?;
     std::fs::write(tmp.path().join("src/a.txt"), b"a")?;
     let (from, second) = (prefix(), prefix());
@@ -1229,7 +1229,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
     });
 
     let other = tmp.path().join("other");
-    std::fs::create_dir_all(&other)?;
+    crate::engine::create::make_config_dir(&other)?;
     let given = Zeroizing::new(phrase.clone());
     let Err(error) = Recovery::begin(&other, "t")?
         .recover(&target, None, move || Ok(given), CONFIRMED)
@@ -1267,7 +1267,7 @@ async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"first")?;
     let prefix = prefix();
@@ -1384,7 +1384,7 @@ fn a_new_that_fails_keeps_the_marker_at_a_bucket_and_reports_it() -> Result<()> 
             .then(|| mock::Answer::Reply(mock::Reply::error(403, "AccessDenied")))
     });
     let disk = tmp.path().join("disk");
-    std::fs::create_dir_all(tmp.path().join("cfg"))?;
+    crate::engine::create::make_config_dir(&tmp.path().join("cfg"))?;
     let created = created(CreateBackupRequest {
         retention: Vec::new(),
         name: "t".to_string(),
@@ -1736,7 +1736,7 @@ async fn stop_and_go_on(interruption: Interruption) -> Result<Resumed> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     // A pack is sealed by the chunk that takes it past 32 MiB, and a chunk
     // is at most 4 MiB: two packs hold less than 73 MiB whatever the cuts
@@ -1950,7 +1950,7 @@ async fn a_recipient_added_to_a_backup_in_a_bucket_recovers_it() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"kept in a bucket")?;
     let prefix = prefix();
@@ -2001,7 +2001,7 @@ async fn a_recipient_added_to_a_backup_in_a_bucket_recovers_it() -> Result<()> {
     std::fs::remove_dir_all(&cfg)?;
 
     let other = tmp.path().join("other");
-    std::fs::create_dir_all(&other)?;
+    crate::engine::create::make_config_dir(&other)?;
     let recovered = Recovery::begin(&other, "t")?
         .recover_recipient(
             &target,
@@ -2035,7 +2035,7 @@ async fn recover_and_restore(
     use zeroize::Zeroizing;
 
     let other = root.join("other");
-    std::fs::create_dir_all(&other)?;
+    crate::engine::create::make_config_dir(&other)?;
     let given = Zeroizing::new(phrase.to_owned());
     let recovered = Recovery::begin(&other, "t")?
         .recover(
@@ -2072,7 +2072,7 @@ async fn an_s3_destination_added_later_is_backfilled_from_the_disk() -> Result<(
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
     let disk = tmp.path().join("disk");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     // In the first pack, with the files that stay.
     std::fs::write(
@@ -2177,7 +2177,7 @@ async fn an_s3_destination_witnesses_a_recovery_from_a_disk() -> Result<()> {
         tmp.path().join("src"),
         tmp.path().join("disk"),
     );
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a"), b"witnessed")?;
     let prefix = prefix();
@@ -2212,7 +2212,7 @@ async fn an_s3_destination_witnesses_a_recovery_from_a_disk() -> Result<()> {
     run_once()?.await?;
     let recover = |host: &str, seen: Arc<Mutex<Option<Trusted>>>| -> Result<_> {
         let other = tmp.path().join(host);
-        std::fs::create_dir_all(&other)?;
+        crate::engine::create::make_config_dir(&other)?;
         let phrase = Zeroizing::new(phrase.clone());
         let from = disk.to_string_lossy().into_owned();
         Ok(async move {
@@ -2280,9 +2280,9 @@ async fn a_head_published_during_the_marker_read_after_the_answer_is_seen() -> R
         tmp.path().join("src"),
         tmp.path().join("out"),
     );
-    for path in [&cfg, &src, &out] {
-        std::fs::create_dir(path)?;
-    }
+    crate::engine::create::make_config_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&out)?;
+    std::fs::create_dir(&src)?;
     let prefix = prefix();
     let target = format!("s3://mock/bucket/{prefix}");
     let phrase = created(CreateBackupRequest {
@@ -2381,7 +2381,7 @@ async fn a_recovery_reads_the_source_marker_without_a_head_request() -> Result<(
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir(&src)?;
     std::fs::write(src.join("a"), b"one")?;
     let prefix = prefix();
@@ -2424,7 +2424,7 @@ async fn a_recovery_reads_the_source_marker_without_a_head_request() -> Result<(
     });
 
     let other = tmp.path().join("other");
-    std::fs::create_dir(&other)?;
+    crate::engine::create::make_config_dir(&other)?;
     let before = mock::shared().0.state().log.len();
     let recovered = Recovery::begin(&other, "t")?
         .recover(
@@ -2461,7 +2461,7 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"first")?;
     let prefix = prefix();
@@ -2636,7 +2636,7 @@ async fn an_explicit_retention_is_on_every_archival_object_and_its_change_is_owe
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"first")?;
     let prefix = prefix();
@@ -2719,7 +2719,7 @@ fn moving_a_retained_destination_checks_its_new_bucket_before_writing() -> Resul
     use crate::storage::{retention::Retention, s3::protection::RetentionMode};
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
-    std::fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let prefix = prefix();
     let from = format!("s3://retained/bucket/{prefix}");
     let to = format!("s3://mock/bucket/{prefix}");
@@ -2777,7 +2777,7 @@ fn a_retention_that_cannot_be_taken_is_refused_before_a_marker_is_made() -> Resu
     use crate::storage::{retention::Retention, s3::protection::RetentionMode};
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let (open, short, disk) = (prefix(), prefix(), tmp.path().join("disk"));
     let attempt = |target: String, retention: Retention, others: Vec<String>| {
         let mut destinations = others;
@@ -2931,7 +2931,7 @@ async fn recovered_retentions(
     use crate::engine::recover::Recovery;
     use zeroize::Zeroizing;
     let dir = root.join(format!("recovery-{n}"));
-    std::fs::create_dir_all(&dir)?;
+    crate::engine::create::make_config_dir(&dir)?;
     let phrase = Zeroizing::new(phrase.to_string());
     let recovered = Recovery::begin(&dir, "t")?
         .recover(
@@ -2962,7 +2962,7 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"first")?;
     let (pa, pb) = (prefix(), prefix());
@@ -3123,7 +3123,7 @@ async fn a_recovered_catalog_keeps_the_retention_of_every_row() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"kept with a retention")?;
     let prefix = prefix();
@@ -3168,7 +3168,7 @@ async fn a_recovered_catalog_keeps_the_retention_of_every_row() -> Result<()> {
     std::fs::remove_dir_all(&cfg)?;
 
     let other = tmp.path().join("other");
-    std::fs::create_dir_all(&other)?;
+    crate::engine::create::make_config_dir(&other)?;
     let given = Zeroizing::new(phrase);
     let recovered = Recovery::begin(&other, "t")?
         .recover(
@@ -3208,7 +3208,7 @@ async fn a_default_raised_at_the_bucket_refuses_that_destination_at_admission() 
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
-    std::fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     std::fs::create_dir_all(&src)?;
     std::fs::write(src.join("a.txt"), b"first")?;
     let (raised, kept) = (

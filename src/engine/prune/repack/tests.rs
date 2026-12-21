@@ -48,7 +48,7 @@ impl Backup {
         let cfg = root.path().join("cfg");
         let src = root.path().join("src");
         let dest = [root.path().join("a"), root.path().join("b")];
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         let backup = created(CreateBackupRequest {
             retention: Vec::new(),
@@ -399,7 +399,7 @@ async fn prune_barrier_publishes_twice_per_admitted_marker_and_stops() -> Result
     for witness in catalog.retained_closures(first.id)? {
         let generation = witness.publication.generation;
         let cfg = backup.root.path().join(format!("retained-{generation}"));
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         let recovered = Recovery::begin(&cfg, "t")?
             .recover(
                 &escaped_path(&backup.dest[0]),
@@ -464,7 +464,7 @@ async fn older_heads_are_removed_after_two_checked_witnesses() -> Result<()> {
             .root
             .path()
             .join(format!("after-cleanup-{generation}"));
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         let recovered = Recovery::begin(&cfg, "t")?
             .recover(
                 &escaped_path(&backup.dest[0]),
@@ -632,7 +632,7 @@ async fn sweep_keeps_pins_and_young_objects_and_resumes_old_intents() -> Result<
     for closure in retained {
         let generation = closure.publication.generation;
         let cfg = backup.root.path().join(format!("after-sweep-{generation}"));
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         let recovered = Recovery::begin(&cfg, "t")?
             .recover(
                 &escaped_path(&backup.dest[0]),
@@ -1307,7 +1307,7 @@ async fn prune_repack_whole_retirement_set_restores_every_kept_version_on_either
         let away = backup.root.path().join("away");
         fs::rename(offline, &away)?;
         let cfg = backup.root.path().join(format!("recovered-{drive}"));
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         Recovery::begin(&cfg, "t")?
             .recover(
                 &escaped_path(online),

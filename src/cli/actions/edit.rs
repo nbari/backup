@@ -204,7 +204,7 @@ mod tests {
         let root = TempRoot::new()?;
         let config = root.path().join("cfg");
         let source = root.path().join("new-source");
-        fs::create_dir(&config)?;
+        crate::engine::create::make_config_dir(&config)?;
         fs::create_dir(&source)?;
         created(CreateBackupRequest {
             retention: Vec::new(),

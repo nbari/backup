@@ -60,9 +60,11 @@ pub enum HeadState {
     /// destination on record, and its newest head was not compared.
     NotThisDestination(String),
     /// Not checked: there is no key cache to check its marker with (`None`),
-    /// or the one there cannot be used, and why. The same for every
+    /// or the one there failed validation, and why. The same for every
     /// destination, so it is told once.
     NoKeyCache(Option<String>),
+    /// The cache could not be read. That does not show it needs replacing.
+    UnreadableKeyCache { why: String, private: bool },
     /// What is there is not what the catalog knows of it: what was found
     /// (`summary`), and what to do about it (`advice`).
     Refused { summary: String, advice: String },
@@ -91,8 +93,7 @@ pub(super) async fn check(
     // The catalog key from the key cache, which is never asked for: none
     // when there is none, or why it could not be read.
     let key = wkey::load_keys(config_dir, name, &catalog.public_key()?)
-        .map(|keys| keys.map(|keys| keys.catalog_key))
-        .map_err(|err| format!("{err:#}"));
+        .map(|keys| keys.map(|keys| keys.catalog_key));
     report.heads = looked_at(catalog, stores, &key).await?;
     let unknown = report.heads.iter().filter_map(|head| match &head.state {
         HeadState::Unknown(why) => Some(why.clone()),
@@ -107,7 +108,7 @@ pub(super) async fn check(
 async fn looked_at(
     catalog: &SqliteCatalog,
     stores: &[Dest],
-    key: &Result<Option<CatalogKey>, String>,
+    key: &Result<Option<CatalogKey>>,
 ) -> Result<Vec<HeadReport>> {
     let mut reports = Vec::new();
     for dest in stores {
@@ -198,7 +199,7 @@ async fn look(
     dest: &Dest,
     ident: [u8; 16],
     floor: Option<(u64, [u8; 32])>,
-    key: &Result<Option<CatalogKey>, String>,
+    key: &Result<Option<CatalogKey>>,
 ) -> Result<HeadState> {
     let unread = |err: anyhow::Error| {
         HeadState::Unknown(format!(
@@ -209,7 +210,19 @@ async fn look(
     let key = match key {
         Ok(Some(key)) => key,
         Ok(None) => return Ok(HeadState::NoKeyCache(None)),
-        Err(why) => return Ok(HeadState::NoKeyCache(Some(why.clone()))),
+        Err(err) => {
+            let private = match err.downcast_ref::<wkey::CacheRefusal>() {
+                Some(wkey::CacheRefusal::Invalid(why)) => {
+                    return Ok(HeadState::NoKeyCache(Some(why.clone())));
+                }
+                Some(wkey::CacheRefusal::Private(_)) => true,
+                None => false,
+            };
+            return Ok(HeadState::UnreadableKeyCache {
+                why: format!("{err:#}"),
+                private,
+            });
+        }
     };
     // Held to one namespace, once its marker is the one on record, while the
     // heads are listed and read.

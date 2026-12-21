@@ -141,7 +141,7 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let disk = tmp.path().join("disk");
-        std::fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         let Action::New {
             name,
             config,

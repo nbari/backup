@@ -55,7 +55,7 @@ impl Fixture {
     pub(crate) async fn new() -> Result<Self> {
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(src.join("dir"))?;
         fs::write(src.join("a.txt"), b"the first file")?;
         let long: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
@@ -345,8 +345,8 @@ async fn each_recipient_restores_with_its_own_phrase_alone() -> Result<()> {
 
     let for_a = fx.tmp.path().join("host-a");
     let for_b = fx.tmp.path().join("host-b");
-    fs::create_dir_all(&for_a)?;
-    fs::create_dir_all(&for_b)?;
+    crate::engine::create::make_config_dir(&for_a)?;
+    crate::engine::create::make_config_dir(&for_b)?;
     recover_as(&for_a, fx.dest(0)?, None, &fx.phrase, &asked).await?;
     recover_as(
         &for_b,
@@ -391,7 +391,7 @@ async fn a_recipient_recovers_from_one_destination_alone() -> Result<()> {
     fs::remove_dir_all(&fx.cfg)?;
 
     let cfg = fx.tmp.path().join("host-b");
-    fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let recovered = recover_as(
         &cfg,
         fx.dest(1)?,
@@ -415,7 +415,7 @@ async fn a_recipient_recovery_refuses_what_is_not_the_backup() -> Result<()> {
     let added = fx.add(PHRASE_B, &fx.phrase)?;
     fx.run().await?;
     let cfg = fx.tmp.path().join("host-b");
-    fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let other = fx.tmp.path().join("nowhere");
     fs::create_dir_all(&other)?;
     let asked: Asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -909,7 +909,7 @@ async fn a_destination_away_gets_the_slot_when_it_is_back() -> Result<()> {
         &added.reference
     )?);
     let cfg = fx.tmp.path().join("host-b");
-    fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let asked: Asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     recover_as(&cfg, fx.dest(1)?, Some(&added.reference), PHRASE_B, &asked).await?;
     Ok(())
@@ -935,7 +935,7 @@ async fn a_slot_tampered_with_at_the_destination_is_refused() -> Result<()> {
         Ok(fs::write(&path, bytes)?)
     };
     let cfg = fx.tmp.path().join("host-b");
-    fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let asked: Asked = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let mut flipped = bytes.clone();
@@ -981,7 +981,7 @@ async fn the_founding_phrase_recovers_with_the_reference() -> Result<()> {
     })
     .to_string();
     let cfg = fx.tmp.path().join("host-a");
-    fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     refused(
         recover_as(&cfg, fx.dest(0)?, Some(&altered), &fx.phrase, &asked).await,
         "other keys than the reference commits to",

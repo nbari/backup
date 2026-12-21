@@ -403,7 +403,7 @@ mod tests {
     /// exported, and every exported column has its place in the export.
     /// A catalog that `new` makes, in a directory of its own.
     fn catalog() -> Result<(tempfile::TempDir, PathBuf)> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         created(CreateBackupRequest {
             retention: Vec::new(),
             name: "t".into(),

@@ -157,11 +157,12 @@ impl CatalogLock {
         let catalog = config_dir.join(format!("{name}.db"));
         let missing = || anyhow!("No backup named \"{name}\" found. Create a new backup first.");
 
-        if !catalog.exists() && !lock_path(config_dir, name).exists() {
+        let directory = super::ownership::writer(config_dir, name)?;
+        if !catalog.try_exists()? && !lock_path(config_dir, name).try_exists()? {
             return Err(missing());
         }
 
-        let lock = Self::try_acquire(config_dir, name)?;
+        let lock = Self::take(&directory, config_dir, name)?;
         // Nobody else is at work on the name now: it is a backup or it is not.
         if catalog.exists() {
             Ok(lock)
@@ -177,19 +178,43 @@ impl CatalogLock {
     /// Returns [`CatalogBusy`] if the lock is held, or an error if the lock file
     /// cannot be opened, locked or written.
     pub fn try_acquire(config_dir: &Path, name: &str) -> Result<Self> {
-        // Absolute from here on: the lock stands for this file wherever the
-        // process's working directory goes later.
-        let path = std::path::absolute(lock_path(config_dir, name))?;
-        let cannot_lock = || format!("Cannot lock {}", escaped_path(&path));
+        let config_dir = std::path::absolute(config_dir)?;
+        let directory = super::ownership::writer(&config_dir, name)?;
+        Self::take(&directory, &config_dir, name)
+    }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .with_context(cannot_lock)?;
+    fn take(directory: &rustix::fd::OwnedFd, config_dir: &Path, name: &str) -> Result<Self> {
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
+        use rustix::io::Errno;
+        use std::os::unix::fs::MetadataExt;
+
+        let path = lock_path(config_dir, name);
+        let cannot_lock = || format!("Cannot lock {}", escaped_path(&path));
+        let uid = rustix::process::geteuid().as_raw();
+        let entry = format!("{name}.lock");
+        let mut file = match openat(
+            directory,
+            &entry,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(file) => File::from(file),
+            Err(err) => {
+                if matches!(err, Errno::ACCESS | Errno::PERM)
+                    && let Ok(stat) = statat(directory, &entry, AtFlags::SYMLINK_NOFOLLOW)
+                {
+                    super::ownership::check_owner(&path, stat.st_uid, uid)?;
+                }
+                return Err(err).with_context(cannot_lock);
+            }
+        };
+        let metadata = file.metadata()?;
+        super::ownership::check_owner(&path, metadata.uid(), uid)?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "{}: the lock must be a regular file of your own with no other links",
+            cannot_lock()
+        );
 
         match file.try_lock() {
             Ok(()) => {}
@@ -312,7 +337,18 @@ fn open_reader_lock(db: &Path, path: &Path, exclusive: bool) -> Result<File> {
         }
         result => result,
     }
-    .with_context(|| format!("Cannot open reader lock {}", escaped_path(path)))?;
+    .map_err(|err| {
+        if err.kind() == ErrorKind::PermissionDenied
+            && let Ok(lock) = rustix::fs::lstat(path)
+            && rustix::fs::FileType::from_raw_mode(lock.st_mode)
+                == rustix::fs::FileType::RegularFile
+            && let Ok(catalog) = rustix::fs::stat(db)
+        {
+            let advice = crate::utils::stat::owner_advice(path, lock.st_uid, Some(catalog.st_uid));
+            return anyhow!("Cannot open reader lock: {err}. {advice}");
+        }
+        anyhow::Error::from(err).context(format!("Cannot open reader lock {}", escaped_path(path)))
+    })?;
     anyhow::ensure!(
         file.metadata()?.is_file(),
         "Reader lock {} is not a file",
@@ -321,18 +357,34 @@ fn open_reader_lock(db: &Path, path: &Path, exclusive: bool) -> Result<File> {
     Ok(file)
 }
 
+pub(super) const READER_STAGE: &str = ".backup-reader-";
+
 fn create_reader_lock(path: &Path, catalog: &rustix::fs::Stat) -> std::io::Result<()> {
-    use rustix::fs::{Mode, OFlags, fchmod, open};
-    let mode = Mode::from_raw_mode(catalog.st_mode);
-    let file = open(
-        path,
-        OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        mode,
-    )?;
-    crate::utils::stat::give_to_catalog_owner(&file, catalog)?;
-    // The catalog's mode applies even under a more restrictive umask.
-    fchmod(&file, mode)?;
+    let staged = stage_reader_lock(path, catalog)?;
+    staged.persist_noclobber(path).map_err(|err| err.error)?;
     Ok(())
+}
+
+fn stage_reader_lock(
+    path: &Path,
+    catalog: &rustix::fs::Stat,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    use rustix::fs::{Mode, fchmod};
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file = tempfile::Builder::new()
+        .prefix(READER_STAGE)
+        .tempfile_in(parent)?;
+    if !rustix::process::geteuid().is_root()
+        && rustix::process::geteuid().as_raw() != catalog.st_uid
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "The catalog owner must create the reader lock first",
+        ));
+    }
+    crate::utils::stat::give_to_catalog_owner(file.as_file(), catalog)?;
+    fchmod(file.as_file(), Mode::from_raw_mode(catalog.st_mode))?;
+    Ok(file)
 }
 
 /// The process id written in the lock file, if it holds one.
@@ -364,6 +416,37 @@ mod tests {
     /// Set for the child process that [`holder_process`] turns into a lock holder.
     const HOLDER_ENV: &str = "BACKUP_TEST_LOCK_DIR";
 
+    #[test]
+    fn a_reader_publishes_only_a_prepared_lock_and_never_replaces_a_winner() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("t.db");
+        let path = db.with_extension("read");
+        std::fs::write(&db, "")?;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o640))?;
+        if rustix::process::geteuid().is_root() {
+            rustix::fs::chown(&db, Some(rustix::fs::Uid::from_raw(65534)), None)?;
+        }
+        let catalog = rustix::fs::stat(&db)?;
+        let first = stage_reader_lock(&path, &catalog)?;
+        let ready = first.as_file().metadata()?;
+        assert_eq!(
+            (path.try_exists()?, ready.uid(), ready.mode() & 0o777),
+            (false, catalog.st_uid, 0o640)
+        );
+        let winner = reader_lock(&db, false)?;
+        let lost = create_reader_lock(&path, &catalog);
+        assert_eq!(
+            lost.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            reader_lock(&db, false)?.metadata()?.ino(),
+            winner.metadata()?.ino()
+        );
+        Ok(())
+    }
+
     /// The file the holder process creates once it holds the lock.
     const HOLDER_READY: &str = "holder-ready";
 
@@ -376,14 +459,14 @@ mod tests {
 
     /// A config directory with something at `t.db`, so "t" counts as a backup.
     fn config_dir() -> Result<tempfile::TempDir> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         std::fs::write(dir.path().join("t.db"), "")?;
         Ok(dir)
     }
 
     #[test]
     fn a_second_holder_is_refused_until_the_first_lets_go() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
 
         let first = CatalogLock::try_acquire(dir.path(), "t")?;
         let refused = busy(CatalogLock::try_acquire(dir.path(), "t"))?;
@@ -403,7 +486,7 @@ mod tests {
 
     #[test]
     fn backups_are_locked_independently() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
 
         let one = CatalogLock::try_acquire(dir.path(), "one")?;
         let two = CatalogLock::try_acquire(dir.path(), "two")?;
@@ -417,7 +500,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_backup_that_does_not_exist_is_not_locked() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
+
+        let missing = dir.path().join("missing");
+        let err = CatalogLock::try_acquire_existing(&missing, "demo")
+            .err()
+            .context("locked")?;
+        assert_eq!(
+            err.to_string(),
+            "No backup named \"demo\" found. Create a new backup first."
+        );
+        assert!(!missing.try_exists()?);
 
         let Err(err) = CatalogLock::acquire(dir.path(), "t", true, |_| {}).await else {
             return Err(anyhow!("locked a backup that does not exist"));
@@ -432,7 +525,7 @@ mod tests {
     /// becomes a backup, it is missing once the lock is free.
     #[tokio::test]
     async fn a_backup_that_is_being_created_is_busy() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let creator = CatalogLock::try_acquire(dir.path(), "t")?;
 
         busy(CatalogLock::acquire(dir.path(), "t", false, |_| {}).await)?;
@@ -463,7 +556,7 @@ mod tests {
     /// another one after the working directory has changed.
     #[test]
     fn a_lock_covers_the_directory_it_was_taken_in() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let absolute = std::path::absolute(dir.path())?;
 
         let lock = CatalogLock::try_acquire(&absolute, "t")?;
@@ -589,7 +682,7 @@ mod tests {
 
     #[test]
     fn the_lock_is_released_when_the_holder_dies() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
 
         let mut child = KillOnDrop(
             Command::new(std::env::current_exe()?)

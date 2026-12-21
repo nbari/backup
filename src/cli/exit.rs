@@ -47,7 +47,7 @@ mod tests {
 
     #[test]
     fn a_held_lock_has_its_own_status() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let _held = CatalogLock::try_acquire(dir.path(), "t")?;
 
         let Err(busy) = CatalogLock::try_acquire(dir.path(), "t") else {

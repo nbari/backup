@@ -56,6 +56,8 @@ const TMP_DIR: &str = ".tmp";
 #[derive(Clone)]
 pub struct LocalStore {
     root: PathBuf,
+    /// For permission diagnostics only. Recovery may have no local catalog.
+    catalog_owner: Option<u32>,
     /// The destination's directory, which has to be there: the store makes
     /// what is below it and nothing above.
     base: Option<PathBuf>,
@@ -150,6 +152,7 @@ impl LocalStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            catalog_owner: None,
             base: None,
             hold: None,
             names: Arc::default(),
@@ -165,12 +168,18 @@ impl LocalStore {
         let base = destination.into();
         Self {
             root: base.join(namespace.as_str()),
+            catalog_owner: None,
             base: Some(base),
             hold: None,
             names: Arc::default(),
             pinned: None,
             mounted: crate::utils::stat::mounted_on,
         }
+    }
+
+    pub(crate) fn for_owner(mut self, uid: u32) -> Self {
+        self.catalog_owner = Some(uid);
+        self
     }
 
     /// This store, told by `mounted` whether something is mounted on the
@@ -215,8 +224,10 @@ impl LocalStore {
     /// Returns an error if either directory is not there (a disk that is not
     /// mounted) or cannot be opened.
     pub fn pinned(&self) -> Result<Self> {
-        let (base, path) = self.open_base()?;
-        let root = self.open_namespace_in(&base, path)?;
+        let (base, path) = self.open_base().map_err(|err| self.diagnose(err))?;
+        let root = self
+            .open_namespace_in(&base, path)
+            .map_err(|err| self.diagnose(err))?;
         let mut store = self.clone();
         store.pinned = Some(Arc::new(Pinned { base, root }));
         Ok(store)
@@ -325,7 +336,7 @@ impl LocalStore {
             return match open_directory_at(rustix::fs::CWD, &self.root) {
                 Ok(root) => Ok(Some(root)),
                 Err(Errno::NOENT) => Ok(None),
-                Err(err) => Err(anyhow!("cannot open {}: {err}", self.root.display())),
+                Err(err) => Err(directory_error("open", &self.root, err)),
             };
         }
         self.open_namespace().map(Some)
@@ -365,7 +376,7 @@ impl LocalStore {
             directory = match open_directory_below(&directory, component.as_str()) {
                 Ok(next) => next,
                 Err(err) if not_a_directory(err) => return Ok(None),
-                Err(err) => return Err(anyhow!("cannot open {}: {err}", path.display())),
+                Err(err) => return Err(directory_error("open", &path, err)),
             };
         }
         Ok(Some(directory))
@@ -396,23 +407,30 @@ impl LocalStore {
         open_object_at(&directory, &name, &path)
     }
 
-    /// This store without its share of the guard: what a thread is given to
-    /// work with, while the share it holds is the one it is given apart.
-    fn unheld(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            base: self.base.clone(),
-            hold: None,
-            names: self.names.clone(),
-            pinned: self.pinned.clone(),
-            mounted: self.mounted,
+    fn diagnose(&self, err: anyhow::Error) -> anyhow::Error {
+        match err.downcast::<Denied>() {
+            Ok(denied) => denied.access_error(&self.root, self.catalog_owner),
+            Err(other) => other,
         }
+    }
+
+    /// A write takes its own share of the guard into the closure. Resolve
+    /// denials here, where we know which backup the operation was for.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = Self {
+            hold: None,
+            ..self.clone()
+        };
+        tokio::task::spawn_blocking(move || work(&store).map_err(|err| store.diagnose(err))).await?
     }
 
     /// [`LocalStore::open_object`], on a thread of its own.
     async fn open_object_async(&self, key: &ObjectKey) -> Result<fs::File> {
-        let (store, key) = (self.unheld(), key.clone());
-        let file = tokio::task::spawn_blocking(move || store.open_object(&key)).await??;
+        let key = key.clone();
+        let file = self.blocking(move |store| store.open_object(&key)).await?;
         Ok(fs::File::from_std(file))
     }
 
@@ -468,11 +486,11 @@ impl LocalStore {
             if durability == Durability::Strict {
                 let parent = parent_of(&self.root);
                 let parent_fd = open_directory_at(rustix::fs::CWD, parent)
-                    .map_err(|err| anyhow!("cannot open {}: {err}", parent.display()))?;
+                    .map_err(|err| directory_error("open", parent, err))?;
                 sync_directory_fd(&parent_fd, parent, durability)?;
             }
             return open_directory_at(rustix::fs::CWD, &self.root)
-                .map_err(|err| anyhow!("cannot open {}: {err}", self.root.display()));
+                .map_err(|err| directory_error("open", &self.root, err));
         }
         let (base_fd, base, root) = if let Some(pinned) = &self.pinned {
             let base = self
@@ -547,7 +565,7 @@ impl LocalStore {
                 base.display(),
                 namespace()
             ),
-            err => anyhow!("cannot open {}: {err}", self.root.display()),
+            err => directory_error("open", &self.root, err),
         })
     }
 
@@ -566,7 +584,7 @@ impl LocalStore {
         durability: Durability,
     ) -> Result<OwnedFd> {
         let mut directory = open_directory_below(root, ".")
-            .map_err(|err| anyhow!("cannot open {}: {err}", self.root.display()))?;
+            .map_err(|err| directory_error("open", &self.root, err))?;
         let mut path = self.root.clone();
         for component in components {
             directory = self.child(&directory, &path, component.as_ref(), durability)?;
@@ -587,10 +605,10 @@ impl LocalStore {
         let path = parent_path.join(name);
         match mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
             Ok(()) | Err(Errno::EXIST) => {}
-            Err(err) => return Err(anyhow!("cannot make {}: {err}", path.display())),
+            Err(err) => return Err(entry_error("make", &path, err)),
         }
         let directory = open_directory_below(parent, name)
-            .map_err(|err| anyhow!("cannot open {}: {err}", path.display()))?;
+            .map_err(|err| directory_error("open", &path, err))?;
         // Every time: a name that was synced once may have been moved away
         // and back since, or be another directory's now.
         sync_directory_fd(parent, parent_path, durability)?;
@@ -626,6 +644,80 @@ fn open_directory_at<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
     )
 }
 
+#[derive(Debug)]
+struct Denied {
+    action: &'static str,
+    err: Errno,
+    target: PathBuf,
+    inspect: Option<PathBuf>,
+}
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot {}: {}. Check access:\n{}",
+            self.action,
+            self.err,
+            escaped_path(&self.target)
+        )
+    }
+}
+
+impl std::error::Error for Denied {}
+
+fn directory_error(action: &'static str, path: &Path, err: Errno) -> anyhow::Error {
+    operation_error(action, path, Some(path), err)
+}
+
+fn entry_error(action: &'static str, path: &Path, err: Errno) -> anyhow::Error {
+    operation_error(action, path, Some(parent_of(path)), err)
+}
+
+fn operation_error(
+    action: &'static str,
+    target: &Path,
+    inspect: Option<&Path>,
+    err: Errno,
+) -> anyhow::Error {
+    if matches!(err, Errno::ACCESS | Errno::PERM) {
+        return Denied {
+            action,
+            err,
+            target: target.to_owned(),
+            inspect: inspect.map(without_trailing_slash),
+        }
+        .into();
+    }
+    anyhow!("cannot {action} {}: {err}", escaped_path(target))
+}
+
+impl Denied {
+    /// Only the namespace and its contents are the backup's. The disk
+    /// and the directories leading to it may be shared.
+    fn access_error(self, namespace: &Path, catalog: Option<u32>) -> anyhow::Error {
+        let Some(path) = &self.inspect else {
+            return self.into();
+        };
+        for candidate in path.ancestors().take_while(|p| p.starts_with(namespace)) {
+            match rustix::fs::lstat(candidate) {
+                Ok(stat)
+                    if matches!(
+                        FileType::from_raw_mode(stat.st_mode),
+                        FileType::Directory | FileType::RegularFile
+                    ) =>
+                {
+                    let advice = crate::utils::stat::owner_advice(candidate, stat.st_uid, catalog);
+                    return anyhow!("cannot {}: {}. {advice}", self.action, self.err);
+                }
+                Err(Errno::ACCESS | Errno::PERM) => {}
+                _ => break,
+            }
+        }
+        self.into()
+    }
+}
+
 /// Why the destination's directory `base` could not be opened (`err`). It
 /// is absent ([`NotMounted::Missing`]) only when nothing is at its path,
 /// looked at without following a link at its end (also when the path ends
@@ -650,7 +742,7 @@ fn base_refused(base: &Path, err: Errno) -> anyhow::Error {
             }
         }
         Errno::NOTDIR => refused("it, or something on the way to it, is not a directory"),
-        err => refused(&err.to_string()),
+        err => operation_error("open the destination", base, None, err),
     }
 }
 
@@ -718,14 +810,13 @@ fn sync_directory_fd(directory: &OwnedFd, path: &Path, durability: Durability) -
 
 impl LocalStore {
     async fn list_sharded(&self, dir: &'static str) -> Result<Vec<BlobDigest>> {
-        let store = self.unheld();
-        tokio::task::spawn_blocking(move || {
+        self.blocking(move |store| {
             let Some(root) = store.open_root_to_read()? else {
                 return Ok(Vec::new());
             };
             sharded_under(&root, &store.root, dir)
         })
-        .await?
+        .await
     }
 }
 
@@ -747,15 +838,15 @@ impl BlobStore for LocalStore {
         }
         let (components, name) = Self::components(key);
         let directory = self.path_for_components(&components);
-        let (store, blob, hold) = (self.unheld(), blob.clone(), self.hold.clone());
+        let (blob, hold) = (blob.clone(), self.hold.clone());
 
-        tokio::task::spawn_blocking(move || {
+        self.blocking(move |store| {
             let _hold = hold;
             let root = store.open_root_to_write(Durability::Lenient)?;
             let fd = store.make_directory(&root, &components, Durability::Lenient)?;
             write_then_rename(&fd, &directory, &name, &blob)
         })
-        .await?
+        .await
     }
 
     /// A pack is synced like one that [`BlobStore::put_spooled`] writes
@@ -774,15 +865,14 @@ impl BlobStore for LocalStore {
         super::check_encoding(key, blob)?;
         let (components, name) = Self::components(key);
         let directory = self.path_for_components(&components);
-        let (store, blob, key, hold) =
-            (self.unheld(), blob.clone(), key.clone(), self.hold.clone());
+        let (blob, key, hold) = (blob.clone(), key.clone(), self.hold.clone());
         let durability = if matches!(key, ObjectKey::Pack(..)) {
             Durability::Lenient
         } else {
             Durability::Strict
         };
 
-        tokio::task::spawn_blocking(move || {
+        self.blocking(move |store| {
             let _hold = hold;
             let root = store.open_root_to_write(durability)?;
             let fd = store.make_directory(&root, &components, durability)?;
@@ -792,7 +882,13 @@ impl BlobStore for LocalStore {
                 store
                     .make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)
                     .and_then(|tmp| {
-                        create_by_link(&tmp, &fd, (&directory, &name), &blob, durability)
+                        create_by_link(
+                            (&tmp, &store.root.join(TMP_DIR)),
+                            &fd,
+                            (&directory, &name),
+                            &blob,
+                            durability,
+                        )
                     })
             }
             .and_then(|fingerprint| {
@@ -807,7 +903,7 @@ impl BlobStore for LocalStore {
                 Err(err) => err,
             })
         })
-        .await?
+        .await
     }
 
     /// A read can come from the cache of a file that a crash before its
@@ -817,28 +913,27 @@ impl BlobStore for LocalStore {
     }
 
     async fn highest(&self) -> Result<Option<Generation>> {
-        let store = self.unheld();
-        tokio::task::spawn_blocking(move || {
+        self.blocking(move |store| {
             let Some(root) = store.open_root_to_read()? else {
                 return Ok(None);
             };
             highest_in(&root, &store.root, HEADS_DIR)
         })
-        .await?
+        .await
     }
 
     /// The staging place is `.tmp` in the root: only the temporary files of
     /// [`temporary_file`] are removed there, and only regular files.
     async fn sweep_exclusive(&self, idle: std::time::Duration) -> Result<usize> {
-        let (store, hold) = (self.unheld(), self.hold.clone());
-        tokio::task::spawn_blocking(move || {
+        let hold = self.hold.clone();
+        self.blocking(move |store| {
             let _hold = hold;
             let Some(root) = store.open_root_to_read()? else {
                 return Ok(0);
             };
             sweep_in(&root, &store.root.join(TMP_DIR), idle)
         })
-        .await?
+        .await
     }
 
     /// Only a regular file is an object: a directory, a pipe or a device that is
@@ -1019,15 +1114,16 @@ impl BlobStore for LocalStore {
                     }
                 })
         })
-        .await??;
+        .await?
+        .map_err(|err| self.diagnose(err))?;
         Ok((sink, None))
     }
 
     /// Only a regular file is an object, and there is none below something that
     /// is not a directory.
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>> {
-        let (store, key) = (self.unheld(), key.clone());
-        tokio::task::spawn_blocking(move || {
+        let key = key.clone();
+        self.blocking(move |store| {
             let path = store.object_path(&key);
             let Some((directory, name)) = store.find_object_directory(&key)? else {
                 return Ok(None);
@@ -1039,10 +1135,10 @@ impl BlobStore for LocalStore {
                     }))
                 }
                 Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
-                Err(err) => Err(anyhow!("cannot look at {}: {err}", path.display())),
+                Err(err) => Err(entry_error("look at", &path, err)),
             }
         })
-        .await?
+        .await
     }
 
     async fn list_packs(&self) -> Result<Vec<(PackHash, ObjectMeta)>> {
@@ -1063,22 +1159,20 @@ impl BlobStore for LocalStore {
         family: ObjectFamily,
         mut visit: impl FnMut(InventoryEntry) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let store = self.unheld();
-        tokio::task::spawn_blocking(move || {
+        self.blocking(move |store| {
             let Some(root) = store.open_root_to_read()? else {
                 return Ok(());
             };
             inventory_under(&root, &store.root, family, &mut visit)
         })
-        .await?
+        .await
     }
 
     async fn head_names(
         &self,
         mut visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let store = self.unheld();
-        tokio::task::spawn_blocking(move || {
+        self.blocking(move |store| {
             let Some(root) = store.open_root_to_read()? else {
                 return Ok(());
             };
@@ -1089,9 +1183,9 @@ impl BlobStore for LocalStore {
                 // A link or a file in the place of the directory: what is
                 // behind it is not looked at, and it is no head of a backup.
                 Err(err) if not_a_directory(err) => return visit(None),
-                Err(err) => return Err(anyhow!("cannot open {}: {err}", escaped_path(&path))),
+                Err(err) => return Err(directory_error("open", &path, err)),
             };
-            let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(&path));
+            let unreadable = |err| directory_error("list", &path, err);
             for entry in rustix::fs::Dir::read_from(&heads).map_err(unreadable)? {
                 let entry = entry.map_err(unreadable)?;
                 let name = entry.file_name();
@@ -1113,20 +1207,20 @@ impl BlobStore for LocalStore {
             }
             Ok(())
         })
-        .await?
+        .await
     }
 
     async fn delete_batch(&self, keys: &[ObjectKey]) -> Result<()> {
         for batch in keys.chunks(1000) {
-            let (store, keys, hold) = (self.unheld(), batch.to_vec(), self.hold.clone());
-            tokio::task::spawn_blocking(move || {
+            let (keys, hold) = (batch.to_vec(), self.hold.clone());
+            self.blocking(move |store| {
                 let _hold = hold;
                 for key in &keys {
                     store.unlink_object(key)?;
                 }
                 Ok::<_, anyhow::Error>(())
             })
-            .await??;
+            .await?;
         }
         Ok(())
     }
@@ -1141,15 +1235,20 @@ impl BlobStore for LocalStore {
     }
 
     async fn delete_batch_reasons(&self, keys: &[ObjectKey]) -> Result<Vec<Option<String>>> {
-        let (store, keys, hold) = (self.unheld(), keys.to_vec(), self.hold.clone());
-        tokio::task::spawn_blocking(move || {
+        let (keys, hold) = (keys.to_vec(), self.hold.clone());
+        self.blocking(move |store| {
             let _hold = hold;
-            keys.iter()
-                .map(|key| store.unlink_object(key).err().map(|err| format!("{err:#}")))
-                .collect()
+            Ok(keys
+                .iter()
+                .map(|key| {
+                    store
+                        .unlink_object(key)
+                        .err()
+                        .map(|err| format!("{:#}", store.diagnose(err)))
+                })
+                .collect())
         })
         .await
-        .map_err(Into::into)
     }
 
     /// Whatever has the name of the object is removed, so that nothing is there
@@ -1157,8 +1256,8 @@ impl BlobStore for LocalStore {
     /// left where it is, and is an error: it is in the way of the object, and
     /// what is in it is not this store's to remove.
     async fn delete(&self, key: &ObjectKey) -> Result<()> {
-        let (store, key, hold) = (self.unheld(), key.clone(), self.hold.clone());
-        tokio::task::spawn_blocking(move || {
+        let (key, hold) = (key.clone(), self.hold.clone());
+        self.blocking(move |store| {
             let _hold = hold;
             let path = store.object_path(&key);
             let Some((directory, name)) = store.find_object_directory(&key)? else {
@@ -1166,15 +1265,22 @@ impl BlobStore for LocalStore {
             };
             match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => Ok(()),
-                Err(err) => Err(anyhow!("cannot remove {}: {err}", path.display())),
+                Err(err) => Err(entry_error("remove", &path, err)),
             }
         })
-        .await?
+        .await
     }
 }
 
 impl LocalStore {
+    // These synchronous operations don't pass through `blocking`, which
+    // normally resolves a denial against the store's namespace and owner.
     pub(crate) fn canary_directories(&self, hash: &[u8; 32]) -> Result<u8> {
+        self.missing_canary_directories(hash)
+            .map_err(|err| self.diagnose(err))
+    }
+
+    fn missing_canary_directories(&self, hash: &[u8; 32]) -> Result<u8> {
         let root = self
             .open_root_to_read()?
             .context("missing canary destination root")?;
@@ -1189,7 +1295,7 @@ impl LocalStore {
                 }
             }
             Err(Errno::NOENT) => missing |= CANARY_PACKS | CANARY_SHARD,
-            Err(err) => bail!("cannot open {}: {err}", escaped_path(&packs)),
+            Err(err) => return Err(directory_error("open", &packs, err)),
         }
         if !exists_at(&root, TMP_DIR, &self.root.join(TMP_DIR))? {
             missing |= CANARY_TMP;
@@ -1198,6 +1304,11 @@ impl LocalStore {
     }
 
     pub(crate) fn clean_canary_directories(&self, hash: &[u8; 32], created: u8) -> Result<()> {
+        self.remove_canary_directories(hash, created)
+            .map_err(|err| self.diagnose(err))
+    }
+
+    fn remove_canary_directories(&self, hash: &[u8; 32], created: u8) -> Result<()> {
         let root = self
             .open_root_to_read()?
             .context("missing canary destination root")?;
@@ -1206,7 +1317,7 @@ impl LocalStore {
             match open_directory_below(&root, PACK_DIR) {
                 Ok(parent) => remove_empty_directory(&parent, shard(&hex::encode(hash)), &packs)?,
                 Err(Errno::NOENT) => {}
-                Err(err) => bail!("cannot open {}: {err}", escaped_path(&packs)),
+                Err(err) => return Err(directory_error("open", &packs, err)),
             }
         }
         if created & CANARY_PACKS != 0 {
@@ -1250,7 +1361,7 @@ impl LocalStore {
                     );
                     return Ok(());
                 }
-                Err(err) => bail!("cannot open {}: {err}", escaped_path(&path.join(component))),
+                Err(err) => return Err(directory_error("open", &path.join(component), err)),
             }
         }
         after_open()?;
@@ -1260,12 +1371,12 @@ impl LocalStore {
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
                 match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
                     Ok(()) | Err(Errno::NOENT) => {}
-                    Err(err) => bail!("cannot remove {}: {err}", escaped_path(&object)),
+                    Err(err) => return Err(entry_error("remove", &object, err)),
                 }
             }
             Err(Errno::NOENT) => {}
             Ok(_) => bail!("{} is not a regular object", escaped_path(&object)),
-            Err(err) => bail!("cannot look at {}: {err}", escaped_path(&object)),
+            Err(err) => return Err(entry_error("look at", &object, err)),
         }
         sync_directory_fd(&directory, &path, Durability::Strict)?;
         let root = self
@@ -1302,7 +1413,7 @@ fn remove_empty_directory(parent: &OwnedFd, name: &str, path: &Path) -> Result<(
             sync_directory_fd(parent, path, Durability::Strict).map(|_| ())
         }
         Err(Errno::NOTEMPTY | Errno::EXIST) => Ok(()),
-        Err(err) => bail!("cannot remove {}: {err}", escaped_path(&path.join(name))),
+        Err(err) => Err(entry_error("remove", &path.join(name), err)),
     }
 }
 
@@ -1318,7 +1429,7 @@ fn inventory_under(
         return Ok(());
     };
     if matches!(family, ObjectFamily::Heads) {
-        let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(&path));
+        let unreadable = |err| directory_error("list", &path, err);
         for entry in rustix::fs::Dir::read_from(&objects).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
             if let Ok(name) = entry.file_name().to_str() {
@@ -1376,7 +1487,7 @@ fn inventory_entry(
     let stat = match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => stat,
         Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => return Ok(()),
-        Err(err) => bail!("cannot look at {}: {err}", escaped_path(&path.join(name))),
+        Err(err) => return Err(entry_error("look at", &path.join(name), err)),
     };
     let size = u64::try_from(stat.st_size)?;
     if let Some(key) = family.key(name, size) {
@@ -1485,7 +1596,7 @@ fn open_object_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<std::f
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|err| anyhow!("cannot open {}: {err}", escaped_path(path)))?;
+    .map_err(|err| operation_error("open", path, Some(path), err))?;
     Ok(std::fs::File::from(fd))
 }
 
@@ -1525,14 +1636,14 @@ impl std::error::Error for Taken {}
 /// in `tmp_directory`; see [`BlobStore::create_spooled`]. An object that took
 /// the name meanwhile is confirmed (see [`confirm`]).
 fn create_by_link(
-    tmp_directory: &OwnedFd,
+    (tmp_directory, tmp_path): (&OwnedFd, &Path),
     directory: &OwnedFd,
     (path, name): (&Path, &str),
     blob: &Spooled,
     durability: Durability,
 ) -> Result<Fingerprint> {
     let object = path.join(name);
-    let (tmp, mut file) = temporary_file(tmp_directory, path, name)?;
+    let (tmp, mut file) = temporary_file(tmp_directory, tmp_path, name)?;
     let written = blob.write_to(&mut file).and_then(|()| sync_object(&file));
     if let Err(err) = written {
         let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
@@ -1561,7 +1672,7 @@ fn create_by_link(
             Ok(fingerprint(&rustix::fs::fstat(&file)?))
         }
         Err(Errno::EXIST) => confirm(directory, path, name, blob, durability),
-        Err(err) => Err(anyhow!("cannot create {}: {err}", object.display())),
+        Err(err) => Err(entry_error("create", &object, err)),
     }
 }
 
@@ -1612,7 +1723,7 @@ fn exists_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool> {
     match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
         Err(Errno::NOENT) => Ok(false),
-        Err(err) => Err(anyhow!("cannot look at {}: {err}", escaped_path(path))),
+        Err(err) => Err(entry_error("look at", path, err)),
     }
 }
 
@@ -1620,7 +1731,7 @@ fn exists_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool> {
 /// not a link; an error where nothing has it.
 fn regular_file_at(directory: &OwnedFd, name: &str, path: &Path) -> Result<bool> {
     let stat = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|err| anyhow!("cannot look at {}: {err}", path.display()))?;
+        .map_err(|err| entry_error("look at", path, err))?;
     Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
 }
 
@@ -1666,7 +1777,7 @@ fn still_named(
     match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(named) if fingerprint(&named) == expected => Ok(()),
         Ok(_) | Err(Errno::NOENT) => Err(replaced()),
-        Err(err) => Err(anyhow!("cannot look at {}: {err}", escaped_path(path))),
+        Err(err) => Err(entry_error("look at", path, err)),
     }
 }
 
@@ -1692,7 +1803,7 @@ fn confirm(
     ) {
         Ok(fd) => fd,
         Err(_) if !regular_file_at(directory, name, &object)? => return Err(Taken.into()),
-        Err(err) => return Err(anyhow!("cannot read {}: {err}", object.display())),
+        Err(err) => return Err(operation_error("read", &object, Some(&object), err)),
     };
     // What it is, and how long, are told by the one look that the
     // comparison is checked against: nothing changes between them.
@@ -1761,17 +1872,17 @@ fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Gen
     let directory = match open_directory_below(root, name) {
         Ok(directory) => directory,
         Err(Errno::NOENT) => return Ok(None),
-        Err(err) => return Err(anyhow!("cannot list {}: {err}", path.display())),
+        Err(err) => return Err(directory_error("list", &path, err)),
     };
 
     // One entry at a time: only the highest is kept, however many there are.
     // The type of each comes with the listing; only a file system that does
     // not give it has each entry looked at.
     let listing = rustix::fs::Dir::read_from(&directory)
-        .map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+        .map_err(|err| directory_error("list", &path, err))?;
     let mut highest = None;
     for entry in listing {
-        let entry = entry.map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+        let entry = entry.map_err(|err| directory_error("list", &path, err))?;
         let listed = entry.file_type();
         let entry = entry.file_name().to_bytes();
         if entry == b"." || entry == b".." {
@@ -1785,7 +1896,7 @@ fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Gen
         let object = path.join(&name);
         let file_type = if listed == FileType::Unknown {
             let stat = rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|err| anyhow!("cannot look at {}: {err}", object.display()))?;
+                .map_err(|err| entry_error("look at", &object, err))?;
             FileType::from_raw_mode(stat.st_mode)
         } else {
             listed
@@ -1806,7 +1917,7 @@ fn sweep_in(root: &OwnedFd, path: &Path, idle: std::time::Duration) -> Result<us
     let directory = match open_directory_below(root, TMP_DIR) {
         Ok(directory) => directory,
         Err(Errno::NOENT) => return Ok(0),
-        Err(err) => return Err(anyhow!("cannot open {}: {err}", path.display())),
+        Err(err) => return Err(directory_error("open", path, err)),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1824,12 +1935,7 @@ fn sweep_in(root: &OwnedFd, path: &Path, idle: std::time::Duration) -> Result<us
         let stat = match rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(Errno::NOENT) => continue,
-            Err(err) => {
-                return Err(anyhow!(
-                    "cannot look at {}: {err}",
-                    path.join(&name).display()
-                ));
-            }
+            Err(err) => return Err(entry_error("look at", &path.join(&name), err)),
         };
         // The type of the time differs from one system to the other.
         let written = i128::from(stat.st_mtime);
@@ -1840,10 +1946,7 @@ fn sweep_in(root: &OwnedFd, path: &Path, idle: std::time::Duration) -> Result<us
             Ok(()) => removed += 1,
             Err(Errno::NOENT) => {}
             Err(err) => {
-                return Err(anyhow!(
-                    "cannot remove {}: {err}",
-                    path.join(&name).display()
-                ));
+                return Err(entry_error("remove", &path.join(&name), err));
             }
         }
     }
@@ -1854,11 +1957,11 @@ fn sweep_in(root: &OwnedFd, path: &Path, idle: std::time::Duration) -> Result<us
 /// `path`), as bytes, but for `.` and `..`: read from the directory that was
 /// opened, wherever its path leads meanwhile.
 fn entries_at(directory: &OwnedFd, path: &Path) -> Result<Vec<Vec<u8>>> {
-    let listing = rustix::fs::Dir::read_from(directory)
-        .map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+    let listing =
+        rustix::fs::Dir::read_from(directory).map_err(|err| directory_error("list", path, err))?;
     let mut names = Vec::new();
     for entry in listing {
-        let entry = entry.map_err(|err| anyhow!("cannot list {}: {err}", path.display()))?;
+        let entry = entry.map_err(|err| directory_error("list", path, err))?;
         let name = entry.file_name().to_bytes();
         if name != b"." && name != b".." {
             names.push(name.to_vec());
@@ -1895,12 +1998,7 @@ fn sharded_under(root: &OwnedFd, root_path: &Path, dir: &str) -> Result<Vec<Blob
                     });
                 }
                 Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => {}
-                Err(err) => {
-                    return Err(anyhow!(
-                        "cannot look at {}: {err}",
-                        escaped_path(&path.join(&name))
-                    ));
-                }
+                Err(err) => return Err(entry_error("look at", &path.join(&name), err)),
             }
         }
     }
@@ -1916,7 +2014,7 @@ fn sharded_names(
     after: Option<[u8; 32]>,
     limit: usize,
 ) -> Result<BTreeSet<[u8; 32]>> {
-    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(path));
+    let unreadable = |err| directory_error("list", path, err);
     let mut hashes = BTreeSet::new();
     for entry in rustix::fs::Dir::read_from(directory).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
@@ -1948,7 +2046,7 @@ fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<Owne
     match open_directory_below(parent, name) {
         Ok(directory) => Ok(Some(directory)),
         Err(err) if not_a_directory(err) => Ok(None),
-        Err(err) => Err(anyhow!("cannot open {}: {err}", escaped_path(path))),
+        Err(err) => Err(directory_error("open", path, err)),
     }
 }
 
@@ -1956,7 +2054,7 @@ fn directory_in(parent: &OwnedFd, name: &str, path: &Path) -> Result<Option<Owne
 /// `directory` name, each once and in lowercase, as an id has them: two
 /// hex digits from a pack hash.
 fn shard_names(directory: &OwnedFd, path: &Path) -> Result<BTreeSet<String>> {
-    let unreadable = |err| anyhow!("cannot list {}: {err}", escaped_path(path));
+    let unreadable = |err| directory_error("list", path, err);
     let mut shards = BTreeSet::new();
     for entry in rustix::fs::Dir::read_from(directory).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
@@ -2007,7 +2105,7 @@ fn temporary_file(directory: &OwnedFd, path: &Path, name: &str) -> Result<(Strin
         ) {
             Ok(fd) => return Ok((tmp, std::fs::File::from(fd))),
             Err(Errno::EXIST) => {}
-            Err(err) => return Err(anyhow!("cannot make a file in {}: {err}", path.display())),
+            Err(err) => return Err(directory_error("make a file in", path, err)),
         }
     }
 
@@ -2033,7 +2131,7 @@ fn write_then_rename(directory: &OwnedFd, path: &Path, name: &str, blob: &Spoole
         .map_err(|err| anyhow!("cannot write {}: {err}", path.join(name).display()))
         .and_then(|()| {
             renameat(directory, tmp.as_str(), directory, name)
-                .map_err(|err| anyhow!("cannot put {} in place: {err}", path.join(name).display()))
+                .map_err(|err| entry_error("put", &path.join(name), err))
         });
     if let Err(err) = renamed {
         // Its own: made by this put, under a name nothing else had.
@@ -2182,7 +2280,7 @@ pub fn existing_part(path: &Path) -> Result<Existing> {
     let directory = open_directory_at(rustix::fs::CWD, &there).map_err(|err| match err {
         Errno::NOENT => anyhow!("{} is a link to what is not there", there.display()),
         Errno::NOTDIR => anyhow!("{} is not a directory", there.display()),
-        err => anyhow!("cannot open {}: {err}", there.display()),
+        err => directory_error("open", &there, err),
     })?;
     let file = std::fs::File::from(directory);
     let held = file.metadata()?;
@@ -2283,7 +2381,7 @@ fn make_directories_held(
         let next_path = path.join(name);
         match mkdirat(&directory, name, Mode::from_raw_mode(0o777)) {
             Ok(()) | Err(Errno::EXIST) => {}
-            Err(err) => return Err(anyhow!("cannot make {}: {err}", next_path.display())),
+            Err(err) => return Err(entry_error("make", &next_path, err)),
         }
         let next = openat(
             &directory,
@@ -2291,7 +2389,7 @@ fn make_directories_held(
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|err| anyhow!("cannot open {} as a directory: {err}", next_path.display()))?;
+        .map_err(|err| directory_error("open", &next_path, err))?;
         sync_directory_fd(&directory, &path, Durability::Lenient)?;
         parent = Some(std::mem::replace(&mut directory, next));
         path = next_path;
@@ -2555,6 +2653,12 @@ mod tests {
             return Err(anyhow!("stored in a directory that cannot be opened"));
         };
         assert!(format!("{err:#}").contains("cannot open"), "{err:#}");
+        let uid = rustix::process::geteuid().as_raw();
+        assert!(
+            format!("{err:#}").ends_with(&format!(":\n{}", escaped_path(&shard)))
+                && format!("{err:#}").contains(&format!("uid {uid}")),
+            "{err:#}"
+        );
         assert_eq!(std::fs::read_dir(&shard)?.count(), 0);
         Ok(())
     }
@@ -2617,7 +2721,13 @@ mod tests {
             .put_spooled(&ObjectKey::Head(generation(3)?), &spooled)
             .await;
         set_mode(&shard, 0o700)?;
-        if stored.is_err() {
+        if let Err(err) = stored {
+            let uid = rustix::process::geteuid().as_raw();
+            assert!(
+                format!("{err:#}").ends_with(&format!(":\n{}", escaped_path(&shard)))
+                    && format!("{err:#}").contains(&format!("uid {uid}")),
+                "{err:#}"
+            );
             let mut left: Vec<_> = std::fs::read_dir(&shard)?
                 .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                 .collect();
@@ -3074,6 +3184,38 @@ mod tests {
             .await?;
         assert_eq!(*locked(&inventory), expected);
         Ok(())
+    }
+
+    #[test]
+    fn prune_canary_cleanup_names_the_owner_without_a_catalog() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "BACKUP_TEST_CANARY_CLEANUP";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let root = Path::new(&dir);
+            let err = LocalStore::new(root)
+                .clean_canary_directories(&[0; 32], CANARY_SHARD)
+                .err()
+                .context("opened inaccessible packs")?;
+            assert!(
+                err.to_string().ends_with(&format!(
+                    "This belongs to {}. Check access:\n{}",
+                    crate::utils::stat::account(0),
+                    escaped_path(&root.join(PACK_DIR))
+                )),
+                "{err:#}"
+            );
+            return Ok(());
+        }
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let packs = tmp.path().join(PACK_DIR);
+        std::fs::create_dir(&packs)?;
+        std::fs::set_permissions(packs, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))?;
+        crate::engine::ownership::tests::run_as(65534, CHILD, tmp.path())
     }
 
     #[tokio::test]

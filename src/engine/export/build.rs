@@ -369,7 +369,7 @@ mod tests {
     fn work() -> Result<(tempfile::TempDir, crate::db::sqlite::CatalogConnection)> {
         let dir = tempfile::tempdir()?;
         let cfg = dir.path().join("cfg");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         created(CreateBackupRequest {
             retention: Vec::new(),
             name: "t".into(),

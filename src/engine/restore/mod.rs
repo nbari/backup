@@ -85,13 +85,17 @@ impl Selection {
     pub(crate) fn existing_scratch(
         &self,
         temp_dir: Option<&Path>,
-        warn: impl FnMut(String),
+        mut warn: impl FnMut(String),
     ) -> Vec<PathBuf> {
-        crate::engine::scratch::temporary_directories(
-            &self.config_dir,
-            temp_dir.unwrap_or(&self.config_dir),
-            warn,
-        )
+        match super::ownership::reader_base(self.catalog.db_path(), temp_dir) {
+            Ok(base) => {
+                crate::engine::scratch::temporary_directories(&self.config_dir, &base.path, warn)
+            }
+            Err(err) => {
+                warn(format!("Cannot locate restore scratch: {err:#}"));
+                Vec::new()
+            }
+        }
     }
 
     /// What a restore tells, once, of the scratch entries already present in
@@ -228,7 +232,7 @@ pub fn select_as(
 
 /// Where and how a restore writes.
 pub struct RestoreOptions {
-    /// Where the plan and spilled pack reads are kept. Defaults to the configuration directory.
+    /// Where the plan and spilled pack reads are kept.
     pub temp_dir: Option<PathBuf>,
     /// The directory to restore into. A file is written below it at its whole
     /// original path.
@@ -333,7 +337,7 @@ struct Context<'a> {
     /// The backup's identity, and the recipient's own private key: the
     /// phrase may be any active recipient's.
     identity: Identity,
-    temp_dir: &'a Path,
+    temp_dir: super::ownership::ReaderBase,
     private_key: StaticSecret,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
@@ -449,7 +453,7 @@ pub async fn restore(
     // is the backup's founding one only for the founding phrase.
     let (identity, private_key, own) = keys_of(&catalog, mnemonic, &name)?;
     let naming_key = Arc::new(identity.naming_key.clone());
-    let temp_dir = options.temp_dir.as_deref().unwrap_or(&config_dir);
+    let temp_dir = super::ownership::reader_base(catalog.db_path(), options.temp_dir.as_deref())?;
     let mut report = RestoreReport {
         version,
         selected: files.len(),
@@ -462,7 +466,8 @@ pub async fn restore(
 
     let destinations = catalog.destinations()?;
     let public_key = catalog.public_key()?;
-    let (sources, unread) = sources(&destinations, &Namespace::of(&public_key));
+    let owner = rustix::fs::stat(catalog.db_path())?.st_uid;
+    let (sources, unread) = sources(&destinations, &Namespace::of(&public_key), owner);
     report.unread = unread;
     if sources.is_empty() {
         // Each file is told, like one whose content no destination gives;
@@ -478,7 +483,7 @@ pub async fn restore(
         return Ok(report);
     };
     let scratch = (!files.is_empty())
-        .then(|| crate::engine::scratch::scratch(temp_dir))
+        .then(|| temp_dir.scratch())
         .transpose()?;
     let place = open_output(
         &Backup {
@@ -919,7 +924,11 @@ async fn settle_directories(
 /// each of the others that is not detached is not read from: its store
 /// could not be opened, or it is an S3 destination that was never enrolled
 /// (what is there is not known to be the backup's).
-fn sources(destinations: &[Destination], namespace: &Namespace) -> (Vec<Source>, Vec<String>) {
+fn sources(
+    destinations: &[Destination],
+    namespace: &Namespace,
+    owner: u32,
+) -> (Vec<Source>, Vec<String>) {
     let mut sources = Vec::new();
     let mut unread = Vec::new();
     for destination in destinations {
@@ -934,7 +943,7 @@ fn sources(destinations: &[Destination], namespace: &Namespace) -> (Vec<Source>,
             Ok(Some(store)) => sources.push(Source {
                 id: destination.id,
                 name: destination.label(),
-                store,
+                store: store.for_owner(owner),
             }),
             Ok(None) => {}
             Err(err) => unread.push(format!("{}: {err:#}", destination.label())),
@@ -1488,6 +1497,7 @@ fn read_staged(
 #[cfg(test)]
 mod tests {
     mod again;
+    mod ownership;
     pub(super) mod packs;
 
     use super::*;
@@ -1526,7 +1536,7 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         let dests: Vec<PathBuf> = (0..dest_count)
             .map(|index| tmp.path().join(format!("dest{index}")))

@@ -27,7 +27,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -91,6 +91,23 @@ fn check(public_key: &PublicKey, naming_key: &[u8; 32], catalog_key: &[u8; 32]) 
     hasher.finalize()
 }
 
+/// A failed read alone establishes neither of these.
+#[derive(Debug)]
+pub(super) enum CacheRefusal {
+    Invalid(String),
+    Private(String),
+}
+
+impl std::fmt::Display for CacheRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(why) | Self::Private(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for CacheRefusal {}
+
 /// Load the cached keys of a backup whose public key is `public_key`.
 ///
 /// Only a cache that is not there is `None`. The cache is a regular file that
@@ -107,41 +124,66 @@ pub fn load_keys(
 ) -> Result<Option<CachedKeys>> {
     check_name(name)?;
     let path = wkey_path(config_dir, name);
-    let cannot_read = |err: &dyn std::fmt::Display| {
-        anyhow!("Cannot read the key cache {}: {err}", escaped_path(&path))
+    let cannot_read = |err: std::io::Error| -> anyhow::Error {
+        let why = || format!("Cannot read the key cache {}: {err}", escaped_path(&path));
+        if err.kind() == ErrorKind::PermissionDenied
+            && let Ok(owner) = super::ownership::catalog_uid(config_dir, name)
+        {
+            let caller = rustix::process::geteuid().as_raw();
+            if let Ok(meta) = path.symlink_metadata()
+                && meta.is_file()
+                && (meta.uid() != owner || caller == owner)
+            {
+                let advice = crate::utils::stat::owner_advice(&path, meta.uid(), Some(owner));
+                return anyhow!("Cannot read the key cache: {err}. {advice}");
+            }
+            if caller != owner {
+                return CacheRefusal::Private(why()).into();
+            }
+        }
+        anyhow!(why())
     };
     let file = match open_plain(&path) {
         Ok(Some(file)) => file,
-        Ok(None) => return Err(cannot_read(&"it is not a regular file")),
+        Ok(None) => {
+            return Err(CacheRefusal::Invalid(format!(
+                "Cannot read the key cache {}: it is not a regular file",
+                escaped_path(&path)
+            ))
+            .into());
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(cannot_read(&err)),
+        Err(err) => return Err(cannot_read(err)),
     };
-    let mode = file
-        .metadata()
-        .map_err(|err| cannot_read(&err))?
-        .permissions()
-        .mode();
+    let metadata = file.metadata().map_err(cannot_read)?;
+    super::ownership::check_owner(
+        &path,
+        metadata.uid(),
+        super::ownership::catalog_uid(config_dir, name)?,
+    )?;
+    let mode = metadata.permissions().mode();
     if mode & 0o077 != 0 {
-        return Err(anyhow!(
+        return Err(CacheRefusal::Invalid(format!(
             "The key cache {} can be read or written by others than its owner (mode {:o}): \
              remove it, and the next run asks for the recovery phrase of \"{name}\" and \
              writes it again.",
             escaped_path(&path),
             mode & 0o7777
-        ));
+        ))
+        .into());
     }
     // One byte more than a cache may have is read, to tell a longer file.
     let mut encoded = Zeroizing::new(Vec::with_capacity(CACHE_READ_MAX + 1));
     file.take(CACHE_READ_MAX as u64 + 1)
         .read_to_end(&mut encoded)
-        .map_err(|err| cannot_read(&err))?;
+        .map_err(cannot_read)?;
 
     let refused = || {
-        anyhow!(
+        anyhow::Error::new(CacheRefusal::Invalid(format!(
             "The key cache {} is damaged or belongs to another backup. Remove it: the next \
              run asks for the recovery phrase of \"{name}\" and writes it again.",
             escaped_path(&path)
-        )
+        )))
     };
 
     if encoded.len() > CACHE_READ_MAX {
@@ -187,6 +229,7 @@ pub fn write_keys(
     catalog_key: &CatalogKey,
 ) -> Result<()> {
     check_name(name)?;
+    super::ownership::writer(config_dir, name)?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(1 + 32 * 3));
     bytes.push(CACHE_VERSION);
     bytes.extend_from_slice(naming_key);
@@ -226,9 +269,16 @@ pub fn write_keys(
 ///
 /// # Errors
 /// Returns an error if the file is there and cannot be removed.
-pub fn remove_leftover(config_dir: &Path, name: &str) -> Result<()> {
+fn remove_leftover(config_dir: &Path, name: &str) -> Result<()> {
     check_name(name)?;
     let tmp = new_cache_path(config_dir, name);
+    match tmp.symlink_metadata() {
+        Ok(file) => {
+            super::ownership::check_owner(&tmp, file.uid(), rustix::process::geteuid().as_raw())?;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
     match std::fs::remove_file(&tmp) {
         Err(err) if err.kind() != ErrorKind::NotFound => Err(anyhow!(
             "Cannot remove {}, left by a write of the key cache: {err}",
@@ -278,6 +328,9 @@ pub fn unlock(
         return Err(anyhow!(
             "No backup named \"{name}\" found. Create a new backup first."
         ));
+    }
+    if !super::ownership::owns(&db_file)? {
+        return preview_keys(config_dir, name, ask);
     }
     // The catalog is opened first: one of another format is told as such,
     // whatever the cache holds.
@@ -400,7 +453,7 @@ mod tests {
 
     #[test]
     fn the_keys_come_back_for_their_own_backup_only() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let (ours, theirs) = (keys()?, keys()?);
         assert!(load_keys(dir.path(), "demo", &ours.public_key)?.is_none());
 
@@ -437,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_damaged_cache_is_refused() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let ours = keys()?;
         write_keys(
             dir.path(),
@@ -495,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_cache_is_replaced_whole() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let (old, new) = (keys()?, keys()?);
         write_keys(
             dir.path(),
@@ -545,10 +598,10 @@ mod tests {
     /// and nothing of that is taken for a cache that is not there.
     #[test]
     fn a_cache_is_an_owner_only_regular_file() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let ours = keys()?;
         let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir(&elsewhere)?;
+        crate::engine::create::make_config_dir(&elsewhere)?;
         write_keys(
             &elsewhere,
             "demo",
@@ -605,11 +658,34 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_foreign_temporary_cache_is_not_removed() -> Result<()> {
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let dir = crate::engine::testing::temp_config()?;
+        let tmp = dir.path().join(".demo.tmp.wkey");
+        std::fs::write(&tmp, b"leftover")?;
+        rustix::fs::chown(&tmp, Some(rustix::fs::Uid::from_raw(65534)), None)?;
+        let err = remove_leftover(dir.path(), "demo")
+            .err()
+            .ok_or_else(|| anyhow!("removed a foreign cache"))?;
+        assert!(
+            err.to_string().contains("chown")
+                && err
+                    .to_string()
+                    .ends_with(&format!(":\n{}", escaped_path(&tmp))),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&tmp)?, b"leftover");
+        Ok(())
+    }
+
     /// What a write that was stopped left is removed by the next write, or
     /// by [`remove_leftover`], and the cache is published whole.
     #[test]
     fn a_stopped_write_leaves_nothing_behind() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let ours = keys()?;
         let tmp = new_cache_path(dir.path(), "demo");
         std::fs::write(&tmp, b"half a cache")?;
@@ -646,7 +722,7 @@ mod tests {
     fn a_name_cannot_lead_elsewhere() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let inner = dir.path().join("cfg");
-        std::fs::create_dir(&inner)?;
+        crate::engine::create::make_config_dir(&inner)?;
         let outside = dir.path().join("t.tmp.wkey");
         std::fs::write(&outside, b"not ours")?;
         let ours = keys()?;

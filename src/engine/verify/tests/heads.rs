@@ -357,7 +357,7 @@ async fn a_floor_raised_while_heads_are_looked_at_is_looked_at_again() -> Result
 async fn s3_backup_run_twice() -> Result<(TempRoot, PathBuf, String, Keys)> {
     let tmp = TempRoot::new()?;
     let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-    fs::create_dir_all(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     fs::create_dir_all(&src)?;
     fs::write(src.join("a.txt"), b"in a bucket")?;
     let prefix = format!("t{:016x}", rand::random::<u64>());

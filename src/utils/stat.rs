@@ -424,6 +424,50 @@ pub const fn to_stored(value: u64) -> i64 {
     i64::from_ne_bytes(value.to_ne_bytes())
 }
 
+pub(crate) fn check_owner(path: &Path, uid: u32, expected: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        uid == expected,
+        "{}",
+        owner_advice(path, uid, Some(expected))
+    );
+    Ok(())
+}
+
+/// Ownership alone does not establish a right to take over an entry. Only
+/// the catalog owner gets advice about recovering a foreign leftover.
+pub(crate) fn owner_advice(path: &Path, uid: u32, catalog: Option<u32>) -> String {
+    let path = crate::utils::format::escaped_path(path);
+    let observed = account(uid);
+    match catalog {
+        Some(owner) if owner != rustix::process::geteuid().as_raw() => format!(
+            "This belongs to {observed}. Run this command as the backup's owner, {}, \
+             or check access:\n{path}",
+            account(owner)
+        ),
+        Some(owner) if uid != owner => format!(
+            "This belongs to another user, {observed}. Stop backup commands and ask root to give it \
+             back to {} with chown after checking the path and its contents:\n{path}",
+            account(owner)
+        ),
+        _ => format!("This belongs to {observed}. Check access:\n{path}"),
+    }
+}
+
+pub(crate) fn account(uid: u32) -> String {
+    let number = uid.to_string();
+    if let Ok(output) = std::process::Command::new("/usr/bin/id")
+        .args(["-un", &number])
+        .output()
+        && output.status.success()
+        && let Ok(name) = std::str::from_utf8(&output.stdout)
+        && let Some(name) = name.strip_suffix('\n')
+        && !name.is_empty()
+    {
+        return format!("{} (uid {uid})", crate::utils::format::escaped_text(name));
+    }
+    format!("uid {uid}")
+}
+
 /// The unsigned 64-bit value the catalog keeps as `stored`.
 #[must_use]
 pub const fn from_stored(stored: i64) -> u64 {

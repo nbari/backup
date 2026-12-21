@@ -979,16 +979,23 @@ or it carries the image commitment of the catalog it was recovered from.
 Writers apply it at admission, after the marker rule
 (`destination::marked_as_on_record`: the marker on record, its tag and
 identity) (§6.5); plain `verify` applies both read-only, without the writer
-lock, with the key cache (without it the destination is not checked), and
+lock, with the key cache (without a usable one the newest head is not
+compared), and
 fails for what they refuse: a destination whose marker is missing or another
 one's is not this destination, and its newest head is not compared (its
 credited catalog and pack copies are checked as anywhere; the summary tells
 to settle the marker before a repair, which refuses it). Without a usable
-key cache each destination is `NOT CHECKED: no key cache`, and the summary
-says once that it is missing or unusable, that a cache file there that was
-refused has to be corrected or removed first, and that a command asking for
-the mnemonic (`run`, `verify --repair`, which both write to the
-destinations) writes it; `verify` itself writes none, and checks the pack
+key cache each destination opened with an identity is (unless the head on
+record there changed on every look, which leaves it `NOT CHECKED`, with no
+cache summary when no destination keeps a cache state) `NOT CHECKED: no key
+cache` (none there), `NOT CHECKED: invalid key cache (see below)` (one there
+that was refused: not a regular file, any group or other permission bit set,
+damaged or another backup's; it has to be corrected or removed first) or
+`NOT CHECKED: unreadable key cache` (one that could not be read). The
+summary says once why; for a missing or invalid cache it adds that a command
+asking for the mnemonic (`run`, `verify --repair`, which both write to the
+destinations) writes it, and for an unreadable one it gives the read error,
+with whose the cache is where that is known; `verify` itself writes none, and checks the pack
 copies and the credited catalogs without it. A run that
 can write at no destination, one at least for a newer head, stops before its
 scan. The generation is printed by `run` and `verify`, so that a log keeps

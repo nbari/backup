@@ -809,7 +809,7 @@ mod tests {
             tmp.path().join("src"),
             tmp.path().join("dest"),
         );
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"kept")?;
         let phrase = created(CreateBackupRequest {
@@ -846,7 +846,7 @@ mod tests {
         let at = jiff::Timestamp::from_second(completed)?;
 
         let fresh = tmp.path().join("fresh");
-        fs::create_dir_all(&fresh)?;
+        crate::engine::create::make_config_dir(&fresh)?;
         let mut printed = Vec::new();
         Recovery::begin(&fresh, "t")?
             .recover(

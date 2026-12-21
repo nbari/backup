@@ -49,7 +49,7 @@ impl Rig {
     fn new(disks: &[&str], others: &[String]) -> Result<Self> {
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         let mut destinations: Vec<String> = disks
             .iter()
@@ -214,7 +214,7 @@ impl Rig {
     /// A configuration directory of a host with nothing of the backup.
     fn host(&self, name: &str) -> Result<PathBuf> {
         let cfg = self.tmp.path().join(name);
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         Ok(cfg)
     }
 

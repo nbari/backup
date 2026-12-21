@@ -275,8 +275,8 @@ fn print_preview(
     output: &mut impl Write,
 ) -> Result<()> {
     let catalog = open_catalog(&globals.home, name)?;
-    let directory = preview_scratch(&globals.home)?;
-    let scratch = Scratch::ready(directory.path())?;
+    let directory = preview_scratch(catalog.db_path())?;
+    let scratch = Scratch::new(directory.path());
     let mut any_expired = false;
     writeln!(output, "Prune dry run for \"{name}\"")?;
     writeln!(
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn prune_writable_dry_run_reads_existing_wal_without_changing_backup_files() -> Result<()> {
-        let cfg = tempfile::tempdir()?;
+        let cfg = crate::engine::testing::temp_config()?;
         let db = cfg.path().join("t.db");
         let _catalog = crate::db::sqlite::SqliteCatalog::initialize(&db)?;
         let writer = rusqlite::Connection::open(&db)?;
@@ -530,7 +530,7 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         created(CreateBackupRequest {
             retention: Vec::new(),
@@ -561,6 +561,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prune_canary_names_root_owned_packs_for_the_catalog_owner() -> Result<()> {
+        use crate::{
+            engine::{ownership::tests::run_as, testing::namespace_dir},
+            utils::{format::escaped_path, stat::account},
+        };
+        use rustix::fs::{Uid, chown};
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "BACKUP_TEST_PRUNE_OWNER";
+        const OWNER: u32 = 65534;
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let base = Path::new(&dir);
+            let cfg = base.join("cfg");
+            let packs = namespace_dir(&base.join("disk"))?.join("packs");
+            let err = handle(action(&cfg, false)?, &GlobalArgs::new(&cfg, true))
+                .await
+                .err()
+                .context("pruned through inaccessible packs")?;
+            let message = format!("{err:#}");
+            assert!(message.contains("Cannot prove deletion"), "{message}");
+            assert!(
+                message.contains(&format!("belongs to another user, {}", account(0)))
+                    && message.contains(&format!("give it back to {} with chown", account(OWNER))),
+                "{message}"
+            );
+            assert!(
+                message.lines().any(|line| line == escaped_path(&packs)),
+                "{message}"
+            );
+            return Ok(());
+        }
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let disk = tmp.path().join("disk");
+        let file = tmp.path().join("file");
+        crate::engine::create::make_config_dir(&cfg)?;
+        fs::write(&file, b"first")?;
+        created(CreateBackupRequest {
+            retention: Vec::new(),
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: Vec::new(),
+            files: vec![file.clone()],
+            destinations: vec![disk.to_str().context("non-utf8 destination")?.into()],
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+        run_backup(&globals).await?;
+        fs::write(file, b"second")?;
+        run_backup(&globals).await?;
+
+        // Hand over the backup except for packs, before opening the outer directory.
+        let packs = namespace_dir(&disk)?.join("packs");
+        fs::set_permissions(&packs, fs::Permissions::from_mode(0o700))?;
+        let mut pending = vec![cfg, disk];
+        while let Some(path) = pending.pop() {
+            if path == packs {
+                continue;
+            }
+            if path.is_dir() {
+                for entry in fs::read_dir(&path)? {
+                    pending.push(entry?.path());
+                }
+            }
+            chown(&path, Some(Uid::from_raw(OWNER)), None)?;
+        }
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
+        run_as(OWNER, CHILD, tmp.path())
+    }
+
+    #[tokio::test]
     async fn prune_dry_run_lists_what_would_be_removed_and_deletes_nothing() -> Result<()> {
         let tmp = TempRoot::new()?;
         let (cfg, src, dest) = (
@@ -568,7 +641,7 @@ mod tests {
             tmp.path().join("src"),
             tmp.path().join("dest"),
         );
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         let file = src.join("file");
         fs::write(&file, b"first")?;

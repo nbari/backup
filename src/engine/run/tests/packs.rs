@@ -941,7 +941,7 @@ async fn recovery_gets_the_latest_catalog_from_a_holder_that_lost_an_old_pack() 
     fs::remove_dir_all(other)?;
     fs::remove_dir_all(added)?;
     let config = backup.root.path().join("recovered");
-    fs::create_dir(&config)?;
+    crate::engine::create::make_config_dir(&config)?;
     let recovered = Recovery::begin(&config, "pack")?
         .recover(
             &escaped_path(first),

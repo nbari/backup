@@ -292,7 +292,7 @@ fn write_locations(catalog: &SqliteCatalog, conn: &Connection, out: &mut impl Wr
 }
 
 fn copy() -> Result<(tempfile::TempDir, PathBuf, Vec<u8>)> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::engine::testing::temp_config()?;
     let path = dir.path().join("t.db");
     let stem = format!("format-{OLDEST_FORMAT}");
     fs::copy(fixtures().join(format!("{stem}.db")), &path)?;

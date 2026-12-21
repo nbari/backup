@@ -55,7 +55,7 @@ impl Backup {
         let root = TempRoot::new()?;
         let cfg = root.path().join("cfg");
         let src = root.path().join("src");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         let targets = remote
             .iter()
@@ -574,7 +574,7 @@ async fn a_dead_pack_and_mixed_pack_delete_with_both_images_still_restorable() -
 
 async fn check_recovery(backup: &Backup, generation: u64) -> Result<()> {
     let cfg = backup.root.path().join(format!("recover-{generation}"));
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     Recovery::begin(&cfg, "t")?
         .recover(
             backup.targets.first().context("target")?,

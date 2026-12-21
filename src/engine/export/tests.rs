@@ -93,7 +93,7 @@ impl Backup {
         let root = TempRoot::new()?;
         let cfg = root.path().join("cfg");
         let src = root.path().join("src");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir(&src)?;
         let mut destinations = Vec::new();
         if let Some(local) = local {
@@ -858,7 +858,7 @@ async fn an_export_is_a_function_of_the_catalog() -> Result<()> {
 fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
     let root = TempRoot::new()?;
     let cfg = root.path().join("cfg");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     created(CreateBackupRequest {
         retention: Vec::new(),
         name: "t".into(),

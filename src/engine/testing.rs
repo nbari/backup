@@ -3,6 +3,17 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn temp_config() -> std::io::Result<tempfile::TempDir> {
+    temp_config_in(&std::env::temp_dir())
+}
+
+pub(crate) fn temp_config_in(base: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(base)
+}
+
 /// A temporary directory addressed by its canonical path.
 ///
 /// Sources must be canonical paths, and the system's temporary directory can sit
@@ -14,7 +25,7 @@ pub(crate) struct TempRoot {
 
 impl TempRoot {
     pub(crate) fn new() -> Result<Self> {
-        let dir = tempfile::tempdir()?;
+        let dir = temp_config()?;
         let path = std::fs::canonicalize(dir.path())?;
         Ok(Self { _dir: dir, path })
     }

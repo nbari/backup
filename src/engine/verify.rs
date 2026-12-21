@@ -297,7 +297,7 @@ pub async fn verify_to(
 
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
-    let scratch = scratch_for(repair, temp_dir.unwrap_or(&config_dir))?;
+    let (scratch, _private) = scratch_for(repair, temp_dir, catalog.db_path())?;
     let local = ((config_dir.as_path(), name), &scratch);
     // Read once: the destinations a check looks at are those it compares
     // with the destinations at its end.
@@ -418,12 +418,26 @@ async fn check_catalog(catalog: &SqliteCatalog) -> Result<()> {
 /// Where a repair keeps the packs it passes on while they are too long for
 /// memory: `temp_dir`, which is told before anything is repaired when it
 /// cannot be used. A check only uses scratch when local evidence spills.
-fn scratch_for(repair: bool, temp_dir: &Path) -> Result<Scratch> {
-    Ok(if repair {
-        Scratch::ready(std::path::absolute(temp_dir)?)?
-    } else {
-        Scratch::new(temp_dir)
-    })
+fn scratch_for(
+    repair: bool,
+    temp_dir: Option<&Path>,
+    db: &Path,
+) -> Result<(Scratch, Option<work_scratch::Temporary>)> {
+    let config = db
+        .parent()
+        .ok_or_else(|| anyhow!("Catalog has no directory"))?;
+    if repair {
+        return Ok((
+            Scratch::ready(std::path::absolute(temp_dir.unwrap_or(config))?)?,
+            None,
+        ));
+    }
+    let base = super::ownership::reader_base(db, temp_dir)?;
+    if base.external.is_none() {
+        return Ok((Scratch::new(base.path), None));
+    }
+    let (directory, scratch) = base.scratch()?;
+    Ok((scratch, Some(work_scratch::Temporary(directory))))
 }
 
 /// Record, once every check of a repair is done, the versions that a
@@ -983,12 +997,15 @@ fn behind_at(catalog: &SqliteCatalog, dest: &Dest, heads: &[HeadReport]) -> Resu
                  is not what this catalog knows of it"
             ))
         }
-        Some(HeadState::Unknown(_) | HeadState::NoKeyCache(_) | HeadState::NotAdmitted) => {
-            Behind::Unreached(format!(
-                "{name}: no catalog on record there has the latest version, and what is \
+        Some(
+            HeadState::Unknown(_)
+            | HeadState::NoKeyCache(_)
+            | HeadState::UnreadableKeyCache { .. }
+            | HeadState::NotAdmitted,
+        ) => Behind::Unreached(format!(
+            "{name}: no catalog on record there has the latest version, and what is \
                  published there could not be looked at or was not checked"
-            ))
-        }
+        )),
         None => lacking(),
     })
 }
@@ -1214,6 +1231,7 @@ fn usable_stores(
     let mut stores = Vec::new();
     let mut unopened = Vec::new();
     let namespace = Namespace::of(&catalog.public_key()?);
+    let owner = rustix::fs::stat(catalog.db_path())?.st_uid;
     for destination in configured {
         // What is at an S3 destination that was never enrolled is not known
         // to be the backup's: it is not looked at, not even by a check.
@@ -1229,7 +1247,7 @@ fn usable_stores(
             continue;
         }
         let store = match Store::open(destination.kind, &destination.target, &namespace) {
-            Ok(Some(store)) => store,
+            Ok(Some(store)) => store.for_owner(owner),
             Ok(None) => {
                 tracing::warn!("{}", crate::storage::skipped(&destination.label()));
                 continue;
@@ -1354,6 +1372,37 @@ mod tests {
     use bip39::{Language, Mnemonic};
     use std::{fs, path::PathBuf};
 
+    #[test]
+    fn mixed_ownership_checks_use_external_private_scratch() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        for root_catalog in [true, false] {
+            let root = tempfile::tempdir()?;
+            let cfg = crate::engine::testing::temp_config_in(root.path())?;
+            let db = cfg.path().join("t.db");
+            fs::write(&db, "")?;
+            rustix::fs::chown(
+                if root_catalog { cfg.path() } else { &db },
+                Some(rustix::fs::Uid::from_raw(65534)),
+                None,
+            )?;
+            let (scratch, _guard) = scratch_for(false, None, &db)?;
+            let path = scratch.directory();
+            assert_eq!(
+                (path.parent(), path.metadata()?.mode() & 0o777),
+                (Some(std::env::temp_dir().as_path()), 0o700)
+            );
+            let preview = crate::engine::prune::preview_scratch(&db)?;
+            assert_eq!(
+                preview.path().parent(),
+                Some(std::env::temp_dir().as_path())
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_publication_size_mismatch_is_checked_by_reading_the_object() -> Result<()> {
         use crate::storage::{Generation, s3::mock::Answer};
@@ -1418,7 +1467,7 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         for (name, contents) in files {
             let path = src.join(name);

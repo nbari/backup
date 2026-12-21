@@ -44,6 +44,9 @@ target_dir="$(cargo metadata --locked --no-deps --format-version 1 \
 bin="$target_dir/debug/backup"
 [[ -x "$bin" ]] || { echo "test-s3-e2e: no binary at $bin" >&2; exit 1; }
 
+# The configuration directories made below must be the user's alone: a
+# writing command refuses one that group or other users can write.
+umask 077
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 

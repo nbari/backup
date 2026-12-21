@@ -42,11 +42,13 @@ fn identity(stat: &Stat) -> (i128, i128) {
     (i128::from(stat.st_dev), i128::from(stat.st_ino))
 }
 
-/// Whether `path` is spelled as a file: `file_name` drops a `.` at the end
-/// and what would then be made is another name than the one asked for.
-fn names_a_file(path: &Path) -> bool {
+/// The final name for a relative open. `Path::file_name` alone would drop
+/// a trailing slash or `/.` and open a different name than the one asked for.
+pub(super) fn file_name(path: &Path) -> Result<&std::ffi::OsStr> {
     let bytes = path.as_os_str().as_bytes();
-    !(bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b".")
+    path.file_name()
+        .filter(|_| !bytes.ends_with(b"/") && !bytes.ends_with(b"/."))
+        .ok_or_else(|| anyhow!("{} does not name a file", escaped_path(path)))
 }
 
 impl Made {
@@ -59,14 +61,15 @@ impl Made {
     /// Returns an error if `path` names no file, something is there, or the
     /// file cannot be made.
     pub(super) fn create(path: &Path) -> Result<Self> {
+        Self::create_outside(path, None)
+    }
+
+    pub(super) fn create_outside(path: &Path, excluded: Option<&Path>) -> Result<Self> {
         let cannot = |err: Errno| {
             anyhow::Error::from(std::io::Error::from(err))
                 .context(format!("Cannot make {}", escaped_path(path)))
         };
-        let name = match path.file_name() {
-            Some(name) if names_a_file(path) => name.to_os_string(),
-            _ => bail!("{} does not name a file", escaped_path(path)),
-        };
+        let name = file_name(path)?.to_os_string();
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -77,6 +80,9 @@ impl Made {
             Mode::empty(),
         )
         .map_err(cannot)?;
+        if let Some(config) = excluded {
+            crate::engine::ownership::outside_config(config, parent, &directory)?;
+        }
         let flags =
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let file = match openat(&directory, &name, flags, Mode::RUSR | Mode::WUSR) {

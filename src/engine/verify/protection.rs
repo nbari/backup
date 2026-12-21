@@ -184,7 +184,8 @@ mod tests {
             tmp.path().join("src"),
             tmp.path().join("disk"),
         );
-        for dir in [&cfg, &src, &disk] {
+        crate::engine::create::make_config_dir(&cfg)?;
+        for dir in [&src, &disk] {
             fs::create_dir_all(dir)?;
         }
         let prefix = format!("p{:016x}", rand::random::<u64>());

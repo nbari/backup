@@ -178,7 +178,20 @@ a process killed in that instant leaves an empty `.backup-spool.*` file. Some
 NFS clients keep an open file that was removed under a `.nfs*` name until it
 is closed.) The temporary directory holds sealed pack data and unencrypted
 chunk hashes and lengths for manifests. It defaults to the configuration
-directory (`~/.backup`, or where `--config` says). Use `--temp-dir` to set
+directory (`~/.backup`, or where `--config` says). If either that directory
+or the catalog belongs to someone else, readers use private scratch in
+the system's temporary directory by default. `prune --dry-run` also uses
+system temp for root and when the configuration directory isn't writable.
+A killed reader can leave private scratch in the chosen base. If either
+owner differs from the reader, the base (including an explicit `--temp-dir`
+for restore or export) must be outside the configuration directory.
+`backup` compares the base and its ancestors with the configuration directory
+by device and file number. It refuses that directory even through a second
+mount of it, but cannot recognize a separately mounted subdirectory of it
+(for example, an administrator's bind mount). Trust the base and its
+ancestors and keep them stable (a sticky `/tmp` is fine): scratch is created
+through the checked directory, but SQLite opens by path.
+Use `--temp-dir` to set
 another directory for `run` or
 `verify --repair`:
 
@@ -1726,9 +1739,13 @@ Routine runs read the local `<name>.wkey` cache and need no secret, so they work
 unattended (for example from `cron`). If that cache file is missing, `run` (and
 `verify --repair`) asks for the recovery mnemonic, takes it only if it is the
 phrase of a recipient of the backup (the founding one, or one that is active;
-see [Recipients](#recipients)), and writes the cache again. A cache that is damaged or belongs to
-another backup, or one that others can read, is refused with a message that
-says to remove it (the phrase gives it again). A run
+see [Recipients](#recipients)), and writes the cache again. If the catalog's owner can read their
+cache but it is damaged, belongs to another backup, or has any group or
+other permission bit set, it is refused with a message that says to remove
+it (the phrase gives it again); one the owner cannot read is refused with
+its path; a cache of another user beside the catalog is
+refused with whose it is and the path to give back, before its mode or
+content is looked at. A run
 never stores a `.wkey` file of the configuration directory, even when that
 directory is below a source: the skipped-files log says "Key cache left out".
 
@@ -2286,10 +2303,12 @@ Catalog heads:
 | `NEWER` | A head of this backup that this catalog did not publish: another catalog published there (this one is stale), or someone who holds the backup's keys wrote it (see above). |
 | `NOT A HEAD` | Something in the place of a head that is not a head of this destination. Find out what put it there (the provider's history, where it keeps one): `run` and `verify --repair` refuse the destination, with the error of the read or of the tag, until that object is removed or the right head is back. |
 | `NOT THIS DESTINATION` | Its marker is missing or another one's (two disks swapped, another disk mounted there), judged as a run does: its newest head is not compared (the check of its credited catalog and pack copies is made as for any destination). Settle the marker first: mount the right disk, or move the destination with `edit`; `verify --repair` refuses it until then. |
-| `NOT CHECKED: no key cache` | The key cache (`NAME.wkey` in the configuration directory) is missing or unusable, so the marker could not be checked. Told once below the lines: `backup run NAME` or `backup verify NAME --repair` asks for the mnemonic and writes it, and both write to the destinations; a cache file that is there and was refused has to be corrected or removed first. `verify` itself writes none; the pack copies and the credited catalogs are checked without the key cache. |
+| `NOT CHECKED: no key cache` | There is no key cache (`NAME.wkey` in the configuration directory), so the marker could not be checked. Told once below the lines: `backup run NAME` or `backup verify NAME --repair` asks for the mnemonic and writes it, and both write to the destinations. `verify` itself writes none; the pack copies and the credited catalogs are checked without the key cache. |
+| `NOT CHECKED: invalid key cache (see below)` | Something is at `NAME.wkey` and was refused: it is not a regular file, any group or other permission bit is set on it, or it is damaged or the cache of another backup. The reason is told below the lines. It has to be corrected or removed before a command that asks for the mnemonic writes it again. As for a missing cache, the pack copies and the credited catalogs are still checked. |
+| `NOT CHECKED: unreadable key cache` | The key cache could not be read: a read error (which may leave unknown whether one is there); a cache only its owner can read, when another user runs the check (the owner can run it); or a cache of another user beside the owner's catalog (told with whose it is and the path to give back). |
 | `NOT CHECKED` | The marker or the heads could not be read, or the head on record changed while they were looked at (a run publishing). |
 
-Each of the last seven makes the check fail (status 1), with what to do. A
+Each of these but the first two makes the check fail (status 1), with what to do. A
 destination that cannot be opened at all (an S3 host missing from s3m's
 configuration, for example) has no line there and fails the check among its
 troubles. A check takes no writer lock and asks for no mnemonic: it checks
@@ -2313,8 +2332,8 @@ it copies, even without `--deep`.
 
 When existing packs cannot supply the missing chunks, a repair can re-read
 source files and seal chunks that match the ids on record in new packs. A
-changed source can still supply chunks it contains unchanged. Re-sealing
-may require unlocking the key cache with the recovery mnemonic. If chunks
+changed source can still supply chunks it contains unchanged. If the key cache
+is missing, the repair asks for the recovery mnemonic before it starts. If chunks
 remain missing, the command reports the affected content ids and exits with
 status 1.
 
@@ -2457,9 +2476,12 @@ never replaces one that exists. A command that fails removes it, and says so
 when it could not (it is removed only while its name still names the file the
 command made: what took its name meanwhile is left); use the file only after
 exit status 0. A sealed export is first built as a plain SQLite file in a
-private scratch directory (`.backup-scratch-*`, yours alone, in the
-configuration directory or `--temp-dir`), removed when the command ends: a
-command that is killed can leave it there, unsealed. `export` only reads the catalog: it runs while `run` is at work
+private scratch directory (`.backup-scratch-*`, yours alone). Unless you
+specify `--temp-dir`, it uses the configuration directory if you own both
+that directory and the catalog, and the system's temporary directory
+otherwise. The command removes the scratch directory when it ends, but
+killing it can leave the export there, unsealed. `export` only reads the
+catalog: it runs while `run` is at work
 (and leaves out the version that run has not completed). In a release that
 brings catalogs forward (not this one), it exits with status 75 while another
 command brings the catalog to a newer format.
@@ -2900,10 +2922,11 @@ reports what that run has committed). Like any reader it shares the
 catalog's readers' lock, so a migration (in a release that has one; this one
 has none) waits for it as for any reader. It does not keep a
 log of runs: what it tells as trouble is what the catalog has on record. To
-check the copies themselves, run `verify`. What it may leave beside the
-catalog is what any first reader leaves: the empty file of the readers' lock
-(`mybackup.read`, kept for the next one), and SQLite's shared-memory file and
-an empty write-ahead log.
+check the copies themselves, run `verify`. A first reader may leave the
+empty readers' lock (`mybackup.read`, kept for the next reader), SQLite's
+shared-memory file and an empty write-ahead log beside the catalog. In a
+legacy shared, writable directory without the lock, only the catalog owner
+or root can be the first reader.
 
 | Exit status | Meaning |
 |---|---|
@@ -3318,23 +3341,65 @@ content-decryption (private) key.
 - **What stays plaintext (by design):** file paths and names in the local
   catalog, so the metadata can be browsed. Decrypting file contents requires
   the mnemonic.
-- **Local file modes:** a configuration directory the tool makes is `0700`,
-  and every file it makes in it is `0600` (a umask can only take more away):
+- **Who can write a backup:** run `new`, `recover`, `edit`, `run`,
+  `verify --repair` and live `prune` as the owner. Even root cannot write
+  another user's backup. The configuration directory must belong to the
+  effective user, must not be a link and must not allow group or other
+  writes. An existing `NAME.db` must be that user's regular file, not a
+  link. To back up files only root can read, create a separate backup as
+  root in root's default configuration directory, with its own destination.
+
+  Root can still use `show`, `status`, `view`, `verify` (including
+  `--protection`), `restore`, `export` and `prune --dry-run`. The protection
+  check still sends its S3 probes. Readers do not write a key cache.
+  `show` lists nothing when the configuration directory is missing; it
+  doesn't create it. If the configuration directory itself is a dangling
+  link, `show` reports an error. Use a directory outside the backup for
+  restored files, exports and keys. If either the configuration directory
+  or the catalog belongs to another user, export compares the output and key parents and
+  their ancestors with the configuration directory by device and file number.
+  It refuses a match, including a second mount of the directory itself.
+  A separately mounted child cannot be recognized. As for `--temp-dir`,
+  trust the chosen directories and their ancestors.
+  If the two owners differ, stop backup commands and have the administrator
+  determine who should own both before changing ownership.
+
+  A run as root with 0.5.1 may have left `.NAME.publish` and its contents,
+  `NAME.lock`, `NAME.read`, `NAME.wkey`, `.NAME.tmp.wkey` or disk directories
+  and objects owned by root. Nothing is automatically given back. Stop backup commands, check
+  which files and directories belong to this backup (including any hard
+  links), and ask root to give those entries back to their intended owner
+  with `chown`. Paths in messages are for display, not shell quoting.
+- **Local file modes:** a new configuration directory is `0700`. Except for
+  the reader lock, new files in it are `0600` (a umask can only take more away):
   the catalog (SQLite gives its `-wal` and `-shm` the same mode), the copy
-  kept before a migration (`NAME.db.format-N`), the locks, the publication
-  state, the scratch, the logs of skipped files and the key cache. What root
-  makes there (the reader lock, the copy kept before a migration, a log of
-  skipped files) is given to the catalog's owner, so these do not stop the
-  owner's next run. The publication directory (`.NAME.publish`) is not:
-  root's run makes it root's when it makes it, and a later run by the owner
-  then records its version but cannot publish it (it requires that directory
-  to belong to the user who runs). Run a backup as the user who owns it.
+  kept before a migration (`NAME.db.format-N`), the writer lock, the publication
+  state, the scratch, the logs of skipped files and the key cache.
+
+  A missing reader lock (`NAME.read`) takes the catalog's owner and mode
+  before publication, even under a stricter umask. The configuration
+  filesystem must support publication without replacing an existing name:
+  Linux and macOS try a no-replace rename and fall back to a hard link
+  only when the system reports it unsupported with `ENOSYS` or `EINVAL`.
+  Other errors, such as `EOPNOTSUPP`, fail the rename without trying a
+  hard link. FreeBSD requires a hard link. This applies to `new` too.
+  In a legacy shared, writable directory without `NAME.read`,
+  a non-owner other than root can no longer be the first reader. Have the
+  owner run a command that opens the backup, such as `backup show`, first.
+  Root can prepare the lock for another user. Readers still need access to
+  the lock and SQLite's side files; matching modes alone do not ensure the
+  same group. Never remove or replace a live lock. A kill can leave a
+  temporary `.backup-reader-*` name, ignored by subsequent commands.
+
+  The bundled SQLite normally gives new `-wal` and `-shm` files the catalog's ownership
+  when running as root. This is SQLite's behavior, not a guarantee by
+  `backup`: interruption or an ownership error can leave a sidecar owned
+  by the reader. The owner makes the logs and any migration copy.
   Of the files that are there already, the
   logs of skipped files are tightened: a run (`NAME-skipped_files.log`) and a
   repair (`NAME-repair-skipped_files.log`) open theirs without following a
-  link, take it only when it is a regular file of the user who runs the
-  command (or of the catalog's owner when root runs it; the owner stays as
-  it is), and give it mode `0600` through the open file before they write a
+  link, take it only when it is a regular file of the catalog's owner,
+  and give it mode `0600` through the open file before they write a
   path into it; anything else at that name stops the command before it
   writes there. A log of root's beside the catalog of another user is
   refused too, not tightened (that would leave the owner unable to run) nor

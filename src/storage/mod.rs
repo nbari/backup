@@ -1282,6 +1282,13 @@ impl Store {
         }
     }
 
+    pub(crate) fn for_owner(self, uid: u32) -> Self {
+        match self {
+            Self::Local(store) => Self::Local(store.for_owner(uid)),
+            Self::S3(_) => self,
+        }
+    }
+
     /// The name of the object of `key` as this store names it, for a
     /// message: its path on a disk (escaped), its name in the bucket at S3
     /// (never the stored target, which a message names by its label).

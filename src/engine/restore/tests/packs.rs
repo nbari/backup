@@ -438,7 +438,7 @@ async fn a_two_destination_pack_backup_recovers_and_restores_from_b_alone() -> R
     fs::remove_dir_all(&fx.cfg)?;
 
     let cfg = fx.out("recovered");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let recovered = Recovery::begin(&cfg, "t")?
         .recover(
             &escaped_path(b),
@@ -1285,7 +1285,7 @@ pub(in crate::engine::restore) fn read_context<'a>(
     Ok(Context {
         catalog: std::sync::Mutex::new(catalog),
         identity,
-        temp_dir: &fx.cfg,
+        temp_dir: crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
         private_key,
         naming_key,
         sources,
@@ -1954,7 +1954,7 @@ async fn recovered_restore_replans_from_a_newer_authenticated_catalog() -> Resul
     let old_path = pack_path(&fx, 0, &original)?;
     let dest = fx.dests.first().context("destination")?;
     let cfg = fx.out("older-recovered-catalog");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     let catalog = fx.catalog()?;
     let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
     builder.push(content, &fx.naming_key)?;
@@ -2030,7 +2030,7 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
     fs::remove_file(pack_path(&fx, 1, &original)?)?;
 
     let cfg = fx.out("recovered-before-two-heads");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     Recovery::begin(&cfg, "t")?
         .recover(
             &escaped_path(first),
@@ -2091,7 +2091,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
     let writer_c = fx.out("writer-c");
     let reader = fx.out("reader");
     for (cfg, dest) in [(&writer_a, first), (&writer_b, second), (&reader, first)] {
-        fs::create_dir(cfg)?;
+        crate::engine::create::make_config_dir(cfg)?;
         Recovery::begin(cfg, "t")?
             .recover(
                 &escaped_path(dest),
@@ -2103,7 +2103,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
     }
     if budget_chain {
         let third = fx.dests.get(2).context("third disk")?;
-        fs::create_dir(&writer_c)?;
+        crate::engine::create::make_config_dir(&writer_c)?;
         Recovery::begin(&writer_c, "t")?
             .recover(
                 &escaped_path(third),
@@ -2290,7 +2290,7 @@ async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
         }
     }
     let cfg = fx.out("recovered-before-four-heads");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     Recovery::begin(&cfg, "t")?
         .recover(
             &escaped_path(fx.dests.first().context("first disk")?),
@@ -2327,7 +2327,7 @@ async fn the_same_unhelpful_head_is_staged_once_across_three_disks() -> Result<(
     fx.put("unrelated", b"an unrelated second generation")?;
     fx.run().await?;
     let cfg = fx.out("recovered-before-shared-head");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     Recovery::begin(&cfg, "t")?
         .recover(
             &escaped_path(fx.dests.first().context("first disk")?),
@@ -2378,7 +2378,7 @@ async fn a_new_catalog_does_not_reuse_a_cached_numeric_pack_key() -> Result<()> 
     let old_second = encoding(&fx, second_bytes, 0)?;
     let dest = fx.dests.first().context("destination")?;
     let cfg = fx.out("catalog-before-key-reuse");
-    fs::create_dir(&cfg)?;
+    crate::engine::create::make_config_dir(&cfg)?;
     Recovery::begin(&cfg, "t")?
         .recover(
             &escaped_path(dest),

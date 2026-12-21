@@ -86,13 +86,14 @@ fn lock_for_edit(request: &EditBackupRequest, db_path: &Path) -> Result<Option<C
         let lock = CatalogLock::try_acquire_existing(&request.config_dir, &request.name)?;
         crate::db::sqlite::migrate::bring_forward(db_path, &lock)?;
         Ok(Some(lock))
-    } else if db_path.exists() {
-        Ok(None)
     } else {
-        Err(anyhow!(
+        super::ownership::writer(&request.config_dir, &request.name)?;
+        anyhow::ensure!(
+            db_path.try_exists()?,
             "No backup named \"{}\" found. Create a new backup first.",
             request.name
-        ))
+        );
+        Ok(None)
     }
 }
 
@@ -587,7 +588,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn setup(dirs: &[&str], files: &[&str]) -> Result<(tempfile::TempDir, String)> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = crate::engine::testing::temp_config()?;
         let name = "demo".to_string();
 
         create(CreateBackupRequest {
@@ -1135,7 +1136,7 @@ mod tests {
     /// the same edit where its marker is.
     #[test]
     fn a_disk_moves_with_its_records_to_where_its_marker_is() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = crate::engine::testing::temp_config()?;
         let disk = temp_dir.path().join("disk");
         let disk_target = disk.to_string_lossy().into_owned();
         // A second one after it: a row made again would not have its id.
@@ -1190,7 +1191,7 @@ mod tests {
     }
 
     fn refuse_moving_a_disk_with_records(pack_copy: bool) -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = crate::engine::testing::temp_config()?;
         let disk = temp_dir.path().join("disk");
         let disk_target = disk.to_string_lossy().into_owned();
         let other = temp_dir.path().join("other").to_string_lossy().into_owned();
@@ -1602,7 +1603,7 @@ mod tests {
 
     #[test]
     fn editing_missing_backup_errors() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
+        let temp_dir = crate::engine::testing::temp_config()?;
         let result = edit(request(temp_dir.path(), "nope", &["/a"], &[], &[], &[]));
         assert!(result.is_err());
         Ok(())

@@ -158,11 +158,25 @@ fn heads_summary(name: &str, report: &VerifyReport) -> Option<String> {
 /// cache of the backup `name`, and what brings it back, told once.
 fn key_cache_summary(name: &str, report: &VerifyReport) -> Option<String> {
     let mut unchecked = report.heads.iter().filter_map(|head| match &head.state {
-        HeadState::NoKeyCache(why) => Some(why),
+        HeadState::NoKeyCache(why) => Some(Ok(why)),
+        HeadState::UnreadableKeyCache { why, private } => Some(Err((why, *private))),
         _ => None,
     });
-    let why = unchecked.next()?;
+    let state = unchecked.next()?;
     let count = 1 + unchecked.count();
+    let cache = format!(
+        "The marker and the newest head at {count} destination(s) were not checked: the key \
+         cache of \"{name}\" (`{name}.wkey` in the configuration directory)"
+    );
+    let why = match state {
+        Ok(why) => why,
+        Err((why, true)) => {
+            return Some(format!(
+                "{cache} could not be read by this user.\n  {why}\nThe backup's owner can run the check."
+            ));
+        }
+        Err((why, false)) => return Some(format!("{cache} could not be read.\n  {why}")),
+    };
     // A cache that is there and was refused is never written over: it has
     // to go before a command can write it again.
     let why = why.as_ref().map_or_else(String::new, |why| {
@@ -172,10 +186,9 @@ fn key_cache_summary(name: &str, report: &VerifyReport) -> Option<String> {
         )
     });
     Some(format!(
-        "The marker and the newest head at {count} destination(s) were not checked: the key \
-         cache of \"{name}\" (`{name}.wkey` in the configuration directory) is missing or \
-         unusable.{why}\nA command that asks for the recovery mnemonic writes it: `backup run \
-         {name}` or `backup verify {name} --repair`, both of which write to the destinations. \
+        "{cache} is missing or unusable.{why}\nA command that asks for the recovery mnemonic \
+         writes it: `backup run {name}` or `backup verify {name} --repair`, both of which \
+         write to the destinations. \
          `verify` itself writes none and stays read-only; the pack copies and the credited \
          catalogs were checked without the key cache."
     ))
@@ -236,7 +249,9 @@ fn head_line(state: &HeadState) -> String {
              not compared (see below)"
                 .to_string()
         }
-        HeadState::NoKeyCache(_) => "NOT CHECKED: no key cache".to_string(),
+        HeadState::NoKeyCache(None) => "NOT CHECKED: no key cache".to_string(),
+        HeadState::NoKeyCache(Some(_)) => "NOT CHECKED: invalid key cache (see below)".to_string(),
+        HeadState::UnreadableKeyCache { .. } => "NOT CHECKED: unreadable key cache".to_string(),
         HeadState::Refused { summary, .. } => summary.clone(),
         HeadState::Unknown(_) => "NOT CHECKED (see below)".to_string(),
     }
@@ -984,6 +999,13 @@ mod tests {
             head_line(&HeadState::NoKeyCache(None)),
             "NOT CHECKED: no key cache"
         );
+        // A cache that is there and refused is not told as missing.
+        assert_eq!(
+            head_line(&HeadState::NoKeyCache(Some(
+                "it is not a regular file".to_string()
+            ))),
+            "NOT CHECKED: invalid key cache (see below)"
+        );
         let missing = VerifyReport {
             heads: vec![head("/mnt/a", None), head("/mnt/b", None)],
             ..report()
@@ -1091,7 +1113,7 @@ mod tests {
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
         let dests = [tmp.path().join("one"), tmp.path().join("two")];
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"kept in two places")?;
         create(CreateBackupRequest {
@@ -1147,7 +1169,7 @@ mod tests {
     async fn two_backups_share_a_destination() -> Result<()> {
         let tmp = TempRoot::new()?;
         let (cfg, dest) = (tmp.path().join("cfg"), tmp.path().join("dest"));
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         let globals = GlobalArgs::new(&cfg, true);
         let mut namespaces = Vec::new();
         for name in ["t", "u"] {
@@ -1218,6 +1240,141 @@ mod tests {
         }
     }
 
+    fn cache_backup(tmp: &TempRoot) -> Result<GlobalArgs> {
+        let cfg = tmp.path().join("cfg");
+        crate::engine::create::make_config_dir(&cfg)?;
+        create(CreateBackupRequest {
+            retention: Vec::new(),
+            name: "t".to_string(),
+            config_dir: cfg.clone(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            destinations: vec![
+                tmp.path()
+                    .join("disk")
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow!("non-UTF-8 destination"))?,
+            ],
+        })?;
+        Ok(GlobalArgs::new(&cfg, true))
+    }
+
+    #[tokio::test]
+    async fn private_key_cache_advice_depends_on_the_catalog_owner() -> Result<()> {
+        use crate::engine::ownership::tests::run_as;
+        use rustix::fs::{Uid, chown};
+        use std::{os::unix::fs::PermissionsExt, path::Path};
+
+        const CHILD: &str = "BACKUP_TEST_PRIVATE_CACHE";
+        const READER: u32 = 65534;
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let cfg = Path::new(&dir).join("cfg");
+            let globals = GlobalArgs::new(&cfg, true);
+            let denied = handle(verify_action(false), &globals)
+                .await
+                .err()
+                .context("read root's private cache")?
+                .to_string();
+            assert!(!denied.contains("corrected or removed"), "{denied}");
+            if rustix::fs::stat(cfg.join("t.db"))?.st_uid == READER {
+                assert!(
+                    denied.contains("uid 0") && denied.contains("chown"),
+                    "{denied}"
+                );
+                assert!(!denied.contains("owner can run the check"), "{denied}");
+            } else {
+                assert!(
+                    denied.contains("could not be read by this user"),
+                    "{denied}"
+                );
+                assert!(denied.contains("owner can run the check"), "{denied}");
+                assert!(!denied.contains("chown"), "{denied}");
+            }
+            return Ok(());
+        }
+        if !rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        for owner in [0, READER] {
+            let tmp = TempRoot::new()?;
+            let globals = cache_backup(&tmp)?;
+            let cfg = &globals.home;
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(cfg, fs::Permissions::from_mode(0o755))?;
+            for path in [cfg.join("t.db"), cfg.join("t.read")] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+                chown(&path, Some(Uid::from_raw(owner)), None)?;
+            }
+            chown(cfg, Some(Uid::from_raw(owner)), None)?;
+            run_as(READER, CHILD, tmp.path())?;
+            if owner == 0 {
+                handle(verify_action(false), &globals).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unreadable_key_cache_directs_its_owner_to_check_access() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let tmp = TempRoot::new()?;
+        let globals = cache_backup(&tmp)?;
+        let cache = wkey::wkey_path(&globals.home, "t");
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o000))?;
+        let denied = handle(verify_action(false), &globals)
+            .await
+            .err()
+            .context("read private cache")?
+            .to_string();
+        assert!(denied.contains("Check access:"), "{denied}");
+        assert!(
+            !denied.contains("could not be read by this user"),
+            "{denied}"
+        );
+        assert!(!denied.contains("owner can run the check"), "{denied}");
+        assert!(!denied.contains("corrected or removed"), "{denied}");
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o600))?;
+        handle(verify_action(false), &globals).await
+    }
+
+    #[tokio::test]
+    async fn only_an_invalid_key_cache_needs_correction() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let globals = cache_backup(&tmp)?;
+        let cache = wkey::wkey_path(&globals.home, "t");
+        let good = globals.home.join("good");
+        fs::rename(&cache, &good)?;
+        std::os::unix::fs::symlink(&good, &cache)?;
+        needs_correction(&globals, "not a regular file").await?;
+        fs::remove_file(&cache)?;
+        fs::create_dir(&cache)?;
+        needs_correction(&globals, "not a regular file").await?;
+        fs::remove_dir(&cache)?;
+        fs::rename(good, &cache)?;
+        fs::write(&cache, b"not a cache")?;
+        needs_correction(&globals, "damaged").await
+    }
+
+    async fn needs_correction(globals: &GlobalArgs, reason: &str) -> Result<()> {
+        let invalid = handle(verify_action(false), globals)
+            .await
+            .err()
+            .context("accepted invalid cache")?
+            .to_string();
+        assert!(invalid.contains(reason), "{invalid}");
+        assert!(
+            invalid.contains("has to be corrected or removed"),
+            "{invalid}"
+        );
+        assert!(!invalid.contains("owner can run the check"), "{invalid}");
+        Ok(())
+    }
+
     /// A repair fails while another command holds the lock, with the status for
     /// "already running" and before the mnemonic is asked for; a check does not
     /// need the lock.
@@ -1226,7 +1383,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let cfg = tmp.path().join("cfg");
         let dest = tmp.path().join("dest");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&dest)?;
         create(CreateBackupRequest {
             retention: Vec::new(),
@@ -1271,7 +1428,8 @@ mod tests {
             tmp.path().join("src"),
             tmp.path().join("disk"),
         );
-        for dir in [&cfg, &src, &disk] {
+        crate::engine::create::make_config_dir(&cfg)?;
+        for dir in [&src, &disk] {
             fs::create_dir_all(dir)?;
         }
         let prefix = format!("v{:016x}", rand::random::<u64>());
@@ -1348,9 +1506,8 @@ mod tests {
         use crate::storage::s3::mock;
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        for dir in [&cfg, &src] {
-            fs::create_dir_all(dir)?;
-        }
+        crate::engine::create::make_config_dir(&cfg)?;
+        fs::create_dir_all(&src)?;
         on_the_mock(&cfg, &src, "h", |request| {
             let granted = (request.method == "GET" && request.key.ends_with("/destination"))
                 || request.key.ends_with("/heads/1");
@@ -1397,9 +1554,8 @@ mod tests {
         use crate::storage::s3::protection::RetentionMode;
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        for dir in [&cfg, &src] {
-            fs::create_dir_all(dir)?;
-        }
+        crate::engine::create::make_config_dir(&cfg)?;
+        fs::create_dir_all(&src)?;
         let (set, unset) = (
             format!("s3://retained/bucket/p{:016x}", rand::random::<u64>()),
             format!("s3://retained/bucket/p{:016x}", rand::random::<u64>()),
@@ -1441,9 +1597,8 @@ mod tests {
         use crate::storage::s3::mock;
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        for dir in [&cfg, &src] {
-            fs::create_dir_all(dir)?;
-        }
+        crate::engine::create::make_config_dir(&cfg)?;
+        fs::create_dir_all(&src)?;
         // Enrolled first, with keys that were taken; then every answer is
         // the provider's to a secret that does not sign.
         let wrong = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -1268,7 +1268,9 @@ fn usable_targets(
             Ok(Some(store)) => targets.push(Target {
                 id: destination.id,
                 name: destination.label(),
-                store: store.holding(lock.clone()),
+                store: store
+                    .for_owner(rustix::process::geteuid().as_raw())
+                    .holding(lock.clone()),
                 ident: destination.ident,
                 seen: 0,
             }),
@@ -3370,7 +3372,7 @@ mod tests {
         let temp_dir = TempRoot::new()?;
         let root = temp_dir.path();
         let cfg = root.join("config");
-        fs::create_dir(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         let name = "metadata";
         let paths = TestPaths::new(root);
         let directories = paths.sources();
@@ -3789,7 +3791,7 @@ mod tests {
 
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         fs::write(src.join("a.txt"), b"first")?;
         fs::write(src.join("b.txt"), b"second")?;
@@ -3904,7 +3906,7 @@ mod tests {
 
             let tmp = TempRoot::new()?;
             let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-            fs::create_dir_all(&cfg)?;
+            crate::engine::create::make_config_dir(&cfg)?;
             fs::create_dir_all(&src)?;
             for (name, content) in files {
                 fs::write(src.join(name), content)?;
@@ -4221,7 +4223,7 @@ mod tests {
             tmp.path().join("src"),
             tmp.path().join("dest"),
         );
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&src)?;
         let a = src.join("a.txt");
         fs::write(&a, b"first")?;
@@ -4466,7 +4468,7 @@ mod tests {
             let extra = tmp.path().join("extra");
             let configured_file = extra.join("only.txt");
             let dest = tmp.path().join("dest");
-            fs::create_dir_all(&cfg)?;
+            crate::engine::create::make_config_dir(&cfg)?;
             fs::create_dir_all(&src)?;
             fs::create_dir_all(&extra)?;
             fs::write(src.join("a.txt"), b"in the directory")?;
@@ -5410,7 +5412,7 @@ mod tests {
         let src = std::fs::canonicalize(tmp.path())?.join("src");
         let cfg = src.join(".backup");
         let dest = tmp.path().join("dest");
-        fs::create_dir_all(&cfg)?;
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::write(src.join("a.txt"), b"a")?;
         let linked = tmp.path().join("linked");
         std::os::unix::fs::symlink(&cfg, &linked)?;
@@ -5506,6 +5508,7 @@ mod tests {
         let same_named_file = src.join("files").join(name);
         let document = data.join("document");
         let reserved_file = cfg.join(".backup-scratch-file");
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&work)?;
         fs::write(&reserved_file, b"reserved by name")?;
         fs::write(work.join("plan.sqlite"), b"restore plan")?;
@@ -5602,6 +5605,7 @@ mod tests {
         let src = std::fs::canonicalize(tmp.path())?.join("src");
         let cfg = src.join(".backup");
         let publishing = cfg.join(".other.publish");
+        crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&publishing)?;
         fs::write(publishing.join("snapshot"), b"a catalog being sealed")?;
         fs::write(publishing.join("4.1.manifest"), b"a sealed manifest")?;

@@ -2703,7 +2703,7 @@ async fn recovery_then_two_repairs_do_not_recount_a_retired_map() -> Result<()> 
     )?;
     fx.run().await?;
     let recovered = fx.root().join("recovered");
-    fs::create_dir(&recovered)?;
+    crate::engine::create::make_config_dir(&recovered)?;
     Recovery::begin(&recovered, "t")?
         .recover(
             &escaped_path(fx.dests.first().context("destination path")?),
@@ -2760,7 +2760,7 @@ async fn recovered_retiring_map_supplies_debt_under_a_fresh_key() -> Result<()> 
     fs::remove_file(fx.pack_path(0, intent.hash)?)?;
     fs::remove_file(fx.source.join("a"))?;
     let recovered = fx.root().join("recovered-debt");
-    fs::create_dir(&recovered)?;
+    crate::engine::create::make_config_dir(&recovered)?;
     Recovery::begin(&recovered, "t")?
         .recover(
             &escaped_path(fx.dests.first().context("destination path")?),

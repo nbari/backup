@@ -98,7 +98,7 @@ impl Backup {
     }
 
     async fn recover_at(&self, index: usize, generation: Option<u64>) -> Result<PathBuf> {
-        let cfg = tempfile::tempdir_in(self.root.path())?.keep();
+        let cfg = crate::engine::testing::temp_config_in(self.root.path())?.keep();
         Recovery::begin(&cfg, "t")?
             .recover(
                 self.targets.get(index).context("destination")?,
