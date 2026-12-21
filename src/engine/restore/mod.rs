@@ -3259,8 +3259,10 @@ mod tests {
         assert_eq!(report.bytes, u64::try_from(2 * long.len() + 11)?);
         assert_eq!(tree(&out)?, expected(&all));
 
-        // Damaged in its middle at the first destination: the second gives it.
-        fx.damage(0, &long, 2)?;
+        // Damaged after its beginning at the first destination: the second
+        // gives it. A chunk is at most 4 MiB, so this content always has a
+        // chunk 1 after chunk 0; a chunk 2 depends on where the cuts fall.
+        fx.damage(0, &long, 1)?;
         let out = fx.out("from-the-second");
         let report = fx.restore_all(&out).await?;
         assert!(report.is_complete(), "{report:?}");
@@ -3269,7 +3271,7 @@ mod tests {
 
         // Damaged at both: the files that have the content fail, and the
         // beginning that opened before the damage is nowhere.
-        fx.damage(1, &long, 2)?;
+        fx.damage(1, &long, 1)?;
         let out = fx.out("from-neither");
         let report = fx.restore_all(&out).await?;
         assert_eq!((report.selected, report.restored), (3, 1));

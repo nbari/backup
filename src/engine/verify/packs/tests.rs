@@ -402,7 +402,9 @@ async fn invalid_catalogs_fail_verify_and_publication_at_every_destination() -> 
     for &(large, sql, reason) in INVALID_CATALOGS {
         let backup = Backup::new()?;
         if large {
-            let mut bytes = vec![0; 3 * 1024 * 1024];
+            // Longer than a chunk can be, so the cuts always give at least
+            // two chunks (the checks below need a chunk 1), in one pack.
+            let mut bytes = vec![0; crate::utils::chunk::MAX_CHUNK_LEN + 1024 * 1024];
             StdRng::seed_from_u64(7).fill_bytes(&mut bytes);
             fs::write(backup.source.join("a"), bytes)?;
         }
