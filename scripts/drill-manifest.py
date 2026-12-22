@@ -278,3 +278,6 @@ if __name__ == "__main__":
     except (OSError, ValueError) as error:
         print(f"manifest: {error}", file=sys.stderr)
         sys.exit(2)
+    except Exception as error:  # noqa: BROAD_EXCEPT_OK — reserve exit 1 for differences
+        print(f"manifest: unexpected {type(error).__name__}", file=sys.stderr)
+        sys.exit(2)

@@ -109,6 +109,17 @@ def check(byte_names):
     run("duplicate key", *compare, status=2)
     save("after", b"{not json}\n")
     run("malformed manifest", *compare, status=2)
+    # An unexpected exception is not an ordinary difference either.
+    boundary = """
+import json, runpy, sys
+def fail(*args, **kwargs):
+    raise RuntimeError("injected unexpected exception")
+json.loads = fail
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    result = invoke("unexpected exception", "-c", boundary, *compare, status=2)
+    assert not result.stdout and b"unexpected RuntimeError" in result.stderr
 
     def mismatch(case, changed, *expected):
         save("after", encode(changed.values()))
@@ -195,20 +206,18 @@ def check(byte_names):
 
     for name in (() if root else (b"one", b"dir")):
         path = src + b"/" + name
-        mode = os.lstat(path).st_mode
-        # Every name of the file is unreadable once its mode is 0 (one is
-        # also dir/alias); which the walk meets first is the directory's
-        # listing order, so the error may name any of them.
         found = os.lstat(path)
+        mode = found.st_mode
+        # Every name of what is made unreadable fails (a file's other names
+        # too: one is also dir/alias); which the walk meets first is the
+        # directory's listing order, so the error may name any of them.
         names = [src + b"/" + n for n in (b"one", b"dir/alias", b"dir")
-                 if os.path.lexists(src + b"/" + n)
-                 and (os.lstat(src + b"/" + n).st_dev, os.lstat(src + b"/" + n).st_ino)
-                 == (found.st_dev, found.st_ino)]
+                 if os.path.samestat(os.lstat(src + b"/" + n), found)]
         os.chmod(path, 0)
         try:
             result = invoke(f"read failure {name!r}", checker, "write", src, status=2)
-            assert not result.stdout and any(
-                repr(n).encode()[2:-1] in result.stderr for n in names), result
+            assert not result.stdout and b"Permission denied" in result.stderr and any(
+                result.stderr.endswith(b": " + repr(n).encode() + b"\n") for n in names), result
         finally:
             os.chmod(path, mode)
     os.symlink(src, "alias")
@@ -317,7 +326,11 @@ def generation(byte_names):
     different = rows(snapshot("different"))
     for version in range(1, 6):
         v = str(version).encode()
+        parent_time = os.stat("left").st_mtime_ns
         assert (b"owners=multiple" if root else b"owners=skipped") in generate("left", version)
+        assert os.listdir("left") == ["tree"], "unexpected sibling of tree"
+        if version > 1:
+            assert os.stat("left").st_mtime_ns == parent_time, "byte probe modified tree parent"
         generate("right", version)
         captured = snapshot("left")
         tree = rows(captured)
@@ -345,7 +358,7 @@ def generation(byte_names):
             (b"edit", b"version" + v), (b"delete-" + v, v), (b"rename-" + v, b"move"),
             (b"revert", b"1" if version % 2 else v),
             (b"log", b"".join(b"%d\n" % i for i in range(1, version + 1))),
-            (b"version", b"drill 91 1 9 v" + v + b"\n"),
+            (b"version", b"drill 91 1 9 v" + v + b" bytes=%d\n" % byte_names),
         ):
             assert tree[b"/tree/" + name]["sha256"] == hashlib.sha256(content).hexdigest(), name
         identity = os.lstat(b"left/tree/rename-" + v)

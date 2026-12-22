@@ -1,0 +1,520 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Run the offline recovery-drill runtime preflight (no backup operations).
+
+    python3 -EsB scripts/drill_runtime.py
+"""
+
+from __future__ import annotations
+
+import enum
+import json
+import math
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from drill_guest import ENV, PYTHON, ROLE_OUTPUT, SCRATCH
+from drill_workspace import ROOT, ForeignEntries, OwnershipError, Workspace, recorded_roots
+
+IMAGE = ("docker.io/library/rockylinux@"
+         "sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4")
+OWNER = "io.backup.drill.run"
+ROLES = frozenset({"creator", "recipient", "A", "B", "C", "D", "checker", "service"})
+SCRIPTS = Path(__file__).resolve().parent
+
+
+class Fault(enum.Enum):
+    HOST = "unsafe host environment"
+    RUNTIME = "local rootless runtime unavailable"
+    IMAGE = "pinned image not installed"
+    CREATE = "role creation failed"
+    FENCED = "run is fenced"
+    INTERRUPTED = "run interrupted"
+    DEADLINE = "role deadline expired"
+    EVENTS = "invalid guest event"
+    STOP = "role shutdown not verified"
+    ATTACH = "attach shutdown timed out; container removal verified"
+    STORE = "store absence not verified"
+    LOCAL = "local ownership or absence not verified"
+    FOREIGN = "unrecorded entries in run parent left untouched"
+    JOURNAL = "could not update pending-cleanup record"
+    PRIMARY = "run failed"
+
+
+class RuntimeFault(Exception):
+    def __init__(self, fault: Fault):
+        self.fault = fault
+        super().__init__(fault.value)
+
+
+class Event(enum.Enum):
+    PREFLIGHT = "preflight-ok"
+    TERMINAL = "terminal-complete"
+    READY = "role-ready"
+    EXIT = "role-exited"
+    FAILED = "role-failed"
+
+
+class Runtime:
+    """Only this local executable is allowed to manage containers."""
+
+    def __init__(self) -> None:
+        if sys.platform != "linux":
+            raise RuntimeFault(Fault.RUNTIME)
+        uid = os.getuid()
+        if (not uid or uid != os.geteuid() or any(
+            name.upper().startswith(("BACKUP_TEST_S3_", "AWS_", "CONTAINER_", "PODMAN_"))
+            or name.upper().endswith("_PROXY") or name.upper() in {"PROXY", "DOCKER_HOST"}
+            for name in os.environ
+        )):
+            raise RuntimeFault(Fault.HOST)
+        self.env = {
+            "PATH": "/usr/bin:/bin", "LANG": "C", "HOME": pwd.getpwuid(uid).pw_dir,
+            "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+            "CONTAINERS_CONF": "/dev/null", "CONTAINERS_MOUNTS_CONF": "/dev/null",
+        }
+        binary = shutil.which("podman", path=self.env["PATH"] + ":/usr/local/bin")
+        if binary is None:
+            raise RuntimeFault(Fault.RUNTIME)
+        self.argv = (binary, "--remote=false")
+        result = self.call("info", "--format", "{{.Host.Security.Rootless}} {{.Host.ServiceIsRemote}}")
+        if result.returncode or result.stdout.strip() != b"true false":
+            raise RuntimeFault(Fault.RUNTIME)
+        if self.call("image", "exists", IMAGE).returncode:
+            raise RuntimeFault(Fault.IMAGE)
+
+    def call(self, *args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            (*self.argv, *args), env=self.env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            close_fds=True, start_new_session=True, timeout=20,
+        )
+
+    def owned_container(self, name: str, run_id: str) -> str | None:
+        found = self.call("container", "exists", name).returncode
+        if found == 1:
+            return None
+        if found == 0:
+            result = self.call("container", "inspect", "--format",
+                               f'{{{{.ID}}}} {{{{index .Config.Labels "{OWNER}"}}}}', name)
+            fields = result.stdout.decode("ascii").split()
+            if not result.returncode and len(fields) == 2 and fields[1] == run_id:
+                return fields[0]
+        raise RuntimeFault(Fault.STOP)
+
+    def running(self, container: str) -> bool:
+        result = self.call("container", "inspect", "--format", "{{.State.Running}}", container)
+        return result.returncode == 0 and result.stdout.strip() == b"true"
+
+
+class Run:
+    """Lifecycle authority for one private parent and its named resources."""
+
+    def __init__(self, runtime: Runtime, run_id: str | None = None) -> None:
+        self.runtime = runtime
+        self.workspace = Workspace(run_id)
+        self.path = self.workspace.path
+        self.run_id = self.path.name
+        self.roles: dict[str, str] = {}
+        self.clients: dict[str, subprocess.Popen[bytes]] = {}
+        self.state = "active"
+        self.interrupted = 0
+        self.store_proof: Callable[[], bool] | None = None
+        self.previous_errors: tuple[str, ...] = ()
+        self.paused_service: str | None = None
+        if run_id is not None:
+            try:
+                assert self.workspace.record is not None
+                record = json.loads(self.workspace.record)
+                if any(record.get(key) != value for key, value in self.workspace.binding(os.getuid()).items()):
+                    raise OwnershipError
+                self.workspace.roots = recorded_roots(record)
+                self.state = record["state"]
+                self.roles = record["containers"]
+                self.previous_errors = tuple(record["errors"])
+                self.paused_service = record["paused_service"]
+                if (self.state not in {"paused", "pending-cleanup"}
+                        or not isinstance(self.roles, dict)
+                        or any(role not in ROLES or name != f"{self.run_id}-{role.lower()}"
+                               for role, name in self.roles.items())
+                        or (self.paused_service is not None and
+                            (not isinstance(self.paused_service, str)
+                             or not re.fullmatch(r"[0-9a-f]{64}", self.paused_service)))
+                        or (self.state == "paused" and
+                            (self.roles.keys() - {"service"}
+                             or ("service" in self.roles) != (self.paused_service is not None)))):
+                    raise OwnershipError
+            except (OSError, OwnershipError, ValueError, TypeError, AttributeError, KeyError):
+                os.close(self.workspace.fd)
+                raise RuntimeFault(Fault.LOCAL) from None
+
+    def journal(self, *, errors: tuple[str, ...] = ()) -> None:
+        self.workspace.journal(self.state, self.roles, errors, paused_service=self.paused_service)
+
+    def check_active(self) -> None:
+        if self.interrupted:
+            raise RuntimeFault(Fault.INTERRUPTED)
+        if self.state != "active":
+            raise RuntimeFault(Fault.FENCED)
+
+    def directory(self, name: str) -> Path:
+        self.check_active()
+        if not ROOT.fullmatch(name) or name in self.workspace.roots:
+            raise RuntimeFault(Fault.LOCAL)
+        self.workspace.revalidate()
+        self.workspace.roots.add(name)
+        self.journal()
+        os.mkdir(name, 0o700, dir_fd=self.workspace.fd)
+        return self.path / name
+
+    def event(self, role: str, event: Event) -> None:
+        if role not in ROLES:
+            raise RuntimeFault(Fault.EVENTS)
+        fd = os.open("events", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600, dir_fd=self.workspace.fd)
+        with os.fdopen(fd, "w") as output:
+            output.write(f"{role} {event.value}\n")
+
+    def start(self, role: str, task: str = "preflight", *,
+              loopback: bool = False, timeout: float = 15) -> Role:
+        self.check_active()
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise RuntimeFault(Fault.DEADLINE)
+        if role not in ROLES or role in self.roles or (set(self.roles) - {"service"}):
+            raise RuntimeFault(Fault.FENCED)
+        network = "none"
+        if loopback:
+            if role == "service" or "service" not in self.roles:
+                raise RuntimeFault(Fault.FENCED)
+            service_id = self.check_service()
+            if service_id is None:
+                raise RuntimeFault(Fault.FENCED)
+            network = f"container:{service_id}"
+        name = f"{self.run_id}-{role.lower()}"
+        self.roles[role] = name
+        self.journal()
+        scratch = SCRATCH if role in ROLE_OUTPUT else SCRATCH[:2] + ("/tmp",)
+        args = [
+            "--pull=never", "--interactive", "--log-driver=none", "--http-proxy=false",
+            "--unsetenv-all", "--image-volume=ignore", "--sdnotify=ignore",
+            "--security-opt=no-new-privileges", "--cap-drop=all", "--cap-add=CHOWN",
+            "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--cap-add=FSETID",
+            "--user=0:0", "--uidmap=0:0:1003", "--gidmap=0:0:1003",
+            "--pid=private", "--ipc=private", "--uts=private", "--cgroupns=private",
+            "--read-only", "--read-only-tmpfs=false", "--workdir=/",
+            "--hostname=drill", "--no-hosts",
+            "--pids-limit=32", "--cpus=1", "--memory=256m", "--memory-swap=256m",
+            "--shm-size=4m", "--ulimit=core=0:0", "--ulimit=fsize=67108864:67108864",
+            "--tmpfs=/sys:ro,noexec,nosuid,nodev,size=64k",
+            f"--name={name}", f"--label={OWNER}={self.run_id}", f"--network={network}",
+            "--entrypoint=" + PYTHON, f"--hooks-dir={self.path / 'hooks'}",
+            f"--volume={self.path / 'inputs'}:/drill:ro,noexec,nosuid,nodev,rprivate",
+        ]
+        for path in scratch:
+            args.append(f"--tmpfs={path}:rw,noexec,nosuid,nodev,size=16m,mode=0700")
+        args.extend(f"--env={key}={value}" for key, value in ENV.items())
+        result = self.runtime.call("create", *args, IMAGE, "-B", "/drill/drill_guest.py",
+                                   role, "loopback" if loopback or role == "service" else "disk", task)
+        if result.returncode:
+            raise RuntimeFault(Fault.CREATE)
+        container = self.runtime.owned_container(name, self.run_id)
+        self.check_active()
+        if not container:
+            raise RuntimeFault(Fault.CREATE)
+        client = subprocess.Popen(
+            (*self.runtime.argv, "start", "--attach", "--interactive", "--sig-proxy=false", container),
+            env=self.runtime.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
+        )
+        self.clients[role] = client
+        return Role(self, role, client, timeout=timeout)
+
+    def prepare(self, stub: Path | None = None) -> None:
+        self.directory("hooks")
+        inputs = self.directory("inputs")
+        for name in ("drill_guest.py", "drill_terminal.py"):
+            shutil.copyfile(SCRIPTS / name, inputs / name)
+        if stub is not None:
+            shutil.copyfile(stub, inputs / "stub.py")
+
+    def detach(self, role: str) -> None:
+        client = self.clients.get(role)
+        if client is not None:
+            if client.poll() is None:
+                client.kill()
+            client.wait(timeout=3)
+            for stream in (client.stdin, client.stdout):
+                if stream is not None:
+                    stream.close()
+            del self.clients[role]
+
+    def stop(self, role: str) -> None:
+        name = self.roles[role]
+        attach_failed = False
+        # The attach client could still be inside `start`. Fence it first,
+        # but do not let an unresponsive client skip the forced removal.
+        try:
+            self.detach(role)
+        except (OSError, subprocess.SubprocessError):
+            attach_failed = True
+        container = self.runtime.owned_container(name, self.run_id)
+        if role == "service" and self.paused_service is not None and container not in (None, self.paused_service):
+            raise RuntimeFault(Fault.STOP)
+        if container is not None:
+            result = self.runtime.call("rm", "--force", "--time=1", container)
+            if result.returncode or self.runtime.owned_container(name, self.run_id) is not None:
+                raise RuntimeFault(Fault.STOP)
+        del self.roles[role]
+        if role == "service":
+            self.paused_service = None
+        if attach_failed:
+            self.state = "fenced"
+            try:
+                self.detach(role)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise RuntimeFault(Fault.ATTACH)
+
+    def pause(self) -> None:
+        """A planned pause preserves owned state; it is not a cleanup receipt."""
+        self.check_active()
+        for role in tuple(self.roles.keys() - {"service"}):
+            self.stop(role)
+        if "service" in self.roles:
+            self.detach("service")
+            self.paused_service = self.check_service()
+        self.state = "paused"
+        try:
+            self.journal()
+        except (OSError, OwnershipError):
+            self.state = "fenced"
+            raise
+
+    def check_service(self) -> str | None:
+        if "service" in self.roles:
+            service = self.runtime.owned_container(self.roles["service"], self.run_id)
+            if (service is None or self.paused_service not in (None, service)
+                    or not self.runtime.running(service)):
+                raise RuntimeFault(Fault.STOP)
+            return service
+        return None
+
+    def remove_mapped(self) -> None:
+        assert self.workspace.record is not None
+        result = self.runtime.call("unshare", sys.executable, "-IB",
+                                   str(SCRIPTS / "drill_workspace.py"), str(self.path),
+                                   self.workspace.record.decode(), str(os.getuid()))
+        if result.returncode:
+            raise OwnershipError
+
+    def finish(self, primary: str | None) -> tuple[str, ...]:
+        errors: list[str] = []
+        self.state = "fenced"
+        for role in tuple(self.roles.keys() - {"service"}):
+            try:
+                self.stop(role)
+            except RuntimeFault as error:
+                errors.append(error.fault.value)
+            except (OSError, subprocess.SubprocessError):
+                errors.append(Fault.STOP.value)
+        try:
+            self.workspace.revalidate()
+        except (OSError, OwnershipError):
+            errors.append(Fault.LOCAL.value)
+        try:
+            if not errors and self.store_proof is not None and not self.store_proof():
+                errors.append(Fault.STORE.value)
+        except Exception:  # noqa: BROAD_EXCEPT_OK — a failed proof can never certify cleanup
+            errors.append(Fault.STORE.value)
+        if not errors and "service" in self.roles:
+            try:
+                self.stop("service")
+            except RuntimeFault as error:
+                errors.append(error.fault.value)
+            except (OSError, subprocess.SubprocessError):
+                errors.append(Fault.STOP.value)
+        if not errors:
+            try:
+                self.workspace.remove(self.remove_mapped)
+            except ForeignEntries:
+                errors.append(Fault.FOREIGN.value)
+            except (OSError, OwnershipError, subprocess.SubprocessError):
+                errors.append(Fault.LOCAL.value)
+        if errors:
+            if "service" in self.clients:
+                try:
+                    self.detach("service")
+                except (OSError, subprocess.SubprocessError):
+                    errors.append(Fault.STOP.value)
+            self.state = "pending-cleanup"
+            try:
+                self.journal(errors=tuple(([primary] if primary else []) + errors))
+            except (OSError, OwnershipError):
+                errors.append(Fault.JOURNAL.value)
+        return tuple(errors)
+
+
+class Role:
+    def __init__(self, run: Run, role: str, client: subprocess.Popen[bytes], *, timeout: float) -> None:
+        self.run, self.role, self.client = run, role, client
+        self.pending = b""
+        self.end = time.monotonic() + timeout
+        self.events: set[Event] = set()
+
+    def send(self, data: bytes = b"") -> None:
+        if len(data) > 1024:
+            raise RuntimeFault(Fault.EVENTS)
+        assert self.client.stdin is not None
+        self.client.stdin.write(data)
+        self.client.stdin.close()
+
+    def receive(self) -> Event | None:
+        assert self.client.stdout is not None
+        fd = self.client.stdout.fileno()
+        while b"\n" not in self.pending:
+            self.run.check_active()
+            if time.monotonic() >= self.end:
+                raise RuntimeFault(Fault.DEADLINE)
+            if not select.select([fd], [], [], 0.1)[0]:
+                continue
+            block = os.read(fd, 64)
+            if not block and not self.pending:
+                return None
+            if not block or len(self.pending) + len(block) > 128:
+                raise RuntimeFault(Fault.EVENTS)
+            self.pending += block
+        line, self.pending = self.pending.split(b"\n", 1)
+        for event in (Event.PREFLIGHT, Event.TERMINAL, Event.READY):
+            if line == event.value.encode("ascii") and event not in self.events:
+                if event is not Event.PREFLIGHT and Event.PREFLIGHT not in self.events:
+                    break
+                self.events.add(event)
+                self.run.event(self.role, event)
+                return event
+        raise RuntimeFault(Fault.EVENTS)
+
+    def wait(self) -> int:
+        while self.receive() is not None:
+            continue
+        while (status := self.client.poll()) is None:
+            self.run.check_active()
+            if time.monotonic() >= self.end:
+                raise RuntimeFault(Fault.DEADLINE)
+            try:
+                self.client.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+        if status == 0 and Event.PREFLIGHT not in self.events:
+            raise RuntimeFault(Fault.EVENTS)
+        self.run.event(self.role, Event.EXIT if status == 0 else Event.FAILED)
+        return status
+
+
+def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: bool = False) -> int:
+    os.umask(0o077)
+    interrupted = 0
+    run = None
+
+    def fence(signum: int, _frame: object) -> None:
+        nonlocal interrupted
+        interrupted = signum
+        if run is not None:
+            run.interrupted = signum
+
+    previous = {sig: signal.signal(sig, fence) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    primary = None
+    result = 1
+    armed = False
+    try:
+        try:
+            run = Run(Runtime(), run_id)
+            if run_id is not None:
+                if teardown:
+                    if Fault.STORE.value in run.previous_errors:
+                        raise RuntimeFault(Fault.STORE)
+                    run.state = "fenced"
+                else:
+                    if run.state != "paused":
+                        raise RuntimeFault(Fault.FENCED)
+                    run.check_service()
+                    run.state = "active"
+            armed = True
+            run.journal()
+            run.interrupted = interrupted
+            if not teardown:
+                run.check_active()
+            result = work(run)
+            if result:
+                primary = f"role exit {result}"
+        except RuntimeFault as error:
+            primary = error.fault.value
+        except (OwnershipError, OSError):
+            primary = Fault.LOCAL.value
+        except Exception:  # noqa: BROAD_EXCEPT_OK — never print command or guest data
+            primary = Fault.PRIMARY.value
+        except BaseException:  # noqa: BROAD_EXCEPT_OK — re-raise only after teardown
+            primary = Fault.PRIMARY.value
+            raise
+        finally:
+            if interrupted:
+                primary = Fault.INTERRUPTED.value
+                result = 128 + interrupted
+            if primary:
+                print(f"drill: {primary}", file=sys.stderr)
+            if armed and run is not None:
+                if run.state == "paused":
+                    print(f"drill: paused: {run.run_id}")
+                else:
+                    errors = run.finish(primary)
+                    if errors:
+                        for error in errors:
+                            print(f"drill cleanup: {error}", file=sys.stderr)
+                        print(f"drill: pending cleanup: {run.run_id}", file=sys.stderr)
+                        result = 1
+                    else:
+                        if interrupted and result != 128 + interrupted:
+                            print(f"drill: {Fault.INTERRUPTED.value}", file=sys.stderr)
+                            result = 128 + interrupted
+                        print("drill: cleanup verified")
+        return result
+    finally:
+        if run is not None:
+            os.close(run.workspace.fd)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def smoke(run: Run) -> int:
+    if "inputs" not in run.workspace.roots:
+        run.prepare()
+    for role in ("creator", "recipient", "A", "B", "C", "D", "checker"):
+        guest = run.start(role)
+        guest.send()
+        status = guest.wait()
+        run.stop(role)
+        if status:
+            return status
+    return 0
+
+
+if __name__ == "__main__":
+    match sys.argv[1:]:
+        case []:
+            sys.exit(execute(smoke))
+        case ["--resume", run_id]:
+            sys.exit(execute(smoke, run_id=run_id))
+        case ["--teardown", run_id]:
+            sys.exit(execute(lambda _: 0, run_id=run_id, teardown=True))
+        case _:
+            sys.exit(2)

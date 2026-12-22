@@ -316,8 +316,10 @@ full list another way. Access and change
 times, identities, ACLs and extended attributes are not compared. The
 checker's tests cover a matching baseline, each mismatch, omissions, extra
 entries, reordered enumeration, undecodable names and read failures.
-The generator and tests probe their fixture volume before creating byte
-names and report leaving those names out only on `EILSEQ`. The checker
+The generator uses the intended byte-named entry itself as the probe in
+the new tree (no temporary name); the tests probe their fixture volume.
+They omit byte names only on `EILSEQ`. The byte `0xFF` in symlink targets
+is not probed on macOS; one native test run is needed there. The checker
 exits 1 for differences and 2 when it cannot run (including invalid input
 and traversal errors). The
 report gives unique regular data, logical and stored bytes, the seed and
@@ -430,3 +432,39 @@ link and issue index after publication. Local rehearsals do not qualify a
 release. Cost counts five deep checks and eight full restores (about 13
 payload reads before other traffic), per phase, through the pause; local
 runs check free space for the simultaneous trees, store and scratch.
+
+**Runtime-only check.** `python3 -EsB scripts/drill_runtime.py` checks the
+fresh disk roles without a backup binary, source or destination. Run
+`bash scripts/test-drill-runtime.sh` for the isolated loopback service stub
+and container lifecycle fixtures. The container runtime is Linux only:
+macOS and FreeBSD fail rather than skip. It requires local rootless Podman,
+cgroup v2 delegation of `cpu`, `memory` and `pids`, at least 1,002
+subordinate UIDs and GIDs, and host Python 3.11 or newer. Unset
+`DOCKER_HOST`, `CONTAINER_*`, `PODMAN_*`, `AWS_*`, `BACKUP_TEST_S3_*`,
+`PROXY` and `*_PROXY` (case-insensitive, even when empty). Provision the
+pinned Rocky Linux 9 image in the local rootless store beforehand, for
+example on a networked host with
+`podman pull docker.io/library/rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4`.
+The runtime never pulls or builds images and starts no real S3 service.
+`bash scripts/test-drill-runtime-offline.sh` runs the local PTY, event
+allowlist and workspace tests without Podman, in `just test` and the CI
+test job.
+
+**Runtime boundaries.** Each PTY turn declares its exact output before
+the answer and its own deadline. The driver keeps reading after the last
+answer, checks the declared final output, and reaps the child within the
+exit and total deadlines. For example, the phrase entry supplies a newline
+to the next turn and `recover` supplies a report after `yes`. Unexpected
+prompts and other undeclared output fail; no screen bytes are logged.
+Architecture and archive-tool checks land with the installation path in
+commit 3.
+
+The private run parent is
+`${XDG_STATE_HOME:-$HOME/.local/state}/backup-drill/<run id>` (0700), not
+under `~/.backup` or `/tmp`. Pause reaps the writer and attach clients,
+leaves the owned service running, and survives a failure or signal after
+it is recorded. `drill_runtime.py --resume RUN_ID` resumes the runtime
+preflight; `--teardown RUN_ID` explicitly disposes of a paused runtime.
+These entry points do not resume a backup or prune yet. A stopped or
+missing service prevents resume; its disposable filesystem is not
+promised across reboot.

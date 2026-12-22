@@ -23,6 +23,7 @@ test: fmt clippy
   bash scripts/test-release-bump.sh
   bash scripts/test-release-develop.sh
   bash scripts/test-drill-manifest.sh
+  bash scripts/test-drill-runtime-offline.sh
   bash scripts/test-s3-e2e.sh
   bash scripts/test-s3-protected.sh
 

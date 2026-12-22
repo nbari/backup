@@ -28,15 +28,27 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo clippy --all-targets --all-features`: run required lint checks.
 - `cargo fmt --all -- --check`: verify formatting.
 - `just test`: check formatting, run clippy, the tests with `--nocapture`,
-  then the release script tests (`scripts/test-release-*.sh`) and the
+  then the release script tests (`scripts/test-release-*.sh`), the
   generator and manifest tests (`scripts/test-drill-manifest.sh`, Python 3.9
-  or newer). Run the drill tests unprivileged for mode-000 read denials, or
+  or newer), and the offline terminal, events and workspace tests
+  (`scripts/test-drill-runtime-offline.sh`, Python 3.11 or newer, no Podman).
+  Run the drill tests unprivileged for mode-000 read denials, or
   as root in isolation to test real owners (requires mapped IDs 1001 and
   1002). The tests report volumes that refuse non-UTF-8 names and check the
   rest of the tree there.
   Only the subsequent S3 scripts (`scripts/test-s3-e2e.sh`,
   `scripts/test-s3-protected.sh`) are skipped unless their corresponding
   `BACKUP_TEST_S3_*` variables are set.
+- `bash scripts/test-drill-runtime.sh`: Linux only (macOS and FreeBSD fail,
+  not skip), with local rootless Podman, cgroup v2 delegation of `cpu`,
+  `memory` and `pids`, at least 1,002 subordinate UIDs and GIDs, and Python
+  3.11 or newer. Unset `DOCKER_HOST`, `CONTAINER_*`, `PODMAN_*`, `AWS_*`,
+  `BACKUP_TEST_S3_*`, `PROXY` and `*_PROXY` (case-insensitive, even when
+  empty). Provision the pinned Rocky Linux 9 image in the local rootless
+  store beforehand, for example on a networked host with
+  `podman pull docker.io/library/rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4`.
+  The test never pulls or builds an image or runs `backup`. Only the
+  container integration test stays outside `just test` and CI.
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
   The release notes are the commit subjects since the previous version, so a
   subject has to say what changed for someone who uses the tool. There is no

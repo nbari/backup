@@ -22,7 +22,6 @@ import hashlib
 import os
 import stat
 import sys
-import tempfile
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -46,8 +45,8 @@ class Scale:
     mib: int
     small: int
 
-    def witness(self, version: int) -> bytes:
-        return f"drill {self.seed} {self.mib} {self.small} v{version}\n".encode()
+    def witness(self, version: int, byte_names: bool) -> bytes:
+        return f"drill {self.seed} {self.mib} {self.small} v{version} bytes={int(byte_names)}\n".encode()
 
 
 @dataclass(frozen=True)
@@ -102,7 +101,7 @@ def layout(scale: Scale, version: int, byte_names: bool) -> Mapping[bytes, Entry
         b"log": Entry(size=2 * version, changed=version),
         b"revert": Entry(size=1, changed=version),
         b"permissions": Entry(stat.S_IFREG | (0o640 if version % 2 else 0o400)),
-        b"version": Entry(size=len(scale.witness(version)), changed=version),
+        b"version": Entry(size=len(scale.witness(version, byte_names)), changed=version),
         DEEP: Entry(size=4),
     }
     parent = os.path.dirname(DEEP)
@@ -145,7 +144,7 @@ def verify(entries: Mapping[bytes, Entry]) -> None:
         raise FixtureError(f"unexpected paths: {found ^ entries.keys()!r}")
 
 
-def create(scale: Scale, byte_names: bool) -> None:
+def create(scale: Scale) -> None:
     for directory in (b"empty-dir", b"read-only", b"sticky", b"sub", b"small"):
         os.mkdir(directory)
     os.makedirs(os.path.dirname(DEEP))
@@ -170,8 +169,6 @@ def create(scale: Scale, byte_names: bool) -> None:
              b"rename-1": b"move", b"edit": b"version1"}
     for name in ODD:
         files[name] = b""
-    if byte_names:
-        files[BYTE_NAME] = b""
     for name, data in files.items():
         with open(name, "xb") as stream:
             stream.write(data)
@@ -182,12 +179,12 @@ def advance(scale: Scale, version: int, byte_names: bool) -> None:
     entries = layout(scale, version, byte_names)
     v = str(version).encode()
     if version == 1:
-        create(scale, byte_names)
+        create(scale)
     else:
         previous = version - 1
         verify(layout(scale, previous, byte_names))
         with open(b"version", "rb") as stream:
-            if stream.read() != scale.witness(previous):
+            if stream.read() != scale.witness(previous, byte_names):
                 raise FixtureError("wrong seed, scale or previous version")
         old = str(previous).encode()
         os.unlink(b"delete-" + old)
@@ -204,7 +201,7 @@ def advance(scale: Scale, version: int, byte_names: bool) -> None:
     with open(b"revert", "wb") as stream:
         stream.write(b"1" if version % 2 else v)
     with open(b"version", "wb") as stream:
-        stream.write(scale.witness(version))
+        stream.write(scale.witness(version, byte_names))
 
     for name, entry in entries.items():
         if entry.target and entry.changed == version:
@@ -230,15 +227,14 @@ def advance(scale: Scale, version: int, byte_names: bool) -> None:
     print(f"seed={scale.seed} version={version} entries={len(entries)} owners={owners}")
 
 
-def supports_byte_names() -> bool:
-    """Probe in the tree's parent, without changing the tree or its mtime."""
-    with tempfile.TemporaryDirectory(dir=b".", prefix=b".drill-probe-") as probe:
-        try:
-            with open(os.path.join(probe, BYTE_NAME), "xb"):
-                return True
-        except OSError as error:
-            if error.errno != errno.EILSEQ:
-                raise
+def create_byte_name() -> bool:
+    """The probe is the fixture entry itself, never a temporary sibling."""
+    try:
+        with open(BYTE_NAME, "xb"):
+            return True
+    except OSError as error:
+        if error.errno != errno.EILSEQ:
+            raise
     print("fixture: omitting non-UTF-8 names: output volume returned EILSEQ", file=sys.stderr)
     return False
 
@@ -271,10 +267,19 @@ def main() -> None:
     info = os.lstat(name)
     if not stat.S_ISDIR(info.st_mode):
         raise FixtureError(f"not a plain directory: {name!r}")
-    if info.st_dev != os.stat(b".").st_dev:
-        raise FixtureError(f"tree must be on its parent's volume: {name!r}")
-    byte_names = supports_byte_names()
     os.chdir(name)
+    if args.version == 1:
+        byte_names = create_byte_name()
+    else:
+        # Do not probe a live tree. The previous witness distinguishes a
+        # volume that refused the name from a missing fixture entry.
+        try:
+            os.lstat(BYTE_NAME)
+            byte_names = True
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.EILSEQ):
+                raise
+            byte_names = False
     advance(Scale(args.seed, mib, args.small), args.version, byte_names)
 
 
