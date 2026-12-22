@@ -87,6 +87,15 @@ them) or later, a format this release does not open included, so an
 unrelated catalog of an earlier release does not stop a recovery and one
 of the same backup does.
 
+Starting with the first release that reads `minimum_release:N`, a marked
+catalog newer than the reader can name the release it needs in the refusal.
+0.5.1 itself gives only the generic advice to use a newer release. Read only
+the key for that exact format from the frozen `main.Config`, in the same
+transaction as the mark and format. Accept only TEXT of at most 32 bytes,
+three canonical unsigned decimal `u64` components separated by dots. A
+missing, invalid or unreadable hint leaves the refusal unchanged. Never use
+it for admission or export it.
+
 Next format change:
 
 - Raise `CATALOG_FORMAT` alone in `src/db/sqlite.rs`. Never raise
@@ -94,6 +103,10 @@ Next format change:
   replace a fixture.
 - Append one step per format to `MIGRATIONS` in `src/db/sqlite/migrate.rs`,
   with its first release. Append its schema to `SCHEMAS` with `include_str!`.
+  The runner writes `minimum_release:N` with that step's release (`X.Y.Z`)
+  in the transaction that sets format N, including intermediate steps.
+  Creation writes only the current format's row. Neither writes a hint at
+  48, and a hint there is ignored. Include each stamp in the expected listing.
   The ignored `migration_write_schema_fixture` writes `schema-N.sql` and
   refuses a changed schema at an existing number.
 - Declare each step's expected change to the release listing in `CHANGES`

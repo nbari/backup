@@ -122,7 +122,7 @@ const KEYWORDS: &str = "ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS A
     TRUE UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE WINDOW \
     WITH WITHOUT";
 
-fn identifier(token: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn identifier(token: &str) -> std::borrow::Cow<'_, str> {
     for (open, close) in [('"', '"'), ('`', '`'), ('[', ']')] {
         if let Some(inside) = token
             .strip_prefix(open)
@@ -152,7 +152,7 @@ fn identifier(token: &str) -> std::borrow::Cow<'_, str> {
     token.into()
 }
 
-fn tokens(mut sql: &str) -> impl Iterator<Item = &str> {
+pub(super) fn tokens(mut sql: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         loop {
             sql = sql.trim_start_matches(|c: char| c.is_ascii_whitespace());

@@ -1,5 +1,7 @@
 use super::*;
 
+mod release;
+
 #[test]
 fn migration_fresh_schema_matches_format() -> Result<()> {
     let dir = tempfile::tempdir()?;

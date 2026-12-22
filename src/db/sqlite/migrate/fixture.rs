@@ -436,7 +436,7 @@ fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids()
         schemas: &[RELEASE_SCHEMA, RELEASE_SCHEMA, TARGET],
         steps: &[
             Migration {
-                release: "rebuild test",
+                release: "0.6.0",
                 apply: |tx, rebuild| {
                     rebuild.tables(tx, |tables| {
                         for name in ["Entries", "LinkGroups"] {
@@ -452,7 +452,7 @@ fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids()
                 },
             },
             Migration {
-                release: "history test",
+                release: "0.7.0",
                 apply: |tx, _| {
                     tx.execute(ADD, [])?;
                     tx.execute("INSERT INTO History SELECT count(*) FROM Versions WHERE completed_at IS NOT NULL", [])?;
@@ -469,14 +469,24 @@ fn migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids()
             .get::<_, i64>(0))?,
         4
     );
-    // The rebuild preserves all rows. The next step adds a single table
-    // after HeldVersions, with the four completed versions of the fixture.
+    // Each step adds its own stamp before public_key. The rebuild preserves
+    // all rows; History counts the four completed versions of the fixture.
     compare(
         &path,
         expected,
         &[
-            |_| Ok(()),
             |listing| {
+                let at = listing
+                    .find("  \"public_key\"")
+                    .context("Missing public key")?;
+                listing.insert_str(at, "  \"minimum_release:49\" \"0.6.0\"\n");
+                Ok(())
+            },
+            |listing| {
+                let at = listing
+                    .find("  \"public_key\"")
+                    .context("Missing public key")?;
+                listing.insert_str(at, "  \"minimum_release:50\" \"0.7.0\"\n");
                 let at = listing
                     .find("table KeyWraps ")
                     .context("Missing KeyWraps")?;

@@ -62,8 +62,8 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         "Chunks",
         &[("chunk_id", Left(S)), ("hash", Left(S)), ("size", Left(S))],
     ),
-    // Config holds the founding public key and an optional dated-head
-    // wait hint. The hint schedules prune; it is not browse history.
+    // Config holds the founding public key and optional hints for prune
+    // and for readers of earlier formats. None is browse history.
     ("Config", &[("name", Left(K)), ("value", Left(K))]),
     // Manifests: which files share chunks, how they were edited.
     (

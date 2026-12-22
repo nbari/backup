@@ -3,6 +3,7 @@
 mod copy;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub(super) mod release;
 #[cfg(test)]
 mod restart;
 mod rollback;
@@ -320,7 +321,7 @@ fn run_step_with(
             );
         }
     }
-    tx.pragma_update(None, "user_version", to)?;
+    release::stamp(&tx, to, migration.release)?;
     tx.commit()?;
     #[cfg(test)]
     restart::stop_at("commit")?;

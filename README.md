@@ -3190,6 +3190,12 @@ do not remove the journal or replace the catalog with the migration copy.
 
 **A newer format needs a newer release.**
 
+If a newer catalog records the first release that can read or migrate its
+format, `backup` names that release when it refuses the catalog. This starts
+with the first release that reads the hint. Version 0.5.1 itself only says
+to use a newer release, as does a reader that finds no usable hint for that
+format. You do not need to start a new backup.
+
 Formats before 0.5.1 (including catalog format 45 of 0.5.0) are not carried
 forward. Keep the earlier release to read that history. To start a new
 history, use `backup new` and `backup run`. `show` lists an unsupported

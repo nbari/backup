@@ -89,7 +89,13 @@ fn commit_state(dir: &Path, state: &str) -> Result<()> {
     match state {
         "supported" => {}
         "current" => conn.pragma_update(None, "user_version", STEP.current)?,
-        "newer" => conn.pragma_update(None, "user_version", STEP.current + 1)?,
+        "newer" => {
+            conn.pragma_update(None, "user_version", STEP.current + 1)?;
+            conn.execute(
+                "INSERT INTO Config VALUES (?1, '7.1.0')",
+                [format!("minimum_release:{}", STEP.current + 1)],
+            )?;
+        }
         "below" => conn.pragma_update(None, "user_version", STEP.oldest - 1)?,
         "foreign" => conn.pragma_update(None, "application_id", 0x0bad_f00d)?,
         "unmarked" => conn.pragma_update(None, "application_id", 0)?,

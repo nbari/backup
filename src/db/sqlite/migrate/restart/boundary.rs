@@ -86,6 +86,10 @@ pub(in crate::db::sqlite::migrate) fn before_live(parent: &Path, resolved: &Path
 pub(in crate::db::sqlite::migrate) fn live_closed() -> Result<()> {
     match std::env::var(CASE).as_deref() {
         Ok("close") => anyhow::bail!("Injected live close failure"),
+        Ok("newer" | "newer-hint" | "newer-invalid") => {
+            let root = PathBuf::from(std::env::var_os(ROOT).context("Missing root")?);
+            fs::rename(root.join("t.db"), root.join("real/cfg/t.db"))?;
+        }
         Ok("classify-error") => {
             // A real SQLite error on the next read-only connection, not an
             // error from the close hook. Keep the recovered inode observable.
@@ -143,7 +147,7 @@ fn live_boundary_process() -> Result<()> {
             );
             assert!(!fs::read(main)?.windows(8).any(|part| part == b":applied"));
         }
-        "close" | "classify-error" | "disagree" => {
+        "close" | "classify-error" | "disagree" | "newer" | "newer-hint" | "newer-invalid" => {
             let reads = if case == "close" { 2 } else { 3 };
             assert_eq!(
                 count,
@@ -153,6 +157,9 @@ fn live_boundary_process() -> Result<()> {
             assert!(result.is_err(), "{case}: post-write fault was accepted");
             let err = refusal(result)?;
             let message = format!("{err:#}");
+            if case.starts_with("newer") {
+                newer::check(&main, &err, &case)?;
+            }
             let reason = match case.as_str() {
                 "close" => "Injected live close failure",
                 "classify-error" => "Cannot classify catalog after live rollback",
@@ -203,6 +210,8 @@ fn live_boundary_process() -> Result<()> {
     Ok(())
 }
 
+mod newer;
+
 #[tokio::test]
 async fn live_rollback_boundary() -> Result<()> {
     for case in [
@@ -216,6 +225,9 @@ async fn live_rollback_boundary() -> Result<()> {
         "wal",
         "shm",
         "disagree",
+        "newer",
+        "newer-hint",
+        "newer-invalid",
         "classify-error",
         "close",
     ] {
@@ -230,6 +242,9 @@ async fn live_rollback_boundary() -> Result<()> {
                 .create(dir)?;
         }
         symlink(root.join("real"), root.join("via"))?;
+        if case.starts_with("newer") {
+            newer::prepare(root, case)?;
+        }
         interrupt_test(WRITER, &real, "delete", "spill", Some("current")).await?;
         for name in FILES {
             fs::copy(real.join(name), other.join(name))?;

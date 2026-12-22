@@ -2948,6 +2948,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         return check_catalog_format(&tx, db_path);
     }
 
+    tx.execute_batch(CONFIG_SCHEMA)?;
     tx.execute_batch(METADATA_SCHEMA)?;
     tx.execute_batch(&[ENTRY_INDEXES, STAT_CACHE_SCHEMA, LINK_SCHEMA, UNREAD_SCHEMA].concat())?;
     tx.execute_batch(DESTINATION_SCHEMA)?;
@@ -2955,18 +2956,18 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     tx.execute_batch(delete_intents::SCHEMA)?;
     tx.execute_batch(contents::SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-    tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
+    migrate::release::stamp_current(&tx)?;
     tx.commit()?;
 
     Ok(())
 }
 
-const METADATA_SCHEMA: &str = "CREATE TABLE Config (
+const CONFIG_SCHEMA: &str = "CREATE TABLE Config (
             name TEXT PRIMARY KEY,
             value TEXT NOT NULL
-        ) STRICT;
+        ) STRICT";
 
-        CREATE TABLE Contents (
+const METADATA_SCHEMA: &str = "CREATE TABLE Contents (
             content_id INTEGER PRIMARY KEY,
             hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
             size INTEGER NOT NULL CHECK (size >= 0),
@@ -3079,19 +3080,25 @@ pub(crate) enum CatalogFormat {
     Current,
     Supported(i64),
     TooOld(i64),
-    Newer(i64),
+    Newer(i64, Option<String>),
     Legacy,
     Foreign,
 }
 
 fn classify(conn: &Connection, oldest: i64, current: i64) -> Result<CatalogFormat> {
+    // Keep the mark, format and any release hint together. Initialization
+    // already holds a transaction; a plain probe needs one of its own.
+    let _read = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     if application_id(conn)? != APPLICATION_ID {
         return unmarked_format(conn);
     }
     let format = format_number(conn)?;
     Ok(match format {
         n if n == current => CatalogFormat::Current,
-        n if n > current => CatalogFormat::Newer(n),
+        n if n > current => CatalogFormat::Newer(n, migrate::release::report(conn, n)),
         n if n >= oldest => CatalogFormat::Supported(n),
         n => CatalogFormat::TooOld(n),
     })
@@ -3160,11 +3167,17 @@ impl CatalogFormat {
                 formats.oldest
             ))
             .into()),
-            Self::Newer(format) => Err(UnsupportedFormat(format!(
-                "Catalog format {format} is not supported by this version of backup. The newest supported format is {}. Use a newer release.",
-                formats.current
-            ))
-            .into()),
+            Self::Newer(format, report) => {
+                let advice = report.map_or_else(
+                    || ". Use a newer release".to_owned(),
+                    |note| format!("; {note}"),
+                );
+                Err(UnsupportedFormat(format!(
+                    "Catalog format {format} is not supported by this version of backup. The newest supported format is {}{advice}.",
+                    formats.current
+                ))
+                .into())
+            }
             Self::Legacy => Err(UnsupportedFormat(
                 "This backup was created by an earlier version of backup (0.1.x). Use the release that wrote it to read it.".to_owned(),
             )

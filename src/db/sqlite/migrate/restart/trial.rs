@@ -105,20 +105,19 @@ fn hot_trial_writer() -> Result<()> {
     conn.close().map_err(|(_, err)| err)?;
     let recoverable = matches!(state.as_str(), "current" | "supported");
     let expected = match state.as_str() {
-        "current" | "supported" => {
-            assert_eq!(
-                committed,
-                if state == "current" {
-                    STEP.current
-                } else {
-                    STEP.oldest
-                }
-            );
+        "current" => {
+            assert_eq!(committed, STEP.current);
+            String::new()
+        }
+        "supported" => {
+            assert_eq!(committed, STEP.oldest);
             String::new()
         }
         "newer" => {
             assert_eq!(committed, STEP.current + 1);
-            format!("a newer catalog of format {committed}")
+            format!(
+                "a newer catalog of format {committed}; the catalog reports that format {committed} needs backup 7.1.0 or later"
+            )
         }
         "below" => format!("below the supported floor (format {committed})"),
         "foreign" => "a foreign database".to_owned(),

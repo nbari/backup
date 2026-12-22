@@ -82,6 +82,18 @@ fn playback(path: &Path, site: &str) -> Result<i64> {
     super::scratch::after(mark, closed)
 }
 
+// Keep the original mismatch labels independent of any release report.
+fn classification(found: &CatalogFormat) -> String {
+    match found {
+        CatalogFormat::Current => "Current".to_owned(),
+        CatalogFormat::Supported(n) => format!("Supported({n})"),
+        CatalogFormat::TooOld(n) => format!("TooOld({n})"),
+        CatalogFormat::Newer(n, _) => format!("Newer({n})"),
+        CatalogFormat::Legacy => "Legacy".to_owned(),
+        CatalogFormat::Foreign => "Foreign".to_owned(),
+    }
+}
+
 pub(in crate::db::sqlite::migrate) fn finish(
     path: &Path,
     formats: Formats,
@@ -102,10 +114,18 @@ pub(in crate::db::sqlite::migrate) fn finish(
     } else {
         CatalogFormat::Supported(trial)
     };
-    anyhow::ensure!(
-        found == expected,
-        "Live rollback classification {found:?} differs from private trial {expected:?} (format {trial})"
-    );
+    if found != expected {
+        let note = if let CatalogFormat::Newer(_, Some(report)) = &found {
+            format!("; {report}")
+        } else {
+            String::new()
+        };
+        anyhow::bail!(
+            "Live rollback classification {} differs from private trial {} (format {trial}){note}",
+            classification(&found),
+            classification(&expected)
+        );
+    }
     Ok(fresh)
 }
 
@@ -123,8 +143,9 @@ pub(super) fn recovered_format(path: &Path, formats: Formats) -> Result<i64> {
         match super::scratch::after(found, close(fresh, "Cannot close private classification"))? {
             CatalogFormat::Current => formats.current,
             CatalogFormat::Supported(n) => n,
-            CatalogFormat::Newer(n) => {
-                anyhow::bail!("Private rollback gives a newer catalog of format {n}")
+            CatalogFormat::Newer(n, report) => {
+                let note = report.map_or_else(String::new, |text| format!("; {text}"));
+                anyhow::bail!("Private rollback gives a newer catalog of format {n}{note}")
             }
             CatalogFormat::TooOld(n) => {
                 anyhow::bail!(
