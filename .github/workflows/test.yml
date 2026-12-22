@@ -69,3 +69,6 @@ jobs:
 
       - name: Test
         run: cargo test --locked -- --nocapture
+
+      - name: Test drill generator and manifest
+        run: bash scripts/test-drill-manifest.sh

@@ -15,13 +15,14 @@ _release-bump-metadata version:
 # `--locked` keeps the suite check-only: a lockfile that is out of date fails, it
 # is not rewritten. `just bump` runs it too.
 #
-# Check-only local suite: formatting, clippy, the tests, the release scripts and
+# Check-only local suite: formatting, clippy, the tests, release and drill scripts and
 # the S3 end-to-end tests (each skipped unless its BACKUP_TEST_S3_* variables are
 # set: a bucket for the first, an administrator's key for the protected bucket)
 test: fmt clippy
   cargo test --locked -- --nocapture
   bash scripts/test-release-bump.sh
   bash scripts/test-release-develop.sh
+  bash scripts/test-drill-manifest.sh
   bash scripts/test-s3-e2e.sh
   bash scripts/test-s3-protected.sh
 

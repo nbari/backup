@@ -27,10 +27,16 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo test`: run unit and doc tests.
 - `cargo clippy --all-targets --all-features`: run required lint checks.
 - `cargo fmt --all -- --check`: verify formatting.
-- `just test`: check formatting, run clippy, the tests with `--nocapture`, then
-  the release script tests (`scripts/test-release-*.sh`) and the S3 scripts
-  (`scripts/test-s3-e2e.sh`, `scripts/test-s3-protected.sh`), each skipped
-  unless its `BACKUP_TEST_S3_*` variables are set.
+- `just test`: check formatting, run clippy, the tests with `--nocapture`,
+  then the release script tests (`scripts/test-release-*.sh`) and the
+  generator and manifest tests (`scripts/test-drill-manifest.sh`, Python 3.9
+  or newer). Run the drill tests unprivileged for mode-000 read denials, or
+  as root in isolation to test real owners (requires mapped IDs 1001 and
+  1002). The tests report volumes that refuse non-UTF-8 names and check the
+  rest of the tree there.
+  Only the subsequent S3 scripts (`scripts/test-s3-e2e.sh`,
+  `scripts/test-s3-protected.sh`) are skipped unless their corresponding
+  `BACKUP_TEST_S3_*` variables are set.
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
   The release notes are the commit subjects since the previous version, so a
   subject has to say what changed for someone who uses the tool. There is no
