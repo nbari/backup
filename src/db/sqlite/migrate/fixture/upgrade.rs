@@ -3,6 +3,7 @@
 mod recovery;
 mod replay;
 mod restored;
+mod working;
 
 use super::{
     Change, Formats, Migration, RELEASE_SCHEMA, SqliteCatalog, bring_forward, check_formats,
@@ -17,7 +18,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result};
-use replay::Capture;
+use replay::{Bucket, Capture};
 use rusqlite::Connection;
 use std::{
     fs,
@@ -123,12 +124,18 @@ fn compare(path: &Path, expected: &str, formats: Formats) -> Result<()> {
     Ok(())
 }
 
-fn migrated(input: &Path) -> Result<(TempDir, String)> {
-    check_formats(UPGRADE, CHANGES)?;
+fn private_copy(input: &Path) -> Result<TempDir> {
     let dir = temp_config()?;
     let path = dir.path().join("t.db");
     fs::copy(input, &path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok(dir)
+}
+
+fn migrated(input: &Path) -> Result<(TempDir, String)> {
+    check_formats(UPGRADE, CHANGES)?;
+    let dir = private_copy(input)?;
+    let path = dir.path().join("t.db");
     let mut expected = fs::read_to_string(data().join("t.expected"))?;
     let lock = CatalogLock::try_acquire(dir.path(), "t")?;
     bring_forward(&path, &lock)?;
@@ -173,8 +180,11 @@ async fn release_051_migrates_intact_and_restores_from_either_site() -> Result<(
     let [_, remote] = &capture.destinations;
     for site in &capture.destinations {
         let cfg = temp_config()?;
-        let target =
-            capture.relocate(cfg.path(), &original.path().join("t.db"), listing.clone())?;
+        let target = capture.relocate(
+            cfg.path(),
+            (&original.path().join("t.db"), listing.clone()),
+            Bucket::Shared,
+        )?;
         let _served = if site.id == remote.id {
             Some(remote.serve(&target)?)
         } else {

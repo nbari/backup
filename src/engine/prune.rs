@@ -12,6 +12,8 @@ mod heads;
 mod live;
 mod packs;
 mod preflight;
+#[cfg(test)]
+pub(crate) mod r2_testing;
 mod repack;
 mod sweep;
 

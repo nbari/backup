@@ -111,9 +111,26 @@ reported failure, `sub/name-` followed by byte `ff`, and the exact rest
 of the tree. Never trim the selection or the catalog comparison, or skip
 either recovery. Recovery migrates the frozen publication in staging;
 adoption clears publication credit and pending prune work, so never use
-the adopted catalog for the listing comparison. Continued use is step E of
-`docs/design/design-60.md`. Never edit the saved objects. Keep the older
-candidates separate and set object ages explicitly. Read the bundle only
+the adopted catalog for the listing or pending-work comparison.
+
+`upgrade::working` compares a separate copy before relocation. At 48 a
+test predecessor and a step recording the retained IDs exercise the
+locked writer. From the first bump, migrate the untouched 48 through
+the production chain instead. No format override reaches the workers.
+Replace only the configured source with a private new directory for
+the run; never scan or rewrite the historical paths. Check plain and
+deep verify, the original pack receipts and barrier, and both sites'
+seals. Restore 2, 3, 4 and 6 before keeping the last two, then 6 and 7
+with the new source gone.
+
+Serialize recovery at the recorded loopback prefix. Verify the sibling
+above its floor without a known digest, with and without a matching
+recovered image commitment. Admission authenticates the frozen tips;
+only cleanup replays add generation 1 below witnesses 8 and 9. Share
+`prune::r2_testing::BUCKET` for R2: a current lock refusal, not just a
+pending intent, must pin the older closure without local state. Keep
+the barrier while a retiring pack is still locked. Never edit the
+saved objects. Set object ages explicitly. Read the bundle only
 at run time from `CARGO_MANIFEST_DIR`. Missing files fail the checkout
 tests; build the crate archive without running these tests, since it
 excludes the bundle.

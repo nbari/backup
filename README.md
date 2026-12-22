@@ -3114,15 +3114,25 @@ restore every retained version from disk and S3 separately with each
 recipient's phrase. They also recover the original publication with each
 phrase and check that a failed catalog check leaves nothing installed.
 
+On a separate copy, a test migration ends at the real current format.
+The tests run a backup of a new source, remove that source, verify by
+size and by digest, and resume the interrupted prune. They restore all
+four old versions before applying a new retention rule, then restore
+the surviving old version and the new one. Other replays check admission
+of the original heads, verification of a second destination after
+recovery, and cleanup below the two retained heads. The S3 and R2
+replays use loopback buckets, not a provider.
+
 Each restore probes its output directory. On filesystems that accept
 arbitrary filename bytes (typically on Linux and FreeBSD), the entire
 tree must match. Where the probe reports an illegal byte sequence
-(`EILSEQ`, as on macOS APFS), the restore must report just one failed
+(`EILSEQ`, as on macOS APFS), restoring a captured version must report just one failed
 file, `sub/name-` followed by byte `ff`. Everything else must still
 match exactly. Both recovery routes and the full catalog comparison run
 in either case.
 
-Ordinary tests never regenerate the bundle. The crate archive omits it:
+Checkout tests fail if the bundle is missing and never regenerate it.
+The crate archive omits it:
 build the archive, but run these tests from a source checkout.
 
 `new` and `recover` install one closed catalog file already in write-ahead

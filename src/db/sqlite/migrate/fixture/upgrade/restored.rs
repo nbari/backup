@@ -151,9 +151,56 @@ fn check_tree(into: &Path, source: &Path, expected: &Tree) -> Result<()> {
 impl Capture {
     pub(super) async fn restore(&self, cfg: &Path, version: i64, phrase: &str) -> Result<()> {
         let source = hex::decode(&self.source_hex)?;
-        let source = Path::new(OsStr::from_bytes(&source));
-        let mut expected: Tree =
-            serde_json::from_slice(&fs::read(data().join(format!("{version}.json")))?)?;
+        Snapshot {
+            source: PathBuf::from(OsStr::from_bytes(&source)),
+            version,
+            entries: serde_json::from_slice(&fs::read(data().join(format!("{version}.json")))?)?,
+        }
+        .restore(cfg, phrase)
+        .await
+    }
+}
+
+pub(super) struct Snapshot {
+    source: PathBuf,
+    version: i64,
+    entries: Tree,
+}
+
+impl Snapshot {
+    pub(super) fn new_source(root: &Path) -> Result<Self> {
+        let mut entries = Tree::new();
+        for (name, kind) in [("", "dir"), ("new", "file")] {
+            let path = root.join(name);
+            let m = path.symlink_metadata()?;
+            entries.insert(
+                hex::encode(name),
+                Entry {
+                    kind: kind.into(),
+                    mode: m.mode() & 0o7777,
+                    uid: m.uid(),
+                    gid: m.gid(),
+                    mtime: (m.mtime(), m.mtime_nsec()),
+                    bytes_hex: if m.is_file() {
+                        hex::encode(fs::read(path)?)
+                    } else {
+                        String::new()
+                    },
+                    links: Vec::new(),
+                },
+            );
+        }
+        Ok(Self {
+            source: root.to_owned(),
+            version: 7,
+            entries,
+        })
+    }
+
+    pub(super) async fn restore(self, cfg: &Path, phrase: &str) -> Result<()> {
+        let source = self.source.as_path();
+        let version = self.version;
+        let mut expected = self.entries;
         let owners = recorded_owners(&cfg.join("t.db"), version, source)?;
         assert_eq!(owners.len(), expected.len());
         for (name, entry) in &expected {
@@ -175,13 +222,14 @@ impl Capture {
         )
         .await?;
         assert_eq!(report.version, version);
-        if byte_names {
+        let relative = Path::new("sub").join(OsStr::from_bytes(BYTE_NAME));
+        let byte_name = hex::encode(relative.as_os_str().as_bytes());
+        if byte_names || !expected.contains_key(&byte_name) {
             assert!(report.is_complete(), "{report:?}");
         } else {
             let [(path, reason)] = report.failed.as_slice() else {
                 anyhow::bail!("expected one refused name: {report:?}");
             };
-            let relative = Path::new("sub").join(OsStr::from_bytes(BYTE_NAME));
             assert_eq!(path, &source.join(&relative));
             // The lookup can fail directly, or the final rename can add context.
             let refusal = io::Error::from_raw_os_error(libc::EILSEQ);
@@ -194,9 +242,7 @@ impl Capture {
             assert!(report.left_out.is_empty(), "{report:?}");
             assert_eq!(report.restored + 1, report.selected);
             assert_eq!(report.others_made, report.others_selected);
-            expected
-                .remove(&hex::encode(relative.as_os_str().as_bytes()))
-                .context("missing byte name")?;
+            expected.remove(&byte_name).context("missing byte name")?;
         }
         check_tree(into.path(), source, &expected)
     }
@@ -208,7 +254,11 @@ async fn release_051_reports_only_the_unrepresentable_name() -> Result<()> {
     let (original, listing) = super::migrated(&data().join("t.db"))?;
     let capture = Capture::read()?;
     let cfg = super::temp_config()?;
-    capture.relocate(cfg.path(), &original.path().join("t.db"), listing)?;
+    capture.relocate(
+        cfg.path(),
+        (&original.path().join("t.db"), listing),
+        super::Bucket::Shared,
+    )?;
     capture.disk(&cfg.path().join("disk"))?;
     REFUSED_NAME
         .scope(

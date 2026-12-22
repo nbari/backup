@@ -17,6 +17,8 @@ use rusqlite::Transaction;
 use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt as _, path::Path};
 use zeroize::Zeroizing;
 
+static RECORDED_PREFIX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl Capture {
     fn commitment(&self) -> Result<&str> {
         let [disk, _] = &self.destinations;
@@ -84,8 +86,7 @@ async fn release_051_recovers_in_staging_with_either_phrase() -> Result<()> {
     let before = tree(source.path())?;
     let _formats = test_formats(RECOVERY);
 
-    // This test alone serves the original logical prefix. The next
-    // recovery sees the moved source with that peer unavailable.
+    let _guard = RECORDED_PREFIX.lock().await;
     for phrase in [FOUNDING_PHRASE, OTHER_PHRASE] {
         let cfg = temp_config()?;
         let recovery = Recovery::begin(cfg.path(), "t")?;
@@ -138,6 +139,95 @@ async fn release_051_recovers_in_staging_with_either_phrase() -> Result<()> {
         );
         capture.restore(cfg.path(), 2, phrase).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_051_verify_accepts_only_the_recovered_image_sibling() -> Result<()> {
+    use crate::engine::{
+        lock::CatalogLock,
+        verify::{HeadState, verify},
+        wkey,
+    };
+
+    let _guard = RECORDED_PREFIX.lock().await;
+    let capture = Capture::read()?;
+    let [disk, peer] = &capture.destinations;
+    let source = TempRoot::new()?;
+    capture.disk(source.path())?;
+    let served = peer.serve(&peer.target)?;
+    let frozen = served.objects();
+    let cfg = temp_config()?;
+    let cfg = cfg.path();
+    let recovered = Recovery::begin(cfg, "t")?
+        .recover(
+            source.path().to_str().context("disk target")?,
+            None,
+            || Ok(Zeroizing::new(FOUNDING_PHRASE.to_owned())),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+    assert_eq!(recovered.generation, 9);
+    let path = cfg.join("t.db");
+    let catalog = SqliteCatalog::open_to_read(&path)?;
+    assert!(wkey::load_keys(cfg, "t", &catalog.public_key()?)?.is_some());
+    assert!(catalog.head_evidence(disk.id, 9)?.ours.is_some());
+    let evidence = catalog.head_evidence(peer.id, 9)?;
+    assert_eq!(evidence.ours, None);
+    assert_eq!(
+        hex::encode(evidence.image_commitment.context("image")?),
+        capture.commitment()?
+    );
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .find(|d| d.id == peer.id)
+        .context("sibling")?;
+    assert_eq!(dest.target, peer.target);
+    assert_eq!(dest.heads.floor.map(|f| f.0), Some(8));
+    drop(catalog);
+
+    let check = || async {
+        let report = verify(cfg, "t", None, None).await?;
+        assert_eq!(report.heads.len(), 2);
+        let mut heads = report.heads.into_iter();
+        let source = heads.next().context("source head")?;
+        assert_eq!(
+            source.state,
+            HeadState::Current {
+                generation: 9,
+                version: Some(6),
+                ahead: false
+            }
+        );
+        let sibling = heads.next().context("sibling head")?;
+        assert_eq!(sibling.name, peer.target);
+        Ok::<_, anyhow::Error>(sibling.state)
+    };
+    assert_eq!(
+        check().await?,
+        HeadState::Current {
+            generation: 9,
+            version: Some(6),
+            ahead: true
+        }
+    );
+    {
+        let _lock = CatalogLock::try_acquire(cfg, "t")?;
+        assert_eq!(
+            rusqlite::Connection::open(&path)?.execute(
+                "UPDATE Publications SET image_commitment=zeroblob(32) WHERE gen=9 AND recovered=1",
+                [],
+            )?,
+            1
+        );
+    }
+    let refused = check().await?;
+    assert!(
+        matches!(&refused, HeadState::Refused { summary, .. } if summary.starts_with("NEWER: generation 9,")),
+        "{refused:?}"
+    );
+    assert_eq!(served.objects(), frozen);
     Ok(())
 }
 

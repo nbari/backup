@@ -1,4 +1,5 @@
 use super::{credentials::kept_versions, *};
+pub(super) use crate::engine::prune::r2_testing::{BUCKET, answers};
 use crate::storage::s3::mock::{ACCOUNT, State, cloud};
 
 mod dispatch;
@@ -6,33 +7,6 @@ mod locks;
 mod places;
 mod policy;
 mod sweep;
-
-// The two capability reads name no prefix. Only these tests share cloud().
-pub(super) static BUCKET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-pub(super) fn answers(
-    mut hook: impl FnMut(&Request, &mut State) -> Option<Answer> + Send + 'static,
-) {
-    cloud().hook(move |request, state| {
-        let answer = hook(request, state).unwrap_or_else(|| {
-            if request.query.contains_key("object-lock") || request.query.contains_key("versioning")
-            {
-                Reply::error(403, "AccessDenied").into()
-            } else {
-                state.answer(request).into()
-            }
-        });
-        Some(match answer {
-            Answer::Reply(reply)
-                if matches!(request.method.as_str(), "PUT" | "HEAD" | "GET")
-                    || (request.method == "POST" && request.query.contains_key("uploadId")) =>
-            {
-                reply.header("x-amz-version-id", "upload-id").into()
-            }
-            other => other,
-        })
-    });
-}
 
 async fn history(hosts: &[&str]) -> Result<Fixture> {
     answers(|_, _| None);
