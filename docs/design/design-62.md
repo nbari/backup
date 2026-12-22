@@ -209,8 +209,9 @@ written with correct escaping, mode 0600. The drill executes exactly the
 extracted arguments in the guest and keeps the README revision, the block
 digests and a sanitized record of the expanded arguments. The procedure
 covers: what to have kept, install, the s3m entry and the credentials it
-needs (read and list for recovery, write for the first run, prune access
-only for the machine that prunes), stopping the old host's schedule before
+needs (read and list for recovery, routine read/write for a run, and
+deletion for prune; a separate prune key is optional where grants can be
+scoped), stopping the old host's schedule before
 any writer, `recover`, the expected `verify` result, `restore`, putting the
 checked tree back at the source path inside the new machine (never over a
 live source, an empty mount or the root), checking it, the first `run`, and
@@ -410,9 +411,10 @@ both passes. Only the checker receives the expected manifests, by a private
 stream.
 
 **Source placement.** Each new machine shows its configured directories
-(`show`), mounts fresh private storage at the same parent as the creator,
-puts the restored tree there, rechecks it against the previous manifest
-before the deliberate change, then runs.
+(`show`), mounts fresh private storage at the recorded mount point (not at
+the source's parent unless that is the mount point), puts the restored tree
+there, rechecks it against the previous manifest before the deliberate
+change, then verifies that the run scanned files and skipped or tore none.
 
 **Local S3.** The drill's RustFS shares a private network namespace with the
 guest (literal loopback), never-versioned and lock-off as the README's local
@@ -432,6 +434,11 @@ link and issue index after publication. Local rehearsals do not qualify a
 release. Cost counts five deep checks and eight full restores (about 13
 payload reads before other traffic), per phase, through the pause; local
 runs check free space for the simultaneous trees, store and scratch.
+
+Step 4 also requires store proof on explicit teardown: after stopping
+writers, verify ownership, remove only the recorded store roots, and
+independently prove absence before issuing a cleanup receipt or stopping
+the service. A missing proof is not a clean teardown.
 
 **Runtime-only check.** `python3 -EsB scripts/drill_runtime.py` checks the
 fresh disk roles without a backup binary, source or destination. Run

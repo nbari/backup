@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+if (( $# )); then
+    [[ $# == 4 && $1 == --integration ]] || exit 2
+    [[ $(uname -s) == Linux ]] || { echo "disk integration requires Linux" >&2; exit 1; }
+    archive=$(cd -- "$(dirname -- "$2")" && pwd)/$(basename -- "$2")
+    checksums=$(cd -- "$(dirname -- "$3")" && pwd)/$(basename -- "$3")
+fi
+cd "$(dirname "$0")"
+python3 -IB - <<'PY'
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, os.getcwd())
+from drill_archive import ArchiveError, verify
+from drill_disk_proof import CREDIT, RETENTION, Tip, prune_report, recovery_refusal, retained_heads, scan_report, verify_report
+from drill_disk_session import DrillFailure, Procedure, Result
+from drill_procedure import ProcedureError, parse
+from drill_terminal import PatternFrame, TerminalError, TerminalFault, Turn, drive
+
+
+def rejects(label, fault, test):
+    try:
+        test()
+    except fault as error:
+        print(f"mutation refused: {label}: {error}")
+    else:
+        raise AssertionError(f"mutation passed: {label}")
+
+
+readme = Path("../README.md").read_text()
+assert parse(readme)["verify-deep"].expand({"CONFIG": "/catalog", "NAME": "safe"})[-1] == "--deep"
+block = re.search(r"<!-- drill:verify -->\n```bash\n.*\n```\n", readme)[0]
+other = re.search(r"<!-- drill:verify-deep -->\n```bash\n.*\n```\n", readme)[0]
+for label, mutant in {
+    "changed flag": readme.replace(other, other.replace("--deep", "--repair")),
+    "extra command": readme.replace(block, block.replace("\n```\n", "\nfalse\n```\n")),
+    "bad quoting": readme.replace(block, block.replace('"{NAME}"', '"{NAME}')),
+    "missing README block": readme.replace(block, ""),
+    "reordered blocks": readme.replace(block, "@block@").replace(other, block).replace("@block@", other),
+    "substitution": readme.replace(block, block.replace('"{NAME}"', '"$(id)"')),
+    "redirection": readme.replace(block, block.replace('"{NAME}"', '"{NAME}" > log')),
+    "unknown placeholder": readme.replace(block, block.replace('{NAME}', '{OTHER}')),
+    "unmarked command block": readme.replace(block, "```sh\nbackup verify rehearsal --repair\n```\n\n" + block),
+    "unmarked tilde fence": readme.replace(block, "  ~~~bash\nfalse\n  ~~~\n\n" + block),
+    "unmarked indented command": readme.replace(block, "    backup verify rehearsal --repair\n\n" + block),
+}.items():
+    rejects(label, ProcedureError, lambda: parse(mutant))
+
+with tempfile.TemporaryDirectory() as temp:
+    path = Path(temp)
+    archive = path / "backup-0.5.1-x86_64-unknown-linux-musl.tar.gz"
+    sums = path / "SHA256SUMS"
+    def package(binary):
+        directory = archive.name.removesuffix(".tar.gz")
+        with tarfile.open(archive, "w:gz") as bundle:
+            top = tarfile.TarInfo(directory)
+            top.type = tarfile.DIRTYPE
+            bundle.addfile(top)
+            entry = tarfile.TarInfo(directory + "/backup")
+            entry.size = len(binary)
+            bundle.addfile(entry, io.BytesIO(binary))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        sums.write_text(f"{digest}  {archive.name}\n")
+        return digest
+
+    trusted = package(b"trusted executable")
+    assert verify(archive, sums, trusted).digest == trusted
+    wrong = package(b"substituted executable")
+    assert verify(archive, sums, wrong).digest == wrong
+    rejects("matching wrong archive/checksums pair", ArchiveError, lambda: verify(archive, sums, trusted))
+
+    written = path / "answer"
+    script = """
+import pathlib,sys
+with open('/dev/tty', 'r+b', buffering=0) as tty:
+    tty.write(b"catalog generation 8\\nInstall it? Type yes to continue: ")
+    pathlib.Path(sys.argv[1]).write_bytes(tty.readline())
+"""
+    ending = b"Install it? Type yes to continue: "
+    try:
+        drive((sys.executable, "-c", script, str(written)),
+              (Turn(PatternFrame(re.escape(b"catalog generation 9\n" + ending), ending), b"yes", 2),),
+              exit_timeout=2, total=3)
+    except TerminalError as error:
+        assert error.fault is TerminalFault.PROMPT and written.read_bytes() == b"no\n"
+    else:
+        raise AssertionError("wrong generation accepted")
+    print("mutation refused: wrong generation: answered no")
+
+tip = Tip(9, 7, 4)
+report = (b'Checked 5 recorded pack copy(ies) across 1 destination(s) for "rehearsal".\n'
+          b"  /drill-disk: retention publication is pending; recovering the latest version "
+          b"from there alone is not confirmed until it is published.\n"
+          b"Catalog heads:\n  /drill-disk: generation 9 (version 7), as on record\n")
+for deep in (False, True):
+    repair = b" --deep" if deep else b""
+    reason = (b"Error: Retention publication is pending at 1 destination(s).\n"
+              b"Run `backup verify rehearsal --repair" + repair + b"` to repair the destination(s).\n")
+    verify_report(Result(1, report, reason, 0), tip, 5, reason=RETENTION, deep=deep)
+    rejects("extra verify error", DrillFailure, lambda: verify_report(
+        Result(1, report, reason + b"Found damaged copy.\n", 0), tip, 5, reason=RETENTION, deep=deep))
+    rejects("C/D given the credit reason", DrillFailure, lambda: verify_report(
+        Result(1, report, reason.replace(RETENTION.encode(), CREDIT.encode()), 0),
+        tip, 5, reason=RETENTION, deep=deep))
+    rejects("A/B given the retention reason", DrillFailure, lambda: verify_report(
+        Result(1, report, reason, 0), tip, 5, reason=CREDIT, deep=deep))
+    credited = (report.splitlines(keepends=True)[0]
+                + b"This catalog was recovered and has no publication credit at 1 destination(s) yet. "
+                  b"The newest catalog head there is one this catalog knows, but the catalog it names "
+                  b"there was not checked: this check checks only a catalog it has credit for. "
+                  b"`backup run rehearsal` or `backup verify rehearsal --repair` publishes this catalog "
+                  b"there, and a check after that checks it:\n"
+                  b"  /drill-disk: this catalog was recovered from generation 9 and has no publication credit "
+                  b"there yet; the newest head there, generation 9, is one this catalog knows, and the "
+                  b"catalog it names there (its manifest and pieces) was not checked\n"
+                + b"".join(report.splitlines(keepends=True)[-2:]))
+    credit_error = reason.replace(RETENTION.encode(), CREDIT.encode())
+    verify_report(Result(1, credited, credit_error, 0), tip, 5, reason=CREDIT, deep=deep)
+    rejects("credit missing plus pack damage", DrillFailure, lambda: verify_report(
+        Result(1, credited + b"Gone or damaged pack copies: 1.\n", credit_error, 0), tip, 5,
+        reason=CREDIT, deep=deep))
+
+dest = dict.fromkeys(("canary", "earliest_retry", "deferred_packs", "kept_packs", "locked_heads",
+                      "foreign_heads", "locked_count", "reasons", "timed", "held", "confirmations",
+                      "blockers", "waiting_for_heads", "delete_samples"), 0)
+dest.update(label="/drill-disk", catalog=2)
+summary = dict(versions=0, retention_pending=None, selection_deferred=False, destinations=[dest])
+def sweep():
+    return prune_report(Result(0, json.dumps(
+        dict(schema=1, ok=True, error=None, summary=summary)).encode(), b"", 0), 0, sweep=True)
+assert sweep()["catalog"] == 2
+dest["waiting_for_heads"] = True
+rejects("deferred sweep reported done", DrillFailure, sweep)
+dest.update(waiting_for_heads=False, catalog=0)
+rejects("zero-object sweep reported done", DrillFailure, sweep)
+
+scanned = "Scanned 27 files (27 read, the others unchanged).\n"
+scan_report(scanned, 27)
+for label, output in {
+    "zero files scanned": scanned.replace("27", "0"),
+    "only some placed files scanned": scanned.replace("27", "26"),
+    "run skipped a source": scanned + "Skipped 1 entries. See log: skipped.log\n",
+    "run read a torn file": scanned + "1 files changed while they were read: see log\n",
+}.items():
+    rejects(label, DrillFailure, lambda: scan_report(output, 27))
+for reason in (b"no slot this phrase opens", b"no such head", b"below generation floor"):
+    recovery_refusal(Result(1, b"", reason, 0), re.escape(b"\n" + reason))
+    rejects("wrong recovery refusal", DrillFailure,
+            lambda: recovery_refusal(Result(1, b"", b"unrelated error", 0), re.escape(b"\n" + reason)))
+retained_heads({1, 2, 3}, {4, 5}, tip=Tip(3, 3, 3), summary=dict(witnesses=2, heads=3))
+rejects("old head remains despite matching counts", DrillFailure,
+        lambda: retained_heads({1, 2, 3}, {1, 5}, tip=Tip(3, 3, 3), summary=dict(witnesses=2, heads=2)))
+print("disk drill offline contracts passed")
+PY
+
+if (( $# )); then
+    exec python3 -EsB "$repo/scripts/test-drill-disk-integration.py" "$archive" "$checksums" "$4"
+fi

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from pathlib import Path
 
 RUN_ID = re.compile(r"backup-drill-[a-z0-9_]{8}")
 ROOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+REMOVE_DEADLINE_EXIT = 124
 
 
 class OwnershipError(Exception):
@@ -35,6 +37,13 @@ class Workspace:
         if (not state.is_absolute() or state.resolve() != state or ".backup" in state.parts
                 or state.is_relative_to("/tmp") or state.is_relative_to("/var/tmp")):
             raise OwnershipError
+        for ancestor in reversed((state, *state.parents)):
+            if not ancestor.exists():
+                continue
+            info = ancestor.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022
+                    or info.st_uid not in {0, os.getuid()}):
+                raise OwnershipError
         base = state / "backup-drill"
         if run_id is None:
             base.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -84,6 +93,7 @@ class Workspace:
         # Record intended names before create; even a lost create reply is
         # covered. The journal and event file are the only implicit names.
         self.revalidate()
+        self.discard_interrupted_journal()
         data = dict(**self.binding(self.identity.st_uid), roots=sorted(self.roots), containers=dict(roles),
                     state=state, errors=errors, paused_service=paused_service,
                     artifacts=["ownership.json", "events", ".ownership-new"])
@@ -97,6 +107,18 @@ class Workspace:
         os.replace(".ownership-new", "ownership.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
         self.record = record
         os.fsync(self.fd)
+
+    def discard_interrupted_journal(self) -> None:
+        if self.record is None:
+            return
+        try:
+            info = os.stat(".ownership-new", dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.identity.st_uid
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise OwnershipError
+        os.unlink(".ownership-new", dir_fd=self.fd)
 
     def revalidate(self) -> None:
         seen = self.path.lstat()
@@ -173,8 +195,18 @@ def remove_mapped(path: Path, expected: bytes, host_uid: int) -> None:
         os.close(workspace.fd)
 
 
+def removal_deadline(_signum: int, _frame: object) -> None:
+    # An explicit exit survives the engine's namespace wrapper, unlike
+    # signal death (which it reports as its own generic failure).
+    sys.exit(REMOVE_DEADLINE_EXIT)
+
+
 if __name__ == "__main__":
     try:
+        # Bound the mutation in the namespace too, even if the launcher
+        # disappears or the engine's child is not in its process group.
+        signal.signal(signal.SIGALRM, removal_deadline)
+        signal.alarm(int(sys.argv[4]) if len(sys.argv) > 4 else 175)
         remove_mapped(Path(sys.argv[1]), sys.argv[2].encode(), int(sys.argv[3]))
     except (OSError, OwnershipError, ValueError):
         sys.exit(1)

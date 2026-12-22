@@ -10,6 +10,7 @@ import errno
 import fcntl
 import math
 import os
+import re
 import select
 import signal
 import subprocess
@@ -36,9 +37,15 @@ class TerminalError(Exception):
 class Turn:
     # Include any required preceding output here, or validate it before
     # constructing the confirmation turn. No substring search or read-ahead.
-    prompt: bytes
+    prompt: bytes | PatternFrame
     answer: bytes = field(repr=False)
     timeout: float
+
+
+@dataclass(frozen=True)
+class PatternFrame:
+    pattern: bytes
+    end: bytes = b""
 
 
 def ready(fd: int, deadline: float, writing: bool = False) -> None:
@@ -66,32 +73,49 @@ def type_answer(fd: int, answer: bytes, deadline: float) -> None:
         pending = pending[os.write(fd, pending):]
 
 
-def frame(fd: int, expected: bytes, deadline: float, *, through_eof: bool = False) -> None:
+def frame(fd: int, expected: bytes | PatternFrame, deadline: float, *,
+          through_eof: bool = False) -> None:
     pending = b""
     while True:
         # Preserve a CR split from its LF until the next read.
         text = pending.replace(b"\r\n", b"\n")
-        if text == expected and not through_eof:
-            return
-        if not expected.startswith(text.removesuffix(b"\r")):
-            raise TerminalError(TerminalFault.PROMPT)
+        if isinstance(expected, PatternFrame):
+            matches = re.fullmatch(expected.pattern, text) is not None
+            if not through_eof and text.endswith(expected.end):
+                if matches:
+                    return
+                # We reached the installation question but the report
+                # disagreed with the independent expected catalog.
+                type_answer(fd, b"no", deadline)
+                while read_screen(fd, deadline):
+                    pass
+                raise TerminalError(TerminalFault.PROMPT)
+        else:
+            matches = text == expected
+            if matches and not through_eof:
+                return
+            if not expected.startswith(text.removesuffix(b"\r")):
+                raise TerminalError(TerminalFault.PROMPT)
         block = read_screen(fd, deadline)
         if not block:
-            if through_eof and text == expected:
+            if through_eof and matches:
                 return
             raise TerminalError(TerminalFault.EOF)
         pending += block
+        if len(pending) > 16384:
+            raise TerminalError(TerminalFault.PROMPT)
 
 
 def drive(argv: Sequence[str], turns: Sequence[Turn], *,
-          tail: bytes = b"", exit_timeout: float, total: float) -> int:
+          tail: bytes | PatternFrame = b"", exit_timeout: float, total: float,
+          output: list[bytes] | None = None) -> int:
     """Run one foreground child with its own controlling PTY, without echo."""
-    if len(tail) > 16384 or not all(
+    if (isinstance(tail, bytes) and len(tail) > 16384) or not all(
         math.isfinite(limit) and limit > 0 for limit in (exit_timeout, total, *(turn.timeout for turn in turns))
     ):
         raise TerminalError(TerminalFault.PROMPT)
     for turn in turns:
-        if not turn.prompt or len(turn.prompt) > 16384 or not (
+        if (isinstance(turn.prompt, bytes) and not 0 < len(turn.prompt) <= 16384) or not (
             0 < len(turn.answer) < 1024 and all(32 <= c < 127 for c in turn.answer)
         ):
             raise TerminalError(TerminalFault.PROMPT)
@@ -112,7 +136,8 @@ def drive(argv: Sequence[str], turns: Sequence[Turn], *,
 
         # Single-threaded guest, no shell, no inherited descriptors.
         child = subprocess.Popen(
-            argv, stdin=slave, stdout=slave, stderr=slave,
+            argv, stdin=slave, stdout=slave if output is None else subprocess.PIPE,
+            stderr=slave if output is None else subprocess.PIPE,
             close_fds=True, preexec_fn=controlling_terminal,
         )
         os.close(slave)
@@ -122,6 +147,13 @@ def drive(argv: Sequence[str], turns: Sequence[Turn], *,
             frame(master, turn.prompt, deadline)
             type_answer(master, turn.answer, deadline)
         deadline = min(end, time.monotonic() + exit_timeout)
+        if output is not None:
+            # The CLI has bounded reports for the fixture. Drain both pipes
+            # before waiting for PTY EOF; the child can fill them on exit.
+            try:
+                output.extend(child.communicate(timeout=max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                raise TerminalError(TerminalFault.TIMEOUT) from None
         frame(master, tail, deadline, through_eof=True)
         try:
             return child.wait(timeout=max(0, deadline - time.monotonic()))

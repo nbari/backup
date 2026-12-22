@@ -29,9 +29,13 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo fmt --all -- --check`: verify formatting.
 - `just test`: check formatting, run clippy, the tests with `--nocapture`,
   then the release script tests (`scripts/test-release-*.sh`), the
-  generator and manifest tests (`scripts/test-drill-manifest.sh`, Python 3.9
-  or newer), and the offline terminal, events and workspace tests
-  (`scripts/test-drill-runtime-offline.sh`, Python 3.11 or newer, no Podman).
+  generator, manifest, README parser and disk proof tests
+  (`scripts/test-drill-manifest.sh` and `scripts/test-drill-disk.sh` without
+  `--integration`, Python 3.9 or newer), and the portable offline terminal,
+  events and workspace tests (`scripts/test-drill-runtime-offline.sh`,
+  Python 3.11 or newer, no Podman). Off Linux the offline runtime test runs
+  these portable cases and reports the Linux namespace, mapped removal and
+  container cases as skipped; those cases run in the separate runtime suite.
   Run the drill tests unprivileged for mode-000 read denials, or
   as root in isolation to test real owners (requires mapped IDs 1001 and
   1002). The tests report volumes that refuse non-UTF-8 names and check the
@@ -47,8 +51,22 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
   empty). Provision the pinned Rocky Linux 9 image in the local rootless
   store beforehand, for example on a networked host with
   `podman pull docker.io/library/rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4`.
-  The test never pulls or builds an image or runs `backup`. Only the
-  container integration test stays outside `just test` and CI.
+  The test never pulls or builds an image or runs `backup`. The container
+  integration tests stay outside `just test` and CI.
+- `bash scripts/test-drill-disk.sh`: portable offline disk procedure and
+  proof tests. For an opt-in minimum-data rehearsal on Linux, build the archive with
+  `bash scripts/build-drill-archive.sh /new/private/output`, then pass
+  `--integration ARCHIVE SHA256SUMS TRUSTED_DIGEST` to the test. Use the
+  runtime prerequisites above and a private state directory whose ancestors
+  are not group- or world-writable. The test reaches the age pause, checks
+  that an early resume refuses, and tears the run down. To keep a standalone
+  run for the natural-age pass, start `scripts/drill-recovery.sh` with
+  `--archive`, `--checksums`, `--trusted-digest`, and an output pipe supplied
+  as `--credentials-out-fd FD` to retain the two generated phrases,
+  reference and recipient string separately. Resume with `--resume RUN_ID`
+  after the recorded witnesses are older than 24 hours, using the same state
+  base and the phrases and reference from the private channel. `--teardown RUN_ID`
+  disposes of the run without resuming.
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
   The release notes are the commit subjects since the previous version, so a
   subject has to say what changed for someone who uses the tool. There is no

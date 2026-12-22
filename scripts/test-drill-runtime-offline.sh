@@ -26,7 +26,7 @@ grid = b"01 " + secret.split()[0]
 
 def terminal_protocol():
     for task, expected in (("success", 0), ("exit", 17), ("wrong", 30),
-                           ("eof", 31), ("hang", 32), ("extra", 30)):
+                           ("eof", 31), ("hang", 32), ("extra", 30), ("partial-tail", 31)):
         with tempfile.TemporaryFile() as supplied:
             supplied.write(secret + b"\n")
             supplied.seek(0)
@@ -143,6 +143,19 @@ def private_state():
         os.close(space.fd)
 
 
+def writable_ancestor():
+    base = Path(os.environ["XDG_STATE_HOME"])
+    base.chmod(0o770)
+    try:
+        try:
+            Workspace()
+        except OwnershipError:
+            return
+        raise AssertionError("group-writable state ancestor admitted")
+    finally:
+        base.chmod(0o700)
+
+
 def base_exception_teardown():
     paths = []
 
@@ -162,10 +175,13 @@ def base_exception_teardown():
 
 
 cases = {case.__name__: case for case in (terminal_protocol, event_allowlist, ownership_changed,
-                                        owned_only, private_state, base_exception_teardown)}
+                                        owned_only, private_state, writable_ancestor,
+                                        base_exception_teardown)}
 with tempfile.TemporaryDirectory(prefix=".backup-drill-offline-", dir=Path.home().resolve()) as state:
     os.environ["XDG_STATE_HOME"] = state
     for name in sys.argv[1:] or cases:
         cases[name]()
         print(f"pass: {name}", flush=True)
+    if sys.platform != "linux":
+        print("skip: Linux namespace, mapped removal and container runtime cases (separate suite)")
 PY

@@ -77,7 +77,7 @@ def scenario(label, work):
 
 def terminal(run):
     for task, code in (("success", 0), ("exit", 17), ("wrong", 30), ("eof", 31),
-                       ("hang", 32), ("extra", 30)):
+                       ("hang", 32), ("extra", 30), ("partial-tail", 31)):
         guest = run.start("A", task)
         guest.send(secret + b"\n")
         try:
@@ -402,6 +402,95 @@ def attach_timeout(run):
     run.detach("B")
 
 
+def mapped_deadline(run):
+    with tempfile.TemporaryDirectory(prefix="drill-deadline-") as private:
+        helper = Path(private) / "drill_workspace.py"
+        helper.write_text(
+            "import runpy, shutil, sys, time\n"
+            "sys.argv[-1] = '1'\n"
+            "shutil.rmtree = lambda *args, **kwargs: time.sleep(30)\n"
+            "shutil.rmtree.avoids_symlink_attacks = True\n"
+            f"runpy.run_path({str(launcher.with_name('drill_workspace.py'))!r}, run_name='__main__')\n"
+        )
+        owned = run.directory("mapped")
+        tree = owned / "denied"
+        tree.mkdir(mode=0o700)
+        assert run.runtime.call("unshare", "/usr/bin/chown", "1001:1001", str(tree)).returncode == 0
+        with patch.object(drill, "SCRIPTS", helper.parent):
+            errors = run.finish("injected primary")
+        assert errors == (drill.Fault.REMOVE_DEADLINE.value,), errors
+        journal = json.loads((run.path / "ownership.json").read_bytes())
+        assert journal["state"] == "pending-cleanup" and journal["errors"] == [
+            "injected primary", drill.Fault.REMOVE_DEADLINE.value,
+        ]
+
+
+def wrong_namespace_binding(run):
+    first = run.directory("data")
+    second = drill.Run(run.runtime)
+    second.journal()
+    other = second.directory("data")
+    other_record = second.workspace.record
+    try:
+        first_record = run.workspace.record.decode()
+        helper = (sys.executable, "-IB", str(stub.with_name("drill_workspace.py")))
+        def remove(path):
+            return run.runtime.call("unshare", *helper, str(path), first_record, str(os.getuid()))
+
+        assert remove(second.path).returncode == 1 and other.is_dir(), "wrong target admitted"
+        (second.path / "ownership.json").write_text(first_record)
+        assert remove(second.path).returncode == 1 and other.is_dir(), "copied record admitted"
+        assert first.is_dir()
+    finally:
+        (second.path / "ownership.json").write_bytes(other_record)
+        second.workspace.remove()
+        os.close(second.workspace.fd)
+
+
+def killed_launcher():
+    child_code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import drill_runtime as d
+def launch(run):
+    run.prepare(Path(sys.argv[1]) / 'drill-runtime-stub.py')
+    guest = run.start('B', 'hold')
+    guest.send()
+    assert guest.receive() is d.Event.PREFLIGHT
+    assert guest.receive() is d.Event.READY
+    if sys.argv[2] == 'fenced':
+        run.state = 'fenced'
+        run.journal()
+    # Model the next journal interrupted before its atomic rename.
+    (run.path / '.ownership-new').write_text("partial journal")
+    print(run.run_id, flush=True)
+    import signal
+    signal.pause()
+    return 1
+sys.exit(d.execute(launch))
+"""
+    for state in ("active", "fenced"):
+        with subprocess.Popen([sys.executable, "-IBc", child_code, str(stub.parent), state],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+            try:
+                assert select.select([child.stdout], [], [], 15)[0], "launcher never reached kill point"
+                run_id = child.stdout.readline().decode().strip()
+                assert run_id.startswith("backup-drill-")
+            finally:
+                child.kill()
+                assert child.wait(timeout=5) == -signal.SIGKILL
+        runtime = drill.Runtime()
+        name = f"{run_id}-b"
+        assert runtime.owned_container(name, run_id) is not None
+        result = subprocess.run([sys.executable, "-EsB", str(launcher), "--teardown", run_id],
+                                capture_output=True, timeout=30)
+        assert result.returncode == 0 and b"cleanup verified" in result.stdout
+        assert runtime.owned_container(name, run_id) is None
+        assert not (Path(os.environ["XDG_STATE_HOME"]) / "backup-drill" / run_id).exists()
+    print("pass: tear down active and fenced runs after SIGKILL", flush=True)
+
+
 def bad_event():
     for line in (secret, grid[0], b"x" * 150):
         def work(run):
@@ -440,7 +529,10 @@ cases = {"refusal": refused, "terminal": lambda: scenario("terminal and artifact
          "isolation": lambda: scenario("disk and private loopback isolation", isolation),
          "teardown": teardown, "late": lambda: scenario("late write blocks cleanup receipt", late),
          "pause": planned_pause, "writer": lambda: scenario("only one writer at a time", writer_fence),
-         "mapped": mapped,
+         "mapped": mapped, "binding": lambda: scenario("namespace removal requires the recorded binding",
+                                                       wrong_namespace_binding),
+         "mapped-deadline": lambda: scenario("mapped removal reports its own deadline", mapped_deadline),
+         "killed": killed_launcher,
          "attach": lambda: scenario("forced removal after attach timeout", attach_timeout),
          "limits": lambda: scenario("guest rejects wrong applied limits", applied_limits),
          "owners": lambda: scenario("roles agree on owners and probe the output", output_owners),

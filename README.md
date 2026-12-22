@@ -1723,6 +1723,183 @@ there after the generation the recovered one knows of), or `as on record`.
 The check passes only once a `run` (or `verify --repair`) of the recovered
 backup has admitted and published to every destination that owes it.
 
+#### Recovering on a new machine
+
+Keep the recovery phrase offline, the destination address and a catalog
+generation printed while the backup was healthy. An added recipient also
+needs the backup reference. Keep a record of the source paths **and where
+their volumes were mounted**, including mounts within a source. For S3,
+keep the host settings and access to credentials separately. Start with an
+empty configuration directory (`CONFIG` below), separate from the source
+and destination.
+
+Install the release archive for the new machine's architecture. On Linux,
+put the archive and `SHA256SUMS` in an otherwise empty working directory.
+Authenticate the exact asset independently before bringing it offline (see
+[Verify a download](RELEASING.md#verify-a-download)). Replace the quoted
+placeholders in the commands below with your values. Compare the first
+digest with the trusted digest you obtained separately, not just with the
+accompanying file. Stop on any mismatch. `EXTRACTED_BINARY` is the path to
+`backup` inside the directory unpacked from the archive.
+
+<!-- drill:archive-digest -->
+```bash
+sha256sum -- "{ARCHIVE}"
+```
+
+<!-- drill:checksums -->
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+<!-- drill:extract -->
+```bash
+tar -xzf "{ARCHIVE}"
+```
+
+With permission to install to `/usr/local/bin`:
+
+<!-- drill:install -->
+```bash
+install -m 0755 "{EXTRACTED_BINARY}" /usr/local/bin/backup
+```
+
+<!-- drill:version -->
+```bash
+/usr/local/bin/backup --version
+```
+
+For a disk, mount it and use the directory of the destination as `ADDRESS`.
+For S3, `ADDRESS` is `s3://HOST/BUCKET/PREFIX`. Add the host to s3m's
+`config.yml`, with the permissions and provider settings described under
+[S3 destinations](#s3-destinations). Recovery and restore need read and list
+access. Runs need the routine read/write grants; prune also needs deletion.
+One read/write key with all the needed grants suffices. A separate
+delete-capable key kept only on the pruning machine is optional hardening
+where the provider can scope it; see [Deletion access](#deletion-access).
+The following is configuration data, not a command. Quote and escape the
+actual values as YAML scalars and keep the file mode `0600`.
+
+<!-- drill:s3-host -->
+```yaml
+hosts:
+  "{HOST}":
+    endpoint: "{ENDPOINT}"
+    region: "{REGION}"
+    access_key: "{ACCESS_KEY}"
+    secret_key: "{SECRET_KEY}"
+```
+
+Before enabling a writer here, stop the old host's scheduled runs and
+make sure none is still running. Use the founder's command or the
+recipient's command, not both:
+
+<!-- drill:recover -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" recover "{NAME}" --from "{ADDRESS}"
+```
+
+<!-- drill:recover-recipient -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" recover "{NAME}" --from "{ADDRESS}" --reference "{REFERENCE}"
+```
+
+Enter your phrase on the terminal. Compare the name, destination, generation,
+latest version, completed count and the other destinations with what you
+expect before typing `yes`. Stop on a mismatch. If you noted a generation
+while the backup was healthy, use `--at-least` as described above.
+
+<!-- drill:verify -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" verify "{NAME}"
+```
+
+<!-- drill:verify-deep -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" verify "{NAME}" --deep
+```
+
+On a recovered single-destination backup, both checks should still list
+the packs checked and the recovered head `as on record`. They exit 1 before
+the first publication: the expected reason is missing publication credit,
+or `Retention publication is pending` if the recovered image carries a
+retention barrier. There should be no other deficiency. In particular,
+this does not verify the uncredited catalog objects. Stop on damage,
+missing packs, a rolled-back or replaced head, a newer head this catalog
+does not know, or any other unexpected result.
+
+Restore the chosen version into a fresh directory with room for the tree.
+Use the latest version for the tree that will be put back into service.
+
+<!-- drill:restore -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" restore "{NAME}" --version "{VERSION}" --into "{OUTPUT}"
+```
+
+Check the restored tree against your inventory or other independent records,
+including contents, links and attributes. Inspect the configured sources:
+
+<!-- drill:show -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" show
+```
+
+`show` lists the source paths, not their recorded mount points; no read-only
+listing prints those points. Use the old host's mount records. If a source
+was on the root filesystem, no new mount is needed: create the parent
+directories. Otherwise mount fresh storage at the recorded mount point, not
+necessarily at the source's parent. For example, if `SOURCE` was
+`/mnt/data/source` on the volume mounted at `/mnt`, mount at `/mnt` and
+create `data` on that volume. A mount at `/mnt/data` alone does not satisfy
+the record for `/mnt`. Recreate any mounts within the source too, and put
+their restored data on those volumes, not under unmounted placeholders.
+
+If you do not know the old layout, do not start with a live run. Preview
+with the run command's `--dry-run` option and read its skipped-files log:
+an unmounted recorded volume is named there. Without a mount there, the
+backup can carry its old entries and seal a version without scanning
+the placed files. Use `--accept-unmounted` for the reported path only if
+the old mount is gone for good and the replacement layout and its data
+are ready. It tells the scan to stop carrying entries just because that
+mount is missing: paths now absent can be recorded as deletions. Preview
+again before writing.
+
+For a single directory below the mount, make sure `SOURCE` does not exist;
+never use `/`, copy over a live source, or copy into an unmounted
+placeholder. If the source was itself the mount point, mount there and
+copy the restored contents onto the empty mounted filesystem, preserving
+the source root's attributes as well. `RESTORED_SOURCE` is the restored tree
+below `OUTPUT`, including its full original path. For a source below its
+mount, on Linux, with permission to preserve the recorded owners:
+
+<!-- drill:place -->
+```bash
+cp -aT -- "{RESTORED_SOURCE}" "{SOURCE}"
+```
+
+Check that tree again at `SOURCE` before scanning it. For multiple sources,
+check and place each one separately. Allow space for temporary files in
+the configuration directory (or the directory selected with `--temp-dir`).
+
+<!-- drill:first-run -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" run "{NAME}"
+```
+
+With the recovered key cache, the run should not ask for a phrase. Check
+that it scanned the placed files (not zero for a tree with files), skipped
+nothing, reported no files changed while read, and published a catalog
+from which the new version can be recovered. A successful exit alone does
+not prove the source was scanned. The check must now pass before this
+backup is handed off again or pruned:
+
+<!-- drill:verify-published -->
+```bash
+/usr/local/bin/backup -c "{CONFIG}" verify "{NAME}"
+```
+
+### Runs, interruption and locking
+
 A version is marked **complete** only when its metadata is committed (after the
 run has stored what it could), so an **interrupted run is safe**: it leaves an
 unfinished version that `view` ignores (showing the last completed snapshot; it

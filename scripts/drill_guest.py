@@ -2,11 +2,12 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""Guest entry point and preflight. Only commit-two stub tasks are wired."""
+"""Guest isolation preflight and entry point."""
 
 from __future__ import annotations
 
 import os
+import json
 import re
 import shutil
 import socket
@@ -104,13 +105,18 @@ def limits(mounts: dict[str, tuple[str, set[str]]]) -> None:
         raise PreflightError
 
 
-def preflight(role: str, mode: str) -> None:
+def preflight(role: str, mode: str, task: str = "preflight",
+              bindings: dict[str, str] | None = None) -> None:
     os.umask(0o077)
     if (dict(os.environ) != ENV or os.geteuid() != 0 or os.getegid() != 0
             or any(os.isatty(fd) for fd in (0, 1, 2))):
         raise PreflightError
     mounts = mount_table()
-    required = {"/drill"}
+    bindings = bindings or {}
+    archive = task in {"disk-fresh", "disk-continue"}
+    required = {"/drill", *bindings}
+    if archive:
+        required.add("/usr/local/bin")
     scratch = set(SCRATCH if role in ROLE_OUTPUT else SCRATCH[:2] + ("/tmp",))
     required.update(scratch)
     if not required <= mounts.keys() or "ro" not in mounts["/"][1]:
@@ -120,6 +126,12 @@ def preflight(role: str, mode: str) -> None:
             continue
         if path == "/drill":
             if not {"ro", "noexec", "nosuid", "nodev"} <= options:
+                raise PreflightError
+        elif path in bindings:
+            if not {bindings[path], "noexec", "nosuid", "nodev"} <= options:
+                raise PreflightError
+        elif archive and path == "/usr/local/bin":
+            if kind != "tmpfs" or not {"rw", "nosuid", "nodev"} <= options or "noexec" in options:
                 raise PreflightError
         elif path in scratch:
             if kind != "tmpfs" or not {"rw", "noexec", "nosuid", "nodev"} <= options:
@@ -144,7 +156,10 @@ def preflight(role: str, mode: str) -> None:
     limits(mounts)
     # Empty config rules out every catalog, key cache and publication dir,
     # including unexpected names; empty source parent rules out a stale tree.
-    if not all(empty(path) for path in scratch - {"/tmp"}):
+    fresh = scratch - {"/tmp"}
+    if task in {"disk-continue", "disk-check"}:
+        fresh -= bindings.keys()
+    if not all(empty(path) for path in fresh):
         raise PreflightError
     if not absent("/root/.backup") or not absent("/run/podman/podman.sock"):
         raise PreflightError
@@ -156,8 +171,13 @@ def preflight(role: str, mode: str) -> None:
         raise PreflightError
     if mode not in {"disk", "loopback"}:
         raise PreflightError
-    if role in ROLE_OUTPUT:
+    if role in ROLE_OUTPUT and bindings.get("/drill-output") != "ro" and empty("/drill-output"):
         ownership_probe("/drill-output")
+    if archive and (os.uname().machine != "x86_64" or not empty("/usr/local/bin")
+                    or any(shutil.which(name) is None for name in
+                           ("sha256sum", "tar", "gzip", "install", "cp"))
+                    or shutil.which("backup") is not None):
+        raise PreflightError
 
 
 def terminal_test(task: str, stub: str, *, input_fd: int = 0) -> int:
@@ -172,15 +192,21 @@ def terminal_test(task: str, stub: str, *, input_fd: int = 0) -> int:
 
 
 def main() -> int:
-    role, mode, task = sys.argv[1:]
+    role, mode, task, *binding_args = sys.argv[1:]
     try:
-        preflight(role, mode)
+        if binding_args:
+            preflight(role, mode, task, json.loads(binding_args[0]))
+        else:
+            preflight(role, mode)
     except (OSError, PreflightError):
         return 33
     print("preflight-ok", flush=True)
+    if task in {"disk-fresh", "disk-continue", "disk-check"}:
+        from drill_disk_guest import serve
+        return serve(task == "disk-check")
     if task == "preflight":
         return 0
-    if task in {"success", "exit", "wrong", "eof", "hang", "extra"}:
+    if task in {"success", "exit", "wrong", "eof", "hang", "extra", "partial-tail"}:
         try:
             status = terminal_test(task, "/drill/stub.py")
         except TerminalError as error:

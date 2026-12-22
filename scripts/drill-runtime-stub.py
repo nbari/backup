@@ -99,6 +99,9 @@ with open("/dev/tty", "r+b", buffering=0) as tty:
     tty.write(b"\nprivate: " + phrase + b"\r\nTrust this run? ")
     assert tty.readline() == b"yes\n"
     time.sleep(0.2)  # model quiet work after confirmation, before its report
+    if mode == "partial-tail":
+        tty.write(b"Recovered test")
+        sys.exit(0)
     tty.write(b"Recovered test backup\r\n")
     if mode == "extra":
         tty.write(b"Repeat phrase: " + phrase)
