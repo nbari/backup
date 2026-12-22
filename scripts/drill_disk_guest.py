@@ -25,7 +25,7 @@ def decode(text: str) -> bytes:
     return base64.b64decode(text, validate=True)
 
 
-def serve(checker: bool) -> int:
+def serve(checker: bool, *, store: bool = False, seconds: int = 120) -> int:
     for line in iter(lambda: sys.stdin.buffer.readline(LIMIT + 1), b""):
         if len(line) > LIMIT:
             return 34
@@ -41,10 +41,13 @@ def serve(checker: bool) -> int:
                     return 34
                 if data:
                     Path("/tmp/expected").write_bytes(data)
+            elif store:
+                if argv != [sys.executable, "-IB", "/drill/drill_s3_wire.py"] or action != "exec":
+                    return 34
             elif argv[0] not in {BIN, sys.executable, "sha256sum", "tar", "install", "cp"}:
                 return 34
             if action == "exec":
-                result = subprocess.run(argv, input=b"", capture_output=True, timeout=120,
+                result = subprocess.run(argv, input=b"" if checker else data, capture_output=True, timeout=seconds,
                                         cwd=request["cwd"])
                 status, out, err = result.returncode, result.stdout, result.stderr
                 if checker and argv[3] == "write" and status == 0:
@@ -57,7 +60,7 @@ def serve(checker: bool) -> int:
                 tail = decode(request["tail"])
                 output = [] if request["split"] else None
                 status = drive(argv, turns, tail=PatternFrame(tail) if request["pattern"] else tail,
-                               exit_timeout=120, total=180, output=output)
+                               exit_timeout=seconds, total=seconds + 60, output=output)
                 if output is not None:
                     out, err = output
             else:

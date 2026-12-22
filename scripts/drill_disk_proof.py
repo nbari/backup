@@ -27,9 +27,9 @@ class Tip:
     version: int
     completed: int
 
-    def question(self) -> bytes:
+    def question(self, address: str = DISK) -> bytes:
         return (re.escape(
-            f'\nAbout to install the catalog of "{NAME}" from {DISK}:\n'
+            f'\nAbout to install the catalog of "{NAME}" from {address}:\n'
             f"  catalog generation {self.generation}, latest version {self.version}, completed ".encode())
             + rb"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"
             + re.escape(
@@ -39,33 +39,33 @@ class Tip:
                 "If you noted a generation while the backup was healthy, recover with --at-least GENERATION.\n"
                 .encode() + QUESTION))
 
-    def recovered(self) -> bytes:
-        return (f'Recovered "{NAME}" from {DISK}: version {self.version} is its latest, as published '
+    def recovered(self, address: str = DISK) -> bytes:
+        return (f'Recovered "{NAME}" from {address}: version {self.version} is its latest, as published '
                 f"there (generation {self.generation}).\n"
-                f"{DISK} holds all chunks of version {self.version}.\n"
-                f"Destinations on record:\n  {DISK}\n"
+                f"{address} holds all chunks of version {self.version}.\n"
+                f"Destinations on record:\n  {address}\n"
                 "Stop the scheduled runs of the former host before this backup is run or repaired "
                 f"here: a backup has one writer. Then run `backup verify {NAME}` (with --deep to read "
                 "all chunks) before relying on the other destinations.\n").encode()
 
 
-def verify_report(result: Result, tip: Tip, packs: int, *, reason: str, deep: bool) -> None:
+def verify_report(result: Result, tip: Tip, packs: int, *, reason: str, deep: bool, address: str = DISK) -> None:
     if reason == CREDIT:
         detail = (f"{CREDIT} The newest catalog head there is one this catalog knows, but the catalog it "
                   "names there was not checked: this check checks only a catalog it has credit for. "
                   f"`backup run {NAME}` or `backup verify {NAME} --repair` publishes this catalog "
-                  f"there, and a check after that checks it:\n  {DISK}: this catalog was recovered "
+                  f"there, and a check after that checks it:\n  {address}: this catalog was recovered "
                   f"from generation {tip.generation} and has no publication credit there yet; the newest "
                   f"head there, generation {tip.generation}, is one this catalog knows, and the catalog "
                   "it names there (its manifest and pieces) was not checked\n")
     elif reason == RETENTION:
-        detail = (f"  {DISK}: retention publication is pending; recovering the latest version "
+        detail = (f"  {address}: retention publication is pending; recovering the latest version "
                   "from there alone is not confirmed until it is published.\n")
     else:
         require(reason == "", "unexpected verify contract")
         detail = ""
     out = (f'Checked {packs} recorded pack copy(ies) across 1 destination(s) for "{NAME}".\n'
-           f"{detail}Catalog heads:\n  {DISK}: generation {tip.generation} "
+           f"{detail}Catalog heads:\n  {address}: generation {tip.generation} "
            f"(version {tip.version}), as on record\n")
     error = (f"Error: {reason}\nRun `backup verify {NAME} --repair"
              f"{' --deep' if deep else ''}` to repair the destination(s).\n") if reason else ""
@@ -133,13 +133,17 @@ def manifest_named_by(root: Path, name: str) -> str:
     # The layout is the fixed public header written by catalog_pages::head.
     # Authorization is separately proved by recover/verify, not this parse.
     with (root / name).open("rb") as stream:
-        head = stream.read(81)
+        return manifest_from_head(name, stream.read(81))
+
+
+def manifest_from_head(name: str, head: bytes) -> str:
     require(len(head) == 81 and head[:9] == b"backuph\0\x03", "unexpected head framing")
     digest = head[49:81].hex()
-    return f"{name.split('/')[0]}/catalog-manifests/{digest[:2]}/{digest}"
+    return f"{name.rsplit('/heads/', 1)[0]}/catalog-manifests/{digest[:2]}/{digest}"
 
 
-def prune_report(result: Result, expired: int, *, sweep: bool) -> dict:
+def prune_report(result: Result, expired: int, *, sweep: bool, address: str = DISK,
+                 allow_empty: bool = False) -> dict:
     report = json.loads(result.ok("prune summary"))
     require(report["schema"] == 1 and report["ok"] is True and report["error"] is None,
             "invalid prune summary")
@@ -148,11 +152,11 @@ def prune_report(result: Result, expired: int, *, sweep: bool) -> dict:
             and summary["selection_deferred"] is False and len(summary["destinations"]) == 1,
             "prune retention differs or was deferred")
     dest = summary["destinations"][0]
-    require(dest["label"] == DISK and not any(dest[key] for key in (
+    require(dest["label"] == address and not any(dest[key] for key in (
         "canary", "earliest_retry", "deferred_packs", "kept_packs", "locked_heads",
         "foreign_heads", "locked_count", "reasons", "timed", "held", "confirmations",
         "blockers", "waiting_for_heads", "delete_samples",
-    )), "disk prune work was deferred")
-    require(dest["catalog" if sweep else "heads"] > 0,
+    )), "prune work was deferred")
+    require(allow_empty or dest["catalog" if sweep else "heads"] > 0,
             "no catalog objects swept" if sweep else "no old heads removed")
     return dest

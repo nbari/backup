@@ -87,18 +87,18 @@ class Session:
                                   turns=[(encode(a.prompt), encode(a.ending), encode(a.response))
                                          for a in turns])).encode() + b"\n"
         require(len(request) <= LIMIT, "private request exceeds size limit")
-        end = time.monotonic() + 190
+        end = time.monotonic() + self.role.run.scale.seconds + 70
         pipe = client.stdin.fileno()
         os.set_blocking(pipe, False)
         pending = memoryview(request)
         while pending:
-            self.role.run.check_active()
+            self.role.run.check_client(self.role.role)
             require(time.monotonic() < end, "private command input timed out")
             if select.select([], [pipe], [], 0.1)[1]:
                 pending = pending[os.write(pipe, pending):]
         fd = client.stdout.fileno()
         while b"\n" not in self.pending:
-            self.role.run.check_active()
+            self.role.run.check_client(self.role.role)
             require(time.monotonic() < end, "private command timed out")
             if not select.select([fd], [], [], 0.1)[0]:
                 continue
@@ -118,20 +118,36 @@ class Procedure:
         self.blocks = blocks
         self.archive = archive
         self.evidence = evidence
+        self.address = DISK
 
     def args(self, session: Session, step: str, *, extra: tuple[str, ...] = (),
              **values: str) -> tuple[str, ...]:
         block = self.blocks[step]
-        args = block.expand(dict(NAME=NAME, ADDRESS=DISK, CONFIG=CONFIG, SOURCE=SOURCE,
+        args = block.expand(dict(NAME=NAME, ADDRESS=self.address, CONFIG=CONFIG, SOURCE=SOURCE,
                                  ARCHIVE=self.archive.name, EXTRACTED_BINARY=self.archive.binary,
                                  **values))
-        safe = [template if template == "{REFERENCE}" else arg
+        safe = [template if template == "{REFERENCE}" or (template == "{ADDRESS}" and self.address != DISK) else arg
                 for template, arg in zip(block.argv, args)] + list(extra)
         with self.evidence.open("a") as log:
             log.write(json.dumps(dict(role=session.role.role, block=step, digest=block.digest,
                                       argv=safe), sort_keys=True) + "\n")
         print(f"README {session.role.role} {step} {block.digest} argv {json.dumps(safe)}", flush=True)
         return (*args, *extra)
+
+    def configure_s3(self, session: Session, credentials: bytes) -> None:
+        from drill_s3_wire import ENDPOINT, REGION
+
+        access, secret = credentials.decode("ascii").splitlines()
+        block = self.blocks["s3-host"]
+        data = block.s3_config(dict(HOST="drill", ENDPOINT=ENDPOINT, REGION=REGION,
+                                    ACCESS_KEY=access, SECRET_KEY=secret))
+        session.command((PYTHON, "-Bc",
+                         "import os,sys; fd=os.open(os.environ['S3M_HOME']+'/config.yml',"
+                         "os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600);"
+                         "import stat; assert stat.S_IMODE(os.fstat(fd).st_mode)==0o600;"
+                         "f=os.fdopen(fd,'wb'); f.write(sys.stdin.buffer.read()); f.close()"),
+                        data=data).ok("install private S3 host data")
+        print(f"README {session.role.role} s3-host {block.digest} configured", flush=True)
 
     def install(self, session: Session) -> None:
         # Run the checks in the writable extraction directory, with the

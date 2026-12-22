@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import json
 import re
+import resource
 import shutil
 import socket
 import stat
@@ -16,6 +17,7 @@ import sys
 from pathlib import Path
 
 from drill_terminal import TerminalError, Turn, drive, phrase_from
+from drill_scale import MIB, Scale
 
 ENV = {
     "HOME": "/drill-home", "PATH": "/usr/bin:/bin", "TMPDIR": "/tmp",
@@ -92,11 +94,13 @@ def ownership_probe(root: str) -> None:
         shutil.rmtree(directory)
 
 
-def limits(mounts: dict[str, tuple[str, set[str]]]) -> None:
+def limits(mounts: dict[str, tuple[str, set[str]]], scale: Scale) -> None:
     root = "/sys/fs/cgroup"
     if mounts.get(root, ("", set()))[0] != "cgroup2":
         raise PreflightError
-    expected = {"memory.max": "268435456", "memory.swap.max": "0", "pids.max": "32"}
+    expected = {"memory.max": str(scale.memory * MIB), "memory.swap.max": "0", "pids.max": "32"}
+    if resource.getrlimit(resource.RLIMIT_FSIZE) != (scale.file_bytes, scale.file_bytes):
+        raise PreflightError
     for name, value in expected.items():
         if (Path(root) / name).read_text().strip() != value:
             raise PreflightError
@@ -106,7 +110,7 @@ def limits(mounts: dict[str, tuple[str, set[str]]]) -> None:
 
 
 def preflight(role: str, mode: str, task: str = "preflight",
-              bindings: dict[str, str] | None = None) -> None:
+              bindings: dict[str, str] | None = None, scale: Scale = Scale()) -> None:
     os.umask(0o077)
     if (dict(os.environ) != ENV or os.geteuid() != 0 or os.getegid() != 0
             or any(os.isatty(fd) for fd in (0, 1, 2))):
@@ -153,7 +157,7 @@ def preflight(role: str, mode: str, task: str = "preflight",
         else:
             raise PreflightError
 
-    limits(mounts)
+    limits(mounts, scale)
     # Empty config rules out every catalog, key cache and publication dir,
     # including unexpected names; empty source parent rules out a stale tree.
     fresh = scratch - {"/tmp"}
@@ -192,18 +196,19 @@ def terminal_test(task: str, stub: str, *, input_fd: int = 0) -> int:
 
 
 def main() -> int:
-    role, mode, task, *binding_args = sys.argv[1:]
+    role, mode, task, bindings, mib = sys.argv[1:]
     try:
-        if binding_args:
-            preflight(role, mode, task, json.loads(binding_args[0]))
-        else:
-            preflight(role, mode)
-    except (OSError, PreflightError):
+        scale = Scale(int(mib))
+        preflight(role, mode, task, json.loads(bindings), scale)
+    except (OSError, ValueError, PreflightError):
         return 33
     print("preflight-ok", flush=True)
     if task in {"disk-fresh", "disk-continue", "disk-check"}:
         from drill_disk_guest import serve
-        return serve(task == "disk-check")
+        return serve(task == "disk-check", seconds=scale.seconds)
+    if task == "s3-client" and role == "store" and mode == "loopback":
+        from drill_disk_guest import serve
+        return serve(False, store=True)
     if task == "preflight":
         return 0
     if task in {"success", "exit", "wrong", "eof", "hang", "extra", "partial-tail"}:

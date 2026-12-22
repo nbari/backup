@@ -15,9 +15,11 @@ import io
 import json
 import os
 import re
+import runpy
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.getcwd())
@@ -25,6 +27,9 @@ from drill_archive import ArchiveError, verify
 from drill_disk_proof import CREDIT, RETENTION, Tip, prune_report, recovery_refusal, retained_heads, scan_report, verify_report
 from drill_disk_session import DrillFailure, Procedure, Result
 from drill_procedure import ProcedureError, parse
+from drill_disk import old_enough
+from drill_scale import MIB, Scale
+from drill_s3_client import Client, local_profile
 from drill_terminal import PatternFrame, TerminalError, TerminalFault, Turn, drive
 
 
@@ -53,8 +58,76 @@ for label, mutant in {
     "unmarked command block": readme.replace(block, "```sh\nbackup verify rehearsal --repair\n```\n\n" + block),
     "unmarked tilde fence": readme.replace(block, "  ~~~bash\nfalse\n  ~~~\n\n" + block),
     "unmarked indented command": readme.replace(block, "    backup verify rehearsal --repair\n\n" + block),
+    "unmarked HTML pre block": readme.replace(block, "<PRE class='code'><code>backup run rehearsal</code></PRE>\n\n" + block),
+    "unmarked HTML code block": readme.replace(block, "<code>\nbackup verify rehearsal\n</code>\n\n" + block),
+    "unmarked HTML sample": readme.replace(block, "Run <SAMP>backup run rehearsal</SAMP>.\n" + block),
+    "unmarked HTML keyboard": readme.replace(block, "Type <kbd>backup verify rehearsal</kbd>.\n" + block),
+    "unmarked quoted indented block": readme.replace(block, ">     backup verify rehearsal\n\n" + block),
+    "unmarked list item code": readme.replace(block, "1.     backup verify rehearsal\n\n" + block),
 }.items():
     rejects(label, ProcedureError, lambda: parse(mutant))
+
+unversioned = (200, b"<VersioningConfiguration/>")
+lock_off = (404, b"<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>")
+local_profile(unversioned, lock_off)
+for setting in (b"<Status>Enabled</Status>", b"<Status>Suspended</Status>",
+                b"<MfaDelete>Disabled</MfaDelete>"):
+    rejects("S3 unsupported versioning or MFA Delete", DrillFailure, lambda: local_profile(
+        (200, b"<VersioningConfiguration>" + setting + b"</VersioningConfiguration>"), lock_off))
+rejects("S3 Object Lock enabled", DrillFailure, lambda: local_profile(
+    unversioned, (200, b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>"
+                       b"</ObjectLockConfiguration>")))
+rejects("S3 Object Lock check denied", DrillFailure, lambda: local_profile(
+    unversioned, (403, b"<Error><Code>AccessDenied</Code></Error>")))
+
+assert not old_enough({"old": 0, "young": time.time_ns()}), "all pause witnesses must be old"
+large = Scale(2048)
+assert large.file_bytes >= 1024 * MIB and large.memory > 512 and large.small == 3000
+assert large.free_bytes() > 28 * 1024 * MIB and large.free_bytes(resume=True) > 12 * 1024 * MIB
+assert large.scratch > Scale().scratch and large.seconds > Scale().seconds
+rejects("oversized payload", ValueError, lambda: Scale(2049))
+
+def paged(kind, method, field, markers, row):
+    def reply(_method, *, query):
+        second = field in query
+        if second:
+            assert all(query[key] == value for _, key, value in markers)
+        cursor = "".join(f"<{tag}>{value}</{tag}>" for tag, _, value in markers)
+        return 200, (
+            f"<{kind}><Bucket>b</Bucket><Prefix>run/</Prefix>"
+            f"<IsTruncated>{'false' if second else 'true'}</IsTruncated>"
+            f"{row.format(key='run/b' if second else 'run/a')}{'' if second else cursor}</{kind}>"
+        ).encode()
+
+    client = Client(None, b"a" * 32 + b"\n" + b"b" * 64 + b"\n", "b", "run/")
+    client.request = reply
+    assert len(getattr(client, method)()) == 2, f"S3 {method} listing dropped the second page"
+
+paged("ListBucketResult", "objects", "continuation-token",
+      (("NextContinuationToken", "continuation-token", "next"),),
+      "<Contents><Key>{key}</Key><LastModified>2026-12-22T00:00:00Z</LastModified>"
+      "<Size>1</Size><ETag>value</ETag></Contents>")
+paged("ListVersionsResult", "versions", "key-marker",
+      (("NextKeyMarker", "key-marker", "run/a"), ("NextVersionIdMarker", "version-id-marker", "null")),
+      "<Version><Key>{key}</Key><VersionId>null</VersionId><IsLatest>true</IsLatest></Version>")
+paged("ListMultipartUploadsResult", "uploads", "key-marker",
+      (("NextKeyMarker", "key-marker", "run/a"), ("NextUploadIdMarker", "upload-id-marker", "id")),
+      "<Upload><Key>{key}</Key><UploadId>id</UploadId></Upload>")
+print("pass: object, version and multipart listings consume the second page")
+
+audit = runpy.run_path("test-drill-disk-integration.py")["audit"]
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
+    fixture = root / "nested" / "source"
+    fixture.mkdir(parents=True)
+    (fixture / "rename-1").write_bytes(b"move")
+    credentials = [b"move orchid", b"onyx return", b"backup-ref-" + b"a" * 104,
+                   b"backup-recipient-" + b"b" * 72]
+    assert audit(root, credentials) == 0, "ordinary fixture data caused a credential false positive"
+    for leaked in (b"move\n", b" 1. return\n", b"[ move ]\n", b"Founder phrase: move\n"):
+        (root / "transcript").write_bytes(leaked)
+        assert audit(root, credentials) == 1, "credential audit ignored a naked, grid or prompt word"
+    print("pass: credential audit distinguishes literal fixture data from bare, grid and prompt leaks")
 
 with tempfile.TemporaryDirectory() as temp:
     path = Path(temp)

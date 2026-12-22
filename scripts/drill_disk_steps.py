@@ -2,25 +2,35 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Operations shared by the disk handoffs."""
+"""Operations shared by disk and S3 handoffs."""
 
 import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
-from drill_disk_proof import Tip, recovery_refusal, scan_report, verify_report
+from drill_disk_proof import (
+    Tip, inventory, manifest_from_head, manifest_named_by, recovery_refusal, scan_report, verify_report,
+)
 from drill_disk_session import (
     BACKUP, CHECKER, CONFIG, DISK, NAME, OUT, PYTHON, QUESTION, SOURCE, SOURCE_MOUNT,
     Answer, Procedure, Result, Session, require,
 )
 from drill_runtime import Run
 
+if TYPE_CHECKING:
+    from drill_s3 import S3
+
 
 class Disk:
-    def __init__(self, run: Run, procedure: Procedure) -> None:
+    def __init__(self, run: Run, procedure: Procedure, store: "S3 | None" = None) -> None:
         self.run = run
         self.procedure = procedure
+        self.store = store
+        self.address = store.address if store else DISK
+        self.kind = "s3" if store else "disk"
+        procedure.address = self.address
         self.path = run.path / "disk"
         self.manifests = run.path / "manifests"
         self.ver = self.gen = 0
@@ -30,7 +40,8 @@ class Disk:
               fresh: bool = True, transient: bool = False) -> Iterator[Session]:
         prefix = key or role.lower()
         mounts = {}
-        if role != "recipient" or key is not None:
+        connected = role != "recipient" or key is not None
+        if connected:
             for target, suffix in ((CONFIG, "config"), (SOURCE_MOUNT, "data"), (OUT, "output")):
                 if transient:
                     continue
@@ -38,22 +49,41 @@ class Disk:
                 if root not in self.run.workspace.roots:
                     self.run.directory(root)
                 mounts[target] = (root, "rw")
-            mounts[DISK] = ("disk", "rw" if write else "ro")
+            if not self.store:
+                mounts[DISK] = ("disk", "rw" if write else "ro")
         task = "disk-fresh" if fresh else "disk-continue"
-        owned = self.run.start(role, task, mounts=mounts, timeout=10)
+        owned = self.run.start(role, task, mounts=mounts, timeout=30, loopback=bool(self.store and connected))
         try:
             guest = Session(owned)
             self.procedure.install(guest)
+            if self.store and connected:
+                self.procedure.configure_s3(guest, self.store.credentials())
             yield guest
         finally:
             self.run.stop(role)
 
+    def inventory(self) -> dict[str, list[int | str]]:
+        return self.store.inventory() if self.store else inventory(self.path)
+
+    def named_manifest(self, name: str) -> str:
+        if not self.store:
+            return manifest_named_by(self.path, name)
+        with self.store.client() as client:
+            status, head = client.request("GET", key=name)
+            require(status == 200, "cannot read S3 head for catalog manifest evidence")
+            return manifest_from_head(name, head[:81])
+
     def marked(self, guest: Session, action: str, **values: str) -> Result:
         return guest.command(self.procedure.args(guest, action, **values))
 
+    def file_totals(self, version: int) -> tuple[int, int]:
+        with (self.manifests / f"v{version}").open("rb") as manifest:
+            sizes = [entry["size"] for line in manifest if (entry := json.loads(line))["type"] == "file"]
+        return len(sizes), sum(sizes)
+
     def manifest(self, root: str, version: int, *, output: str = "") -> int:
         target = OUT if output else SOURCE_MOUNT
-        role = self.run.start("checker", "disk-check", mounts={target: (root, "ro")}, timeout=10)
+        role = self.run.start("checker", "disk-check", mounts={target: (root, "ro")}, timeout=30)
         try:
             checker = Session(role)
             args = (*CHECKER, "write", SOURCE, *(("--into", f"{OUT}/{output}") if output else ()))
@@ -81,12 +111,12 @@ class Disk:
         finally:
             self.run.stop("checker")
 
-    @staticmethod
-    def generate(guest: Session, version: int) -> None:
+    def generate(self, guest: Session, version: int) -> None:
         if version == 1:
             Disk.source_parent(guest)
         guest.command((PYTHON, "-B", "/drill/drill-generate.py", SOURCE, str(version),
-                       "--seed", "62", "--mib", "1", "--small", "1")).ok("fixture generation")
+                       "--seed", "62", "--mib", str(self.run.scale.mib),
+                       "--small", str(self.run.scale.small))).ok("fixture generation")
 
     @staticmethod
     def source_parent(guest: Session) -> None:
@@ -102,25 +132,26 @@ class Disk:
         argv = self.procedure.args(guest, action, extra=extra, **values)
         turns = (Answer(prompt.encode(), phrase),)
         if not failure and not floor:
-            turns += (Answer(tip.question(), b"yes", QUESTION),)
+            turns += (Answer(tip.question(self.address), b"yes", QUESTION),)
         if floor:
-            question = tip.question()
+            question = tip.question(self.address)
             marker = re.escape(b"If you noted a generation while the backup was healthy, recover with --at-least GENERATION.\n"
                                + QUESTION)
             promptless = question.removesuffix(marker)
             require(promptless != question, "could not construct reached floor report")
             tail = (promptless
                     + re.escape(b"It reaches the generation given with --at-least: it is installed without asking.\n"
-                                + tip.recovered()))
+                                + tip.recovered(self.address)))
         else:
-            tail = failure or tip.recovered()
+            tail = failure or tip.recovered(self.address)
         result = guest.command(argv, turns=turns, tail=b"\n" if failure else tail,
                                regex=floor, split=bool(failure))
         require(result.status == int(bool(failure)), f"{guest.role.role} recovery gate exit {result.status}")
         if failure:
             recovery_refusal(result, failure)
-        print(f"disk {guest.role.role} recover version={tip.version} generation={tip.generation} "
-              f"seconds={result.seconds:.4f} retries=0 result={'refused' if failure else 'installed'}",
+        print(f"{self.kind} {guest.role.role} recover version={tip.version} generation={tip.generation} "
+              f"logical_bytes={self.file_totals(tip.version)[1]} seconds={result.seconds:.4f} "
+              f"retries=0 result={'refused' if failure else 'installed'}",
               flush=True)
 
     def wrong_generation(self, guest: Session, tip: Tip, phrase: bytes) -> None:
@@ -128,15 +159,16 @@ class Disk:
         argv = self.procedure.args(guest, "recover")
         prompt = f'Enter the recovery mnemonic for "{NAME}": '.encode()
         outcome = guest.command(argv, turns=(Answer(prompt, phrase),
-                                             Answer(wrong.question(), b"yes", QUESTION)),
-                                tail=wrong.recovered())
+                                             Answer(wrong.question(self.address), b"yes", QUESTION)),
+                                tail=wrong.recovered(self.address))
         require(outcome.status == 30, "wrong-generation report was not refused by the terminal gate")
 
     def verify(self, guest: Session, tip: Tip, pack_count: int, *, reason: str = "", deep: bool = False) -> None:
         block = "verify-deep" if deep else ("verify" if reason else "verify-published")
         result = self.marked(guest, block)
-        verify_report(result, tip, pack_count, reason=reason, deep=deep)
-        print(f"disk {guest.role.role} verify deep={deep} generation={tip.generation} "
+        verify_report(result, tip, pack_count, reason=reason, deep=deep, address=self.address)
+        print(f"{self.kind} {guest.role.role} verify deep={deep} generation={tip.generation} "
+              f"version={tip.version} logical_bytes={self.file_totals(tip.version)[1]} "
               f"packs={pack_count} seconds={result.seconds:.4f} status={result.status}", flush=True)
 
     def restore(self, guest: Session, tip: Tip, version: int, phrase: bytes, *,
@@ -148,7 +180,7 @@ class Disk:
             tail=b"\n", split=True)
         result.ok(f"{guest.role.role} restore v{version}")
         logical = self.manifest(f"{key or guest.role.role.lower()}-output", version, output=folder)
-        print(f"disk {guest.role.role} restore version={version} generation={tip.generation} "
+        print(f"{self.kind} {guest.role.role} restore version={version} generation={tip.generation} "
               f"phase={'after-prune' if tip.completed < tip.version else 'before-prune'} "
               f"logical_bytes={logical} seconds={result.seconds:.4f} retries=0 result=matched", flush=True)
         return folder
@@ -161,7 +193,7 @@ class Disk:
                 f'Error: Backup "{NAME}" has no version {version}: version {version} was removed by prune.\n'
             ).encode() and not (self.run.path / f"{key}-output" / folder).exists(),
                 f"v{version} was not refused as pruned before output or phrase")
-        print(f"disk {guest.role.role} refused pruned versions 1, 2, 3", flush=True)
+        print(f"{self.kind} {guest.role.role} refused pruned versions 1, 2, 3", flush=True)
 
     def place(self, guest: Session, restored: str, version: int) -> None:
         shown = self.marked(guest, "show").ok("show configured source")
@@ -176,15 +208,16 @@ class Disk:
     def run_version(self, guest: Session, version: int, completed: int) -> Tip:
         output = self.marked(guest, "first-run")
         text = output.ok(f"{guest.role.role} run v{version}").decode()
-        pattern = (rf"  {DISK}: [0-9]+ pack\(s\) stored, version {version} "
+        pattern = (rf"  {re.escape(self.address)}: [0-9]+ pack\(s\) stored, version {version} "
                    r"can be recovered from here alone, catalog generation ([1-9][0-9]*)")
         matches = [m for line in text.splitlines() if (m := re.fullmatch(pattern, line))]
-        with (self.manifests / f"v{version}").open("rb") as manifest:
-            scanned = scan_report(text, sum(json.loads(line)["type"] == "file" for line in manifest))
+        count, logical = self.file_totals(version)
+        scanned = scan_report(text, count)
         require(len(matches) == 1, "run did not seal the expected version")
         generation = int(matches[0][1])
         require(generation > self.gen, "run generation did not advance")
         self.gen, self.ver = generation, version
-        print(f"disk {guest.role.role} run version={version} generation={generation} "
-              f"seconds={output.seconds:.4f} scanned={scanned} skipped=0 torn=0 result=sealed", flush=True)
+        print(f"{self.kind} {guest.role.role} run version={version} generation={generation} "
+              f"logical_bytes={logical} seconds={output.seconds:.4f} "
+              f"scanned={scanned} skipped=0 torn=0 result=sealed", flush=True)
         return Tip(generation, version, completed)

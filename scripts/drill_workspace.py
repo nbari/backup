@@ -89,13 +89,15 @@ class Workspace:
         return dict(run=self.path.name, uid=uid, dev=self.identity.st_dev, inode=self.identity.st_ino)
 
     def journal(self, state: str, roles: Mapping[str, str], errors: tuple[str, ...], *,
-                paused_service: str | None = None) -> None:
+                paused_service: str | None = None, store: dict | None = None,
+                resume_writing: bool = False, payload_mib: int = 1) -> None:
         # Record intended names before create; even a lost create reply is
         # covered. The journal and event file are the only implicit names.
         self.revalidate()
         self.discard_interrupted_journal()
         data = dict(**self.binding(self.identity.st_uid), roots=sorted(self.roots), containers=dict(roles),
                     state=state, errors=errors, paused_service=paused_service,
+                    store=store, resume_writing=resume_writing, payload_mib=payload_mib,
                     artifacts=["ownership.json", "events", ".ownership-new"])
         record = (json.dumps(data, sort_keys=True) + "\n").encode()
         fd = os.open(".ownership-new", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -132,10 +134,17 @@ class Workspace:
         if record != self.record:
             raise OwnershipError
 
-    def remove_roots(self) -> None:
-        for name in self.roots:
+    def remove_roots(self, selected: set[str] | None = None) -> None:
+        if selected is not None and not selected <= self.roots:
+            raise OwnershipError
+        for name in self.roots if selected is None else selected:
             if name in os.listdir(self.fd):
                 info = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                if name == "s3-data" and self.record is not None:
+                    store = json.loads(self.record).get("store")
+                    if store is not None and (not stat.S_ISDIR(info.st_mode)
+                                              or [info.st_dev, info.st_ino] != store["data"]):
+                        raise OwnershipError
                 if stat.S_ISDIR(info.st_mode):
                     if not shutil.rmtree.avoids_symlink_attacks:
                         raise OwnershipError
@@ -173,7 +182,7 @@ def recorded_roots(record: dict) -> set[str]:
     return set(roots)
 
 
-def remove_mapped(path: Path, expected: bytes, host_uid: int) -> None:
+def remove_mapped(path: Path, expected: bytes, host_uid: int, selected: set[str] | None = None) -> None:
     """In the rootless user namespace, remove roots of the one pinned run."""
     if os.getuid() != 0 or path.resolve() != path or not RUN_ID.fullmatch(path.name):
         raise OwnershipError
@@ -189,7 +198,7 @@ def remove_mapped(path: Path, expected: bytes, host_uid: int) -> None:
         if any(record.get(key) != value for key, value in workspace.binding(host_uid).items()):
             raise OwnershipError
         workspace.roots = recorded_roots(record)
-        workspace.remove_roots()
+        workspace.remove_roots(selected)
         workspace.revalidate()
     finally:
         os.close(workspace.fd)
@@ -207,6 +216,7 @@ if __name__ == "__main__":
         # disappears or the engine's child is not in its process group.
         signal.signal(signal.SIGALRM, removal_deadline)
         signal.alarm(int(sys.argv[4]) if len(sys.argv) > 4 else 175)
-        remove_mapped(Path(sys.argv[1]), sys.argv[2].encode(), int(sys.argv[3]))
+        remove_mapped(Path(sys.argv[1]), sys.argv[2].encode(), int(sys.argv[3]),
+                      set(sys.argv[5:]) if len(sys.argv) > 5 else None)
     except (OSError, OwnershipError, ValueError):
         sys.exit(1)

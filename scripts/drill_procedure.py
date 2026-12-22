@@ -39,6 +39,9 @@ SLOT = re.compile(r"\{([A-Z_]+)\}")
 REL = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 PART = r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
 ABS = rf"(?:/{PART})+"
+INDENTED_CODE = re.compile(
+    r"^(?:[ \t]*>[ \t]?)*(?: {4}| {0,3}\t|\s*(?:[-+*]|\d{1,9}[.)]) {5})\s*\S"
+)
 TYPES = {
     "ARCHIVE": REL + r"\.tar\.gz",
     "EXTRACTED_BINARY": REL + r"/backup",
@@ -61,6 +64,7 @@ class ProcedureError(ValueError):
 class Block:
     argv: tuple[str, ...]
     digest: str
+    data: str = ""
 
     def expand(self, values: Mapping[str, str]) -> tuple[str, ...]:
         args = []
@@ -75,6 +79,17 @@ class Block:
             else:
                 args.append(token)
         return tuple(args)
+
+    def s3_config(self, values: Mapping[str, str]) -> bytes:
+        # This block is already pinned to the reviewed YAML grammar. All
+        # local values fit the double-quoted scalar without escapes.
+        def expand(match: re.Match[str]) -> str:
+            value = values.get(match[1], "")
+            if not re.fullmatch(r"[A-Za-z0-9:/._-]+", value):
+                raise ProcedureError("invalid local S3 host value")
+            return value
+
+        return SLOT.sub(expand, self.data).encode()
 
 
 def parse(text: str) -> dict[str, Block]:
@@ -91,8 +106,8 @@ def parse(text: str) -> dict[str, Block]:
     for i in range(start, end):
         line = lines[i]
         if "<!-- drill:" not in line:
-            if i not in fenced and (re.search(r"`{3,}|~{3,}", line)
-                                    or re.match(r"^(?: {4}|\t)\s*\S", line)):
+            if i not in fenced and (re.search(r"`{3,}|~{3,}|<\s*/?\s*(?:pre|code|samp|kbd)\b", line, re.I)
+                                    or INDENTED_CODE.match(line)):
                 raise ProcedureError("unmarked code block in recovery procedure")
             continue
         name = next(keys, None)
@@ -112,7 +127,8 @@ def parse(text: str) -> dict[str, Block]:
               or re.search(r"[$`;|&<>\\]", body)
               or any(f'"{match[0]}"' not in body for match in SLOT.finditer(body))):
             raise ProcedureError(f"unexpected {name} command")
-        blocks[name] = Block(tokens, hashlib.sha256(body.encode()).hexdigest())
+        blocks[name] = Block(tokens, hashlib.sha256(body.encode()).hexdigest(),
+                             body if name == "s3-host" else "")
         fenced.update(range(i + 1, close + 1))
     if next(keys, None) is not None:
         raise ProcedureError("missing block")

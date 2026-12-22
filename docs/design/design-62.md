@@ -472,6 +472,36 @@ under `~/.backup` or `/tmp`. Pause reaps the writer and attach clients,
 leaves the owned service running, and survives a failure or signal after
 it is recorded. `drill_runtime.py --resume RUN_ID` resumes the runtime
 preflight; `--teardown RUN_ID` explicitly disposes of a paused runtime.
-These entry points do not resume a backup or prune yet. A stopped or
-missing service prevents resume; its disposable filesystem is not
-promised across reboot.
+These entry points do not resume a backup or prune.
+
+## Local rehearsal corrections after commit 4 review
+
+- The standalone drill takes `--payload-mib` (1–2,048 MiB, default 1).
+  The random payload and hashes stream; small-file count grows to 3,000.
+  Use a 512 MiB fixed reserve plus 18 times the random payload before
+  starting, and plus eight times before resuming, covering retained trees,
+  C/D output, placement overlap, store and scratch. The size also sets
+  file, guest/service memory, scratch and command limits. The run records
+  and rechecks it, and pins the drill script and README digests.
+- A local S3 service proved stopped or absent may be recreated over the
+  same device and inode, with the same pinned image and keys re-entered
+  privately. The output pipe includes both keys; the state keeps only a
+  digest of the high-entropy credentials to reject a mix-up. The drill
+  rechecks the local S3 profile and exact inventory, including the tip,
+  before proceeding. An inconclusive runtime call does not certify death
+  and does not fence an otherwise unchanged pause. Teardown with a live
+  service still requires the independent store proof; with the service
+  stopped or absent, it proves no run container is live and removes and
+  proves absence of the bound data directory, without keys.
+- The synced sweep evidence and resulting inventory form a restart point.
+  C prepares and checks its source before fencing the first possible
+  store write. C's verified publication and its inventory form the next
+  restart point; D cannot write the store. If an operation might have
+  changed the store without a proven checkpoint, only teardown remains.
+- A successful `--resume RUN_ID --report FILE` writes a new synced,
+  sanitized report outside the state before cleanup. It preserves
+  command and timing evidence, inventories, sizes, tips and digests.
+  Disk integration alone may backdate its own disposable store and pause
+  stamps; it reports simulated ages and exercises the real sweep and C/D.
+  S3 integration separately exercises retained-tip C/D and finish
+  checks, without asserting an aged S3 sweep or natural passage of time.

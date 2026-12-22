@@ -26,13 +26,15 @@ from pathlib import Path
 
 from drill_disk_session import DrillFailure
 from drill_guest import ENV, PYTHON, ROLE_OUTPUT, SCRATCH
+from drill_scale import Scale
 from drill_workspace import REMOVE_DEADLINE_EXIT, ROOT, ForeignEntries, OwnershipError, Workspace, recorded_roots
 
 IMAGE = ("docker.io/library/rockylinux@"
          "sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4")
 OWNER = "io.backup.drill.run"
-ROLES = frozenset({"creator", "recipient", "A", "B", "C", "D", "checker", "service"})
+ROLES = frozenset({"creator", "recipient", "A", "B", "C", "D", "checker", "service", "store"})
 SCRIPTS = Path(__file__).resolve().parent
+GUEST_SCRIPTS = ("drill_guest.py", "drill_terminal.py", "drill_disk_guest.py", "drill_scale.py")
 
 
 class Fault(enum.Enum):
@@ -47,6 +49,7 @@ class Fault(enum.Enum):
     STOP = "role shutdown not verified"
     ATTACH = "attach shutdown timed out; container removal verified"
     STORE = "store absence not verified"
+    RESUME_WRITE = "resume may have changed the store; only --teardown and a new run remain"
     LOCAL = "local ownership or absence not verified"
     FOREIGN = "unrecorded entries in run parent left untouched"
     JOURNAL = "could not update pending-cleanup record"
@@ -117,7 +120,10 @@ class Runtime:
 
     def running(self, container: str) -> bool:
         result = self.call("container", "inspect", "--format", "{{.State.Running}}", container)
-        return result.returncode == 0 and result.stdout.strip() == b"true"
+        value = result.stdout.strip()
+        if result.returncode or value not in {b"true", b"false"}:
+            raise RuntimeFault(Fault.STOP)
+        return value == b"true"
 
 
 class Run:
@@ -135,6 +141,9 @@ class Run:
         self.store_proof: Callable[[], bool] | None = None
         self.previous_errors: tuple[str, ...] = ()
         self.paused_service: str | None = None
+        self.store: dict | None = None
+        self.resume_writing = False
+        self.scale = Scale()
         if run_id is not None:
             try:
                 assert self.workspace.record is not None
@@ -146,7 +155,12 @@ class Run:
                 self.roles = record["containers"]
                 self.previous_errors = tuple(record["errors"])
                 self.paused_service = record["paused_service"]
+                self.store = record.get("store")
+                self.resume_writing = record.get("resume_writing", False)
+                self.scale = Scale(record.get("payload_mib", 1))
                 if (self.state not in {"paused", "pending-cleanup", "active", "fenced"}
+                        or type(self.resume_writing) is not bool
+                        or (self.store is not None and "s3-data" not in self.workspace.roots)
                         or not isinstance(self.roles, dict)
                         or any(role not in ROLES or name != f"{self.run_id}-{role.lower()}"
                                for role, name in self.roles.items())
@@ -154,8 +168,10 @@ class Run:
                             (not isinstance(self.paused_service, str)
                              or not re.fullmatch(r"[0-9a-f]{64}", self.paused_service)))
                         or (self.state == "paused" and
-                            (self.roles.keys() - {"service"}
-                             or ("service" in self.roles) != (self.paused_service is not None)))):
+                            (self.roles.keys() - {"service", "store"}
+                             or (("service" in self.roles) != (self.paused_service is not None)
+                                 and not (self.store and self.store.get("id") is None
+                                          and self.paused_service is None))))):
                     raise OwnershipError
             except (OSError, OwnershipError, ValueError, TypeError, AttributeError, KeyError):
                 os.close(self.workspace.fd)
@@ -168,7 +184,8 @@ class Run:
         return self._runtime
 
     def journal(self, *, errors: tuple[str, ...] = ()) -> None:
-        self.workspace.journal(self.state, self.roles, errors, paused_service=self.paused_service)
+        self.workspace.journal(self.state, self.roles, errors, paused_service=self.paused_service,
+                               store=self.store, resume_writing=self.resume_writing, payload_mib=self.scale.mib)
 
     def check_active(self) -> None:
         if self.interrupted:
@@ -197,13 +214,16 @@ class Run:
     def start(self, role: str, task: str = "preflight", *,
               loopback: bool = False, timeout: float = 15,
               mounts: dict[str, tuple[str, str]] | None = None) -> Role:
-        self.check_active()
+        self.check_client(role)
         if not math.isfinite(timeout) or timeout <= 0:
             raise RuntimeFault(Fault.DEADLINE)
         mounts = mounts or {}
         checking = role == "checker" and task == "disk-check"
+        inspecting = role == "store" and task == "s3-client" and loopback and not mounts
         if (role not in ROLES or role in self.roles
-                or (set(self.roles) - {"service"} and not checking)):
+                or (role == "store" and not inspecting)
+                or (set(self.roles) - {"service"} and not checking and not inspecting)
+                or (self.state != "active" and (not inspecting or set(self.roles) != {"service"}))):
             raise RuntimeFault(Fault.FENCED)
         self.workspace.revalidate()
         for target, (root, access) in mounts.items():
@@ -235,8 +255,9 @@ class Run:
             "--pid=private", "--ipc=private", "--uts=private", "--cgroupns=private",
             "--read-only", "--read-only-tmpfs=false", "--workdir=/",
             "--hostname=drill", "--no-hosts",
-            "--pids-limit=32", "--cpus=1", "--memory=256m", "--memory-swap=256m",
-            "--shm-size=4m", "--ulimit=core=0:0", "--ulimit=fsize=67108864:67108864",
+            "--pids-limit=32", "--cpus=1", f"--memory={self.scale.memory}m",
+            f"--memory-swap={self.scale.memory}m", "--shm-size=4m", "--ulimit=core=0:0",
+            f"--ulimit=fsize={self.scale.file_bytes}:{self.scale.file_bytes}",
             "--tmpfs=/sys:ro,noexec,nosuid,nodev,size=64k",
             f"--name={name}", f"--label={OWNER}={self.run_id}", f"--network={network}",
             "--entrypoint=" + PYTHON, f"--hooks-dir={self.path / 'hooks'}",
@@ -244,7 +265,7 @@ class Run:
         ]
         for path in scratch:
             if path not in mounts:
-                size = 48 if path == "/tmp" and task.startswith("disk-") else 16
+                size = self.scale.scratch if path == "/tmp" and task.startswith("disk-") else 16
                 args.append(f"--tmpfs={path}:rw,noexec,nosuid,nodev,size={size}m,mode=0700")
         if task in {"disk-fresh", "disk-continue"}:
             args.append("--tmpfs=/usr/local/bin:rw,exec,nosuid,nodev,size=32m,mode=0755")
@@ -253,12 +274,11 @@ class Run:
         args.extend(f"--env={key}={value}" for key, value in ENV.items())
         result = self.runtime.call("create", *args, IMAGE, "-B", "/drill/drill_guest.py",
                                     role, "loopback" if loopback or role == "service" else "disk", task,
-                                    *([json.dumps({k: v[1] for k, v in mounts.items()})]
-                                      if task.startswith("disk-") else []))
+                                    json.dumps({k: v[1] for k, v in mounts.items()}), str(self.scale.mib))
         if result.returncode:
             raise RuntimeFault(Fault.CREATE)
         container = self.runtime.owned_container(name, self.run_id)
-        self.check_active()
+        self.check_client(role)
         if not container:
             raise RuntimeFault(Fault.CREATE)
         client = subprocess.Popen(
@@ -269,10 +289,17 @@ class Run:
         self.clients[role] = client
         return Role(self, role, client, timeout=timeout)
 
+    def check_client(self, role: str) -> None:
+        if role == "store" and self.store and self.state in {"paused", "fenced"}:
+            if self.interrupted and self.state == "paused":
+                raise RuntimeFault(Fault.INTERRUPTED)
+        else:
+            self.check_active()
+
     def prepare(self, stub: Path | None = None) -> None:
         self.directory("hooks")
         inputs = self.directory("inputs")
-        for name in ("drill_guest.py", "drill_terminal.py"):
+        for name in GUEST_SCRIPTS:
             shutil.copyfile(SCRIPTS / name, inputs / name)
         if stub is not None:
             shutil.copyfile(stub, inputs / "stub.py")
@@ -314,6 +341,7 @@ class Run:
             except (OSError, subprocess.SubprocessError):
                 pass
             raise RuntimeFault(Fault.ATTACH)
+        self.journal()
 
     def pause(self, reason: str | None = None) -> None:
         """A planned pause preserves owned state; it is not a cleanup receipt."""
@@ -323,7 +351,10 @@ class Run:
             self.stop(role)
         if "service" in self.roles:
             self.detach("service")
-            self.paused_service = self.check_service()
+            if self.store is None or reason is None:
+                self.paused_service = self.check_service()
+            else:
+                self.paused_service = self.store["id"]
         self.state = "paused"
         try:
             self.journal(errors=(reason,) if reason else ())
@@ -340,13 +371,13 @@ class Run:
             return service
         return None
 
-    def remove_mapped(self) -> None:
+    def remove_mapped(self, *selected: str) -> None:
         assert self.workspace.record is not None
         # The helper and engine share one process group. Kill the group and
         # reap its leader before changing the ownership record on a timeout.
         argv = (*self.runtime.argv, "unshare", sys.executable, "-IB",
                 str(SCRIPTS / "drill_workspace.py"), str(self.path),
-                self.workspace.record.decode(), str(os.getuid()), "175")
+                self.workspace.record.decode(), str(os.getuid()), "175", *selected)
         with subprocess.Popen(argv, env=self.runtime.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               close_fds=True, start_new_session=True) as child:
@@ -364,6 +395,22 @@ class Run:
                 child.wait()
                 raise RuntimeFault(Fault.REMOVE_DEADLINE) from None
 
+    def reset_guest(self, role: str) -> None:
+        self.check_active()
+        if self.roles.keys() - {"service"} or role not in {"C", "D"}:
+            raise RuntimeFault(Fault.FENCED)
+        selected = {f"{role.lower()}-{suffix}" for suffix in ("config", "data", "output")} & self.workspace.roots
+        if selected:
+            self.workspace.revalidate()
+            try:
+                self.workspace.remove_roots(selected)
+            except PermissionError:
+                self.remove_mapped(*sorted(selected))
+            if selected & set(os.listdir(self.workspace.fd)):
+                raise OwnershipError
+            self.workspace.roots.difference_update(selected)
+            self.journal()
+
     def finish(self, primary: str | None) -> tuple[str, ...]:
         errors: list[str] = []
         self.state = "fenced"
@@ -379,8 +426,12 @@ class Run:
         except (OSError, OwnershipError):
             errors.append(Fault.LOCAL.value)
         try:
-            if not errors and self.store_proof is not None and not self.store_proof():
-                errors.append(Fault.STORE.value)
+            if not errors:
+                if self.store is not None:
+                    from drill_s3 import S3
+                    S3(self).cleanup()
+                if self.store_proof is not None and not self.store_proof():
+                    errors.append(Fault.STORE.value)
         except Exception:  # noqa: BROAD_EXCEPT_OK — a failed proof can never certify cleanup
             errors.append(Fault.STORE.value)
         if not errors and "service" in self.roles:
@@ -431,7 +482,7 @@ class Role:
         assert self.client.stdout is not None
         fd = self.client.stdout.fileno()
         while b"\n" not in self.pending:
-            self.run.check_active()
+            self.run.check_client(self.role)
             if time.monotonic() >= self.end:
                 raise RuntimeFault(Fault.DEADLINE)
             if not select.select([fd], [], [], 0.1)[0]:
@@ -456,7 +507,7 @@ class Role:
         while self.receive() is not None:
             continue
         while (status := self.client.poll()) is None:
-            self.run.check_active()
+            self.run.check_client(self.role)
             if time.monotonic() >= self.end:
                 raise RuntimeFault(Fault.DEADLINE)
             try:
@@ -491,23 +542,29 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
             run = Run(None if resume_ready is not None else Runtime(), run_id)
             if run_id is not None:
                 if teardown:
-                    if Fault.STORE.value in run.previous_errors:
+                    if Fault.STORE.value in run.previous_errors and run.store is None:
                         raise RuntimeFault(Fault.STORE)
                     run.state = "fenced"
                 else:
-                    if run.state != "paused" or ("disk" in run.workspace.roots and resume_ready is None):
+                    if run.resume_writing:
+                        raise RuntimeFault(Fault.RESUME_WRITE)
+                    if run.state != "paused" or (("disk" in run.workspace.roots or run.store is not None)
+                                                 and resume_ready is None):
                         raise RuntimeFault(Fault.FENCED)
                     disk_resume = resume_ready is not None
                     if disk_resume:
                         # Bind the paused run before checking the host and image,
                         # so those refusals are recorded without arming teardown.
                         run.runtime
-                    run.check_service()
+                        if "store" in run.roles:
+                            run.stop("store")
+                    if not disk_resume:
+                        run.check_service()
+                    run.state = "active"
                     if resume_ready is not None and not resume_ready(run):
                         print(f"drill: still paused: {run.run_id}")
                         primary = "catalog sweep witnesses are not yet older than 24 hours"
                         return 1
-                    run.state = "active"
             armed = True
             run.journal()
             run.interrupted = interrupted
@@ -535,8 +592,16 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
                 print(f"drill: {primary}", file=sys.stderr)
             if disk_resume and primary and run is not None:
                 try:
-                    run.pause(primary)
-                    print(f"drill: paused: {run.run_id}")
+                    if run.resume_writing:
+                        for role in tuple(run.roles.keys() - {"service"}):
+                            run.stop(role)
+                        run.detach("service")
+                        run.state = "fenced"
+                        run.journal(errors=(primary, Fault.RESUME_WRITE.value))
+                        print(f"drill: {Fault.RESUME_WRITE.value}: {run.run_id}", file=sys.stderr)
+                    else:
+                        run.pause(primary)
+                        print(f"drill: paused: {run.run_id}")
                 except (RuntimeFault, OwnershipError, OSError, subprocess.SubprocessError):
                     # If shutdown itself cannot be proved, keep the record
                     # fenced; explicit teardown can retry the remaining stops.

@@ -1153,6 +1153,13 @@ Lock configuration check (`GetObjectLockConfiguration`, IAM
 `s3:GetBucketObjectLockConfiguration`). An unsupported S3 operation prevents the
 proof; a different key does not make the provider implement it.
 
+**Local rehearsal profile.** Use a disposable RustFS bucket with versioning
+never set, MFA Delete absent and Object Lock off. Its local endpoint is
+literal loopback; the drill starts its own service without publishing a port.
+Use one key with the routine grants (including `s3:ListBucketMultipartUploads`
+and `s3:AbortMultipartUpload`) and the never-versioned prune grants above.
+This profile does not qualify an external provider.
+
 **One config.** For a supported bucket, put a key with
 the required grants in the ordinary s3m config. For example, for the
 destination `s3://store/backups`:

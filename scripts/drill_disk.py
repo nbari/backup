@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Opt-in disk recovery rehearsal, with a natural-age catalog sweep."""
+"""Opt-in disk or local S3 recovery rehearsal, with a natural-age catalog sweep."""
 
 from __future__ import annotations
 
@@ -11,23 +11,30 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import sys
 import termios
 import time
-from dataclasses import asdict, dataclass, field
+from contextlib import redirect_stdout
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import drill_archive
 from drill_disk_proof import (
-    CREDIT, DAY_NS, RETENTION, Tip, heads, inventory, manifest_named_by, packs,
+    CREDIT, DAY_NS, RETENTION, Tip, heads, inventory, packs,
     prune_report, retained_heads,
 )
-from drill_disk_session import BACKUP, CONFIG, DISK, NAME, SOURCE, Answer, DrillFailure, Procedure, require
+from drill_disk_session import BACKUP, NAME, SOURCE, Answer, DrillFailure, Procedure, require
 from drill_disk_steps import Disk
 from drill_procedure import ProcedureError, parse
-from drill_runtime import SCRIPTS, Run, execute
+from drill_runtime import GUEST_SCRIPTS, SCRIPTS, Run, execute
+from drill_scale import MAX_MIB, Scale
+from drill_s3 import S3
+from drill_s3_client import xml
+
+DATA_SCRIPTS = ("drill-generate.py", "drill-manifest.py")
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,9 +43,10 @@ class Credentials:
     recipient: bytes = field(repr=False)
     reference: str = field(repr=False)
     identity: bytes = field(default=b"", repr=False)
+    s3: bytes = field(default=b"", repr=False)
 
 
-def resume_credentials(run: Run) -> Credentials:
+def resume_credentials(run: Run, *, s3: bool = False) -> Credentials:
     try:
         tty = open("/dev/tty", "r+b", buffering=0)
     except OSError:
@@ -52,7 +60,10 @@ def resume_credentials(run: Run) -> Credentials:
         termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
         try:
             answers = []
-            for prompt in (b"Founder phrase: ", b"Recipient phrase: ", b"Backup reference: "):
+            prompts = (b"Founder phrase: ", b"Recipient phrase: ", b"Backup reference: ")
+            if s3:
+                prompts += (b"S3 access key: ", b"S3 secret key: ")
+            for prompt in prompts:
                 tty.write(prompt)
                 while not select.select([fd], [], [], 0.1)[0]:
                     run.check_active()
@@ -66,7 +77,8 @@ def resume_credentials(run: Run) -> Credentials:
             "invalid resume phrase")
     require(re.fullmatch(rb"backup-ref-[a-f0-9]{104}", answers[2]) is not None,
             "invalid resume reference")
-    return Credentials(answers[0], answers[1], answers[2].decode("ascii"))
+    return Credentials(answers[0], answers[1], answers[2].decode("ascii"),
+                       s3=b"\n".join(answers[3:]) + b"\n" if s3 else b"")
 
 
 def one(pattern: bytes, output: bytes) -> bytes:
@@ -81,7 +93,7 @@ def credential_pipe(fd: int, credentials: Credentials) -> None:
     require(fd > 2 and stat.S_ISFIFO(os.fstat(fd).st_mode), "credentials output must be a private pipe")
     with os.fdopen(os.dup(fd), "wb") as stream:
         stream.write(b"\n".join((credentials.founder, credentials.recipient,
-                                 credentials.reference.encode(), credentials.identity)) + b"\n")
+                                 credentials.reference.encode(), credentials.identity)) + b"\n" + credentials.s3)
 
 
 def create(disk: Disk) -> tuple[Credentials, Tip, str]:
@@ -91,13 +103,13 @@ def create(disk: Disk) -> tuple[Credentials, Tip, str]:
         identity = one(rb"^(backup-recipient-[a-f0-9]{72})$", output)
     with disk.guest("creator", write=True) as guest:
         disk.generate(guest, 1)
-        output = guest.command((*BACKUP, "new", NAME, "-d", SOURCE, "-t", DISK)).ok("create backup")
+        output = guest.command((*BACKUP, "new", NAME, "-d", SOURCE, "-t", disk.address)).ok("create backup")
         founder = one(rb"^\[ ([a-z ]+) \]$", output)
         require(founder != recipient, "founder and recipient are not distinct")
         disk.manifest("creator-data", 1)
         first = disk.run_version(guest, 1, 1)
-        first_objects = inventory(disk.path)
-        first_manifest = manifest_named_by(disk.path, heads(first_objects)[first.generation])
+        first_objects = disk.inventory()
+        first_manifest = disk.named_manifest(heads(first_objects)[first.generation])
         disk.verify(guest, first, packs(first_objects))
         prompt = f'Enter the recovery phrase of an active recipient of "{NAME}" (yours, not the new recipient\'s): '
         guest.command((*BACKUP, "-q", "edit", NAME, "--add-recipient", identity.decode()),
@@ -110,7 +122,7 @@ def create(disk: Disk) -> tuple[Credentials, Tip, str]:
         disk.recover(guest, first, founder)
     with disk.guest("recipient", key="before-add-missing-slot") as guest:
         failure = (
-            f"\nError: Head {first.generation} at {DISK} has no slot this phrase opens: it was published "
+            f"\nError: Head {first.generation} at {disk.address} has no slot this phrase opens: it was published "
             "before this recipient was added, the recipient was removed, or this phrase is "
             "for a different backup. If the publication predates the add, a successful new "
             "publication there can help; running again will not help with a different backup's phrase\n"
@@ -124,7 +136,7 @@ def create(disk: Disk) -> tuple[Credentials, Tip, str]:
             disk.generate(guest, v)
             disk.manifest("creator-data", v)
             tip = disk.run_version(guest, v, v)
-        disk.verify(guest, tip, packs(inventory(disk.path)), deep=True)
+        disk.verify(guest, tip, packs(disk.inventory()), deep=True)
     return keys, tip, first_manifest
 
 
@@ -134,7 +146,7 @@ def recover_and_restore(disk: Disk, role: str, tip: Tip, keys: Credentials,
     phrase = keys.recipient if recipient else keys.founder
     with disk.guest(role) as guest:
         disk.recover(guest, tip, phrase, keys.reference if recipient else "")
-        count = packs(inventory(disk.path))
+        count = packs(disk.inventory())
         for deep in (False, True):
             disk.verify(guest, tip, count, reason=RETENTION if retained else CREDIT, deep=deep)
         if retained:
@@ -149,8 +161,11 @@ def publish(disk: Disk, role: str, tip: Tip, folder: str) -> Tip:
         disk.place(guest, folder, tip.version)
         disk.generate(guest, tip.version + 1)
         disk.manifest(f"{role.lower()}-data", tip.version + 1)
+        if role == "C":
+            disk.run.resume_writing = True
+            disk.run.journal()
         new = disk.run_version(guest, tip.version + 1, tip.completed + 1)
-        disk.verify(guest, new, packs(inventory(disk.path)))
+        disk.verify(guest, new, packs(disk.inventory()))
         return new
 
 
@@ -166,13 +181,16 @@ def save_evidence(path: Path, evidence: dict) -> None:
         os.close(directory)
 
 
-def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, revision: str) -> None:
-    before = inventory(disk.path)
+def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, sources: dict) -> None:
+    before = disk.inventory()
     old = min(heads(before))
+    if disk.store:
+        with disk.store.client() as client:
+            client.profile()
     with disk.guest("B", write=True, fresh=False) as guest:
         result = guest.command((*BACKUP, "prune", NAME, "--keep-last", "4", "--json"))
-        summary = prune_report(result, 3, sweep=False)
-        after = inventory(disk.path)
+        summary = prune_report(result, 3, sweep=False, address=disk.address)
+        after = disk.inventory()
         remaining = heads(after)
         retained_heads(set(heads(before)), set(remaining), tip, summary)
         tip = Tip(max(remaining), 7, 4)
@@ -180,14 +198,14 @@ def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, revision:
         disk.pruned(guest, "b")
         disk.restore(guest, tip, 4, keys.recipient, suffix="-survivor")
     with disk.guest("A", key="expired-head") as guest:
+        reason = (f"could not read head {old} at {disk.address}: there is no object at its name"
+                  if disk.store else
+                  f"cannot open {disk.address}/{heads(before)[old]}: No such file or directory (os error 2)")
         disk.recover(guest, Tip(old, 1, 1), keys.founder, extra=("--generation", str(old)),
-                     failure=re.escape(
-                         (f"\nError: {DISK}: head {old}\n\nCaused by:\n"
-                          f"    cannot open {DISK}/{heads(before)[old]}: No such file or directory (os error 2)\n"
-                          ).encode()))
+                     failure=re.escape(f"\nError: {disk.address}: head {old}\n\nCaused by:\n    {reason}\n".encode()))
     require(not (disk.run.path / "expired-head-config" / f"{NAME}.db").exists(),
             "removed head refusal installed a catalog")
-    pinned_manifests = {manifest_named_by(disk.path, head) for head in remaining.values()}
+    pinned_manifests = {disk.named_manifest(head) for head in remaining.values()}
     require(obsolete in after and obsolete not in pinned_manifests and summary["young"] > 0,
             "no identified young, unpinned manifest")
     young = {name: after[name][1] for name in after if name in before
@@ -196,14 +214,17 @@ def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, revision:
     require(obsolete in young, "oldest manifest is not a young unpinned witness")
     save_evidence(disk.run.path / "manifests" / "pause.json", dict(
         before=before, after=after, witness=young, tip=asdict(tip),
-        binding=binding(disk.path), archive=asdict(disk.procedure.archive), revision=revision,
+        binding=store_binding(disk.store) if disk.store else binding(disk.path),
+        archive=asdict(disk.procedure.archive), sources=sources, payload_mib=disk.run.scale.mib,
+        paused_at_ns=time.time_ns(),
     ))
-    print(f"disk B prune seconds={result.seconds:.4f} expired=1,2,3 heads_removed={summary['heads']} "
+    print(f"{disk.kind} B prune seconds={result.seconds:.4f} expired=1,2,3 heads_removed={summary['heads']} "
+          f"logical_bytes={disk.file_totals(tip.version)[1]} "
           f"retained={','.join(str(n) for n in sorted(remaining))} "
           f"packs_removed={summary['packs']} catalog_swept={summary['catalog']} young={summary['young']} "
           f"identified_young_manifests={len(young)}", flush=True)
     for label, objects in (("before-prune", before), ("after-prune", after)):
-        print(f"disk inventory {label} objects={len(objects)} "
+        print(f"{disk.kind} inventory {label} objects={len(objects)} "
               f"stored_bytes={sum(row[0] for row in objects.values())}", flush=True)
     disk.run.pause()
 
@@ -215,11 +236,34 @@ def binding(root: Path) -> list[list[int]]:
     return [[info.st_dev, info.st_ino] for info in (root.lstat(), namespace.lstat())]
 
 
-def reached(run: Run) -> bool:
-    pause = json.loads((run.path / "manifests" / "pause.json").read_bytes())
-    require(binding(run.path / "disk") == pause["binding"]
-            and inventory(run.path / "disk") == pause["after"], "paused disk binding or inventory changed")
-    return old_enough(pause["witness"])
+def store_binding(store: S3) -> dict:
+    return {key: store.record[key] for key in ("data", "token")}
+
+
+def resume_inventory(run: Run, expected: dict, original_binding) -> None:
+    if run.store:
+        store = S3(run)
+        with store.client() as client:
+            require(client.buckets() == {store.bucket}, "paused S3 bucket set changed")
+            client.profile()
+        require(store_binding(store) == original_binding and store.inventory() == expected,
+                "paused S3 binding or inventory changed")
+    else:
+        require(binding(run.path / "disk") == original_binding
+                and inventory(run.path / "disk") == expected, "paused disk binding or inventory changed")
+
+
+def checkpoint(run: Run, name: str, evidence: dict) -> None:
+    save_evidence(run.path / "manifests" / f"{name}.json", evidence)
+    run.resume_writing = False
+    run.journal()
+
+
+def read_evidence(run: Run, name: str) -> dict:
+    try:
+        return json.loads((run.path / "manifests" / f"{name}.json").read_bytes())
+    except FileNotFoundError:
+        return {}
 
 
 def old_enough(witnesses: dict[str, int]) -> bool:
@@ -227,7 +271,7 @@ def old_enough(witnesses: dict[str, int]) -> bool:
     return bool(witnesses) and all(now - stamp > DAY_NS for stamp in witnesses.values())
 
 
-def finish(disk: Disk, keys: Credentials, evidence: dict) -> None:
+def sweep(disk: Disk, keys: Credentials, evidence: dict) -> None:
     tip = Tip(**evidence["tip"])
     # Authenticate the exact paused tip with both identities before B writes.
     # Use ephemeral config/source/output for these probes so failed
@@ -241,45 +285,172 @@ def finish(disk: Disk, keys: Credentials, evidence: dict) -> None:
                 raise DrillFailure(f"paused tip could not be recovered with the {identity}: {error}") from error
     with disk.guest("B", write=True, fresh=False) as guest:
         disk.verify(guest, tip, packs(evidence["after"]))
+        disk.run.resume_writing = True
+        disk.run.journal()
         result = guest.command((*BACKUP, "prune", NAME, "--json"))
-        summary = prune_report(result, 0, sweep=True)
-    after = inventory(disk.path)
+        summary = prune_report(result, 0, sweep=True, address=disk.address, allow_empty=True)
+    after = disk.inventory()
+    if not summary["catalog"] and after == evidence["after"]:
+        disk.run.resume_writing = False
+        disk.run.journal()
+        raise DrillFailure("no catalog objects swept")
     gone = evidence["after"].keys() - after.keys()
-    require(evidence["witness"].keys() <= gone
-            and len(gone) == summary["catalog"] and heads(after) == heads(evidence["after"]),
+    require(evidence["witness"].keys() <= gone and len(gone) == summary["catalog"]
+            and all(evidence["after"].get(name) == row for name, row in after.items())
+            and heads(after) == heads(evidence["after"]),
             "sweep counts, obsolete objects or retained heads differ")
-    save_evidence(disk.manifests / "sweep.json",
-                  dict(catalog_swept=summary["catalog"], gone=sorted(gone), after=after))
-    print(f"disk B sweep seconds={result.seconds:.4f} catalog_swept={summary['catalog']} "
+    checkpoint(disk.run, "sweep",
+               dict(catalog_swept=summary["catalog"], gone=sorted(gone), after=after, seconds=result.seconds))
+    print(f"{disk.kind} B sweep seconds={result.seconds:.4f} catalog_swept={summary['catalog']} "
+          f"logical_bytes={disk.file_totals(tip.version)[1]} "
           f"identified_witnesses_gone={len(evidence['witness'])}", flush=True)
-    disk.gen = tip.generation
-    folder = recover_and_restore(disk, "C", tip, keys, retained=True)
-    tip = publish(disk, "C", tip, folder)
+
+
+def finish(disk: Disk, keys: Credentials, evidence: dict) -> None:
+    run = disk.run
+    if not read_evidence(run, "sweep"):
+        sweep(disk, keys, evidence)
+    published = read_evidence(run, "c")
+    if not published:
+        run.reset_guest("C")
+        tip = Tip(**evidence["tip"])
+        disk.gen = tip.generation
+        folder = recover_and_restore(disk, "C", tip, keys, retained=True)
+        tip = publish(disk, "C", tip, folder)
+        after = disk.inventory()
+        require(max(heads(after)) == tip.generation, "C publication tip changed")
+        checkpoint(run, "c", dict(tip=asdict(tip), after=after))
+    else:
+        tip = Tip(**published["tip"])
+    # D never writes the store. Its partial local tree can always be discarded.
+    run.reset_guest("D")
     recover_and_restore(disk, "D", tip, keys, retained=True)
+    require(disk.inventory() == read_evidence(run, "c")["after"], "D changed the store")
+
+
+def multipart_control(store: S3, tip: Tip, objects: dict) -> None:
+    root = heads(objects)[tip.generation].rsplit("/heads/", 1)[0]
+    with store.client() as client:
+        key = root + "/.tmp/probe-" + secrets.token_hex(16)
+        status, body = client.request("POST", key=key, query={"uploads": ""})
+        require(status == 200, "could not start the interrupted multipart probe")
+        upload = xml(body, "InitiateMultipartUploadResult").findtext("UploadId")
+        require(bool(upload) and client.uploads() == {(key, upload)}, "multipart probe was not listed")
+
+
+def source_digests(recorded: dict | None = None) -> dict:
+    paths = {"README.md": SCRIPTS.parent / "README.md"}
+    for name in ("drill-recovery.sh", *DATA_SCRIPTS):
+        paths[name] = SCRIPTS / name
+    paths.update((path.name, path) for path in SCRIPTS.glob("drill_*.py") if not path.stem.endswith("_test"))
+    if recorded is not None:
+        require("README.md" in recorded, "paused source digests missing")
+        for name in ("README.md", *sorted((paths.keys() | recorded.keys()) - {"README.md"})):
+            require(name in paths and paths[name].is_file()
+                    and hashlib.sha256(paths[name].read_bytes()).hexdigest() == recorded.get(name),
+                    f"{name} changed since pause")
+        return recorded
+    return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
+
+
+class Transcript:
+    def __init__(self, output, artifact):
+        self.output, self.artifact = output, artifact
+
+    def write(self, text):
+        self.artifact.write(text)
+        return self.output.write(text)
+
+    def flush(self):
+        self.artifact.flush()
+        self.output.flush()
+
+
+def report_path(run: Run, path: Path | None) -> Path:
+    require(path is not None, "resume requires --report for completion")
+    parent = path.absolute().parent.resolve(strict=True)
+    output = parent / path.name
+    require(not output.is_relative_to(run.path.parent) and not os.path.lexists(output),
+            "report must be a new file outside the drill state")
+    return output
+
+
+def completion_report(disk: Disk, path: Path, evidence: dict) -> None:
+    def scoped(objects):
+        return {name.removeprefix(disk.store.prefix if disk.store else ""): row
+                for name, row in objects.items()}
+
+    sweep_record = read_evidence(disk.run, "sweep")
+    c = read_evidence(disk.run, "c")
+    manifests = disk.manifests
+    save_evidence(path, dict(
+        destination=disk.kind, payload_mib=disk.run.scale.mib, paused_at_ns=evidence["paused_at_ns"],
+        finished_at_ns=time.time_ns(),
+        archive=evidence["archive"], procedure=read_evidence(disk.run, "procedure"),
+        sources=evidence["sources"], paused_tip=evidence["tip"], final_tip=c["tip"],
+        inventories={stage: scoped(objects) for stage, objects in (
+            ("before_prune", evidence["before"]), ("after_prune", evidence["after"]),
+            ("after_sweep", sweep_record["after"]), ("after_c_and_d", c["after"]))},
+        witnesses=scoped(evidence["witness"]),
+        swept=sorted(scoped(dict.fromkeys(sweep_record["gone"]))),
+        sweep_seconds=sweep_record["seconds"], catalog_swept=sweep_record["catalog_swept"],
+        transcript=(manifests / "transcript").read_text(),
+        commands=[json.loads(line) for line in (manifests / "argv.jsonl").read_text().splitlines()],
+    ))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--destination", choices=("disk", "s3"), default="disk")
     parser.add_argument("--resume", metavar="RUN_ID")
     parser.add_argument("--teardown", metavar="RUN_ID")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--checksums", type=Path)
     parser.add_argument("--trusted-digest")
+    parser.add_argument("--payload-mib", type=int, help=f"random payload in MiB (default 1, maximum {MAX_MIB})")
+    parser.add_argument("--report", type=Path, help="new completion report outside drill state (resume)")
     parser.add_argument("--credentials-out-fd", type=int,
-                        help="private pipe for the two phrases, reference, and recipient string (one per line)")
+                        help="private pipe: phrases, reference, recipient string, then S3 access and secret if used")
     args = parser.parse_args()
     if args.teardown:
         return execute(lambda _: 0, run_id=args.teardown, teardown=True)
     if not args.resume and (args.archive is None or args.checksums is None or args.trusted_digest is None):
         parser.error("start requires --archive, --checksums and --trusted-digest")
+    try:
+        requested = Scale(args.payload_mib) if args.payload_mib is not None else None
+    except ValueError as error:
+        parser.error(str(error))
+    supplied = None
+
+    def ready(run: Run) -> bool:
+        nonlocal supplied
+        evidence = read_evidence(run, "pause")
+        source_digests(evidence["sources"])
+        for name in (*GUEST_SCRIPTS, *DATA_SCRIPTS, *(("drill_s3_wire.py",) if run.store else ())):
+            path = run.path / "inputs" / name
+            require(not path.is_symlink() and path.is_file()
+                    and hashlib.sha256(path.read_bytes()).hexdigest() == evidence["sources"][name],
+                    f"paused copy of {name} changed")
+        require(evidence["payload_mib"] == run.scale.mib and requested in (None, run.scale),
+                "payload size changed since pause")
+        require(shutil.disk_usage(run.path).free >= run.scale.free_bytes(resume=True),
+                "insufficient space to finish the rehearsal")
+        if run.store:
+            store = S3(run)
+            require(store_binding(store) == evidence["binding"], "paused S3 binding or inventory changed")
+            if store.stopped():
+                supplied = resume_credentials(run, s3=True)
+                store.resume_service(supplied.s3)
+        stage = read_evidence(run, "c") or read_evidence(run, "sweep")
+        resume_inventory(run, (stage or evidence)["after"], evidence["binding"])
+        return bool(stage) or old_enough(evidence["witness"])
+
     def work(run: Run) -> int:
         try:
             readme = (SCRIPTS.parent / "README.md").read_bytes()
             revision = hashlib.sha256(readme).hexdigest()
-            print(f"README SHA256 {revision}", flush=True)
             if args.resume:
-                evidence = json.loads((run.path / "manifests" / "pause.json").read_bytes())
-                require(evidence["revision"] == revision, "README changed since pause")
+                evidence = read_evidence(run, "pause")
                 blocks = parse(readme.decode())
                 resumed = drill_archive.Archive(**evidence["archive"])
                 try:
@@ -288,59 +459,82 @@ def main() -> int:
                 except (OSError, ValueError, EOFError) as error:
                     raise DrillFailure("paused installation inputs changed") from error
                 require(resumed == verified, "paused installation inputs changed")
-                credentials = resume_credentials(run)
-                finish(Disk(run, Procedure(blocks, resumed, run.path / "manifests" / "argv.jsonl")),
-                       credentials, evidence)
+                credentials = supplied or resume_credentials(run)
+                output = report_path(run, args.report)
+                disk = Disk(run, Procedure(blocks, resumed, run.path / "manifests" / "argv.jsonl"),
+                            S3(run) if run.store else None)
+                with (disk.manifests / "transcript").open("a") as log, redirect_stdout(Transcript(sys.stdout, log)):
+                    finish(disk, credentials, evidence)
+                    log.flush()
+                    completion_report(disk, output, evidence)
             else:
+                run.scale = requested or Scale()
                 blocks = parse(readme.decode())
                 archive = drill_archive.verify(args.archive, args.checksums, args.trusted_digest)
-                require(shutil.disk_usage(run.path).free >= 256 * 2**20,
-                        "insufficient space for the minimum rehearsal")
-                print(f"rehearsal version={archive.version} archive_sha256={archive.digest} "
-                      f"binary_sha256={archive.binary_digest} seed=62 random_mib=1 small_files=1", flush=True)
+                require(shutil.disk_usage(run.path).free >= run.scale.free_bytes(),
+                        "insufficient space for the whole rehearsal")
                 run.prepare()
-                for name in ("disk", "manifests"):
+                for name in (("manifests",) if args.destination == "s3" else ("disk", "manifests")):
                     run.directory(name)
-                save_evidence(run.path / "manifests" / "procedure.json", dict(
-                    readme_sha256=revision, blocks={name: block.digest for name, block in blocks.items()},
-                ))
-                for name in ("drill_disk_guest.py", "drill-generate.py", "drill-manifest.py"):
-                    shutil.copyfile(SCRIPTS / name, run.path / "inputs" / name)
-                shutil.copyfile(args.archive, run.path / "inputs" / archive.name)
-                shutil.copyfile(args.checksums, run.path / "inputs" / "SHA256SUMS")
-                disk = Disk(run, Procedure(blocks, archive, run.path / "manifests" / "argv.jsonl"))
-                credentials, tip, obsolete = create(disk)
-                if args.credentials_out_fd is not None:
-                    credential_pipe(args.credentials_out_fd, credentials)
-                with disk.guest("D", key="creator-tip-recipient") as guest:
-                    disk.recover(guest, tip, credentials.recipient, credentials.reference)
-                with disk.guest("A", key="founder-reference-floor") as guest:
-                    disk.recover(guest, tip, credentials.founder, credentials.reference,
-                                 extra=("--at-least", str(tip.generation)), floor=True)
-                with disk.guest("A", key="unreachable-floor") as guest:
-                    least = tip.generation + 1
-                    disk.recover(guest, tip, credentials.founder, extra=("--at-least", str(least)),
-                                 failure=re.escape(
-                                     (f"\nError: {DISK}: the newest authenticated catalog there is generation "
-                                      f"{tip.generation}, below generation {least} given with --at-least: "
-                                      "the destination was rolled back, or that catalog was never published "
-                                      "there. Nothing was installed\n").encode()))
-                require(not (run.path / "unreachable-floor-config" / f"{NAME}.db").exists(),
-                        "unreachable floor installed a catalog")
-                with disk.guest("A", key="wrong-generation") as guest:
-                    disk.wrong_generation(guest, tip, credentials.founder)
-                require(not (run.path / "wrong-generation-config" / f"{NAME}.db").exists(),
-                        "wrong generation installed a catalog")
-                print("mutation refused: wrong generation at confirmation; nothing installed", flush=True)
-                for role in ("A", "B"):
-                    folder = recover_and_restore(disk, role, tip, credentials)
-                    tip = publish(disk, role, tip, folder)
-                first_pass(disk, tip, credentials, obsolete, revision)
+                with (run.path / "manifests" / "transcript").open("x") as log, redirect_stdout(Transcript(sys.stdout, log)):
+                    start(run, archive, blocks, revision)
+                    log.flush()
+                    os.fsync(log.fileno())
             return 0
         except (ProcedureError, drill_archive.ArchiveError) as error:
             raise DrillFailure(str(error)) from error
 
-    return execute(work, run_id=args.resume, resume_ready=reached if args.resume else None)
+    def start(run, archive, blocks, revision):
+        sources = source_digests()
+        print(f"README SHA256 {revision}", flush=True)
+        print(f"rehearsal version={archive.version} archive_sha256={archive.digest} "
+              f"binary_sha256={archive.binary_digest} seed=62 random_mib={run.scale.mib} "
+              f"small_files={run.scale.small}", flush=True)
+        save_evidence(run.path / "manifests" / "procedure.json", dict(
+            readme_sha256=revision, blocks={name: block.digest for name, block in blocks.items()},
+            started_at_ns=time.time_ns(), sources=sources,
+        ))
+        for name in DATA_SCRIPTS:
+            shutil.copyfile(SCRIPTS / name, run.path / "inputs" / name)
+        shutil.copyfile(args.archive, run.path / "inputs" / archive.name)
+        shutil.copyfile(args.checksums, run.path / "inputs" / "SHA256SUMS")
+        store = S3.start(run) if args.destination == "s3" else None
+        disk = Disk(run, Procedure(blocks, archive, run.path / "manifests" / "argv.jsonl"), store)
+        credentials, tip, obsolete = create(disk)
+        if args.credentials_out_fd is not None:
+            if store:
+                credentials = replace(credentials, s3=store.credentials())
+            credential_pipe(args.credentials_out_fd, credentials)
+        with disk.guest("D", key="creator-tip-recipient") as guest:
+            disk.recover(guest, tip, credentials.recipient, credentials.reference)
+        with disk.guest("A", key="founder-reference-floor") as guest:
+            disk.recover(guest, tip, credentials.founder, credentials.reference,
+                         extra=("--at-least", str(tip.generation)), floor=True)
+        with disk.guest("A", key="unreachable-floor") as guest:
+            least = tip.generation + 1
+            disk.recover(guest, tip, credentials.founder, extra=("--at-least", str(least)),
+                         failure=re.escape(
+                             (f"\nError: {disk.address}: the newest authenticated catalog there is generation "
+                              f"{tip.generation}, below generation {least} given with --at-least: "
+                              "the destination was rolled back, or that catalog was never published "
+                              "there. Nothing was installed\n").encode()))
+        require(not (run.path / "unreachable-floor-config" / f"{NAME}.db").exists(),
+                "unreachable floor installed a catalog")
+        with disk.guest("A", key="wrong-generation") as guest:
+            disk.wrong_generation(guest, tip, credentials.founder)
+        require(not (run.path / "wrong-generation-config" / f"{NAME}.db").exists(),
+                "wrong generation installed a catalog")
+        print("mutation refused: wrong generation at confirmation; nothing installed", flush=True)
+        for role in ("A", "B"):
+            folder = recover_and_restore(disk, role, tip, credentials)
+            if role == "A" and store:
+                multipart_control(store, tip, disk.inventory())
+            tip = publish(disk, role, tip, folder)
+            if role == "A" and store:
+                print("s3 A run: interrupted multipart upload listed then aborted", flush=True)
+        first_pass(disk, tip, credentials, obsolete, sources)
+
+    return execute(work, run_id=args.resume, resume_ready=ready if args.resume else None)
 
 
 if __name__ == "__main__":
