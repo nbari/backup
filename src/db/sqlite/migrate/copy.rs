@@ -68,6 +68,8 @@ fn check_copy(source: &Connection, path: &Path, copy: &Path, number: i64) -> Res
 #[cfg(test)]
 thread_local! {
     pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The most pages the copy may take, as if its filesystem were full.
+    pub(super) static COPY_PAGES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 fn sync_directory(dir: &Path) -> Result<()> {
@@ -130,12 +132,19 @@ fn publish(source: &Connection, path: &Path, copy: &Path, from: i64) -> Result<(
         let mut dest = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         sqlite::catalog_cache(&dest)?;
         dest.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
+        #[cfg(test)]
+        if let Some(pages) = COPY_PAGES.get() {
+            dest.pragma_update(None, "max_page_count", pages)?;
+        }
         {
             let backup = Backup::new(source, &mut dest)?;
             loop {
                 match backup.step(1024)? {
                     StepResult::Done => break,
-                    StepResult::More => {}
+                    StepResult::More => {
+                        #[cfg(test)]
+                        super::restart::stop_at("more")?;
+                    }
                     _ => return Err(anyhow::anyhow!("Catalog is busy while making the copy")),
                 }
             }

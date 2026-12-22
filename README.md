@@ -3143,11 +3143,20 @@ When an upgrade needs a migration, the first command that writes the
 catalog, such as `backup run NAME`, takes the writer lock and exclusive
 use of the reader lock. It keeps a standalone copy of the starting catalog
 beside it as `NAME.db.format-N`, where N is the starting format. It never
-replaces an existing copy. It checks that the copy is a separate regular
-file with the same owner, catalog mark, starting format and backup key,
-in DELETE mode without sidecars. If the catalog is readable but the copy
-conflicts, check where the conflicting files came from and preserve them
-separately before retrying.
+replaces an existing copy. Before reusing an existing copy, it checks that
+the copy is a separate regular file with the same owner, catalog mark,
+starting format and backup key, in DELETE mode without sidecars. If the
+catalog is readable but the copy conflicts, check where the conflicting
+files came from and preserve them separately before retrying.
+
+A migration stopped while it makes the copy can leave
+`NAME.db.format-N-tmp-*`, and possibly its own `-journal`, beside the
+catalog. It is not the catalog's rollback journal. It may be a partial
+file, or, where the copy was put in place by a hard link (FreeBSD, and some
+filesystems elsewhere), a second name of the finished copy. The next
+writing command ignores it and leaves it in place. Scans skip it, but it
+takes space, and `backup new` and `backup recover` refuse that name until it
+is removed.
 
 Each step commits its changes and format number together. After an
 interruption in WAL mode, run the writing command again. It resumes from

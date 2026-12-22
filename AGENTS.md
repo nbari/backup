@@ -1197,7 +1197,14 @@ wait or retry (75); `show` lists the busy catalog instead. A still-hot first
 probe refuses with rollback advice (1), before gate contention. Readers never play back.
 The result is the pager’s recovered state of an undisturbed, correctly paired
 marked supported catalog, not proof of this backup. A saved migration copy never authorizes rollback.
-Scans skip the lock and the copy. Only the owner writes (`ownership::writer`).
+Scans skip the lock and the copy. A migration stopped inside the copy can
+leave `NAME.db.format-N-tmp-*` (and its own `-journal`): not the live
+rollback journal; a partial file, or a second hard link to the published
+copy where publication fell back to link and unlink. Restart ignores and
+leaves the name; scans skip it (`reserved_work_name`), it takes space, and
+`ensure_names_free` refuses `new` and `recover` for that name until it is
+removed.
+Only the owner writes (`ownership::writer`).
 Scratch defaults to the configuration directory unless it or the catalog is foreign:
 then use system temp and keep scratch, export and key outside by directory identity.
 Stage `NAME.read` with catalog ownership and mode before no-replace publication;

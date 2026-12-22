@@ -74,7 +74,7 @@ fn migration_syncs_the_copy_directory_again_before_entering_step_one() -> Result
     let saved = dir.join(format!("t.db.format-{}", STEP.oldest));
     let _formats = test_formats(Formats {
         steps: &[Migration {
-            release: "test",
+            release: "0.0.1",
             apply: |_, _| {
                 ENTERED.set(ENTERED.get() + 1);
                 Ok(())

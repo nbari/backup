@@ -52,7 +52,7 @@ fn migration_fixture_only_the_ceiling_can_move_with_a_step() -> Result<()> {
         current: 49,
         schemas: &[RELEASE_SCHEMA, RELEASE_SCHEMA],
         steps: &[Migration {
-            release: "test",
+            release: "0.0.1",
             apply: |_, _| Ok(()),
         }],
     };

@@ -2,8 +2,10 @@
 
 mod admission;
 pub(super) mod boundary;
+mod full;
 mod hot;
 mod reuse;
+mod stops;
 mod trial;
 
 pub(super) use admission::before_retry;
@@ -11,7 +13,7 @@ pub(super) use trial::{copied, live_classified, trial_classified};
 
 use super::*;
 use crate::db::sqlite::{SqliteCatalog, create_metadata_schema};
-use std::{fs, io::Read as _, process::Stdio, time::Duration};
+use std::{io::Read as _, process::Stdio, time::Duration};
 use tokio::{
     io::AsyncReadExt as _,
     process::{Child, Command},
@@ -30,9 +32,12 @@ const STEP: Formats = Formats {
     schemas: &[CURRENT_SCHEMA; 2],
     steps: &[SPILL],
 };
+/// A canonical release, as a step to a format above 48 has to name.
+const RELEASE: &str = "0.0.1";
 const SPILL: Migration = Migration {
-    release: "test",
+    release: RELEASE,
     apply: |tx, _| {
+        enter(tx)?;
         tx.execute_batch(
             "PRAGMA cache_size = 5;
              UPDATE Config SET value = value || ':applied' WHERE name LIKE 'spill-%';",
@@ -40,6 +45,23 @@ const SPILL: Migration = Migration {
         stop_at("spill")
     },
 };
+
+thread_local! {
+    /// The formats whose synthetic steps this thread entered, outside the catalog.
+    static ENTERED: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Note that a synthetic step to the next format started.
+fn enter(tx: &Transaction<'_>) -> Result<()> {
+    let to = super::format_number(tx)? + 1;
+    ENTERED.with_borrow_mut(|entered| entered.push(to));
+    Ok(())
+}
+
+/// The formats whose steps were entered since the last call.
+fn entered() -> Vec<i64> {
+    ENTERED.take()
+}
 
 pub(super) fn stop_at(point: &str) -> Result<()> {
     if std::env::var(STOP).as_deref() == Ok(point) {
@@ -240,65 +262,20 @@ fn writer(dir: &Path) -> Result<Vec<u8>> {
     bring_forward(&path, &lock)?;
     let catalog = SqliteCatalog::open(&path)?;
     assert_eq!(catalog.format()?, STEP.current);
-    rows(&path)
-}
-
-#[tokio::test]
-async fn migration_restarts_after_wal_spill_commit_and_copy() -> Result<()> {
-    compare_restart("wal", &["spill", "commit", "copy"]).await
-}
-
-#[tokio::test]
-async fn migration_restarts_after_delete_spill() -> Result<()> {
-    compare_restart("delete", &["spill"]).await
-}
-
-async fn compare_restart(mode: &str, stops: &[&str]) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let control = crate::engine::testing::temp_config()?;
-    seed(control.path(), mode)?;
-    let before = rows(&control.path().join("t.db"))?;
-    let _formats = test_formats(STEP);
-    let expected = writer(control.path())?;
-    assert!(expected.windows(8).any(|bytes| bytes == b":applied"));
-
-    for &point in stops {
-        let home = crate::engine::testing::temp_config()?;
-        let dir = home.path();
-        interrupt(dir, mode, point).await?;
-        // Until the ordinary writer restarts, inspect only raw files.
-        let copy = dir.join(format!("t.db.format-{}", STEP.oldest));
-        let held = fs::File::open(&copy)?;
-        let identity = |m: fs::Metadata| (m.dev(), m.ino());
-        let initial = identity(held.metadata()?);
-        let saved = fs::read(&copy)?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            assert!(
-                !dir.join(format!("t.db.format-{}{suffix}", STEP.oldest))
-                    .try_exists()?
-            );
-        }
-        if mode == "delete" {
-            assert!(dir.join("t.db-journal").metadata()?.len() > 0);
-            let main = fs::read(dir.join("t.db"))?;
-            assert!(main.windows(8).any(|bytes| bytes == b":applied"));
-        } else if point != "copy" {
-            let log = fs::read(dir.join("t.db-wal"))?;
-            assert!(log.windows(8).any(|bytes| bytes == b":applied"), "{point}");
-        }
-        let actual = writer(dir)?;
-        assert_eq!(
-            identity(fs::symlink_metadata(&copy)?),
-            initial,
-            "{point}: copy replaced"
-        );
-        assert_eq!(identity(held.metadata()?), initial);
-        assert_ne!(held.metadata()?.nlink(), 0);
-        assert!(actual == expected, "{point}: restarted rows differ");
-        assert!(fs::read(&copy)? == saved, "{point}: saved copy changed");
-        assert_eq!(saved.get(18..20), Some(&[1, 1][..]));
-        assert_eq!(super::tests::format_at(&copy)?, STEP.oldest);
-        assert!(rows(&copy)? == before, "{point}: incomplete copy");
+    // The whole schema and the integrity of the reopened catalog, then its rows.
+    let conn = Connection::open_with_flags(&path, READ_ONLY)?;
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    ensure!(integrity == "ok", "Restarted catalog: {integrity}");
+    formats().schema(STEP.current)?.compare(&conn)?;
+    let mut listing = Vec::new();
+    let mut objects =
+        conn.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY 1, 2")?;
+    let mut found = objects.query([])?;
+    while let Some(row) = found.next()? {
+        let (kind, name, table, sql): (String, String, String, Option<String>) =
+            (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+        writeln!(listing, "schema {kind} {name} {table} {sql:?}")?;
     }
-    Ok(())
+    fixture::write_rows(&conn, &mut listing)?;
+    Ok(listing)
 }

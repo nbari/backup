@@ -966,7 +966,7 @@ const BEHIND: Formats = Formats {
     current: CATALOG_FORMAT,
     schemas: &[CURRENT_SCHEMA; 2],
     steps: &[Migration {
-        release: "test release",
+        release: "0.0.1",
         apply: |_, _| Ok(()),
     }],
 };

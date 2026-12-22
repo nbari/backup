@@ -2787,7 +2787,7 @@ mod tests {
             current: CATALOG_FORMAT,
             schemas: &[CURRENT_SCHEMA; 2],
             steps: &[Migration {
-                release: "test",
+                release: "0.0.1",
                 apply: |tx, _| {
                     let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
                     assert_eq!(mode, "delete", "private image in recovery staging");

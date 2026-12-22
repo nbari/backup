@@ -322,9 +322,11 @@ fn run_step_with(
         }
     }
     release::stamp(&tx, to, migration.release)?;
+    #[cfg(test)]
+    restart::stop_at(&format!("stamped-{to}"))?;
     tx.commit()?;
     #[cfg(test)]
-    restart::stop_at("commit")?;
+    restart::stop_at(&format!("commit-{to}"))?;
     Ok(())
 }
 
