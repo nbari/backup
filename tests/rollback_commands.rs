@@ -74,10 +74,10 @@ impl Backup {
         })
     }
 
-    fn run_after_crash(&self, kind: &str, supplied: &Path) -> Result<()> {
+    async fn run_after_crash(&self, kind: &str, supplied: &Path) -> Result<()> {
         crash::interrupt(&self.cfg, kind)?;
         if kind == "spill" {
-            self.check_readers(false)?;
+            self.check_readers(false).await?;
         }
         let expected = crash::reference(&self.cfg, &self.root)?;
         fs::remove_file(self.cfg.join("t.wkey"))?;
@@ -88,23 +88,24 @@ impl Backup {
             command(supplied, &["run", "t"]),
             b"to unlock: ",
             &self.phrase,
-            || {
+            async {
                 for name in ["t.db-journal", "t.db-wal", "t.db-shm"] {
                     anyhow::ensure!(
-                        !self.cfg.join(name).try_exists()?,
+                        !tokio::fs::try_exists(self.cfg.join(name)).await?,
                         "Unexpected {name} after rollback"
                     );
                 }
                 anyhow::ensure!(
-                    fs::read(self.cfg.join("t.db"))? == expected,
+                    tokio::fs::read(self.cfg.join("t.db")).await? == expected,
                     "Live and independent rollback differ"
                 );
                 if kind == "spill" {
-                    self.check_readers(true)?;
+                    self.check_readers(true).await?;
                 }
                 Ok(())
             },
-        )?;
+        )
+        .await?;
         let db =
             Connection::open_with_flags(self.cfg.join("t.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mode: String = db.query_row("PRAGMA main.journal_mode", [], |r| r.get(0))?;
@@ -114,14 +115,22 @@ impl Backup {
 
     // A still-hot first probe fails before taking the gate. Once the writer
     // has finished playback, the same readers encounter its exclusive gate.
-    fn check_readers(&self, after_rollback: bool) -> Result<()> {
+    async fn check_readers(&self, after_rollback: bool) -> Result<()> {
         let export = self.root.join("history");
         for args in [&["show"][..], &["status", "t"], &["export", "t"]] {
             let mut cmd = command(&self.cfg, args);
             if args.first() == Some(&"export") {
                 cmd.arg(&export);
             }
-            let out = cmd.output()?;
+            let out = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                tokio::process::Command::from(cmd)
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .with_context(|| format!("Timed out probing {args:?}"))??;
             let listing = args == ["show"];
             let expected = match (after_rollback, listing) {
                 (false, _) => 1,
@@ -141,7 +150,7 @@ impl Backup {
         Ok(())
     }
 
-    fn verify_version(&self, number: &str, contents: &[u8]) -> Result<()> {
+    async fn verify_version(&self, number: &str, contents: &[u8]) -> Result<()> {
         let listing = success(&mut command(
             &self.cfg,
             &["view", "t", "--version", number, "--depth", "0"],
@@ -153,7 +162,7 @@ impl Backup {
         let into = self.root.join(format!("restored-{number}"));
         let mut restore = command(&self.cfg, &["restore", "t", "--version", number, "--into"]);
         restore.arg(&into);
-        terminal::answer(restore, b"to restore: ", &self.phrase, || Ok(()))?;
+        terminal::answer(restore, b"to restore: ", &self.phrase, async { Ok(()) }).await?;
         assert_eq!(
             fs::read(into.join(self.source.strip_prefix("/")?))?,
             contents
@@ -162,36 +171,38 @@ impl Backup {
     }
 }
 
-#[test]
-fn run_recovers_spilled_legacy_catalog_and_restores_both_versions() -> Result<()> {
+#[tokio::test]
+async fn run_recovers_spilled_legacy_catalog_and_restores_both_versions() -> Result<()> {
     let backup = Backup::new()?;
     success(&mut command(&backup.cfg, &["run", "t"]))?;
     fs::write(&backup.source, b"second and longer version")?;
-    backup.run_after_crash("spill", &backup.cfg)?;
+    backup.run_after_crash("spill", &backup.cfg).await?;
     success(&mut command(&backup.cfg, &["verify", "t", "--deep"]))?;
-    backup.verify_version("1", b"first version")?;
-    backup.verify_version("2", b"second and longer version")
+    backup.verify_version("1", b"first version").await?;
+    backup
+        .verify_version("2", b"second and longer version")
+        .await
 }
 
-#[test]
-fn run_recovers_interrupted_first_wal_switch_through_linked_parent() -> Result<()> {
+#[tokio::test]
+async fn run_recovers_interrupted_first_wal_switch_through_linked_parent() -> Result<()> {
     let backup = Backup::new()?;
     let via = backup.root.join("via");
     symlink(backup.root.join("real"), &via)?;
-    backup.run_after_crash("switch", &via.join("cfg"))?;
-    backup.verify_version("1", b"first version")
+    backup.run_after_crash("switch", &via.join("cfg")).await?;
+    backup.verify_version("1", b"first version").await
 }
 
-#[test]
-fn run_recovers_first_wal_switch_of_legacy_recovery_installation() -> Result<()> {
+#[tokio::test]
+async fn run_recovers_first_wal_switch_of_legacy_recovery_installation() -> Result<()> {
     let mut backup = Backup::new()?;
     success(&mut command(&backup.cfg, &["run", "t"]))?;
     backup.cfg = backup.root.join("recovered");
     let mut recover = command(&backup.cfg, &["recover", "t", "--at-least", "1", "--from"]);
     recover.arg(backup.root.join("disk"));
-    terminal::answer(recover, b"for \"t\": ", &backup.phrase, || Ok(()))?;
-    backup.run_after_crash("switch", &backup.cfg)?;
-    backup.verify_version("1", b"first version")
+    terminal::answer(recover, b"for \"t\": ", &backup.phrase, async { Ok(()) }).await?;
+    backup.run_after_crash("switch", &backup.cfg).await?;
+    backup.verify_version("1", b"first version").await
 }
 
 #[test]
