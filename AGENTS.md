@@ -98,13 +98,25 @@ it for admission or export it.
 
 The [0.5.1 bundle](tests/fixtures/compat/0.5.1/README.md) is a second
 format-48 fixture, captured once at the tag by the test driver in the
-recipe. Never regenerate it in ordinary tests. Steps D and E of
-`docs/design/design-60.md` use disposable copies for migration, recovery
-and continued use. Compare the untouched listing before relocating targets;
-never edit the saved objects. Keep the older candidates separate and set
-object ages explicitly. Read the bundle only at run time from
-`CARGO_MANIFEST_DIR`. Missing files fail the checkout test; build the
-crate archive without running these tests, since it excludes the bundle.
+recipe. Never regenerate it in ordinary tests. `migrate::fixture::upgrade`
+checks the saved copy and the full listing through synthetic formats 49
+and 50 before relocating only the targets on another copy. Set the private
+catalog copy to 0600 even for a read-only checkout. It restores
+each retained version from each destination alone with both phrases.
+Compare recorded owners even when a non-root restore keeps its own UID
+and can give only a group it belongs to. Probe each restore directory once.
+Where byte names work (normally Linux and FreeBSD), require the entire
+tree. Only `EILSEQ` on creation (as on macOS APFS) calls for a single
+reported failure, `sub/name-` followed by byte `ff`, and the exact rest
+of the tree. Never trim the selection or the catalog comparison, or skip
+either recovery. Recovery migrates the frozen publication in staging;
+adoption clears publication credit and pending prune work, so never use
+the adopted catalog for the listing comparison. Continued use is step E of
+`docs/design/design-60.md`. Never edit the saved objects. Keep the older
+candidates separate and set object ages explicitly. Read the bundle only
+at run time from `CARGO_MANIFEST_DIR`. Missing files fail the checkout
+tests; build the crate archive without running these tests, since it
+excludes the bundle.
 
 Next format change:
 

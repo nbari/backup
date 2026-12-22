@@ -1919,6 +1919,8 @@ impl Output {
         kind: FileType,
         files: &Files,
     ) -> Result<Option<rustix::fs::Stat>> {
+        #[cfg(test)]
+        crate::engine::testing::check_name(name)?;
         let in_place = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Some(stat),
             Err(Errno::NOENT) => None,

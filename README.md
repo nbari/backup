@@ -3108,11 +3108,22 @@ envelope framing 2, and the destination marker of 0.5.1 stay readable.
 This release still writes format 48, so there is no migration yet.
 
 The [0.5.1 capture recipe](tests/fixtures/compat/0.5.1/README.md) describes
-the backup made with that release for upgrade testing. Steps D and E of
-the compatibility plan use it to test migration, recovery and continued
-use of the backup. Ordinary tests never regenerate it. The bundle check
-requires a source checkout: the crate archive omits the bundle and is
-for building, not running these tests.
+the backup made with that release for upgrade testing. Checkout tests
+migrate a copy through two test formats, compare the full history and
+restore every retained version from disk and S3 separately with each
+recipient's phrase. They also recover the original publication with each
+phrase and check that a failed catalog check leaves nothing installed.
+
+Each restore probes its output directory. On filesystems that accept
+arbitrary filename bytes (typically on Linux and FreeBSD), the entire
+tree must match. Where the probe reports an illegal byte sequence
+(`EILSEQ`, as on macOS APFS), the restore must report just one failed
+file, `sub/name-` followed by byte `ff`. Everything else must still
+match exactly. Both recovery routes and the full catalog comparison run
+in either case.
+
+Ordinary tests never regenerate the bundle. The crate archive omits it:
+build the archive, but run these tests from a source checkout.
 
 `new` and `recover` install one closed catalog file already in write-ahead
 log (WAL) mode. The first writer need not change modes. Published snapshots

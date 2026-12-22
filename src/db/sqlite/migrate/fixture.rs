@@ -1,5 +1,6 @@
 //! Write and read back a catalog made by the engine, including stopped cleanup.
 
+mod upgrade;
 mod writer;
 pub(crate) use writer::{prepare_fixtures, write_schema_fixture};
 

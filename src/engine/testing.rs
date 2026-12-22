@@ -3,6 +3,18 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
+tokio::task_local! {
+    // Simulate a volume refusing one component, for the probe and restore alike.
+    pub(crate) static REFUSED_NAME: &'static std::ffi::OsStr;
+}
+
+pub(crate) fn check_name(name: &std::ffi::OsStr) -> std::io::Result<()> {
+    if matches!(REFUSED_NAME.try_with(|refused| name == *refused), Ok(true)) {
+        return Err(std::io::Error::from_raw_os_error(libc::EILSEQ));
+    }
+    Ok(())
+}
+
 pub(crate) fn temp_config() -> std::io::Result<tempfile::TempDir> {
     temp_config_in(&std::env::temp_dir())
 }
