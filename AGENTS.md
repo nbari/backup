@@ -96,6 +96,16 @@ three canonical unsigned decimal `u64` components separated by dots. A
 missing, invalid or unreadable hint leaves the refusal unchanged. Never use
 it for admission or export it.
 
+The [0.5.1 bundle](tests/fixtures/compat/0.5.1/README.md) is a second
+format-48 fixture, captured once at the tag by the test driver in the
+recipe. Never regenerate it in ordinary tests. Steps D and E of
+`docs/design/design-60.md` use disposable copies for migration, recovery
+and continued use. Compare the untouched listing before relocating targets;
+never edit the saved objects. Keep the older candidates separate and set
+object ages explicitly. Read the bundle only at run time from
+`CARGO_MANIFEST_DIR`. Missing files fail the checkout test; build the
+crate archive without running these tests, since it excludes the bundle.
+
 Next format change:
 
 - Raise `CATALOG_FORMAT` alone in `src/db/sqlite.rs`. Never raise

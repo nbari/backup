@@ -1,0 +1,40 @@
+diff --git a/src/db/sqlite/migrate/fixture.rs b/src/db/sqlite/migrate/fixture.rs
+index fb2cb0f..9b34868 100644
+--- a/src/db/sqlite/migrate/fixture.rs
++++ b/src/db/sqlite/migrate/fixture.rs
+@@ -94 +94 @@ pub(crate) fn prepare_fixtures() -> Result<()> {
+-fn write_listing(catalog: &SqliteCatalog, mut out: impl Write) -> Result<()> {
++pub(crate) fn write_listing(catalog: &SqliteCatalog, mut out: impl Write) -> Result<()> {
+diff --git a/src/engine/create.rs b/src/engine/create.rs
+index 24f0cc4..075460a 100644
+--- a/src/engine/create.rs
++++ b/src/engine/create.rs
+@@ -695,0 +696 @@ fn initialize(
++    #[cfg(not(test))]
+@@ -696,0 +698,5 @@ fn initialize(
++    #[cfg(test)]
++    let mnemonic = Mnemonic::parse_in_normalized(
++        Language::English,
++        crate::engine::catalog_pages::testing::FOUNDING_PHRASE,
++    )?;
+diff --git a/src/engine/prune/packs/tests/live_faults/migration_fixture.rs b/src/engine/prune/packs/tests/live_faults/migration_fixture.rs
+index a69b298..34c4592 100644
+--- a/src/engine/prune/packs/tests/live_faults/migration_fixture.rs
++++ b/src/engine/prune/packs/tests/live_faults/migration_fixture.rs
+@@ -1,0 +2 @@ use super::*;
++mod capture;
+@@ -84 +85,3 @@ async fn run(backup: &Backup) -> Result<i64> {
+-    backup.run().await
++    let version = backup.run().await?;
++    capture::observe(backup, version)?;
++    Ok(version)
+@@ -88 +91,2 @@ async fn stop_second_pack_delete(backup: &Backup) -> Result<()> {
+-    let requests = AtomicUsize::new(0);
++    let hits = Arc::new(AtomicUsize::new(0));
++    let requests = hits.clone();
+@@ -93 +97 @@ async fn stop_second_pack_delete(backup: &Backup) -> Result<()> {
+-                    anyhow::bail!("stopped the second disk's pack request");
++                    anyhow::bail!("stopped the second destination's pack request");
+@@ -118,0 +123,2 @@ async fn stop_second_pack_delete(backup: &Backup) -> Result<()> {
++    assert_eq!(hits.load(Relaxed), 2);
++    eprintln!("BeforePackRequest #2: {err:#}");

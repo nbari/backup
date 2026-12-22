@@ -3107,6 +3107,13 @@ steps. Published heads of format 3, catalog pieces and manifests with
 envelope framing 2, and the destination marker of 0.5.1 stay readable.
 This release still writes format 48, so there is no migration yet.
 
+The [0.5.1 capture recipe](tests/fixtures/compat/0.5.1/README.md) describes
+the backup made with that release for upgrade testing. Steps D and E of
+the compatibility plan use it to test migration, recovery and continued
+use of the backup. Ordinary tests never regenerate it. The bundle check
+requires a source checkout: the crate archive omits the bundle and is
+for building, not running these tests.
+
 `new` and `recover` install one closed catalog file already in write-ahead
 log (WAL) mode. The first writer need not change modes. Published snapshots
 and pre-migration copies remain standalone files in DELETE mode.

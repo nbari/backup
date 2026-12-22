@@ -1,0 +1,261 @@
+use super::*;
+use crate::{
+    engine::catalog_pages::{recovery, slot::Slot},
+    utils::{chunk::PackKey, recipient::Reference},
+};
+use std::{ffi::OsStr, os::unix::fs::DirBuilderExt};
+
+fn replay() -> Result<Backup> {
+    let root = TempRoot::new()?;
+    let cfg = root.path().join("cfg");
+    fs::DirBuilder::new().mode(0o700).create(&cfg)?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(cfg.join(".t.publish"))?;
+    let bundle = data()?;
+    let db = cfg.join("t.db");
+    fs::copy(bundle.join("t.db"), &db)?;
+    let catalog = SqliteCatalog::open_private_image(&db)?;
+    catalog.check()?;
+    let mut listing = Vec::new();
+    write_listing(&catalog, &mut listing)?;
+    assert!(listing == fs::read(bundle.join("t.expected"))?);
+    let conn = Connection::open(&db)?;
+    check_interrupted_cleanup(&conn)?;
+    let source: Vec<u8> =
+        conn.query_one("SELECT path FROM config_directories", [], |r| r.get(0))?;
+    let src = PathBuf::from(OsStr::from_bytes(&source));
+    assert!(
+        !src.parent()
+            .context("capture work directory")?
+            .try_exists()?
+    );
+    let founder = keys(FOUNDING_PHRASE)?;
+    let reference = Reference::of(&founder.identity).to_string();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("address.json"))?)?;
+    assert_eq!(saved, address(&catalog, &src, &reference)?);
+    let ids = conn
+        .prepare("SELECT key_id FROM Keys WHERE retired=0")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert!(!ids.is_empty());
+    assert_eq!(catalog.recipients()?.len(), 2);
+    for phrase in [FOUNDING_PHRASE, OTHER_PHRASE] {
+        let unlocked = recipients::unlock(&catalog, &Mnemonic::parse(phrase)?, "t")?;
+        assert_eq!(
+            Reference::of(&unlocked.keys.identity).to_string(),
+            reference
+        );
+        for &id in &ids {
+            let wrap = catalog.pack_key_wrap(id, &unlocked.own)?;
+            PackKey::unwrap(&wrap, &unlocked.keys.private_key)?;
+        }
+    }
+    eprintln!(
+        "original work directory absent; listing, map, identities and {} wraps checked",
+        ids.len() * 2
+    );
+    let disk = root.path().join("disk");
+    let targets = vec![
+        disk.to_str().context("disk")?.to_owned(),
+        format!("s3://mock/bucket/replay-{:016x}", rand::random::<u64>()),
+    ];
+    let dests = catalog.destinations()?;
+    assert_eq!(dests.len(), 2);
+    drop(catalog);
+    for (dest, target) in dests.iter().zip(&targets) {
+        assert_eq!(dest.kind, DestinationKind::of_target(target));
+        assert_eq!(
+            conn.execute(
+                "UPDATE Destinations SET target=? WHERE dest_id=?",
+                params![target, dest.id]
+            )?,
+            1
+        );
+    }
+    drop(conn);
+    put(&cfg.join(".t.publish"), &files(&bundle.join(".t.publish"))?)?;
+    wkey::write_keys(
+        &cfg,
+        "t",
+        &founder.public_key,
+        &founder.naming_key,
+        &founder.catalog_key,
+    )?;
+    Ok(Backup {
+        root,
+        cfg,
+        src,
+        targets,
+        mnemonic: Mnemonic::parse(FOUNDING_PHRASE)?,
+    })
+}
+
+fn load(backup: &Backup, set: &str) -> Result<()> {
+    let catalog = backup.catalog()?;
+    let namespace = Namespace::of(&catalog.public_key()?);
+    for dest in catalog.destinations()? {
+        let objects = files(&data()?.join(set).join(dest.id.to_string()))?;
+        match dest.kind {
+            DestinationKind::Filesystem => put(&backup.disk()?.join(namespace.as_str()), &objects)?,
+            DestinationKind::S3 => {
+                let prefix = backup.remote_object(1, "")?;
+                let mut state = mock::shared().0.state();
+                for (name, bytes) in objects {
+                    assert!(
+                        state
+                            .objects
+                            .insert(format!("{prefix}{name}"), bytes)
+                            .is_none()
+                    );
+                }
+            }
+            DestinationKind::Detached => anyhow::bail!("detached"),
+        }
+    }
+    Ok(())
+}
+
+async fn restores(backup: &Backup) -> Result<()> {
+    let versions = backup
+        .db()?
+        .prepare(
+            "SELECT version_id FROM Versions WHERE completed_at IS NOT NULL ORDER BY version_id",
+        )?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(versions, [2, 3, 4, 6]);
+    for dest in backup.catalog()?.destinations()? {
+        let cfg = tempfile::tempdir()?;
+        let db = cfg.path().join("t.db");
+        backup.catalog()?.paged_snapshot_into(&db)?;
+        keep_destination(&db, &dest.target)?;
+        for phrase in [FOUNDING_PHRASE, OTHER_PHRASE] {
+            let mnemonic = Mnemonic::parse(phrase)?;
+            for &version in &versions {
+                let into = tempfile::tempdir()?;
+                let selection =
+                    select(cfg.path(), "t", None, Some(version))?.context("selection")?;
+                let result = restore(
+                    selection,
+                    &mnemonic,
+                    &RestoreOptions {
+                        into: into.path().to_owned(),
+                        overwrite: false,
+                        wider_modes: false,
+                        temp_dir: None,
+                    },
+                )
+                .await?;
+                assert!(result.is_complete(), "{result:?}");
+                let expected: Tree =
+                    serde_json::from_slice(&fs::read(data()?.join(format!("{version}.json")))?)?;
+                let restored = tree(&into.path().join(backup.src.strip_prefix("/")?))?;
+                assert_eq!(restored, expected, "version {version}");
+                eprintln!(
+                    "{:?} alone, founder={}, version {version}: {} entries matched",
+                    dest.kind,
+                    phrase == FOUNDING_PHRASE,
+                    restored.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn proofs(backup: &Backup) -> Result<()> {
+    let pass = Pass::new(backup).await?;
+    let founder = keys(FOUNDING_PHRASE)?;
+    let other = recipients::unlock(&pass.catalog, &Mnemonic::parse(OTHER_PHRASE)?, "t")?;
+    let slot = Slot(
+        pass.catalog
+            .recipient(&other.own)?
+            .context("recipient")?
+            .slot
+            .context("slot")?,
+    );
+    let outlets = pass.outlets()?;
+    let mut siblings = BTreeMap::new();
+    for at in &outlets {
+        let pair = pass.catalog.retained_closures(at.dest_id)?;
+        assert_eq!(pair.len(), 2);
+        let older = pair.last().context("older")?.publication.generation;
+        assert!(older > 1);
+        for number in std::iter::once(1).chain(pair.iter().map(|p| p.publication.generation)) {
+            let generation = Generation::new(number)?;
+            let bytes = at.store.get(&ObjectKey::Head(generation), None).await?;
+            let head = Head::decode(&founder.catalog_key, &bytes, generation, at.ident)?;
+            let slots = unauthenticated_slots(&bytes)?;
+            let keys = if number == 1 {
+                assert!(slots.is_empty());
+                &founder
+            } else {
+                assert_eq!(slots, std::slice::from_ref(&slot));
+                &other.keys
+            };
+            if let Some(commitment) = siblings.insert(number, head.image_commitment) {
+                assert_eq!(commitment, head.image_commitment);
+            }
+            recovery::assemble(
+                at.store,
+                head,
+                &keys.identity,
+                &keys.private_key,
+                &pass.scratch,
+                tempfile::tempfile()?,
+            )
+            .await?;
+            eprintln!(
+                "destination {} generation {number}: {} slots, assembled",
+                at.dest_id,
+                slots.len()
+            );
+        }
+    }
+    assert_eq!(siblings.len(), 3);
+    let reports = remove_old_heads(&pass.publisher()?, &outlets).await?;
+    assert_eq!(reports.len(), 2);
+    for (at, report) in outlets.iter().zip(&reports) {
+        let pair = pass.catalog.retained_closures(at.dest_id)?;
+        assert!(report.matches(at, &pair), "{report:?}");
+        assert_eq!(
+            (report.kept_witnesses, report.removed),
+            (2, 1),
+            "{report:?}"
+        );
+        assert!(report.reason.is_none());
+        assert!(
+            at.store
+                .head(&ObjectKey::Head(Generation::new(1)?))
+                .await?
+                .is_none()
+        );
+        for witness in pair {
+            let publication = witness.publication;
+            let bytes = at
+                .store
+                .get(
+                    &ObjectKey::Head(Generation::new(publication.generation)?),
+                    None,
+                )
+                .await?;
+            assert_eq!(blake3::hash(&bytes).as_bytes(), &publication.head);
+        }
+        eprintln!(
+            "destination {} pair proved, only candidate removed",
+            at.dest_id
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "accept a saved 0.5.1 capture in a fresh process"]
+async fn accept_release() -> Result<()> {
+    let backup = replay()?;
+    load(&backup, "current")?;
+    restores(&backup).await?;
+    load(&backup, "candidate")?;
+    proofs(&backup).await
+}

@@ -1,0 +1,255 @@
+//! Temporary tests in the 0.5.1 tree. Run capture and acceptance in separate processes.
+use super::*;
+use crate::{
+    db::sqlite::migrate::fixture::write_listing,
+    engine::{
+        catalog_pages::{
+            head::{Head, unauthenticated_slots},
+            testing::{FOUNDING_PHRASE, OTHER_PHRASE, keys},
+        },
+        published, recipients,
+    },
+    utils::recipient::recipient_string,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
+
+mod accept;
+mod address;
+use crate::storage::DestinationKind;
+use address::address;
+
+// The loopback bucket's LastModified. Use it on disk too, not checkout times.
+const MODIFIED: u64 = 1_796_083_200;
+
+fn age(path: &Path) -> Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(MODIFIED);
+    fs::File::open(path)?.set_times(FileTimes::new().set_modified(time))?;
+    Ok(())
+}
+
+type Objects = BTreeMap<String, Vec<u8>>;
+
+fn files(root: &Path) -> Result<Objects> {
+    let mut objects = Objects::new();
+    for name in paths(root)? {
+        let path = root.join(&name);
+        if !path.is_dir() {
+            assert!(path.symlink_metadata()?.is_file());
+            objects.insert(
+                name.to_str().context("object key")?.to_owned(),
+                fs::read(path)?,
+            );
+        }
+    }
+    Ok(objects)
+}
+
+fn put(root: &Path, objects: &Objects) -> Result<()> {
+    for (key, bytes) in objects {
+        let path = root.join(key);
+        fs::create_dir_all(path.parent().context("object directory")?)?;
+        fs::File::create_new(&path)?.write_all(bytes)?;
+        age(&path)?;
+    }
+    Ok(())
+}
+
+fn save(backup: &Backup, dest: &Destination, candidate: bool) -> Result<()> {
+    let mut objects = match dest.kind {
+        DestinationKind::Filesystem => files(&namespace_dir(backup.disk()?)?)?,
+        DestinationKind::S3 => {
+            let prefix = backup.remote_object(1, "")?;
+            mock::shared()
+                .0
+                .state()
+                .objects
+                .iter()
+                .filter_map(|(key, bytes)| {
+                    Some((key.strip_prefix(&prefix)?.to_owned(), bytes.clone()))
+                })
+                .collect()
+        }
+        DestinationKind::Detached => anyhow::bail!("detached"),
+    };
+    let set = if candidate {
+        objects.retain(|key, _| key.starts_with("heads/") || key.starts_with("catalog-"));
+        "candidate"
+    } else {
+        "current"
+    };
+    put(&data()?.join(set).join(dest.id.to_string()), &objects)
+}
+
+#[tokio::test]
+#[ignore = "one-time 0.5.1 capture"]
+async fn capture_release() -> Result<()> {
+    let root = data()?;
+    fs::create_dir(&root)?;
+    let backup = Backup::new(&[false, true])?;
+    assert_eq!(backup.mnemonic.to_string(), FOUNDING_PHRASE);
+    let mixed = backup.seed(&[b"same content", b"only version one"]).await?;
+    make_history(&backup).await?;
+    let disk = namespace_dir(backup.disk()?)?;
+    for name in files(&disk)?.keys() {
+        age(&disk.join(name))?;
+    }
+    stop_second_pack_delete(&backup).await?;
+    check_interrupted_cleanup(&backup.db()?)?;
+    let conn = backup.db()?;
+    let disk_barrier: i64 = conn.query_one(
+        "SELECT prune_barrier_gen FROM Destinations WHERE kind='filesystem'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(disk_barrier, 0);
+    let (barrier, pending): (i64, i64) = conn.query_one(
+        "SELECT d.prune_barrier_gen, count(*) FROM Destinations d JOIN DeleteIntents i USING(ident)
+         WHERE d.kind='s3' AND i.kind='pack' AND i.active AND i.state='pending'
+         AND i.barrier_gen=d.prune_barrier_gen GROUP BY d.dest_id",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert!(barrier > 0 && pending >= 2);
+    eprintln!("disk settled; S3 barrier {barrier}, {pending} pending pack deletes");
+    drop(conn);
+    assert!(!pack_exists(&backup, false, mixed)?);
+    let key = backup.remote_pack(1, mixed)?;
+    assert!(mock::shared().0.state().objects.contains_key(&key));
+    let catalog = backup.catalog()?;
+    catalog.paged_snapshot_into(&root.join("t.db"))?;
+    write_listing(&catalog, fs::File::create_new(root.join("t.expected"))?)?;
+    put(
+        &root.join(".t.publish"),
+        &files(&backup.cfg.join(".t.publish"))?,
+    )?;
+    for dest in catalog.destinations()? {
+        save(&backup, &dest, false)?;
+    }
+    let reference = recipients::reference(&backup.cfg, "t", &catalog)?.context("reference")?;
+    let map = address(&catalog, &backup.src, &reference)?;
+    fs::write(root.join("address.json"), serde_json::to_vec_pretty(&map)?)?;
+    let work = backup.root.path().to_owned();
+    drop(catalog);
+    drop(backup);
+    assert!(!work.try_exists()?);
+    Ok(())
+}
+
+fn data() -> Result<PathBuf> {
+    Ok(std::env::var_os("CAPTURE_051")
+        .context("new capture directory")?
+        .into())
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Entry {
+    kind: String,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: (i64, i64),
+    bytes_hex: String,
+    links: Vec<String>,
+}
+
+// Keys and link names are hex-encoded relative path bytes. Never use the
+// catalog or restored data to construct expected contents or attributes.
+type Tree = BTreeMap<String, Entry>;
+
+fn paths(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = vec![PathBuf::new()];
+    let mut next = 0;
+    while let Some(relative) = paths.get(next) {
+        let path = root.join(relative);
+        if path.symlink_metadata()?.is_dir() {
+            for child in fs::read_dir(path)? {
+                paths.push(child?.path().strip_prefix(root)?.to_owned());
+            }
+        }
+        next += 1;
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn tree(root: &Path) -> Result<Tree> {
+    let mut tree = Tree::new();
+    let mut groups = BTreeMap::<_, Vec<String>>::new();
+    for relative in paths(root)? {
+        let name = hex::encode(relative.as_os_str().as_bytes());
+        let path = root.join(relative);
+        let m = path.symlink_metadata()?;
+        let (kind, bytes_hex) = if m.is_file() {
+            if m.nlink() > 1 {
+                groups
+                    .entry((m.dev(), m.ino()))
+                    .or_default()
+                    .push(name.clone());
+            }
+            ("file", hex::encode(fs::read(path)?))
+        } else if m.is_symlink() {
+            (
+                "symlink",
+                hex::encode(fs::read_link(path)?.as_os_str().as_bytes()),
+            )
+        } else {
+            assert!(m.is_dir());
+            ("dir", String::new())
+        };
+        tree.insert(
+            name,
+            Entry {
+                kind: kind.into(),
+                mode: m.mode() & 0o7777,
+                uid: m.uid(),
+                gid: m.gid(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+                bytes_hex,
+                links: Vec::new(),
+            },
+        );
+    }
+    for names in groups.values() {
+        for name in names {
+            tree.get_mut(name).context("link")?.links.clone_from(names);
+        }
+    }
+    Ok(tree)
+}
+
+pub(super) fn observe(backup: &Backup, version: i64) -> Result<()> {
+    let root = data()?;
+    let mut expected = tree(&backup.src)?;
+    if version > 2 {
+        // make_history removed the mount. The scan correctly sees neither
+        // the exposed directory nor its contents: carry the last observation.
+        let before: Tree = serde_json::from_slice(&fs::read(root.join("2.json"))?)?;
+        let mount = hex::encode(b"mount");
+        let subtree = hex::encode(b"mount/");
+        expected.retain(|name, _| name != &mount && !name.starts_with(&subtree));
+        expected.extend(
+            before
+                .into_iter()
+                .filter(|(name, _)| name == &mount || name.starts_with(&subtree)),
+        );
+    }
+    fs::write(
+        root.join(format!("{version}.json")),
+        serde_json::to_vec_pretty(&expected)?,
+    )?;
+    if version == 1 {
+        for dest in backup.catalog()?.destinations()? {
+            save(backup, &dest, true)?;
+        }
+        let added = recipients::add(
+            (&backup.cfg, "t"),
+            &recipient_string(&keys(OTHER_PHRASE)?.public_key),
+            Box::new(|| Ok(Zeroizing::new(FOUNDING_PHRASE.to_owned()))),
+            &|_| {},
+        )?;
+        assert!(added.wrapped > 0);
+        eprintln!("after version 1: rewrapped {} keys", added.wrapped);
+    }
+    Ok(())
+}

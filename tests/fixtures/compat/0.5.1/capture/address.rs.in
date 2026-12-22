@@ -1,0 +1,64 @@
+use super::*;
+use serde_json::{Value, json};
+
+pub(super) fn address(catalog: &SqliteCatalog, src: &Path, reference: &str) -> Result<Value> {
+    let founder = keys(FOUNDING_PHRASE)?;
+    assert_eq!(
+        catalog.public_key()?.as_bytes(),
+        founder.public_key.as_bytes()
+    );
+    let namespace = Namespace::of(&founder.public_key);
+    let mut destinations = Vec::new();
+    for dest in catalog.destinations()? {
+        let (kind, s3) = match dest.kind {
+            DestinationKind::Filesystem => ("filesystem", Value::Null),
+            DestinationKind::S3 => {
+                let prefix = dest
+                    .target
+                    .strip_prefix("s3://mock/bucket/")
+                    .context("mock")?;
+                (
+                    "s3",
+                    json!({"host":"mock","bucket":"bucket","prefix":prefix}),
+                )
+            }
+            DestinationKind::Detached => anyhow::bail!("detached"),
+        };
+        let ident = dest.ident.context("identity")?;
+        let mut sets = BTreeMap::new();
+        let mut heads = Vec::new();
+        for set in ["candidate", "current"] {
+            let objects = files(&data()?.join(set).join(dest.id.to_string()))?;
+            if set == "current" {
+                let marker = objects.get("destination").context("marker")?;
+                assert_eq!(published::read_marker(&founder.catalog_key, marker)?, ident);
+            }
+            let mut inventory = BTreeMap::new();
+            for (name, bytes) in objects {
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                if let Some(number) = name.strip_prefix("heads/") {
+                    let generation = Generation::from_name(number)?;
+                    let head = Head::decode(&founder.catalog_key, &bytes, generation, ident)?;
+                    let slots = unauthenticated_slots(&bytes)?.len();
+                    assert_eq!(slots, usize::from(set == "current"));
+                    heads.push(json!({
+                        "set":set, "generation":generation.get(), "version":head.version,
+                        "digest":digest, "manifest":hex::encode(head.manifest.hash),
+                        "image_commitment":hex::encode(head.image_commitment), "slots":slots,
+                    }));
+                }
+                inventory.insert(name, json!({"length":bytes.len(),"digest":digest}));
+            }
+            sets.insert(set, inventory);
+        }
+        destinations.push(json!({
+            "id":dest.id, "kind":kind, "target":dest.target, "s3":s3,
+            "marker_identity":hex::encode(ident), "namespace":namespace.as_str(),
+            "heads":heads, "objects":sets,
+        }));
+    }
+    Ok(json!({
+        "backup":"t", "reference":reference, "source_hex":hex::encode(src.as_os_str().as_bytes()),
+        "destinations":destinations, "modified":MODIFIED, "retained":[2,3,4,6],
+    }))
+}

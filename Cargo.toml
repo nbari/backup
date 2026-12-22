@@ -10,6 +10,7 @@ keywords = ["backup", "cli", "restore"]
 categories = ["command-line-interface", "command-line-utilities"]
 license = "BSD-3-Clause"
 edition = "2024"
+exclude = ["/tests/fixtures/compat/0.5.1/"]
 
 [lints.rust]
 warnings = "deny"
