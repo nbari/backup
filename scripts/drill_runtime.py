@@ -27,7 +27,9 @@ from pathlib import Path
 from drill_disk_session import DrillFailure
 from drill_guest import ENV, PYTHON, ROLE_OUTPUT, SCRATCH
 from drill_scale import Scale
-from drill_workspace import REMOVE_DEADLINE_EXIT, ROOT, ForeignEntries, OwnershipError, Workspace, recorded_roots
+from drill_workspace import (
+    REMOVE_DEADLINE_EXIT, ROOT, ForeignEntries, OwnershipError, Workspace, WorkspaceBusy, recorded_roots,
+)
 
 IMAGE = ("docker.io/library/rockylinux@"
          "sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4")
@@ -43,6 +45,7 @@ class Fault(enum.Enum):
     IMAGE = "pinned image not installed"
     CREATE = "role creation failed"
     FENCED = "run is fenced"
+    BUSY = "another launcher or its local operation still owns the run"
     INTERRUPTED = "run interrupted"
     DEADLINE = "role deadline expired"
     EVENTS = "invalid guest event"
@@ -99,11 +102,11 @@ class Runtime:
         if self.call("image", "exists", IMAGE).returncode:
             raise RuntimeFault(Fault.IMAGE)
 
-    def call(self, *args: str) -> subprocess.CompletedProcess[bytes]:
+    def call(self, *args: str, lock_fd: int | None = None) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(
             (*self.argv, *args), env=self.env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            close_fds=True, start_new_session=True, timeout=20,
+            pass_fds=() if lock_fd is None else (lock_fd,), start_new_session=True, timeout=20,
         )
 
     def owned_container(self, name: str, run_id: str) -> str | None:
@@ -143,6 +146,7 @@ class Run:
         self.paused_service: str | None = None
         self.store: dict | None = None
         self.resume_writing = False
+        self.keep_pause = False
         self.scale = Scale()
         if run_id is not None:
             try:
@@ -167,11 +171,10 @@ class Run:
                         or (self.paused_service is not None and
                             (not isinstance(self.paused_service, str)
                              or not re.fullmatch(r"[0-9a-f]{64}", self.paused_service)))
-                        or (self.state == "paused" and
-                            (self.roles.keys() - {"service", "store"}
-                             or (("service" in self.roles) != (self.paused_service is not None)
-                                 and not (self.store and self.store.get("id") is None
-                                          and self.paused_service is None))))):
+                        or (self.state == "paused"
+                            and ("service" in self.roles) != (self.paused_service is not None)
+                            and not (self.store and self.store.get("id") is None
+                                     and self.paused_service is None))):
                     raise OwnershipError
             except (OSError, OwnershipError, ValueError, TypeError, AttributeError, KeyError):
                 os.close(self.workspace.fd)
@@ -272,9 +275,12 @@ class Run:
         for target, (root, access) in mounts.items():
             args.append(f"--volume={self.path / root}:{target}:{access},noexec,nosuid,nodev,rprivate")
         args.extend(f"--env={key}={value}" for key, value in ENV.items())
+        # A killed launcher must not leave a create racing the next owner's
+        # absence proof. Attach only starts the exact ID, which stop removes.
         result = self.runtime.call("create", *args, IMAGE, "-B", "/drill/drill_guest.py",
-                                    role, "loopback" if loopback or role == "service" else "disk", task,
-                                    json.dumps({k: v[1] for k, v in mounts.items()}), str(self.scale.mib))
+                                   role, "loopback" if loopback or role == "service" else "disk", task,
+                                   json.dumps({k: v[1] for k, v in mounts.items()}), str(self.scale.mib),
+                                   lock_fd=self.workspace.fd)
         if result.returncode:
             raise RuntimeFault(Fault.CREATE)
         container = self.runtime.owned_container(name, self.run_id)
@@ -328,19 +334,14 @@ class Run:
         if role == "service" and self.paused_service is not None and container not in (None, self.paused_service):
             raise RuntimeFault(Fault.STOP)
         if container is not None:
-            result = self.runtime.call("rm", "--force", "--time=1", container)
+            result = self.runtime.call("rm", "--force", "--time=1", container, lock_fd=self.workspace.fd)
             if result.returncode or self.runtime.owned_container(name, self.run_id) is not None:
                 raise RuntimeFault(Fault.STOP)
+        if attach_failed:
+            raise RuntimeFault(Fault.ATTACH)
         del self.roles[role]
         if role == "service":
             self.paused_service = None
-        if attach_failed:
-            self.state = "fenced"
-            try:
-                self.detach(role)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            raise RuntimeFault(Fault.ATTACH)
         self.journal()
 
     def pause(self, reason: str | None = None) -> None:
@@ -380,7 +381,7 @@ class Run:
                 self.workspace.record.decode(), str(os.getuid()), "175", *selected)
         with subprocess.Popen(argv, env=self.runtime.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              close_fds=True, start_new_session=True) as child:
+                              pass_fds=(self.workspace.fd,), start_new_session=True) as child:
             try:
                 status = child.wait(timeout=180)
                 if status == REMOVE_DEADLINE_EXIT:
@@ -414,6 +415,10 @@ class Run:
     def finish(self, primary: str | None) -> tuple[str, ...]:
         errors: list[str] = []
         self.state = "fenced"
+        try:
+            self.journal()
+        except (OSError, OwnershipError):
+            return (Fault.JOURNAL.value,)
         for role in tuple(self.roles.keys() - {"service"}):
             try:
                 self.stop(role)
@@ -521,6 +526,7 @@ class Role:
 
 
 def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: bool = False,
+            resume_check: Callable[[Run], None] | None = None,
             resume_ready: Callable[[Run], bool] | None = None) -> int:
     os.umask(0o077)
     interrupted = 0
@@ -548,25 +554,37 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
                 else:
                     if run.resume_writing:
                         raise RuntimeFault(Fault.RESUME_WRITE)
-                    if run.state != "paused" or (("disk" in run.workspace.roots or run.store is not None)
-                                                 and resume_ready is None):
+                    resumable = {"paused", "active"} if resume_ready is not None else {"paused"}
+                    if run.state not in resumable or (resume_ready is None and
+                            ("disk" in run.workspace.roots or run.store is not None or
+                             run.roles.keys() - {"service"})):
                         raise RuntimeFault(Fault.FENCED)
+                    if resume_check is not None:
+                        resume_check(run)
                     disk_resume = resume_ready is not None
                     if disk_resume:
-                        # Bind the paused run before checking the host and image,
-                        # so those refusals are recorded without arming teardown.
-                        run.runtime
-                        if "store" in run.roles:
-                            run.stop("store")
+                        # Names are recorded before creation. Check that no
+                        # labelled container has escaped those name bindings.
+                        listed = run.runtime.call("ps", "--all", "--format", "{{.Names}}",
+                                                  "--filter", f"label={OWNER}={run.run_id}")
+                        if listed.returncode or set(listed.stdout.decode("ascii").split()) - set(run.roles.values()):
+                            raise RuntimeFault(Fault.STOP)
+                        for role in sorted(run.roles.keys() - {"service"}):
+                            run.stop(role)
                     if not disk_resume:
                         run.check_service()
                     run.state = "active"
+                    run.interrupted = interrupted
+                    if disk_resume:
+                        run.journal()
+                        run.check_active()
                     if resume_ready is not None and not resume_ready(run):
                         print(f"drill: still paused: {run.run_id}")
                         primary = "catalog sweep witnesses are not yet older than 24 hours"
                         return 1
             armed = True
-            run.journal()
+            if not disk_resume:
+                run.journal()
             run.interrupted = interrupted
             if not teardown:
                 run.check_active()
@@ -577,6 +595,10 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
             primary = error.fault.value
         except DrillFailure as error:
             primary = str(error)
+        except WorkspaceBusy:
+            primary = Fault.BUSY.value
+        except subprocess.TimeoutExpired:
+            primary = Fault.STOP.value
         except (OwnershipError, OSError):
             primary = Fault.LOCAL.value
         except Exception:  # noqa: BROAD_EXCEPT_OK — never print command or guest data
@@ -590,7 +612,7 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
                 result = 128 + interrupted
             if primary:
                 print(f"drill: {primary}", file=sys.stderr)
-            if disk_resume and primary and run is not None:
+            if run is not None and (disk_resume or run.keep_pause) and primary:
                 try:
                     if run.resume_writing:
                         for role in tuple(run.roles.keys() - {"service"}):
@@ -603,14 +625,18 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
                         run.pause(primary)
                         print(f"drill: paused: {run.run_id}")
                 except (RuntimeFault, OwnershipError, OSError, subprocess.SubprocessError):
-                    # If shutdown itself cannot be proved, keep the record
-                    # fenced; explicit teardown can retry the remaining stops.
-                    run.state = "fenced"
+                    # Leave every unconfirmed guest recorded for the next
+                    # resume to stop. An unproven store write still fences.
+                    run.state = "fenced" if run.resume_writing else "paused"
+                    if run.store:
+                        run.paused_service = run.store["id"] if "service" in run.roles else None
                     try:
                         run.journal(errors=(primary, Fault.STOP.value))
                     except (OwnershipError, OSError):
                         print(f"drill: {Fault.JOURNAL.value}", file=sys.stderr)
                     print(f"drill: {Fault.STOP.value}: {run.run_id}", file=sys.stderr)
+                    if not run.resume_writing:
+                        print(f"drill: paused: {run.run_id}")
                 result = result or 1
             elif armed and run is not None:
                 if run.state == "paused":

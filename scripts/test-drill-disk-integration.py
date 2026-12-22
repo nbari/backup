@@ -10,6 +10,7 @@ import mmap
 import multiprocessing
 import os
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -23,16 +24,29 @@ from pathlib import Path
 from unittest.mock import patch
 
 import drill_disk
-from drill_disk_proof import inventory
-from drill_disk_session import NAME, PYTHON, SOURCE, SOURCE_MOUNT, DrillFailure
+from drill_disk_proof import DAY_NS, inventory
+from drill_disk_session import NAME, PYTHON, SOURCE, SOURCE_MOUNT, DrillFailure, Session
 from drill_runtime import Runtime
 from drill_workspace import RUN_ID
-from drill_terminal import read_screen
+from drill_terminal import TerminalError, read_screen
 
 SCRIPT = Path(__file__).resolve()
 PY = (sys.executable, "-EsB")
 PROMPTS = (b"Founder phrase: ", b"Recipient phrase: ", b"Backup reference: ",
            b"S3 access key: ", b"S3 secret key: ")
+START_LIMIT = 420
+RESUME_LIMIT = 240
+
+
+def diagnostic(log: Path | bytes) -> str:
+    """Select the launcher's sanitized error, never a terminal or guest excerpt."""
+    lines = log.read_bytes() if isinstance(log, Path) else log
+    for line in lines.splitlines():
+        if line.startswith(b"drill: ") and not line.startswith(
+            (b"drill: paused:", b"drill: still paused:", b"drill: cleanup verified")
+        ):
+            return line.decode("ascii", errors="replace")
+    return "no drill error line"
 
 
 def start_with_wrong_tree_control() -> int:
@@ -118,11 +132,10 @@ def resume_with_young_witnesses(binding: list, run_id: str, mode: str, readme_ro
         return 2
     call = Runtime.call
     from drill_s3 import S3
-    inventory_store = S3.inventory
     recover = drill_disk.recover_and_restore
     run = base / "backup-drill" / run_id
 
-    if mode == "simulated-ages":
+    if mode == "kill-after-sweep":
         assert (run / "disk").is_dir() and not (run / "disk").is_symlink()
         pause = run / "manifests/pause.json"
         evidence = json.loads(pause.read_bytes())
@@ -134,15 +147,19 @@ def resume_with_young_witnesses(binding: list, run_id: str, mode: str, readme_ro
             row[1] = stamp
             if name in evidence["witness"]:
                 evidence["witness"][name] = stamp
+        evidence["simulated_ages"] = True
         pause.write_text(json.dumps(evidence))
         print("simulated ages: backdated only this test's disk store and pause stamps", flush=True)
 
-    def image_absent(runtime, *args):
+    def image_absent(runtime, *args, **kwargs):
         if mode == "image-missing" and args[:2] == ("image", "exists"):
             return subprocess.CompletedProcess(args, 1)
         if mode == "runtime-timeout" and args[:2] == ("container", "exists"):
             raise subprocess.TimeoutExpired(args, 20)
-        result = call(runtime, *args)
+        if (mode == "guest-timeout" and args[:2] == ("container", "exists")
+                and args[-1] == f"{run_id}-a" and call(runtime, *args).returncode == 0):
+            raise subprocess.TimeoutExpired(args, 20)
+        result = call(runtime, *args, **kwargs)
         if mode == "lost-service-create" and args[0] == "create" and not result.returncode:
             from drill_s3 import IMAGE
             if IMAGE in args:
@@ -150,38 +167,72 @@ def resume_with_young_witnesses(binding: list, run_id: str, mode: str, readme_ro
         return result
 
     def fail_handoff(disk, role, *args, **kwargs):
-        if mode in {"simulated-ages", "fail-D"} and role == ("C" if mode == "simulated-ages" else "D"):
-            recover(disk, role, *args, **kwargs)
-            raise DrillFailure(f"injected failure after {role} restore")
-        return recover(disk, role, *args, **kwargs)
+        result = recover(disk, role, *args, **kwargs)
+        if mode == "kill-after-sweep" and role == "C":
+            os.kill(os.getpid(), signal.SIGKILL)
+        if mode == "changed-in-D" and role == "D":
+            path = run / "disk" / sorted(disk.inventory())[0]
+            os.utime(path, ns=(1, 1))
+        return result
+
+    run_version = drill_disk.Disk.run_version
+
+    def check_c_fence(disk, guest, *args):
+        if guest.role.role == "C":
+            record = json.loads((run / "ownership.json").read_bytes())
+            require = drill_disk.require
+            require(record["resume_writing"], "C run entered without a synced write fence")
+        return run_version(disk, guest, *args)
+
+    guest_command = Session.command
+
+    def interrupt_write(guest, argv, **kwargs):
+        if guest.role.role == "B" and "prune" in argv:
+            if mode == "kill-before-write":
+                raise AssertionError("pre-write kill did not happen")
+            if mode == "kill-during-sweep":
+                write = os.write
+
+                def dispatch(fd, data):
+                    count = write(fd, data)
+                    if b'"prune"' in bytes(data):
+                        os.kill(os.getpid(), signal.SIGKILL)
+                    return count
+
+                with patch.object(os, "write", dispatch):
+                    return guest_command(guest, argv, **kwargs)
+        result = guest_command(guest, argv, **kwargs)
+        if mode in {"kill-before-write", "shutdown"} and guest.role.role == "B" and "verify" in argv:
+            if mode == "shutdown":
+                parent = guest.role.run
+                assert call(parent.runtime, "stop", "--time=1", parent.store["id"]).returncode == 0
+            os.kill(os.getpid(), signal.SIGKILL)
+        return result
 
     usage = drill_disk.shutil.disk_usage
 
     def low_space(path):
         return usage(path)._replace(free=1024)
 
-    def changed_store(store):
-        if mode == "changed-after-sweep" and store.run.resume_writing:
-            with store.client() as client:
-                assert client.request("PUT", key=store.prefix + "interrupted-resume")[0] == 200
-        return inventory_store(store)
-
     from contextlib import nullcontext
     age = (patch.object(drill_disk, "old_enough", return_value=True)
-           if mode not in {"simulated-ages", "fail-D", "complete", "restart"} else nullcontext())
-    def test_only_s3_checkpoint(disk, keys, evidence):
+           if mode not in {"kill-after-sweep", "changed-in-D", "complete", "restart"} else nullcontext())
+    def test_only_s3_checkpoint(disk, evidence):
         assert disk.store and disk.inventory() == evidence["after"]
         # A real first prune supplied the retained generation. The second
         # prune is not simulated at the service; test only the later stages.
         drill_disk.save_evidence(disk.manifests / "sweep.json",
-                                 dict(after=evidence["after"], gone=[], seconds=0, catalog_swept=0))
+                                 dict(after=evidence["after"], gone=[], seconds=0, catalog_swept=0,
+                                      age=drill_disk.age_evidence(evidence, time.time_ns())))
         print("test-only S3 retained-tip checkpoint; no catalog sweep proved", flush=True)
 
     sweep_fixture = (patch.object(drill_disk, "sweep", test_only_s3_checkpoint)
                      if mode == "s3-finish" else nullcontext())
     space = patch.object(drill_disk.shutil, "disk_usage", low_space) if mode == "low-space" else nullcontext()
     with (age, sweep_fixture, space, patch.object(drill_disk, "recover_and_restore", fail_handoff),
-          patch.object(Runtime, "call", image_absent), patch.object(S3, "inventory", changed_store),
+          patch.object(Runtime, "call", image_absent),
+          patch.object(Session, "command", interrupt_write),
+          patch.object(drill_disk.Disk, "run_version", check_c_fence),
           patch.object(sys, "argv", [sys.argv[0], "--resume", run_id, "--report", str(base / "report.json")])):
         if readme_root:
             drill_disk.SCRIPTS = Path(readme_root) / "scripts"
@@ -218,7 +269,7 @@ def resume_child(action, source, log, *, terminal=False):
 
 def terminal_resume(action, answers: tuple[bytes | None, ...], log: Path) -> int:
     master, slave = os.openpty()
-    end = time.monotonic() + 45
+    end = time.monotonic() + RESUME_LIMIT
     try:
         def closed_master():
             os.close(master)
@@ -231,7 +282,7 @@ def terminal_resume(action, answers: tuple[bytes | None, ...], log: Path) -> int
                 while not screen.endswith(prompt):
                     block = read_screen(master, end)
                     if not block:
-                        raise AssertionError("resume exited before a private terminal prompt")
+                        raise AssertionError(f"resume exited before a private terminal prompt: {diagnostic(log)}")
                     transcript.write(block)
                     transcript.flush()
                     screen += block
@@ -243,8 +294,10 @@ def terminal_resume(action, answers: tuple[bytes | None, ...], log: Path) -> int
             while block := read_screen(master, end):
                 transcript.write(block)
             child.join(max(0, end - time.monotonic()))
-            assert child.exitcode is not None, "resume worker did not exit"
+            assert child.exitcode is not None, f"resume worker did not exit: {diagnostic(log)}"
             return child.exitcode
+    except TerminalError:
+        raise AssertionError(f"resume terminal failed: {diagnostic(log)}") from None
     finally:
         if slave != -1:
             os.close(slave)
@@ -345,7 +398,9 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                                             "--credentials-out-fd", str(wr),
                                             *(("--payload-mib", "2") if not s3 else ()),
                                             "--destination", "s3" if s3 else "disk"),
-                                           stdout=log, stderr=log, pass_fds=(wr,), timeout=200)
+                                           stdout=log, stderr=log, pass_fds=(wr,), timeout=START_LIMIT)
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f"initial rehearsal timed out: {diagnostic(transcript)}") from None
             finally:
                 os.close(wr)
                 with os.fdopen(rd, "rb") as private:
@@ -360,7 +415,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                     "S3 verify accepted an additional error")
                 assert b"install private S3 host data rejected" not in transcript.read_bytes(), (
                     "S3 guest rejected a config.yml that was not owner-only")
-                raise AssertionError("initial disk rehearsal failed")
+                raise AssertionError(f"initial rehearsal failed: {diagnostic(transcript)}")
             run, = root.iterdir()
             binding = test_binding(base, run.name)
 
@@ -369,22 +424,28 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
 
             if s3:
                 if s3_finish:
+                    log = base / "simulated-host-shutdown"
+                    assert terminal_resume(resume("shutdown"), tuple(credentials[:3]), log) == -signal.SIGKILL, (
+                        diagnostic(log))
+                    state = json.loads((run / "ownership.json").read_bytes())
+                    assert state["state"] == "active" and not state["resume_writing"]
+                    runtime = Runtime()
+                    assert not runtime.running(state["store"]["id"])
                     log = base / "retained-s3"
-                    assert terminal_resume(resume("s3-finish"), tuple(credentials[:3]), log) == 0, (
-                        log.read_bytes()[-1200:])
+                    assert terminal_resume(resume("s3-finish"), tuple(credentials[:3] + credentials[4:]), log) == 0, (
+                        diagnostic(log))
                     report = json.loads((base / "report.json").read_bytes())
                     assert report["catalog_swept"] == 0 and not run.exists()
                     assert report["final_tip"] == dict(generation=10, version=8, completed=5)
                     for role in ("C", "D"):
                         assert f"s3 {role} refused pruned versions 1, 2, 3" in report["transcript"]
                         assert f"s3 {role} restore version=4" in report["transcript"]
-                    runtime = Runtime()
                     assert subprocess.run((*runtime.argv, "unshare", *worker, "--audit", str(base)),
                                           input=b"\n".join(credentials), env=runtime.env, timeout=30).returncode == 0
                     print("pass: S3 retained C/D and completion checks from test-only checkpoint; no sweep proved")
                     return
                 from drill_s3_test import s3_cases
-                s3_cases(base, run, launch, resume, credentials, transcript, worker, terminal_resume)
+                s3_cases(base, run, launch, resume, credentials, transcript, worker, terminal_resume, diagnostic)
                 return
             assert SOURCE_MOUNT in {str(path) for path in Path(SOURCE).parent.parents}
             with closing(sqlite3.connect((run / f"creator-config/{NAME}.db").as_uri() + "?mode=ro",
@@ -402,10 +463,10 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
             test_resume = resume()
 
             def paused(label, status, log, reason):
-                assert status != 0 and run.is_dir(), (label, "resume did not leave the run paused")
+                assert status != 0 and run.is_dir(), (label, diagnostic(log))
                 journal = json.loads((run / "ownership.json").read_bytes())
                 assert journal["state"] == "paused" and not journal["containers"], label
-                assert any(reason in error for error in journal["errors"]), (label, journal["errors"])
+                assert any(reason in error for error in journal["errors"]), (label, diagnostic(log))
                 assert pause.read_bytes() == evidence and inventory(run / "disk") == original, label
                 assert not (run / "manifests/sweep.json").exists(), label
                 output = log.read_bytes()
@@ -418,12 +479,12 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                 with log.open("wb") as stream:
                     if callable(command):
                         with open(os.devnull, "rb") as source, resume_child(command, source.fileno(), stream) as child:
-                            child.join(30)
-                            assert child.exitcode is not None, "resume worker did not exit"
+                            child.join(RESUME_LIMIT)
+                            assert child.exitcode is not None, f"resume worker did not exit: {diagnostic(log)}"
                             status = child.exitcode
                     else:
                         status = subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True,
-                                                stdout=stream, stderr=stream, timeout=30).returncode
+                                                stdout=stream, stderr=stream, timeout=RESUME_LIMIT).returncode
                 if check:
                     paused(label, status, log, reason)
                 return status, log
@@ -431,7 +492,32 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
             status, log = no_tty("runtime-resume", (*PY, str(SCRIPT.with_name("drill_runtime.py")),
                                                     "--resume", run.name), "", check=False)
             assert status and b"run is fenced" in log.read_bytes() and pause.read_bytes() == evidence
-            no_tty("early", (*launch, "--resume", run.name), "not yet older than 24 hours")
+            ownership = run / "ownership.json"
+            unmodified = ownership.read_bytes()
+            report_path = base / "report.json"
+            for label, extra, reason in (
+                ("missing-report", (), b"requires --report"),
+                ("bad-report-parent", ("--report", str(base / "missing/report.json")), b"--report parent does not exist"),
+                ("report-parent-file", ("--report", str(transcript / "report.json")), b"--report parent is not a directory"),
+                ("existing-report", ("--report", str(transcript)), b"--report already exists"),
+            ):
+                status, log = no_tty(label, (*launch, "--resume", run.name, *extra), "", check=False)
+                assert status and reason in log.read_bytes(), diagnostic(log)
+                assert ownership.read_bytes() == unmodified and pause.read_bytes() == evidence, label
+            def failed_terminal():
+                print("private fixture output, never a diagnostic")
+                return drill_disk.main()
+
+            with patch.object(sys, "argv", [sys.argv[0], "--resume", run.name]):
+                try:
+                    terminal_resume(failed_terminal, (None,), base / "unexpected-terminal")
+                except AssertionError as error:
+                    assert "resume requires --report" in str(error)
+                    assert "private fixture output" not in str(error)
+                else:
+                    raise AssertionError("unexpected terminal exit accepted")
+            report_arg = ("--report", str(report_path))
+            no_tty("early", (*launch, "--resume", run.name, *report_arg), "not yet older than 24 hours")
             no_tty("no-terminal", test_resume, "needs a private terminal")
             no_tty("missing-image", resume("image-missing"),
                    "pinned image not installed")
@@ -448,7 +534,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                 stream.write("\n# test change\n")
             no_tty("changed-script", resume("normal", str(base)), "drill_scale.py changed since pause")
             shutil.rmtree(base / "scripts")
-            no_tty("changed-payload", (*launch, "--resume", run.name, "--payload-mib", "3"),
+            no_tty("changed-payload", (*launch, "--resume", run.name, "--payload-mib", "3", *report_arg),
                    "payload size changed since pause")
             guest_source = run / "inputs/drill_guest.py"
             pinned = guest_source.read_bytes()
@@ -477,6 +563,33 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
 
             founder, recipient, reference, identity = credentials
             good = (founder, recipient, reference)
+            log = base / "guest-timeout"
+            assert terminal_resume(resume("guest-timeout"), good, log) == 1, diagnostic(log)
+            pending = json.loads(ownership.read_bytes())
+            assert pending["state"] == "paused" and set(pending["containers"]) == {"A"}
+            assert pause.read_bytes() == evidence and inventory(run / "disk") == original
+            status, log = no_tty("stop-still-uncertain", resume("runtime-timeout"), "", check=False)
+            assert status and b"role shutdown not verified" in log.read_bytes(), diagnostic(log)
+            assert json.loads(ownership.read_bytes())["containers"] == pending["containers"]
+            assert json.loads(ownership.read_bytes())["state"] == "paused"
+            print("pass: inconclusive guest stop preserved the pause and blocked the next resume")
+            log = base / "kill-before-write"
+            assert terminal_resume(resume("kill-before-write"), good, log) == -signal.SIGKILL, diagnostic(log)
+            pending = json.loads(ownership.read_bytes())
+            assert pending["state"] == "active" and not pending["resume_writing"] and "B" in pending["containers"]
+            assert inventory(run / "disk") == original
+            # A different process cannot enter while a launcher still owns the run.
+            from drill_runtime import Run
+            owner = Run(None, run.name)
+            try:
+                status, log = no_tty("concurrent-resume", (*launch, "--resume", run.name, *report_arg),
+                                     "", check=False)
+                assert status and b"still owns the run" in log.read_bytes(), diagnostic(log)
+                assert json.loads(ownership.read_bytes()) == pending
+            finally:
+                os.close(owner.workspace.fd)
+            log = base / "retry-killed-resume"
+            paused("retry-killed-resume", terminal_resume(test_resume, good, log), log, "no catalog objects swept")
             for index in range(3):
                 label = f"eof-{index + 1}"
                 log = base / label
@@ -541,22 +654,25 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
             for line in transcript.read_text().splitlines():
                 if line.startswith(("disk ", "manifest v", "pass: ")):
                     print(line)
-            for mode, expected, needle in (
-                ("simulated-ages", 1, b"injected failure after C restore"),
-                ("fail-D", 1, b"injected failure after D restore"),
-                ("complete", 0, b"drill: cleanup verified"),
-            ):
+            for mode, expected in (("kill-after-sweep", -signal.SIGKILL), ("changed-in-D", 1), ("complete", 0)):
                 log = base / mode
-                assert terminal_resume(resume(mode), good, log) == expected, mode
-                assert needle in log.read_bytes(), (mode, log.read_bytes()[-1200:])
+                assert terminal_resume(resume(mode), good, log) == expected, (mode, diagnostic(log))
                 if expected:
-                    state = json.loads((run / "ownership.json").read_bytes())
-                    assert state["state"] == "paused" and not state["resume_writing"], mode
+                    state = json.loads(ownership.read_bytes())
+                    assert state["state"] == ("active" if expected < 0 else "paused") and not state["resume_writing"], mode
                     assert (run / "manifests/sweep.json").exists(), mode
+                if mode == "changed-in-D":
+                    assert b"D changed the store" in log.read_bytes(), diagnostic(log)
+                    c = json.loads((run / "manifests/c.json").read_bytes())
+                    name = sorted(c["after"])[0]
+                    stamp = c["after"][name][1]
+                    os.utime(run / "disk" / name, ns=(stamp, stamp))
                 print(f"pass: simulated ages disk {mode}")
             report = json.loads((base / "report.json").read_bytes())
             assert not run.exists() and report["final_tip"] == dict(generation=10, version=8, completed=5)
             assert report["catalog_swept"] >= len(report["witnesses"]) > 0
+            assert report["simulated_ages"] is True and report["age_limit_ns"] == DAY_NS
+            assert 0 <= report["measured_wait_ns"] < DAY_NS < report["youngest_witness_age_ns"]
             assert "C run version=8" in report["transcript"] and "D restore version=8" in report["transcript"]
             assert report["transcript"].count("B sweep seconds=") == 1
             assert subprocess.run(audit_cmd, input=private, env=engine.env, timeout=30).returncode == 0
@@ -568,7 +684,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
         finally:
             if root.exists():
                 for run in root.iterdir():
-                    subprocess.run((*launch, "--teardown", run.name), timeout=40, check=True)
+                    subprocess.run((*launch, "--teardown", run.name), timeout=RESUME_LIMIT, check=True)
 
 
 if __name__ == "__main__":

@@ -132,7 +132,7 @@ class S3:
             "--env=RUSTFS_ADDRESS=127.0.0.1:9000", "--env=RUSTFS_CONSOLE_ENABLE=false",
             f"--env=RUSTFS_ACCESS_KEY_FILE={CREDENTIALS[0]}",
             f"--env=RUSTFS_SECRET_KEY_FILE={CREDENTIALS[1]}",
-            "--entrypoint=/bin/sh", IMAGE, "-c", BOOT,
+            "--entrypoint=/bin/sh", IMAGE, "-c", BOOT, lock_fd=run.workspace.fd,
         )
         require(created.returncode == 0, "could not create private S3 service")
         container = runtime.owned_container(name, run.run_id)

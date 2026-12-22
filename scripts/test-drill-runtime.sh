@@ -97,10 +97,10 @@ def planted(run):
     for path in ("/drill-config/stale.db", "/drill-config/NAME.wkey",
                  "/drill-config/.NAME.publish", "/drill-output/previous",
                  "/drill-home/file", "/root/.backup", "/drill-data/source"):
-        def with_test_root(*args):
+        def with_test_root(*args, **kwargs):
             if args[0] == "create" and path == "/root/.backup":
                 args = (*args[:1], "--tmpfs=/root:rw,noexec,nosuid,nodev,mode=0700", *args[1:])
-            return call(*args)
+            return call(*args, **kwargs)
 
         # The immutable image has no /root/.backup. Only for that fixture
         # supply an empty private /root and hide its extra mount from the
@@ -146,10 +146,10 @@ def applied_limits(run):
     for expected, degraded in (("--cpus=1", "--cpus=2"),
                                ("--memory=256m", "--memory=128m"),
                                ("--pids-limit=32", "--pids-limit=64")):
-        def without_limit(*args):
+        def without_limit(*args, **kwargs):
             if args[0] == "create":
                 args = tuple(degraded if arg == expected else arg for arg in args)
-            return call(*args)
+            return call(*args, **kwargs)
 
         with patch.object(run.runtime, "call", without_limit):
             guest = run.start("A")

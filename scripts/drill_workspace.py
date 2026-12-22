@@ -29,7 +29,8 @@ class OwnershipError(Exception):
 class ForeignEntries(OwnershipError):
     """Unrecorded entries in the run parent were left in place."""
 
-
+class WorkspaceBusy(OwnershipError):
+    """Another launcher or its in-flight local mutation holds the run."""
 
 class Workspace:
     def __init__(self, run_id: str | None = None) -> None:
@@ -60,7 +61,10 @@ class Workspace:
         self.roots: set[str] = set()
         self.record: bytes | None = None
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise WorkspaceBusy from None
             self.identity = os.fstat(self.fd)
             if run_id is not None:
                 self.record = self.read_record()

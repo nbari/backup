@@ -17,7 +17,7 @@ import drill_runtime
 from drill_guest import terminal_test
 from drill_runtime import Event, Fault, Role, Run, Runtime, RuntimeFault
 from drill_terminal import TerminalError, TerminalFault, Turn, drive
-from drill_workspace import ForeignEntries, OwnershipError, Workspace
+from drill_workspace import ForeignEntries, OwnershipError, Workspace, WorkspaceBusy
 
 stub = Path("drill-runtime-stub.py").absolute()
 secret = b" ".join(b"dummy-" + secrets.token_hex(8).encode() for _ in range(4))
@@ -134,7 +134,7 @@ def private_state():
         space.journal("paused", {}, ())
         try:
             Workspace(space.path.name)
-        except BlockingIOError:
+        except WorkspaceBusy:
             pass
         else:
             raise AssertionError("a second launcher acquired the same run")

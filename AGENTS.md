@@ -94,10 +94,37 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
   service it needs no keys: it proves no labelled service or client is
   live and proves removal of the identity-checked local data directory.
   A failed proof leaves pending cleanup. On either destination, a proven
-  sweep or completed C publication is a restart point; failure after a
-  possible, unproven store change is teardown-only. A zero sweep with
-  unchanged inventory can still re-pause. The S3 integration checks C/D
-  from the real retained tip separately, not an aged S3 sweep.
+  sweep or completed C publication is a restart point. After a kill or
+  shutdown, a clear write fence and a durable pause record allow resume:
+  the launcher must take the exclusive kernel lock and prove the recorded
+  guests stopped or gone before opening another one. Retry after an
+  inconclusive runtime answer; the pause and unconfirmed guest names are
+  kept. A still-running launcher or its local create, remove, or mapped
+  cleanup can keep the lock busy. No recorded pause, or a kill from the
+  synced write fence before the sweep or C's `run` until that fence is
+  durably cleared, requires explicit teardown. Do not infer success from
+  an apparently unchanged inventory or an evidence file beside a set
+  fence. A zero sweep with unchanged inventory can still re-pause.
+  `--report` must name a new file in an existing writable directory
+  outside the state; choose another name if a previous attempt created
+  one. The report records the 24-hour age limit, wall-clock wait since
+  pause and youngest witness age at the sweep. The disk test explicitly
+  records simulated ages; the S3 integration checks C/D from the real
+  retained tip separately, not an aged S3 sweep.
+  A device number can change across reboot. Do not edit the recorded
+  device or inode to force reuse. A changed run directory reports
+  `local ownership or absence not verified`; a changed S3 data directory
+  can report `S3 data binding changed` on resume or `store absence not
+  verified` on teardown. Keep the record. On the original mount, retry
+  teardown if the device and inode once again match. Otherwise verify the
+  correct filesystem and the identity and ownership of the run and data
+  directories independently. With no launcher active, inspect rootless
+  containers by the exact `io.backup.drill.run=RUN_ID` label and recorded
+  names and service ID. Stop and remove only those verified clients and
+  that service, then remove only the independently verified private run
+  tree (using the same rootless user mapping for subordinate-owned files).
+  If anything is ambiguous, leave it in place; do not follow a substituted
+  link or remove a different directory, container, or volume.
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
   The release notes are the commit subjects since the previous version, so a
   subject has to say what changed for someone who uses the tool. There is no

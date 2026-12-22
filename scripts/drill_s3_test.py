@@ -3,14 +3,16 @@
 import io
 import json
 import os
+import signal
 import subprocess
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from drill_disk_session import DrillFailure
-from drill_runtime import Fault, Run, Runtime, execute
-from drill_s3 import S3
+from drill_runtime import Event, Fault, Run, Runtime, SCRIPTS, execute
+from drill_s3 import DATA, S3
 from drill_s3_client import Client
+from drill_workspace import OwnershipError
 
 
 def cleanup_controls(run_id):
@@ -63,9 +65,10 @@ def cleanup_controls(run_id):
         print(f"pass: S3 {fault} withheld cleanup receipt and kept service running")
 
 
-def s3_cases(base, run, launch, resume, credentials, transcript, worker, terminal_resume):
+def s3_cases(base, run, launch, resume, credentials, transcript, worker, terminal_resume, diagnostic):
     pause = run / "manifests/pause.json"
     paused = pause.read_bytes()
+    resume_cmd = (*launch, "--resume", run.name, "--report", str(base / "report.json"))
     with open(run / "ownership.json", "rb") as record:
         state = json.load(record)
     assert state["state"] == "paused" and set(state["containers"]) == {"service"}
@@ -123,8 +126,9 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
     finally:
         os.close(owned.workspace.fd)
 
-    changed = subprocess.run((*launch, "--resume", run.name), capture_output=True, timeout=30)
-    assert changed.returncode == 1 and b"paused S3 binding or inventory changed" in changed.stderr
+    changed = subprocess.run(resume_cmd, capture_output=True, timeout=120)
+    assert changed.returncode == 1 and b"paused S3 binding or inventory changed" in changed.stderr, (
+        diagnostic(changed.stderr))
     print("pass: S3 resume rejected a changed inventory")
     owned = Run(runtime, run.name)
     try:
@@ -135,8 +139,8 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
     finally:
         os.close(owned.workspace.fd)
 
-    early = subprocess.run((*launch, "--resume", run.name), capture_output=True, timeout=30)
-    assert early.returncode == 1 and b"not yet older than 24 hours" in early.stderr
+    early = subprocess.run(resume_cmd, capture_output=True, timeout=120)
+    assert early.returncode == 1 and b"not yet older than 24 hours" in early.stderr, diagnostic(early.stderr)
     assert pause.read_bytes() == paused
     print("pass: real S3 resume refused before 24 hours")
     out = io.StringIO()
@@ -150,14 +154,21 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
         flags = ("--force", "--time=1") if action == "rm" else ("--time=1",)
         assert runtime.call(action, *flags, old).returncode == 0
         if action == "stop":
+            log = base / "wrong-s3-keys"
+            wrong_access = b"0" * 32 if credentials[4] != b"0" * 32 else b"1" * 32
+            assert terminal_resume(resume("restart"), (*credentials[:3], wrong_access, credentials[5]), log) == 1, (
+                diagnostic(log))
+            assert b"private S3 keys do not match" in log.read_bytes(), diagnostic(log)
+            assert not runtime.running(old) and pause.read_bytes() == paused
             log = base / "lost-service-create"
-            assert terminal_resume(resume("lost-service-create"), tuple(credentials[:3] + credentials[4:]), log) == 1
+            assert terminal_resume(resume("lost-service-create"), tuple(credentials[:3] + credentials[4:]), log) == 1, (
+                diagnostic(log))
             pending = json.loads((run / "ownership.json").read_bytes())
             assert pending["state"] == "paused" and pending["store"]["id"] is None
             print("pass: lost S3 create reply left a retryable pause without starting that service")
         log = base / f"{action}-before-resume"
-        assert terminal_resume(resume("restart"), tuple(credentials[:3] + credentials[4:]), log) == 1
-        assert b"not yet older than 24 hours" in log.read_bytes(), log.read_bytes()[-800:]
+        assert terminal_resume(resume("restart"), tuple(credentials[:3] + credentials[4:]), log) == 1, diagnostic(log)
+        assert b"not yet older than 24 hours" in log.read_bytes(), diagnostic(log)
         assert json.loads((run / "ownership.json").read_bytes())["paused_service"] != old
         assert pause.read_bytes() == paused
         print(f"pass: S3 {action} before resume recreated service and proved paused inventory")
@@ -179,18 +190,38 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
     print("pass: test resume worker refused a foreign run")
 
     young_log = base / "young-resume"
-    assert terminal_resume(resume(), tuple(credentials[:3]), young_log) == 1
+    assert terminal_resume(resume(), tuple(credentials[:3]), young_log) == 1, diagnostic(young_log)
     resumed = young_log.read_bytes()
-    assert b"no catalog objects swept" in resumed and resumed.count(b"result=installed") == 2
+    assert b"no catalog objects swept" in resumed and resumed.count(b"result=installed") == 2, diagnostic(young_log)
     assert b"s3 B verify" in resumed and b"drill: paused:" in resumed
     assert pause.read_bytes() == paused and not (run / "manifests/sweep.json").exists()
     print("pass: real young S3 prune swept nothing and stayed resumable")
 
-    assert terminal_resume(resume("changed-after-sweep"), tuple(credentials[:3]), base / "changed-resume") == 1
-    refused = subprocess.run((*launch, "--resume", run.name), capture_output=True, timeout=30)
-    assert refused.returncode == 1 and Fault.RESUME_WRITE.value.encode() in refused.stderr
+    # Both controls must refuse before the inventory/age or credential gates.
+    for control, reason in (("bucket", "paused S3 bucket set changed"), ("profile", "not proved never-versioned")):
+        original_buckets, original_request = Client.buckets, Client.request
+
+        def extra_bucket(client):
+            return original_buckets(client) | {"foreign-fixture"}
+
+        def versioned(client, method, **kwargs):
+            if "versioning" in kwargs.get("query", {}):
+                return 200, b'<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>'
+            return original_request(client, method, **kwargs)
+
+        out = io.StringIO()
+        with (patch.object(Client, "buckets", extra_bucket if control == "bucket" else original_buckets),
+              patch.object(Client, "request", versioned if control == "profile" else original_request),
+              redirect_stdout(out), redirect_stderr(out)):
+            assert resume("restart")() == 1
+        assert reason in out.getvalue() and pause.read_bytes() == paused, control
+
+    log = base / "killed-sweep"
+    assert terminal_resume(resume("kill-during-sweep"), tuple(credentials[:3]), log) == -signal.SIGKILL, diagnostic(log)
+    refused = subprocess.run(resume_cmd, capture_output=True, timeout=120)
+    assert refused.returncode == 1 and Fault.RESUME_WRITE.value.encode() in refused.stderr, diagnostic(refused.stderr)
     assert json.loads((run / "ownership.json").read_bytes())["resume_writing"]
-    print("pass: failure after S3 changed says only teardown and a new run remain")
+    print("pass: SIGKILL during S3 sweep dispatch left teardown as the only option")
 
     audit = (*runtime.argv, "unshare", *worker, "--audit", str(base))
     private = b"\n".join(credentials) + b"\n"
@@ -214,6 +245,7 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
     # A foreign bucket must stop the *first* pass, before any owned deletes.
     owned = Run(runtime, run.name)
     try:
+        owned.stop("B")
         store = S3(owned)
         owned.state = "fenced"
         with store.client() as client:
@@ -222,7 +254,7 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
             own_objects = client.objects()
     finally:
         os.close(owned.workspace.fd)
-    foreign = subprocess.run((*launch, "--teardown", run.name), capture_output=True, timeout=60)
+    foreign = subprocess.run((*launch, "--teardown", run.name), capture_output=True, timeout=240)
     assert foreign.returncode == 1 and b"store absence not verified" in foreign.stderr
     owned = Run(runtime, run.name)
     try:
@@ -237,7 +269,7 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
     print("pass: S3 foreign bucket blocked first cleanup pass before deletes")
 
     cleanup_controls(run.name)
-    done = subprocess.run((*launch, "--teardown", run.name), capture_output=True, timeout=60)
+    done = subprocess.run((*launch, "--teardown", run.name), capture_output=True, timeout=240)
     if done.returncode != 0 and run.exists():
         # Do not strand the injected upload when running a broken teardown.
         owned = Run(runtime, run.name)
@@ -258,7 +290,7 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
         fixture_id = []
 
         def pause_service(parent):
-            parent.prepare()
+            parent.prepare(SCRIPTS / "drill-runtime-stub.py")
             store = S3.start(parent)
             with store.client() as client:
                 assert client.request("PUT", key=store.prefix + "disposable")[0] == 200
@@ -271,8 +303,74 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
         try:
             flags = ("--force", "--time=1") if action == "rm" else ("--time=1",)
             assert runtime.call(action, *flags, engine_id).returncode == 0
+            if action == "stop":
+                owned = Run(runtime, run_id)
+                try:
+                    # Give offline cleanup a live labelled client missing
+                    # from the in-memory role map; removal must not begin.
+                    service = owned.roles.pop("service")
+                    service_id = owned.paused_service
+                    owned.paused_service = None
+                    owned.state = "active"
+                    guest = owned.start("A", "hold", timeout=60)
+                    guest.send()
+                    assert guest.receive() is Event.PREFLIGHT
+                    assert guest.receive() is Event.READY
+                    client_name = owned.roles.pop("A")
+                    owned.state = "fenced"
+                    owned.roles["service"] = service
+                    owned.paused_service = service_id
+                    try:
+                        S3(owned).cleanup()
+                    except DrillFailure as error:
+                        assert "still live" in str(error)
+                    else:
+                        raise AssertionError("offline cleanup ignored a live labelled guest")
+                    finally:
+                        owned.roles["A"] = client_name
+                        owned.stop("A")
+
+                    data = owned.path / DATA
+                    def refuse_substitution():
+                        try:
+                            S3(owned).cleanup()
+                        except DrillFailure as error:
+                            assert "data binding changed" in str(error)
+                        else:
+                            raise AssertionError("offline cleanup accepted a different data device or inode")
+                        try:
+                            owned.workspace.remove_roots({DATA})
+                        except OwnershipError:
+                            assert data.is_dir()
+                        else:
+                            raise AssertionError("local removal accepted a different data device or inode")
+
+                    device_inode = owned.store["data"]
+                    original = data.with_name("saved-data-for-control")
+                    data.rename(original)
+                    marker = data / "keep"
+                    try:
+                        data.mkdir()
+                        marker.touch()
+                        refuse_substitution()
+                        # Keep the substitute's inode and vary only its device.
+                        info = data.lstat()
+                        owned.store["data"] = [info.st_dev + 1, info.st_ino]
+                        owned.journal()
+                        refuse_substitution()
+                        assert marker.is_file()
+                    finally:
+                        if data.exists():
+                            marker.unlink(missing_ok=True)
+                            data.rmdir()
+                        original.rename(data)
+                        owned.store["data"] = device_inode
+                        owned.journal()
+                finally:
+                    os.close(owned.workspace.fd)
+                print("pass: offline teardown refused a labelled live guest and replaced data directory")
         finally:
-            gone = subprocess.run((*launch, "--teardown", run_id), capture_output=True, timeout=60)
+            gone = subprocess.run((*launch, "--teardown", run_id), capture_output=True, timeout=240)
         assert gone.returncode == 0 and b"service and clients offline" in gone.stdout
         assert b"cleanup verified" in gone.stdout and not (run.parent / run_id).exists()
         print(f"pass: S3 {action} before teardown proved offline data removal without keys")

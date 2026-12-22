@@ -216,8 +216,9 @@ def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, sources: 
         before=before, after=after, witness=young, tip=asdict(tip),
         binding=store_binding(disk.store) if disk.store else binding(disk.path),
         archive=asdict(disk.procedure.archive), sources=sources, payload_mib=disk.run.scale.mib,
-        paused_at_ns=time.time_ns(),
+        paused_at_ns=time.time_ns(), simulated_ages=False,
     ))
+    disk.run.keep_pause = True
     print(f"{disk.kind} B prune seconds={result.seconds:.4f} expired=1,2,3 heads_removed={summary['heads']} "
           f"logical_bytes={disk.file_totals(tip.version)[1]} "
           f"retained={','.join(str(n) for n in sorted(remaining))} "
@@ -266,16 +267,13 @@ def read_evidence(run: Run, name: str) -> dict:
         return {}
 
 
-def old_enough(witnesses: dict[str, int]) -> bool:
-    now = time.time_ns()
+def old_enough(witnesses: dict[str, int], now: int | None = None) -> bool:
+    now = time.time_ns() if now is None else now
     return bool(witnesses) and all(now - stamp > DAY_NS for stamp in witnesses.values())
 
 
-def sweep(disk: Disk, keys: Credentials, evidence: dict) -> None:
-    tip = Tip(**evidence["tip"])
-    # Authenticate the exact paused tip with both identities before B writes.
-    # Use ephemeral config/source/output for these probes so failed
-    # credentials can be resupplied without reusing a partial catalog.
+def authenticate(disk: Disk, keys: Credentials, tip: Tip) -> None:
+    # Use ephemeral config/source/output even when retrying a checkpoint.
     for role, phrase, reference in (("A", keys.founder, ""), ("D", keys.recipient, keys.reference)):
         with disk.guest(role, transient=True) as guest:
             try:
@@ -283,8 +281,22 @@ def sweep(disk: Disk, keys: Credentials, evidence: dict) -> None:
             except DrillFailure as error:
                 identity = "founder phrase" if role == "A" else "recipient phrase and reference"
                 raise DrillFailure(f"paused tip could not be recovered with the {identity}: {error}") from error
+
+
+def age_evidence(evidence: dict, now: int) -> dict:
+    require(type(evidence["simulated_ages"]) is bool, "pause age provenance is missing")
+    return dict(age_limit_ns=DAY_NS, measured_wait_ns=now - evidence["paused_at_ns"],
+                youngest_witness_age_ns=now - max(evidence["witness"].values()),
+                simulated_ages=evidence["simulated_ages"])
+
+
+def sweep(disk: Disk, evidence: dict) -> None:
+    tip = Tip(**evidence["tip"])
     with disk.guest("B", write=True, fresh=False) as guest:
         disk.verify(guest, tip, packs(evidence["after"]))
+        now = time.time_ns()
+        require(old_enough(evidence["witness"], now), "catalog sweep witnesses are not yet older than 24 hours")
+        age = age_evidence(evidence, now)
         disk.run.resume_writing = True
         disk.run.journal()
         result = guest.command((*BACKUP, "prune", NAME, "--json"))
@@ -300,7 +312,8 @@ def sweep(disk: Disk, keys: Credentials, evidence: dict) -> None:
             and heads(after) == heads(evidence["after"]),
             "sweep counts, obsolete objects or retained heads differ")
     checkpoint(disk.run, "sweep",
-               dict(catalog_swept=summary["catalog"], gone=sorted(gone), after=after, seconds=result.seconds))
+               dict(catalog_swept=summary["catalog"], gone=sorted(gone), after=after,
+                    seconds=result.seconds, age=age))
     print(f"{disk.kind} B sweep seconds={result.seconds:.4f} catalog_swept={summary['catalog']} "
           f"logical_bytes={disk.file_totals(tip.version)[1]} "
           f"identified_witnesses_gone={len(evidence['witness'])}", flush=True)
@@ -308,9 +321,10 @@ def sweep(disk: Disk, keys: Credentials, evidence: dict) -> None:
 
 def finish(disk: Disk, keys: Credentials, evidence: dict) -> None:
     run = disk.run
-    if not read_evidence(run, "sweep"):
-        sweep(disk, keys, evidence)
     published = read_evidence(run, "c")
+    authenticate(disk, keys, Tip(**(published or evidence)["tip"]))
+    if not read_evidence(run, "sweep"):
+        sweep(disk, evidence)
     if not published:
         run.reset_guest("C")
         tip = Tip(**evidence["tip"])
@@ -368,11 +382,28 @@ class Transcript:
 
 def report_path(run: Run, path: Path | None) -> Path:
     require(path is not None, "resume requires --report for completion")
-    parent = path.absolute().parent.resolve(strict=True)
+    require(bool(path.name), "--report must name a new file")
+    try:
+        parent = path.absolute().parent.resolve(strict=True)
+        require(parent.is_dir(), "--report parent is not a directory")
+        require(os.access(parent, os.W_OK | os.X_OK), "--report parent is not writable or searchable")
+    except FileNotFoundError:
+        raise DrillFailure("--report parent does not exist") from None
+    except NotADirectoryError:
+        raise DrillFailure("--report parent is not a directory") from None
+    except PermissionError:
+        raise DrillFailure("--report parent is not searchable") from None
+    except (OSError, RuntimeError, ValueError):
+        raise DrillFailure("--report parent could not be checked") from None
     output = parent / path.name
-    require(not output.is_relative_to(run.path.parent) and not os.path.lexists(output),
-            "report must be a new file outside the drill state")
-    return output
+    require(not output.is_relative_to(run.path.parent), "--report must be outside the drill state")
+    try:
+        output.lstat()
+    except FileNotFoundError:
+        return output
+    except OSError:
+        raise DrillFailure("--report output could not be checked") from None
+    raise DrillFailure("--report already exists")
 
 
 def completion_report(disk: Disk, path: Path, evidence: dict) -> None:
@@ -386,6 +417,7 @@ def completion_report(disk: Disk, path: Path, evidence: dict) -> None:
     save_evidence(path, dict(
         destination=disk.kind, payload_mib=disk.run.scale.mib, paused_at_ns=evidence["paused_at_ns"],
         finished_at_ns=time.time_ns(),
+        **sweep_record["age"],
         archive=evidence["archive"], procedure=read_evidence(disk.run, "procedure"),
         sources=evidence["sources"], paused_tip=evidence["tip"], final_tip=c["tip"],
         inventories={stage: scoped(objects) for stage, objects in (
@@ -421,6 +453,12 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     supplied = None
+    output = None
+
+    def check_resume(run: Run) -> None:
+        nonlocal output
+        output = report_path(run, args.report)
+        require(bool(read_evidence(run, "pause")), "no durable pause checkpoint; use --teardown")
 
     def ready(run: Run) -> bool:
         nonlocal supplied
@@ -443,7 +481,7 @@ def main() -> int:
                 store.resume_service(supplied.s3)
         stage = read_evidence(run, "c") or read_evidence(run, "sweep")
         resume_inventory(run, (stage or evidence)["after"], evidence["binding"])
-        return bool(stage) or old_enough(evidence["witness"])
+        return old_enough(evidence["witness"])
 
     def work(run: Run) -> int:
         try:
@@ -460,7 +498,7 @@ def main() -> int:
                     raise DrillFailure("paused installation inputs changed") from error
                 require(resumed == verified, "paused installation inputs changed")
                 credentials = supplied or resume_credentials(run)
-                output = report_path(run, args.report)
+                assert output is not None
                 disk = Disk(run, Procedure(blocks, resumed, run.path / "manifests" / "argv.jsonl"),
                             S3(run) if run.store else None)
                 with (disk.manifests / "transcript").open("a") as log, redirect_stdout(Transcript(sys.stdout, log)):
@@ -534,7 +572,8 @@ def main() -> int:
                 print("s3 A run: interrupted multipart upload listed then aborted", flush=True)
         first_pass(disk, tip, credentials, obsolete, sources)
 
-    return execute(work, run_id=args.resume, resume_ready=ready if args.resume else None)
+    return execute(work, run_id=args.resume, resume_check=check_resume if args.resume else None,
+                   resume_ready=ready if args.resume else None)
 
 
 if __name__ == "__main__":
