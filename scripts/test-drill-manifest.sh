@@ -196,10 +196,19 @@ def check(byte_names):
     for name in (() if root else (b"one", b"dir")):
         path = src + b"/" + name
         mode = os.lstat(path).st_mode
+        # Every name of the file is unreadable once its mode is 0 (one is
+        # also dir/alias); which the walk meets first is the directory's
+        # listing order, so the error may name any of them.
+        found = os.lstat(path)
+        names = [src + b"/" + n for n in (b"one", b"dir/alias", b"dir")
+                 if os.path.lexists(src + b"/" + n)
+                 and (os.lstat(src + b"/" + n).st_dev, os.lstat(src + b"/" + n).st_ino)
+                 == (found.st_dev, found.st_ino)]
         os.chmod(path, 0)
         try:
             result = invoke(f"read failure {name!r}", checker, "write", src, status=2)
-            assert not result.stdout and repr(path).encode()[2:-1] in result.stderr, result
+            assert not result.stdout and any(
+                repr(n).encode()[2:-1] in result.stderr for n in names), result
         finally:
             os.chmod(path, mode)
     os.symlink(src, "alias")
