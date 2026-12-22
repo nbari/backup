@@ -16,9 +16,9 @@ use tokio::{io::Interest, io::unix::AsyncFd, time::timeout};
 
 const PROMPT: Duration = Duration::from_secs(30);
 const LIMIT: Duration = Duration::from_secs(120);
-/// Terminal output accepted before the prompt, as before the reads grew.
+/// Most terminal output accepted up to and including the prompt.
 const BEFORE_PROMPT: usize = 1024;
-/// Terminal output kept for a diagnostic after the prompt.
+/// The final drain starts no read once the output read so far reaches this.
 const KEPT: usize = 1 << 20;
 
 fn terminal() -> io::Result<(File, File)> {
