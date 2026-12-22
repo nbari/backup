@@ -208,12 +208,15 @@ async fn session(
     Ok(())
 }
 
-// dd is a descendant using the shell's controlling terminal, not stdout.
+// A subshell, a descendant, writes 64 KiB to the shell's controlling
+// terminal, not stdout. Shell builtins only, so the test does not depend on
+// dd: a CI runner exited 1 after the prompt, which a failing dd reproduces.
 fn noisy_child(then: &str) -> Command {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-ec").arg(format!(
         "printf 'answer: ' >/dev/tty; read -r answer; test \"$answer\" = ready; \
-         dd if=/dev/zero of=/dev/tty bs=1024 count=64 2>/dev/null; \
+         k=z; for _ in 1 2 3 4 5 6 7 8 9 10; do k=$k$k; done; \
+         (n=0; while [ $n -lt 64 ]; do printf %s \"$k\"; n=$((n + 1)); done) >/dev/tty; \
          printf terminal-finished >/dev/tty; printf stderr-finished >&2; {then}"
     ));
     cmd
