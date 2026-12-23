@@ -1905,6 +1905,30 @@ backup is handed off again or pruned:
 /usr/local/bin/backup -c "{CONFIG}" verify "{NAME}"
 ```
 
+#### Rehearse recovery at a shared S3 bucket
+
+The recovery drill is not a backup command. Start an AWS or R2 drill only
+after the bucket owner approves the exact scope and traffic limits. Give
+`scripts/drill-recovery.sh` `--destination aws` or `--destination r2` and
+`--remote-profile FILE`, in addition to the trusted archive inputs. Keep
+the approval outside the checkout, as a private `0600` JSON file. The
+[drill design](docs/design/design-62.md#remote-drill-correction-december-23-2026)
+lists its fields and what the ceilings measure.
+
+Use a dedicated, scoped key. Enter it at the private terminal or through
+`--credentials-in-fd`; don't put it in the approval. Keep the new recovery
+phrases and reference from `--credentials-out-fd` in a separate private
+channel. On resume repeat the approval and supply the phrases, reference
+and key again. If cleanup is pending, retry `--teardown RUN_ID` with the
+same key and private state base. A refused read-only resume keeps the
+pause: the objects stay and cost storage until you resume or run
+`--teardown RUN_ID`. The plan states the owner's current-object lifecycle
+limit; check the latest safe resume time printed at the pause. After that
+time or approval expiry, only teardown is available. If teardown has
+used up its allowance, pass `--remote-profile FILE` to teardown with a
+new approval differing only in ceilings and expiry. Don't remove the
+ownership record before absence is proved.
+
 ### Runs, interruption and locking
 
 A version is marked **complete** only when its metadata is committed (after the

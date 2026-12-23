@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +16,7 @@ import re
 import secrets
 import select
 import shutil
+import stat
 import sys
 import termios
 import time
@@ -26,9 +29,11 @@ from drill_disk_proof import (
     CREDIT, DAY_NS, RETENTION, Tip, heads, inventory, packs,
     prune_report, retained_heads,
 )
-from drill_disk_session import BACKUP, NAME, SOURCE, Answer, DrillFailure, Procedure, require
+from drill_disk_session import BACKUP, NAME, SOURCE, Answer, DrillFailure, Procedure, diagnostic, require
 from drill_disk_steps import Disk
 from drill_procedure import ProcedureError, parse
+from drill_remote import Remote
+from drill_remote_profile import MAX_REMOTE_MIB, Profile, load_profile
 from drill_runtime import GUEST_SCRIPTS, SCRIPTS, Run, execute
 from drill_scale import MAX_MIB, Scale
 from drill_s3 import S3
@@ -46,33 +51,69 @@ class Credentials:
     s3: bytes = field(default=b"", repr=False)
 
 
-def resume_credentials(run: Run, *, s3: bool = False) -> Credentials:
+def private_answers(prompts: tuple[bytes, ...], *, run: Run | None = None,
+                    pipe: int | None = None) -> list[bytes]:
+    if pipe is not None:
+        require(private_pipe(pipe), "credentials input must be a private pipe")
+        with os.fdopen(os.dup(pipe), "rb", buffering=0) as stream:
+            answers = []
+            for _ in prompts:
+                line = bytearray()
+                end = time.monotonic() + 90
+                while not line.endswith(b"\n"):
+                    if run is not None:
+                        run.check_active()
+                    require(len(line) < 4096 and time.monotonic() < end, "private credential pipe timed out")
+                    if select.select([pipe], [], [], 0.1)[0]:
+                        char = stream.read(1)
+                        require(bool(char), "private credential input ended before an answer")
+                        line.extend(char)
+                answers.append(bytes(line[:-1]))
+            return answers
+    terminal_required = ("resume needs a private terminal"
+                         if run is not None and not run.remote_record else "credential input needs a private terminal")
     try:
         tty = open("/dev/tty", "r+b", buffering=0)
     except OSError:
-        raise DrillFailure("resume needs a private terminal") from None
+        raise DrillFailure(terminal_required) from None
     with tty:
         fd = tty.fileno()
-        require(tty.isatty(), "resume needs a private terminal")
+        require(tty.isatty(), terminal_required)
         original = termios.tcgetattr(fd)
         hidden = original.copy()
         hidden[3] = (hidden[3] | termios.ICANON) & ~(termios.ECHO | termios.ECHONL)
         termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
         try:
             answers = []
-            prompts = (b"Founder phrase: ", b"Recipient phrase: ", b"Backup reference: ")
-            if s3:
-                prompts += (b"S3 access key: ", b"S3 secret key: ")
             for prompt in prompts:
                 tty.write(prompt)
+                end = time.monotonic() + 90
                 while not select.select([fd], [], [], 0.1)[0]:
-                    run.check_active()
+                    require(time.monotonic() < end, "private credential input timed out")
+                    if run is not None:
+                        run.check_active()
                 answer = tty.read(4096)
                 tty.write(b"\n")
                 require(answer.endswith(b"\n"), "resume credential input ended before an answer")
                 answers.append(answer.rstrip(b"\r\n"))
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, original)
+    return answers
+
+
+KEY_PROMPTS = (b"S3 access key: ", b"S3 secret key: ")
+
+
+def private_pipe(fd: int) -> bool:
+    if fd <= 2:
+        return False
+    info = os.fstat(fd)
+    return stat.S_ISFIFO(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+def resume_credentials(run: Run, *, s3: bool = False, pipe: int | None = None) -> Credentials:
+    prompts = (b"Founder phrase: ", b"Recipient phrase: ", b"Backup reference: ")
+    answers = private_answers(prompts + (KEY_PROMPTS if s3 else ()), run=run, pipe=pipe)
     require(all(re.fullmatch(rb"[a-z]+(?: [a-z]+)*", phrase) for phrase in answers[:2]),
             "invalid resume phrase")
     require(re.fullmatch(rb"backup-ref-[a-f0-9]{104}", answers[2]) is not None,
@@ -89,7 +130,6 @@ def one(pattern: bytes, output: bytes) -> bytes:
 
 def credential_pipe(fd: int, credentials: Credentials) -> None:
     # Optional caller-owned private channel, never stdout/stderr or a mount.
-    import stat
     require(fd > 2 and stat.S_ISFIFO(os.fstat(fd).st_mode), "credentials output must be a private pipe")
     with os.fdopen(os.dup(fd), "wb") as stream:
         stream.write(b"\n".join((credentials.founder, credentials.recipient,
@@ -212,11 +252,15 @@ def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, sources: 
              and "/catalog-manifests/" in name and name not in pinned_manifests
              and 0 <= time.time_ns() - int(after[name][1]) <= DAY_NS}
     require(obsolete in young, "oldest manifest is not a young unpinned witness")
+    remote_pause = {}
+    if disk.run.remote is not None:
+        started = read_evidence(disk.run, "procedure")["started_at_ns"]
+        remote_pause["safe_resume_until_ns"] = disk.run.remote.approval.safe_resume_until(started)
     save_evidence(disk.run.path / "manifests" / "pause.json", dict(
         before=before, after=after, witness=young, tip=asdict(tip),
         binding=store_binding(disk.store) if disk.store else binding(disk.path),
         archive=asdict(disk.procedure.archive), sources=sources, payload_mib=disk.run.scale.mib,
-        paused_at_ns=time.time_ns(), simulated_ages=False,
+        paused_at_ns=time.time_ns(), simulated_ages=False, **remote_pause,
     ))
     disk.run.keep_pause = True
     print(f"{disk.kind} B prune seconds={result.seconds:.4f} expired=1,2,3 heads_removed={summary['heads']} "
@@ -227,6 +271,9 @@ def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, sources: 
     for label, objects in (("before-prune", before), ("after-prune", after)):
         print(f"{disk.kind} inventory {label} objects={len(objects)} "
               f"stored_bytes={sum(row[0] for row in objects.values())}", flush=True)
+    if remote_pause:
+        assert disk.run.remote is not None
+        show_safe_resume(remote_pause["safe_resume_until_ns"], disk.run.remote.approval.expires_at)
     disk.run.pause()
 
 
@@ -237,12 +284,19 @@ def binding(root: Path) -> list[list[int]]:
     return [[info.st_dev, info.st_ino] for info in (root.lstat(), namespace.lstat())]
 
 
-def store_binding(store: S3) -> dict:
+def store_binding(store: S3 | Remote) -> dict | str:
+    if isinstance(store, Remote):
+        return store.binding()
     return {key: store.record[key] for key in ("data", "token")}
 
 
 def resume_inventory(run: Run, expected: dict, original_binding) -> None:
-    if run.store:
+    if run.remote is not None:
+        with run.remote.client() as client:
+            client.profile()
+        require(run.remote.binding() == original_binding and run.remote.inventory(expected=expected) == expected,
+                "paused remote binding or inventory changed")
+    elif run.store:
         store = S3(run)
         with store.client() as client:
             require(client.buckets() == {store.bucket}, "paused S3 bucket set changed")
@@ -270,6 +324,12 @@ def read_evidence(run: Run, name: str) -> dict:
 def old_enough(witnesses: dict[str, int], now: int | None = None) -> bool:
     now = time.time_ns() if now is None else now
     return bool(witnesses) and all(now - stamp > DAY_NS for stamp in witnesses.values())
+
+
+def show_safe_resume(until: int | None, approval_expiry: str) -> None:
+    safe = ("no lifecycle cutoff" if until is None else
+            dt.datetime.fromtimestamp(until // 10**9, dt.timezone.utc).isoformat())
+    diagnostic(f"remote latest safe resume time: {safe}; approval expires at {approval_expiry}")
 
 
 def authenticate(disk: Disk, keys: Credentials, tip: Tip) -> None:
@@ -342,10 +402,17 @@ def finish(disk: Disk, keys: Credentials, evidence: dict) -> None:
     require(disk.inventory() == read_evidence(run, "c")["after"], "D changed the store")
 
 
-def multipart_control(store: S3, tip: Tip, objects: dict) -> None:
+def multipart_control(store: S3 | Remote, tip: Tip, objects: dict) -> None:
     root = heads(objects)[tip.generation].rsplit("/heads/", 1)[0]
-    with store.client() as client:
-        key = root + "/.tmp/probe-" + secrets.token_hex(16)
+    if isinstance(store, Remote):
+        scope = store.roots[-1]
+        prefix = scope + root + ("/" if store.kind == "r2" else "/.tmp/")
+        connection = store.client(scope)
+    else:
+        prefix = root + "/.tmp/"
+        connection = store.client()
+    with connection as client:
+        key = prefix + "probe-" + secrets.token_hex(16)
         status, body = client.request("POST", key=key, query={"uploads": ""})
         require(status == 200, "could not start the interrupted multipart probe")
         upload = xml(body, "InitiateMultipartUploadResult").findtext("UploadId")
@@ -414,6 +481,10 @@ def completion_report(disk: Disk, path: Path, evidence: dict) -> None:
     sweep_record = read_evidence(disk.run, "sweep")
     c = read_evidence(disk.run, "c")
     manifests = disk.manifests
+    remote = disk.run.remote
+    remote_evidence = (dict(approval_sha256=remote.approval.digest, scope_sha256=remote.binding(),
+                            counters_before_teardown=dict(remote.budget.counters),
+                            safe_resume_until_ns=evidence["safe_resume_until_ns"]) if remote else {})
     save_evidence(path, dict(
         destination=disk.kind, payload_mib=disk.run.scale.mib, paused_at_ns=evidence["paused_at_ns"],
         finished_at_ns=time.time_ns(),
@@ -428,24 +499,60 @@ def completion_report(disk: Disk, path: Path, evidence: dict) -> None:
         sweep_seconds=sweep_record["seconds"], catalog_swept=sweep_record["catalog_swept"],
         transcript=(manifests / "transcript").read_text(),
         commands=[json.loads(line) for line in (manifests / "argv.jsonl").read_text().splitlines()],
+        **remote_evidence,
     ))
 
 
-def main() -> int:
+def main(*, versioned_rehearsal: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--destination", choices=("disk", "s3"), default="disk")
+    parser.add_argument("--destination", choices=("disk", "s3", "aws", "r2"))
+    parser.add_argument("--remote-profile", type=Path, metavar="FILE")
     parser.add_argument("--resume", metavar="RUN_ID")
     parser.add_argument("--teardown", metavar="RUN_ID")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--checksums", type=Path)
     parser.add_argument("--trusted-digest")
-    parser.add_argument("--payload-mib", type=int, help=f"random payload in MiB (default 1, maximum {MAX_MIB})")
+    parser.add_argument("--payload-mib", type=int,
+                        help=f"random payload in MiB (default 1, maximum {MAX_MIB}; remote {MAX_REMOTE_MIB})")
     parser.add_argument("--report", type=Path, help="new completion report outside drill state (resume)")
     parser.add_argument("--credentials-out-fd", type=int,
                         help="private pipe: phrases, reference, recipient string, then S3 access and secret if used")
+    parser.add_argument("--credentials-in-fd", type=int, help="private remote credential input pipe")
     args = parser.parse_args()
+    def input_keys(run: Run | None = None) -> bytes:
+        return b"\n".join(private_answers(KEY_PROMPTS, run=run, pipe=args.credentials_in_fd)) + b"\n"
+
     if args.teardown:
-        return execute(lambda _: 0, run_id=args.teardown, teardown=True)
+        if args.destination or args.payload_mib is not None or args.resume:
+            parser.error("teardown uses the recorded destination and payload")
+
+        def check_teardown(run: Run) -> None:
+            if args.remote_profile is not None:
+                require(run.remote_record, "replacement approval is only for remote teardown")
+                replacement = load_profile(args.remote_profile, SCRIPTS.parent)
+                recorded = Profile.parse(json.dumps(run.store["remote"]).encode())
+                replacement.admit_teardown(recorded)
+                run.teardown_approval = replacement
+
+        return execute(lambda _: 0, run_id=args.teardown, teardown=True, remote_keys=input_keys,
+                       resume_check=check_teardown)
+    remote_requested = args.destination in {"aws", "r2"}
+    if versioned_rehearsal and (remote_requested or args.destination != "s3"):
+        parser.error("versioned rehearsal requires the private local S3 service")
+    if remote_requested != (args.remote_profile is not None):
+        parser.error("remote destination and --remote-profile must be supplied together")
+    if args.credentials_in_fd is not None and not remote_requested:
+        parser.error("--credentials-in-fd is for remote runs")
+    if remote_requested and not args.resume:
+        if args.credentials_out_fd is None or args.credentials_out_fd <= 2:
+            parser.error("remote start needs --credentials-out-fd for the new recovery phrases")
+        try:
+            if not private_pipe(args.credentials_out_fd):
+                parser.error("credentials output must be a private pipe")
+            if fcntl.fcntl(args.credentials_out_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                parser.error("credentials output needs the write end of a private pipe")
+        except OSError:
+            parser.error("credentials output must be an inherited private pipe")
     if not args.resume and (args.archive is None or args.checksums is None or args.trusted_digest is None):
         parser.error("start requires --archive, --checksums and --trusted-digest")
     try:
@@ -454,17 +561,39 @@ def main() -> int:
         parser.error(str(error))
     supplied = None
     output = None
+    profile = None
+    if remote_requested:
+        try:
+            profile = load_profile(args.remote_profile, SCRIPTS.parent)
+            if not args.resume:
+                profile.admit(args.destination, (requested or Scale()).mib)
+        except DrillFailure as error:
+            diagnostic(f"drill: {error}", error=True)
+            return 1
 
     def check_resume(run: Run) -> None:
         nonlocal output
         output = report_path(run, args.report)
-        require(bool(read_evidence(run, "pause")), "no durable pause checkpoint; use --teardown")
+        evidence = read_evidence(run, "pause")
+        require(bool(evidence), "no durable pause checkpoint; use --teardown")
+        require(run.remote_record == remote_requested, "resume must repeat the approved remote selection")
+        if run.remote_record:
+            assert profile is not None
+            require(requested in (None, run.scale), "remote requested size differs from the pause")
+            recorded = Profile.parse(json.dumps(run.store["remote"]).encode())
+            until = evidence["safe_resume_until_ns"]
+            show_safe_resume(until, profile.expires_at)
+            require(until is None or time.time_ns() < until,
+                    "remote lifecycle safe resume time passed; the pause is kept and --teardown still works")
+            profile.admit_resume(recorded, args.destination, run.scale.mib)
 
     def ready(run: Run) -> bool:
         nonlocal supplied
         evidence = read_evidence(run, "pause")
         source_digests(evidence["sources"])
-        for name in (*GUEST_SCRIPTS, *DATA_SCRIPTS, *(("drill_s3_wire.py",) if run.store else ())):
+        store_files = ("drill_remote_guest.py", "drill_s3_wire.py") if run.remote_record else (
+            ("drill_s3_wire.py",) if run.store else ())
+        for name in (*GUEST_SCRIPTS, *DATA_SCRIPTS, *store_files):
             path = run.path / "inputs" / name
             require(not path.is_symlink() and path.is_file()
                     and hashlib.sha256(path.read_bytes()).hexdigest() == evidence["sources"][name],
@@ -473,7 +602,13 @@ def main() -> int:
                 "payload size changed since pause")
         require(shutil.disk_usage(run.path).free >= run.scale.free_bytes(resume=True),
                 "insufficient space to finish the rehearsal")
-        if run.store:
+        if run.remote_record:
+            if not old_enough(evidence["witness"]):
+                return False
+            supplied = resume_credentials(run, s3=True, pipe=args.credentials_in_fd)
+            run.remote = Remote(run, supplied.s3)
+            run.remote.activate()
+        elif run.store:
             store = S3(run)
             require(store_binding(store) == evidence["binding"], "paused S3 binding or inventory changed")
             if store.stopped():
@@ -500,7 +635,7 @@ def main() -> int:
                 credentials = supplied or resume_credentials(run)
                 assert output is not None
                 disk = Disk(run, Procedure(blocks, resumed, run.path / "manifests" / "argv.jsonl"),
-                            S3(run) if run.store else None)
+                            run.remote or (S3(run) if run.store else None))
                 with (disk.manifests / "transcript").open("a") as log, redirect_stdout(Transcript(sys.stdout, log)):
                     finish(disk, credentials, evidence)
                     log.flush()
@@ -512,7 +647,7 @@ def main() -> int:
                 require(shutil.disk_usage(run.path).free >= run.scale.free_bytes(),
                         "insufficient space for the whole rehearsal")
                 run.prepare()
-                for name in (("manifests",) if args.destination == "s3" else ("disk", "manifests")):
+                for name in (("manifests",) if args.destination in {"s3", "aws", "r2"} else ("disk", "manifests")):
                     run.directory(name)
                 with (run.path / "manifests" / "transcript").open("x") as log, redirect_stdout(Transcript(sys.stdout, log)):
                     start(run, archive, blocks, revision)
@@ -536,11 +671,18 @@ def main() -> int:
             shutil.copyfile(SCRIPTS / name, run.path / "inputs" / name)
         shutil.copyfile(args.archive, run.path / "inputs" / archive.name)
         shutil.copyfile(args.checksums, run.path / "inputs" / "SHA256SUMS")
-        store = S3.start(run) if args.destination == "s3" else None
+        if profile is not None:
+            run.remote_keys = input_keys
+            keys = input_keys(run)
+            for name in ("drill_remote_guest.py", "drill_s3_wire.py"):
+                shutil.copyfile(SCRIPTS / name, run.path / "inputs" / name)
+            store = Remote.start(run, profile, keys)
+        else:
+            store = S3.start(run, versioned_rehearsal=versioned_rehearsal) if args.destination == "s3" else None
         disk = Disk(run, Procedure(blocks, archive, run.path / "manifests" / "argv.jsonl"), store)
         credentials, tip, obsolete = create(disk)
         if args.credentials_out_fd is not None:
-            if store:
+            if store and not run.remote_record:
                 credentials = replace(credentials, s3=store.credentials())
             credential_pipe(args.credentials_out_fd, credentials)
         with disk.guest("D", key="creator-tip-recipient") as guest:
@@ -569,7 +711,7 @@ def main() -> int:
                 multipart_control(store, tip, disk.inventory())
             tip = publish(disk, role, tip, folder)
             if role == "A" and store:
-                print("s3 A run: interrupted multipart upload listed then aborted", flush=True)
+                print(f"{disk.kind} A run: interrupted multipart upload listed then aborted", flush=True)
         first_pass(disk, tip, credentials, obsolete, sources)
 
     return execute(work, run_id=args.resume, resume_check=check_resume if args.resume else None,

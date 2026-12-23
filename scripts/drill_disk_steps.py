@@ -20,16 +20,17 @@ from drill_disk_session import (
 from drill_runtime import Run
 
 if TYPE_CHECKING:
+    from drill_remote import Remote
     from drill_s3 import S3
 
 
 class Disk:
-    def __init__(self, run: Run, procedure: Procedure, store: "S3 | None" = None) -> None:
+    def __init__(self, run: Run, procedure: Procedure, store: "S3 | Remote | None" = None) -> None:
         self.run = run
         self.procedure = procedure
         self.store = store
         self.address = store.address if store else DISK
-        self.kind = "s3" if store else "disk"
+        self.kind = run.remote.kind if run.remote else "s3" if store else "disk"
         procedure.address = self.address
         self.path = run.path / "disk"
         self.manifests = run.path / "manifests"
@@ -52,12 +53,18 @@ class Disk:
             if not self.store:
                 mounts[DISK] = ("disk", "rw" if write else "ro")
         task = "disk-fresh" if fresh else "disk-continue"
-        owned = self.run.start(role, task, mounts=mounts, timeout=30, loopback=bool(self.store and connected))
+        remote = self.run.remote if connected else None
+        if remote and write:
+            with remote.client() as client:
+                client.profile()
+        owned = self.run.start(role, task, mounts=mounts, timeout=30,
+                               loopback=bool(self.store and connected and not remote), remote=bool(remote))
         try:
             guest = Session(owned)
             self.procedure.install(guest)
             if self.store and connected:
-                self.procedure.configure_s3(guest, self.store.credentials())
+                origin = (remote.approval.endpoint, remote.approval.region) if remote else None
+                self.procedure.configure_s3(guest, self.store.credentials(), origin=origin)
             yield guest
         finally:
             self.run.stop(role)
@@ -69,7 +76,7 @@ class Disk:
         if not self.store:
             return manifest_named_by(self.path, name)
         with self.store.client() as client:
-            status, head = client.request("GET", key=name)
+            status, head = client.request("GET", key=self.run.remote.object_name(name) if self.run.remote else name)
             require(status == 200, "cannot read S3 head for catalog manifest evidence")
             return manifest_from_head(name, head[:81])
 

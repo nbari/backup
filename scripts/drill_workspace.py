@@ -220,7 +220,8 @@ if __name__ == "__main__":
         # disappears or the engine's child is not in its process group.
         signal.signal(signal.SIGALRM, removal_deadline)
         signal.alarm(int(sys.argv[4]) if len(sys.argv) > 4 else 175)
-        remove_mapped(Path(sys.argv[1]), sys.argv[2].encode(), int(sys.argv[3]),
+        expected = sys.stdin.buffer.read(65537) if sys.argv[2] == "-" else sys.argv[2].encode()
+        remove_mapped(Path(sys.argv[1]), expected, int(sys.argv[3]),
                       set(sys.argv[5:]) if len(sys.argv) > 5 else None)
     except (OSError, OwnershipError, ValueError):
         sys.exit(1)

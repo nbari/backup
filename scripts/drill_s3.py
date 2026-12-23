@@ -13,8 +13,9 @@ import subprocess
 import time
 from contextlib import contextmanager
 
-from drill_disk_session import DrillFailure, Session, require
+from drill_disk_session import DrillFailure, Session, diagnostic, require
 from drill_runtime import OWNER, SCRIPTS, Run
+from drill_remote_wire import check_profile, history, pinned_history
 from drill_s3_client import Client, SECRET, xml
 
 IMAGE = ("ghcr.io/rustfs/rustfs:1.0.0@"
@@ -39,25 +40,31 @@ class S3:
         self.run = run
         record = run.store
         require(isinstance(record, dict)
-                and set(record) == {"id", "data", "token", "bucket_intended", "proved", "key_digest"}
+                and set(record) - {"versioned_rehearsal"} == {
+                    "id", "data", "token", "bucket_intended", "proved", "key_digest",
+                }
+                and record.get("versioned_rehearsal", True) is True
                 and re.fullmatch(r"[a-f0-9]{24}", record["token"]) is not None
                 and re.fullmatch(r"[a-f0-9]{64}", record["key_digest"]) is not None
                 and (record["id"] is None or re.fullmatch(r"[a-f0-9]{64}", record["id"]) is not None)
                 and type(record["bucket_intended"]) is bool and type(record["proved"]) is bool,
                 "invalid S3 ownership record")
         self.record = record
+        self.versioned_rehearsal = "versioned_rehearsal" in record
         self.bucket = "drill-" + record["token"]
         self.prefix = "run-" + record["token"] + "/"
         self.address = f"s3://drill/{self.bucket}/{self.prefix.rstrip('/')}"
 
     @staticmethod
-    def start(run: Run) -> S3:
+    def start(run: Run, *, versioned_rehearsal: bool = False) -> S3:
         shutil.copyfile(SCRIPTS / "drill_s3_wire.py", run.path / "inputs" / "drill_s3_wire.py")
         root = run.directory(DATA)
         info = root.lstat()
         credentials = f"{secrets.token_hex(16)}\n{secrets.token_hex(32)}\n".encode()
         run.store = dict(id=None, data=[info.st_dev, info.st_ino], token=secrets.token_hex(12),
                          bucket_intended=False, proved=False, key_digest=hashlib.sha256(credentials).hexdigest())
+        if versioned_rehearsal:
+            run.store["versioned_rehearsal"] = True
         store = S3(run)
         store.launch(credentials)
         # A lost create reply is covered: the fresh service had no buckets,
@@ -67,10 +74,16 @@ class S3:
             store.record["bucket_intended"] = True
             run.journal()
             require(client.request("PUT")[0] == 200, "could not create the private S3 bucket")
+            if versioned_rehearsal:
+                require(client.request("PUT", query={"versioning": ""},
+                                       body=b"<VersioningConfiguration><Status>Enabled</Status>"
+                                            b"</VersioningConfiguration>")[0] == 200,
+                        "could not enable the private rehearsal bucket's versioning")
             client.profile()
             require(not client.objects() and not client.uploads() and not client.versions(),
                     "new S3 bucket was not empty")
-        print("s3 profile: private RustFS; literal loopback; never versioned; Object Lock off", flush=True)
+        mode = "versioned AWS-shaped rehearsal" if versioned_rehearsal else "never versioned"
+        print(f"s3 profile: private RustFS; literal loopback; {mode}; Object Lock off", flush=True)
         return store
 
     def data_root(self):
@@ -194,14 +207,27 @@ class S3:
         self.service()
         role = self.run.start("store", "s3-client", loopback=True, timeout=30)
         try:
-            yield Client(Session(role), credentials, self.bucket, self.prefix)
+            client = VersionedRehearsalClient if self.versioned_rehearsal else Client
+            yield client(Session(role), credentials, self.bucket, self.prefix)
         finally:
             self.run.stop("store")
 
     def inventory(self) -> dict[str, list[int | str]]:
         with self.client() as client:
             objects = client.objects()
-            require(not client.uploads() and set(objects) == client.versions(), "S3 inventory disagrees with history")
+            require(not client.uploads(), "S3 inventory disagrees with history")
+            if self.versioned_rehearsal:
+                proof, _ = pinned_history([
+                    type(row)(row.name.removeprefix(self.prefix), row.version_id, row.marker, row.latest)
+                    for row in history(client)
+                ], {name.removeprefix(self.prefix): row for name, row in objects.items()}, {})
+                for name, digest in proof.items():
+                    if self.prefix + name in objects:
+                        objects[self.prefix + name][2] = digest
+                    else:
+                        objects[self.prefix + "history/" + name] = [0, 0, digest]
+            else:
+                require(set(objects) == client.versions(), "S3 inventory disagrees with history")
             return objects
 
     def cleanup(self) -> None:
@@ -215,23 +241,32 @@ class S3:
                 self.data_root()
             self.record["proved"] = True
             run.journal()
-            print("s3 cleanup: service and clients offline; proving absence by removal of owned data", flush=True)
+            diagnostic("s3 cleanup: service and clients offline; proving absence by removal of owned data")
             return
         self.data_root()
         if not self.record["bucket_intended"]:
             return
+        markers = 0
         with self.client() as cleanup:
             buckets = cleanup.buckets()
             require(buckets <= {self.bucket}, "unexpected bucket at the owned S3 service")
             if self.bucket in buckets:
                 cleanup.profile()
                 objects = cleanup.objects()
-                require(set(objects) == cleanup.versions(), "S3 cleanup inventory disagrees with history")
+                if not self.versioned_rehearsal:
+                    require(set(objects) == cleanup.versions(), "S3 cleanup inventory disagrees with history")
                 for name, upload in sorted(cleanup.uploads()):
                     require(cleanup.request("DELETE", key=name, query={"uploadId": upload})[0] == 204,
                             "S3 multipart abort was not confirmed")
-                for name in sorted(objects):
-                    require(cleanup.request("DELETE", key=name)[0] == 204, "S3 deletion was not acknowledged")
+                if self.versioned_rehearsal:
+                    for entry in history(cleanup):
+                        require(cleanup.request("DELETE", key=entry.name,
+                                                query={"versionId": entry.version_id})[0] == 204,
+                                "qualified rehearsal deletion was not acknowledged")
+                        markers += int(entry.marker)
+                else:
+                    for name in sorted(objects):
+                        require(cleanup.request("DELETE", key=name)[0] == 204, "S3 deletion was not acknowledged")
         # Close and reap the deleting client before opening a fresh one.
         with self.client() as witness:
             buckets = witness.buckets()
@@ -243,5 +278,18 @@ class S3:
                 require(witness.request("DELETE")[0] == 204, "owned S3 bucket was not removed")
         with self.client() as witness:
             require(not witness.buckets(), "fresh S3 listing does not prove bucket absence")
+        if self.versioned_rehearsal:
+            diagnostic(f"versioned rehearsal cleanup: delete_markers={markers}; fresh listings empty")
         self.record["proved"] = True
         self.run.journal()
+
+
+class VersionedRehearsalClient(Client):
+    """Only the isolated RustFS fixture can choose the lock-off proof."""
+
+    def profile(self) -> None:
+        check_profile("rehearsal", self.request("GET", query={"versioning": ""}),
+                      self.request("GET", query={"object-lock": ""}))
+
+    def versions(self):
+        return history(self)

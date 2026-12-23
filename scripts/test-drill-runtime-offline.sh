@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
-exec python3 -IB - "$@" <<'PY'
+python3 -IB - "$@" <<'PY'
 import os
 import secrets
 import subprocess
@@ -185,3 +185,7 @@ with tempfile.TemporaryDirectory(prefix=".backup-drill-offline-", dir=Path.home(
     if sys.platform != "linux":
         print("skip: Linux namespace, mapped removal and container runtime cases (separate suite)")
 PY
+if [[ $# == 0 ]]; then
+    python3 -EsB ./drill_remote_test.py
+    python3 -EsB ./drill_remote_execute_test.py
+fi

@@ -505,3 +505,93 @@ These entry points do not resume a backup or prune.
   stamps; it reports simulated ages and exercises the real sweep and C/D.
   S3 integration separately exercises retained-tip C/D and finish
   checks, without asserting an aged S3 sweep or natural passage of time.
+
+## Remote drill correction (December 23, 2026)
+
+Remote admission requires a private, singly linked, owner-only regular JSON
+file outside the checkout. Keep it in a trusted private directory. The
+synced attempt ledger in `~/.backup-drill-approvals` is keyed by approval
+contents and survives either a new state base or a renamed profile. Use
+the same trusted home for every attempt; do not remove the ledger. The exact
+fields are `kind` (`aws` or `r2`), `endpoint`, `region`, `bucket`,
+`prefix_base` (possibly empty), `payload_mib`, `attempts`, `retention`
+(`none`), `current_object_expiry_days` (the owner's minimum whole days to
+expiration of any current object in the scope, 3–36,500, or `none`),
+`max_own_requests`, `max_guest_and_own_connections`, `max_upload_bytes`,
+`max_download_bytes`, `max_stored_bytes` and `expires_at` (UTC
+`YYYY-MM-DDTHH:MM:SSZ`). Use the
+regional AWS S3 HTTPS origin or the direct R2 HTTPS account origin, with
+`auto` for R2's region. Keep at least the overnight pause and working time
+inside the expiry. An expired approval refuses resume without deleting
+anything and can still be used for cleanup of its recorded run. A new
+teardown approval may change only ceilings and expiry; it doesn't reset
+the counters. The default is 1 MiB; the remote maximum is 16 MiB to
+bound the first paid rehearsal, not to size a production backup.
+
+The owner supplies a shared bucket and grants for only the approved scope.
+The launcher creates no bucket and changes no provider settings. AWS
+requires Enabled versioning, absent or disabled MFA Delete, and Object
+Lock enabled with no default. Ordinary admission probe deletes by the
+binary leave one marker over one version at each exact `.tmp/probe-` name;
+the pause binds that history as well as current objects. Only loss of
+entries at those exact pinned names is allowed on resume. Added or
+changed entries and any lost backup data refuse. The scoped grants
+cannot verify lifecycle settings. The owner supplies that limit, printed
+in the plan, and a conservative cutoff measured from before the first
+write is printed at pause and resume. After it, only teardown is available.
+R2 uses the
+binary's checked capability denials, the owner's unlocked-scope
+attestation and a disposable create/delete probe under each owned root.
+The R2 sibling is the run prefix with `.tmp/` appended in place of its
+final slash. For both providers, other users must leave the owned roots
+and bucket settings alone through independently verified cleanup.
+
+Guests keep `--network=none`. The approved hostname resolves to guest
+loopback through a private temporary hosts file, not a container argument;
+a listener forwards TCP through a private mounted Unix socket.
+The launcher connects only to the approved host on port 443, with no
+proxy or alternate origin, and TLS still terminates at the provider.
+The launcher rejects `SSL_CERT_FILE` and `SSL_CERT_DIR`, checks its trust
+store and builds a certificate- and name-verifying context before
+charging an attempt. At 1 MiB, plan for
+about 2,500 total HTTP requests at AWS and 1,300 at R2, above the offline
+measurements (about 1,805 and 862). The encrypted relay cannot count or
+enforce guest HTTP requests. It counts guest and own connection attempts
+and admitted TLS bytes in each direction, and the independent store client counts each of
+its requests. Bytes are reserved and synced before forwarding, so the
+counters can include a failed send; they aren't the provider's bill or
+TCP retransmit counts. The cumulative upload allowance also bounds new
+stored bytes conservatively, including versions and parts. A separate
+reserve is withheld from work for cleanup; if a provider refusal, excess
+work, or exhausted reserve prevents proof, the state stays pending.
+Teardown continues after a provider refusal and reports the count, but
+stops on an incomplete request, exhausted allowance, or an interrupt that
+arrives during teardown. The interrupt that ended the work does not stop it.
+For exhausted allowance, retry with `--teardown RUN_ID --remote-profile FILE`.
+A counter write or sync failure stops remote traffic without counting as
+a ceiling hit. A failed read-only resume stops guests, closes the relay
+and keeps the pause and accumulated counters; objects still cost storage.
+If a full disk prevents rewriting the pause, the durable checkpoint
+still permits the same resume once space is available.
+Automatic teardown is for failures before a durable pause, work ceiling
+hits, failures with the resume write fence set, and successful completion.
+Remote guest commands have a bounded longer deadline based on the request
+estimate, without changing local limits.
+
+Private input is the terminal or an inherited pipe. The resume pipe holds
+the founder phrase, recipient phrase, reference, access key and secret key,
+one per line. Start and teardown take just the two key lines. The remote
+start output pipe gives the two new phrases, reference and recipient string,
+not the supplied keys. The application catalog inside the private guest
+state holds its configured target, as on a real backup. Evidence uses
+neutral labels, relative object names and digests instead of approval and
+credential values; the report's counters are before teardown, which
+prints the final counters when proved.
+
+The opt-in AWS-shaped RustFS test is versioned with **Object Lock off**.
+The pinned service with Object Lock on returned an empty `Retention`
+element with HTTP 200 for no retention; the unchanged binary refuses that
+answer. Only the private local test uses the lock-off exception. The real
+AWS gate still requires lock on with no default, checked offline by the
+fake wire. R2 capability answers are likewise tested with a stub, not a
+real account.

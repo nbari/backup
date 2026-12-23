@@ -151,7 +151,7 @@ def preflight(role: str, mode: str, task: str = "preflight",
         elif path in DEVICES:
             if kind != "devtmpfs" or not stat.S_ISCHR(os.lstat(path).st_mode):
                 raise PreflightError
-        elif path in PRIVATE_METADATA:
+        elif path in PRIVATE_METADATA or (mode == "remote" and path == "/etc/hosts"):
             if kind != "tmpfs" or "ro" not in options:
                 raise PreflightError
         else:
@@ -173,7 +173,7 @@ def preflight(role: str, mode: str, task: str = "preflight",
     if any(line.split()[0] != "lo" for line in
            Path("/proc/net/route").read_text().splitlines()[1:]):
         raise PreflightError
-    if mode not in {"disk", "loopback"}:
+    if mode not in {"disk", "loopback", "remote"}:
         raise PreflightError
     if role in ROLE_OUTPUT and bindings.get("/drill-output") != "ro" and empty("/drill-output"):
         ownership_probe("/drill-output")
@@ -196,16 +196,30 @@ def terminal_test(task: str, stub: str, *, input_fd: int = 0) -> int:
 
 
 def main() -> int:
-    role, mode, task, bindings, mib = sys.argv[1:]
+    role, mode, task, bindings, mib, *remote_seconds = sys.argv[1:]
+    listener = None
     try:
         scale = Scale(int(mib))
+        seconds = scale.seconds
+        if mode == "remote":
+            if len(remote_seconds) != 1 or not 120 < (seconds := int(remote_seconds[0])) <= 600:
+                raise PreflightError
+        elif remote_seconds:
+            raise PreflightError
         preflight(role, mode, task, json.loads(bindings), scale)
+        if mode == "remote":
+            from drill_remote_guest import listen
+            listener = listen()
     except (OSError, ValueError, PreflightError):
         return 33
     print("preflight-ok", flush=True)
     if task in {"disk-fresh", "disk-continue", "disk-check"}:
         from drill_disk_guest import serve
-        return serve(task == "disk-check", seconds=scale.seconds)
+        try:
+            return serve(task == "disk-check", seconds=seconds)
+        finally:
+            if listener is not None:
+                listener.close()
     if task == "s3-client" and role == "store" and mode == "loopback":
         from drill_disk_guest import serve
         return serve(False, store=True)

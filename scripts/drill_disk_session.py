@@ -11,6 +11,7 @@ import json
 import os
 import re
 import select
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,14 @@ class DrillFailure(Exception):
 def require(passed: bool, stage: str) -> None:
     if not passed:
         raise DrillFailure(stage)
+
+
+def diagnostic(message: str, *, error: bool = False) -> None:
+    try:
+        print(message, file=sys.stderr if error else sys.stdout, flush=True)
+    except (OSError, ValueError):
+        # A closed terminal or pipe must not interrupt lifecycle work.
+        return
 
 
 def encode(data: bytes) -> str:
@@ -87,7 +96,7 @@ class Session:
                                   turns=[(encode(a.prompt), encode(a.ending), encode(a.response))
                                          for a in turns])).encode() + b"\n"
         require(len(request) <= LIMIT, "private request exceeds size limit")
-        end = time.monotonic() + self.role.run.scale.seconds + 70
+        end = time.monotonic() + self.role.command_seconds + 70
         pipe = client.stdin.fileno()
         os.set_blocking(pipe, False)
         pending = memoryview(request)
@@ -134,12 +143,13 @@ class Procedure:
         print(f"README {session.role.role} {step} {block.digest} argv {json.dumps(safe)}", flush=True)
         return (*args, *extra)
 
-    def configure_s3(self, session: Session, credentials: bytes) -> None:
+    def configure_s3(self, session: Session, credentials: bytes, *, origin: tuple[str, str] | None = None) -> None:
         from drill_s3_wire import ENDPOINT, REGION
 
         access, secret = credentials.decode("ascii").splitlines()
         block = self.blocks["s3-host"]
-        data = block.s3_config(dict(HOST="drill", ENDPOINT=ENDPOINT, REGION=REGION,
+        endpoint, region = origin or (ENDPOINT, REGION)
+        data = block.s3_config(dict(HOST="drill", ENDPOINT=endpoint, REGION=region,
                                     ACCESS_KEY=access, SECRET_KEY=secret))
         session.command((PYTHON, "-Bc",
                          "import os,sys; fd=os.open(os.environ['S3M_HOME']+'/config.yml',"

@@ -35,20 +35,23 @@ def local_profile(versioning: tuple[int, bytes], lock: tuple[int, bytes]) -> Non
 
 
 class Client:
+    page_xml = staticmethod(xml)
+
     def __init__(self, guest: Session, credentials: bytes, bucket: str, prefix: str) -> None:
         require(SECRET.fullmatch(credentials) is not None, "invalid private store credentials")
         self.access, self.secret = credentials.decode("ascii").splitlines()
         self.guest, self.bucket, self.prefix = guest, bucket, prefix
 
     def request(self, method: str, *, key: str = "", query: dict[str, str] | None = None,
-                service: bool = False, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+                service: bool = False, headers: dict[str, str] | None = None,
+                body: bytes = b"") -> tuple[int, bytes]:
         path = "/" if service else "/" + self.bucket
         if key:
             require(self.owns(key), "object is outside the recorded S3 prefix")
             path += "/" + quote(key, safe="/")
         suffix = "?" + urlencode(sorted(query.items()), quote_via=quote) if query else ""
         request = dict(method=method, path=path + suffix, headers=headers or {},
-                       access=self.access, secret=self.secret)
+                       access=self.access, secret=self.secret, body=body.hex())
         response = self.guest.command((PYTHON, "-IB", "/drill/drill_s3_wire.py"),
                                       data=json.dumps(request).encode())
         body, _, status = response.ok("loopback S3 request").rpartition(b"\n")
@@ -80,9 +83,12 @@ class Client:
         for _ in range(100):
             status, body = self.request("GET", query=query)
             require(status == 200, "S3 scoped listing failed")
-            page = xml(body, kind)
+            page = self.page_xml(body, kind)
             require(page.findtext("Name", page.findtext("Bucket")) == self.bucket
-                    and page.findtext("Prefix") == self.prefix, "S3 listing scope changed")
+                    and [row.text for row in page.findall("Prefix")] == [self.prefix]
+                    and len(page.findall("Name") + page.findall("Bucket")) == 1, "S3 listing scope changed")
+            require(len(page.findall("IsTruncated")) == 1
+                    and all(len(page.findall(tag)) <= 1 for tag, _ in cursors), "ambiguous S3 listing")
             yield page
             truncated = page.findtext("IsTruncated")
             if truncated == "false":

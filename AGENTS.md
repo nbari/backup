@@ -125,6 +125,19 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
   tree (using the same rootless user mapping for subordinate-owned files).
   If anything is ambiguous, leave it in place; do not follow a substituted
   link or remove a different directory, container, or volume.
+- `bash scripts/test-drill-s3.sh --versioned-integration ARCHIVE SHA256SUMS TRUSTED_DIGEST`:
+  the opt-in AWS-shaped handoffs, early-resume refusal and version-qualified
+  cleanup at the drill's private pinned RustFS. It enables bucket versioning
+  with Object Lock off. This exception is test-only; the AWS approval still
+  requires Object Lock enabled with no default. The offline runtime suite
+  exercises both remote profiles with a fake wire and no containers,
+  including resume retry, interrupted deletion, independent absence proof,
+  metering, closed output and TLS settings. Remote profiles state the
+  minimum current-object lifecycle expiry and separate the enforced own
+  request, guest-and-own connection and byte ceilings from unenforced
+  guest HTTP request estimates. The Linux runtime suite also exercises
+  the private relay over a local listener from a `--network=none` guest.
+  None contacts a remote provider.
 - `just bump` / `just release`: prepare and publish a release (see `RELEASING.md`).
   The release notes are the commit subjects since the previous version, so a
   subject has to say what changed for someone who uses the tool. There is no

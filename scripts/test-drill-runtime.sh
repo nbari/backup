@@ -7,7 +7,7 @@ if [[ $(uname -s) != Linux ]]; then
     exit 1
 fi
 cd "$(dirname "$0")"
-exec python3 -IB - "$@" <<'PY'
+python3 -IB - "$@" <<'PY'
 import contextlib
 import io
 import json
@@ -543,3 +543,6 @@ with tempfile.TemporaryDirectory(prefix=".backup-drill-test-", dir=Path.home()) 
         cases[case]()
 print("drill runtime passed")
 PY
+if [[ $# == 0 ]]; then
+    python3 -EsB ./drill_remote_test.py --container
+fi
