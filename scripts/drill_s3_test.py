@@ -155,7 +155,7 @@ def s3_cases(base, run, launch, resume, credentials, transcript, worker, termina
         assert runtime.call(action, *flags, old).returncode == 0
         if action == "stop":
             log = base / "wrong-s3-keys"
-            wrong_access = b"0" * 32 if credentials[4] != b"0" * 32 else b"1" * 32
+            wrong_access = b"0" * 20 if credentials[4] != b"0" * 20 else b"1" * 20
             assert terminal_resume(resume("restart"), (*credentials[:3], wrong_access, credentials[5]), log) == 1, (
                 diagnostic(log))
             assert b"private S3 keys do not match" in log.read_bytes(), diagnostic(log)

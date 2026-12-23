@@ -27,15 +27,15 @@ from drill_disk import Transcript, completion_report, multipart_control, private
 from drill_disk_proof import Tip
 from drill_disk_session import PYTHON, DrillFailure, Procedure, Session
 from drill_disk_steps import Disk
-from drill_procedure import parse
+from drill_procedure import ProcedureError, parse
 from drill_remote import Remote
-from drill_remote_profile import Budget, COUNTERS, Profile, load_profile
+from drill_remote_profile import Budget, COUNTERS, KEYS as ADMITTED, Profile, load_profile
 from drill_remote_relay import Relay, connect_origin
 from drill_remote_wire import RemoteClient, check_profile
 from drill_runtime import SCRIPTS, Role, Run, execute
 
 ACCESS = b"EXAMPLEACCESSID874321"
-SECRET = b"example-secret-distinctive-marker-123456"
+SECRET = b"example-secret+distinctive/marker_123456="
 KEYS = ACCESS + b"\n" + SECRET + b"\n"
 ACCOUNT = "00000000000000000000000000000000"
 BUCKET = "example-approved-bucket"
@@ -165,6 +165,26 @@ def settings():
     print("pass: AWS versioned strict lock proof and R2 checked denials")
 
 
+def private_configuration():
+    block = parse((SCRIPTS.parent / "README.md").read_text())["s3-host"]
+    values = dict(HOST="drill", ENDPOINT=approval("r2").endpoint, REGION="auto", ACCESS_KEY=ACCESS.decode())
+    accepted = ""
+    for char in map(chr, range(256)):
+        secret = char + "a" * 38 + char
+        admitted = ADMITTED.fullmatch(ACCESS + b"\n" + secret.encode() + b"\n") is not None
+        accepted += char if admitted else ""
+        if admitted:
+            assert f'secret_key: "{secret}"\n'.encode() in block.s3_config(values | {"SECRET_KEY": secret})
+        elif char not in ".:":  # these two are for the other values
+            try:
+                block.s3_config(values | {"SECRET_KEY": secret})
+            except ProcedureError as error:
+                assert secret not in str(error), "refusal quoted a secret"
+            else:
+                raise AssertionError(f"unsafe secret character {char!r} configured")
+    assert set("+/=_-") < set(accepted) and len(accepted) == 67, "admitted key alphabet changed"
+
+
 class AlreadyIsolated:
     escaped = False
 
@@ -196,8 +216,7 @@ class Wire:
         self.seen_scopes = set()
         self.before_answer = lambda *_: None
         self.after_delete = lambda *_: None
-        # An upload is listed, as at R2, under another ID than it was given.
-        self.initiate = lambda key: self.uploads.update({key: UPLOAD})
+        self.initiate = None  # a case arms one upload; it is listed, as at R2, under another ID
 
     def answer(self, method, path, request):
         url = urlsplit(path)
@@ -220,8 +239,9 @@ class Wire:
             self.objects[key] = True
             return 200, b""
         if key and method == "POST":
-            assert "uploads" in q and self.objects.get(key) is None, "unexpected remote POST"
-            self.initiate(key)
+            initiate, self.initiate = self.initiate, None
+            assert "uploads" in q and initiate is not None, "unexpected remote POST"
+            initiate(key)
             identity = "" if self.fail == "no upload id" else INITIATED
             return 200, (f"<InitiateMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{escape(key)}</Key>"
                          f"<UploadId>{escape(identity)}</UploadId></InitiateMultipartUploadResult>").encode()
@@ -471,6 +491,7 @@ def interrupted_upload():
                         key, = wire.uploads
                         folder = store.roots[-1] + NAMESPACE + ("/.tmp/" if kind == "aws" else "/")
                         assert key.startswith(folder + "probe-"), "probe outside what a run sweeps"
+                        refuses("upload that a run left", store.inventory, detail="unexpected remote temporary work")
                         assert not run.finish(None) and not wire.uploads, "cleanup missed the listed upload ID"
                     else:
                         refuses(case, control, detail="no upload ID" if case == "no upload id" else "not listed")
@@ -667,6 +688,7 @@ if __name__ == "__main__":
             sys.exit(0)
         root = Path(tmp)
         cases = {"profile": lambda: profiles(root), "settings": settings,
+                 "private configuration": private_configuration,
                  "budget": lambda: budget_and_relay(root), "budget restart": budget_restart,
                  "audit": audit_identifiers,
                  "ownership": ownership, "interrupted upload": interrupted_upload,

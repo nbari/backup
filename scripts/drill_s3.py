@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from drill_disk_session import DrillFailure, Session, diagnostic, require
 from drill_runtime import OWNER, SCRIPTS, Run
 from drill_remote_wire import check_profile, history, pinned_history
-from drill_s3_client import Client, SECRET, xml
+from drill_s3_client import Client, SECRET, new_credentials, xml
 
 IMAGE = ("ghcr.io/rustfs/rustfs:1.0.0@"
          "sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff")
@@ -60,7 +60,7 @@ class S3:
         shutil.copyfile(SCRIPTS / "drill_s3_wire.py", run.path / "inputs" / "drill_s3_wire.py")
         root = run.directory(DATA)
         info = root.lstat()
-        credentials = f"{secrets.token_hex(16)}\n{secrets.token_hex(32)}\n".encode()
+        credentials = new_credentials()
         run.store = dict(id=None, data=[info.st_dev, info.st_ino], token=secrets.token_hex(12),
                          bucket_intended=False, proved=False, key_digest=hashlib.sha256(credentials).hexdigest())
         if versioned_rehearsal:

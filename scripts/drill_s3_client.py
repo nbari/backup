@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import re
+import secrets
+import string
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlencode
 
@@ -12,7 +15,15 @@ from drill_disk_session import PYTHON, Session, require
 
 XMLNS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 KEY = re.compile(r"[A-Za-z0-9._/-]+")
-SECRET = re.compile(rb"[a-f0-9]{32}\n[a-f0-9]{64}\n")
+SECRET = re.compile(rb"[A-Z0-9]{20}\n[A-Za-z0-9+/]{40}\n")
+
+
+def new_credentials() -> bytes:
+    # Shaped like AWS keys. Every rehearsal carries both characters that a
+    # hexadecimal secret would never show to the configuration and guests.
+    access = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(20))
+    secret = base64.b64encode(secrets.token_bytes(30)).decode("ascii")[:38]
+    return f"{access}\n{secret[:19]}+/{secret[19:]}\n".encode()
 
 
 def xml(body: bytes, tag: str) -> ET.Element:

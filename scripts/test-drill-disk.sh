@@ -99,7 +99,7 @@ def paged(kind, method, field, markers, row):
             f"{row.format(key='run/b' if second else 'run/a')}{'' if second else cursor}</{kind}>"
         ).encode()
 
-    client = Client(None, b"a" * 32 + b"\n" + b"b" * 64 + b"\n", "b", "run/")
+    client = Client(None, b"A" * 20 + b"\n" + b"b" * 40 + b"\n", "b", "run/")
     client.request = reply
     assert len(getattr(client, method)()) == 2, f"S3 {method} listing dropped the second page"
 

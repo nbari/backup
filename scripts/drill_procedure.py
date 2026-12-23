@@ -82,11 +82,12 @@ class Block:
 
     def s3_config(self, values: Mapping[str, str]) -> bytes:
         # This block is already pinned to the reviewed YAML grammar. All
-        # local values fit the double-quoted scalar without escapes.
+        # local values fit the double-quoted scalar without escapes. Secret
+        # keys use the base64 alphabet, as at AWS.
         def expand(match: re.Match[str]) -> str:
             value = values.get(match[1], "")
-            if not re.fullmatch(r"[A-Za-z0-9:/._-]+", value):
-                raise ProcedureError("invalid local S3 host value")
+            if not re.fullmatch(r"[A-Za-z0-9:/._+=-]+", value):
+                raise ProcedureError(f"invalid S3 host value for {match[1]}")
             return value
 
         return SLOT.sub(expand, self.data).encode()
