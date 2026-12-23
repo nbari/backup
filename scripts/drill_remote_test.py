@@ -23,7 +23,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from xml.sax.saxutils import escape
 
 from drill_archive import Archive
-from drill_disk import Transcript, completion_report, private_pipe, save_evidence
+from drill_disk import Transcript, completion_report, multipart_control, private_pipe, save_evidence
+from drill_disk_proof import Tip
 from drill_disk_session import PYTHON, DrillFailure, Procedure, Session
 from drill_disk_steps import Disk
 from drill_procedure import parse
@@ -42,6 +43,7 @@ PREFIX = "example-prefix"
 VERSION = "exampleVersion+%/="
 MARKER = "exampleMarker+%/="
 UPLOAD = "exampleUpload+%/="
+INITIATED = "exampleInitiated+%/="
 REQUEST = "example-distinctive-request"
 NAMESPACE = "b" + "a" * 32
 ENABLED = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
@@ -194,6 +196,8 @@ class Wire:
         self.seen_scopes = set()
         self.before_answer = lambda *_: None
         self.after_delete = lambda *_: None
+        # An upload is listed, as at R2, under another ID than it was given.
+        self.initiate = lambda key: self.uploads.update({key: UPLOAD})
 
     def answer(self, method, path, request):
         url = urlsplit(path)
@@ -215,6 +219,12 @@ class Wire:
         if key and method == "PUT":
             self.objects[key] = True
             return 200, b""
+        if key and method == "POST":
+            assert "uploads" in q and self.objects.get(key) is None, "unexpected remote POST"
+            self.initiate(key)
+            identity = "" if self.fail == "no upload id" else INITIATED
+            return 200, (f"<InitiateMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{escape(key)}</Key>"
+                         f"<UploadId>{escape(identity)}</UploadId></InitiateMultipartUploadResult>").encode()
         if key and method == "DELETE":
             if self.fail == "refused delete" and key.endswith("/blocked"):
                 return 403, DENIED
@@ -262,7 +272,8 @@ class Wire:
             assert "uploads" in q
             header = "ListMultipartUploadsResult"
             rows = [f"<Upload><Key>{escape(name)}</Key><UploadId>{escape(identity)}</UploadId></Upload>"
-                    for name, identity in sorted(self.uploads.items()) if name.startswith(prefix)]
+                    for name, listed in sorted(self.uploads.items()) if name.startswith(prefix)
+                    for identity in ([listed] if isinstance(listed, str) else listed)]
             cursor = (f"<NextKeyMarker>{prefix}example</NextKeyMarker>"
                       "<NextUploadIdMarker>example+opaque</NextUploadIdMarker>")
             param = "upload-id-marker"
@@ -299,7 +310,7 @@ def fake_wire(profile):
             except BrokenPipeError:
                 return
 
-        do_GET = do_PUT = do_DELETE = handle_request
+        do_GET = do_PUT = do_POST = do_DELETE = handle_request
 
         def log_message(self, *_):
             pass
@@ -429,6 +440,44 @@ def ownership():
                 if run.remote:
                     run.remote.close()
                 os.close(run.workspace.fd)
+
+
+def interrupted_upload():
+    listings = {
+        "listed under another ID": lambda wire, key: {key: UPLOAD},
+        "not listed": lambda wire, key: {},
+        "another key": lambda wire, key: {key + "0": UPLOAD},
+        "two at the key": lambda wire, key: {key: [UPLOAD, UPLOAD + "2"]},
+        "another beside it": lambda wire, key: {key: UPLOAD, key + "0": UPLOAD},
+        "no upload id": lambda wire, key: {key: UPLOAD},
+    }
+    for kind in ("aws", "r2"):
+        for case, listing in listings.items():
+            p = approval(kind)
+            with fake_wire(p) as wire:
+                run = Run(AlreadyIsolated())
+                try:
+                    run.directory("manifests")
+                    store = Remote.start(run, p, KEYS)
+                    wire.initiate = lambda key: wire.uploads.update(listing(wire, key))
+                    wire.fail = case
+                    head = store.prefix + NAMESPACE + "/heads/5"
+
+                    def control():
+                        multipart_control(store, Tip(5, 5, 5), {head.removeprefix(store.prefix): [1, 1, "x"]})
+
+                    if case == "listed under another ID":
+                        control()
+                        key, = wire.uploads
+                        folder = store.roots[-1] + NAMESPACE + ("/.tmp/" if kind == "aws" else "/")
+                        assert key.startswith(folder + "probe-"), "probe outside what a run sweeps"
+                        assert not run.finish(None) and not wire.uploads, "cleanup missed the listed upload ID"
+                    else:
+                        refuses(case, control, detail="no upload ID" if case == "no upload id" else "not listed")
+                finally:
+                    if run.remote:
+                        run.remote.close()
+                    os.close(run.workspace.fd)
 
 
 def budget_and_relay(base):
@@ -620,7 +669,7 @@ if __name__ == "__main__":
         cases = {"profile": lambda: profiles(root), "settings": settings,
                  "budget": lambda: budget_and_relay(root), "budget restart": budget_restart,
                  "audit": audit_identifiers,
-                 "ownership": ownership,
+                 "ownership": ownership, "interrupted upload": interrupted_upload,
                  "aws": lambda: clean_contract("aws"), "r2": lambda: clean_contract("r2")}
         faults = ("missing cursor", "repeated cursor", "foreign", "failed listing", "late write", "missing keys")
         cases.update({fault: (lambda name=fault: clean_contract("aws", name)) for fault in faults})

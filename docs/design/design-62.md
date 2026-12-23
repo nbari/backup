@@ -543,7 +543,9 @@ R2 uses the
 binary's checked capability denials, the owner's unlocked-scope
 attestation and a disposable create/delete probe under each owned root.
 The R2 sibling is the run prefix with `.tmp/` appended in place of its
-final slash. For both providers, other users must leave the owned roots
+final slash. R2 lists an open upload under another ID than its creation returned;
+the interrupted upload is recognized by its new key alone.
+For both providers, other users must leave the owned roots
 and bucket settings alone through independently verified cleanup.
 
 Guests keep `--network=none`. The approved hostname resolves to guest

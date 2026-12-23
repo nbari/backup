@@ -416,7 +416,10 @@ def multipart_control(store: S3 | Remote, tip: Tip, objects: dict) -> None:
         status, body = client.request("POST", key=key, query={"uploads": ""})
         require(status == 200, "could not start the interrupted multipart probe")
         upload = xml(body, "InitiateMultipartUploadResult").findtext("UploadId")
-        require(bool(upload) and client.uploads() == {(key, upload)}, "multipart probe was not listed")
+        # R2 lists an open upload under another ID than it returned here, so
+        # only the new key identifies it. The caller's inventory had none open.
+        require(bool(upload), "interrupted multipart probe has no upload ID")
+        require([name for name, _ in client.uploads()] == [key], "multipart probe was not listed")
 
 
 def source_digests(recorded: dict | None = None) -> dict:
