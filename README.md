@@ -1919,7 +1919,8 @@ Use a dedicated, scoped key. Enter it at the private terminal or through
 `--credentials-in-fd`; don't put it in the approval. Keep the new recovery
 phrases and reference from `--credentials-out-fd` in a separate private
 channel. On resume repeat the approval and supply the phrases, reference
-and key again. If cleanup is pending, retry `--teardown RUN_ID` with the
+and key again. A fenced run or pending cleanup after a remote claim may
+leave objects that cost storage. Retry `--teardown RUN_ID` with the
 same key and private state base. A refused read-only resume keeps the
 pause: the objects stay and cost storage until you resume or run
 `--teardown RUN_ID`. The plan states the owner's current-object lifecycle

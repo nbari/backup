@@ -293,7 +293,7 @@ class Budget:
             raise AccountingFailed("remote accounting could not be synced")
         if cleanup:
             if self.cleanup_hit:
-                raise BudgetHit("remote cleanup budget exhausted; use --teardown RUN_ID --remote-profile FILE")
+                raise BudgetHit("remote cleanup budget exhausted")
         elif self.hit:
             raise BudgetHit("remote work budget reached")
         else:

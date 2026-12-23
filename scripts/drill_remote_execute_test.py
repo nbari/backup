@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,12 +27,13 @@ from drill_disk_proof import Tip
 from drill_disk_session import DrillFailure
 from drill_disk_steps import Disk
 from drill_remote import Remote
-from drill_remote_profile import Profile
+from drill_remote_profile import Budget, Profile
 from drill_remote_test import (
     KEYS, MARKER, NAMESPACE, UPLOAD, VERSION, AlreadyIsolated, PlainTestSocket, approval, fake_wire, refuses,
 )
 from drill_remote_wire import verified_context
-from drill_runtime import Run, execute
+from drill_runtime import Fault, Run, execute
+from drill_s3 import S3
 
 
 def tls_trust(base):
@@ -185,6 +187,146 @@ def durable_claim_and_shutdown():
             "an interrupt before the pause stopped its own automatic teardown"
 
 
+def pending_cleanup_notices() -> None:
+    def pending(work: Callable[[Run], int], *, claimed: bool = False) -> Path:
+        paths: list[Path] = []
+
+        def start(run: Run) -> int:
+            paths.append(run.path)
+            return work(run)
+
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            assert execute(start) == 1
+        path, = paths
+        record = json.loads((path / "ownership.json").read_bytes())
+        assert record["state"] == "pending-cleanup"
+        assert err.getvalue().count(f"drill: pending cleanup: {path.name}") == 1
+        if claimed:
+            assert err.getvalue().count(
+                f"remote objects may remain and cost storage; retry with --teardown {path.name}"
+            ) == 1, err.getvalue()
+        output = out.getvalue() + err.getvalue()
+        assert output.count("cost storage") == int(claimed), output
+        return path
+
+    def disk(run: Run) -> int:
+        run.directory("disk")
+        (run.path / "foreign").touch()
+        return 0
+
+    def local_s3(run: Run) -> int:
+        run.directory("inputs")
+        (run.path / "foreign").touch()
+        S3.start(run)
+        raise AssertionError("local fixture started a service")
+
+    with patch("drill_runtime.Runtime", AlreadyIsolated):
+        pending(disk)
+
+    local = AlreadyIsolated()
+    with patch("drill_runtime.Runtime", return_value=local), \
+            patch.object(local, "owned_container", return_value=None, create=True), \
+            patch.object(local, "call", return_value=subprocess.CompletedProcess((), 0, stdout=b"")), \
+            patch.object(S3, "launch", side_effect=DrillFailure("stopped before starting the private service")):
+        pending(local_s3)
+
+    profile = approval()
+    with fake_wire(profile) as wire, patch("drill_runtime.Runtime", AlreadyIsolated):
+        def unclaimed(run: Run) -> int:
+            run.directory("manifests")
+            (run.path / "foreign").touch()
+            wire.fail = "bucket changed"
+            Remote.start(run, profile, KEYS)
+            raise AssertionError("invalid bucket accepted")
+
+        path = pending(unclaimed)
+        assert json.loads((path / "ownership.json").read_bytes())["store"]["claimed"] is False
+        assert not wire.objects and all(method == "GET" for method, *_ in wire.calls)
+
+    profile = approval("r2")
+    with fake_wire(profile) as wire, patch("drill_runtime.Runtime", AlreadyIsolated):
+        def double_interrupt(run: Run) -> int:
+            run.directory("manifests")
+            store = Remote.start(run, profile, KEYS)
+            first, second = (store.prefix + name for name in ("first", "second"))
+            with store.client() as client:
+                for key in (first, second):
+                    assert client.request("PUT", key=key, body=b"example")[0] == 200
+            # Model two Ctrl-Cs without relying on timing: the second comes
+            # after cleanup has already deleted its first object.
+            wire.after_delete = lambda _: os.kill(os.getpid(), signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+            run.check_active()
+            return 0
+
+        mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+        try:
+            with patch.object(Run, "finish", autospec=True, side_effect=Run.finish) as finish:
+                path = pending(double_interrupt, claimed=True)
+            assert finish.call_args.args[1] == Fault.INTERRUPTED.value, "first interrupt did not stop work"
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        assert [key.rsplit("/", 1)[-1] for key in wire.objects] == ["second"]
+        wire.after_delete = lambda _: None
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            assert execute(lambda _: 0, run_id=path.name, teardown=True, remote_keys=lambda: KEYS) == 0
+        assert "cost storage" not in out.getvalue() + err.getvalue()
+        assert not path.exists() and not wire.objects
+
+
+def fenced_cleanup_notices() -> None:
+    profile = approval("r2")
+    runtime = AlreadyIsolated()
+    with fake_wire(profile) as wire, patch("drill_runtime.Runtime", return_value=runtime):
+        run = Run(runtime)
+        run.directory("manifests")
+        remote = Remote.start(run, profile, KEYS)
+        key = remote.prefix + "data"
+        wire.objects[key] = True
+        remote.close()
+        guest = f"{run.run_id}-a"
+        run.roles["A"] = guest
+        run.resume_writing = True
+        record = run.path / "ownership.json"
+        calls = len(wire.calls)
+        notice = f"remote objects may remain and cost storage; retry with --teardown {run.run_id}"
+        for state in ("pending-cleanup", "fenced"):
+            run.state = state
+            run.journal()
+            before = record.read_bytes()
+            # Release only the launcher lock so execute opens the durable record.
+            os.close(run.workspace.fd)
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
+                    patch.object(Run, "finish", autospec=True) as finish:
+                assert execute(lambda _: 0, run_id=run.run_id, resume_ready=lambda _: True) == 1
+                finish.assert_not_called()
+            assert Fault.RESUME_WRITE.value in err.getvalue() and notice in err.getvalue(), err.getvalue()
+            assert (out.getvalue() + err.getvalue()).count("cost storage") == 1
+            assert record.read_bytes() == before and len(wire.calls) == calls
+            run = Run(runtime, run.run_id)
+        os.close(run.workspace.fd)
+
+        def lose_ownership(name: str, identity: str) -> None:
+            assert (name, identity) == (guest, run.run_id)
+            record.chmod(0o640)  # The guest is gone, but recording that fact must fail.
+
+        teardown = dict(run_id=run.run_id, teardown=True, remote_keys=lambda: KEYS)
+        with patch.object(runtime, "owned_container", side_effect=lose_ownership, create=True), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            assert execute(lambda _: 0, **teardown) == 1
+        assert f"drill cleanup: {Fault.LOCAL.value}" in err.getvalue()
+        assert f"drill: pending cleanup: {run.run_id}" in err.getvalue() and notice in err.getvalue()
+        assert (out.getvalue() + err.getvalue()).count("cost storage") == 1
+        assert record.read_bytes() == before and len(wire.calls) == calls and set(wire.objects) == {key}
+
+        record.chmod(0o600)
+        with patch.object(runtime, "owned_container", return_value=None, create=True), \
+                patch.object(Profile, "current", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            assert execute(lambda _: 0, **teardown) == 0, err.getvalue()
+        assert not run.path.exists() and not wire.objects and "--remote-profile" not in err.getvalue()
+
+
 def resume_and_teardown(base):
     profile = approval()
     runtime = AlreadyIsolated()
@@ -246,9 +388,12 @@ def resume_and_teardown(base):
             run.journal()
             raise DrillFailure("wrong recovery phrase")
 
-        with contextlib.redirect_stdout(io.StringIO()) as output:
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as err:
             assert execute(wrong_phrase, resume_ready=ready, **params) == 1
-        assert f"objects stay and cost storage until resume or --teardown {run_path.name}" in output.getvalue()
+        assert output.getvalue().count(
+            f"remote objects stay and cost storage until resume or --teardown {run_path.name}"
+        ) == 1
+        assert (output.getvalue() + err.getvalue()).count("cost storage") == 1
         assert record()["errors"] == ["wrong recovery phrase"]
         assert checked_guests == [(f"{run_path.name}-a", run_path.name)]
         paused()
@@ -360,8 +505,41 @@ def resume_automatic_cleanup():
                 reopened.journal()
                 raise DrillFailure("failed after resume write fence")
 
-            assert (execute(work, run_id=run.run_id, resume_ready=ready) == 0) == (condition == "success")
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                status = execute(work, run_id=run.run_id, resume_ready=ready)
+            assert (status == 0) == (condition == "success")
             assert wire.deleted and not wire.objects and not run.path.exists(), condition
+            assert "cleanup verified" in out.getvalue(), condition
+            assert "cost storage" not in out.getvalue() + err.getvalue(), (condition, err.getvalue())
+
+
+def refused_resume_after_lost_launcher() -> None:
+    for claimed in (True, False):
+        profile = approval("r2")
+        with fake_wire(profile) as wire, patch("drill_runtime.Runtime", AlreadyIsolated):
+            run = Run(AlreadyIsolated())
+            run.directory("manifests")
+            store = Remote.start(run, profile, KEYS)
+            wire.objects[store.prefix + "data"] = True
+            store.close()
+            run.store["claimed"] = claimed
+            run.journal()
+            record = run.path / "ownership.json"
+            before, calls = record.read_bytes(), len(wire.calls)
+            assert json.loads(before)["state"] == "active"
+            os.close(run.workspace.fd)
+
+            def no_checkpoint(_: Run) -> None:
+                raise DrillFailure("no durable pause checkpoint; use --teardown")
+
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                assert execute(lambda _: 0, run_id=run.run_id, resume_check=no_checkpoint,
+                               resume_ready=lambda _: True) == 1
+            output = out.getvalue() + err.getvalue()
+            assert output.count("cost storage") == int(claimed), output
+            assert (f"to clean up, use --teardown {run.run_id}" in err.getvalue()) == claimed, output
+            assert "until resume" not in output, output
+            assert record.read_bytes() == before and len(wire.calls) == calls and wire.objects
 
 
 def lifecycle_from_start(base: Path) -> None:
@@ -413,15 +591,19 @@ def accounting_failure() -> None:
             run.pause()
             os.close(run.workspace.fd)
             calls = len(wire.calls)
+            before = store.budget.counters.copy()
             failed = False
+            failed_counters = None
+            cleanup_counters = None
             synced = 0
             original_sync, original_journal = Remote.sync, Run.journal
+            original_charge = Budget.charge
 
             def full_disk() -> OSError:
                 return OSError(errno.ENOSPC, "test disk full")
 
             def sync(remote: Remote) -> None:
-                nonlocal failed, synced
+                nonlocal failed, failed_counters, synced
                 # For teardown, let the request and connection be counted;
                 # deny the relay's first byte charge before it can forward.
                 if explicit_teardown and synced < 2:
@@ -430,8 +612,15 @@ def accounting_failure() -> None:
                     return
                 if not failed or not one_shot:
                     failed = True
+                    failed_counters = remote.budget.counters.copy()
                     raise full_disk()
                 original_sync(remote)
+
+            def charge(budget: Budget, field: str, amount: int, *, cleanup: bool = False) -> None:
+                nonlocal cleanup_counters
+                if cleanup and cleanup_counters is None:
+                    cleanup_counters = budget.counters.copy()
+                original_charge(budget, field, amount, cleanup=cleanup)
 
             def journal(reopened: Run, *, errors: tuple[str, ...] = ()) -> None:
                 if failed and (case == "full through pause" or explicit_teardown):
@@ -461,6 +650,7 @@ def accounting_failure() -> None:
             teardown = dict(run_id=run.run_id, teardown=True, remote_keys=lambda: KEYS)
             output, err = io.StringIO(), io.StringIO()
             with patch.object(Remote, "sync", sync), patch.object(Run, "journal", journal), \
+                    patch.object(Budget, "charge", charge), \
                     contextlib.redirect_stdout(output), contextlib.redirect_stderr(err):
                 assert (execute(lambda _: 0, **teardown) if explicit_teardown else
                         execute(work, **resume)) == 1
@@ -468,8 +658,16 @@ def accounting_failure() -> None:
             assert "remote accounting could not be synced" in err.getvalue(), (case, err.getvalue())
             assert "budget reached" not in err.getvalue()
             if fenced and one_shot:
+                assert failed_counters and all(failed_counters.values()), failed_counters
+                assert cleanup_counters == failed_counters, (failed_counters, cleanup_counters)
                 assert not run.path.exists() and not wire.objects and not wire.versions
                 assert "cleanup verified" in output.getvalue()
+                line = next(row for row in output.getvalue().splitlines()
+                            if row.startswith("remote teardown counters "))
+                final = json.loads(line.removeprefix("remote teardown counters "))
+                # The failed sync consumed one own request without sending it.
+                assert final["own_requests"] == before["own_requests"] + 1 + len(wire.calls) - calls, (before, final)
+                assert all(final[field] > before[field] for field in before), (before, final)
                 continue
             assert len(wire.calls) == calls, (case, wire.calls[calls:])
             assert "cleanup verified" not in output.getvalue()
@@ -494,6 +692,39 @@ def accounting_failure() -> None:
                 assert wire.objects.get(key) and not wire.deleted
                 assert execute(lambda _: 0, **teardown) == 0
             assert not run.path.exists() and not wire.objects and not wire.versions
+
+
+def cleanup_retry_uses_replacement_ceiling() -> None:
+    profile = approval("r2")
+    replacement = replace(profile, max_own_requests=profile.max_own_requests + 100)
+    with fake_wire(profile) as wire, patch("drill_runtime.Runtime", AlreadyIsolated):
+        run = Run(AlreadyIsolated())
+        run.directory("manifests")
+        store = Remote.start(run, profile, KEYS)
+        key = store.prefix + "data"
+        wire.objects[key] = True
+        store.budget.charge("own_requests", profile.max_own_requests - store.budget.counters["own_requests"],
+                            cleanup=True)
+        run.pause()
+        os.close(run.workspace.fd)
+
+        def approve(reopened: Run) -> None:
+            replacement.admit_teardown(profile)
+            reopened.teardown_approval = replacement
+
+        def fail_sync_before_cleanup(reopened: Run) -> int:
+            reopened.remote = remote = Remote(reopened, KEYS)
+            remote.activate()
+            with patch.object(remote.budget, "sync", side_effect=OSError(errno.ENOSPC, "test disk full")), \
+                    remote.client(cleanup=True) as client:
+                client.objects()
+            raise AssertionError("cleanup request was sent despite the failed sync")
+
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            assert execute(fail_sync_before_cleanup, run_id=run.run_id, teardown=True, resume_check=approve) == 1
+        assert "remote accounting could not be synced" in err.getvalue(), err.getvalue()
+        assert "cleanup verified" in out.getvalue(), err.getvalue()
+        assert not run.path.exists() and not wire.objects
 
 
 def closed_output():
@@ -713,7 +944,11 @@ def retry_deletion(base):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             assert execute(lambda _: 0, run_id=run.run_id, teardown=True, remote_keys=lambda: KEYS) == 1
         assert "cleanup budget exhausted" in err.getvalue()
-        assert "--teardown RUN_ID --remote-profile FILE" in err.getvalue()
+        assert err.getvalue().splitlines()[-1] == (
+            f"remote objects may remain and cost storage; retry with --teardown {run.run_id}, "
+            "adding --remote-profile FILE only if the cleanup allowance is exhausted"
+        ), err.getvalue()
+        assert err.getvalue().count("--teardown") == 1
         assert set(wire.objects) == {last}
         replacement = replace(profile, max_own_requests=profile.max_own_requests + 100,
                               expires_at="2099-01-01T00:00:00Z")
@@ -726,7 +961,11 @@ def retry_deletion(base):
         argv = ["drill", "--teardown", run.run_id, "--remote-profile", str(path), "--credentials-in-fd", str(reader)]
         try:
             with patch.object(sys, "argv", argv):
-                assert drill_main() == 1 and set(wire.objects) == {last}
+                before = (run.path / "ownership.json").read_bytes()
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    assert drill_main() == 1 and set(wire.objects) == {last}
+                assert err.getvalue().count("cost storage") == 1 and f"--teardown {run.run_id}" in err.getvalue()
+                assert (run.path / "ownership.json").read_bytes() == before
                 path.write_text(json.dumps(asdict(replacement)))
                 with contextlib.redirect_stdout(io.StringIO()) as output:
                     assert drill_main() == 0
@@ -753,10 +992,14 @@ if __name__ == "__main__":
         cases = {
             "TLS trust": lambda: tls_trust(root),
             "claim and shutdown": durable_claim_and_shutdown,
+            "pending cleanup notices": pending_cleanup_notices,
+            "fenced cleanup notices": fenced_cleanup_notices,
             "resume and teardown": lambda: resume_and_teardown(root),
             "resume automatic cleanup": resume_automatic_cleanup,
+            "refused resume after lost launcher": refused_resume_after_lost_launcher,
             "lifecycle cutoff from start": lambda: lifecycle_from_start(root),
             "accounting failure": accounting_failure,
+            "cleanup retry uses replacement ceiling": cleanup_retry_uses_replacement_ceiling,
             "closed output": closed_output,
             "write profile and expiry": writing_profile_and_expiry,
             "R2 delete guards": r2_delete_guards,

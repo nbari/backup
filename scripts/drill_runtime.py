@@ -466,6 +466,8 @@ class Run:
                 self.stop(role)
             except RuntimeFault as error:
                 errors.append(error.fault.value)
+            except OwnershipError:
+                errors.append(Fault.LOCAL.value)
             except (OSError, subprocess.SubprocessError):
                 errors.append(Fault.STOP.value)
         try:
@@ -508,6 +510,8 @@ class Run:
                 self.stop("service")
             except RuntimeFault as error:
                 errors.append(error.fault.value)
+            except OwnershipError:
+                errors.append(Fault.LOCAL.value)
             except (OSError, subprocess.SubprocessError):
                 errors.append(Fault.STOP.value)
         if not errors:
@@ -687,6 +691,7 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
                 result = 128 + interrupted
             if primary:
                 diagnostic(f"drill: {primary}", error=True)
+            errors: tuple[str, ...] | None = None  # None until finish() runs
             remote_cleanup = (run is not None and run.remote_record and
                               (run.resume_writing or (run.remote is not None and run.remote.budget.hit)))
             if run is not None and (disk_resume or run.keep_pause) and primary and not remote_cleanup:
@@ -730,8 +735,21 @@ def execute(work: Callable[[Run], int], *, run_id: str | None = None, teardown: 
                             diagnostic(f"drill: {Fault.INTERRUPTED.value}", error=True)
                             result = 128 + interrupted
                         diagnostic("drill: cleanup verified")
-            if run is not None and run.remote_record and run.state == "paused":
-                diagnostic(f"remote objects stay and cost storage until resume or --teardown {run.run_id}")
+            if run is not None and run.remote_record:
+                refused = (primary and not armed and errors is None and
+                           (run.resume_writing or run.state in {"fenced", "pending-cleanup"}))
+                if errors or refused:
+                    if run.store.get("claimed") is True:
+                        diagnostic(f"remote objects may remain and cost storage; retry with --teardown {run.run_id}, "
+                                   "adding --remote-profile FILE only if the cleanup allowance is exhausted",
+                                   error=True)
+                elif run.state == "active" and run.store.get("claimed") is True:
+                    # A lost launcher leaves the record active, with or
+                    # without a pause that a corrected resume can use.
+                    diagnostic(f"remote objects may still cost storage; to clean up, use --teardown {run.run_id}",
+                               error=True)
+                elif run.state == "paused":
+                    diagnostic(f"remote objects stay and cost storage until resume or --teardown {run.run_id}")
         return result
     finally:
         try:
