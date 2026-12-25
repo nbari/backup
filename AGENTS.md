@@ -40,6 +40,7 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
   as root in isolation to test real owners (requires mapped IDs 1001 and
   1002). The tests report volumes that refuse non-UTF-8 names and check the
   rest of the tree there.
+  It also runs the offline scale checks (`scripts/test-measure-scale.sh`).
   Only the subsequent S3 scripts (`scripts/test-s3-e2e.sh`,
   `scripts/test-s3-protected.sh`) are skipped unless their corresponding
   `BACKUP_TEST_S3_*` variables are set.
@@ -53,6 +54,14 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
   `podman pull docker.io/library/rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4`.
   The test never pulls or builds an image or runs `backup`. The container
   integration tests stay outside `just test` and CI.
+- `bash scripts/test-measure-scale.sh`: quick offline scale-measurement tests
+  in `just test` (Linux, Python 3.11+, no container). The separate
+  `bash scripts/test-measure-scale.sh --integration BINARY` runs the tiny disk
+  and S3 suite with a release binary, the pinned local RustFS image and
+  rootless Podman. It pulls nothing and keeps the default 60 GiB reserve.
+  Offline checks prefer the repository's `target` filesystem and skip if no
+  supported disk is found. `BACKUP_SCALE_TEST_TMPDIR` supplies a trusted
+  fallback for offline checks and sets the parent for the integration run.
 - `bash scripts/test-drill-disk.sh`: portable offline disk procedure and
   proof tests. For an opt-in minimum-data rehearsal on Linux, build the archive with
   `bash scripts/build-drill-archive.sh /new/private/output`, then pass

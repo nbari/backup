@@ -3849,6 +3849,16 @@ cargo test
 The project uses Rust 2024 and strict lint settings. Warnings, `unwrap()`,
 `expect()`, panics, unchecked indexing, and large stack arrays are denied.
 
+On Linux with Python 3.11 or newer, `scripts/measure-scale.py run` measures a
+release binary on seeded trees, files and histories. Pass `--binary`, a new
+private `--work` path on local disk, and a new `--results` path outside it.
+Start with `--smoke --destinations disk`; add `s3` for a private rootless
+RustFS using the pinned image already installed locally. The default free
+space reserve is 60 GiB. `scripts/measure-scale.py table RESULTS...` renders
+the JSON lines as Markdown. The measurements are opt-in; only the short
+offline checks run in `just test`. See [scale measurements](docs/design/design-64.md)
+for the inputs and what the numbers mean.
+
 `just test` also runs the end-to-end scripts against an S3 service when
 their variables are set: `scripts/test-s3-e2e.sh` (`BACKUP_TEST_S3_*`, a
 never-versioned bucket of its own without Object Lock and a key with
