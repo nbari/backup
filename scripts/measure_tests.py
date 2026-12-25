@@ -6,6 +6,7 @@ import json
 import io
 import math
 import os
+import shutil
 import signal
 import sqlite3
 import struct
@@ -21,7 +22,7 @@ from unittest.mock import patch
 
 from measure_host import DISK_FS, Guard, Interrupted, ReserveError, filesystem, new_path, remove_owned
 from measure_process import RSS_TOLERANCE, Runner, space_sample
-from measure_run import Experiment, Metric, state_bytes
+from measure_run import STOPPED, Experiment, Metric, state_bytes
 from measure_store import RustFS
 from measure_table import growth, table
 from measure_tree import GIB, MIB, MeasurementError, Tree, compare
@@ -433,11 +434,11 @@ elif sys.argv[2] == "rm":
                 self.results = self.root / "other-results"
 
     def test_removal_that_fails_leaves_its_set_and_the_others_go_on(self) -> None:
-        self.unproved_removal("", 1, [("s3", "setup"), ("disk", "first")])
+        self.unproved_removal("", 1, [("s3", "setup"), ("s3", "cleanup"), ("disk", "first")])
 
     def test_removal_that_fails_on_a_signal_leaves_its_set(self) -> None:
         self.unproved_removal("kill -TERM $PPID; ", 130,
-                              [("s3", "setup"), ("disk", "setup")])
+                              [("s3", "setup"), ("s3", "cleanup"), ("disk", "setup")])
 
     def unproved_removal(self, on_create: str, code: int, expected: list[tuple[str, str]]) -> None:
         calls = self.root / "calls"
@@ -490,7 +491,44 @@ elif sys.argv[2] == "rm":
             with patch.object(exp.runner, "execute", side_effect=MeasurementError("no copy")), \
                     self.assertRaisesRegex(MeasurementError, "no copy"), exp.copied_state():
                 pass
-        self.assertEqual(exp.failed_service, "RustFS stopped for the copy of the state")
+            self.assertEqual(exp.diagnostics()["service_state"], STOPPED)
+            # A failure while it should run is that of the service.
+            with patch.object(exp.service, "failure_state", return_value="its state"), \
+                    self.assertRaisesRegex(MeasurementError, "prune"), exp.copied_state():
+                raise MeasurementError("prune")
+            self.assertEqual(exp.diagnostics()["service_state"], "its state")
+            exp.failed_service = None
+            with patch.object(exp.service, "stop", side_effect=Interrupted("signal")), \
+                    self.assertRaises(Interrupted), exp.copied_state():
+                pass
+            self.assertEqual(exp.diagnostics()["service_state"], STOPPED)
+            # Stopped again after a prune that went well, and then a signal.
+            with exp.copied_state():
+                exp.guard.signal(signal.SIGTERM, None)
+            self.assertEqual(exp.diagnostics()["service_state"], STOPPED)
+
+    def test_a_good_prune_is_on_record_before_the_state_is_put_back(self) -> None:
+        exp = self.experiment()
+        for path in (exp.tmp, exp.config, exp.disk):
+            path.mkdir()
+        order = []
+        exp.emit = lambda row: order.append((row, (self.root / "cfg.original").exists()))
+        with patch.object(exp, "measure", lambda metric: metric.operation), \
+                patch("measure_run.shutil.rmtree", lambda path, rmtree=shutil.rmtree:
+                      rmtree(path, ignore_errors=True)):
+            exp.checkpoint(b"phrase", True)
+        self.assertEqual(order[-1], ("prune", True))
+        self.assertEqual(exp.stage, "put_back")
+
+    def test_readiness_waits_for_a_good_answer(self) -> None:
+        service = RustFS(self.root, lambda: None)
+        service.id = "a" * 64
+        answers = [(503, b""), (200, b"")]
+        with patch.object(service, "owned", return_value=service.id), patch.object(service, "checked"), \
+                patch.object(service.client, "request", side_effect=lambda *_, **__: answers.pop(0)), \
+                patch.object(service.client, "buckets") as buckets:
+            service.start()
+        self.assertEqual((answers, buckets.call_count), ([], 1))
 
     def test_files_the_catalog_does_not_know_fail_the_run(self) -> None:
         exp = self.experiment()

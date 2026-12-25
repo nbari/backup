@@ -117,8 +117,8 @@ expect had each item gone on costing what it did between the two sizes before,
 and marks a step of more than 1.5 times that one and over 0.5 s beyond it. It
 marks `memory grows` when the largest size takes more than 1.5 times the
 smallest size's peak RSS. Failures break a series. A mark is a reason to
-repeat, not a verdict; no mark is not evidence of flat or linear growth. Tables calculate
-growth separately per input file.
+repeat, not a verdict; no mark is not evidence of flat or linear growth.
+Tables calculate growth separately per input file.
 
 Caches are not dropped, and the S3 service shares the machine and the disk.
 The numbers say how the tool grows, not how fast a network or a cold disk is.
@@ -153,7 +153,7 @@ so a peak can be above the bytes written.
   ignored. `--keep` retains successful and failed fixture work on ordinary
   exit (including a failed history-prune copy under `*.failed-prune`), but
   not containers or the S3 credential files. Removal of a container is tried
-  again for about two minutes. If it still cannot be proved, that set's
+  again for some minutes. If it still cannot be proved, that set's
   directory stays, the other sets go on, and the end names both.
 - A failed row includes the last 4 KiB of command stderr, redacting the
   phrase and both S3 credentials, and reports whether the S3 service was
@@ -177,7 +177,8 @@ Do nothing to an ambiguous container or directory.
 `--sets` takes a comma-separated subset of `small,large,deep,history`.
 `--sizes 'small=10000,100000;large=50'` overrides the listed sets' sizes
 (GiB per file for `large`; 50 needs about 450 GiB above the reserve). History
-checkpoints must be at least 3 and at least two versions apart. `--destinations` takes `disk`, `s3`, or both.
+checkpoints must be at least 3 and at least two versions apart.
+`--destinations` takes `disk`, `s3`, or both.
 
 `--smoke` uses fixed sizes instead: 100 small files, three 1 MiB files,
 20 levels, and checkpoints at versions 3 and 6 with 100 files. This

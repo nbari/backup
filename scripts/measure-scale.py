@@ -166,6 +166,10 @@ def benchmark(args: argparse.Namespace) -> int:
                                         experiment.service.remove_credentials()
                                 except (MeasurementError, OSError):
                                     left.append((experiment.service.name, root))
+                                    experiment.stage = "cleanup"
+                                    emit(experiment.row() | {
+                                        "status": "failed", "reason": "could not prove the removal of "
+                                        f"container {experiment.service.name}; it can still run"})
                                     failed = True
                             if left and left[-1][1] == root:
                                 kept = True

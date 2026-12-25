@@ -21,6 +21,7 @@ from measure_tree import MIB, MeasurementError, Tree, compare
 
 QUESTION = b"Install it? Type yes to continue: "
 NAME = "scale"
+STOPPED = "RustFS stopped for the copy of the state"
 PHRASE = re.compile(rb"^\[ ([a-z]+(?: [a-z]+){11}) \]$", re.M)
 
 
@@ -229,6 +230,7 @@ class Experiment:
         self.guard.check(128 * MIB + sum(max(info.st_size, info.st_blocks * 512)
                                         for path in paths for info in named_files(path)))
         if self.service:
+            self.failed_service = STOPPED
             self.service.stop()
         moved = []
         settled = started = False
@@ -244,15 +246,15 @@ class Experiment:
                     self.progress(f"copy_{path.name}")
             if self.service:
                 started = True
+                self.failed_service = None
                 self.service.start()
             yield
             settled = True
         finally:
             # Taking the copy offline must succeed before touching its data.
             if self.service and moved:
-                if not settled:
-                    self.failed_service = (self.service.failure_state() if started
-                                           else "RustFS stopped for the copy of the state")
+                self.failed_service = (self.service.failure_state() if started and not settled
+                                       else STOPPED)
                 self.service.stop()
             for path, saved in reversed(moved):
                 if path.exists():
@@ -263,6 +265,7 @@ class Experiment:
                 saved.rename(path)
             if self.service and self.guard.signum is None and settled:
                 self.service.start()
+                self.failed_service = None
 
     def checkpoint(self, phrase: bytes, history: bool) -> None:
         self.emit(self.measure(Metric("verify", ("verify", NAME))))
@@ -309,6 +312,7 @@ class Experiment:
         if history:
             with self.copied_state():
                 self.emit(self.measure(prune))
+                self.stage = "put_back"
             self.guard.check()
         else:
             self.emit(self.measure(prune))

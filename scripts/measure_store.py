@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -163,11 +164,12 @@ class RustFS:
             self.guard()
             try:
                 # A quick look first: a request to a starting service can hang.
-                self.client.request("GET", service=True, timeout=3)
-                self.client.buckets()
-                return
+                if self.client.request("GET", service=True, timeout=3)[0] == 200:
+                    self.client.buckets()
+                    return
             except (OSError, http.client.HTTPException, DrillFailure):
-                time.sleep(0.1)
+                pass
+            time.sleep(0.1)
         raise MeasurementError("private RustFS did not become ready")
 
     def stop(self) -> None:
@@ -187,7 +189,9 @@ class RustFS:
         for wait in REMOVAL_WAITS:
             try:
                 return self.remove()
-            except MeasurementError:
+            except MeasurementError as error:
+                print(f"container {self.name}: {error}; trying again in {wait} s",
+                      file=sys.stderr, flush=True)
                 time.sleep(wait)
         self.remove()
 
