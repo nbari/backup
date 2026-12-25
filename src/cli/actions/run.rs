@@ -6,8 +6,9 @@ use crate::{
     db::sqlite::LatestVersion,
     engine::{
         run::{
-            DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback, RunBackupRequest,
-            RunBackupResult, RunProgress, run_with_probes, scan_worker_count,
+            CarryUnmounted, DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback,
+            RunBackupRequest, RunBackupResult, RunProgress, check_before_keys, run_with_probes,
+            scan_worker_count,
         },
         wkey::{self, Keys},
     },
@@ -390,6 +391,8 @@ async fn prepare_run(
     name: &str,
     dry_run: bool,
     wait: bool,
+    accept_unmounted: &[std::path::PathBuf],
+    carry_unmounted: bool,
 ) -> Result<(crate::engine::lock::CatalogLock, Keys)> {
     if dry_run {
         crate::engine::ownership::writer(&globals.home, name)?;
@@ -401,6 +404,7 @@ async fn prepare_run(
         wkey::preview_keys(&globals.home, name, ask_phrase(&globals.home, name))?
     } else {
         migrate_backup(globals, name, wait, &lock).await?;
+        check_before_keys(&lock, accept_unmounted, carry_unmounted)?;
         resolve_keys(&globals.home, name, &lock)?
     };
     if !globals.quiet
@@ -422,6 +426,27 @@ async fn run_reporting(request: RunBackupRequest, quiet: bool) -> Result<RunBack
     result
 }
 
+fn print_result(name: &str, result: &RunBackupResult, dry_run: bool) {
+    if !dry_run {
+        if result.destinations.is_empty() {
+            println!(
+                "No destinations configured — recorded metadata only (no data stored). Add one with `backup edit {name} --to <path>`."
+            );
+        } else {
+            println!("Stored {} pack(s).", result.stored_packs);
+            let now = jiff::Timestamp::now().as_second();
+            for line in destination_lines(result.version, &result.destinations, now) {
+                println!("{line}");
+            }
+        }
+    }
+    println!(
+        "Backup{} version: {}\n",
+        if dry_run { " (dry-run)" } else { "" },
+        result.version
+    );
+}
+
 /// Handle the run action.
 ///
 /// # Errors
@@ -441,6 +466,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         ignore_inode,
         ignore_ctime,
         accept_unmounted,
+        carry_unmounted,
         allow_absent,
         temp_dir,
         wait,
@@ -457,7 +483,15 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
 
         // Before anything else, the mnemonic prompt included: a run that finds
         // another one at work says so and changes nothing.
-        let (lock, keys) = prepare_run(&globals, &name, dry_run, wait).await?;
+        let (lock, keys) = prepare_run(
+            &globals,
+            &name,
+            dry_run,
+            wait,
+            &accept_unmounted,
+            carry_unmounted,
+        )
+        .await?;
         let backup_name = name.clone();
 
         let progress = progress_renderer(globals.quiet)?;
@@ -471,6 +505,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             rehash,
             unchecked: unchecked(ignore_inode, ignore_ctime),
             accept_unmounted,
+            carry_unmounted: carry_unmounted.then_some(CarryUnmounted),
             allow_absent,
             temp_dir,
             progress: progress_callback,
@@ -507,26 +542,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         );
 
         if !globals.quiet {
-            if !dry_run {
-                if result.destinations.is_empty() {
-                    println!(
-                        "No destinations configured — recorded metadata only (no data stored). Add one with `backup edit {backup_name} --to <path>`."
-                    );
-                } else {
-                    println!("Stored {} pack(s).", result.stored_packs);
-                    let now = jiff::Timestamp::now().as_second();
-                    for line in destination_lines(result.version, &result.destinations, now) {
-                        println!("{line}");
-                    }
-                }
-            }
-
-            println!(
-                "Backup{} version: {}\n",
-                if dry_run { " (dry-run)" } else { "" },
-                result.version
-            );
-
+            print_result(&backup_name, &result, dry_run);
             if failures.is_none() {
                 println!(
                     "Backup{} completed successfully in: {}.",
@@ -656,6 +672,7 @@ mod tests {
             ignore_inode: false,
             ignore_ctime: false,
             accept_unmounted: Vec::new(),
+            carry_unmounted: false,
             allow_absent,
             temp_dir: None,
             wait,

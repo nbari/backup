@@ -117,6 +117,7 @@ impl Rig {
             rehash: false,
             unchecked: crate::utils::stat::Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            carry_unmounted: None,
             allow_absent,
             temp_dir: None,
             progress: None,

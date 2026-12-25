@@ -86,7 +86,9 @@ pub enum Action {
         retention: Vec<(String, Retention)>,
         config: PathBuf,
     },
-    Show,
+    Show {
+        name: Option<String>,
+    },
     Status {
         name: String,
         /// Print one JSON object instead of text.
@@ -122,6 +124,7 @@ pub enum Action {
         ignore_ctime: bool,
         /// Mount points whose volumes are gone for good.
         accept_unmounted: Vec<PathBuf>,
+        carry_unmounted: bool,
         /// A disk destination that is not there is absent, not failed.
         allow_absent: bool,
         /// Where a pack that is too long for memory is kept while it is

@@ -1,4 +1,8 @@
-use crate::{cli::globals::GlobalArgs, engine::show::list, utils::format::escaped_path};
+use crate::{
+    cli::globals::GlobalArgs,
+    engine::show::{RecordedMounts, list, named},
+    utils::format::escaped_path,
+};
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -6,8 +10,13 @@ use std::path::PathBuf;
 ///
 /// # Errors
 /// Returns an error if backup databases cannot be listed or read.
-pub fn handle(globals: &GlobalArgs) -> Result<()> {
-    let backups = list(&globals.home)?;
+pub fn handle(globals: &GlobalArgs, name: Option<&str>) -> Result<()> {
+    let (backups, mounts) = if let Some(name) = name {
+        let (backup, mounts) = named(&globals.home, name)?;
+        (vec![backup], Some(mounts))
+    } else {
+        (list(&globals.home)?, None)
+    };
 
     if backups.is_empty() {
         println!("No Backup files found.");
@@ -23,12 +32,12 @@ pub fn handle(globals: &GlobalArgs) -> Result<()> {
         }
 
         if !backup.directories.is_empty() {
-            print_tree("Directories", &backup.directories, 2);
+            print_tree("Directories", &backup.directories, mounts.as_ref(), true);
         }
 
         if !backup.files.is_empty() {
             println!();
-            print_tree("Files", &backup.files, 2);
+            print_tree("Files", &backup.files, mounts.as_ref(), false);
         }
 
         if !backup.destinations.is_empty() {
@@ -40,6 +49,11 @@ pub fn handle(globals: &GlobalArgs) -> Result<()> {
             println!();
             println!("  Recipients: {}", backup.recipients);
         }
+        if mounts.is_some() {
+            println!(
+                "\n  Mounted means a volume or the recorded directory is there, not that it is the same volume."
+            );
+        }
 
         if backup_iter.peek().is_some() {
             println!();
@@ -49,8 +63,8 @@ pub fn handle(globals: &GlobalArgs) -> Result<()> {
     Ok(())
 }
 
-fn print_tree(label: &str, entries: &[PathBuf], indent: usize) {
-    println!("{:indent$}{}:", "", label, indent = indent);
+fn print_tree(label: &str, entries: &[PathBuf], mounts: Option<&RecordedMounts>, directory: bool) {
+    println!("  {label}:");
 
     let mut iter = entries.iter().peekable();
 
@@ -58,13 +72,31 @@ fn print_tree(label: &str, entries: &[PathBuf], indent: usize) {
         let is_last = iter.peek().is_none();
         let prefix = if is_last { "└──" } else { "├──" };
 
-        println!(
-            "{:indent$}{} {}",
-            "",
-            prefix,
-            escaped_path(entry),
-            indent = indent
-        );
+        println!("  {prefix} {}", escaped_path(entry));
+        if let Some(mounts) = mounts {
+            let branch = if is_last { "   " } else { "│  " };
+            let source = mounts.of(entry, directory);
+            if let Some(((path, state), farther)) = source.above.split_first() {
+                println!(
+                    "  {branch} Nearest recorded mount: {} ({state})",
+                    escaped_path(path)
+                );
+                for (path, state) in farther {
+                    println!(
+                        "  {branch} Recorded mount above: {} ({state})",
+                        escaped_path(path)
+                    );
+                }
+            } else {
+                println!("  {branch} No mount point on record at or above this source.");
+            }
+            for (path, state) in source.below {
+                println!(
+                    "  {branch} Recorded mount below: {} ({state})",
+                    escaped_path(path)
+                );
+            }
+        }
     }
 }
 

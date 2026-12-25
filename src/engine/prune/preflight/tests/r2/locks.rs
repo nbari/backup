@@ -23,6 +23,7 @@ async fn run_and_repair_report_their_own_locked_probe_as_a_warning() -> Result<(
             rehash: false,
             unchecked: crate::utils::stat::Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            carry_unmounted: None,
             allow_absent: false,
             temp_dir: None,
             progress: None,

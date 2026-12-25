@@ -348,16 +348,41 @@ pub(crate) struct Mounts {
 impl Mounts {
     /// Whether `path` is a mount point of the version before that is not
     /// let go.
-    fn held(&self, path: &Path) -> bool {
+    pub(super) fn held(&self, path: &Path) -> bool {
         self.before.contains_key(path) && !self.accepted.contains(path)
+    }
+}
+
+const MISSING_HERE: &str = "a volume was mounted here and is not now;";
+const MISSING_BELOW: &str = "a volume was mounted below it and is not now;";
+const MISSING_AT: &str = "it is on the volume mounted at ";
+const NOT_MOUNTED_NOW: &str = ", which is not mounted now;";
+
+/// The mount-related reasons stored in `UnreadRoots`, including those
+/// written by 0.5.1. The root's path need not be the mount point.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MissingMount {
+    Here,
+    Below,
+    AboveSource,
+}
+
+pub(crate) fn missing_mount(reason: &str) -> Option<MissingMount> {
+    if reason.starts_with(MISSING_HERE) {
+        Some(MissingMount::Here)
+    } else if reason.starts_with(MISSING_BELOW) {
+        Some(MissingMount::Below)
+    } else if reason.starts_with(MISSING_AT) && reason.contains(NOT_MOUNTED_NOW) {
+        Some(MissingMount::AboveSource)
+    } else {
+        None
     }
 }
 
 /// Why what was below the mount point `path` is carried.
 fn unmounted(path: &Path) -> String {
     format!(
-        "a volume was mounted here and is not now; if it is gone for good, run with \
-         --accept-unmounted {}",
+        "{MISSING_HERE} if it is gone for good, run with --accept-unmounted {}",
         escaped_path(path)
     )
 }
@@ -366,7 +391,7 @@ fn unmounted(path: &Path) -> String {
 /// is carried.
 pub(crate) fn unmounted_at(mount: &Path) -> String {
     format!(
-        "it is on the volume mounted at {mount}, which is not mounted now; if it is gone for \
+        "{MISSING_AT}{mount}{NOT_MOUNTED_NOW} if it is gone for \
          good, run with --accept-unmounted {mount}",
         mount = escaped_path(mount)
     )
@@ -375,8 +400,7 @@ pub(crate) fn unmounted_at(mount: &Path) -> String {
 /// Why what was below `path`, on the way to a mount point, is carried.
 fn unmounted_below(path: &Path) -> String {
     format!(
-        "a volume was mounted below it and is not now; if it is gone for good, run with \
-         --accept-unmounted {}",
+        "{MISSING_BELOW} if it is gone for good, run with --accept-unmounted {}",
         escaped_path(path)
     )
 }
@@ -1165,6 +1189,29 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use std::fs;
+
+    #[test]
+    fn recorded_mount_loss_reasons_are_recognized() {
+        let path = Path::new("/vol");
+        for (reason, kind) in [
+            (unmounted(path), MissingMount::Here),
+            (unmounted_below(path), MissingMount::Below),
+            (unmounted_at(path), MissingMount::AboveSource),
+            (
+                "a volume was mounted here and is not now; if it is gone for good, run with \
+                 --accept-unmounted /old/mount"
+                    .into(),
+                MissingMount::Here,
+            ),
+        ] {
+            assert_eq!(missing_mount(&reason), Some(kind));
+        }
+        assert_eq!(missing_mount("Cannot read --accept-unmounted"), None);
+        assert_eq!(
+            missing_mount("the volume it is on changed as it was walked"),
+            None
+        );
+    }
 
     fn found(root: &Path, rules: IgnoreRules) -> Vec<Walked> {
         let mut found: Vec<Walked> = walk(root, rules, Mounts::default(), &|_| None, None)

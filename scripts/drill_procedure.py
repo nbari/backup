@@ -26,7 +26,7 @@ GRAMMAR = {
     "verify": (*CONFIGURED, "verify", "{NAME}"),
     "verify-deep": (*CONFIGURED, "verify", "{NAME}", "--deep"),
     "restore": (*CONFIGURED, "restore", "{NAME}", "--version", "{VERSION}", "--into", "{OUTPUT}"),
-    "show": (*CONFIGURED, "show"),
+    "show": (*CONFIGURED, "show", "{NAME}"),
     "place": ("cp", "-aT", "--", "{RESTORED_SOURCE}", "{SOURCE}"),
     "first-run": (*CONFIGURED, "run", "{NAME}"),
     "verify-published": (*CONFIGURED, "verify", "{NAME}"),

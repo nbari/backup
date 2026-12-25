@@ -44,10 +44,12 @@ def rejects(label, fault, test):
 
 readme = Path("../README.md").read_text()
 assert parse(readme)["verify-deep"].expand({"CONFIG": "/catalog", "NAME": "safe"})[-1] == "--deep"
+assert parse(readme)["show"].expand({"CONFIG": "/catalog", "NAME": "safe"})[-2:] == ("show", "safe")
 block = re.search(r"<!-- drill:verify -->\n```bash\n.*\n```\n", readme)[0]
 other = re.search(r"<!-- drill:verify-deep -->\n```bash\n.*\n```\n", readme)[0]
 for label, mutant in {
     "changed flag": readme.replace(other, other.replace("--deep", "--repair")),
+    "unnamed show": readme.replace(' show "{NAME}"\n', ' show\n'),
     "extra command": readme.replace(block, block.replace("\n```\n", "\nfalse\n```\n")),
     "bad quoting": readme.replace(block, block.replace('"{NAME}"', '"{NAME}')),
     "missing README block": readme.replace(block, ""),

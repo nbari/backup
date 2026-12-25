@@ -41,6 +41,7 @@ pub(crate) async fn run(cfg: &Path) -> Result<()> {
         rehash: false,
         unchecked: Unchecked::NONE,
         accept_unmounted: Vec::new(),
+        carry_unmounted: None,
         allow_absent: false,
         temp_dir: None,
         progress: None,

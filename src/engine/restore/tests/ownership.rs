@@ -36,7 +36,7 @@ async fn command(cfg: &Path, args: &[&str]) -> Result<()> {
         Action::Edit { .. } => actions::edit::handle(action, &globals),
         Action::Recover { .. } => actions::recover::handle(action, &globals).await,
         Action::Status { .. } => actions::status::handle(action, &globals),
-        Action::Show => actions::show::handle(&globals),
+        Action::Show { name } => actions::show::handle(&globals, name.as_deref()),
         Action::View { .. } => actions::view::handle(action, &globals),
         Action::Export { .. } => actions::export::handle(action, &globals),
         _ => Err(anyhow!("unexpected command {args:?}")),

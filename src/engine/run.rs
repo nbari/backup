@@ -1,8 +1,10 @@
 mod packs;
 mod source;
+mod unmounted;
 #[cfg(test)]
 pub(super) use packs::testing as pack_testing;
 pub(super) use packs::{RepairTarget, repair as repair_packs};
+pub(crate) use unmounted::check_before_keys;
 
 use crate::{
     db::sqlite::{
@@ -88,6 +90,9 @@ pub fn scan_worker_count() -> usize {
     cmp::min(logical.saturating_sub(2).max(1), u8::MAX as usize)
 }
 
+/// Allow carrying missing mounts before the first completed run after recovery.
+pub struct CarryUnmounted;
+
 pub struct RunBackupRequest {
     pub name: String,
     pub config_dir: PathBuf,
@@ -105,6 +110,8 @@ pub struct RunBackupRequest {
     /// more, for good: the directories are walked as they are, and what was
     /// below them and is not there now ends.
     pub accept_unmounted: Vec<PathBuf>,
+    /// Carry missing mounts on purpose before the first completed run after recovery.
+    pub carry_unmounted: Option<CarryUnmounted>,
     /// A disk destination refused only because its directory, or the
     /// backup's namespace in it, is not there (a disk that is not mounted,
     /// [`crate::storage::NotMounted`]) is reported as absent
@@ -297,6 +304,7 @@ struct QueuedScan {
     skipped_entries: usize,
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
+    unmounted: unmounted::CarriedMounts,
     /// The mount points found, with the device mounted on each.
     mounts: Vec<MountPoint>,
     /// Entries that are reported in the skipped log although their state is known:
@@ -315,6 +323,31 @@ impl QueuedScan {
             reason,
         });
     }
+
+    /// Carry a whole source and keep its missing mounts on record.
+    fn carry_source(
+        &mut self,
+        path: &Path,
+        subtree: bool,
+        mounts: &Mounts,
+        volumes: &Volumes,
+    ) -> Option<String> {
+        let gone = unmounted::gone_above(mounts, path, subtree);
+        let (outermost, ..) = gone.first()?;
+        let reason = unmounted_at(outermost);
+        self.unmounted.source(path, &gone);
+        if subtree {
+            self.unmounted.walked(
+                path,
+                false,
+                unmounted::missing_below(mounts, path).cloned().collect(),
+            );
+        }
+        self.unread(path.to_path_buf(), subtree, reason.clone());
+        self.mounts
+            .extend(gone.into_iter().map(|gone| volumes.not_mounted(gone)));
+        Some(reason)
+    }
 }
 
 #[derive(Default)]
@@ -326,6 +359,7 @@ struct ScanResults {
     skipped_entries: usize,
     /// What could not be read, nor told absent.
     unread: Vec<UnreadRoot>,
+    unmounted: unmounted::CarriedMounts,
     /// The mount points found, with the device mounted on each.
     mounts: Vec<MountPoint>,
     /// How many of `files` were read for their content.
@@ -375,16 +409,36 @@ pub(crate) async fn run_with_probes(
         .lock
         .ensure_covers(&request.config_dir, &request.name)?;
 
-    let lock: LockShare = Arc::new(request.lock);
-
     let skipped_files_log = request
         .config_dir
         .join(format!("{}-skipped_files.log", request.name));
     debug!("Skipped files log: {}", escaped_path(&skipped_files_log));
 
-    let catalog = open_catalog(&request.config_dir, &request.name, request.dry_run)?;
-    let (let_go, nothing_to_let_go) = let_go(&catalog, &request.accept_unmounted)?;
-    request.accept_unmounted = let_go;
+    let db_file = request.config_dir.join(format!("{}.db", request.name));
+    anyhow::ensure!(
+        db_file.exists(),
+        "No backup named \"{}\" found. Create a new backup first.",
+        request.name
+    );
+    let preview = request.lock.read_catalog()?;
+    let (accepted, nothing_to_let_go) = let_go(&preview, &request.accept_unmounted)?;
+    let directories = preview.configured_directories()?;
+    let files = preview.configured_files()?;
+    let check = (request.carry_unmounted.is_none() && preview.before_first_recovered_version()?)
+        .then(|| unmounted::Check::new(&preview, &accepted, &directories, &files))
+        .transpose()?;
+    if !request.dry_run
+        && let Some(check) = &check
+    {
+        check.refuse(std::collections::BTreeSet::new())?;
+    }
+    let catalog = if request.dry_run {
+        preview
+    } else {
+        drop(preview);
+        SqliteCatalog::open(&db_file)?
+    };
+    let lock: LockShare = Arc::new(request.lock);
     // A walk holds a descriptor for each level of the directory it is in.
     crate::engine::walk::raise_descriptor_limit();
 
@@ -398,14 +452,13 @@ pub(crate) async fn run_with_probes(
     let scratch_warnings =
         work_scratch::existing_warnings(&request.config_dir, scratch.directory());
 
-    let directories = catalog.configured_directories()?;
-    let files = catalog.configured_files()?;
     let stop = Stop::default();
     let ctx = ScanCtx {
         catalog: &catalog,
         rehash: request.rehash,
         unchecked: request.unchecked,
-        accept_unmounted: &request.accept_unmounted,
+        accept_unmounted: &accepted,
+        check_mounts: check.as_ref(),
         directories: &directories,
         files: &files,
         ignore_rules: request.ignore_rules,
@@ -470,6 +523,7 @@ async fn scan_and_store(
     allow_absent: bool,
     probes: &mut Vec<String>,
 ) -> Result<(ScanResults, usize, Recorded)> {
+    let check = ctx.check_mounts;
     if dry_run {
         start_log(
             ctx.skipped_files_log,
@@ -478,6 +532,12 @@ async fn scan_and_store(
         )
         .await?;
         let (scan, reported) = scan(ctx, None).await?;
+        probes.extend(scan.unmounted.warnings());
+        if let Some(check) = check
+            && let Err(refusal) = check.refuse(scan.unmounted.whole.clone())
+        {
+            probes.push(format!("A live run would refuse: {refusal}"));
+        }
         return Ok((scan, reported, Recorded::default()));
     }
 
@@ -509,6 +569,10 @@ async fn scan_and_store(
     let scanned = scan(ctx, Some(&files)).await;
     writers.finish().await?;
     let (mut scan, reported) = scanned?;
+    probes.extend(scan.unmounted.warnings());
+    if let Some(check) = check {
+        check.refuse(std::mem::take(&mut scan.unmounted.whole))?;
+    }
     scan.others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut stored = store_and_record(
         UploadCtx {
@@ -684,21 +748,6 @@ async fn tell_nothing_to_let_go(log: &Path, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// The catalog of the backup `name`, which has to be there.
-fn open_catalog(config_dir: &Path, name: &str, dry_run: bool) -> Result<SqliteCatalog> {
-    let db_file = config_dir.join(format!("{name}.db"));
-    if !db_file.exists() {
-        return Err(anyhow!(
-            "No backup named \"{name}\" found. Create a new backup first."
-        ));
-    }
-    if dry_run {
-        SqliteCatalog::open_to_read(&db_file)
-    } else {
-        SqliteCatalog::open(&db_file)
-    }
-}
-
 /// Inputs to [`scan_sources`].
 struct ScanCtx<'a> {
     /// What the last scan saw of each file, so as not to read it again.
@@ -708,6 +757,7 @@ struct ScanCtx<'a> {
     unchecked: Unchecked,
     /// The mount points of the version before that are gone for good.
     accept_unmounted: &'a [PathBuf],
+    check_mounts: Option<&'a unmounted::Check<'a>>,
     directories: &'a [PathBuf],
     files: &'a [PathBuf],
     ignore_rules: IgnoreRules,
@@ -772,6 +822,7 @@ async fn scan_sources(
         .ok_or_else(|| anyhow!("No scan results"))?;
     scan.skipped_entries += queued.skipped_entries;
     scan.unread.extend(queued.unread);
+    scan.unmounted = queued.unmounted;
     scan.others = queued.others;
     scan.mounts = queued.mounts;
     Ok((scan, queued.reported_entries))
@@ -1633,16 +1684,9 @@ async fn queue_scan_tasks(tasks: &mut ScanQueue<'_>, ctx: &ScanCtx<'_>) -> Resul
                 .mounts
                 .extend(volume_of(directory, &mounts).map(|found| spawner.volumes.found(found)));
             parent_mount = mount_identity(directory);
-            let gone = unmounted_above(&mounts, directory);
-            if let Some((outermost, ..)) = gone.first() {
-                let reason = unmounted_at(outermost);
+            if let Some(reason) = queued.carry_source(file, false, &mounts, &spawner.volumes) {
                 let message = format!("Configured file {}: {reason}", escaped_path(file));
                 log_skipped_entry(skipped_files_log, &message).await?;
-                queued.unread(file.clone(), false, reason);
-                queued.mounts.extend(
-                    gone.into_iter()
-                        .map(|gone| spawner.volumes.not_mounted(gone)),
-                );
                 continue;
             }
         }
@@ -1687,12 +1731,9 @@ async fn walk_source(
     queued: &mut QueuedScan,
     pending_files: &mut HashSet<&Path>,
 ) -> Result<()> {
-    let ScanCtx {
-        ignore_rules,
-        skipped_files_log,
-        key_caches,
-        ..
-    } = *ctx;
+    let ignore_rules = ctx.ignore_rules;
+    let skipped_files_log = ctx.skipped_files_log;
+    let key_caches = ctx.key_caches;
     // What it is on, so as to tell next time that it is no longer there:
     // taken first, so that a volume unmounted from here on is what is on
     // record.
@@ -1704,16 +1745,9 @@ async fn walk_source(
     let root_mount = mount_identity(directory);
     // On a volume that is not mounted: what it had is carried, and the
     // mount point stays on record.
-    let gone = unmounted_above(mounts, directory);
-    if let Some((outermost, ..)) = gone.first() {
-        let reason = unmounted_at(outermost);
+    if let Some(reason) = queued.carry_source(directory, true, mounts, &spawner.volumes) {
         let message = format!("Walk error: {}: {reason}", escaped_path(directory));
         log_skipped_entry(skipped_files_log, &message).await?;
-        queued.unread(directory.to_path_buf(), true, reason);
-        queued.mounts.extend(
-            gone.into_iter()
-                .map(|gone| spawner.volumes.not_mounted(gone)),
-        );
         return Ok(());
     }
     if gone_with_its_volume(mounts, directory).await {
@@ -1727,12 +1761,20 @@ async fn walk_source(
     }
     check_source_directory(directory).await?;
 
-    let mounts = Mounts {
+    let walk_mounts = Mounts {
         root_mount,
         ..mounts.clone()
     };
     let skip = |path: &Path| key_caches.reserved(path);
-    for walked in walk(directory, ignore_rules, mounts, &skip, ctx.live_scratch) {
+    let queued_before = queued.queued_files;
+    let mut missing = std::collections::BTreeSet::new();
+    for walked in walk(
+        directory,
+        ignore_rules,
+        walk_mounts,
+        &skip,
+        ctx.live_scratch,
+    ) {
         match walked {
             // Told before anything on it is: its files are compared with
             // the cache as it asks.
@@ -1790,6 +1832,7 @@ async fn walk_source(
                 subtree,
                 reason,
             } => {
+                unmounted::walk_unread(&mut missing, mounts, &path, &reason);
                 let message = format!("Walk error: {}: {reason}", escaped_path(&path));
                 log_skipped_entry(skipped_files_log, &message).await?;
                 pending_files.remove(path.as_path());
@@ -1797,6 +1840,9 @@ async fn walk_source(
             }
         }
     }
+    queued
+        .unmounted
+        .walked(directory, queued.queued_files != queued_before, missing);
     Ok(())
 }
 
@@ -2831,6 +2877,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: &[],
+            check_mounts: None,
             directories,
             files,
             ignore_rules,
@@ -3122,6 +3169,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            carry_unmounted: None,
             allow_absent: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(config_dir, name)?,
@@ -3816,6 +3864,7 @@ mod tests {
                     rehash,
                     unchecked: Unchecked::NONE,
                     accept_unmounted: Vec::new(),
+                    carry_unmounted: None,
                     allow_absent: false,
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -3945,6 +3994,7 @@ mod tests {
                 rehash,
                 unchecked,
                 accept_unmounted: Vec::new(),
+                carry_unmounted: None,
                 allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
@@ -4248,6 +4298,7 @@ mod tests {
                     rehash: false,
                     unchecked: Unchecked::NONE,
                     accept_unmounted: Vec::new(),
+                    carry_unmounted: None,
                     allow_absent: false,
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -4517,6 +4568,7 @@ mod tests {
                 rehash: false,
                 unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
+                carry_unmounted: None,
                 allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
@@ -5096,6 +5148,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            carry_unmounted: None,
             allow_absent: false,
             temp_dir: None,
             progress: Some(progress),
@@ -5143,6 +5196,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            carry_unmounted: None,
             allow_absent: false,
             temp_dir: None,
             progress: None,
@@ -5448,6 +5502,7 @@ mod tests {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            carry_unmounted: None,
             allow_absent: false,
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -5535,6 +5590,7 @@ mod tests {
                 rehash: false,
                 unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
+                carry_unmounted: None,
                 allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
@@ -5635,6 +5691,7 @@ mod tests {
                 rehash: false,
                 unchecked: Unchecked::NONE,
                 accept_unmounted: Vec::new(),
+                carry_unmounted: None,
                 allow_absent: false,
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,

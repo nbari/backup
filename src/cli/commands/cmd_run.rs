@@ -94,6 +94,20 @@ pub fn command() -> Command {
                 .action(ArgAction::Append),
         )
         .arg(
+            Arg::new("carry-unmounted")
+                .long("carry-unmounted")
+                .help("Allow sources that yield no files because of missing mounts after recovery")
+                .long_help(
+                    "Until a version is recorded after recovery, a run refuses a configured \
+                     source with a missing recorded mount at or above it. It also refuses a \
+                     source directory with a missing mount below it if its walk finds no file \
+                     to scan. If that walk finds a file, the run only warns. A dry run reports \
+                     what would refuse a live run. Use this option to carry the old content \
+                     on purpose.",
+                )
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("allow-absent")
                 .long("allow-absent")
                 .help("A disk destination that is not mounted is absent, not a failure, while another destination seals the version (rotated disks)")

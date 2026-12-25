@@ -1,5 +1,8 @@
 use crate::cli::actions::Action;
+use clap::ArgMatches;
 
-pub const fn dispatch() -> Action {
-    Action::Show {}
+pub fn dispatch(matches: &ArgMatches) -> Action {
+    Action::Show {
+        name: matches.get_one("name").cloned(),
+    }
 }

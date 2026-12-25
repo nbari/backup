@@ -206,6 +206,8 @@ class Disk:
         shown = self.marked(guest, "show").ok("show configured source")
         require("  Directories:\n  └── ".encode() + SOURCE.encode() + b"\n" in shown
                 and b"\n  Files:" not in shown, "unexpected configured source")
+        require(f"Nearest recorded mount: {SOURCE_MOUNT} (mounted)\n".encode() in shown,
+                "source mount is not recorded at the expected path and mounted")
         self.source_parent(guest)
         guest.command((PYTHON, "-Bc", "import os,sys; "
                        "sys.exit(os.path.lexists(sys.argv[1]))", SOURCE)).ok("fresh source placement")

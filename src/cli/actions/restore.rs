@@ -370,6 +370,7 @@ mod tests {
                 ignore_inode: false,
                 ignore_ctime: false,
                 accept_unmounted: Vec::new(),
+                carry_unmounted: false,
                 allow_absent: false,
                 temp_dir: None,
                 wait: false,

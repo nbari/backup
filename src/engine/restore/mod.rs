@@ -1637,6 +1637,7 @@ mod tests {
                 rehash: false,
                 unchecked,
                 accept_unmounted: Vec::new(),
+                carry_unmounted: None,
                 allow_absent: false,
                 temp_dir: None,
                 progress: None,

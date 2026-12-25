@@ -6,7 +6,7 @@ use crate::{
     db::sqlite::{CatalogStatus, DestinationStatus, LatestVersion, Publication, Tally},
     engine::prune::open_catalog,
     storage::{DestinationKind, s3::S3Store},
-    utils::format::{escaped_text, format_duration, utc},
+    utils::format::{escaped_path, escaped_text, format_duration, utc},
 };
 use anyhow::Result;
 use indicatif::BinaryBytes;
@@ -88,7 +88,7 @@ impl Report {
     /// alone, none has credit without its evidence on record, no
     /// destination's published catalog is to be replaced by a fresh one, it
     /// is not dated ahead of the clock, and it is not older than the limit
-    /// given.
+    /// given. It did not carry entries for a missing mount.
     #[must_use]
     pub fn ok(&self) -> bool {
         self.reasons.is_empty()
@@ -456,6 +456,23 @@ fn reasons(
     }
     if catalog.destinations.is_empty() {
         reasons.push("No destination configured".to_owned());
+    }
+    let missing = &catalog.missing_mounts;
+    if !missing.paths.is_empty() {
+        let paths: Vec<_> = missing
+            .paths
+            .iter()
+            .map(|path| escaped_path(path))
+            .collect();
+        let more = if missing.more == 0 {
+            String::new()
+        } else {
+            format!(" ({} more)", missing.more)
+        };
+        reasons.push(format!(
+            "Latest version carried entries for missing mounts at or around: {}{more}",
+            paths.join(", ")
+        ));
     }
     if let Some(latest) = catalog.latest {
         let ahead = latest.completed_at.saturating_sub(now);

@@ -297,6 +297,7 @@ async fn stopping_during_the_copy_leaves_only_manifests() -> Result<()> {
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: Vec::new(),
+            carry_unmounted: None,
             allow_absent: false,
             temp_dir: None,
             progress: None,

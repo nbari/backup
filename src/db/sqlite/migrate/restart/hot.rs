@@ -13,7 +13,7 @@ pub(super) async fn command(dir: &Path, args: &str) -> Result<()> {
         .try_get_matches_from(std::iter::once("backup").chain(args.split_whitespace()))?;
     let action = dispatch::handler(&matches)?;
     match action {
-        Action::Show => actions::show::handle(&globals),
+        Action::Show { name } => actions::show::handle(&globals, name.as_deref()),
         Action::Status { .. } => actions::status::handle(action, &globals),
         Action::Verify { .. } => actions::verify::handle(action, &globals).await,
         Action::View { .. } => actions::view::handle(action, &globals),

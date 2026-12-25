@@ -336,7 +336,16 @@ One of the version before that nothing is mounted on now (`unmounted_above`;
 not the directory that was mounted on itself) is not gone into, nor is the
 way to it trusted when it is missing or no directory: an unread root (and
 still a mount point) until `run --accept-unmounted` lets go what is at or
-below the path. Directories, symlinks (the bytes they
+below the path. Live and dry runs warn once per missing mount unless `-q`.
+Until a version newer than the latest recovered publication's `latest_version`
+is completed, run refuses a source with missing recorded mounts at or above it
+before admission and again after scanning, unless `--carry-unmounted`. After
+scanning it also refuses a source directory with a missing mount below it if
+its walk queued no file. Neither refusal records a version; dry run warns
+instead. Repair, prune and destination edits do not end the check.
+`show NAME` checks all recorded mounts at or above each source, nearest first,
+and below each source directory, by `volume_gone`, which follows a link on
+the way as the walk does not. Unnamed `show` checks none. Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own
 kind (`Entries.kind`, `utils::stat::Special`), with no content (a source
 root's own entry is keyed by its own path and the empty name, `entry_key`
@@ -1035,7 +1044,8 @@ asks it), no destination has `publication_fresh` (stricter than `view`:
 credit stays on a distrusted catalog until `verify --repair`, and every call
 says so until a fresh publication is acknowledged), the version is not dated
 more than `CLOCK_TOLERANCE` ahead of the clock, and it is not older than
-`--max-age`: exit 0, else 1 after the reasons. A floor
+`--max-age`, and no missing-mount unread roots are recorded for it (bounded
+sample and count; not waived by `--allow-behind`): exit 0, else 1 after the reasons. A floor
 with no credit and no retained head, in a catalog with a recovered
 publication, is told as not published since the recovery, not as a
 withdrawn credit. Text output escapes control characters

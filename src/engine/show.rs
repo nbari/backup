@@ -1,13 +1,82 @@
 use crate::{
     db::sqlite::{NeedsMigration, SqliteCatalog, UnsupportedFormat},
-    engine::lock::CatalogBusy,
+    engine::{lock::CatalogBusy, prune::open_catalog, walk::volume_gone},
     utils::format::escaped_path,
 };
 use anyhow::{Context, Result, anyhow};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
+
+pub(crate) struct SourceMounts<'a> {
+    pub(crate) above: Vec<(&'a Path, &'static str)>,
+    pub(crate) below: Vec<(&'a Path, &'static str)>,
+}
+
+pub(crate) struct RecordedMounts(HashMap<PathBuf, &'static str>);
+
+impl RecordedMounts {
+    pub(crate) fn of(&self, source: &Path, directory: bool) -> SourceMounts<'_> {
+        let above = source
+            .ancestors()
+            // A configured file is on the mount of the directory it is in.
+            .skip(usize::from(!directory))
+            .filter_map(|path| {
+                self.0
+                    .get_key_value(path)
+                    .map(|(key, &state)| (key.as_path(), state))
+            })
+            .collect();
+        let mut below = Vec::new();
+        if directory {
+            below.extend(self.0.iter().filter_map(|(path, &state)| {
+                (path != source && path.starts_with(source)).then_some((path.as_path(), state))
+            }));
+            below.sort_unstable();
+        }
+        SourceMounts { above, below }
+    }
+}
+
+/// Show one backup and look at only its relevant recorded mount points.
+pub(crate) fn named(config_dir: &Path, name: &str) -> Result<(BackupDefinition, RecordedMounts)> {
+    let catalog = open_catalog(config_dir, name)?;
+    let backup = definition(name.to_owned(), &catalog)?;
+    let mounts = catalog.mount_points()?;
+    drop(catalog);
+    let mut relevant = HashMap::new();
+    for source in backup.directories.iter().chain(&backup.files) {
+        relevant.extend(
+            source
+                .ancestors()
+                .filter_map(|path| mounts.get_key_value(path))
+                .map(|(path, &recorded)| (path, recorded)),
+        );
+    }
+    for (path, &recorded) in &mounts {
+        if backup
+            .directories
+            .iter()
+            .any(|source| path != source && path.starts_with(source))
+        {
+            relevant.insert(path, recorded);
+        }
+    }
+    let states = relevant
+        .into_iter()
+        .map(|(path, recorded)| {
+            let state = match volume_gone(path, recorded) {
+                Some(false) => "mounted",
+                Some(true) => "not mounted",
+                None => "cannot tell",
+            };
+            (path.clone(), state)
+        })
+        .collect();
+    Ok((backup, RecordedMounts(states)))
+}
 
 pub struct BackupDefinition {
     pub name: String,
@@ -66,22 +135,26 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
                 return Err(err).with_context(|| format!("Cannot open {}", escaped_path(&db_file)));
             }
         };
-        backups.push(BackupDefinition {
-            name,
-            note: None,
-            directories: catalog.configured_directories()?,
-            files: catalog.configured_files()?,
-            // By their labels: a stored target is never printed.
-            destinations: catalog
-                .destinations()?
-                .iter()
-                .map(crate::db::sqlite::Destination::described)
-                .collect(),
-            recipients: catalog.recipients()?.len(),
-        });
+        backups.push(definition(name, &catalog)?);
     }
 
     Ok(backups)
+}
+
+fn definition(name: String, catalog: &SqliteCatalog) -> Result<BackupDefinition> {
+    Ok(BackupDefinition {
+        name,
+        note: None,
+        directories: catalog.configured_directories()?,
+        files: catalog.configured_files()?,
+        // By their labels: a stored target is never printed.
+        destinations: catalog
+            .destinations()?
+            .iter()
+            .map(crate::db::sqlite::Destination::described)
+            .collect(),
+        recipients: catalog.recipients()?.len(),
+    })
 }
 
 fn get_db_files(dir: &Path) -> Result<Vec<PathBuf>> {

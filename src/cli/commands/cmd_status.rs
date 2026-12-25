@@ -16,7 +16,8 @@ pub fn command() -> Command {
              target), no destination's credit lacks its record of the published catalog \
              (run `backup verify` then), no destination's published catalog is to be \
              replaced by a fresh one (told on every call until a fresh one is \
-             acknowledged), it is not dated more than five minutes ahead of the clock, \
+             acknowledged), the latest version did not carry entries for missing mounts, \
+             it is not dated more than five minutes ahead of the clock, \
              and, with --max-age, it completed no longer ago than that.\n\n\
              A rotated disk that is away does not seal the latest version: with \
              --allow-behind, a destination (enrolled and not detached, a disk or an S3 \

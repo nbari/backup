@@ -249,12 +249,22 @@ version to each destination that lacks them:
 - A directory that a volume is mounted on is remembered as a mount point, and
   so is the mount point of the volume each source and each configured file is
   on. When the volume is not mounted in a later run, what was on it stays in the
-  version, and the skipped-files log says so. That holds whether its mount point
-  is left as an empty directory, removed with it, or replaced, and whether a
-  directory on the way to it is. Once the volume is gone for good,
+  version. The run warns once per missing mount point (also in a dry run,
+  unless `-q`), and the skipped-files log says what was left unread.
+  `status` reports it from the latest version, even if it is sealed. That
+  holds if the mount point or a directory on the way to it is missing or
+  replaced, or if the mount point is left as an empty directory.
+  Once the volume is gone for good,
   `backup run <name> --accept-unmounted <path>` lets go every mount point at or
   below the path, and what was on them ends. A path with no mount point at or
   below it is reported, and the run goes on.
+- Until a run records a version after recovery, it refuses a source with a
+  missing recorded mount at or above it. It also refuses a source directory
+  with a missing mount below it if its walk finds no file to scan; if it
+  finds a file, the run only warns. A dry run warns of the same refusals.
+  Use `backup show NAME` to check the recorded mount points. Mount the
+  volume, let go of a mount that is gone for good, or use `--carry-unmounted`
+  to keep the old content on purpose.
 - Another volume mounted where one was is not told apart from it: the next run
   backs up what is on the new one, and what was only on the old one ends.
 - A volume mounted on a single file (a bind mount of a file) is not remembered:
@@ -833,7 +843,9 @@ from generation N loses the versions recorded after it.
    verify mybackup --deep` must exit 0. It checks the marker, the newest
    head, the credited catalog (its head, manifest and pieces; the
    credited head can be another than the newest) and the pack copies; it
-   reads no other head.
+   reads no other head. Before resuming runs, use `backup show mybackup` and a
+   dry run to check the source mounts. Repair publishes the catalog but does
+   not lift the source-mount check on the first run after recovery.
 11. Write down the generation the repair reports, with the version ID of
    its head, in place of the note you started from.
 
@@ -1848,13 +1860,18 @@ including contents, links and attributes. Inspect the configured sources:
 
 <!-- drill:show -->
 ```bash
-/usr/local/bin/backup -c "{CONFIG}" show
+/usr/local/bin/backup -c "{CONFIG}" show "{NAME}"
 ```
 
-`show` lists the source paths, not their recorded mount points; no read-only
-listing prints those points. Use the old host's mount records. If a source
-was on the root filesystem, no new mount is needed: create the parent
-directories. Otherwise mount fresh storage at the recorded mount point, not
+`show NAME` lists all recorded mounts at or above each configured source,
+nearest first, and those below each source directory. `mounted` means a
+volume or the recorded directory is there, not that it is the same volume;
+a link on the way is followed here, but not when a run walks a source
+directory to a mount below it.
+Check the full layout against the old host's mount records if available.
+
+If a source was on the root filesystem, no new mount is needed: create the
+parent directories. Otherwise mount fresh storage at the recorded mount point, not
 necessarily at the source's parent. For example, if `SOURCE` was
 `/mnt/data/source` on the volume mounted at `/mnt`, mount at `/mnt` and
 create `data` on that volume. A mount at `/mnt/data` alone does not satisfy
@@ -1862,14 +1879,22 @@ the record for `/mnt`. Recreate any mounts within the source too, and put
 their restored data on those volumes, not under unmounted placeholders.
 
 If you do not know the old layout, do not start with a live run. Preview
-with the run command's `--dry-run` option and read its skipped-files log:
-an unmounted recorded volume is named there. Without a mount there, the
-backup can carry its old entries and seal a version without scanning
-the placed files. Use `--accept-unmounted` for the reported path only if
+with `backup run NAME --dry-run` and read its warnings and skipped-files log.
+Until a run records a version after recovery, it refuses before admitting
+destinations if a recorded mount at or above a source is missing. It checks
+again after the scan, and also refuses a source directory with a missing mount
+below it if its walk found no file to scan. If the walk found a file, there is
+only a warning for a missing mount below. A refusal records no version, though
+packs already sent during the scan can remain. A preview warns instead of
+refusing. Use `--accept-unmounted` for the reported path only if
 the old mount is gone for good and the replacement layout and its data
 are ready. It tells the scan to stop carrying entries just because that
 mount is missing: paths now absent can be recorded as deletions. Preview
-again before writing.
+again before writing. Use `--carry-unmounted` only to seal a version with
+the old content on purpose. Once a version is recorded, the ordinary rule
+applies even if publication of that version failed: a run can succeed without
+scanning what was on the missing mount. Repair, prune and destination edits
+do not record a version and do not end this check.
 
 For a single directory below the mount, make sure `SOURCE` does not exist;
 never use `/`, copy over a live source, or copy into an unmounted
@@ -2597,6 +2622,9 @@ Show configured backups:
 backup show
 ```
 
+Give `backup show mybackup` to check the recorded mount points of that backup's
+configured sources. Without a name, `show` does not look at any source mount.
+
 Browse the backed-up file tree of a snapshot (alias: `browse`):
 
 ```bash
@@ -3064,8 +3092,12 @@ fresh publication owed, a credit without evidence, a store refused by its
 record) stays. The JSON object is the same; only `ok` and the reasons
 differ.
 
-`status` is stricter than `view` in four cases:
+`status` is stricter than `view` in these cases:
 
+- **Entries were carried for a missing source mount.** `status` names the
+  first few unread paths of the latest version and counts the rest. It does
+  not check whether the volumes are mounted now. This is still a reason with
+  `--allow-behind`, even if the version is sealed.
 - **A fresh publication is owed.** The catalog may have on record that the
   catalog published at a destination must be replaced by a fresh one: a piece
   of it was found missing or damaged there, or the local evidence of it was

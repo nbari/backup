@@ -2445,6 +2445,24 @@ impl SqliteCatalog {
         )?)
     }
 
+    /// Whether recovery is on record and no newer version has completed.
+    pub(crate) fn before_first_recovered_version(&self) -> Result<bool> {
+        Ok(self.pool.get()?.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM (
+                     SELECT latest_version FROM Publications
+                     WHERE recovered = 1 ORDER BY gen DESC LIMIT 1
+                 ) AS recovery
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM Versions
+                     WHERE version_id > recovery.latest_version AND completed_at IS NOT NULL
+                 )
+             )",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The version `version` of the backup `name`, when a run completed it
     /// and it was not removed: what every command that takes a version asks.
     ///

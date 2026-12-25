@@ -2,9 +2,13 @@
 //! of each destination, in one read.
 
 use super::{BARRIER_PENDING, SqliteCatalog, format_number, owed_publication_in, version_seals_in};
-use crate::storage::{DestinationKind, retention::Retention};
+use crate::{
+    engine::walk::missing_mount,
+    storage::{DestinationKind, retention::Retention},
+};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 
 #[cfg(test)]
 mod tests;
@@ -164,8 +168,34 @@ pub struct CatalogStatus {
     pub completed: u64,
     pub pruned: u64,
     pub latest: Option<LatestVersion>,
+    pub(crate) missing_mounts: MissingMounts,
     /// In destination order.
     pub destinations: Vec<DestinationStatus>,
+}
+
+/// Unread roots where a recorded mount was missing, not a live mount check.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MissingMounts {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) more: u64,
+}
+
+fn missing_mounts(conn: &Connection, version: i64) -> Result<MissingMounts> {
+    const SHOWN: usize = 3;
+    let mut stmt =
+        conn.prepare("SELECT reason, path FROM UnreadRoots WHERE version_id = ?1 ORDER BY path")?;
+    let mut rows = stmt.query([version])?;
+    let mut sample = MissingMounts::default();
+    while let Some(row) = rows.next()? {
+        if missing_mount(row.get_ref(0)?.as_str()?).is_some() {
+            if sample.paths.len() < SHOWN {
+                sample.paths.push(OsString::from_vec(row.get(1)?).into());
+            } else {
+                sample.more += 1;
+            }
+        }
+    }
+    Ok(sample)
 }
 
 impl SqliteCatalog {
@@ -436,6 +466,10 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
         completed: u64::try_from(completed)?,
         pruned: u64::try_from(pruned)?,
         latest,
+        missing_mounts: latest.map_or_else(
+            || Ok(MissingMounts::default()),
+            |latest| missing_mounts(conn, latest.version),
+        )?,
         destinations,
     })
 }
