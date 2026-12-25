@@ -180,10 +180,7 @@ fn count_compaction_rewrites_fully_live_small_pieces_below_the_byte_cap() -> Res
         let (map, next) = fx.finish(&plans, 0, u64::from(page) + 2)?;
         assert!(map.pieces().len() <= 4);
         let expected = if page < 2 { 1 } else { 2 };
-        assert_eq!(
-            kept.as_slice().iter().map(|p| p.pages).sum::<u16>(),
-            expected
-        );
+        assert_eq!(kept.iter().map(|p| p.pages).sum::<u16>(), expected);
         assert!(
             map.pieces().try_fold(0, |sum, p| Ok::<_, anyhow::Error>(
                 sum + u32::from(p?.pages)
