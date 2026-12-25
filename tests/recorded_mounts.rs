@@ -705,9 +705,13 @@ async fn status_reports_only_a_sample_of_the_latest_recorded_mount_losses() -> R
 #[tokio::test]
 async fn a_mount_once_recorded_at_the_path_of_a_configured_file_does_not_hold_it() -> Result<()> {
     let backup = Backup::recovered().await?;
+    // Without the real mounts on record, such as `/`.
+    rusqlite::Connection::open(backup.cfg.join(format!("{NAME}.db")))?
+        .execute("DELETE FROM MountPoints", [])?;
     backup.record_mount(&backup.extra, (7, 2))?;
     let shown = success(backup.cli(&["show", NAME])?)?;
     assert!(!shown.contains(&format!("{} (", escaped_path(&backup.extra))));
+    assert!(shown.contains("No mount point on record at or above the directory of this file."));
     for (version, content) in [(2, b"read again"), (3, b"and later!")] {
         fs::write(&backup.extra, content)?;
         let output = backup.cli(&["run", NAME])?;
@@ -764,7 +768,9 @@ async fn files_found_in_other_sources_do_not_excuse_one_without_any() -> Result<
         escaped_path(&below)
     );
     assert!(refusal.contains(&named), "{refusal}");
-    assert!(!refusal.contains("aaa") && !refusal.contains("zzz"));
+    for name in ["aaa", "zzz"] {
+        assert!(!refusal.contains(&escaped_path(&base.join(name))));
+    }
     assert_eq!(backup.catalog()?.latest_version()?, Some(1));
     Ok(())
 }

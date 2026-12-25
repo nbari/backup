@@ -259,7 +259,8 @@ version to each destination that lacks them:
   below the path, and what was on them ends. A path with no mount point at or
   below it is reported, and the run goes on.
 - Until a run records a version after recovery, it refuses a source with a
-  missing recorded mount at or above it. It also refuses a source directory
+  missing recorded mount at or above it (for a configured file, at or above
+  the directory it is in). It also refuses a source directory
   with a missing mount below it if its walk finds no file to scan; if it
   finds a file, the run only warns. A dry run warns of the same refusals.
   Use `backup show NAME` to check the recorded mount points. Mount the
@@ -1863,11 +1864,11 @@ including contents, links and attributes. Inspect the configured sources:
 /usr/local/bin/backup -c "{CONFIG}" show "{NAME}"
 ```
 
-`show NAME` lists all recorded mounts at or above each configured source,
-nearest first, and those below each source directory. `mounted` means a
-volume or the recorded directory is there, not that it is the same volume;
-a link on the way is followed here, but not when a run walks a source
-directory to a mount below it.
+`show NAME` lists all recorded mounts at or above each configured source (for
+a file, at or above the directory it is in), nearest first, and those below
+each source directory. `mounted` means a volume or the recorded directory is
+there, not that it is the same volume; a link on the way is followed here,
+but not when a run walks a source directory to a mount below it.
 Check the full layout against the old host's mount records if available.
 
 If a source was on the root filesystem, no new mount is needed: create the
@@ -1881,7 +1882,8 @@ their restored data on those volumes, not under unmounted placeholders.
 If you do not know the old layout, do not start with a live run. Preview
 with `backup run NAME --dry-run` and read its warnings and skipped-files log.
 Until a run records a version after recovery, it refuses before admitting
-destinations if a recorded mount at or above a source is missing. It checks
+destinations if a recorded mount at or above a source directory, or at or
+above the directory a configured file is in, is missing. It checks
 again after the scan, and also refuses a source directory with a missing mount
 below it if its walk found no file to scan. If the walk found a file, there is
 only a warning for a missing mount below. A refusal records no version, though

@@ -28,7 +28,7 @@ does not say that it is the same volume, and the text must not claim it.
 The catalog does not keep which sources a version was made with, so the text
 does not say that a source was backed up on that mount point, nor that it was
 added since: the run goes by the path alone, and so does this listing. Where
-nothing is recorded at or above a source, and in a backup without a completed
+nothing is recorded there, and in a backup without a completed
 version, it says that no mount point is on record.
 
 `show` without a name keeps its output and looks at no mount: such a look can
@@ -67,8 +67,9 @@ replacement can change publication credit without completing a version and
 do not lift the check.
 
 A guarded run refuses a configured source with a missing recorded mount at
-or above it. The refusal names the sources and mounts, says that no version
-was recorded, and gives the choices:
+or above it (for a file, at or above the directory it is in). The refusal
+names the sources and mounts, says that no version was recorded, and gives
+the choices:
 
 - mount the volume at the recorded point;
 - `--accept-unmounted PATH`, when the old mount is gone for good and the data

@@ -88,7 +88,12 @@ fn print_tree(label: &str, entries: &[PathBuf], mounts: Option<&RecordedMounts>,
                     );
                 }
             } else {
-                println!("  {branch} No mount point on record at or above this source.");
+                let on = if directory {
+                    "this source"
+                } else {
+                    "the directory of this file"
+                };
+                println!("  {branch} No mount point on record at or above {on}.");
             }
             for (path, state) in source.below {
                 println!(

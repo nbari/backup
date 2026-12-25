@@ -339,13 +339,15 @@ still a mount point) until `run --accept-unmounted` lets go what is at or
 below the path. Live and dry runs warn once per missing mount unless `-q`.
 Until a version newer than the latest recovered publication's `latest_version`
 is completed, run refuses a source with missing recorded mounts at or above it
-before admission and again after scanning, unless `--carry-unmounted`. After
+(for a configured file, at or above its directory: `gone_above`) before
+admission and again after scanning, unless `--carry-unmounted`. After
 scanning it also refuses a source directory with a missing mount below it if
 its walk queued no file. Neither refusal records a version; dry run warns
 instead. Repair, prune and destination edits do not end the check.
-`show NAME` checks all recorded mounts at or above each source, nearest first,
-and below each source directory, by `volume_gone`, which follows a link on
-the way as the walk does not. Unnamed `show` checks none. Directories, symlinks (the bytes they
+`show NAME` checks all recorded mounts at or above each source (for a
+configured file, its directory), nearest first, and below each source
+directory, by `volume_gone`, which follows a link on the way as the walk does
+not. Unnamed `show` checks none. Directories, symlinks (the bytes they
 hold, never followed), pipes, sockets and devices are entries of their own
 kind (`Entries.kind`, `utils::stat::Special`), with no content (a source
 root's own entry is keyed by its own path and the empty name, `entry_key`
