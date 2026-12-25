@@ -6,15 +6,11 @@ development README, run from each kind of destination between 2026-12-22 and
 run with the placeholders replaced; some cases add `--generation` or
 `--at-least`. Separate steps make the test data and check the results.
 
-Each recovery started without anything of the old machine. What a user has to
-keep for that:
-
-- the recovery phrase and the address of the destination;
-- as an added recipient, the backup reference too;
-- for S3, the host settings and access to the credentials;
-- a catalog generation noted while the backup was healthy, to tell an older
-  catalog from the newest, and the mount layout of the sources, for the first
-  run.
+Each recovery started without the old machine's local backup state. Keep your
+phrase and destination address; an added recipient also needs the backup
+reference. For S3, keep the host settings and access to credentials. If you
+recorded a healthy generation, use `--at-least` to reject catalogs older than
+that record. Keep the source paths and mount layout for the first run.
 
 ## Summary
 
@@ -64,15 +60,15 @@ In the container drills also:
 - `backup` refuses an added recipient at a catalog published before they were
   added, a `--at-least` above the newest generation, a generation whose head
   was pruned, and a restore of an expired version.
-- When the question before the installation names an unexpected generation, the
-  drill does not answer `yes`, and nothing is installed. `backup` cannot know
-  that a generation is not the expected one without `--at-least`.
+- In a separate case, the drill expected a different generation from the one
+  displayed. It withheld `yes` and checked that no catalog was installed.
 - An upload in parts that the drill left open is found and aborted (RustFS,
   AWS and R2).
 - A later prune, after a real wait of more than 24 hours, sweeps the old
   catalog objects, and recovery still works after it.
-- At the end the drill deletes what it stored and its containers, and verifies
-  that they are gone.
+- At the end, each drill verified that its backup objects and temporary run
+  resources were gone. The separately kept reports, logs and credential handoff
+  were outside that check.
 
 ## Times
 
