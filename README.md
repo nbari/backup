@@ -3051,10 +3051,10 @@ Current limits of `restore`:
   was at work): take the copy when no command runs.
 - Chunks are written to the file's temporary copy as they are opened, so the
   restore's memory use does not grow with the size of the files. It grows with
-  their number: a restore keeps a record of every file of the version, also to
-  restore only one. With a million files, 0.5.2 took up to 420 MiB. The
-  temporary file is put in place after its complete content matches the
-  catalog.
+  their number, and with very long paths: a restore keeps a record of every
+  file of the version, even when it restores only one. With a million files,
+  0.5.2 took up to 420 MiB. The temporary file is put in place after its
+  complete content matches the catalog.
 - What is there is looked at (without `--overwrite`) before any content is
   fetched, so a restore that is run again into the same directory fetches
   only what is still missing (see *A restore run again* above).
