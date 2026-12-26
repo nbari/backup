@@ -567,6 +567,10 @@ elif sys.argv[2] == "rm":
         self.assertIn("could not remove the S3 credential files below ", row["reason"])
         self.assertNotIn("container", row["reason"])
         self.assertNotIn(b"could not prove the removal", result.stderr)
+        # One that stays does not keep the others.
+        root = self.work / "small-100-s3"
+        self.assertEqual([path.name for path in (root / "credentials").iterdir()], ["access"])
+        self.assertFalse(list(root.glob("**/config.yml")))
 
     def test_readiness_waits_for_a_good_answer(self) -> None:
         service = RustFS(self.root, lambda: None)

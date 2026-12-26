@@ -226,8 +226,14 @@ class RustFS:
         return "RustFS running: unknown; OOM-killed: unknown"
 
     def remove_credentials(self) -> None:
+        failure = None
         for path in (self.private / "access", self.private / "secret", self.home / "config.yml"):
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                failure = error
+        if failure is not None:
+            raise failure
 
     def inventory(self) -> tuple[int, int]:
         self.guard()

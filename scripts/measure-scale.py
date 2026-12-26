@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -175,9 +176,10 @@ def benchmark(args: argparse.Namespace) -> int:
                                             reason, f"could not remove the S3 credential files below {root}")))
                                 if reason:
                                     experiment.stage = "cleanup"
-                                    emit(experiment.row() | {"status": "failed", "reason": reason})
-                                    print(f"{kind}/{destination}/cleanup: {reason}", file=sys.stderr)
                                     failed = True
+                                    emit(experiment.row() | {"status": "failed", "reason": reason})
+                                    with contextlib.suppress(OSError):
+                                        print(f"{kind}/{destination}/cleanup: {reason}", file=sys.stderr)
                             if left and left[-1][1] == root:
                                 kept = True
                             elif not args.keep or guard.signum is not None:
