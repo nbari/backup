@@ -3353,20 +3353,22 @@ fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<CatalogManager>>> {
     )
 }
 
+/// One connection per logical CPU (falling back to 1), capped at 32. `SQLite`
+/// serializes writers under WAL, so a larger pool mainly helps concurrent reads.
+pub(crate) fn pool_size() -> Result<u32> {
+    let logical = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    Ok(u32::try_from(cmp::min(logical, 32))?)
+}
+
 /// A pool of connections that `manager` opens, kept supplied by `threads`,
 /// which the pool keeps for as long as it lives and no longer.
 fn pool_of<M: ManageConnection>(
     manager: M,
     threads: Arc<ScheduledThreadPool>,
 ) -> Result<Arc<Pool<M>>> {
-    // One connection per logical CPU (falling back to 1), capped at 32. SQLite
-    // serializes writers under WAL, so a larger pool mainly helps concurrent reads.
-    let logical = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let pool_size = u32::try_from(cmp::min(logical, 32))?;
-
     Ok(Arc::new(
         Pool::builder()
-            .max_size(pool_size)
+            .max_size(pool_size()?)
             .thread_pool(threads)
             .build(manager)?,
     ))

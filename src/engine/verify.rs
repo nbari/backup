@@ -1541,6 +1541,9 @@ mod tests {
         build(&[("a.txt", b"hello world")], dest_count, false).await
     }
 
+    /// Destinations enough to run out of descriptors if each held a file.
+    const MANY: usize = 72;
+
     #[test]
     fn publication_credits_many_destinations_under_a_low_descriptor_limit() -> Result<()> {
         use rustix::process::{Resource, Rlimit, setrlimit};
@@ -1567,11 +1570,16 @@ mod tests {
         }
 
         // Both limits are set in the child because a scan raises the soft limit.
+        // The run holds two directories per destination and two files per
+        // connection of its pool. The third per destination is room for what
+        // else is open, handles that SQLite keeps of closed connections
+        // included. Holding one more file per destination uses all of it up.
+        let limit = u64::try_from(3 * MANY)? + 2 * u64::from(crate::db::sqlite::pool_size()?);
         setrlimit(
             Resource::Nofile,
             Rlimit {
-                current: Some(224),
-                maximum: Some(224),
+                current: Some(limit),
+                maximum: Some(limit),
             },
         )?;
         tokio::runtime::Builder::new_current_thread()
@@ -1583,8 +1591,8 @@ mod tests {
     async fn credit_many_destinations() -> Result<()> {
         use crate::engine::publish::paged_testing::{Event, with_hook};
 
-        let fx = build(&[], 72, false).await?;
-        assert_eq!(acked(&fx)?, vec![1; 72]);
+        let fx = build(&[], MANY, false).await?;
+        assert_eq!(acked(&fx)?, vec![1; MANY]);
         let ran = with_hook(
             |event| {
                 anyhow::ensure!(event != Event::Kept, "stop before sending");
@@ -1594,11 +1602,11 @@ mod tests {
         )
         .await;
         assert!(ran.is_err_and(|err| format!("{err:#}").contains("stop before sending")));
-        assert_eq!(fx.catalog()?.pending_paged_publications()?.len(), 72);
+        assert_eq!(fx.catalog()?.pending_paged_publications()?.len(), MANY);
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
-        assert_eq!(acked(&fx)?, vec![2; 72]);
+        assert_eq!(acked(&fx)?, vec![2; MANY]);
         assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
         Ok(())
     }
