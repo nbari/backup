@@ -159,3 +159,107 @@ async fn expiry_rechecks_the_same_bound_version_and_both_locks() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn ignored_or_unknown_completion_stops_versioned_prune_at_the_temporary_name() -> Result<()> {
+    for accepted in [true, false] {
+        let mock = bucket(false).await;
+        let (_root, dir, sites) = versioned_sites(&[&mock])?;
+        mock.add_hook(move |request, state| {
+            if request.method != "POST" || !request.query.contains_key("uploadId") {
+                return None;
+            }
+            if accepted {
+                let mut forwarded = request.clone();
+                forwarded.headers.remove("if-none-match");
+                Some(state.answer(&forwarded).into())
+            } else {
+                Some(Reply::error(403, "AccessDenied").into())
+            }
+        });
+        let error = pass(&sites, &dir, 0)
+            .await
+            .err()
+            .context("preflight passed")?;
+        assert_eq!(
+            format!("{error:#}").contains("this versioned S3 bucket cannot be pruned"),
+            accepted,
+            "{error:#}"
+        );
+        assert_eq!(counts(&mock), (0, 0, 0));
+        assert!(
+            mock.state()
+                .log
+                .iter()
+                .any(|entry| entry.contains("/.tmp/probe-") && entry.ends_with("?uploadId"))
+        );
+        assert!(
+            mock.state()
+                .objects
+                .keys()
+                .all(|name| !name.contains("/packs/"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_canary_and_reused_receipt_do_not_send_another_probe() -> Result<()> {
+    use crate::storage::{
+        BlobStore, Namespace, ObjectKey,
+        s3::{S3Store, target::S3Target},
+        spool::Spooled,
+    };
+    let mock = bucket(true).await;
+    let (_root, dir, mut sites) = versioned_sites(&[&mock])?;
+    assert_eq!(pass(&sites, &dir, 0).await?, [Outcome::Wait(at(60))]);
+    let before = mock.state().log.len();
+    for seconds in [60, 61] {
+        let index = sites
+            .entries
+            .iter()
+            .position(|(_, _, store, _)| matches!(store, Store::S3(_)))
+            .context("no versioned store")?;
+        let (dest, _, store, _) = sites.entries.get_mut(index).context("missing store")?;
+        let config = dir
+            .parent()
+            .context("missing config")?
+            .join(format!("key-{}.yml", dest.id));
+        let opened = S3Store::for_prune(
+            &S3Target::parse(&dest.target)?,
+            &Namespace::of(&sites.public),
+            &config,
+            None,
+        )?
+        .test_part_size(4)?
+        .with_write_settings(None)
+        .await?;
+        *store = Store::S3(opened.clone());
+        assert_eq!(pass(&sites, &dir, seconds).await?, [Outcome::Proved]);
+        let blob = Spooled::of(format!("manifest after {seconds} seconds").into_bytes());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        opened.create_spooled(&key, &blob).await?;
+        let name = opened.name(&key);
+        let state = mock.state();
+        assert_eq!(
+            state.objects.get(&name).map(Vec::as_slice),
+            blob.in_memory()
+        );
+        assert_eq!(
+            state
+                .log
+                .iter()
+                .filter(|entry| entry.contains(&name))
+                .collect::<Vec<_>>(),
+            [&format!("PUT {name}?")],
+        );
+    }
+    assert!(
+        mock.state()
+            .log
+            .iter()
+            .skip(before)
+            .all(|entry| !entry.contains("/.tmp/probe-"))
+    );
+    Ok(())
+}

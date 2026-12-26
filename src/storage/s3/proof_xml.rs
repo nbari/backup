@@ -106,6 +106,25 @@ pub(super) fn check_xml(
     .map(|_| ())
 }
 
+pub(super) fn check_listing_proof(
+    xml: &mut Vec<u8>,
+    root: &str,
+    containers: &[&str],
+    allows: impl Fn(&str, &str) -> bool,
+) -> Result<(), Kind> {
+    let omitted = scan_xml(xml, root, true, |parent, name| {
+        allows(parent, name).then_some(if containers.contains(&name) {
+            Field::Container
+        } else {
+            Field::Scalar
+        })
+    })?;
+    if !omitted.is_empty() {
+        omit_fields(xml, omitted);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Field {
     Container,
@@ -114,14 +133,17 @@ pub(super) enum Field {
     Truncated,
     // Listing requests can receive empty placeholders for unrequested fields.
     Empty,
+    Inert,
     // Provider metadata can be a scalar or contain elements.
     Metadata,
 }
 
 pub(super) const INVALID_LISTING: Kind = Kind::Protocol("an invalid S3 listing");
+const UNKNOWN_FIELD: Kind = Kind::Protocol("an S3 listing with an unknown field");
+const INERT_FIELDS: &[&str] = &["ServerSideEncryptionEnabled"];
 
-/// Check a listing before reading its entries. Remove empty extensions so
-/// a deserializer that knows them from another request can ignore them too.
+/// Check the page before reading its entries. Remove empty placeholders
+/// and the listed inert extensions before deserialization.
 pub(super) fn check_listing(
     xml: &mut Vec<u8>,
     root: &str,
@@ -159,7 +181,7 @@ impl Frame<'_> {
         match self.field {
             Field::Container => true,
             Field::Metadata => !self.has_text,
-            Field::Scalar | Field::Cursor | Field::Truncated | Field::Empty => false,
+            Field::Scalar | Field::Cursor | Field::Truncated | Field::Empty | Field::Inert => false,
         }
     }
 
@@ -169,9 +191,43 @@ impl Frame<'_> {
             Field::Container => whitespace,
             Field::Metadata => !self.has_child || whitespace,
             Field::Empty => empty,
-            Field::Scalar | Field::Cursor | Field::Truncated => true,
+            Field::Scalar | Field::Cursor | Field::Truncated | Field::Inert => true,
         }
     }
+}
+
+fn listing_child(
+    tag: &BytesStart<'_>,
+    parent: &Frame<'_>,
+    inert: &mut Vec<&'static str>,
+) -> Result<Option<Field>, Kind> {
+    let name = tag.local_name();
+    let Some(extension) = INERT_FIELDS
+        .iter()
+        .copied()
+        .find(|field| *field == name.as_ref())
+    else {
+        return Ok(None);
+    };
+    if tag.name().prefix() != parent.tag.name().prefix() || inert.contains(&extension) {
+        return Err(INVALID_LISTING);
+    }
+    inert.push(extension);
+    Ok(Some(Field::Inert))
+}
+
+fn check_attributes(tag: &BytesStart<'_>, field: Field, invalid: Kind) -> Result<(), Kind> {
+    for attr in tag.attributes() {
+        let attr = attr.map_err(|_| invalid)?;
+        if matches!(field, Field::Inert)
+            || (!matches!(field, Field::Metadata | Field::Empty)
+                && attr.key.as_ref() != "xmlns"
+                && !attr.key.as_ref().starts_with("xmlns:"))
+        {
+            return Err(invalid);
+        }
+    }
+    Ok(())
 }
 
 fn scan_xml(
@@ -191,6 +247,7 @@ fn scan_xml(
     let mut next_cursor = false;
     let mut field_start = 0;
     let mut omitted = Vec::new();
+    let mut inert = Vec::new();
     let mut truncation = None;
     loop {
         let before = reader.buffer_position();
@@ -201,14 +258,26 @@ fn scan_xml(
                 if listing && name.as_ref() == "Error" {
                     return Err(invalid);
                 }
+                let top = parents.len() == 1;
                 let field = if let Some(parent) = parents.last_mut() {
                     if !parent.child() {
-                        return Err(invalid);
+                        return Err(if matches!(parent.field, Field::Empty) {
+                            UNKNOWN_FIELD
+                        } else {
+                            invalid
+                        });
                     }
-                    match parent.field {
-                        Field::Metadata => Field::Metadata,
-                        _ => fields(parent.tag.local_name().as_ref(), name.as_ref())
-                            .ok_or(invalid)?,
+                    if listing
+                        && top
+                        && let Some(field) = listing_child(tag, parent, &mut inert)?
+                    {
+                        field
+                    } else {
+                        match parent.field {
+                            Field::Metadata => Field::Metadata,
+                            _ => fields(parent.tag.local_name().as_ref(), name.as_ref())
+                                .ok_or(if listing { UNKNOWN_FIELD } else { invalid })?,
+                        }
                     }
                 } else {
                     if seen_root || name.as_ref() != root {
@@ -217,17 +286,9 @@ fn scan_xml(
                     seen_root = true;
                     Field::Container
                 };
-                for attr in tag.attributes() {
-                    let attr = attr.map_err(|_| invalid)?;
-                    if !matches!(field, Field::Metadata | Field::Empty)
-                        && attr.key.as_ref() != "xmlns"
-                        && !attr.key.as_ref().starts_with("xmlns:")
-                    {
-                        return Err(invalid);
-                    }
-                }
+                check_attributes(tag, field, invalid)?;
                 if let Event::Start(tag) = event {
-                    if matches!(field, Field::Truncated | Field::Empty) {
+                    if matches!(field, Field::Truncated | Field::Empty | Field::Inert) {
                         field_start = before;
                     }
                     parents.push(Frame {
@@ -236,7 +297,7 @@ fn scan_xml(
                         has_child: false,
                         has_text: false,
                     });
-                } else if matches!(field, Field::Empty) {
+                } else if matches!(field, Field::Empty | Field::Inert) {
                     omitted.push(byte_range(before, reader.buffer_position())?);
                 }
             }
@@ -246,7 +307,7 @@ fn scan_xml(
                     Field::Truncated => {
                         truncation = Some(byte_range(field_start, reader.buffer_position())?);
                     }
-                    Field::Empty => {
+                    Field::Empty | Field::Inert => {
                         omitted.push(byte_range(field_start, reader.buffer_position())?);
                     }
                     _ => {}
@@ -254,11 +315,7 @@ fn scan_xml(
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
                 if let Some(parent) = parents.last_mut() {
-                    let (empty, whitespace) = character_data(&event).map_err(|()| invalid)?;
-                    if !parent.text(empty, whitespace) {
-                        return Err(invalid);
-                    }
-                    next_cursor |= matches!(parent.field, Field::Cursor) && !empty;
+                    next_cursor |= field_text(parent, &event, invalid)?;
                 } else if !matches!(event, Event::Text(ref text) if xml_whitespace(text.as_ref())) {
                     return Err(invalid);
                 }
@@ -268,9 +325,36 @@ fn scan_xml(
                 return Ok(omitted);
             }
             Event::DocType(_) | Event::Eof => return Err(invalid),
+            _ if parents
+                .last()
+                .is_some_and(|parent| matches!(parent.field, Field::Inert)) =>
+            {
+                return Err(invalid);
+            }
             _ => {}
         }
     }
+}
+
+fn field_text(parent: &mut Frame<'_>, event: &Event<'_>, invalid: Kind) -> Result<bool, Kind> {
+    if matches!(parent.field, Field::Inert)
+        && !matches!(event, Event::Text(text) if text.as_ref().chars().all(xml_char))
+    {
+        return Err(invalid);
+    }
+    let (empty, whitespace) = character_data(event).map_err(|()| invalid)?;
+    if !parent.text(empty, whitespace) {
+        return Err(if matches!(parent.field, Field::Empty) {
+            UNKNOWN_FIELD
+        } else {
+            invalid
+        });
+    }
+    Ok(matches!(parent.field, Field::Cursor) && !empty)
+}
+
+fn xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
 fn byte_range(start: u64, end: u64) -> Result<Range<usize>, Kind> {
@@ -320,6 +404,33 @@ fn xml_whitespace(text: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(super) const INERT_XML: &str =
+    "<ServerSideEncryptionEnabled>true</ServerSideEncryptionEnabled>";
+
+#[cfg(test)]
+pub(super) fn rejected_listing_fields() -> [String; 8] {
+    [
+        "<HasMore>true</HasMore>".to_owned(),
+        INERT_XML.to_ascii_lowercase(),
+        INERT_XML.repeat(2),
+        INERT_XML
+            .replace("Enabled>", "Enabled unexpected=\"1\">")
+            .replace(
+                "</ServerSideEncryptionEnabled unexpected=\"1\">",
+                "</ServerSideEncryptionEnabled>",
+            ),
+        // Namespace declarations too, which other fields may carry.
+        INERT_XML.replacen("Enabled>", "Enabled xmlns=\"urn:x\">", 1),
+        INERT_XML.replace("true", "<Child/>"),
+        INERT_XML.replace("true", "<![CDATA[true]]>"),
+        INERT_XML.replace(
+            "ServerSideEncryptionEnabled",
+            "other:ServerSideEncryptionEnabled",
+        ),
+    ]
+}
+
+#[cfg(test)]
 pub(super) fn mixed_content(xml: &str, container: &str) -> [String; 3] {
     [
         "InternalError",
@@ -332,6 +443,34 @@ pub(super) fn mixed_content(xml: &str, container: &str) -> [String; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inert_listing_text_refuses_comments_and_processing_instructions() {
+        let accepted: Vec<_> = ["<!--comment-->", "<?step yes?>"]
+            .into_iter()
+            .filter(|markup| inert_listing_text(markup).is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+    }
+
+    #[test]
+    fn inert_listing_text_refuses_entities() {
+        assert_eq!(inert_listing_text("true &amp; false"), Err(INVALID_LISTING));
+    }
+
+    fn inert_listing_text(text: &str) -> Result<(), Kind> {
+        let field = INERT_XML.replace("true", text);
+        let mut xml = format!("<ListBucketResult>{field}</ListBucketResult>").into_bytes();
+        check_listing(&mut xml, "ListBucketResult", |_, _| Field::Empty)
+    }
+
+    #[test]
+    fn the_listing_exception_is_not_used_by_strict_control_proofs() {
+        for root in ["DeleteResult", "ObjectLockConfiguration", "Retention"] {
+            let xml = format!("<{root}>{INERT_XML}</{root}>");
+            assert!(check_xml(xml.as_bytes(), root, &[], |_, _| false).is_err());
+        }
+    }
 
     #[test]
     fn s3_xml_proof_allows_whitespace_in_containers_and_text_in_scalars() {

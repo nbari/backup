@@ -4,10 +4,10 @@
 use super::{Lock, RetentionMode, Sample, valid_id};
 use crate::storage::s3::{
     error::{Kind, Op},
-    proof_xml::check_xml,
+    proof_xml::{check_listing_proof, check_xml},
     read::{collect, identity},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use jiff::Timestamp;
 use reqwest::StatusCode;
 use s3m_core::s3::{
@@ -48,9 +48,9 @@ struct Item {
     size: Option<u64>,
 }
 
-fn history(xml: &[u8], bucket: &str, name: &str) -> Result<Option<String>> {
-    check_xml(
-        xml,
+fn history(mut xml: Vec<u8>, bucket: &str, name: &str) -> Result<Option<String>> {
+    check_listing_proof(
+        &mut xml,
         "ListVersionsResult",
         &["Version", "DeleteMarker", "Owner"],
         |parent, field| {
@@ -77,7 +77,8 @@ fn history(xml: &[u8], bucket: &str, name: &str) -> Result<Option<String>> {
         },
     )
     .map_err(|kind| anyhow::anyhow!("{kind}"))?;
-    let page: Page = quick_xml::de::from_reader(xml).context("invalid canary history")?;
+    let page: Page = quick_xml::de::from_reader(xml.as_slice())
+        .map_err(|_| anyhow::anyhow!("invalid canary history"))?;
     ensure!(
         page.name == bucket
             && page.prefix == name
@@ -128,7 +129,7 @@ impl Sample {
             .xml_response(&request, None, false)
             .await
             .map_err(|e| self.store.error(Op::List, &self.key, Kind::of(&e)))?;
-        let id = history(&xml, &self.store.inner.bucket, &name)?;
+        let id = history(xml, &self.store.inner.bucket, &name)?;
         let current = HeadObject::new(&name, None)
             .answer(self.store.s3())
             .await
@@ -300,5 +301,28 @@ impl super::S3Store {
             None => None,
         };
         Ok((active, until))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::s3::proof_xml::{INERT_XML, rejected_listing_fields};
+
+    #[test]
+    fn canary_history_allows_only_the_inert_top_level_text() -> Result<()> {
+        let start = "<ListVersionsResult><Name>b</Name><Prefix>canary</Prefix><KeyMarker/>\
+                     <VersionIdMarker/><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>";
+        let xml = |field: &str| format!("{start}{field}</ListVersionsResult>").into_bytes();
+        assert_eq!(history(xml(INERT_XML), "b", "canary")?, None);
+        for field in rejected_listing_fields() {
+            assert!(history(xml(&field), "b", "canary").is_err(), "{field}");
+        }
+        let version = "<Version><Key>canary</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest>\
+                       <LastModified>2026-12-20T00:00:00Z</LastModified><Size>16</Size></Version>";
+        assert_eq!(history(xml(version), "b", "canary")?.as_deref(), Some("v1"));
+        let nested = version.replace("</Version>", &format!("{INERT_XML}</Version>"));
+        assert!(history(xml(&nested), "b", "canary").is_err());
+        Ok(())
     }
 }

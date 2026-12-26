@@ -1,7 +1,7 @@
 //! The two listings of a versioned head namespace. Neither the current
 //! tip nor a typed inventory (which skips foreign names) suffices here.
 
-use super::{S3Store, canary::valid_id, error::Op, names::Root, proof_xml::check_xml};
+use super::{S3Store, canary::valid_id, error::Op, names::Root, proof_xml::check_listing_proof};
 use crate::{storage::Generation, utils::format::escaped_text};
 use anyhow::{Context, Result, bail, ensure};
 use jiff::Timestamp;
@@ -81,9 +81,9 @@ struct Owner {
     _name: Option<String>,
 }
 
-fn page(xml: &[u8]) -> Result<Page> {
-    check_xml(
-        xml,
+fn page(mut xml: Vec<u8>) -> Result<Page> {
+    check_listing_proof(
+        &mut xml,
         "ListVersionsResult",
         &["Version", "DeleteMarker", "Owner"],
         |parent, field| {
@@ -112,7 +112,8 @@ fn page(xml: &[u8]) -> Result<Page> {
         },
     )
     .map_err(|kind| anyhow::anyhow!("{kind}"))?;
-    quick_xml::de::from_reader(xml).map_err(|_| anyhow::anyhow!("invalid head history XML"))
+    quick_xml::de::from_reader(xml.as_slice())
+        .map_err(|_| anyhow::anyhow!("invalid head history XML"))
 }
 
 impl Entry {
@@ -189,10 +190,10 @@ impl Listing<'_> {
             .xml_response(request, None, false)
             .await
             .map_err(|e| store.error(Op::List, "head versions", super::delete::prune_error(&e)))?;
-        self.read(&xml, request)
+        self.read(xml, request)
     }
 
-    fn read(&self, xml: &[u8], request: &mut ListObjectVersions<'_>) -> Result<Vec<Entry>> {
+    fn read(&self, xml: Vec<u8>, request: &mut ListObjectVersions<'_>) -> Result<Vec<Entry>> {
         let page = page(xml)?;
         ensure!(
             page.name == self.bucket

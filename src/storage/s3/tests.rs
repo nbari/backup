@@ -31,6 +31,13 @@ pub(super) async fn store_with(policy: Policy) -> Result<(Mock, S3Store)> {
     Ok((mock, store))
 }
 
+pub(super) async fn store_with_proof(policy: Policy) -> Result<(Mock, S3Store)> {
+    let (mock, store) = store_with(policy).await?;
+    store.prove_create_only().await?;
+    mock.state().log.clear();
+    Ok((mock, store))
+}
+
 fn store_at(endpoint: String, policy: Policy) -> Result<S3Store> {
     let target = S3Target::parse("s3://mock/bucket/backups")?;
     let credentials = Credentials::new("AKIA", &SecretString::new("secret".into()));
@@ -532,7 +539,7 @@ async fn a_read_that_is_cut_goes_on_only_for_a_blob() -> Result<()> {
 #[tokio::test]
 async fn a_long_blob_goes_up_in_parts() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 100_000,
         ..quick()
     })
@@ -569,7 +576,7 @@ async fn a_long_blob_goes_up_in_parts() -> Result<()> {
 /// completed again, finds no upload, and the object is compared.
 #[tokio::test]
 async fn a_completion_whose_answer_is_lost_is_compared() -> Result<()> {
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })
@@ -603,7 +610,7 @@ async fn a_completion_whose_answer_is_lost_is_compared() -> Result<()> {
 /// a fresh upload; twice at most.
 #[tokio::test]
 async fn a_completion_that_is_refused_starts_again() -> Result<()> {
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })
@@ -655,7 +662,7 @@ async fn a_completion_that_is_refused_starts_again() -> Result<()> {
 /// a pack is the whole object, never a part that a later create takes up.
 #[tokio::test]
 async fn a_stopped_upload_in_parts_is_swept_and_the_pack_is_sent_whole_again() -> Result<()> {
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })
@@ -862,8 +869,8 @@ async fn a_real_server_keeps_the_contract() -> Result<()> {
     ] {
         if let Some(store) = real(policy)? {
             contract::check(&store, true).await?;
-            // The provider refuses a second create, by a PUT and by a
-            // completion, as enrollment proves.
+            // Enrollment requires the PUT refusal and tests the completion
+            // before permitting multipart uploads.
             store.prove_create_only().await?;
         }
     }
@@ -883,6 +890,7 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
     else {
         return Ok(());
     };
+    store.prove_create_only().await?;
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path()).digesting_parts(5 << 20);
     let bytes = bytes((10 << 20) + 1);

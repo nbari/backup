@@ -406,6 +406,46 @@ mod tests {
     }
 
     #[test]
+    fn objects_allow_one_inert_field_per_page_and_keep_entry_metadata() -> Result<()> {
+        use super::super::proof_xml::{INERT_XML, rejected_listing_fields};
+        let first = format!(
+            "<KeyCount>1</KeyCount><IsTruncated>true</IsTruncated>\
+             <NextContinuationToken>t1</NextContinuationToken>{}{INERT_XML}",
+            contents(&["p/a"])
+        );
+        let last = format!(
+            "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>\
+             <ContinuationToken>t1</ContinuationToken>{}{INERT_XML}",
+            contents(&["p/b"])
+        );
+        assert_eq!(
+            check(&FIRST, &page(&first)?, None),
+            Ok(Some("t1".to_string()))
+        );
+        assert_eq!(check(&LATER, &page(&last)?, Some("p/a")), Ok(None));
+        let base = "<KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>";
+        assert_eq!(
+            raw_page(&format!("{base}<HasMore>untrusted</HasMore>")).err(),
+            Some(Kind::Protocol("an S3 listing with an unknown field"))
+        );
+        for field in rejected_listing_fields() {
+            assert!(raw_page(&format!("{base}{field}")).is_err(), "{field}");
+        }
+        let nested = contents(&["p/a"]).replace("</Contents>", &format!("{INERT_XML}</Contents>"));
+        assert_eq!(
+            check(
+                &FIRST,
+                &page(&format!(
+                    "<KeyCount>1</KeyCount><IsTruncated>false</IsTruncated>{nested}"
+                ))?,
+                None,
+            ),
+            Ok(None)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn s3_xml_routine_pages_refuse_unrequested_fields() {
         assert!(object_page(b"<ListVersionsResult/>".to_vec(), false).is_err());
         for field in [

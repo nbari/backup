@@ -9,7 +9,7 @@ use super::{
     Policy,
     error::Kind,
     mock::{Answer, Reply, Request, Upload},
-    tests::{bytes, kind, pack_key, quick, store, store_with},
+    tests::{bytes, kind, pack_key, quick, store, store_with, store_with_proof},
 };
 use crate::storage::{
     AlreadyThere, BlobCopy, BlobStore, ObjectKey, OtherLength, PackEvidence, Undecided,
@@ -268,7 +268,7 @@ async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
     assert!(store.head(&key).await.is_err());
 
     // Nor completes an upload.
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })
@@ -300,7 +300,7 @@ async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
 /// contradicts itself and acknowledges nothing: not a PUT, not a part.
 #[tokio::test]
 async fn two_etags_acknowledge_nothing() -> Result<()> {
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })
@@ -426,7 +426,7 @@ async fn a_sink_that_panics_says_nothing_of_the_copy() -> Result<()> {
 /// fails at once, aborting the upload.
 #[tokio::test]
 async fn an_error_in_a_completion_is_what_its_code_says() -> Result<()> {
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })
@@ -492,7 +492,7 @@ async fn a_redirect_is_not_tried_again() -> Result<()> {
 /// An upload that starts for another object is not used, nor aborted.
 #[tokio::test]
 async fn an_upload_started_for_another_object_is_not_used() -> Result<()> {
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })
@@ -526,7 +526,7 @@ async fn an_upload_started_for_another_object_is_not_used() -> Result<()> {
 /// before the upload is aborted.
 #[tokio::test]
 async fn a_part_that_fails_lets_the_others_end_before_the_abort() -> Result<()> {
-    let (mock, store) = store_with(Policy {
+    let (mock, store) = store_with_proof(Policy {
         part: 1000,
         ..quick()
     })

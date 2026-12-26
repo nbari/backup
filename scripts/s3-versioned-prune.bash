@@ -60,16 +60,27 @@ prepare_case() {
 # Young catalog objects, the destination marker, probes and the third
 # pack must keep their original IDs. Nothing may add a delete marker.
 inventory() {
-  local state="$1" expected="$dir/expected"
+  local state="$1" probes="$2" expected="$dir/expected"
   versions "$root/" | sort >"$dir/after"
   if grep -Eq ' marker |\.canary | null | false$' "$dir/after"; then
     fail "$dir: marker, canary or unexpected version history"
   fi
+  comm -13 "$dir/before" "$dir/after" >"$dir/added"
+  awk -v prefix="$root/.tmp/probe-" -v want="$probes" '
+    index($1, prefix) == 1 {
+      suffix = substr($1, length(prefix) + 1)
+      if (length(suffix) == 32 && suffix ~ /^[0-9a-f]+$/) { seen++; next }
+    }
+    { print }
+    END { if (seen + 0 != want) exit 1 }
+  ' "$dir/added" >"$dir/added-archival" || fail "$dir ($state): wrong number of temporary probes"
   if [[ "$state" == late || "$state" == pending ]]; then
     # No mark has expired a version yet. Only the released head may go.
     awk -v state="$state" -v head="$root/heads/1" 'state == "late" || $1 != head' \
       "$dir/before" >"$expected"
-    diff "$expected" "$dir/after" || fail "$dir ($state): unexpected head cleanup"
+    comm -12 "$dir/before" "$dir/after" | diff "$expected" - ||
+      fail "$dir ($state): unexpected head cleanup"
+    [[ ! -s "$dir/added-archival" ]] || fail "$dir ($state): unexpected new objects"
     no_uploads
     return
   fi
@@ -85,15 +96,15 @@ inventory() {
   comm -23 "$dir/before" "$expected" >"$dir/selected"
   comm -23 "$dir/before" "$dir/after" >"$dir/removed"
   diff "$dir/selected" "$dir/removed" || fail "$dir: wrong versions removed"
-  comm -13 "$dir/before" "$dir/after" >"$dir/added"
-  awk '!/\/catalog-(pieces|manifests)\// {print $1}' "$dir/added" >"$dir/new-heads"
+  awk -v root="$root/" 'substr($1, length(root) + 1) !~ /^catalog-(pieces|manifests)\// {print $1}' \
+    "$dir/added-archival" >"$dir/new-heads"
   printf '%s\n' "$root/heads/4" "$root/heads/5" | diff - "$dir/new-heads" ||
     fail "$dir: unexpected new objects"
   no_uploads
 }
 
 check_restore() {
-  inventory settled
+  inventory settled 1
   "$bin" -c "$cfg" -q verify prot --deep
   if [[ -d "$dir/disk" ]]; then mv "$dir/disk" "$dir/offline"; fi
   phrase="$(<"$dir/phrase")"
@@ -208,6 +219,7 @@ exercise_prune() {
   # The default lets prune run its own short canary, rather than an
   # undated one with RustFS's unreadable unset response. It is stable
   # throughout prune. Start all waits before waiting for the latest.
+  # Each case sends one new challenge here; all later passes reuse it.
   default_lock GOVERNANCE
   for name in "${cases[@]}"; do
     select_case "$name"
@@ -231,11 +243,11 @@ exercise_prune() {
         legal_hold ON
         if [[ "$name" == late ]]; then
           before_expiry recent
-          inventory late
+          inventory late 1
           continue
         fi
         before_expiry held
-        inventory "$name"
+        inventory "$name" 1
         if [[ "$name" == head ]]; then
           grep -qF 'Pending heads at' "$dir/log" || fail "$(cat "$dir/log")"
           disk_packs packs-3
@@ -245,7 +257,7 @@ exercise_prune() {
       timed) before_expiry mark ;;
     esac
     grep -qFx "  Earliest recheck at $target/$name: $retry" "$dir/log" || fail "$(cat "$dir/log")"
-    inventory "$name"
+    inventory "$name" 1
     if [[ "$name" == head ]]; then disk_packs packs-3; fi
   done
   echo "test-s3-protected: dated window: smallest margin ${min_margin}s before the date (needs more than ${prune_timeout}s)"
@@ -258,7 +270,7 @@ exercise_prune() {
         fixture="$dir/hold"
         legal_hold OFF
         prune_case pending
-        inventory pending
+        inventory pending 1
         prune_case apply ;;
       *) prune_case settle ;;
     esac

@@ -548,6 +548,41 @@ fn uploads_page(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn the_upload_sweep_checks_every_page_with_an_inert_field() -> anyhow::Result<()> {
+        use super::super::{
+            proof_xml::{INERT_XML, rejected_listing_fields},
+            tests::{quick, store_with},
+        };
+        let (mock, store) = store_with(super::super::Policy { page: 1, ..quick() }).await?;
+        for i in 0..3 {
+            let name = store.root().probe(i);
+            store.start(&name, &name, false).await?;
+        }
+        let root = "ListMultipartUploadsResult";
+        let close = format!("</{root}>");
+        mock.hook(move |request, state| {
+            request.query.contains_key("max-uploads").then(|| {
+                let mut answer = state.answer(request);
+                answer.body = String::from_utf8_lossy(&answer.body)
+                    .replace(&close, &format!("{INERT_XML}{close}"))
+                    .replace("</Upload>", &format!("{INERT_XML}</Upload>"))
+                    .into_bytes();
+                answer.into()
+            })
+        });
+        assert_eq!(store.sweep_exclusive(std::time::Duration::ZERO).await?, 3);
+        let start = "<ListMultipartUploadsResult><Bucket>b</Bucket><MaxUploads>1</MaxUploads>\
+                     <IsTruncated>false</IsTruncated>";
+        for field in rejected_listing_fields() {
+            let xml = format!("{start}{field}</{root}>");
+            assert!(uploads_xml(xml.into_bytes()).is_err(), "{field}");
+        }
+        let incomplete = format!("{start}<Upload>{INERT_XML}</Upload></{root}>");
+        assert!(uploads_xml(incomplete.into_bytes()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn s3_xml_upload_listings_check_fields_and_cursors() {
         // RustFS 1.0.0 empty upload listing, with empty optional echoes.

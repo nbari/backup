@@ -21,6 +21,8 @@ use crate::storage::{
     retention::{Retention, at},
 };
 use anyhow::Result;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 use std::{
     sync::{
         Arc,
@@ -53,6 +55,9 @@ async fn with_retention(
         .with_clock(Arc::new(move || {
             at(seen.load(Ordering::SeqCst), 500_000_000)
         }));
+    if part == SHORT_PART {
+        store.prove_create_only().await?;
+    }
     Ok((mock, store, now))
 }
 
@@ -69,6 +74,33 @@ fn lock_of(request: &super::mock::Request) -> (Option<&str>, Option<&str>) {
     )
 }
 
+#[tokio::test]
+async fn a_long_single_put_keeps_explicit_retention_and_checksums_the_whole_body() -> Result<()> {
+    let (mock, store, _) =
+        with_retention(SHORT_PART, NO_DEFAULT, days(RetentionMode::Compliance, 1)).await?;
+    store.record_completion(&super::probe::Completion::Ignored);
+    let seen = watch(&mock, |_, _| None);
+    let body = bytes(10);
+    create(&store, &body).await?;
+    let puts = requests(&seen, is_put);
+    let [put] = puts.as_slice() else {
+        anyhow::bail!("expected a single PUT, got {}", puts.len());
+    };
+    assert_eq!(
+        lock_of(put),
+        (Some("COMPLIANCE"), Some("2027-01-02T00:00:01Z"))
+    );
+    assert_eq!(
+        put.headers["x-amz-checksum-sha256"],
+        STANDARD.encode(Sha256::digest(&body))
+    );
+    assert_eq!(
+        put.headers["x-amz-content-sha256"],
+        hex::encode(Sha256::digest(&body))
+    );
+    assert_eq!(put.body, body);
+    Ok(())
+}
 #[tokio::test]
 async fn every_archival_create_carries_the_saved_mode_and_a_date_from_its_own_request() -> Result<()>
 {
@@ -444,6 +476,7 @@ async fn an_unset_retention_sends_no_lock_header() -> Result<()> {
     let (mock, store) = unlocked(SHORT_PART).await?;
     mock.state().lock = Some(DEFAULT_RETENTION.to_string());
     let store = store.with_write_settings(None).await?;
+    store.prove_create_only().await?;
     let seen = watch(&mock, |_, _| None);
     create(&store, &bytes(3)).await?;
     create(&store, &bytes(10)).await?;

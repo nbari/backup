@@ -31,6 +31,9 @@ struct Attempt<'a> {
     row: Record,
     sample: Sample,
     clock: &'a Clock,
+    initial_save: Option<bool>,
+    /// Made in this pass: nothing was sent to its name yet.
+    made: bool,
 }
 
 impl Attempt<'_> {
@@ -60,8 +63,27 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    async fn advance(&mut self) -> Result<Outcome> {
+    async fn begin(&self) -> Result<()> {
         self.fence().await?;
+        if matches!(
+            self.row.phase,
+            Phase::Intended
+                | Phase::Reconcile
+                | Phase::Created
+                | Phase::Challenged
+                | Phase::Started(_)
+                | Phase::Sending(_)
+        ) {
+            self.sample.probe_completion().await?;
+        }
+        // A refused temporary probe has not touched the canary name.
+        if let Some(new) = self.initial_save {
+            self.journal.save(&self.row, new)?;
+        }
+        Ok(())
+    }
+
+    async fn advance(&mut self) -> Result<Outcome> {
         if let Some(until) = self.create().await? {
             return Ok(Outcome::Wait(until));
         }
@@ -221,7 +243,7 @@ impl<'a> Site<'a> {
         journal.legacy(&sample)?;
         let existing = journal.read()?;
         let new = existing.is_none();
-        let row = match existing {
+        let (row, initial_save, made) = match existing {
             Some(mut old)
                 if !matches!(old.phase, Phase::Receipt { .. })
                     || (old.valid(clock())
@@ -240,11 +262,9 @@ impl<'a> Site<'a> {
                     old.manual(&journal.path)
                 );
                 // Only a completed proof depends on the other destinations.
-                if old.cohort != cohort {
-                    old.cohort = cohort;
-                    journal.save(&old, false)?;
-                }
-                old
+                let changed = old.cohort != cohort;
+                old.cohort = cohort;
+                (old, changed.then_some(false), false)
             }
             _ => {
                 let row = Record {
@@ -258,8 +278,7 @@ impl<'a> Site<'a> {
                     late: None,
                     phase: Phase::Intended,
                 };
-                journal.save(&row, new)?;
-                row
+                (row, Some(new), true)
             }
         };
         Ok(Some(Attempt {
@@ -268,6 +287,8 @@ impl<'a> Site<'a> {
             row,
             sample,
             clock,
+            initial_save,
+            made,
         }))
     }
 }
@@ -313,6 +334,13 @@ pub(in crate::engine::prune) async fn prove(
             let Some(mut attempt) = prepared else {
                 return Ok(None);
             };
+            attempt.begin().await.map_err(|err| {
+                if attempt.made {
+                    err
+                } else {
+                    err.context(attempt.row.report())
+                }
+            })?;
             let result = attempt
                 .advance()
                 .await

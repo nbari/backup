@@ -4,7 +4,7 @@ use crate::storage::{
     s3::{
         Policy,
         mock::{ACCOUNT, Reply},
-        tests::{quick, store, store_with},
+        tests::{pack_key, quick, store, store_with, store_with_proof},
     },
     spool::Spooled,
 };
@@ -13,18 +13,20 @@ use anyhow::Context;
 #[tokio::test]
 async fn locked_resends_compare_bytes_on_put_and_completion_only_at_r2() -> Result<()> {
     for part in [16, 4] {
-        let (mock, mut s3) = store_with(Policy { part, ..quick() }).await?;
-        let key = ObjectKey::Head(Generation::new(1)?);
         let head = Spooled::of(b"head-bytes".to_vec());
+        let (mock, mut s3) = store_with_proof(Policy { part, ..quick() }).await?;
+        let key = pack_key(b"head-bytes");
         mock.hook(|request, state| state.r2_rule(request, |_| true));
         s3.create_spooled(&key, &head).await?;
         assert!(s3.create_spooled(&key, &head).await.is_err());
 
         s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
         s3.create_spooled(&key, &head).await?;
-        let other = Spooled::of(b"other-head".to_vec());
+        mock.state()
+            .objects
+            .insert(s3.name(&key), b"other-head".to_vec());
         assert!(
-            s3.create_spooled(&key, &other)
+            s3.create_spooled(&key, &head)
                 .await
                 .is_err_and(|err| err.is::<AlreadyThere>())
         );
@@ -35,7 +37,7 @@ async fn locked_resends_compare_bytes_on_put_and_completion_only_at_r2() -> Resu
 #[tokio::test]
 async fn only_r2_accepts_locked_challenges_and_leaves_locked_probes_for_retry() -> Result<()> {
     for direct in [false, true] {
-        let (mock, mut s3) = store().await?;
+        let (mock, mut s3) = store_with(Policy { part: 4, ..quick() }).await?;
         if direct {
             s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
         }
@@ -50,6 +52,14 @@ async fn only_r2_accepts_locked_challenges_and_leaves_locked_probes_for_retry() 
         assert_eq!(swept?, 0);
         mock.hook(|_, _| None);
         assert_eq!(s3.sweep_exclusive(std::time::Duration::ZERO).await?, 2);
+        mock.state().log.clear();
+        let blob = Spooled::of(b"longer than a part".to_vec());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        s3.create_spooled(&key, &blob).await?;
+        assert_eq!(
+            mock.state().log.as_slice(),
+            [format!("PUT {}?", s3.name(&key))]
+        );
     }
     Ok(())
 }

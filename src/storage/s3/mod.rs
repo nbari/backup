@@ -53,7 +53,7 @@ use std::{
     any::Any,
     fmt,
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -93,8 +93,10 @@ struct Policy {
     pause: Duration,
     /// How many keys a page of a listing asks for.
     page: u32,
-    /// The length of a part: a blob longer than one goes up in parts.
+    /// The length of a part, and the threshold for proved multipart uploads.
     part: u64,
+    /// The maximum length of a single PUT.
+    single_put: u64,
     /// The most parts an upload has: a blob longer than this many parts goes
     /// up in longer ones.
     max_parts: u64,
@@ -111,9 +113,18 @@ impl Default for Policy {
             pause: Duration::from_millis(500),
             page: 1000,
             part: PART,
+            single_put: multipart::MAX_PART,
             max_parts: 10_000,
         }
     }
+}
+
+#[derive(Default, Clone, Copy)]
+enum Multipart {
+    #[default]
+    Unproved,
+    Proved,
+    Ignored,
 }
 
 struct Inner {
@@ -123,6 +134,7 @@ struct Inner {
     /// What the destination is called in a message.
     label: String,
     policy: Policy,
+    multipart: Mutex<Multipart>,
     /// The parts that may be on their way at once, from every upload of the
     /// store.
     parts: Arc<tokio::sync::Semaphore>,
@@ -270,6 +282,14 @@ pub(crate) async fn mocked() -> anyhow::Result<(mock::Mock, S3Store)> {
 }
 
 impl S3Store {
+    #[cfg(test)]
+    pub(crate) fn test_part_size(mut self, part: u64) -> anyhow::Result<Self> {
+        let inner = Arc::get_mut(&mut self.inner)
+            .ok_or_else(|| anyhow::anyhow!("the test store was already shared"))?;
+        inner.policy.part = part;
+        Ok(self)
+    }
+
     /// The store of the backup of `namespace` at `target`, through the client
     /// of the target's host in the s3m config file `config`
     /// ([`open::client`], checked there).
@@ -345,6 +365,7 @@ impl S3Store {
                 bucket: target.bucket().to_string(),
                 label: target.to_string(),
                 policy,
+                multipart: Mutex::default(),
                 parts: Arc::new(tokio::sync::Semaphore::new(PARTS_IN_FLIGHT)),
             }),
             guard: None,

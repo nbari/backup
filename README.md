@@ -422,10 +422,19 @@ spelling (no trailing `/`), and its prefix has only letters, digits, `.`,
 `_`, `-` and `/`.
 
 When an S3 destination is added, `new` and `edit` first check that the service
-refuses to create an object where one is (`If-None-Match: *`, for a PUT and
-for the completion of an upload in parts): every write that must not replace
-what is there rests on it, and a service that ignores it is refused. They
-then write the marker, as at a disk. A destination that is in another of the
+honors the create-only condition on a PUT (`If-None-Match: *`). A service
+that overwrites on a conditional PUT is refused. Some S3-compatible
+providers honor it on PUT but ignore it on multipart upload completion.
+Backup uses multipart upload only for objects larger than 128 MiB and only
+after the destination refuses a completion challenge in the current command.
+Otherwise it uses one conditional PUT, up to 5 GiB minus 5 MiB. Only
+manifests from very large catalogs can need this fallback; a failed PUT
+must be sent again in full, and the service must accept the whole request.
+If the service takes more than a minute to answer after a very long PUT,
+backup sends it again; the create-only condition lets backup check whether
+the first PUT already stored the right bytes.
+An unclear probe answer is an error. `new` and `edit` then write the marker,
+as at a disk. A destination that is in another of the
 backup, or has one in it (the same bucket of the same endpoint, whatever the
 hosts are called, with one prefix inside the other), is refused, and so is
 one inside the objects of the backup. At [R2](#pruning-at-cloudflare-r2)
@@ -466,11 +475,14 @@ What backup assumes of a bucket, and what to set on it:
   writes a small probe under `.tmp/probe-` in the backup's objects
   (at [R2](#pruning-at-cloudflare-r2), under `<prefix>.tmp/<namespace>/`) and
   deletes it when the key is allowed to. A key without delete rights
-  leaves it there, which is no error. In a versioned bucket every probe
-  leaves a noncurrent version, and a delete marker when it is deleted. A
-  lifecycle rule for that prefix (`<prefix>/<namespace>/.tmp/`) that
-  expires its objects, noncurrent versions and expired delete markers keeps
-  them from adding up. See [A protected S3 bucket](#a-protected-s3-bucket).
+  leaves it there, which is no error. Versioned prune also writes a probe
+  before a new canary, and before going on with one whose completion was not
+  refused yet; it leaves the probe under the temporary prefix for the
+  lifecycle rule. In a versioned bucket, deleting a probe by name leaves a
+  noncurrent version and a delete marker. A lifecycle rule for that prefix
+  (`<prefix>/<namespace>/.tmp/`) that expires its objects, noncurrent
+  versions and expired delete markers keeps them from adding up. See
+  [A protected S3 bucket](#a-protected-s3-bucket).
 
 ### A protected S3 bucket
 
@@ -1280,6 +1292,12 @@ access append-only and run prune with access that lifts the restriction.
 
 Use **Enabled** versioning with MFA Delete absent or disabled. Object Lock
 can be on or off. One key is enough; a separate prune key is optional.
+If the provider ignores the create-only condition on multipart upload
+completion, a versioned bucket there prevents pruning the backup, even
+when ordinary backup writes succeed. Prune checks a temporary name before
+starting its versioned canary so this refusal does not leave a second
+canary version under `packs/`. The temporary probe stays for the lifecycle
+rule; the prune key does not need key-only delete permission.
 In addition to the routine grants and bucket checks above, allow
 `s3:ListBucketVersions` on the bucket and `s3:GetObjectVersion` and
 `s3:DeleteObjectVersion` on the backup's objects, including the canary.

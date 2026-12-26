@@ -1,12 +1,108 @@
 use super::*;
 
 #[tokio::test]
+async fn unfinished_saved_canaries_probe_before_sending_any_requests_to_the_canary() -> Result<()> {
+    for (label, stop) in [
+        (
+            "created",
+            (|p: &Phase| matches!(p, Phase::Created)) as fn(&Phase) -> bool,
+        ),
+        ("reconcile", |p| matches!(p, Phase::Reconcile)),
+        ("challenged", |p| matches!(p, Phase::Challenged)),
+        ("started", |p| matches!(p, Phase::Started(_))),
+        ("sending", |p| {
+            matches!(p, Phase::Sending(Send::Complete(_)))
+        }),
+    ] {
+        let mock = bucket(false).await;
+        let (_root, dir, sites) = versioned_sites(&[&mock])?;
+        // Only a create without an answer has to be reconciled.
+        mock.add_hook(move |r, _| {
+            (label == "reconcile" && r.method == "PUT" && r.key.ends_with(".canary"))
+                .then_some(Answer::Disconnect)
+        });
+        let interrupted = STOP
+            .scope(
+                Box::new(move |phase| {
+                    ensure!(!stop(phase), "injected stop");
+                    Ok(())
+                }),
+                pass(&sites, &dir, 0),
+            )
+            .await;
+        assert!(interrupted.is_err_and(|err| format!("{err:#}").contains("injected stop")));
+        assert!(stop(&row(&dir)?.phase));
+        mock.state().log.clear();
+        mock.add_hook(|r, state| {
+            (r.method == "POST" && r.query.contains_key("uploadId")).then(|| {
+                let mut forwarded = r.clone();
+                forwarded.headers.remove("if-none-match");
+                state.answer(&forwarded).into()
+            })
+        });
+        let refused = pass(&sites, &dir, 1).await;
+        let refused = format!("{:#}", refused.err().context("the pass went on")?);
+        assert!(refused.contains("cannot be pruned"), "{label}: {refused}");
+        // One that may be there is named.
+        assert!(refused.contains(&row(&dir)?.name), "{label}: {refused}");
+        let state = mock.state();
+        assert!(
+            state.log.iter().all(|entry| !entry.contains(".canary")),
+            "{label}"
+        );
+        assert_eq!(
+            state
+                .log
+                .iter()
+                .filter(|entry| entry.starts_with("POST ")
+                    && entry.contains("/.tmp/probe-")
+                    && entry.ends_with("?uploadId"))
+                .count(),
+            1,
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_canary_whose_completion_was_refused_goes_on_without_a_probe() -> Result<()> {
+    for stop in [
+        (|p: &Phase| matches!(p, Phase::Proved(_))) as fn(&Phase) -> bool,
+        |p| matches!(p, Phase::Ready),
+    ] {
+        let mock = bucket(false).await;
+        let (_root, dir, sites) = versioned_sites(&[&mock])?;
+        let interrupted = STOP
+            .scope(
+                Box::new(move |phase| {
+                    ensure!(!stop(phase), "injected stop");
+                    Ok(())
+                }),
+                pass(&sites, &dir, 0),
+            )
+            .await;
+        assert!(interrupted.is_err_and(|err| format!("{err:#}").contains("injected stop")));
+        assert!(stop(&row(&dir)?.phase));
+        mock.state().log.clear();
+        assert_eq!(pass(&sites, &dir, 1).await?, vec![Outcome::Proved]);
+        assert!(
+            mock.state()
+                .log
+                .iter()
+                .all(|entry| !entry.contains("/.tmp/probe-"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_part_is_not_a_completion_in_flight() -> Result<()> {
     let mock = bucket(false).await;
     let (_root, dir, sites) = versioned_sites(&[&mock])?;
     let mut once = true;
     mock.add_hook(move |r, _| {
-        if once && r.query.contains_key("partNumber") {
+        if once && r.key.ends_with(".canary") && r.query.contains_key("partNumber") {
             once = false;
             return Some(Reply::error(403, "AccessDenied").into());
         }
@@ -110,7 +206,7 @@ async fn lost_challenges_are_repeated_and_their_uploads_are_settled() -> Result<
             } else {
                 r.method == "PUT" && r.query.is_empty() && state.objects.contains_key(&r.key)
             };
-            if challenge && !disconnected {
+            if challenge && r.key.ends_with(".canary") && !disconnected {
                 disconnected = true;
                 return Some(Answer::Disconnect);
             }
@@ -146,7 +242,11 @@ async fn a_conflict_is_neither_challenge_proof_nor_a_late_create() -> Result<()>
     let (_root, dir, sites) = versioned_sites(&[&mock])?;
     let mut once = true;
     mock.add_hook(move |r, _| {
-        if once && r.method == "POST" && r.query.contains_key("uploadId") {
+        if once
+            && r.key.ends_with(".canary")
+            && r.method == "POST"
+            && r.query.contains_key("uploadId")
+        {
             once = false;
             return Some(Reply::error(409, "ConditionalRequestConflict").into());
         }
@@ -168,7 +268,7 @@ async fn late_put_matches_the_first_date_but_waits_for_the_last() -> Result<()> 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut once = Some(tx);
     mock.add_hook(move |request, _| {
-        if request.method == "PUT" {
+        if request.method == "PUT" && request.key.ends_with(".canary") {
             once.take()?.send(request.clone()).ok()?;
             return Some(Answer::Disconnect);
         }

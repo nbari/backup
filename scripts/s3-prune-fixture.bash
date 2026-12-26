@@ -67,7 +67,7 @@ empty_bucket() {
     [[ "$id" != marker ]] || id="$modified"
     status="$(admin -X DELETE "$endpoint/$bucket/$key?versionId=$id")"
     if [[ "$status" == 403 ]]; then
-      # Only fresh barrier publications can inherit the one-day default.
+      # Fresh barrier publications and temporary probes inherit the one-day default.
       grep -qFx "$key $id $modified $latest" "$work"/*/added ||
         fail "unexpected locked version: $key"
       must -I -D "$work/headers" "$endpoint/$bucket/$key?versionId=$id"
@@ -88,7 +88,7 @@ empty_bucket() {
   if [[ ! -s "$work/left" ]]; then
     must -X DELETE "$endpoint/$bucket"
   else
-    echo "test-s3-protected: $bucket: $(wc -l <"$work/left") locked barrier objects left to expire"
+    echo "test-s3-protected: $bucket: $(wc -l <"$work/left") locked barrier objects or probes left to expire"
   fi
 }
 

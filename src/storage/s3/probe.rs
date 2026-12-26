@@ -1,14 +1,11 @@
 //! The proof, when a destination is enrolled, that its provider refuses a
-//! second create at a name (`If-None-Match: *`), for a single PUT and for a
-//! completion of an upload in parts. Every write backup makes at an S3
-//! destination that must not replace what is there rests on that refusal: a
-//! provider that ignores the condition would write over a head, a catalog or
-//! the marker. The probe is an object of its own in temporary storage,
+//! second conditional PUT at a name. A proved refusal of a completion also
+//! permits archival multipart uploads. The probe is in temporary storage,
 //! deleted when the proof is done; one that could not be
 //! deleted is swept when the destination is admitted.
 
 use super::{
-    S3Store, body,
+    Multipart, S3Store, body,
     error::{Kind, Op},
     r2,
     write::etagged,
@@ -31,19 +28,41 @@ enum Put {
     Versioned,
 }
 
+pub(super) enum Completion {
+    Refused,
+    Ignored,
+    Locked,
+}
+
 impl S3Store {
-    /// Prove that the provider refuses to create an object where one is,
-    /// for a PUT and for a completion; the probe is deleted after, best
-    /// effort.
+    /// Prove the PUT condition and test the completion condition at a
+    /// temporary name. The probe is deleted after, best effort.
     ///
     /// # Errors
-    /// Returns an error if the provider wrote over the probe (it ignores the
-    /// condition), or if the proof could not be made.
+    /// Returns an error if the provider ignored the PUT condition, or a
+    /// required proof could not be made.
     pub async fn prove_create_only(&self) -> Result<()> {
+        self.probe_create_only(false).await
+    }
+
+    pub(super) async fn probe_create_only(&self, versioned_prune: bool) -> Result<()> {
         let mut nonce = [0_u8; 16];
         rand::rng().fill_bytes(&mut nonce);
         let name = self.root().probe(u128::from_be_bytes(nonce));
         let proved = self.prove_at(&name).await;
+        if versioned_prune {
+            // Do not ask a version-qualified prune key for a key-only
+            // delete. The temporary prefix is eligible for lifecycle cleanup.
+            return match proved? {
+                Completion::Refused => Ok(()),
+                Completion::Ignored => bail!(
+                    "the provider wrote over an object on completion despite If-None-Match: *; \
+                     this versioned S3 bucket cannot be pruned. \
+                     The probe remains under the temporary prefix (.tmp/)"
+                ),
+                Completion::Locked => bail!("the completion condition is unproved"),
+            };
+        }
         let delete = DeleteObject::new(&name);
         let deleted = self
             .retrying(Op::Delete, &WHAT, || async {
@@ -63,10 +82,15 @@ impl S3Store {
                 locks.probe.get_or_init(|| name);
             }
         }
-        proved
+        match proved? {
+            Completion::Ignored if self.prunes_r2() => {
+                bail!(refused_nothing("the completion of an upload in parts"))
+            }
+            Completion::Refused | Completion::Ignored | Completion::Locked => Ok(()),
+        }
     }
 
-    async fn prove_at(&self, name: &str) -> Result<()> {
+    async fn prove_at(&self, name: &str) -> Result<Completion> {
         // The first create: one that was done and whose answer was lost is
         // refused when it is sent again, which is the probe there all the
         // same (its name is new).
@@ -83,6 +107,9 @@ impl S3Store {
         self.prove_put(name, &other, &mut false).await?;
         let upload = self.start(&WHAT, name, false).await?;
         let (completed, _) = self.prove_completion(name, &upload, &other).await;
+        if let Ok(result) = &completed {
+            self.record_completion(result);
+        }
         self.abort(name, &upload).await;
         completed
     }
@@ -114,12 +141,36 @@ impl S3Store {
         let (completed, completion_uncertain) =
             self.prove_completion(&name, &started.upload_id, blob).await;
         *uncertain |= completion_uncertain;
+        if let Ok(result) = &completed {
+            self.record_completion(result);
+        }
         let abort = AbortMultipartUpload::new(&name, &started.upload_id);
         abort.request_if_open(self.s3()).await.map_err(|err| {
             *uncertain |= !self.policy_error(&err);
             self.error(Op::Abort, key, self.challenge_error(&name, &err))
         })?;
-        completed
+        let completed = completed?;
+        match completed {
+            Completion::Ignored if self.prunes_r2() => {
+                bail!(refused_nothing("the completion of an upload in parts"))
+            }
+            Completion::Refused | Completion::Ignored | Completion::Locked => Ok(()),
+        }
+    }
+
+    pub(super) fn record_completion(&self, result: &Completion) {
+        let mut permission = self
+            .inner
+            .multipart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match result {
+            Completion::Ignored => *permission = Multipart::Ignored,
+            Completion::Refused if !matches!(*permission, Multipart::Ignored) => {
+                *permission = Multipart::Proved;
+            }
+            Completion::Refused | Completion::Locked => {}
+        }
     }
 
     async fn create_canary(
@@ -172,7 +223,7 @@ impl S3Store {
         name: &str,
         upload: &str,
         blob: &Spooled,
-    ) -> (Result<()>, bool) {
+    ) -> (Result<Completion>, bool) {
         let parts = match self
             .send_parts(&WHAT, name, upload, blob, blob.digest().len)
             .await
@@ -188,25 +239,38 @@ impl S3Store {
             };
             match self.r2_probe_upload(&completion, xml.as_bytes()).await {
                 Ok(response) => match r2::completion(response).await {
-                    Ok(()) => Ok(()),
-                    Err(Kind::Precondition) => return (Ok(()), false),
+                    Ok(result) => Ok(result),
+                    Err(Kind::Precondition) => return (Ok(Completion::Refused), false),
                     Err(kind) => return (Err(self.error(Op::Complete, WHAT, kind).into()), true),
                 },
                 Err(err) => Err(err),
             }
         } else {
-            completion.request(self.s3()).await.map(|_| ())
+            completion.request(self.s3()).await
         };
         match completed {
-            Err(err) if self.policy_error(&err) && self.root().is_probe(name) => (Ok(()), false),
-            Err(err) if Kind::of(&err) == Kind::Precondition && !create_may_arrive(&err) => {
-                (Ok(()), false)
+            Err(err) if self.policy_error(&err) && self.root().is_probe(name) => {
+                (Ok(Completion::Locked), false)
             }
-            Ok(()) => (
-                Err(anyhow::anyhow!(refused_nothing(
-                    "the completion of an upload in parts"
-                ))),
-                false,
+            Err(err) if Kind::of(&err) == Kind::Precondition && !create_may_arrive(&err) => {
+                (Ok(Completion::Refused), false)
+            }
+            Ok(result)
+                if result.bucket == self.inner.bucket
+                    && result.key == name
+                    && super::is_etag(&result.e_tag) =>
+            {
+                (Ok(Completion::Ignored), false)
+            }
+            Ok(_) => (
+                Err(self
+                    .error(
+                        Op::Complete,
+                        WHAT,
+                        Kind::Protocol("the completion did not confirm the create condition"),
+                    )
+                    .into()),
+                true,
             ),
             Err(err) => (
                 Err(self
@@ -305,9 +369,10 @@ mod tests {
     use super::super::{
         mock::{Answer, Mock, Reply, Request},
         r2::Mode,
-        tests::store,
+        tests::{quick, store, store_with},
     };
     use super::{ObjectKey, Spooled};
+    use crate::storage::{AlreadyThere, BlobStore, s3::Policy};
     use anyhow::{Context, Result};
 
     /// A request as the bucket would get it without the create condition.
@@ -419,10 +484,148 @@ mod tests {
         Ok(())
     }
 
-    /// One that writes over the probe with a PUT, or with a completion,
-    /// does not; the probe is gone all the same.
     #[tokio::test]
-    async fn a_provider_that_writes_over_does_not_pass() -> Result<()> {
+    async fn r2_admission_refuses_an_acknowledged_completion_overwrite() -> Result<()> {
+        let (mock, mut store) = store().await?;
+        store.prune = Mode::R2(std::sync::Arc::default());
+        mock.hook(|request, state| {
+            is_completion(request).then(|| state.answer(&unconditional(request)).into())
+        });
+        let error = store
+            .prove_create_only()
+            .await
+            .err()
+            .context("probe passed")?;
+        assert!(format!("{error:#}").contains("wrote over an object"));
+        assert!(nothing_left(&mock));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timeout_reported_as_412_does_not_authorize_parts() -> Result<()> {
+        let (mock, store) = store_with(Policy { part: 4, ..quick() }).await?;
+        mock.hook(|request, _| {
+            is_completion(request).then(|| Reply::error(412, "RequestTimeout").into())
+        });
+        assert!(store.prove_create_only().await.is_err());
+        mock.hook(|_, _| None);
+        mock.state().log.clear();
+        let blob = Spooled::of(b"long body".to_vec());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        store.create_spooled(&key, &blob).await?;
+        assert_eq!(
+            mock.state().log.as_slice(),
+            [format!("PUT {}?", store.name(&key))]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ignored_key_only_canary_takes_away_permission_for_parts() -> Result<()> {
+        let (mock, store) = store_with(Policy { part: 4, ..quick() }).await?;
+        store.prove_create_only().await?;
+        mock.hook(|request, state| {
+            (is_completion(request) && request.key.ends_with(".canary"))
+                .then(|| state.answer(&unconditional(request)).into())
+        });
+        let canary = Spooled::of(b"canary".to_vec());
+        let key = ObjectKey::PruneCanary(canary.digest());
+        let mut uncertain = false;
+        store
+            .prove_canary_create(&key, &canary, &mut uncertain)
+            .await?;
+        assert!(!uncertain);
+
+        mock.state().log.clear();
+        let blob = Spooled::of(b"long body".to_vec());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        store.create_spooled(&key, &blob).await?;
+        assert_eq!(
+            mock.state().log.as_slice(),
+            [format!("PUT {}?", store.name(&key))]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revocation_before_completion_or_retry_preserves_a_foreign_object() -> Result<()> {
+        for retry in [false, true] {
+            revocation_preserves_foreign_bytes(retry).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_spent_upload_is_not_started_again_without_permission() -> Result<()> {
+        let (mock, store) = store_with(Policy { part: 4, ..quick() }).await?;
+        store.prove_create_only().await?;
+        mock.state().log.clear();
+        let shared = store.clone();
+        mock.hook(move |request, _| {
+            is_completion(request).then(|| {
+                shared.record_completion(&super::Completion::Ignored);
+                Reply::error(404, "NoSuchUpload").into()
+            })
+        });
+        let blob = Spooled::of(b"long body".to_vec());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        let name = store.name(&key);
+        store.create_spooled(&key, &blob).await?;
+        let state = mock.state();
+        assert_eq!(state.objects.get(&name), Some(&b"long body".to_vec()));
+        let started = format!("POST {name}?uploads");
+        assert_eq!(state.log.iter().filter(|line| **line == started).count(), 1);
+        assert!(state.log.contains(&format!("PUT {name}?")));
+        Ok(())
+    }
+
+    async fn revocation_preserves_foreign_bytes(retry: bool) -> Result<()> {
+        let (mock, store) = store_with(Policy { part: 4, ..quick() }).await?;
+        store.prove_create_only().await?;
+        let blob = Spooled::of(b"long body".to_vec());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        let name = store.name(&key);
+        let foreign = b"other".to_vec();
+        mock.state().objects.insert(name.clone(), foreign.clone());
+        mock.state().log.clear();
+        let shared = store.clone();
+        let mut first_completion = retry;
+        mock.hook(move |request, state| {
+            if !retry && request.query.contains_key("partNumber") {
+                shared.record_completion(&super::Completion::Ignored);
+            }
+            is_completion(request).then(|| {
+                if std::mem::take(&mut first_completion) {
+                    shared.record_completion(&super::Completion::Ignored);
+                    return Answer::Disconnect;
+                }
+                state.answer(&unconditional(request)).into()
+            })
+        });
+        let error = store
+            .create_spooled(&key, &blob)
+            .await
+            .err()
+            .context("foreign bytes overwritten")?;
+        assert!(error.is::<AlreadyThere>(), "{error:#}");
+        let state = mock.state();
+        assert_eq!(state.objects.get(&name), Some(&foreign));
+        assert!(state.uploads.is_empty());
+        assert!(state.log.contains(&format!("PUT {name}?")));
+        assert!(state.log.contains(&format!("DELETE {name}?uploadId")));
+        let completion = format!("POST {name}?uploadId");
+        assert_eq!(
+            state.log.iter().filter(|line| *line == &completion).count(),
+            usize::from(retry)
+        );
+        Ok(())
+    }
+
+    /// Overwriting with a PUT still fails; overwriting with a completion
+    /// leaves the destination usable with one PUT. Both clean up the probe.
+    #[tokio::test]
+    async fn overwriting_on_put_is_refused_but_overwriting_on_completion_is_accepted() -> Result<()>
+    {
         for completion in [false, true] {
             let (mock, store) = store().await?;
             mock.hook(move |request, state| {
@@ -433,13 +636,157 @@ mod tests {
                 };
                 ignored.then(|| state.answer(&unconditional(request)).into())
             });
-            let Err(err) = store.prove_create_only().await else {
-                return Err(anyhow::anyhow!("a provider that writes over passed"));
-            };
-            assert!(format!("{err:#}").contains("If-None-Match"), "{err:#}");
+            let proof = store.prove_create_only().await;
+            if completion {
+                proof?;
+            } else {
+                let err = proof.err().context("an unconditional PUT passed")?;
+                assert!(
+                    format!("{err:#}").contains("wrote over an object"),
+                    "{err:#}"
+                );
+            }
             mock.hook(|_, _| None);
             assert!(mock.state().objects.is_empty(), "{completion}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_permits_archival_parts_and_ignored_is_sticky() -> Result<()> {
+        let (mock, store) = store_with(Policy { part: 4, ..quick() }).await?;
+        let writer = store.clone();
+        for (index, probe, multipart) in [
+            (0, None, false),
+            (1, Some("embedded refusal"), true),
+            (2, Some("ignored"), false),
+            (3, Some("refusal"), false),
+        ] {
+            if let Some(probe) = probe {
+                mock.hook(move |request, state| {
+                    if !is_completion(request) {
+                        return None;
+                    }
+                    match probe {
+                        "embedded refusal" => Some(Reply::error(200, "PreconditionFailed").into()),
+                        "ignored" => Some(state.answer(&unconditional(request)).into()),
+                        _ => None,
+                    }
+                });
+                store.prove_create_only().await?;
+            }
+            mock.hook(|_, _| None);
+            mock.state().log.clear();
+            let blob = Spooled::of(vec![index; 9]);
+            let key = ObjectKey::CatalogManifest(blob.digest());
+            writer.create_spooled(&key, &blob).await?;
+            let state = mock.state();
+            assert_eq!(state.objects.get(&writer.name(&key)), Some(&vec![index; 9]));
+            assert_eq!(
+                state.log.iter().any(|entry| entry.ends_with("?uploads")),
+                multipart,
+                "{probe:?}: {:?}",
+                state.log
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unknown_completion_does_not_authorize_archival_parts() -> Result<()> {
+        for case in ["bucket", "key", "tag", "malformed", "denial", "lost"] {
+            let (mock, store) = store_with(Policy { part: 4, ..quick() }).await?;
+            mock.hook(move |req, state| {
+                if !is_completion(req) {
+                    return None;
+                }
+                let (bucket, key, tag) = match case {
+                    "bucket" => ("elsewhere", req.key.as_str(), "tag"),
+                    "key" => ("bucket", "elsewhere", "tag"),
+                    "tag" => ("bucket", req.key.as_str(), r#""""#),
+                    "malformed" => {
+                        return Some(
+                            Reply::new(200)
+                                .body("<CompleteMultipartUploadResult>")
+                                .into(),
+                        );
+                    }
+                    "denial" => return Some(Reply::error(403, "AccessDenied").into()),
+                    _ => return Some(Answer::Cut(state.answer(&unconditional(req)), 0)),
+                };
+                Some(Reply::new(200).body(format!(
+                    "<CompleteMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{key}</Key>\
+                     <ETag>{tag}</ETag></CompleteMultipartUploadResult>"
+                )).into())
+            });
+            assert!(store.prove_create_only().await.is_err(), "{case}");
+            mock.hook(|_, _| None);
+            mock.state().log.clear();
+            let blob = Spooled::of(b"long body".to_vec());
+            let key = ObjectKey::CatalogManifest(blob.digest());
+            store.create_spooled(&key, &blob).await?;
+            assert_eq!(
+                mock.state().log.as_slice(),
+                [format!("PUT {}?", store.name(&key))]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conditional_single_put_retries_and_compares_without_overwriting() -> Result<()> {
+        let (mock, store) = store_with(Policy {
+            part: 4,
+            single_put: 9,
+            ..quick()
+        })
+        .await?;
+        let blob = Spooled::of(b"long body".to_vec());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        let name = store.name(&key);
+        let mut once = true;
+        mock.hook(move |req, state| {
+            (is_put(req) && std::mem::take(&mut once)).then(|| {
+                let _reply = state.answer(req);
+                Answer::Disconnect
+            })
+        });
+        store.create_spooled(&key, &blob).await?;
+        assert_eq!(
+            mock.state()
+                .log
+                .iter()
+                .filter(|entry| *entry == &format!("PUT {name}?"))
+                .count(),
+            2
+        );
+        store.create_spooled(&key, &blob).await?;
+        mock.state().objects.insert(name.clone(), vec![7; 9]);
+        let err = store
+            .create_spooled(&key, &blob)
+            .await
+            .err()
+            .context("foreign bytes accepted")?;
+        assert!(err.is::<AlreadyThere>(), "{err:#}");
+        assert_eq!(mock.state().objects.get(&name), Some(&vec![7; 9]));
+        let large = Spooled::of(vec![0; 10]);
+        mock.state().log.clear();
+        let err = store
+            .create_spooled(&ObjectKey::CatalogManifest(large.digest()), &large)
+            .await
+            .err()
+            .context("oversize PUT accepted")?;
+        assert!(err.to_string().contains("10 bytes") && err.to_string().contains("9 bytes"));
+        assert_eq!(mock.state().log, Vec::<String>::new());
+        store.prove_create_only().await?;
+        mock.state().log.clear();
+        assert!(
+            store
+                .create_spooled(&ObjectKey::Marker, &blob)
+                .await
+                .is_err()
+        );
+        assert_eq!(mock.state().log, Vec::<String>::new());
         Ok(())
     }
 }

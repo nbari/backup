@@ -3,10 +3,10 @@
 //! bytes its name stands for there. When the create finds an object at the
 //! name, the object is read and compared: the same bytes are this object,
 //! other bytes are [`AlreadyThere`], and an object that is gone by then is
-//! created again. A blob longer than a part goes up in parts (`multipart`).
+//! created again. Parts require proof of the completion condition.
 
 use super::{
-    S3Store, body,
+    Multipart, S3Store, body,
     error::{Kind, Op},
 };
 use crate::storage::{
@@ -54,8 +54,7 @@ impl S3Store {
         Ok(())
     }
 
-    /// The SHA-256 of `blob`, which is one part long at most: the one its
-    /// spool took, or taken now.
+    /// The SHA-256 of the entire `blob`: the one its spool took, or taken now.
     async fn sha256(&self, blob: &Spooled) -> Result<[u8; 32]> {
         let len = blob.digest().len;
         if let Some(parts) = blob.part_digests()
@@ -74,11 +73,30 @@ impl S3Store {
     /// it is these bytes.
     pub(super) async fn create(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         check_encoding(key, blob)?;
-        if blob.digest().len > self.inner.policy.part {
+        if blob.digest().len > self.inner.policy.part && self.multipart_proved() {
             return self.create_in_parts(key, blob).await;
         }
-        let name = self.name(key);
+        self.create_in_one_put(key, blob).await
+    }
+
+    pub(super) fn multipart_proved(&self) -> bool {
+        matches!(
+            *self
+                .inner
+                .multipart
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Multipart::Proved
+        )
+    }
+
+    pub(super) async fn create_in_one_put(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
         let len = blob.digest().len;
+        let limit = self.inner.policy.single_put;
+        if len > limit {
+            bail!("an object of {len} bytes exceeds the single S3 PUT limit of {limit} bytes");
+        }
+        let name = self.name(key);
         let sha256 = self.sha256(blob).await?;
         let lock = self
             .object_lock()

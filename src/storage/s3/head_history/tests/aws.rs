@@ -63,7 +63,7 @@ fn aws_history_resumes_inside_one_name_then_moves_to_its_neighbor() -> Result<()
     let mut request = ListObjectVersions::new(AWS.prefix);
     let mut rows = Vec::new();
     for xml in PAGES {
-        for entry in AWS.read(xml.as_bytes(), &mut request)? {
+        for entry in AWS.read(xml.as_bytes().to_vec(), &mut request)? {
             let marker = matches!(entry, Entry::DeleteMarker(_));
             let item = entry.item();
             let name = item.key.strip_prefix(AWS.prefix).context("foreign name")?;
@@ -110,12 +110,12 @@ fn aws_history_resumes_inside_one_name_then_moves_to_its_neighbor() -> Result<()
 fn skipping_to_the_neighbor_without_echoing_the_version_is_refused() -> Result<()> {
     let [first, second, _] = PAGES;
     let mut request = ListObjectVersions::new(AWS.prefix);
-    AWS.read(first.as_bytes(), &mut request)?;
+    AWS.read(first.as_bytes().to_vec(), &mut request)?;
     let (header, rest) = second.split_once("<Version>").context("older version")?;
     let (_, neighbor) = rest.split_once("</Version>").context("suffix neighbor")?;
     let skipped = header.replace("W8WWaE6Y4I9GlB7EexYTv2PtTtsrDrt6", "") + neighbor;
     let error = AWS
-        .read(skipped.as_bytes(), &mut request)
+        .read(skipped.into_bytes(), &mut request)
         .err()
         .context("missing version echo accepted")?;
     assert_eq!(error.to_string(), "inconsistent head history page");

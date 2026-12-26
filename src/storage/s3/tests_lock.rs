@@ -116,7 +116,11 @@ pub(super) async fn unlocked(part: u64) -> Result<(Mock, S3Store)> {
 async fn locked(part: u64) -> Result<(Mock, S3Store)> {
     let (mock, store) = unlocked(part).await?;
     mock.state().lock = Some(LOCKED.to_string());
-    Ok((mock, store.with_write_settings(None).await?))
+    let store = store.with_write_settings(None).await?;
+    if part == SHORT_PART {
+        store.prove_create_only().await?;
+    }
+    Ok((mock, store))
 }
 
 pub(super) async fn create(store: &S3Store, blob: &[u8]) -> Result<()> {
@@ -206,6 +210,7 @@ async fn an_upload_in_parts_at_a_locked_bucket_is_made_for_sha256_with_each_part
 async fn an_unlocked_bucket_gets_the_requests_it_always_did() -> Result<()> {
     let (mock, store) = unlocked(SHORT_PART).await?;
     let store = store.with_write_settings(None).await?;
+    store.prove_create_only().await?;
     let seen = watch(&mock, |_, _| None);
     let blob = bytes(10);
     create(&store, &blob).await?;

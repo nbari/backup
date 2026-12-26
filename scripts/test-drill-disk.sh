@@ -24,7 +24,9 @@ from pathlib import Path
 
 sys.path.insert(0, os.getcwd())
 from drill_archive import ArchiveError, verify
-from drill_disk_proof import CREDIT, RETENTION, Tip, prune_report, recovery_refusal, retained_heads, scan_report, verify_report
+from drill_disk_proof import (
+    CREDIT, RETENTION, Tip, prune_report, recovery_refusal, retained_heads, scan_report, swept_objects, verify_report,
+)
 from drill_disk_session import DrillFailure, Procedure, Result
 from drill_procedure import ProcedureError, parse
 from drill_disk import old_enough
@@ -83,6 +85,23 @@ rejects("S3 Object Lock check denied", DrillFailure, lambda: local_profile(
     unversioned, (403, b"<Error><Code>AccessDenied</Code></Error>")))
 
 assert not old_enough({"old": 0, "young": time.time_ns()}), "all pause witnesses must be old"
+root = "b" + "a" * 32
+head = f"{root}/heads/5"
+obsolete = f"{root}/catalog-manifests/aa/" + "a" * 64
+probe = f"{root}/.tmp/probe-" + "1" * 32
+kept = {head: [81, 1, "head"]}
+before = kept | {obsolete: [256, 1, "obsolete"]}
+probe_row = [5, 2, "probe"]
+for after in (kept, kept | {probe: probe_row}):
+    assert swept_objects(before, after, {obsolete: 1}, 1, probe_root=root) == [obsolete]
+for label, after, probe_root in (
+    ("two sweep probes", kept | {probe: probe_row, f"{root}/.tmp/probe-" + "2" * 32: probe_row}, root),
+    ("malformed sweep probe", kept | {probe[:-1] + "A": probe_row}, root),
+    ("sweep probe in another namespace", kept | {"other/" + probe: probe_row}, root),
+    ("sweep probe on non-versioned storage", kept | {probe: probe_row}, None),
+):
+    rejects(label, DrillFailure, lambda: swept_objects(before, after, {obsolete: 1}, 1, probe_root=probe_root))
+
 large = Scale(2048)
 assert large.file_bytes >= 1024 * MIB and large.memory > 512 and large.small == 3000
 assert large.free_bytes() > 28 * 1024 * MIB and large.free_bytes(resume=True) > 12 * 1024 * MIB

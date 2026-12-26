@@ -948,6 +948,55 @@ async fn prune_canary_waits_for_a_late_put(
 }
 
 #[tokio::test]
+async fn key_only_prune_accepts_ignored_completion_but_journals_a_wrong_receipt() -> Result<()> {
+    let (mock, s3) = mocked().await?;
+    let store = Store::S3(s3);
+    let dir = tempfile::tempdir()?;
+    let staging = dir.path().join("journal");
+    let ident = [6; 16];
+    mock.hook(|request, state| {
+        if request.method != "POST" || !request.query.contains_key("uploadId") {
+            return None;
+        }
+        let mut forwarded = request.clone();
+        forwarded.headers.remove("if-none-match");
+        let mut answer = state.answer(&forwarded);
+        answer.body = String::from_utf8_lossy(&answer.body)
+            .replace("<Bucket>bucket</Bucket>", "<Bucket>other</Bucket>")
+            .into_bytes();
+        Some(answer.into())
+    });
+    let before = objects(&mock, "");
+    let err = prove_delete(&store, &staging, ident, None)
+        .await
+        .err()
+        .context("completion for another bucket passed")?;
+    assert!(format!("{err:#}").contains("may still arrive"), "{err:#}");
+    let journal = staging.join(hex::encode(ident));
+    let saved = read_journal(&journal, true)?.context("missing journal")?;
+    assert!(matches!(saved.state, State::Waiting));
+    assert_eq!(objects(&mock, ""), before);
+
+    File::options()
+        .write(true)
+        .open(&journal)?
+        .set_modified(SystemTime::now() - destination::STAGING_IDLE - Duration::from_secs(1))?;
+    mock.hook(|request, state| {
+        if request.method != "POST" || !request.query.contains_key("uploadId") {
+            return None;
+        }
+        let mut forwarded = request.clone();
+        forwarded.headers.remove("if-none-match");
+        Some(state.answer(&forwarded).into())
+    });
+    prove_delete(&store, &staging, ident, None).await?;
+    assert_eq!(objects(&mock, ""), before);
+    assert!(mock.state().uploads.is_empty());
+    assert!(!staging.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_canary_put_version_id_outside_r2_stops_prune() -> Result<()> {
     let (mock, s3) = mocked().await?;
     mock.hook(|request, state| {

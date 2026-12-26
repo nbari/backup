@@ -91,11 +91,23 @@ async fn hidden_generation_preserves_its_unique_closure_and_retiring_data() -> R
         .find(|at| at.label == fx.target)
         .context("S3 report")?
         .reasons;
+    let mut actual = objects(mock, &root);
+    let probes: Vec<_> = actual
+        .keys()
+        .filter(|key| {
+            key.starts_with(&format!("{root}.tmp/probe-")) && !expected.contains_key(*key)
+        })
+        .cloned()
+        .collect();
+    let [probe] = probes.as_slice() else {
+        anyhow::bail!("expected one temporary versioned probe, saw {probes:?}");
+    };
+    assert_eq!(actual.remove(probe).as_deref(), Some(b"first".as_slice()));
     assert!(
         reasons
             .iter()
             .any(|reason| reason.contains("delete marker") && reason.contains(&name))
-            && objects(mock, &root) == expected
+            && actual == expected
             && retiring(&fx)? == debt,
         "{summary:?}"
     );

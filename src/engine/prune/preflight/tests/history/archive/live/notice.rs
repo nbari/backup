@@ -3,6 +3,45 @@ use crate::storage::s3::mock::retained;
 use std::sync::atomic::AtomicBool;
 
 #[tokio::test]
+async fn removing_a_site_that_refused_the_probe_does_not_leave_an_abandoned_canary() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let bad = remote(&fx)?.ident.context("missing remote marker")?;
+    let root = format!("{}/{}/", fx.prefix, fx.namespace);
+    let packs = format!("{root}packs/");
+    let before = objects(&shared().0, &packs);
+    assert!(!before.is_empty());
+    let probe = format!("{root}.tmp/probe-");
+    let violations = serve(&fx, move |r, state| {
+        (r.key.starts_with(&probe) && r.method == "POST" && r.query.contains_key("uploadId")).then(
+            || {
+                let mut forwarded = r.clone();
+                forwarded.headers.remove("if-none-match");
+                state.answer(&forwarded).into()
+            },
+        )
+    });
+    let (code, doc) = command(&fx, 0, &["--keep-last", "1"]).await?;
+    assert_eq!(code, 1, "{doc}");
+    assert!(
+        doc.to_string()
+            .contains("probe remains under the temporary prefix"),
+        "{doc}"
+    );
+    // No canary was sent, so none is named.
+    assert!(!doc.to_string().contains("Canary at"), "{doc}");
+    assert_eq!(objects(&shared().0, &packs), before);
+    assert!(!fx.staging().join(hex::encode(bad)).try_exists()?);
+    assert_eq!(violations.load(Ordering::Relaxed), 0);
+
+    crate::engine::testing::set_destinations(&fx.config, "t", &[&fx.disk])?;
+    let (code, doc) = invoke(&fx, 1, &["--keep-last", "1"], None).await?;
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc.pointer("/summary/versions"), Some(&json!(2)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_canary_wait_does_not_hide_an_unfinished_attempt_at_another_marker() -> Result<()> {
     let fx = Fixture::with_hosts(&["retained", "mock"])?;
     fx.history().await?;

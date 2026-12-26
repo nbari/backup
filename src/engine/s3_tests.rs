@@ -29,6 +29,234 @@ fn prefix() -> String {
 }
 
 #[tokio::test]
+async fn new_edit_run_and_repair_accept_ignored_but_not_unknown_completion() -> Result<()> {
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    crate::engine::create::make_config_dir(&cfg)?;
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join("data"), b"kept by a conditional PUT")?;
+    let first = prefix();
+    let second = prefix();
+    let refused = prefix();
+    let unknown = Arc::new(AtomicBool::new(false));
+    let targets = [first.clone(), second.clone(), refused.clone()].map(|p| format!("{p}/"));
+    let (mock, _) = mock::shared();
+    mock.add_hook({
+        let unknown = unknown.clone();
+        move |request, state| {
+            let which = targets.iter().position(|p| request.key.starts_with(p))?;
+            if request.method != "POST" || !request.query.contains_key("uploadId") {
+                return None;
+            }
+            if which == 2 || unknown.load(Ordering::Relaxed) {
+                return Some(mock::Reply::error(403, "AccessDenied").into());
+            }
+            let mut forwarded = request.clone();
+            forwarded.headers.remove("if-none-match");
+            Some(state.answer(&forwarded).into())
+        }
+    });
+    let create = |name: &str, at: &str| {
+        created(CreateBackupRequest {
+            retention: Vec::new(),
+            name: name.into(),
+            config_dir: cfg.clone(),
+            directories: vec![src.clone()],
+            files: Vec::new(),
+            destinations: vec![format!("s3://mock/bucket/{at}")],
+        })
+    };
+    assert!(create("refused", &refused).is_err());
+    assert!(!cfg.join("refused.db").exists());
+    assert_eq!(names_under(&refused), Vec::<String>::new());
+    create("t", &first)?;
+    let add = |at: &str| {
+        edit(EditBackupRequest {
+            retention: Vec::new(),
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            add_directories: Vec::new(),
+            add_files: Vec::new(),
+            add_destinations: vec![format!("s3://mock/bucket/{at}")],
+            remove_directories: Vec::new(),
+            remove_files: Vec::new(),
+            remove_destinations: Vec::new(),
+            remove_destination_ids: Vec::new(),
+            ask_phrase: None,
+        })
+    };
+    assert!(add(&refused).is_err());
+    assert_eq!(names_under(&refused), Vec::<String>::new());
+    add(&second)?;
+    let checked = || {
+        Ok::<_, anyhow::Error>((
+            CatalogLock::try_acquire(&cfg, "t")?,
+            wkey::cached_keys(&cfg, "t")?,
+        ))
+    };
+    let backed_up = run(run_request(&cfg)?).await?;
+    assert_eq!(backed_up.destinations.len(), 2);
+    assert!(backed_up.destinations.iter().all(|at| at.sealed));
+    let (lock, keys) = checked()?;
+    let repaired = verify(&cfg, "t", Some(lock), Some(keys)).await?;
+    assert!(repaired.troubles.is_empty(), "{:?}", repaired.troubles);
+
+    let before = [names_under(&first), names_under(&second)];
+    unknown.store(true, Ordering::Relaxed);
+    let backed_up = run(run_request(&cfg)?).await?;
+    assert_eq!(backed_up.destinations.len(), 2);
+    assert!(backed_up.destinations.iter().all(|at| {
+        !at.sealed
+            && matches!(&at.outcome, DestinationOutcome::Failed(error) if
+            error.contains("probe of the create condition"))
+    }));
+    let (lock, keys) = checked()?;
+    let refused = verify(&cfg, "t", Some(lock), Some(keys)).await?;
+    assert_eq!(refused.republished, Vec::<String>::new());
+    assert_eq!(
+        refused
+            .troubles
+            .iter()
+            .filter(|err| err.contains("probe of the create condition"))
+            .count(),
+        2
+    );
+    assert_eq!([names_under(&first), names_under(&second)], before);
+    Ok(())
+}
+
+fn hold_manifest(mock: &mock::Mock, prefix: &str) -> Arc<AtomicBool> {
+    let stopped = Arc::new(AtomicBool::new(true));
+    mock.add_hook({
+        let under = format!("{prefix}/");
+        let stopped = stopped.clone();
+        move |request, state| {
+            if !request.key.starts_with(&under) {
+                return None;
+            }
+            if request.method == "POST" && request.query.contains_key("uploadId") {
+                let mut forwarded = request.clone();
+                forwarded.headers.remove("if-none-match");
+                return Some(state.answer(&forwarded).into());
+            }
+            if request.method == "PUT" && request.key.contains("/catalog-manifests/") {
+                if stopped.load(Ordering::Relaxed) {
+                    return Some(mock::Reply::error(403, "AccessDenied").into());
+                }
+                if request
+                    .headers
+                    .get("if-none-match")
+                    .is_none_or(|value| value != "*")
+                {
+                    return Some(mock::Reply::error(400, "InvalidRequest").into());
+                }
+            }
+            None
+        }
+    });
+    stopped
+}
+
+#[tokio::test]
+async fn a_pending_manifest_at_an_ignoring_provider_resumes_by_conditional_put() -> Result<()> {
+    use crate::{
+        engine::{destination, publish, write::Recorder},
+        storage::{
+            Namespace, Store,
+            s3::{S3Store, target::S3Target},
+            spool::Scratch,
+        },
+    };
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    crate::engine::create::make_config_dir(&cfg)?;
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join("data"), b"stored before the publication stopped")?;
+    let prefix = prefix();
+    let target = format!("s3://mock/bucket/{prefix}");
+    let (mock, config) = mock::shared();
+    let stopped = hold_manifest(mock, &prefix);
+    created(CreateBackupRequest {
+        retention: Vec::new(),
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![target.clone()],
+    })?;
+    let initial = run(run_request(&cfg)?).await?;
+    assert!(matches!(initial.destinations.as_slice(), [at] if !at.sealed));
+    stopped.store(false, Ordering::Relaxed);
+
+    let lock = Arc::new(CatalogLock::try_acquire(&cfg, "t")?);
+    let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+    let public = catalog.public_key()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no destination"))?;
+    let pending = catalog.pending_paged_publications()?;
+    let [pending] = pending.as_slice() else {
+        return Err(anyhow!("expected one pending publication"));
+    };
+    let blob = pending.publication.manifest;
+    assert!(
+        blob.len > 128,
+        "test must force the long-object upload choice"
+    );
+    let s3 = S3Store::open(&S3Target::parse(&target)?, &Namespace::of(&public), config)?
+        .test_part_size(128)?;
+    let manifest = s3.name(&ObjectKey::CatalogManifest(blob));
+    let key = wkey::cached_keys(&cfg, "t")?.catalog_key;
+    let pinned = destination::admit(&catalog, &dest, &Store::S3(s3), &key).await?;
+    let recorder = Recorder::new(catalog.clone(), lock);
+    let publisher = publish::Publisher {
+        recorder: &recorder,
+        config_dir: &cfg,
+        name: "t",
+        key: &key,
+        public_key: public,
+        scratch: &Scratch::new(&cfg),
+    };
+    let start = mock.state().log.len();
+    let trouble = publish::resume(
+        &publisher,
+        &[publish::Outlet {
+            dest_id: dest.id,
+            name: &target,
+            store: &pinned.store,
+            ident: dest.ident.ok_or_else(|| anyhow!("no marker"))?,
+            seen: pinned.seen,
+        }],
+    )
+    .await?;
+    assert_eq!(trouble, Vec::new());
+    assert!(
+        catalog.pending_paged_publications()?.is_empty(),
+        "manifest not acknowledged"
+    );
+    let state = mock.state();
+    let archival_completions = state
+        .log
+        .iter()
+        .skip(start)
+        .filter(|entry| entry.ends_with("?uploadId") && entry.contains(&format!("POST {prefix}/")))
+        .count();
+    assert_eq!(archival_completions, 0);
+    assert!(
+        state
+            .log
+            .iter()
+            .skip(start)
+            .any(|entry| entry == &format!("PUT {manifest}?"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn run_and_repair_leave_archival_delete_intents_alone() -> Result<()> {
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");

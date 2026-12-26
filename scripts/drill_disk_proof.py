@@ -109,6 +109,21 @@ def packs(objects: dict[str, list[int | str]]) -> int:
     return sum("/packs/" in name for name in objects)
 
 
+def swept_objects(before: dict[str, list[int | str]], after: dict[str, list[int | str]],
+                  witnesses: dict[str, int], count: int, *, probe_root: str | None) -> list[str]:
+    gone = before.keys() - after.keys()
+    added = after.keys() - before.keys()
+    require(not added or (probe_root is not None and len(added) == 1
+                          and re.fullmatch(re.escape(probe_root) + r"/\.tmp/probe-[0-9a-f]{32}",
+                                           next(iter(added))) is not None),
+            "sweep added unexpected objects")
+    require(witnesses.keys() <= gone and len(gone) == count
+            and all(before[name] == after[name] for name in before.keys() & after.keys())
+            and heads(after) == heads(before),
+            "sweep counts, obsolete objects or retained heads differ")
+    return sorted(gone)
+
+
 def retained_heads(before: set[int], remaining: set[int], tip: Tip, summary: dict[str, int]) -> None:
     require(min(before) not in remaining and len(remaining) == summary["witnesses"] == 2
             and max(remaining) > tip.generation and len(before - remaining) == summary["heads"],

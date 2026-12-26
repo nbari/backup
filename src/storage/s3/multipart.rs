@@ -1,5 +1,5 @@
-//! A blob longer than a part goes up in parts, and is created only where
-//! nothing is: the completion is conditional (`If-None-Match: *`).
+//! A digest-named blob can go up in parts after the conditional completion
+//! has been proved. The completion is still conditional (`If-None-Match: *`).
 //!
 //! Parts are sent a few at a time, each from its range of the spool, and a
 //! part that fails is sent again with the same number and bytes. The
@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 /// The longest object backup sends to any provider: R2's limit.
 const MAX_OBJECT: u64 = (5 << 40) - (5 << 30);
 /// The longest part backup sends: R2's limit for a request.
-const MAX_PART: u64 = (5 << 30) - (5 << 20);
+pub(super) const MAX_PART: u64 = (5 << 30) - (5 << 20);
 /// How many fresh uploads a create may start after its first.
 const FRESH: u32 = 2;
 
@@ -37,16 +37,24 @@ enum Completed {
     Done,
     /// The upload is spent: a fresh one is needed.
     Again,
+    /// The condition is no longer proved: send a single conditional PUT.
+    SinglePut,
 }
 
 impl S3Store {
     pub(super) async fn create_in_parts(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
+        if key.encoding_digest() != Some(blob.digest()) {
+            bail!("{key} is not named by the digest of the bytes to upload in parts");
+        }
         let name = self.name(key);
         let len = blob.digest().len;
         let size = part_size(len, self.inner.policy.part, self.inner.policy.max_parts)?;
         let mut fresh = 0;
         let mut completing = 0;
         loop {
+            if !self.multipart_proved() {
+                return self.create_in_one_put(key, blob).await;
+            }
             let upload = self.start(key, &name, true).await?;
             let parts = match self.send_parts(key, &name, &upload, blob, size).await {
                 Ok(parts) => parts,
@@ -60,6 +68,7 @@ impl S3Store {
                 .await?
             {
                 Completed::Done => return Ok(()),
+                Completed::SinglePut => return self.create_in_one_put(key, blob).await,
                 Completed::Again if fresh < FRESH && completing < self.inner.policy.tries => {
                     fresh += 1;
                     tokio::time::sleep(self.pause(completing)).await;
@@ -212,6 +221,10 @@ impl S3Store {
         completing: &mut u32,
     ) -> Result<Completed> {
         loop {
+            if !self.multipart_proved() {
+                self.abort(name, upload).await;
+                return Ok(Completed::SinglePut);
+            }
             *completing += 1;
             let request =
                 CompleteMultipartUpload::new(name, upload, parts.clone(), None).if_none_match();

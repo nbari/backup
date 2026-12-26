@@ -5,7 +5,7 @@ use super::{
     S3Store, body,
     error::{Kind, Op},
     lock::{Found, agreed},
-    probe::create_may_arrive,
+    probe::{Completion, create_may_arrive},
     protection::{Lock, RetentionMode},
     versioning::{DeleteMode, delete_mode},
     write::etagged,
@@ -124,6 +124,10 @@ impl S3Store {
 }
 
 impl Sample {
+    pub async fn probe_completion(&self) -> Result<()> {
+        self.store.probe_create_only(true).await
+    }
+
     pub fn for_bytes(mut self, bytes: &[u8; 16]) -> Self {
         self.blob = Spooled::of(bytes.to_vec());
         self.key = ObjectKey::PruneCanary(self.blob.digest());
@@ -240,7 +244,15 @@ impl Sample {
         let name = self.name();
         let completion = CompleteMultipartUpload::new(&name, upload, parts.0, None).if_none_match();
         match completion.request(self.store.s3()).await {
-            Ok(_) => Answer::Accepted(()),
+            Ok(result) => {
+                if result.bucket == self.store.inner.bucket
+                    && result.key == name
+                    && super::is_etag(&result.e_tag)
+                {
+                    self.store.record_completion(&Completion::Ignored);
+                }
+                Answer::Accepted(())
+            }
             Err(err) => self.failed(Op::Complete, &err),
         }
     }
@@ -262,4 +274,71 @@ impl Sample {
 
 pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id != "null" && id.bytes().all(|c| c.is_ascii_graphic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{
+        BlobStore,
+        s3::{
+            Policy,
+            mock::Reply,
+            tests::{quick, store_with},
+        },
+    };
+
+    #[tokio::test]
+    async fn an_ignored_versioned_canary_takes_away_permission_for_parts() -> Result<()> {
+        let (mock, mut store) = store_with(Policy { part: 4, ..quick() }).await?;
+        store.prune_signer = Some([0; 32]);
+        mock.hook(|request, state| {
+            if request.query.contains_key("versioning") {
+                return Some(Reply::new(200).body(
+                    "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+                ).into());
+            }
+            if !request.key.ends_with(".canary") {
+                return None;
+            }
+            if request.method == "POST" && request.query.contains_key("uploadId") {
+                let mut forwarded = request.clone();
+                forwarded.headers.remove("if-none-match");
+                return Some(state.answer(&forwarded).into());
+            }
+            (request.method == "PUT" && request.query.is_empty()).then(|| {
+                state
+                    .answer(request)
+                    .header("x-amz-version-id", "canary-version")
+                    .into()
+            })
+        });
+        let canary = store
+            .versioned_sample(None, &[8; 16])
+            .await?
+            .context("missing sample")?;
+        canary.probe_completion().await?;
+        ensure!(
+            matches!(canary.put(None).await?, Answer::Accepted(_)),
+            "canary PUT refused"
+        );
+        let Answer::Accepted(upload) = canary.initiate(None).await? else {
+            anyhow::bail!("canary initiation refused");
+        };
+        let parts = canary.parts(&upload).await?;
+        assert!(matches!(
+            canary.complete(&upload, parts).await,
+            Answer::Accepted(())
+        ));
+
+        mock.state().log.clear();
+        let blob = Spooled::of(b"long body".to_vec());
+        let key = ObjectKey::CatalogManifest(blob.digest());
+        store.create_spooled(&key, &blob).await?;
+        assert_eq!(
+            mock.state().log.as_slice(),
+            [format!("PUT {}?", store.name(&key))]
+        );
+        Ok(())
+    }
 }

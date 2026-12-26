@@ -409,6 +409,24 @@ mod tests {
     use super::*;
     use crate::storage::{BlobStore, Generation};
 
+    #[test]
+    fn key_only_history_allows_only_the_inert_top_level_text() {
+        use super::super::proof_xml::{INERT_XML, rejected_listing_fields};
+        let start = "<ListVersionsResult><Name>b</Name><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>false</IsTruncated>";
+        assert!(
+            version_page(format!("{start}{INERT_XML}</ListVersionsResult>").into_bytes()).is_ok()
+        );
+        for field in rejected_listing_fields() {
+            assert!(
+                version_page(format!("{start}{field}</ListVersionsResult>").into_bytes()).is_err(),
+                "{field}"
+            );
+        }
+        let nested = format!("{start}<Version>{INERT_XML}</Version></ListVersionsResult>");
+        assert!(version_page(nested.into_bytes()).is_err());
+    }
+
     #[tokio::test]
     async fn aws_versioned_post_is_not_a_key_only_acknowledgement() -> Result<()> {
         // AWS, 2026-12-20. VersionId alone signals a versioned result;

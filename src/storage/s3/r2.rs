@@ -13,7 +13,7 @@ use s3m_core::s3::{
     Error,
     actions::{Action, GetBucketVersioning, GetObjectLockConfiguration, response_error},
     request,
-    responses::ErrorResponse,
+    responses::{CompleteMultipartUploadResult, ErrorResponse},
     tools,
 };
 use std::{
@@ -255,7 +255,9 @@ impl S3Store {
 
 // A 200 can report either a completed write or an embedded error. Only
 // an Error document can prove that the condition stopped the write.
-pub(super) async fn completion(response: reqwest::Response) -> Result<(), Kind> {
+pub(super) async fn completion(
+    response: reqwest::Response,
+) -> Result<CompleteMultipartUploadResult, Kind> {
     let unknown = Kind::Protocol("the completion did not confirm the create condition");
     let Ok(Ok(xml)) =
         tokio::time::timeout(std::time::Duration::from_mins(5), read_body(response)).await
@@ -263,7 +265,7 @@ pub(super) async fn completion(response: reqwest::Response) -> Result<(), Kind> 
         return Err(unknown);
     };
     if check_xml(&xml, "CompleteMultipartUploadResult", &[], |_, _| true).is_ok() {
-        return Ok(());
+        return quick_xml::de::from_reader(xml.as_slice()).map_err(|_| unknown);
     }
     check_xml(&xml, "Error", &[], |_, _| true).map_err(|_| unknown)?;
     let error: ErrorResponse = quick_xml::de::from_reader(xml.as_slice()).map_err(|_| unknown)?;

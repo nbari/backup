@@ -569,8 +569,14 @@ An S3 destination (`storage::s3`, on s3m-core) is a target
 `s3://host/bucket/prefix`, kept in its canonical spelling, whose host is
 looked up in s3m's `config.yml` (`open::config_file`; in tests the loopback
 bucket `mock::shared`). It is enrolled like a disk, after
-`prove_create_only` (the provider refuses a second create, by PUT and by
-completion; the probe is `<root>.tmp/probe-<hex>` except at R2 below, swept at admission with
+`prove_create_only` (the provider must refuse a second conditional PUT;
+a completion is refused, conclusively ignored, or unknown. A proved refusal
+permits archival multipart uploads only on this store and its clones this
+command, for digest-named blobs longer than `PART`. An acknowledged overwrite
+takes that permission away for the rest of the command, also for an upload on
+its way (checked before each completion); unknown fails the proof.
+Without permission, use one conditional PUT, at most `MAX_PART`.
+The probe is `<root>.tmp/probe-<hex>` except at R2 below, swept at admission with
 the uploads of stopped writes; the routine keys need no delete: an abort
 or probe delete refused by an access denial of the keys (403 `AccessDenied`,
 `error::Kind::of_denial`) ends that part of the sweep without an error, with
@@ -946,6 +952,14 @@ every destination, including the S3 Object Lock and version checks, and
 rechecks the markers and tips. A read-only check can finish a prune that has
 no committed work, retention changes, or aged unpinned catalog objects
 without sending a create or delete.
+Key-only prune accepts a conclusively ignored completion at its canary,
+with the same journaled bytes and unchanged delete proof. A new versioned
+canary challenge first requires a refused completion at a temporary name;
+leave that probe to the lifecycle rule rather than send a key-only delete.
+Resuming a bound canary or reusing a receipt does not grant permission for
+multipart uploads. The object, upload and version listing readers allow only
+the exact `ServerSideEncryptionEnabled` field as an inert text extension,
+once at the top of a page, without attributes or children.
 
 For enabled buckets inspect the complete head history even before that
 return. `preflight::qualified::prove` supplies the gate to both cleanup
@@ -975,7 +989,9 @@ path). At R2 alone, probes and the canary go under `<prefix>.tmp/<namespace>/`
 (`<namespace>.tmp/` without a prefix), outside a rule on `<prefix>/`.
 The `Place` checks in `new` and `edit` reserve the temporary prefix too.
 `prove_create_only` accepts 409 `ObjectLockedByBucketPolicy` on the
-second PUT and completion, never the first probe create. On an archival
+second PUT and completion, never the first probe create. The lock refusal
+does not prove the completion condition; an accepted challenge still fails.
+On an archival
 PUT or completion, compare the object on that refusal as on a 412: a
 lost answer can leave the right bytes under a lock. Enrollment and write
 admission report a locked probe as a warning unless `-q` is set.

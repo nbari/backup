@@ -27,7 +27,7 @@ from pathlib import Path
 import drill_archive
 from drill_disk_proof import (
     CREDIT, DAY_NS, RETENTION, Tip, heads, inventory, packs,
-    prune_report, retained_heads,
+    prune_report, retained_heads, swept_objects,
 )
 from drill_disk_session import BACKUP, NAME, SOURCE, Answer, DrillFailure, Procedure, diagnostic, require
 from drill_disk_steps import Disk
@@ -366,13 +366,13 @@ def sweep(disk: Disk, evidence: dict) -> None:
         disk.run.resume_writing = False
         disk.run.journal()
         raise DrillFailure("no catalog objects swept")
-    gone = evidence["after"].keys() - after.keys()
-    require(evidence["witness"].keys() <= gone and len(gone) == summary["catalog"]
-            and all(evidence["after"].get(name) == row for name, row in after.items())
-            and heads(after) == heads(evidence["after"]),
-            "sweep counts, obsolete objects or retained heads differ")
+    versioned = (disk.kind == "aws"
+                 or isinstance(disk.store, S3) and disk.store.versioned_rehearsal)
+    probe_root = heads(evidence["after"])[tip.generation].rsplit("/heads/", 1)[0] if versioned else None
+    gone = swept_objects(evidence["after"], after, evidence["witness"], summary["catalog"],
+                         probe_root=probe_root)
     checkpoint(disk.run, "sweep",
-               dict(catalog_swept=summary["catalog"], gone=sorted(gone), after=after,
+               dict(catalog_swept=summary["catalog"], gone=gone, after=after,
                     seconds=result.seconds, age=age))
     print(f"{disk.kind} B sweep seconds={result.seconds:.4f} catalog_swept={summary['catalog']} "
           f"logical_bytes={disk.file_totals(tip.version)[1]} "

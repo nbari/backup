@@ -142,6 +142,7 @@ async fn mid_key_resume_at_listing_end_cannot_hide_a_trailing_marker() -> Result
 
 #[tokio::test]
 async fn the_check_includes_diagnostic_markers_from_earlier_pages() -> Result<()> {
+    use crate::storage::s3::proof_xml::INERT_XML;
     let (mock, s3) = store().await?;
     let first = entry(PROBE, "z", true, false);
     let second = entry(PROBE, "a", false, false);
@@ -156,7 +157,13 @@ async fn the_check_includes_diagnostic_markers_from_earlier_pages() -> Result<()
             listing(&second, Some((PROBE, "z")), Some((PROBE, "a"))),
             listing(&next, Some((PROBE, "a")), None),
             check,
-        ],
+        ]
+        .map(|page| {
+            page.replace(
+                "</ListVersionsResult>",
+                &format!("{INERT_XML}</ListVersionsResult>"),
+            )
+        }),
     );
     assert_eq!(scan(&s3).await?, ["z", "a", "b"]);
     Ok(())

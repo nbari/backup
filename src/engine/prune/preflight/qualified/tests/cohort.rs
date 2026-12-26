@@ -44,7 +44,7 @@ async fn first_receipt_outlasts_full_late_create_window_and_retry() -> Result<()
     let (_root, dir, sites) = versioned_sites(&[&a, &b])?;
     let mut once = true;
     b.add_hook(move |r, _| {
-        if once && r.method == "PUT" {
+        if once && r.method == "PUT" && r.key.ends_with(".canary") {
             once = false;
             return Some(Answer::Disconnect);
         }
