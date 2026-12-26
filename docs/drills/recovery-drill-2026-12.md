@@ -1,10 +1,12 @@
 # Recovery drills, December 2026
 
 The [recovery procedure](../../README.md#recovering-on-a-new-machine) of the
-development README, run from each kind of destination between 2026-12-22 and
-2026-12-25. The marked commands of the procedure are read out of the README and
-run with the placeholders replaced; some cases add `--generation` or
-`--at-least`. Separate steps make the test data and check the results.
+README, run from each kind of destination between 2026-12-22 and 2026-12-26:
+the development README, and for the published 0.5.2 the README of its tag. The
+`show` step and the text on mounts have changed since. The marked commands of
+the procedure are read out of the README and run with the placeholders
+replaced; some cases add `--generation` or `--at-least`. Separate steps make
+the test data and check the results.
 
 Each recovery started without the old machine's local backup state. Keep your
 phrase and destination address; an added recipient also needs the backup
@@ -21,6 +23,8 @@ that record. Keep the source paths and mount layout for the first run.
 | AWS S3, versioned, Object Lock on, no default retention | containers | 1 MiB | `sandbox` build | PASS |
 | Cloudflare R2 | containers | 1 MiB | `sandbox` build | PASS |
 | RustFS 1.0.0 over the network | fresh Debian 13 VM | 2 GiB | published 0.5.1 | PASS |
+| Local disk | containers | 2 GiB | published 0.5.2 | PASS |
+| RustFS 1.0.0 | containers | 2 GiB | published 0.5.2 | PASS |
 
 - **`sandbox` build**: an archive built on 2026-12-22 from the development
   branch after 0.5.1 (sha256 `54a8dca5...3242722a`). It still names its version
@@ -29,11 +33,17 @@ that record. Keep the source paths and mount layout for the first run.
   (sha256 `45c23bf2...33bc57a0`). Its build attestation was verified on
   2026-12-25 before the file went to the VM, which checked it against that
   digest and `SHA256SUMS`.
+- **Published 0.5.2**: `backup-0.5.2-x86_64-unknown-linux-musl.tar.gz`
+  (sha256 `64593a78...b269658e`), with the drill scripts and the README of its
+  tag. Its build attestation was verified on 2026-12-25. Both runs started
+  that day and went on after a real wait of 26 hours, on 2026-12-26. The
+  host was also busy with other work, so the times are not those of an idle
+  machine.
 
 Not covered:
 
-- The published 0.5.1 ran against RustFS only. Disk, AWS and R2 were drilled
-  with the `sandbox` build.
+- The published files ran against RustFS (0.5.1 and 0.5.2) and a local disk
+  (0.5.2) only. AWS and R2 were drilled with the `sandbox` build.
 - A large recovery from AWS or R2. The 1 MiB runs kept the cost down, so their
   times say nothing about how long a backup of some GiB takes from there.
 - Sources on several volumes, or with other volumes mounted inside. The
@@ -87,11 +97,13 @@ transferred.
 
 ## Problems found
 
-One in `backup`, open as [#75](https://github.com/nbari/backup/issues/75):
-no read-only command lists the mount points a backup recorded. If the new
-machine is laid out in another way, the first run after a recovery can scan
-nothing, keep the old entries and still exit 0. The README's procedure warns
-about it.
+One in `backup`, [#75](https://github.com/nbari/backup/issues/75), present up
+to 0.5.2 and fixed on the development branch after it: no read-only command
+listed the mount points a backup recorded. If the new machine was laid out in
+another way, the first run after a recovery could scan nothing, keep the old
+entries and still exit 0. `show NAME` now lists them, and such a first run
+refuses. Mount the volume, or use `--accept-unmounted PATH` when the old mount
+is gone for good, or `--carry-unmounted` to keep the old entries on purpose.
 
 Two in the drill's own scripts stopped the first attempts at the providers,
 and both are fixed:
