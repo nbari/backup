@@ -160,7 +160,7 @@ def manifest_from_head(name: str, head: bytes) -> str:
 def prune_report(result: Result, expired: int, *, sweep: bool, address: str = DISK,
                  allow_empty: bool = False) -> dict:
     report = json.loads(result.ok("prune summary"))
-    require(report["schema"] == 1 and report["ok"] is True and report["error"] is None,
+    require(report["schema"] == 2 and report["ok"] is True and report["error"] is None,
             "invalid prune summary")
     summary = report["summary"]
     require(summary["versions"] == expired and summary["retention_pending"] is None
@@ -170,7 +170,7 @@ def prune_report(result: Result, expired: int, *, sweep: bool, address: str = DI
     require(dest["label"] == address and not any(dest[key] for key in (
         "canary", "earliest_retry", "deferred_packs", "kept_packs", "locked_heads",
         "foreign_heads", "locked_count", "reasons", "timed", "held", "confirmations",
-        "blockers", "waiting_for_heads", "delete_samples",
+        "uncertain", "blockers", "waiting_for_heads", "delete_samples",
     )), "prune work was deferred")
     require(allow_empty or dest["catalog" if sweep else "heads"] > 0,
             "no catalog objects swept" if sweep else "no old heads removed")

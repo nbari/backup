@@ -1,6 +1,10 @@
 //! Settle and prune under the command's writer lock.
 
-use super::{Retention, Selection, heads, mark, packs, preflight, repack, sweep};
+use super::{
+    Retention, Selection, heads, mark, packs,
+    preflight::{self, qualified},
+    repack, sweep,
+};
 use crate::{
     db::sqlite::{OrphanSummary, PlannedPrune, RepackLimits, SqliteCatalog},
     engine::{
@@ -67,7 +71,6 @@ pub(crate) struct DestinationSummary {
     pub timed: u64,
     pub held: u64,
     pub confirmations: u64,
-    #[serde(skip_serializing)]
     pub uncertain: u64,
     pub blockers: u64,
     pub waiting_for_heads: bool,
@@ -197,6 +200,8 @@ pub(crate) async fn abandon(
         .await;
     let mut report = DestinationSummary::at(at);
     report.cancelled = u64::try_from(before - count()?)?;
+    let counted = super::delete::count_uncertain(&catalog, at, true);
+    report.uncertain = *counted.as_ref().unwrap_or(&0);
     if let Err(error) = &result {
         report.reasons.push(format!("Attempt {attempt}: {error:#}"));
     }
@@ -204,7 +209,7 @@ pub(crate) async fn abandon(
         destinations: vec![report],
         ..Default::default()
     }))?;
-    result
+    result.and(counted.map(drop))
 }
 
 pub(crate) async fn run(
@@ -273,7 +278,6 @@ async fn run_locked(
     }
     admitted.prove_legacy(request.config, request.name).await?;
     let history = if let Some(initial) = inspected {
-        use preflight::qualified;
         let staging = preflight::staging(request.config, request.name);
         let (gate, results) =
             qualified::prove(&admitted, &staging, directory.path(), &clock).await?;
@@ -299,10 +303,11 @@ async fn run_locked(
                     report.reasons.push(reason.to_owned());
                 }
             }
+            let counted = count_all(&admitted.catalog, &outlets, Some(&gate), &mut summary);
             summary.selection_deferred = Selection::new(request.policy, now).active();
             emit(Event::Summary(&summary))?;
             ensure!(!summary.pending(), "Cannot prove deletion.");
-            return Ok(());
+            return counted;
         }
         for at in &outlets {
             gate.recheck(at, directory.path()).await?;
@@ -332,9 +337,25 @@ async fn run_locked(
             report.locked_count = s3.locked_count();
         }
     }
+    let counted = count_all(&catalog, &outlets, history.as_ref(), &mut prune.summary);
     emit(Event::Summary(&prune.summary))?;
     done?;
     anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
+    counted
+}
+
+/// Count from the final journal, also when cleanup stopped before reporting.
+/// The caller tells its summary and its own error before one of the count.
+fn count_all(
+    catalog: &SqliteCatalog,
+    outlets: &[Outlet<'_>],
+    history: Option<&preflight::history::Gate>,
+    summary: &mut Summary,
+) -> Result<()> {
+    for (at, report) in outlets.iter().zip(&mut summary.destinations) {
+        let versioned = history.is_some_and(|gate| gate.binding(at.dest_id).is_some());
+        report.uncertain = super::delete::count_uncertain(catalog, at, versioned)?;
+    }
     Ok(())
 }
 

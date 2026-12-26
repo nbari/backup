@@ -441,6 +441,39 @@ pub(super) fn report(
     Ok(())
 }
 
+/// Deletes sent and not confirmed, read from the journal alone. At a
+/// versioned bucket their wait says so, as `report` tells it.
+pub(super) fn count_uncertain(db: &SqliteCatalog, at: &Outlet<'_>, versioned: bool) -> Result<u64> {
+    #[cfg(test)]
+    super::fault::check(super::fault::Point::BeforeCount)?;
+    let mut count = 0;
+    let mut cursor = None;
+    loop {
+        let page = name_page(db, at.ident, cursor.as_ref(), None)?;
+        let Some(last) = page.last() else {
+            return Ok(count);
+        };
+        cursor = Some(cursor_of(last));
+        for row in page {
+            // Disk and key-only dispatches leave no wait kind. A started,
+            // unconfirmed receipt still owes proof, unless it was locked.
+            if row.wait == Some(DeleteWait::Uncertain)
+                || (!versioned
+                    && row.wait.is_none()
+                    && row.started
+                    && !row.confirmed
+                    // A failed fence writes over the reason of a lock.
+                    && !matches!(at.store, Store::S3(s3) if s3.locked(&row.key))
+                    && !row.reason.as_deref().is_some_and(|reason| {
+                        reason.starts_with(crate::storage::s3::S3Store::LOCK_REASON)
+                    }))
+            {
+                count += 1;
+            }
+        }
+    }
+}
+
 fn note_all(
     catalog: &SqliteCatalog,
     ident: [u8; 16],
@@ -897,9 +930,36 @@ mod tests {
         let blocked = ObjectKey::CatalogPiece(blocked);
         catalog.record_delete_intents(dest.id, ident, &[piece.clone(), blocked], 1, 0)?;
         let keys = wkey::cached_keys(&cfg, "t")?;
+        let at = Outlet {
+            dest_id: dest.id,
+            name: &dest.target,
+            store: &store,
+            ident,
+            seen: 0,
+        };
+        // Neither is sent yet.
+        assert_eq!(count_uncertain(&catalog, &at, false)?, 0);
         let Err(error) = resume(&catalog, &dest, &store, &keys.catalog_key).await else {
             anyhow::bail!("a delete that was refused is not done")
         };
+        // The one that is left was sent and refused. A versioned bucket
+        // counts such a row, of an earlier batch, as a confirmation instead.
+        assert_eq!(count_uncertain(&catalog, &at, false)?, 1);
+        assert_eq!(count_uncertain(&catalog, &at, true)?, 0);
+        // Not one a bucket lock held back in an earlier command, nor one
+        // confirmed and not settled yet.
+        let left = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
+        let said = left
+            .first()
+            .and_then(|row| row.reason.clone())
+            .context("no reason")?;
+        let lock = format!("{}until later", crate::storage::s3::S3Store::LOCK_REASON);
+        catalog.note_delete_page(&left, &lock)?;
+        assert_eq!(count_uncertain(&catalog, &at, false)?, 0);
+        catalog.mark_delete_page(&left, &[None])?;
+        assert_eq!(count_uncertain(&catalog, &at, false)?, 0);
+        catalog.mark_delete_page(&left, &[Some(said)])?;
+        assert_eq!(count_uncertain(&catalog, &at, false)?, 1);
         assert!(format!("{error:#}").contains("remain pending"), "{error:#}");
         assert!(store.head(&piece).await?.is_none());
         assert!(shard.join(&hex).is_dir());

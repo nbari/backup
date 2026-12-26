@@ -1,5 +1,7 @@
 use super::*;
+use crate::cli::{commands, dispatch::handler};
 use crate::engine::prune::fault::{HOOK, Point};
+use serde_json::Value;
 
 mod gate;
 
@@ -209,6 +211,152 @@ async fn an_unacknowledged_pack_among_locked_heads_delays_the_policy() -> Result
             .any(|reason| reason.contains("deletion was not acknowledged")),
         "{at:?}"
     );
+    Ok(())
+}
+
+async fn live(config: &std::path::Path, json: bool) -> Result<(u8, String)> {
+    let args = ["backup", "prune", "t"];
+    let matches = commands::new(config.to_owned())
+        .try_get_matches_from(args.into_iter().chain(json.then_some("--json")))?;
+    let mut output = Vec::new();
+    let globals = GlobalArgs::new(config, false);
+    let result = actions::prune::live_to(handler(&matches)?, &globals, &mut output).await;
+    let status = result.as_ref().err().map_or(0, crate::cli::exit::status);
+    Ok((status, String::from_utf8(output)?))
+}
+
+#[tokio::test]
+async fn a_failed_fence_after_a_lock_refusal_does_not_make_the_locks_uncertain() -> Result<()> {
+    let _guard = BUCKET.lock().await;
+    let fx = scheduled().await?;
+    let marker = format!("{}/{}/destination", fx.prefix, fx.namespace);
+    let refused = std::sync::atomic::AtomicBool::new(false);
+    answers(move |request, state| {
+        use std::sync::atomic::Ordering::Relaxed;
+        if request.method == "GET" && request.key == marker && refused.load(Relaxed) {
+            return Some(Reply::error(403, "AccessDenied").into());
+        }
+        if deleted_name(request).is_some_and(|name| name.contains("/heads/")) {
+            refused.store(true, Relaxed);
+        }
+        state.r2_rule(request, |key| key.contains("/heads/"))
+    });
+    let (code, output) = live(&fx.config, true).await?;
+    answers(|_, _| None);
+    let doc: Value = serde_json::from_str(&output)?;
+    let at = doc
+        .pointer("/summary/destinations/1")
+        .context("R2 summary")?;
+    assert_eq!(code, 1, "{doc}");
+    let locked = at.get("locked_count").and_then(Value::as_u64);
+    assert!(locked.is_some_and(|n| n > 0), "{at}");
+    let catalog = fx.catalog()?;
+    let dest = catalog.destinations()?.into_iter().nth(1).context("R2")?;
+    let rows =
+        catalog.delete_intents_page(dest.ident.context("marker")?, "pending", true, 0, 1000)?;
+    // The fence wrote its own reason over that of the locks.
+    assert!(
+        rows.iter().any(|row| row.started
+            && row
+                .reason
+                .as_deref()
+                .is_some_and(|why| !why.starts_with(crate::storage::s3::S3Store::LOCK_REASON))),
+        "{at}"
+    );
+    assert_eq!(at.get("uncertain").and_then(Value::as_u64), Some(0), "{at}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_json_reports_an_unacknowledged_r2_delete_until_settled() -> Result<()> {
+    let _guard = BUCKET.lock().await;
+    let fx = scheduled().await?;
+    answers(|request, state| {
+        if deleted_name(request).is_some_and(|name| name.contains("/packs/")) {
+            return Some(Reply::new(200).body("<DeleteResult/>").into());
+        }
+        state.r2_rule(request, |key| key.contains("/heads/"))
+    });
+    let (text_code, text) = live(&fx.config, false).await?;
+    assert_eq!(text_code, 1);
+    assert!(
+        text.contains("deletion was not acknowledged") && !text.contains("to recheck"),
+        "{text}"
+    );
+    let (code, output) = live(&fx.config, true).await?;
+    let first: Value = serde_json::from_str(&output)?;
+    let at = first
+        .pointer("/summary/destinations/1")
+        .context("R2 summary")?;
+    assert_eq!(code, 1, "{first}");
+    assert_eq!(
+        at.get("label").and_then(Value::as_str),
+        Some(fx.target.as_str())
+    );
+    assert!(
+        at.get("locked_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0),
+        "{at}"
+    );
+    assert!(
+        at.get("reasons")
+            .and_then(Value::as_array)
+            .is_some_and(|reasons| reasons
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|reason| reason.contains("deletion was not acknowledged"))),
+        "{at}"
+    );
+    let dest = fx
+        .catalog()?
+        .destinations()?
+        .into_iter()
+        .find(|dest| dest.target == fx.target)
+        .context("R2 destination")?;
+    let ident = dest.ident.context("marker")?;
+    let rows = fx
+        .catalog()?
+        .delete_intents_page(ident, "pending", true, 0, 1000)?;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.started
+                && !row.confirmed
+                && row.wait.is_none()
+                && row.reason.as_deref() == Some("deletion was not acknowledged"))
+            .count(),
+        1
+    );
+    assert_eq!(at.get("uncertain").and_then(Value::as_u64), Some(1), "{at}");
+    assert_eq!(
+        first
+            .pointer("/summary/destinations/0/uncertain")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // A count that fails hides neither the summary nor the error before it.
+    let fault = |point| match point {
+        Point::BeforeCount => Err(anyhow::anyhow!("count failed")),
+        _ => Ok(()),
+    };
+    let (code, output) = HOOK.scope(Box::new(fault), live(&fx.config, true)).await?;
+    let both: Value = serde_json::from_str(&output)?;
+    assert_eq!(code, 1, "{both}");
+    assert!(both.pointer("/summary/destinations/1/reasons").is_some());
+    let error = both.get("error").and_then(Value::as_str).context("error")?;
+    assert!(!error.contains("count failed"), "{error}");
+
+    answers(|_, _| None);
+    let (code, output) = live(&fx.config, true).await?;
+    let last: Value = serde_json::from_str(&output)?;
+    assert_eq!(code, 0, "{last}");
+    assert_eq!(
+        last.pointer("/summary/destinations/1/uncertain")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    assert!(!fx.catalog()?.archival_pending(ident)?);
     Ok(())
 }
 

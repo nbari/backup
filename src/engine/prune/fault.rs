@@ -21,6 +21,7 @@ pub(in crate::engine) enum Point {
     Sent(&'static str),
     Confirmed(&'static str),
     BeforeBarrierClear,
+    BeforeCount,
 }
 
 tokio::task_local! {

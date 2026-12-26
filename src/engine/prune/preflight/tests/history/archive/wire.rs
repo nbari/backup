@@ -35,11 +35,20 @@ async fn an_echoed_id_without_a_complete_listing_never_settles() -> Result<()> {
         serde_json::json!(["1 archival delete(s) will be rechecked"])
     );
     assert_eq!(live::site(&doc)["blockers"], 0);
+    assert_eq!(
+        live::site(&doc).get("uncertain"),
+        Some(&serde_json::json!(1))
+    );
     let rows = pending(&fx)?;
-    let retry = clean(&fx, 1).await?;
+    let (code, retry) = live::command(&fx, 1, &[]).await?;
+    assert_eq!(code, 0, "{retry}");
+    assert_eq!(
+        live::site(&retry).get("uncertain"),
+        Some(&serde_json::json!(0))
+    );
     assert!(
         matches!(rows.as_slice(), [r] if r.started && !r.confirmed && r.wait == Some(DeleteWait::Uncertain))
-            && retry.catalog == 1
+            && live::site(&retry).get("catalog") == Some(&serde_json::json!(1))
             && pending(&fx)?.is_empty()
             && sends.load(Ordering::Relaxed) == 1
             && bad.load(Ordering::Relaxed) == 0,

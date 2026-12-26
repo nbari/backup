@@ -50,7 +50,7 @@ async fn invoke_at(
     let status = result.as_ref().err().map_or(0, exit::status);
     let doc: Value = serde_json::from_slice(&output)?;
     ensure!(
-        doc.get("schema") == Some(&json!(1)) && doc.get("ok") == Some(&json!(status == 0)),
+        doc.get("schema") == Some(&json!(2)) && doc.get("ok") == Some(&json!(status == 0)),
         "{doc}"
     );
     Ok((status, doc))
@@ -171,6 +171,16 @@ async fn abandon_cancels_a_parked_batch_without_any_remote_mutation() -> Result<
     let bad = serve(&fx, |_, _| None);
     let (blocked, doc) = command(&fx, 0, &[]).await?;
     let parked = db.delete_attempt(ident, attempt)?;
+    // Another attempt there had no answer: cancelling this one tells it.
+    let unanswered = ObjectKey::CatalogPiece(BlobDigest::of(b"no answer"));
+    db.record_version_delete(dest.id, ident, &unanswered, 0, ID)?;
+    let row = db
+        .delete_intents_page(ident, "pending", true, 0, 1000)?
+        .into_iter()
+        .find(|row| row.key == unanswered)
+        .context("second attempt")?;
+    db.start_delete_page(std::slice::from_ref(&row))?;
+    db.park_delete(&row, DeleteWait::Uncertain, "no answer")?;
     let traffic = Traffic::watch(&fx);
     let (code, cancelled) = command(
         &fx,
@@ -185,12 +195,12 @@ async fn abandon_cancels_a_parked_batch_without_any_remote_mutation() -> Result<
     let writes = traffic.writes.load(Ordering::Relaxed);
     let left = retiring(&fx)?;
     let (retry, last) = command(&fx, 2, &[]).await?;
-    // Cancellation has a deterministic summary. Pin the entire schema 1
+    // Cancellation has a deterministic summary. Pin the entire schema 2
     // document, including fields that are empty for this command.
     assert_eq!(
         cancelled,
         json!({
-            "schema": 1, "ok": true, "error": null,
+            "schema": 2, "ok": true, "error": null,
             "summary": {
                 "versions": 0, "retention_pending": null, "selection_deferred": false,
                 "orphans": {"without_survivors": 0, "unidentified": 0},
@@ -200,7 +210,7 @@ async fn abandon_cancels_a_parked_batch_without_any_remote_mutation() -> Result<
                     "catalog": 0, "pinned": 0, "young": 0,
                     "packs": 0, "settled": 0, "given_up": 0, "cancelled": 1, "bytes": 0,
                     "kept_packs": 0, "deferred_packs": 0, "locked": null, "locked_count": 0,
-                    "timed": 0, "held": 0, "confirmations": 0, "blockers": 0,
+                    "timed": 0, "held": 0, "confirmations": 0, "uncertain": 1, "blockers": 0,
                     "waiting_for_heads": false, "canary": null, "earliest_retry": null,
                     "delete_samples": [], "reasons": []
                 }]
@@ -272,6 +282,46 @@ async fn waiting_head_blocks_pack_work_but_only_a_failed_proof_fails_the_command
             && bad.load(Ordering::Relaxed) == 0,
         "{first}, {left:?}, {mixed}, {last}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_canary_wait_tells_an_unconfirmed_delete_it_did_not_recheck() -> Result<()> {
+    use crate::storage::s3::mock::DEFAULT_RETENTION;
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let bad = serve(&fx, |_, _| None);
+    let signer = format!("admin-{}", fx.prefix);
+    shared().0.add_hook(move |r, state| {
+        if !signed_by(r, &signer) {
+            return None;
+        }
+        if r.query.contains_key("object-lock") {
+            return Some(Reply::new(200).body(DEFAULT_RETENTION).into());
+        }
+        r.key.ends_with(".canary").then(|| {
+            let old = state.lock.replace(DEFAULT_RETENTION.into());
+            let answer = qualified::tests::versioned(r, state).unwrap_or_else(|| state.answer(r));
+            state.lock = old;
+            answer.into()
+        })
+    });
+    // An earlier command sent a delete to the disk and got no answer.
+    let db = SqliteCatalog::open(&fx.config.join("t.db"))?;
+    let disk = db.destinations()?.into_iter().next().context("disk")?;
+    let ident = disk.ident.context("marker")?;
+    let unanswered = ObjectKey::CatalogPiece(BlobDigest::of(b"no answer"));
+    let attempt = db.record_archival_deletes(disk.id, ident, &[unanswered], 0)?;
+    db.start_delete_page(&db.delete_attempt_rows(ident, attempt)?)?;
+    let (wait, first) = command(&fx, 0, &["--keep-last", "2"]).await?;
+    assert!(wait == 0 && site(&first)["canary"].is_string(), "{first}");
+    // The wait leaves it for later, and the count says that it is there.
+    assert_eq!(
+        first.pointer("/summary/destinations/0/uncertain"),
+        Some(&json!(1)),
+        "{first}"
+    );
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
     Ok(())
 }
 

@@ -818,11 +818,11 @@ for a key-only send still refuses Enabled. An expected short canary wait
 is not a refusal; an unexpected lock, hold or denial at the canary fails.
 An archival legal hold takes precedence over a retention date. A waiting
 head withholds its sweep and all pack work, without turning that dependency
-into another failed proof. Live `prune --json` is schema 1; `status --json`
+into another failed proof. Live `prune --json` is schema 2; `status --json`
 is schema 3. Both give retry times in UTC Unix seconds. Prune counts
 uncertain deletes separately in the destination text and reports the
-count in `reasons`. A separate JSON field for that count is a later
-addition, not part of prune schema 1.
+count in `reasons`. Schema 2 added the count as `uncertain` at every kind
+of destination.
 
 Use the guarded transaction for absent retiring candidates: match the scratch
 generation and barrier, marker, hash, length, pack ID and still-retiring row,

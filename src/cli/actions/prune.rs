@@ -113,7 +113,7 @@ pub(crate) async fn live_to(
         .await;
         if json {
             let error = result.as_ref().err().map(|e| format!("{e:#}"));
-            let value = serde_json::json!({"schema": 1, "ok": result.is_ok(), "error": error, "summary": document});
+            let value = serde_json::json!({"schema": 2, "ok": result.is_ok(), "error": error, "summary": document});
             writeln!(output, "{value}")?;
         }
         return result;

@@ -1393,12 +1393,18 @@ The command checks and cancels parked rows of that attempt at the named
 destination, possibly a batch from before versioning. It sends no delete,
 does not release retiring copies, and cannot redirect an old attempt to
 a replacement. An absent dispatched version needs ordinary prune to settle
-it. The second command resumes with fresh proof. Live `--json` (schema 1)
+it. The second command resumes with fresh proof. Live `--json` (schema 2)
 prints `ok`, `error` and `summary` (null on early failure). Per destination
 it includes counts, example names and `earliest_retry` in UTC Unix seconds.
-An ordinary pending confirmation is not a refusal. An uncertain delete
-gives exit 1 and is rechecked on the next prune. A legal hold, denial,
-failed proof or ambiguous name also gives exit 1 alongside any dated waits.
+`uncertain` counts deletes that were sent, were not confirmed and are to be
+rechecked, refused ones included, but not canaries, dated waits or known
+bucket locks. Those that need attention first are in `blockers`.
+An ordinary pending confirmation is not a refusal. A delete that ends
+uncertain gives exit 1 and is rechecked on the next prune. A prune that a
+canary or a dated head holds back can exit 0 before it rechecks one, and so
+can `--abandon-delete` for another attempt: the count then stays above 0.
+A legal hold, denial, failed proof or ambiguous name also gives exit 1
+alongside any dated waits.
 `status` reports only catalog observations, not canary waits; none changes
 backup health.
 

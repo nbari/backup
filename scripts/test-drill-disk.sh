@@ -226,13 +226,17 @@ for deep in (False, True):
 
 dest = dict.fromkeys(("canary", "earliest_retry", "deferred_packs", "kept_packs", "locked_heads",
                       "foreign_heads", "locked_count", "reasons", "timed", "held", "confirmations",
-                      "blockers", "waiting_for_heads", "delete_samples"), 0)
+                      "uncertain", "blockers", "waiting_for_heads", "delete_samples"), 0)
 dest.update(label="/drill-disk", catalog=2)
 summary = dict(versions=0, retention_pending=None, selection_deferred=False, destinations=[dest])
-def sweep():
+def sweep(schema=2):
     return prune_report(Result(0, json.dumps(
-        dict(schema=1, ok=True, error=None, summary=summary)).encode(), b"", 0), 0, sweep=True)
+        dict(schema=schema, ok=True, error=None, summary=summary)).encode(), b"", 0), 0, sweep=True)
 assert sweep()["catalog"] == 2
+rejects("another summary format taken", DrillFailure, lambda: sweep(schema=1))
+dest["uncertain"] = 1
+rejects("uncertain delete reported done", DrillFailure, sweep)
+dest["uncertain"] = 0
 dest["waiting_for_heads"] = True
 rejects("deferred sweep reported done", DrillFailure, sweep)
 dest.update(waiting_for_heads=False, catalog=0)
