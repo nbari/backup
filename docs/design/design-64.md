@@ -155,6 +155,9 @@ so a peak can be above the bytes written.
   not containers or the S3 credential files. Removal of a container is tried
   again for some minutes. If it still cannot be proved, that set's
   directory stays, the other sets go on, and the end names both.
+- Two failures have rows of their own, beside the one for each command:
+  `put_back`, when the state is not put back after a prune that went well,
+  and `cleanup`, when a container or the S3 credential files stay.
 - A failed row includes the last 4 KiB of command stderr, redacting the
   phrase and both S3 credentials, and reports whether the S3 service was
   running or was OOM-killed when that can be proved.

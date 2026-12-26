@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import os
 import re
@@ -190,8 +191,10 @@ class RustFS:
             try:
                 return self.remove()
             except MeasurementError as error:
-                print(f"container {self.name}: {error}; trying again in {wait} s",
-                      file=sys.stderr, flush=True)
+                # The terminal can be gone; the container still has to go.
+                with contextlib.suppress(OSError):
+                    print(f"container {self.name}: {error}; trying again in {wait} s",
+                          file=sys.stderr, flush=True)
                 time.sleep(wait)
         self.remove()
 

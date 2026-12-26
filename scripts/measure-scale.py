@@ -160,16 +160,23 @@ def benchmark(args: argparse.Namespace) -> int:
                                 raise
                         finally:
                             if experiment.service:
+                                reason = ""
                                 try:
                                     experiment.service.close()
-                                    if args.keep:
-                                        experiment.service.remove_credentials()
                                 except (MeasurementError, OSError):
                                     left.append((experiment.service.name, root))
+                                    reason = ("could not prove the removal of container "
+                                              f"{experiment.service.name}; it can still run")
+                                if args.keep:
+                                    try:
+                                        experiment.service.remove_credentials()
+                                    except OSError:
+                                        reason = "; ".join(filter(None, (
+                                            reason, f"could not remove the S3 credential files below {root}")))
+                                if reason:
                                     experiment.stage = "cleanup"
-                                    emit(experiment.row() | {
-                                        "status": "failed", "reason": "could not prove the removal of "
-                                        f"container {experiment.service.name}; it can still run"})
+                                    emit(experiment.row() | {"status": "failed", "reason": reason})
+                                    print(f"{kind}/{destination}/cleanup: {reason}", file=sys.stderr)
                                     failed = True
                             if left and left[-1][1] == root:
                                 kept = True

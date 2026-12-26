@@ -497,6 +497,28 @@ elif sys.argv[2] == "rm":
                     self.assertRaisesRegex(MeasurementError, "prune"), exp.copied_state():
                 raise MeasurementError("prune")
             self.assertEqual(exp.diagnostics()["service_state"], "its state")
+            # So is that of one that does not start again after a good prune.
+            exp.failed_service = None
+            with patch.object(exp.service, "start", side_effect=[None, MeasurementError("not ready")]), \
+                    self.assertRaisesRegex(MeasurementError, "not ready"), exp.copied_state():
+                pass
+            with patch.object(exp.service, "failure_state", return_value="its state"):
+                self.assertEqual(exp.diagnostics()["service_state"], "its state")
+            # One that could not be stopped was not stopped for the copy.
+            with patch.object(exp.service, "stop", side_effect=MeasurementError("disappeared")), \
+                    self.assertRaisesRegex(MeasurementError, "disappeared"), exp.copied_state():
+                pass
+            with patch.object(exp.service, "failure_state", return_value="its state"):
+                self.assertEqual(exp.diagnostics()["service_state"], "its state")
+            # What a failed prune found is kept when the stop after it fails too.
+            with patch.object(exp.service, "failure_state", side_effect=["killed", "gone"]), \
+                    patch.object(exp.service, "stop", side_effect=[None, MeasurementError("no stop")]), \
+                    self.assertRaisesRegex(MeasurementError, "no stop"), exp.copied_state():
+                raise MeasurementError("prune")
+            self.assertEqual(exp.diagnostics()["service_state"], "killed")
+            for path in (exp.config, exp.disk, exp.service.data):
+                shutil.rmtree(path)
+                path.with_name(path.name + ".original").rename(path)
             exp.failed_service = None
             with patch.object(exp.service, "stop", side_effect=Interrupted("signal")), \
                     self.assertRaises(Interrupted), exp.copied_state():
@@ -519,6 +541,32 @@ elif sys.argv[2] == "rm":
             exp.checkpoint(b"phrase", True)
         self.assertEqual(order[-1], ("prune", True))
         self.assertEqual(exp.stage, "put_back")
+
+    def test_removal_goes_on_without_a_terminal(self) -> None:
+        service = RustFS(self.root, lambda: None)
+        with patch.object(service, "remove", side_effect=[MeasurementError("slow"), None]) as remove, \
+                patch("measure_store.time.sleep"), \
+                patch("measure_store.print", side_effect=OSError(5, "gone"), create=True):
+            service.close()
+        self.assertEqual(remove.call_count, 2)
+
+    def test_credentials_that_stay_are_not_a_container_that_stays(self) -> None:
+        # The files are a directory here, so that they cannot be unlinked.
+        (self.root / "podman").write_text("#!/bin/sh\n"
+            '[ "$2 $3" = "container exists" ] && exit 1\n'
+            f"[ \"$2\" = create ] && for f in '{self.work}'/*/credentials/access; do "
+            'rm -f "$f"; mkdir "$f"; done && exit 1\nexit 0\n')
+        (self.root / "podman").chmod(0o700)
+        argv = [*self.command(self.binary("failure")), "--keep"]
+        argv[argv.index("--destinations") + 1] = "s3"
+        result = subprocess.run(argv, capture_output=True, timeout=15,
+                                env=os.environ | {"PATH": f"{self.root}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        row = json.loads(self.results.read_text().splitlines()[-1])
+        self.assertEqual((row["operation"], row["status"]), ("cleanup", "failed"))
+        self.assertIn("could not remove the S3 credential files below ", row["reason"])
+        self.assertNotIn("container", row["reason"])
+        self.assertNotIn(b"could not prove the removal", result.stderr)
 
     def test_readiness_waits_for_a_good_answer(self) -> None:
         service = RustFS(self.root, lambda: None)

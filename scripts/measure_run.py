@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from drill_terminal import PatternFrame, Turn
-from measure_host import Guard
+from measure_host import Guard, Interrupted
 from measure_process import STDERR_LIMIT, Runner, named_files
 from measure_store import RustFS
 from measure_tree import MIB, MeasurementError, Tree, compare
@@ -222,6 +222,18 @@ class Experiment:
             time.sleep(min(remaining, 0.1))
         self.emit(self.measure(Metric(operation, ("run", NAME, "--temp-dir", str(self.tmp)))))
 
+    def stop_service(self, state: str = STOPPED) -> None:
+        self.failed_service = state
+        try:
+            self.service.stop()
+        except Interrupted:
+            raise
+        except MeasurementError:
+            # It did not stop for the copy: ask it, unless its state is known.
+            if state == STOPPED:
+                self.failed_service = None
+            raise
+
     @contextmanager
     def copied_state(self) -> Iterator[None]:
         paths = [self.config, self.disk]
@@ -230,8 +242,7 @@ class Experiment:
         self.guard.check(128 * MIB + sum(max(info.st_size, info.st_blocks * 512)
                                         for path in paths for info in named_files(path)))
         if self.service:
-            self.failed_service = STOPPED
-            self.service.stop()
+            self.stop_service()
         moved = []
         settled = started = False
         try:
@@ -253,9 +264,8 @@ class Experiment:
         finally:
             # Taking the copy offline must succeed before touching its data.
             if self.service and moved:
-                self.failed_service = (self.service.failure_state() if started and not settled
-                                       else STOPPED)
-                self.service.stop()
+                self.stop_service(self.service.failure_state() if started and not settled
+                                  else STOPPED)
             for path, saved in reversed(moved):
                 if path.exists():
                     if self.keep and not settled and self.guard.signum is None:
@@ -264,8 +274,8 @@ class Experiment:
                         shutil.rmtree(path)
                 saved.rename(path)
             if self.service and self.guard.signum is None and settled:
-                self.service.start()
                 self.failed_service = None
+                self.service.start()
 
     def checkpoint(self, phrase: bytes, history: bool) -> None:
         self.emit(self.measure(Metric("verify", ("verify", NAME))))
