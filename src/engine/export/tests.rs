@@ -658,7 +658,8 @@ fn the_queries_of_the_readme_run_on_an_export() -> Result<()> {
         build::EXPORT_FORMAT
     )))?)?;
     conn.execute_batch(
-        "INSERT INTO Versions VALUES (1, 0, 60), (2, 86400, 86460), (3, 172800, 172860);
+        "INSERT INTO Versions VALUES (1, 0, 60), (2, 86400, 86460), (3, 172800, 172860),
+           (4, 259200, 259260);
          INSERT INTO Dirs VALUES (1, CAST('/home/alice/docs' AS BLOB), NULL);
          INSERT INTO Entries VALUES
            (1, X'', 1, 3, 1, NULL, 'dir', NULL, NULL, NULL, 493, 0, 0, 0),
@@ -691,6 +692,7 @@ fn the_queries_of_the_readme_run_on_an_export() -> Result<()> {
             "1|1970-01-01 00:00:00|1970-01-01 00:01:00",
             "2|1970-01-02 00:00:00|1970-01-02 00:01:00",
             "3|1970-01-03 00:00:00|1970-01-03 00:01:00",
+            "4|1970-01-04 00:00:00|1970-01-04 00:01:00",
         ]
     );
     assert_eq!(
@@ -700,7 +702,10 @@ fn the_queries_of_the_readme_run_on_an_export() -> Result<()> {
             "/home/alice/docs|name-\\xFF|7|2|2F686F6D652F616C6963652F646F6373|6E616D652DFF"
         ]
     );
-    assert_eq!(rows(history)?, ["1|absent|-|-", "2|file|7|2", "3|file|7|2"]);
+    assert_eq!(
+        rows(history)?,
+        ["1|absent|-|-", "2|file|7|2", "3|file|7|2", "4|absent|-|-"]
+    );
     Ok(())
 }
 
