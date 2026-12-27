@@ -16,13 +16,13 @@ use crate::{
             Sealing,
             chunks::{Manifest, Resealed},
         },
-        write::{Place, write_pack_or_repack},
+        write::{DESTINATION_WRITES, Place, write_pack_or_repack},
     },
     storage::{PackHash, spool::Spooled},
     utils::{chunk::ChunkHash, cutter::gear_table},
 };
 use anyhow::{Context, anyhow, ensure};
-use futures::StreamExt;
+use futures::{StreamExt, future::join_all};
 use std::{
     collections::HashSet,
     path::Path,
@@ -438,52 +438,81 @@ impl PackRun {
     ) -> Result<()> {
         let hash = PackHash::from_bytes(pack.digest().hash);
         let mut stored = false;
-        for (index, target) in self.targets.iter().enumerate() {
-            if !to.contains(&target.id) {
-                continue;
+        let mut targets = self
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| to.contains(&target.id));
+        loop {
+            let batch =
+                targets
+                    .by_ref()
+                    .take(DESTINATION_WRITES)
+                    .map(|(index, target)| async move {
+                        #[cfg(test)]
+                        if let Some(hold) = &self.hooks.hold_write
+                            && let Err(err) = hold(target.id, hash).await
+                        {
+                            return (index, target, Err(err));
+                        }
+                        let place = Place {
+                            dest_id: target.id,
+                            name: &target.name,
+                            store: &target.store,
+                        };
+                        let result = write_pack_or_repack(
+                            &self.recorder,
+                            &place,
+                            &self.sealing.scratch,
+                            pack,
+                            |hash| {
+                                let _ = hash;
+                                #[cfg(test)]
+                                if let Some(hook) = &self.hooks.before_write {
+                                    hook(target.id, hash)?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await;
+                        (index, target, result)
+                    });
+            // Even a hard error must not cancel the other writes in this batch.
+            let replies = join_all(batch).await;
+            if replies.is_empty() {
+                break;
             }
-            let place = Place {
-                dest_id: target.id,
-                name: &target.name,
-                store: &target.store,
-            };
-            let (wrote, repacked) = write_pack_or_repack(
-                &self.recorder,
-                &place,
-                &self.sealing.scratch,
-                pack,
-                |hash| {
-                    let _ = hash;
-                    #[cfg(test)]
-                    if let Some(hook) = &self.hooks.before_write {
-                        hook(target.id, hash)?;
+            let mut first_error = None;
+            for (index, target, result) in replies {
+                let (wrote, repacked) = match result {
+                    Ok(wrote) => wrote,
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                        continue;
                     }
-                    Ok(())
-                },
-            )
-            .await?;
-            if repacked {
-                writes
-                    .conflicts
-                    .push(crate::engine::write::pack_conflict(hash, &target.name));
-            }
-            let why = match wrote {
-                Wrote::Copy => {
-                    *writes.copies.entry(target.id).or_default() += 1;
-                    if repacked {
-                        writes.stored += 1;
-                    } else {
-                        stored = true;
-                    }
-                    continue;
+                };
+                if repacked {
+                    writes
+                        .conflicts
+                        .push(crate::engine::write::pack_conflict(hash, &target.name));
                 }
-                Wrote::Refused(reason) => reason,
-                Wrote::Foreign => format!("another object is at the name of pack {hash}"),
-                Wrote::Failed(err) => format!("cannot store pack {hash}: {err:#}"),
-            };
-            fail(&self.failures, index, &why);
+                let why = match wrote {
+                    Wrote::Copy => {
+                        *writes.copies.entry(target.id).or_default() += 1;
+                        writes.stored += usize::from(repacked || !stored);
+                        stored |= !repacked;
+                        continue;
+                    }
+                    Wrote::Refused(reason) => reason,
+                    Wrote::Foreign => format!("another object is at the name of pack {hash}"),
+                    Wrote::Failed(err) => format!("cannot store pack {hash}: {err:#}"),
+                };
+                fail(&self.failures, index, &why);
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
         }
-        writes.stored += usize::from(stored);
         Ok(())
     }
 
@@ -948,9 +977,13 @@ mod tests;
 pub(in crate::engine) mod testing {
     use super::{Arc, PackHash, Result};
     use std::{path::Path, sync::atomic::AtomicUsize};
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, Semaphore};
 
     type BeforeWrite = Arc<dyn Fn(i64, PackHash) -> Result<()> + Send + Sync>;
+
+    /// Awaited before a destination's write, which leaves the others going.
+    type HoldWrite =
+        Arc<dyn Fn(i64, PackHash) -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>;
 
     type SourceOpened = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
 
@@ -959,12 +992,30 @@ pub(in crate::engine) mod testing {
         pub scratch: Option<crate::storage::spool::Scratch>,
         pub source_opened: Option<SourceOpened>,
         pub before_write: Option<BeforeWrite>,
+        pub hold_write: Option<HoldWrite>,
         pub before_merge_copy: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub scan_workers: Option<usize>,
         pub before_seal_lookup: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub pack_plans: Option<Arc<AtomicUsize>>,
         pub read_attempts: Option<Arc<AtomicUsize>>,
         pub queue_full: Option<Arc<Notify>>,
+    }
+
+    /// Hold each write at `dest` until `gate` has a permit.
+    pub(in crate::engine) fn held_at(dest: i64, gate: &Arc<Semaphore>) -> Hooks {
+        let gate = gate.clone();
+        Hooks {
+            hold_write: Some(Arc::new(move |at, _| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    if at == dest {
+                        drop(gate.acquire().await?);
+                    }
+                    Ok(())
+                })
+            })),
+            ..Hooks::default()
+        }
     }
 
     tokio::task_local! {

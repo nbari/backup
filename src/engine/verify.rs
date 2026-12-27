@@ -4282,11 +4282,12 @@ mod tests {
         })
     }
 
-    /// A repair that writes a blob to two destinations has the first copy on
-    /// record while it is still writing the second: stopped there, it loses
-    /// nothing of what it did.
+    /// A repair that writes a blob to two destinations has one copy on record
+    /// while it is still writing the other: stopped there, it loses nothing of
+    /// what it did.
     #[test]
     fn a_copy_is_on_record_while_the_next_one_is_written() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, held_at};
         use std::time::Duration;
 
         stepping_runtime()?.block_on(async {
@@ -4299,14 +4300,20 @@ mod tests {
             let second = destinations.get(1).context("second destination")?.id;
             let third = destinations.get(2).context("third destination")?.id;
 
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let hooks = held_at(third, &gate);
             let mut stepper = Stepper::hold().await?;
             let (cfg, keys, lock) = (fx.cfg.clone(), fx.keys.clone(), fx.lock()?);
-            let repair =
-                tokio::spawn(async move { verify(&cfg, "t", Some(lock), Some(keys)).await });
+            let repair = tokio::spawn(HOOKS.scope(hooks, async move {
+                verify(&cfg, "t", Some(lock), Some(keys)).await
+            }));
 
             // One blocking call of the repair at a time: first both copies are
-            // found gone, then the second destination gets its copy.
+            // found gone, then the second destination has its copy on record
+            // while the write at the third is held.
             let mut both_gone = false;
+            // A count, not a clock: a step is slow when many tests share the process.
+            let mut steps = 0;
             loop {
                 stepper.step().await?;
                 if repair.is_finished() {
@@ -4314,6 +4321,8 @@ mod tests {
                         "the repair ended before its first copy was on record"
                     ));
                 }
+                steps += 1;
+                anyhow::ensure!(steps < 1000, "the first copy waited for the held write");
                 let catalog = fx.catalog()?;
                 let second_copies = catalog.packs_page(second, i64::MIN, 1000)?;
                 let third_copies = catalog.packs_page(third, i64::MIN, 1000)?;
@@ -4327,6 +4336,7 @@ mod tests {
                 }
             }
 
+            gate.add_permits(1);
             drop(stepper);
             let report = tokio::time::timeout(Duration::from_secs(30), repair).await???;
             assert_eq!((report.repaired_by_copy, report.troubles.len()), (2, 0));

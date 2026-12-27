@@ -352,7 +352,7 @@ async fn a_pack_lost_for_good_takes_the_seal_off_its_versions() -> Result<()> {
 }
 
 #[tokio::test]
-async fn each_copy_is_on_record_before_the_next_is_written() -> Result<()> {
+async fn a_copy_is_on_record_while_another_write_waits() -> Result<()> {
     let backup = Backup::new()?;
     let version = backup.run().await?.version;
     backup.lose_local_copies().await?;
@@ -365,20 +365,27 @@ async fn each_copy_is_on_record_before_the_next_is_written() -> Result<()> {
     let checked = Arc::new(AtomicBool::new(false));
     let saw_second = checked.clone();
     let hooks = Hooks {
-        before_write: Some(Arc::new(move |dest, hash| {
-            if dest == second {
-                assert_eq!(
-                    catalog
-                        .packs_page(first, i64::MIN, 2)?
-                        .first()
-                        .context("missing first copy")?
-                        .hash,
-                    hash
-                );
-                assert_eq!(catalog.packs_page(second, i64::MIN, 2)?.len(), 0);
-                saw_second.store(true, Ordering::Relaxed);
-            }
-            Ok(())
+        hold_write: Some(Arc::new(move |dest, hash| {
+            let (catalog, saw_second) = (catalog.clone(), saw_second.clone());
+            Box::pin(async move {
+                if dest == second {
+                    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                        while catalog
+                            .packs_page(first, i64::MIN, 2)?
+                            .first()
+                            .is_none_or(|copy| copy.hash != hash)
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                        anyhow::Ok(())
+                    })
+                    .await
+                    .context("the first copy waited for the second write")??;
+                    assert_eq!(catalog.packs_page(second, i64::MIN, 2)?.len(), 0);
+                    saw_second.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            })
         })),
         ..Hooks::default()
     };

@@ -5998,19 +5998,31 @@ mod tests {
 
     #[test]
     fn a_run_that_is_stopped_keeps_what_it_stored() -> Result<()> {
+        use super::pack_testing::{HOOKS, held_at};
         use crate::engine::testing::{Stepper, stepping_runtime};
         use std::os::unix::fs::MetadataExt;
 
         let backup = FileBackup::new()?;
         let second = backup.tmp.path().join("second");
         backup.set_destinations(&[&backup.dest, &second])?;
+        let waiting = backup
+            .catalog()?
+            .destinations()?
+            .last()
+            .context("second")?
+            .id;
+        let hooks = held_at(waiting, &Arc::new(Semaphore::new(0)));
         let runtime = stepping_runtime()?;
         let stepper = runtime.block_on(async {
             let mut stepper = Stepper::hold().await?;
-            let run = tokio::spawn(run(backup.request(None)?));
+            let run = tokio::spawn(HOOKS.scope(hooks, run(backup.request(None)?)));
+            // A count, not a clock: a step is slow when many tests share the process.
+            let mut steps = 0;
             while backup.recorded_packs()?.is_empty() {
                 stepper.step().await?;
                 anyhow::ensure!(!run.is_finished(), "the run ended before it was stopped");
+                steps += 1;
+                anyhow::ensure!(steps < 1000, "the first copy waited for the held write");
             }
             Ok(stepper)
         })?;
@@ -6023,6 +6035,8 @@ mod tests {
         let [(hash, dest)] = kept.as_slice() else {
             return Err(anyhow!("expected one recorded copy"));
         };
+        assert_eq!(*dest, backup.dest);
+        assert_eq!(backup.catalog()?.write_intents(&[waiting])?.len(), 1);
         let path = pack_path(dest, *hash)?;
         let inode = fs::metadata(&path)?.ino();
 
@@ -6039,7 +6053,8 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_on_record_before_the_next_one_is_written() -> Result<()> {
+    fn a_copy_is_on_record_while_another_write_waits() -> Result<()> {
+        use super::pack_testing::{HOOKS, held_at};
         use crate::engine::testing::{Stepper, stepping_runtime};
         use std::time::Duration;
 
@@ -6047,11 +6062,23 @@ mod tests {
         let second = backup.tmp.path().join("second");
         backup.set_destinations(&[&backup.dest, &second])?;
         stepping_runtime()?.block_on(async {
+            let waiting = backup
+                .catalog()?
+                .destinations()?
+                .last()
+                .context("second")?
+                .id;
+            let gate = Arc::new(Semaphore::new(0));
             let mut stepper = Stepper::hold().await?;
-            let run = tokio::spawn(run(backup.request(None)?));
+            let run =
+                tokio::spawn(HOOKS.scope(held_at(waiting, &gate), run(backup.request(None)?)));
+            // A count, not a clock: a step is slow when many tests share the process.
+            let mut steps = 0;
             let (hash, first) = loop {
                 stepper.step().await?;
                 anyhow::ensure!(!run.is_finished(), "the run ended before the first copy");
+                steps += 1;
+                anyhow::ensure!(steps < 1000, "the first copy waited for the held write");
                 if let [(hash, dest)] = backup.recorded_packs()?.as_slice() {
                     break (*hash, dest.clone());
                 }
@@ -6060,6 +6087,7 @@ mod tests {
             assert!(pack_path(&first, hash)?.is_file());
             assert!(!pack_path(&second, hash)?.exists());
 
+            gate.add_permits(1);
             drop(stepper);
             let result = tokio::time::timeout(Duration::from_secs(30), run).await???;
             assert_eq!(backup.held(result.version)?, vec![true, true]);

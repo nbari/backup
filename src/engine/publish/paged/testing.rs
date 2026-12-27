@@ -11,6 +11,8 @@ pub(in crate::engine) enum Event {
     KeepingAttempt(i64),
     Kept,
     Piece(i64, BlobDigest),
+    /// Before anything of the end of a publication is sent there.
+    Finishing(i64),
     Manifest(i64),
     Head(i64),
     Acknowledged(i64),

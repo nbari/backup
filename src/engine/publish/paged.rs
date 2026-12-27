@@ -14,6 +14,7 @@ use crate::{
         send_list::PieceList,
         state::State,
     },
+    engine::write::DESTINATION_WRITES,
     storage::{
         AlreadyThere, BlobCopy, BlobStore, Generation, ObjectKey, check_object, spool::Spooled,
     },
@@ -118,6 +119,7 @@ fn head(attempt: PendingPagedPublication, destination: [u8; 16]) -> Result<Head>
 }
 
 struct Sending<'a> {
+    order: usize,
     outlet: &'a Outlet<'a>,
     attempt: PendingPagedPublication,
     ready: Ready,
@@ -149,11 +151,12 @@ async fn send<'a>(
     attempts: Vec<(&'a Outlet<'a>, PendingPagedPublication)>,
 ) -> Result<Vec<Sent<'a>>> {
     let mut sending = Vec::new();
-    let mut results = Vec::new();
-    for (outlet, attempt) in attempts {
+    let mut results = Vec::with_capacity(attempts.len());
+    for (order, (outlet, attempt)) in attempts.into_iter().enumerate() {
         match ready(publisher, attempt).await? {
             Ok((ready, pieces)) => {
                 let mut at = Sending {
+                    order,
                     outlet,
                     attempt,
                     ready,
@@ -167,7 +170,7 @@ async fn send<'a>(
             }
             Err(failure) => {
                 record_failure(publisher, attempt, &failure).await?;
-                results.push((outlet, attempt, Some(failure)));
+                results.push((order, (outlet, attempt, Some(failure))));
             }
         }
     }
@@ -179,17 +182,52 @@ async fn send<'a>(
     {
         send_piece(publisher, &mut sending, piece).await?;
     }
+    // What is known to have failed goes on record before anything can stop
+    // the command while the others finish.
+    let mut finishing = Vec::with_capacity(sending.len());
     for at in sending {
-        let failure = match at.failure {
-            Some(failure) => Some(failure),
-            None => finish(publisher, at.outlet, at.attempt, at.ready).await?,
-        };
-        if let Some(failure) = &failure {
-            record_failure(publisher, at.attempt, failure).await?;
+        if let Some(failure) = at.failure {
+            record_failure(publisher, at.attempt, &failure).await?;
+            results.push((at.order, (at.outlet, at.attempt, Some(failure))));
+        } else {
+            finishing.push((at.order, at.outlet, at.attempt, at.ready));
         }
-        results.push((at.outlet, at.attempt, failure));
     }
-    Ok(results)
+    let mut finishing = finishing.into_iter();
+    loop {
+        let batch = finishing.by_ref().take(DESTINATION_WRITES).map(
+            |(order, outlet, attempt, ready)| async move {
+                let result = finish(publisher, outlet, attempt, ready).await;
+                (order, outlet, attempt, result)
+            },
+        );
+        // Settle every finish before recording failures or returning a hard error.
+        let replies = join_all(batch).await;
+        if replies.is_empty() {
+            break;
+        }
+        let mut first_error = None;
+        for (order, outlet, attempt, reply) in replies {
+            match reply {
+                Ok(failure) => {
+                    if let Some(failure) = &failure
+                        && let Err(err) = record_failure(publisher, attempt, failure).await
+                    {
+                        first_error.get_or_insert(err);
+                    }
+                    results.push((order, (outlet, attempt, failure)));
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+    }
+    results.sort_unstable_by_key(|(order, _)| *order);
+    Ok(results.into_iter().map(|(_, sent)| sent).collect())
 }
 
 async fn record_failure(
@@ -494,7 +532,7 @@ async fn send_piece(
     let key = ObjectKey::CatalogPiece(digest);
     let mut targets = targets.into_iter().zip(checks);
     loop {
-        let batch: Vec<_> = targets.by_ref().take(4).collect();
+        let batch: Vec<_> = targets.by_ref().take(DESTINATION_WRITES).collect();
         if batch.is_empty() {
             break;
         }
@@ -547,6 +585,8 @@ async fn finish(
     ready: Ready,
 ) -> Result<Option<Failed>> {
     let (generation, at) = (attempt.generation, attempt.publication);
+    #[cfg(test)]
+    testing::hit(testing::Event::Finishing(outlet.dest_id))?;
     {
         let path = ready
             .directory

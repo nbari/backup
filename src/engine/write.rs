@@ -19,6 +19,8 @@ use crate::{
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub(super) const DESTINATION_WRITES: usize = 4;
+
 /// Writes to the catalog for the tasks of a command, one at a time and off
 /// the threads that wait for I/O: the catalog has one writer at a time, and
 /// the others would wait for it inside SQLite, where a wait that is too long

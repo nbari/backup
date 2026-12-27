@@ -1,5 +1,6 @@
 //! A backup at an S3 destination, from `new` to `verify`, against the
 //! bucket on loopback that the tests' s3m config names `mock`.
+mod concurrent;
 mod outage;
 mod retention;
 
@@ -2920,7 +2921,7 @@ async fn an_explicit_retention_is_on_every_archival_object_and_its_change_is_owe
         .id;
     run_stopped_at(
         &cfg,
-        crate::engine::publish::paged_testing::Event::Manifest(dest),
+        [crate::engine::publish::paged_testing::Event::Manifest(dest)],
     )
     .await?;
     let pending = pending_heads(&db)?;
@@ -3141,14 +3142,14 @@ fn publication_owed(db: &std::path::Path) -> Result<Vec<bool>> {
 }
 
 /// A run of `t` that is stopped when its publication reaches `stop`.
-async fn run_stopped_at(
+async fn run_stopped_at<const N: usize>(
     cfg: &std::path::Path,
-    stop: crate::engine::publish::paged_testing::Event,
+    stops: [crate::engine::publish::paged_testing::Event; N],
 ) -> Result<()> {
     use crate::engine::publish::paged_testing::with_hook;
     let outcome = with_hook(
         move |event| {
-            anyhow::ensure!(event != stop, "stopped at {stop:?}");
+            anyhow::ensure!(!stops.contains(&event), "stopped at {event:?}");
             Ok(())
         },
         run(run_request(cfg)?),
@@ -3224,16 +3225,15 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
     })?
     .recovery_phrase;
     let db = cfg.join("t.db");
-    let dest_a = SqliteCatalog::open(&db)?
-        .destinations()?
-        .into_iter()
-        .find(|destination| destination.target == ta)
-        .map(|destination| destination.id)
-        .ok_or_else(|| anyhow!("no destination a"))?;
+    let destinations = SqliteCatalog::open(&db)?.destinations()?;
+    let [a, b] = destinations.as_slice() else {
+        return Err(anyhow!("expected two destinations"));
+    };
+    assert_eq!([&a.target, &b.target], [&ta, &tb]);
 
-    // Stopped with the head of the first generation at a and acknowledged
+    // Stopped with both heads of the first generation written and acknowledged
     // nowhere: both destinations have it pending.
-    run_stopped_at(&cfg, Event::Head(dest_a)).await?;
+    run_stopped_at(&cfg, [Event::Head(a.id), Event::Head(b.id)]).await?;
     let pending = pending_heads(&db)?;
     let [(old, _), (same, _)] = pending.as_slice() else {
         return Err(anyhow!("{pending:?}"));
@@ -3263,12 +3263,12 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
         src.join("b.bin"),
         incompressible(b"after the edit", 300_000),
     )?;
-    run_stopped_at(&cfg, Event::Acknowledged(dest_a)).await?;
+    run_stopped_at(&cfg, [Event::Acknowledged(a.id)]).await?;
     let status = SqliteCatalog::open_to_read(&db)?.status()?;
     let at_a = status
         .destinations
         .iter()
-        .find(|destination| destination.dest_id == dest_a)
+        .find(|destination| destination.dest_id == a.id)
         .ok_or_else(|| anyhow!("no status of a"))?;
     assert_eq!(at_a.publication.credited_gen, Some(u64::try_from(old)?));
     assert!(at_a.publication.owed, "{:?}", at_a.publication);
@@ -3281,7 +3281,7 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
     assert_eq!(publication_owed(&db)?, [false, false]);
     let newest: i64 = rusqlite::Connection::open(&db)?.query_row(
         "SELECT acked_gen FROM Destinations WHERE dest_id = ?1",
-        [dest_a],
+        [a.id],
         |row| row.get(0),
     )?;
     assert!(newest > old, "{newest} {old}");

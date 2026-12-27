@@ -540,22 +540,22 @@ async fn a_pack_check_runs_after_the_first_copy_is_recorded_without_the_lock() -
     };
     let waiting = waiting.id;
     let (paused, reached) = tokio::sync::oneshot::channel();
-    let (resume, wait) = std::sync::mpsc::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel::<()>();
     let pause = std::sync::Mutex::new(Some((paused, wait)));
     let hooks = Hooks {
-        before_write: Some(Arc::new(move |dest, hash| {
-            if dest == waiting
-                && let Some((paused, wait)) = pause
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("pause poisoned"))?
-                    .take()
-            {
-                paused
-                    .send(hash)
-                    .map_err(|_| anyhow::anyhow!("check stopped"))?;
-                wait.recv_timeout(Duration::from_secs(10))?;
-            }
-            Ok(())
+        hold_write: Some(Arc::new(move |dest, hash| {
+            let held = (dest == waiting)
+                .then(|| pause.lock().ok()?.take())
+                .flatten();
+            Box::pin(async move {
+                if let Some((paused, wait)) = held {
+                    paused
+                        .send(hash)
+                        .map_err(|_| anyhow::anyhow!("check stopped"))?;
+                    tokio::time::timeout(Duration::from_secs(120), wait).await??;
+                }
+                Ok(())
+            })
         })),
         ..Hooks::default()
     };
@@ -564,12 +564,18 @@ async fn a_pack_check_runs_after_the_first_copy_is_recorded_without_the_lock() -
     let checked = async {
         assert!(CatalogLock::try_acquire(backup.root(), "t").is_err());
         assert_eq!(catalog.latest_version()?, Some(first.version));
-        assert!(
-            catalog
+        // The other write goes on, and its copy counts, while this one waits.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !catalog
                 .packs_page(copied.id, i64::MIN, 3)?
                 .iter()
                 .any(|pack| pack.hash == hash)
-        );
+            {
+                tokio::task::yield_now().await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
         assert!(
             !catalog
                 .packs_page(waiting, i64::MIN, 3)?
@@ -585,7 +591,9 @@ async fn a_pack_check_runs_after_the_first_copy_is_recorded_without_the_lock() -
         anyhow::Ok(())
     }
     .await;
-    resume.send(())?;
+    resume
+        .send(())
+        .map_err(|()| anyhow::anyhow!("the run stopped waiting"))?;
     assert_eq!(running.await??.stored_packs, 1);
     checked
 }

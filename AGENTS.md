@@ -591,8 +591,11 @@ answers clear the clock (a request-timeout answer and the diagnostic HEAD
 do not). The deadline bounds starting extra attempts, not finishing them:
 the last attempt can run past it. After expiry, a request already past its
 ordinary tries stops retrying on a continued loss; new requests still get their
-ordinary tries. Pack writes go to destinations one after the other, so the
-others wait while one is retried. The command warns once per outage unless
+ordinary tries. A pack goes to its destinations in batches of up to four
+at the same time, each drained before the next batch starts. The next
+pack waits until all destinations for this one have stored it or failed,
+so a retry still slows the run. The run records the version after the pack
+writes. The command warns once per outage unless
 `-q`, when it grants the first retry beyond the ordinary tries. Admission,
 other commands and other failures keep their ordinary retry rules.
 A HEAD 403 with a readable server date more than 15 minutes from the
@@ -925,9 +928,10 @@ those bytes once their BLAKE3 matches the digest the attempt recorded,
 never a head made again from the catalog, whose recipients can change in
 the meantime. `send_piece`
 reads and hashes shared kept ciphertext once and sends it with up to four
-creates in flight. Each destination confirms its new pieces, manifest and
-head in that order before `acknowledge` raises the floor and gives credit
-with the state digest. A conflicting object stays where it is and a later
+creates in flight. After the pieces, up to four destinations at a time
+confirm their manifest, prove inherited pieces when required, and confirm
+their head before `acknowledge` raises the floor and gives credit with the
+state digest. A conflicting object stays where it is and a later
 publication takes a new generation. `resume` follows pack reconciliation,
 checking the kept bytes and any exact credited baseline before retrying.
 Missing, invalid or linked kept bytes abandon the attempt. An unreadable

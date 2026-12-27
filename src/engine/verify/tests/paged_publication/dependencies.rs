@@ -430,6 +430,10 @@ async fn paged_dependencies_a_fresh_pending_publication_puts_a_lost_piece_right(
                 event != Event::Acknowledged(first.dest_id),
                 "stopped after acknowledging the first destination"
             );
+            anyhow::ensure!(
+                event != Event::Manifest(second.dest_id),
+                "stopped the pending successor before its head"
+            );
             Ok(())
         },
         run_again(&fx),

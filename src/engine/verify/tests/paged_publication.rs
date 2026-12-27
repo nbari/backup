@@ -75,6 +75,12 @@ impl StopAt {
                     (Self::FirstPiece, 0) | (Self::SecondPiece, 1)
                 )
             }
+            // Leave the sibling pending while the first reaches its checkpoint.
+            (Self::Manifest | Self::Head | Self::Acknowledgment, Event::Manifest(dest))
+                if *dest == second =>
+            {
+                true
+            }
             (Self::Manifest, Event::Manifest(dest))
             | (Self::Head, Event::Head(dest))
             | (Self::Acknowledgment, Event::Acknowledged(dest)) => *dest == first,
@@ -88,9 +94,9 @@ impl StopAt {
             Self::Intent | Self::PartialKeep | Self::Kept => ([0, 0, 0], [1, 1, 2], 2),
             Self::FirstPiece | Self::SiblingPiece => ([1, 1, 0], [1, 1, 2], 2),
             Self::SecondPiece => ([2, 2, 0], [1, 1, 2], 2),
-            Self::Manifest => ([3, 2, 0], [1, 1, 2], 2),
-            Self::Head => ([4, 2, 0], [1, 1, 2], 2),
-            Self::Acknowledgment => ([4, 2, 0], [3, 1, 2], 1),
+            Self::Manifest => ([3, 3, 0], [1, 1, 2], 2),
+            Self::Head => ([4, 3, 0], [1, 1, 2], 2),
+            Self::Acknowledgment => ([4, 3, 0], [3, 1, 2], 1),
             Self::Cleanup => ([4, 4, 0], [3, 3, 2], 0),
         }
     }
@@ -636,10 +642,14 @@ async fn paged_publication_lost_kept_bytes_after_head_preserve_fence_evidence() 
         .destinations()?
         .try_into()
         .map_err(|_| anyhow!("expected two destinations"))?;
-    let id = a.id;
+    let (id, sibling) = (a.id, b.id);
     let err = with_hook(
         move |event| {
             anyhow::ensure!(event != Event::Head(id), "stopped after head");
+            anyhow::ensure!(
+                event != Event::Manifest(sibling),
+                "stopped sibling before head"
+            );
             Ok(())
         },
         run_again(&fx),
@@ -1457,6 +1467,41 @@ async fn paged_publication_lost_kept_head_gives_the_attempt_up() -> Result<()> {
             assert_eq!(fs::read(path)?, bytes);
         }
     }
+    Ok(())
+}
+
+/// A resume records what it finds lost at one destination also when a hard
+/// error stops it while it finishes at the others.
+#[tokio::test]
+async fn paged_publication_a_lost_attempt_is_given_up_before_others_can_stop_it() -> Result<()> {
+    let fx = setup(5).await?;
+    let pending = stop_after_keep(&fx).await?;
+    let [others @ .., lost] = pending.as_slice() else {
+        anyhow::bail!("no attempts");
+    };
+    assert_eq!(others.len(), 4);
+    let lost = lost.publication.dest_id;
+    fs::remove_file(kept_path(&fx, 2, lost, "head"))?;
+    let err = with_hook(
+        |event| {
+            anyhow::ensure!(!matches!(event, Event::Manifest(_)), "stopped at the first");
+            Ok(())
+        },
+        repair_command(&fx),
+    )
+    .await
+    .err()
+    .context("the hard error was ignored")?;
+    assert!(
+        format!("{err:#}").contains("stopped at the first"),
+        "{err:#}"
+    );
+    assert_eq!(fx.catalog()?.pending_paged_publications()?, others);
+    assert_eq!(acked(&fx)?, [1; 5]);
+    let report = repair(&fx).await?;
+    assert!(report.troubles.is_empty(), "{:?}", report.troubles);
+    assert_eq!(acked(&fx)?, [2, 2, 2, 2, 3]);
+    assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
     Ok(())
 }
 

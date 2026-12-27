@@ -441,9 +441,11 @@ destination share the same outage window; ordinary server answers end it
 attempt can run past the deadline; the deadline does not cancel it. After the
 window expires, a request already past its ordinary tries stops retrying
 if the connection is still lost; new requests still get their ordinary tries.
-Pack writes go to destinations one after the other, so the others wait while
-one is retried. Admission, other
-commands, and errors other than connection loss keep their ordinary retries.
+Backup writes a pack to its destinations in batches of up to four at the same
+time. The next batch waits for the whole batch before it, and the next pack until all destinations for this one have stored it or failed,
+so a retry still slows the run. The run records the version after the pack
+writes. Admission, other commands, and errors other than connection loss
+keep their ordinary retries.
 Without `-q`, the command warns once per outage, when it grants the first
 retry beyond the ordinary tries.
 
