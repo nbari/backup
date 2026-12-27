@@ -29,13 +29,13 @@ runs:
         path: |
           ~/.cargo/bin/cargo-generate-rpm
           ~/.cargo/bin/cargo-deb
-        key: linux-packages-${{ runner.os }}-${{ runner.arch }}-rustc-${{ steps.rustc.outputs.version }}-rpm-0.21.0-deb-3.8.0
+        key: linux-packages-${{ runner.os }}-${{ runner.arch }}-rustc-${{ steps.rustc.outputs.version }}-rpm-0.21.1-deb-3.8.0
 
     - if: steps.tools.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
-        cargo install cargo-generate-rpm --version 0.21.0 --locked
+        cargo install cargo-generate-rpm --version 0.21.1 --locked
         cargo install cargo-deb --version 3.8.0 --locked
 
     - shell: bash
