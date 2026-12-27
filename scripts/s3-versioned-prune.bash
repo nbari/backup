@@ -41,12 +41,12 @@ prepare_case() {
     "$bin" -c "$cfg" -q run prot --rehash
     versions "$root/packs/" | sort >"$dir/packs-$n"
     comm -13 "$dir/packs-$((n-1))" "$dir/packs-$n" >"$dir/new-$n"
-    [[ "$(wc -l <"$dir/new-$n")" == 1 ]] || fail "$1 run $n: expected one new pack"
+    [[ "$(wc -l <"$dir/new-$n")" == 1 ]] || fail "$1 run ${n}: expected one new pack"
   done
   versions "$root/" | sort >"$dir/before"
   printf '%s\n' "$root/heads/1" "$root/heads/2" "$root/heads/3" >"$dir/heads"
   awk '/\/heads\// {print $1}' "$dir/before" | diff "$dir/heads" - ||
-    fail "$1: missing run heads"
+    fail "${1}: missing run heads"
   if [[ "$1" == head ]]; then
     # This routine key can run but cannot even read bucket versioning.
     unchanged_on_refusal
@@ -63,7 +63,7 @@ inventory() {
   local state="$1" probes="$2" expected="$dir/expected"
   versions "$root/" | sort >"$dir/after"
   if grep -Eq ' marker |\.canary | null | false$' "$dir/after"; then
-    fail "$dir: marker, canary or unexpected version history"
+    fail "${dir}: marker, canary or unexpected version history"
   fi
   comm -13 "$dir/before" "$dir/after" >"$dir/added"
   awk -v prefix="$root/.tmp/probe-" -v want="$probes" '
@@ -95,11 +95,11 @@ inventory() {
   sort -o "$expected" "$expected"
   comm -23 "$dir/before" "$expected" >"$dir/selected"
   comm -23 "$dir/before" "$dir/after" >"$dir/removed"
-  diff "$dir/selected" "$dir/removed" || fail "$dir: wrong versions removed"
+  diff "$dir/selected" "$dir/removed" || fail "${dir}: wrong versions removed"
   awk -v root="$root/" 'substr($1, length(root) + 1) !~ /^catalog-(pieces|manifests)\// {print $1}' \
     "$dir/added-archival" >"$dir/new-heads"
   printf '%s\n' "$root/heads/4" "$root/heads/5" | diff - "$dir/new-heads" ||
-    fail "$dir: unexpected new objects"
+    fail "${dir}: unexpected new objects"
   no_uploads
 }
 
@@ -112,13 +112,13 @@ check_restore() {
   typed "$bin" -c "$dir/recovered" recover prot --from "$target/${dir##*/}" --at-least 5 \
     >"$dir/recovered.log" || fail "recover: $(shown "$dir/recovered.log")"
   typed "$bin" -c "$dir/recovered" -q restore prot --into "$dir/out" >/dev/null
-  diff -r "$src" "$dir/out$src" || fail "$dir: restored content differs"
+  diff -r "$src" "$dir/out$src" || fail "${dir}: restored content differs"
   typed "$bin" -c "$cfg" restore prot --into "$dir/original" >"$dir/restore.log" 2>&1 ||
     fail "restore: $(shown "$dir/restore.log")"
   if grep -qE 'temporary director|existing scratch' "$dir/restore.log"; then
     fail "restore warned about scratch: $(shown "$dir/restore.log")"
   fi
-  diff -r "$src" "$dir/original$src" || fail "$dir: original catalog restore differs"
+  diff -r "$src" "$dir/original$src" || fail "${dir}: original catalog restore differs"
 }
 
 disk_packs() {
@@ -150,9 +150,11 @@ date_candidates() {
 }
 
 wait_until() {
-  local seconds
-  seconds=$(($(date -d "$1" +%s) + 1 - $(date +%s)))
-  ((SECONDS < deadline && SECONDS + seconds < deadline)) || fail "retry beyond deadline: $1"
+  local expiry now seconds
+  expiry="$(date -d "$1" +%s)" || fail "invalid retry date: $1"
+  now="$(date +%s)"
+  seconds=$((expiry + 1 - now))
+  ((SECONDS < deadline && SECONDS + seconds < deadline)) || fail "retry beyond deadline: $(date -u -d "$1" +%FT%TZ)"
   if ((seconds > 0)); then sleep "$seconds"; fi
 }
 
@@ -174,7 +176,7 @@ prune_case() {
   if [[ -n "$reason" ]]; then want=1; fi
   timeout "$prune_timeout" "${prune[@]}" >"$dir/log" 2>&1 || status=$?
   check_prune prot "$dir/log"
-  [[ "$status" == "$want" ]] || fail "$dir ($phase): prune exited $status: $(cat "$dir/log")"
+  [[ "$status" == "$want" ]] || fail "$dir ($phase): prune exited ${status}: $(cat "$dir/log")"
   local errors='^Error:|^  Pending \(|Retention pending'
   if [[ -n "$reason" ]]; then
     grep -E "$errors" "$dir/log" >"$dir/errors" || fail "$dir ($phase): missing error: $(cat "$dir/log")"
@@ -207,10 +209,13 @@ exercise_prune() {
   # every pass before the date starts more than prune_timeout (60 s) before
   # retry (210 s), so the held pass runs while the late versions are younger
   # than --keep-within (3m, 180 s > 210 - 60), and the repeat after the date
-  # finds two of them older. The deadline (retry + 45 s) and the cleanup
-  # wait in s3-prune-fixture.bash (retry + 15 s) follow retry.
+  # finds two of them older. The deadline of these passes is retry + 45 s.
+  # Cleanup (wait_for_fixture_locks) waits until the later of retry and the
+  # latest canary date, plus 1 s, for at most 225 s from its own start: retry
+  # + 15 s when it starts at once, and a canary date is 60 s after its pass.
   local deadline=$((SECONDS + 255)) prune_timeout=60 short retry min_margin=999999
   retry="$(date -u -d '+210 seconds' +%FT%TZ)"
+  echo "test-s3-protected: retry at $retry, passes end by $(date -u -d "$retry + 45 seconds" +%FT%TZ)"
   cases+=(late)
   prepare_case late
   short="$(date -u -d '+30 seconds' +%FT%TZ)"
@@ -256,7 +261,7 @@ exercise_prune() {
         before_expiry released ;;
       timed) before_expiry mark ;;
     esac
-    grep -qFx "  Earliest recheck at $target/$name: $retry" "$dir/log" || fail "$(cat "$dir/log")"
+    grep -qFx "  Earliest recheck at $target/${name}: $retry" "$dir/log" || fail "$(cat "$dir/log")"
     inventory "$name" 1
     if [[ "$name" == head ]]; then disk_packs packs-3; fi
   done

@@ -13,6 +13,6 @@ check_prune() {
   done
   # A dated retry is expected; a nonzero count of uncertain deletes is not.
   if grep -Eiq 'uncertain|unconfirmed version delete|will be rechecked|[1-9][0-9]* to recheck' "$log"; then
-    fail "uncertain delete during prune of $name: $(cat "$log")"
+    fail "uncertain delete during prune of ${name}: $(cat "$log")"
   fi
 }

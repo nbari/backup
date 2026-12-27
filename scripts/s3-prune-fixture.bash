@@ -35,13 +35,69 @@ EOF
 )
 
 finish_fixture() {
-  local rc=$? result
+  local rc=$? emptied cleaned
   set +e
   (set -e; empty_bucket)
-  result=$?
-  set -e
-  cleanup
-  exit $((rc || result))
+  emptied=$?
+  (set -e; cleanup)
+  cleaned=$?
+  # The first failure is the one to report.
+  if ((rc == 0)); then rc=$emptied; fi
+  if ((rc == 0)); then rc=$cleaned; fi
+  exit "$rc"
+}
+
+# The key and version ID go into the URL of a request. curl resolves dot
+# segments, so a key with one could name an object outside the fixture.
+fixture_version() {
+  local key="$1" id="$2"
+  [[ "$key" == "$prefix/"* ]] || fail "refusing cleanup outside the fixture prefix"
+  [[ "$key" =~ ^[A-Za-z0-9._/-]+$ && "/$key/" != *"//"* && "/$key/" != *"/./"* &&
+    "/$key/" != *"/../"* && "$id" =~ ^[A-Za-z0-9._-]+$ ]] ||
+    fail "refusing cleanup of an unexpected name: $key"
+}
+
+# Look again after each wait: a create that timed out can land meanwhile.
+wait_for_fixture_locks() {
+  local key id rest until expiry latest=0
+  local deadline=$((SECONDS + 225))
+  if [[ -f "$work/expiry" ]]; then
+    latest="$(date -d "$(<"$work/expiry")" +%s)" || fail "invalid fixture expiry"
+  fi
+  while :; do
+    versions "" >"$work/before-cleanup"
+    while read -r key id rest; do
+      fixture_version "$key" "$id"
+      [[ "$key" == *.canary && "$id" != marker ]] || continue
+      ((SECONDS < deadline)) || fail "the canary dates took too long to read"
+      # A failed pass may have created a canary without reporting its date.
+      must -I -D "$work/headers" "$endpoint/$bucket/$key?versionId=$id"
+      until="$(retention_date)"
+      [[ -n "$until" ]] || fail "no retain-until date for $key"
+      expiry="$(date -d "$until" +%s)" || fail "invalid retain-until date for $key"
+      if ((expiry > latest)); then latest=$expiry; fi
+    done <"$work/before-cleanup"
+    ((latest >= $(date +%s))) || return 0
+    echo "test-s3-protected: cleanup waits until $(date -u -d "@$latest" +%FT%TZ)"
+    wait_until "@$latest"
+  done
+}
+
+retention_date() {
+  tr -d '\r' <"$work/headers" | sed -n 's/^x-amz-object-lock-retain-until-date: *//Ip'
+}
+
+fixture_probe() {
+  local key="$1" recorded case_root suffix
+  for recorded in "$work"/*/root; do
+    [[ -f "$recorded" && ! -e "${recorded%/*}/added" ]] || continue
+    case_root="$(<"$recorded")/.tmp/probe-"
+    suffix="${key#"$case_root"}"
+    if [[ "$key" == "$case_root"* && "$suffix" =~ ^[0-9a-f]{32}$ ]]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Release any hold we set, even if an assertion failed. Remove the fixture
@@ -49,31 +105,32 @@ finish_fixture() {
 # with no explicit date. Never bypass an individual version's retention.
 empty_bucket() {
   local key id modified latest status until fixture
+  # Waiting has 225 s of its own; each request has a limit in signed().
+  local finish_by=$((SECONDS + 345))
   for fixture in "$work"/*/hold; do
     [[ -f "$fixture" ]] || continue
     legal_hold OFF
   done
-  if [[ -f "$work/expiry" ]]; then
-    # Even a failure just after setting the 210-second dates must allow expiry.
-    local deadline=$((SECONDS + 225))
-    wait_until "$(<"$work/expiry")"
-  fi
+  wait_for_fixture_locks
   printf '<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>' >"$work/clear.xml"
   with_md5 "$work/clear.xml" must -X PUT "$endpoint/$bucket?object-lock"
   versions "" >"$work/remaining"
   : >"$work/locked"
   while read -r key id modified latest; do
-    [[ "$key" == "$prefix/"* ]] || fail "refusing cleanup outside the fixture prefix"
     [[ "$id" != marker ]] || id="$modified"
+    fixture_version "$key" "$id"
+    ((SECONDS < finish_by)) || fail "cleanup took too long"
     status="$(admin -X DELETE "$endpoint/$bucket/$key?versionId=$id")"
     if [[ "$status" == 403 ]]; then
       # Fresh barrier publications and temporary probes inherit the one-day default.
-      grep -qFx "$key $id $modified $latest" "$work"/*/added ||
+      # A failed canary pass may leave its probe before a case has an inventory.
+      if ! fixture_probe "$key" && ! grep -qsxF "$key $id $modified $latest" "$work"/*/added; then
         fail "unexpected locked version: $key"
+      fi
       must -I -D "$work/headers" "$endpoint/$bucket/$key?versionId=$id"
       grep -qi '^x-amz-object-lock-mode: *GOVERNANCE' "$work/headers" ||
         fail "cannot account for $key"
-      until="$(tr -d '\r' <"$work/headers" | sed -n 's/^x-amz-object-lock-retain-until-date: *//Ip')"
+      until="$(retention_date)"
       if [[ -z "$until" ]] || (($(date -d "$until" +%s) <= $(date +%s))); then
         fail "$key has no future lock date"
       fi
@@ -88,7 +145,7 @@ empty_bucket() {
   if [[ ! -s "$work/left" ]]; then
     must -X DELETE "$endpoint/$bucket"
   else
-    echo "test-s3-protected: $bucket: $(wc -l <"$work/left") locked barrier objects or probes left to expire"
+    echo "test-s3-protected: ${bucket}: $(wc -l <"$work/left") locked barrier objects or probes left to expire"
   fi
 }
 

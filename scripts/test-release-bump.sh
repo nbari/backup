@@ -46,7 +46,7 @@ STUB
     git -c user.name=Test -c user.email=test@example.org commit -qm initial --no-gpg-sign
     git remote add origin "$repo"
     log="$temp/$phase.log"
-    if RELEASE_BUMP_BRANCH=sandbox PHASE=$phase EDITOR_REPO=$repo PATH="$repo/bin:$PATH" just bump >"$log" 2>&1; then
+    if RELEASE_BUMP_BRANCH=sandbox PHASE=$phase EDITOR_REPO=$repo PATH="${repo}/bin:${PATH}" just bump >"$log" 2>&1; then
         cat "$log" >&2
         echo "Expected the $phase test gate to reject the bump" >&2
         exit 1

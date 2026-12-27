@@ -18,7 +18,7 @@ fi
 exec "$real_git" "\$@"
 STUB
 printf '#!/bin/sh\nexit 0\n' > "$temp/bin/sleep"
-# The stand-in keeps its state in files under $GH_STATE:
+# The stand-in keeps its state in files under ${GH_STATE}:
 #   runs.json  the Release runs listed for the commit
 #   unread     how many reads of the dispatched run answer 404 before the
 #              watch can start
@@ -140,7 +140,7 @@ release() {
     : > "$GH_STATE/reruns"
     log="$temp/$name.log"
     status=0
-    PATH="$temp/bin:$PATH" bash .github/scripts/release-develop.sh >"$log" 2>&1 || status=$?
+    PATH="${temp}/bin:${PATH}" bash .github/scripts/release-develop.sh >"$log" 2>&1 || status=$?
     dispatches=$(grep -c . "$GH_STATE/dispatches" || true)
     watches=$(grep -c '^run watch ' "$GH_STATE/calls" || true)
     main=$("$real_git" -C "$repo.origin" rev-parse --verify -q refs/heads/main || true)
@@ -151,7 +151,7 @@ expect() {
     [[ "$main" != "$sha" ]] || moved=moved
     if [[ "$status" != "$2" || "$dispatches" != "$3" || "$watches" != "$4" || "$moved" != "$5" ]]; then
         cat "$log" >&2
-        echo "$1: status $status, $dispatches dispatch(es), $watches watch(es), main $moved" >&2
+        echo "${1}: status $status, $dispatches dispatch(es), $watches watch(es), main $moved" >&2
         echo "Expected status $2, $3 dispatch(es), $4 watch(es), main $5" >&2
         exit 1
     fi

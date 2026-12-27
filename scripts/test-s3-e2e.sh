@@ -116,7 +116,7 @@ confirmed() {
 
 # The catalog generation a run or a check printed for the bucket.
 generation_of() {
-  sed -n "s|^  $target: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
+  sed -n "s|^  ${target}: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
 }
 
 # What a command printed, never with the mnemonic in it.
@@ -140,7 +140,7 @@ grep -Eq "^Stored [1-9][0-9]* pack\(s\)\." "$work/first-run.log" ||
 "$bin" -c "$cfg" verify e2e --deep >"$work/first-verify.log"
 grep -Eq "^Checked [1-9][0-9]* recorded pack copy" "$work/first-verify.log" ||
   fail "the first verify said: $(shown "$work/first-verify.log")"
-grep -q "^  $target: generation 1 (version 1), as on record$" "$work/first-verify.log" ||
+grep -q "^  ${target}: generation 1 (version 1), as on record$" "$work/first-verify.log" ||
   fail "the first verify told no catalog head: $(shown "$work/first-verify.log")"
 
 typed "$bin" -c "$cfg" -q restore e2e --into "$work/out" >/dev/null
@@ -151,7 +151,7 @@ rm -rf "$cfg" "$work/disk"
 cfg="$work/recovered"
 mkdir -p "$cfg"
 confirmed "$bin" -c "$cfg" recover e2e --from "$target/" >"$work/recover.log"
-grep -q "Recovered \"e2e\" from $target:" "$work/recover.log" ||
+grep -q "Recovered \"e2e\" from ${target}:" "$work/recover.log" ||
   fail "recover said: $(shown "$work/recover.log")"
 grep -q "^  catalog generation 1, latest version 1, completed .* UTC" "$work/recover.log" ||
   fail "recover did not tell what it trusts: $(shown "$work/recover.log")"
@@ -166,14 +166,14 @@ diff -r "$src" "$work/again$src" || fail "the files restored after recover diffe
 if "$bin" -c "$cfg" run e2e >"$work/run.log" 2>&1; then
   fail "a run with a destination gone succeeded"
 fi
-grep -q "^  $target: .*version 2 can be recovered from here alone" "$work/run.log" ||
+grep -q "^  ${target}: .*version 2 can be recovered from here alone" "$work/run.log" ||
   fail "the run said: $(cat "$work/run.log")"
 "$bin" -c "$cfg" verify e2e --deep >"$work/verify.log" 2>&1 || true
 # The bucket is named only by its catalog head, which is the one on record.
-grep -qFx "  $target: generation 2 (version 2), as on record" "$work/verify.log" ||
+grep -qFx "  ${target}: generation 2 (version 2), as on record" "$work/verify.log" ||
   fail "verify told no catalog head of the bucket: $(cat "$work/verify.log")"
 if grep -F "$target" "$work/verify.log" |
-  grep -vFx "  $target: generation 2 (version 2), as on record" >/dev/null ||
+  grep -vFx "  ${target}: generation 2 (version 2), as on record" >/dev/null ||
   grep -Eq '^(Gone or damaged pack copies|Missing chunk copies)' "$work/verify.log"; then
   fail "verify said: $(cat "$work/verify.log")"
 fi
@@ -187,7 +187,7 @@ reached="$(generation_of "$work/run.log")"
 cfg="$work/at-least"
 mkdir -p "$cfg"
 typed "$bin" -c "$cfg" recover e2e --from "$target" --at-least "$reached" >"$work/at-least.log"
-grep -q "Recovered \"e2e\" from $target: version 2 is its latest" "$work/at-least.log" ||
+grep -q "Recovered \"e2e\" from ${target}: version 2 is its latest" "$work/at-least.log" ||
   fail "recover --at-least said: $(shown "$work/at-least.log")"
 if grep -q "Type yes" "$work/at-least.log"; then
   fail "recover --at-least asked: $(shown "$work/at-least.log")"
@@ -213,7 +213,7 @@ printf 'second\n' >"$src/dir/changed.txt"
 added="s3://e2e/$BACKUP_TEST_S3_BUCKET/e2e-added-$(date +%s)-$RANDOM"
 "$bin" -c "$cfg" -q edit added -t "$added"
 "$bin" -c "$cfg" run added >"$second/run.log"
-grep -Eq "^  $added: [1-9][0-9]* pack\(s\) stored, version 3 can be recovered from here alone" \
+grep -Eq "^  ${added}: [1-9][0-9]* pack\(s\) stored, version 3 can be recovered from here alone" \
   "$second/run.log" || fail "the run that adds the bucket said: $(shown "$second/run.log")"
 "$bin" -c "$cfg" verify added --deep >"$second/verify.log"
 grep -Eq "^Checked [1-9][0-9]* recorded pack copy" "$second/verify.log" ||
@@ -224,8 +224,8 @@ grep -q "across 2 destination(s)" "$second/verify.log" ||
 status=0
 timeout 60 "$bin" -c "$cfg" prune added --keep-last 1 >"$second/prune.log" 2>&1 || status=$?
 check_prune added "$second/prune.log"
-[[ "$status" == 0 ]] || fail "prune exited $status: $(shown "$second/prune.log")"
-if ! grep -qFx "$added: S3: versioning never set; MFA Delete absent; Object Lock off." "$second/prune.log" ||
+[[ "$status" == 0 ]] || fail "prune exited ${status}: $(shown "$second/prune.log")"
+if ! grep -qFx "${added}: S3: versioning never set; MFA Delete absent; Object Lock off." "$second/prune.log" ||
   ! grep -qFx "Removed 2 version(s)." "$second/prune.log"; then
   fail "prune said: $(shown "$second/prune.log")"
 fi
@@ -234,7 +234,7 @@ rm -rf "$cfg" "$second/disk"
 cfg="$second/recovered"
 mkdir -p "$cfg"
 confirmed "$bin" -c "$cfg" recover added --from "$added" >"$second/recover.log"
-grep -q "Recovered \"added\" from $added:" "$second/recover.log" ||
+grep -q "Recovered \"added\" from ${added}:" "$second/recover.log" ||
   fail "recover said: $(shown "$second/recover.log")"
 typed "$bin" -c "$cfg" -q restore added --into "$second/out" >/dev/null
 diff -r "$src" "$second/out$src" ||

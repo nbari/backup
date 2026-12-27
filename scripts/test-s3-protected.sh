@@ -121,7 +121,7 @@ printf 'user = "%s:%s"\n' "$BACKUP_TEST_S3_ADMIN_KEY" "$BACKUP_TEST_S3_ADMIN_SEC
 signed() {
   local keys="$1"
   shift
-  curl -sS -K "$keys" -o "$work/body" -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" \
+  curl -sS --connect-timeout 10 --max-time 60 -K "$keys" -o "$work/body" -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "$@"
 }
 admin() { signed "$work/admin.curl" "$@"; }
@@ -131,7 +131,7 @@ routine() { signed "$work/routine.curl" "$@"; }
 must() {
   local status
   status="$(admin "$@")"
-  [[ "$status" == 2* ]] || fail "the administrator's $* answered $status: $(cat "$work/body")"
+  [[ "$status" == 2* ]] || fail "the administrator's $* answered ${status}: $(cat "$work/body")"
 }
 
 # Try every removal even on failure.
@@ -172,7 +172,7 @@ policy() {
     bucket_extra=', "s3:GetBucketVersioning", "s3:ListBucketVersions"'
     objects=', "s3:GetObjectVersion", "s3:DeleteObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold"'
     canary="{ \"Effect\": \"Allow\", \"Action\": [\"s3:PutObjectRetention\"],
-      \"Resource\": \"arn:aws:s3:::$bucket/$prefix/*/packs/*/*.canary\" },"
+      \"Resource\": \"arn:aws:s3:::${bucket}/$prefix/*/packs/*/*.canary\" },"
   fi
   cat <<EOF
 {
@@ -180,12 +180,12 @@ policy() {
   "Statement": [
     { "Sid": "Objects", "Effect": "Allow",
       "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"$objects],
-      "Resource": "arn:aws:s3:::$bucket/$prefix/*" },
+      "Resource": "arn:aws:s3:::${bucket}/$prefix/*" },
     $canary
     { "Sid": "Listing", "Effect": "Allow",
       "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads",
                  "s3:GetBucketObjectLockConfiguration"$bucket_extra],
-      "Resource": "arn:aws:s3:::$bucket" }
+      "Resource": "arn:aws:s3:::${bucket}" }
   ]
 }
 EOF
@@ -237,7 +237,7 @@ typed() {
 }
 shown() { sed "s/$phrase/[the mnemonic]/g" "$1"; }
 generation_of() {
-  sed -n "s|^  $target: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
+  sed -n "s|^  ${target}: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
 }
 
 # One `key version modified latest` a line (delete markers as `key marker
@@ -276,14 +276,14 @@ PY
 one_version_each() {
   local listed="$work/versions-${1// /-}" key count expected
   versions | grep -v '/\.tmp/' | sort >"$listed"
-  [[ -s "$listed" ]] || fail "$1: no object of the backup is in the bucket"
+  [[ -s "$listed" ]] || fail "${1}: no object of the backup is in the bucket"
   if grep -q ' marker ' "$listed"; then
-    fail "$1: a delete marker outside .tmp/: $(grep ' marker ' "$listed")"
+    fail "${1}: a delete marker outside .tmp/: $(grep ' marker ' "$listed")"
   fi
   while read -r count key; do
     expected="$(awk -v key="$key" '$1 == key { print $2 }' "$work/rewritten")"
     [[ "$count" == "${expected:-1}" ]] ||
-      fail "$1: $key has $count version(s), not ${expected:-1}"
+      fail "${1}: $key has $count version(s), not ${expected:-1}"
   done < <(cut -d' ' -f1 "$listed" | uniq -c)
 }
 
@@ -332,7 +332,7 @@ unchanged_on_refusal() {
   catalog_before="$(catalog_digest)"
   timeout 60 "$bin" -c "$cfg" prune prot --keep-last 1 "$@" >"$work/prune.log" 2>&1 || status=$?
   check_prune prot "$work/prune.log"
-  [[ "$status" == 1 ]] || fail "prune exited $status: $(cat "$work/prune.log")"
+  [[ "$status" == 1 ]] || fail "prune exited ${status}: $(cat "$work/prune.log")"
   versions "" | sort >"$work/after-prune"
   if grep -qF '.canary ' "$work/after-prune"; then
     fail "prune left a canary in the bucket"
@@ -520,7 +520,7 @@ replace "$newest_head"
 if "$bin" -c "$cfg" verify prot --deep >"$work/attacked.log" 2>&1; then
   fail "verify --deep passed after the attack: $(cat "$work/attacked.log")"
 fi
-grep -qF "  $target: $attacked_pack (damaged)" "$work/attacked.log" ||
+grep -qF "  ${target}: $attacked_pack (damaged)" "$work/attacked.log" ||
   fail "verify --deep did not name the replaced pack: $(cat "$work/attacked.log")"
 grep -qF "REPLACED: head ${newest_head##*/} there is not the one on record" "$work/attacked.log" ||
   fail "verify --deep did not name the replaced head: $(cat "$work/attacked.log")"
@@ -572,7 +572,7 @@ mkdir -p "$recovered"
 typed "$bin" -c "$recovered" recover prot --from "$target" --at-least "$reached" \
   >"$work/recover.log" ||
   fail "recover said: $(shown "$work/recover.log")"
-grep -q "Recovered \"prot\" from $target:" "$work/recover.log" ||
+grep -q "Recovered \"prot\" from ${target}:" "$work/recover.log" ||
   fail "recover said: $(shown "$work/recover.log")"
 typed "$bin" -c "$recovered" -q restore prot --into "$work/out" >/dev/null
 diff -r "$src" "$work/out$src" || fail "the restored files differ"
@@ -587,7 +587,7 @@ printf '%s 2\n' "$damaged_pack" >>"$work/rewritten"
 packs_before="$(packs)"
 "$bin" -c "$cfg" verify prot --repair --deep >"$work/repair-write.log" 2>&1 ||
   fail "verify --repair --deep said: $(cat "$work/repair-write.log")"
-grep -qF "  $target: $damaged_pack (damaged)" "$work/repair-write.log" ||
+grep -qF "  ${target}: $damaged_pack (damaged)" "$work/repair-write.log" ||
   fail "the repair did not name the damaged pack: $(cat "$work/repair-write.log")"
 (($(packs) > packs_before)) ||
   fail "the repair stored no new pack: $(cat "$work/repair-write.log")"

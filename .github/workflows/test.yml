@@ -78,3 +78,6 @@ jobs:
 
       - name: Test drill terminal, events and workspace offline
         run: bash scripts/test-drill-runtime-offline.sh
+
+      - name: Test the cleanup of the S3 prune test offline
+        run: bash scripts/test-s3-prune-fixture.sh

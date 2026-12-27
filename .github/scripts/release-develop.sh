@@ -56,7 +56,7 @@ if [[ -n "$earlier" ]]; then
         conclusion=success
         echo "Release run for $sha already succeeded: $page/$id"
     else
-        echo "Following the Release run under way for $sha: $page/$id"
+        echo "Following the Release run under way for ${sha}: $page/$id"
     fi
 else
     # After tagging, only the run named by the published release can recover it.
@@ -84,7 +84,7 @@ else
         [[ "$id" =~ ^[0-9]+$ && "$previous_attempt" =~ ^[1-9][0-9]*$ ]] ||
             { echo "Incomplete Release attempt metadata for $sha." >&2; exit 1; }
         expected_attempt=$((previous_attempt + 1))
-        echo "Retrying failed jobs for $sha: $page/$id"
+        echo "Retrying failed jobs for ${sha}: $page/$id"
         gh run rerun "$id" --repo "github.com/$repo" --failed
     elif [[ -n "$tag" ]]; then
         echo "Tag $tag is already at $sha, but no Release run for it succeeded." >&2
@@ -95,7 +95,7 @@ else
             -f ref=develop -f "inputs[expected_sha]=$sha" -F return_run_details=true)"
         id="$(jq -er '.workflow_run_id | select(type == "number")' <<<"$run")" ||
             { echo "The dispatch returned no run ID. Inspect Actions for $sha before retrying." >&2; exit 1; }
-        echo "Release run for $sha: $page/$id"
+        echo "Release run for ${sha}: $page/$id"
         # The dispatch returns the run ID before the run can be read.
         for _ in {1..30}; do
             gh api --hostname github.com "$runs/$id" --silent 2>/dev/null && break
@@ -134,9 +134,9 @@ case "$conclusion" in
         exit 1
         ;;
     *)
-        echo "Release run $id ended with $conclusion: $page/$id" >&2
+        echo "Release run $id ended with ${conclusion}: $page/$id" >&2
         exit 1
         ;;
 esac
 bash .github/scripts/ci-ok-status.sh "$repo" "$sha"
-git push origin "$sha:refs/heads/main"
+git push origin "${sha}:refs/heads/main"

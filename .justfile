@@ -26,6 +26,7 @@ test: fmt clippy
   bash scripts/test-drill-disk.sh
   bash scripts/test-drill-runtime-offline.sh
   bash scripts/test-measure-scale.sh
+  bash scripts/test-s3-prune-fixture.sh
   bash scripts/test-s3-e2e.sh
   bash scripts/test-s3-protected.sh
 

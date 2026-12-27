@@ -18,7 +18,7 @@ GitHub.com repository.
    ```sh
    git switch sandbox
    # Substitute bump-minor or bump-major for a minor or major release.
-   just bump && candidate=$(git rev-parse HEAD) && git push origin "$candidate:refs/heads/sandbox"
+   just bump && candidate=$(git rev-parse HEAD) && git push origin "${candidate}:refs/heads/sandbox"
    ```
 
    The bump runs `just test`, then prepares the new version in a temporary
@@ -34,7 +34,7 @@ GitHub.com repository.
    `develop` to it.
 
    ```sh
-   git push origin "$candidate:refs/heads/develop"
+   git push origin "${candidate}:refs/heads/develop"
    ```
 
    Use the same full SHA if you resume in another shell. The regular push
