@@ -336,12 +336,17 @@ struct Files {
     /// root: a directory is reached by one path only, so two directories of
     /// the backup that a volume takes for one name (`A` and `a`) are not
     /// merged into one.
-    directories: HashMap<Inode, PathBuf>,
+    directories: HashMap<Inode, Reached>,
     /// The files that were there and were found to be the files on record
     /// ([`Output::keep`]): one that is given another name is in
     /// `published` as well, and its names that were there already are its
     /// own, not another file of this restore.
     found: HashSet<Inode>,
+}
+
+struct Reached {
+    path: PathBuf,
+    parent: Option<Inode>,
 }
 
 /// What an entry was given of the attributes on record.
@@ -934,11 +939,16 @@ impl Output {
     /// own. With the last one, and its path below the root.
     fn walk(&self, parents: &[OsString], create: bool) -> Result<(OwnedFd, PathBuf)> {
         let mut directory = self.root.try_clone()?;
+        let mut here = None;
         let mut so_far = PathBuf::new();
         for parent in parents {
             so_far.push(parent);
             let at = |err: anyhow::Error| anyhow!("{}: {err}", escaped_path(&so_far));
-            may_have_name(&self.kept_free, &directory, parent).map_err(at)?;
+            match here {
+                Some(inode) => keep_name_free(&self.kept_free, inode, parent),
+                None => may_have_name(&self.kept_free, &directory, parent),
+            }
+            .map_err(at)?;
             let (next, made) = if create {
                 open_directory(&directory, parent).map_err(at)?
             } else {
@@ -988,17 +998,27 @@ impl Output {
             directory = next;
             let mut files = self.files();
             match files.directories.entry(inode) {
-                Entry::Occupied(reached) if *reached.get() != so_far => {
-                    return Err(at(anyhow!(
-                        "another directory of this restore, {}, has this name on this filesystem",
-                        escaped_path(reached.get())
-                    )));
+                Entry::Occupied(reached) => {
+                    let reached = reached.get();
+                    // The checked parent inode has only one path. If it was
+                    // replaced, compare the full path as before.
+                    let same_edge =
+                        reached.parent == here && reached.path.file_name() == Some(parent);
+                    if !same_edge && reached.path != so_far {
+                        return Err(at(anyhow!(
+                            "another directory of this restore, {}, has this name on this filesystem",
+                            escaped_path(&reached.path)
+                        )));
+                    }
                 }
-                Entry::Occupied(_) => {}
                 Entry::Vacant(first) => {
-                    first.insert(so_far.clone());
+                    first.insert(Reached {
+                        path: so_far.clone(),
+                        parent: here,
+                    });
                 }
             }
+            here = Some(inode);
             if made {
                 files.made.insert(inode);
             }
@@ -2722,7 +2742,10 @@ fn may_have_name(kept_free: &[(Inode, OsString)], directory: &OwnedFd, name: &Os
     if kept_free.is_empty() {
         return Ok(());
     }
-    let here = inode_of(&fstat(directory)?);
+    keep_name_free(kept_free, inode_of(&fstat(directory)?), name)
+}
+
+fn keep_name_free(kept_free: &[(Inode, OsString)], here: Inode, name: &OsStr) -> Result<()> {
     let taken = kept_free
         .iter()
         .any(|(there, kept)| *there == here && may_take(kept, name));
@@ -3581,7 +3604,13 @@ mod tests {
 
         // `e` as a volume that ignores case would give it to `E` as well.
         let made = output.make_directory(&names(&["e"]), &attributes, None)?.0;
-        output.files().directories.insert(made, PathBuf::from("E"));
+        output.files().directories.insert(
+            made,
+            Reached {
+                path: PathBuf::from("E"),
+                parent: None,
+            },
+        );
         let Err(err) = output.make_directory(&names(&["e"]), &attributes, None) else {
             return Err(anyhow!("merged two directories"));
         };
@@ -3591,6 +3620,30 @@ mod tests {
             "{err:#}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_directory_at_the_same_path_can_have_a_new_parent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = open(dir.path(), false)?;
+        let names = names(&["parent", "child"]);
+        let me = std::fs::metadata(dir.path())?;
+        let attributes = recorded(0o750, me.uid(), me.gid());
+        let (made, _) = output.make_directory(&names, &attributes, None)?;
+
+        std::fs::rename(dir.path().join("parent"), dir.path().join("old"))?;
+        std::fs::create_dir(dir.path().join("parent"))?;
+        std::fs::rename(
+            dir.path().join("old/child"),
+            dir.path().join("parent/child"),
+        )?;
+
+        assert!(matches!(
+            output.settle_directory(&names, made, &attributes, false)?.0,
+            Settled::Applied(_)
+        ));
+        assert_eq!(mode(&dir.path().join("parent/child"))?, 0o750);
         Ok(())
     }
 

@@ -24,7 +24,7 @@ mod stop;
 
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
-    engine::view::{Reading, ViewTarget, parse_target, path_named},
+    engine::view::{Reading, parse_target},
     storage::{DestinationKind, Namespace, Store},
     utils::{
         crypto::Identity,
@@ -156,77 +156,22 @@ pub fn select_as(
     }
     let catalog = SqliteCatalog::open_to_read(&db_file)?;
     let target = target.map(parse_target).transpose()?;
-    let id = match target.as_ref() {
-        Some(ViewTarget::Id(id)) => Some(*id),
-        _ => None,
-    };
-    let Some(snapshot) = catalog.restore_snapshot(name, version, id)? else {
+    let Some(snapshot) = catalog.restore_snapshot(
+        name,
+        version,
+        target.as_ref().map(|target| (target, reading)),
+    )?
+    else {
         return Ok(None);
     };
-    let (version, mut files, mut others, target_path) = (
-        snapshot.version,
-        snapshot.files,
-        snapshot.others,
-        snapshot.target_path,
-    );
-    let mut above = Vec::new();
-    if let Some(target) = target {
-        let wanted = match target {
-            ViewTarget::Id(id) => target_path.ok_or_else(|| {
-                anyhow!("Backup \"{name}\" has no file with id {id} in version {version}.")
-            })?,
-            // As typed, or as a listing spells it (see `path_named`).
-            ViewTarget::Path(path) => path_named(&path, reading, |path| {
-                Ok(files
-                    .iter()
-                    .map(|file| &file.path)
-                    .chain(others.iter().map(|other| &other.path))
-                    .any(|at| at == path || at.starts_with(path)))
-            })?,
-        };
-        let not_a_directory = |other: &ScannedEntry| other.special != Special::Directory;
-        // The directories of the backup above it are selected with it: each
-        // is made with its attributes as a restore of everything makes it,
-        // and one that exists is checked as such (one that would open what
-        // is restored to others is not restored into).
-        above = others
-            .iter()
-            .filter(|other| {
-                !not_a_directory(other) && other.path != wanted && wanted.starts_with(&other.path)
-            })
-            .cloned()
-            .collect();
-        if files.iter().any(|file| file.path == wanted)
-            || others
-                .iter()
-                .any(|other| other.path == wanted && not_a_directory(other))
-        {
-            // What has the path, and it alone: a version can have a file
-            // and, below a directory of the same name, the files of a scan
-            // that could not tell that the file is gone.
-            files.retain(|file| file.path == wanted);
-            others.retain(|other| other.path == wanted && not_a_directory(other));
-        } else {
-            // By whole names: `/a` is not above `/ab`.
-            files.retain(|file| file.path.starts_with(&wanted));
-            others.retain(|other| other.path.starts_with(&wanted));
-        }
-        if files.is_empty() && others.is_empty() {
-            return Err(anyhow!(
-                "Backup \"{name}\" has nothing at {} in version {version}.",
-                escaped_path(&wanted)
-            ));
-        }
-    }
-
     Ok(Some(Selection {
         catalog,
         config_dir: config_dir.to_path_buf(),
         name: name.to_string(),
-        version,
-        files,
-        others,
-        above,
+        version: snapshot.version,
+        files: snapshot.files,
+        others: snapshot.others,
+        above: snapshot.above,
     }))
 }
 
@@ -666,11 +611,10 @@ async fn make_directories<'a>(
         {
             Ok(names) => {
                 let (output, attributes) = (context.output.clone(), directory.attributes);
-                let at = names.clone();
                 let next = above.get(&directory.path).cloned();
                 let selected = next.is_none();
                 match tokio::task::spawn_blocking(move || {
-                    output.make_directory(&at, &attributes, next.as_deref())
+                    output.make_directory(&names, &attributes, next.as_deref())
                 })
                 .await
                 {
@@ -684,13 +628,13 @@ async fn make_directories<'a>(
                         }
                         match opened {
                             Some(before) => {
-                                opened_ones.push((directory.path.clone(), names, inode, before));
+                                opened_ones.push((directory.path.as_path(), inode, before));
                             }
                             None => report.others_made += 1,
                         }
                         continue;
                     }
-                    Ok(Ok((inode, _))) => Ok((names, inode)),
+                    Ok(Ok((inode, _))) => Ok(inode),
                     Ok(Err(err)) => Err(format!("{err:#}")),
                     Err(err) => Err(format!("{err:#}")),
                 }
@@ -698,7 +642,7 @@ async fn make_directories<'a>(
             Err(err) => Err(format!("{err:#}")),
         };
         match made {
-            Ok((names, inode)) => prepared.push((directory, names, inode)),
+            Ok(inode) => prepared.push((directory, inode)),
             Err(reason) => {
                 unprepared.insert(
                     directory.path.clone(),
@@ -720,11 +664,11 @@ async fn make_directories<'a>(
 
 /// What [`make_directories`] made of the directories of a restore.
 struct Directories<'a> {
-    /// Those to settle: each with its names below the root and its inode.
-    prepared: Vec<(&'a ScannedEntry, Vec<OsString>, Inode)>,
+    /// Those to settle: each with its inode.
+    prepared: Vec<(&'a ScannedEntry, Inode)>,
     /// Those above what is selected that were opened to their owner, with
     /// the mode to give them back.
-    opened: Vec<(PathBuf, Vec<OsString>, Inode, u32)>,
+    opened: Vec<(&'a Path, Inode, u32)>,
     /// Those that could not be made, with why.
     unprepared: HashMap<PathBuf, String>,
 }
@@ -733,11 +677,18 @@ struct Directories<'a> {
 /// deepest first.
 async fn put_back_modes(
     context: &Context<'_>,
-    opened: Vec<(PathBuf, Vec<OsString>, Inode, u32)>,
+    opened: Vec<(&Path, Inode, u32)>,
     report: &mut RestoreReport,
 ) {
-    for (path, names, made, before) in opened.into_iter().rev() {
+    for (path, made, before) in opened.into_iter().rev() {
         let output = context.output.clone();
+        let names = match directory_names_of(path) {
+            Ok(names) => names,
+            Err(err) => {
+                report.failed.push((path.to_path_buf(), format!("{err:#}")));
+                continue;
+            }
+        };
         let put_back =
             tokio::task::spawn_blocking(move || output.put_back_mode(&names, made, before)).await;
         let failed = match put_back {
@@ -748,7 +699,7 @@ async fn put_back_modes(
             Ok(Err(err)) => format!("{err:#}"),
             Err(err) => format!("{err:#}"),
         };
-        report.failed.push((path, failed));
+        report.failed.push((path.to_path_buf(), failed));
     }
 }
 
@@ -873,10 +824,16 @@ async fn settle_directories(
     for (so_far, why) in context.output.remove_stagings() {
         report.left_behind.push((context.root.join(so_far), why));
     }
-    for (directory, names, made) in prepared.into_iter().rev() {
-        let at = names
-            .iter()
-            .fold(context.root.to_path_buf(), |at, name| at.join(name));
+    for (directory, made) in prepared.into_iter().rev() {
+        let names = match directory_names_of(&directory.path) {
+            Ok(names) => names,
+            Err(err) => {
+                report
+                    .failed
+                    .push((directory.path.clone(), format!("{err:#}")));
+                continue;
+            }
+        };
         let output = context.output.clone();
         let (attributes, owner) = (directory.attributes, context.owner);
         let settled = tokio::task::spawn_blocking(move || {
@@ -885,9 +842,13 @@ async fn settle_directories(
         .await;
         match settled {
             Ok(Ok((settled, stale))) => {
-                report
-                    .stale
-                    .extend(stale.into_iter().map(|name| at.join(name)));
+                if !stale.is_empty() {
+                    let mut at = context.root.to_path_buf();
+                    at.extend(directory.path.iter().skip(1));
+                    report
+                        .stale
+                        .extend(stale.into_iter().map(|name| at.join(name)));
+                }
                 let given = match settled {
                     Settled::Applied(given) => given,
                     Settled::Found { given, changed } => {
@@ -1355,9 +1316,8 @@ fn place_of(context: &Context<'_>, path: &Path) -> Result<Vec<OsString>> {
 /// `names`, when the place they lead to from the directory that is restored
 /// into is not one of the backup's.
 fn checked_place(context: &Context<'_>, names: Vec<OsString>) -> Result<Vec<OsString>> {
-    let place = names
-        .iter()
-        .fold(context.root.to_path_buf(), |place, name| place.join(name));
+    let mut place = context.root.to_path_buf();
+    place.extend(&names);
     if let Some(inside) = context.kept_out.iter().find(|kept| place.starts_with(kept)) {
         return Err(anyhow!(
             "its place is {}, or inside it, which belongs to the backup",

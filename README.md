@@ -3139,11 +3139,19 @@ Current limits of `restore`:
   write-ahead log or the rollback journal next to it (a copy taken while a run
   was at work): take the copy when no command runs.
 - Chunks are written to the file's temporary copy as they are opened, so the
-  restore's memory use does not grow with the size of the files. It grows with
-  their number, and with very long paths: a restore keeps a record of every
-  file of the version, even when it restores only one. With a million files,
-  0.5.2 took up to 420 MiB. The temporary file is put in place after its
-  complete content matches the catalog.
+  restore's memory use does not grow with the size of the files. A path or
+  file ID is looked up by index, and only the selected entries and their
+  recorded ancestor directories are loaded; restoring one file does not keep
+  the other files of the version in memory. A full restore still keeps the selected paths and
+  attributes in memory, even though it plans pack reads on disk. Budget
+  roughly 400 MiB per million small files with ordinary paths (364–419 MiB
+  peak resident memory for a million in the 0.5.2 measurements); unusually
+  long paths and large error reports can take more. The temporary file is
+  put in place after its complete content matches the catalog.
+- An output path walk starts again at the restore root and does not follow
+  links below it. Walks do not keep open descriptors for their prefixes
+  between operations. A long chain still takes repeated walks, so the
+  work can grow roughly with the square of its depth.
 - What is there is looked at (without `--overwrite`) before any content is
   fetched, so a restore that is run again into the same directory fetches
   only what is still missing (see *A restore run again* above).
