@@ -1,0 +1,173 @@
+# Schedule a backup
+
+These examples run `mybackup` daily at 07:00 local time as `alice`. Use the
+account that owns the catalog and can read the sources and write to the
+destinations. `-c` points to that account's `.backup` directory. Use absolute
+paths for your installation.
+
+Create `$HOME/.local/state/backup` and its `tmp` subdirectory as `alice`,
+with mode 0700. The `--temp-dir` for `run` must already exist, be writable
+by `alice`, and have enough free space for pack and manifest spools. Keep
+the directory and its parents trusted and stable.
+
+Run the backup once by hand as `alice` with the `-c` and `--temp-dir` of the
+schedule first: a run without its key cache asks for the phrase, which a job
+without a terminal cannot answer.
+
+Save the shared script as `$HOME/.local/bin/backup-scheduled`. It runs
+`backup run`, then `backup status --max-age 36h`. A run that exits 75 found
+another command working on the backup: the script logs that and still checks the
+age, so a backup that stays busy for days fails the job. Every other failure
+ends the job with its exit status. That includes a `status` that exits 75: it
+could not read the catalog, for example while an upgrade of it runs, so the age
+is not known.
+
+A job that hangs reports nothing. systemd and launchd start no second one beside
+it, and with cron the lock turns the next run away. Run the same `backup status`
+from a second schedule to hear of that too.
+
+```sh
+#!/bin/sh
+umask 077
+backup=$1
+config=$2
+scratch=$3
+name=$4
+
+failed() {
+    printf '%s\n' "backup $1 $name failed (exit $2)" >&2
+    exit "$2"
+}
+
+"$backup" -c "$config" run "$name" --temp-dir "$scratch"
+result=$?
+case "$result" in
+    0) ;;
+    75) printf '%s\n' "$name is busy, no new backup this time" >&2 ;;
+    *) failed run "$result" ;;
+esac
+"$backup" -c "$config" status "$name" --max-age 36h || failed status "$?"
+```
+
+## Linux with systemd
+
+Install these three files in `/etc/systemd/system/` and enable the timer with
+`sudo systemctl daemon-reload` and `sudo systemctl enable --now backup-mybackup.timer`.
+Job output goes to `journalctl -u backup-mybackup.service`. `OnFailure=` starts
+the failure service. As written it only logs to
+`journalctl -u backup-failed@mybackup.service`. To be told, replace its `ExecStart=`
+with the command that mails or messages you on this machine.
+
+`backup-mybackup.service`
+
+```ini
+[Unit]
+Description=Run and check mybackup
+Wants=network-online.target
+After=network-online.target
+OnFailure=backup-failed@mybackup.service
+
+[Service]
+Type=oneshot
+User=alice
+ExecStart=/bin/sh /home/alice/.local/bin/backup-scheduled /home/alice/.local/bin/backup /home/alice/.backup /home/alice/.local/state/backup/tmp mybackup
+StandardOutput=journal
+StandardError=journal
+```
+
+`backup-mybackup.timer`
+
+```ini
+[Unit]
+Description=Run mybackup each morning
+
+[Timer]
+OnCalendar=*-*-* 07:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+`backup-failed@.service`
+
+```ini
+[Unit]
+Description=Log a backup failure for %i
+
+[Service]
+Type=oneshot
+User=alice
+ExecStart=/usr/bin/echo Backup %i failed. See the journal for backup-%i.service.
+StandardOutput=journal
+StandardError=journal
+```
+
+## macOS with launchd
+
+As `alice`, save this in `~/Library/LaunchAgents/local.backup.mybackup.plist`
+and load it from that account's login session with
+`launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.backup.mybackup.plist"`.
+The agent runs as the logged-in user. Output goes to `run.log` and errors to
+`error.log` in `/Users/alice/.local/state/backup`. launchd tells no one when
+the job fails: look at `error.log`, or have something else on this Mac run
+`backup -c /Users/alice/.backup status mybackup --max-age 36h`, which reads the catalog
+there. If the sources are in a folder that macOS protects, such as Documents,
+`backup` may need Full Disk Access in the privacy settings.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.backup.mybackup</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/Users/alice/.local/bin/backup-scheduled</string>
+        <string>/Users/alice/.local/bin/backup</string>
+        <string>/Users/alice/.backup</string>
+        <string>/Users/alice/.local/state/backup/tmp</string>
+        <string>mybackup</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>7</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/alice/.local/state/backup/run.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/alice/.local/state/backup/error.log</string>
+</dict>
+</plist>
+```
+
+## FreeBSD with cron
+
+Add the line with `crontab -e` as `alice`. Cron runs the job as that user.
+Output and errors go to `/home/alice/.local/state/backup/run.log`. When the job
+fails, the line prints a message, which cron mails to `alice` where the machine
+delivers local mail (or to the address in `MAILTO`).
+
+```cron
+0 7 * * * umask 077; /bin/sh /home/alice/.local/bin/backup-scheduled /home/alice/.local/bin/backup /home/alice/.backup /home/alice/.local/state/backup/tmp mybackup >> /home/alice/.local/state/backup/run.log 2>&1 || echo "backup mybackup failed, see /home/alice/.local/state/backup/run.log"
+```
+
+## Checks
+
+With a stand-in for `backup` whose `run` and `status` each returned 0, 1 and 75:
+
+- the shared script ran under `sh`; it called `status` after a `run` that
+  returned 0 or 75, and failed when `run` returned 1 or `status` returned 1 or 75.
+  The cron line printed its message only then;
+- on Linux (systemd 257), `systemd-analyze verify` accepted the units, and the
+  same units ran as user units: the timer started the job, a failure
+  started the failure service, and a busy `run` with a good `status` did not.
+
+The LaunchAgent parses as a property list, but was not loaded on macOS. The cron
+line was not run by cron on FreeBSD.

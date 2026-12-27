@@ -632,6 +632,78 @@ async fn names_are_bytes_with_their_spelling() -> Result<()> {
     Ok(())
 }
 
+/// The queries of the README run on the schema of the export format and
+/// give what the text says: a name that is not UTF-8 by its spelling, a file
+/// a version does not have as `absent`, and no directory among the files.
+#[test]
+fn the_queries_of_the_readme_run_on_an_export() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = fs::read_to_string(root.join("README.md"))?;
+    let (_, export) = readme
+        .split_once("SELECT version, datetime(started_at")
+        .context("no list of versions in the README")?;
+    let export = format!("```sql\nSELECT version, datetime(started_at{export}");
+    let queries: Vec<&str> = export
+        .split("```sql\n")
+        .skip(1)
+        .take(3)
+        .filter_map(|rest| rest.split("```").next())
+        .collect();
+    let [versions, files, history] = queries.as_slice() else {
+        anyhow::bail!("{} queries in the README", queries.len());
+    };
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(&fs::read_to_string(root.join(format!(
+        "tests/fixtures/export/schema-{}.sql",
+        build::EXPORT_FORMAT
+    )))?)?;
+    conn.execute_batch(
+        "INSERT INTO Versions VALUES (1, 0, 60), (2, 86400, 86460), (3, 172800, 172860);
+         INSERT INTO Dirs VALUES (1, CAST('/home/alice/docs' AS BLOB), NULL);
+         INSERT INTO Entries VALUES
+           (1, X'', 1, 3, 1, NULL, 'dir', NULL, NULL, NULL, 493, 0, 0, 0),
+           (1, X'6E616D652DFF', 2, 3, 2, 'name-\\xFF', 'file', 7, NULL, NULL, 420, 0, 0, 0),
+           (1, CAST('later' AS BLOB), 3, 3, 3, NULL, 'file', 9, NULL, NULL, 420, 0, 0, 0),
+           (1, CAST('always' AS BLOB), 1, 3, 4, NULL, 'file', 5, NULL, NULL, 420, 0, 0, 0);",
+    )?;
+    let rows = |query: &str| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare(query)?;
+        let columns = stmt.column_count();
+        let mut found = stmt.query([])?;
+        let mut lines = Vec::new();
+        while let Some(row) = found.next()? {
+            let mut cells = Vec::new();
+            for column in 0..columns {
+                cells.push(match row.get_ref(column)? {
+                    ValueRef::Null => String::from("-"),
+                    ValueRef::Integer(number) => number.to_string(),
+                    ValueRef::Text(text) => std::str::from_utf8(text)?.to_owned(),
+                    other => anyhow::bail!("a cell of type {}", other.data_type()),
+                });
+            }
+            lines.push(cells.join("|"));
+        }
+        Ok(lines)
+    };
+    assert_eq!(
+        rows(versions)?,
+        [
+            "1|1970-01-01 00:00:00|1970-01-01 00:01:00",
+            "2|1970-01-02 00:00:00|1970-01-02 00:01:00",
+            "3|1970-01-03 00:00:00|1970-01-03 00:01:00",
+        ]
+    );
+    assert_eq!(
+        rows(files)?,
+        [
+            "/home/alice/docs|always|5|4|2F686F6D652F616C6963652F646F6373|616C77617973",
+            "/home/alice/docs|name-\\xFF|7|2|2F686F6D652F616C6963652F646F6373|6E616D652DFF"
+        ]
+    );
+    assert_eq!(rows(history)?, ["1|absent|-|-", "2|file|7|2", "3|file|7|2"]);
+    Ok(())
+}
+
 /// The output is made new and private, never over what exists; a failure
 /// after it was made leaves nothing; a migration holding the catalog is
 /// busy (75), a run at work is not in the way.

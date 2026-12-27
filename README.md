@@ -48,8 +48,7 @@ Implemented:
 - tell whether the latest version is sealed at every destination, and what
   is missing where, with `status` (text or JSON, and an exit status for cron)
 - export a browse-only copy of a backup's history, sealed to a view key by
-  default (`export`), for a dashboard or a viewer elsewhere, and read a sealed one
-  back (`unseal`)
+  default (`export`), and browse the SQLite copy written by `unseal`
 
 Not implemented yet:
 
@@ -2706,15 +2705,13 @@ The path must be the **full absolute path** as stored (e.g.
 `/home/nbari/projects/rust`, not `/rust`); matching is exact, with no partial or
 fuzzy resolution — use the file ids for a shorter handle.
 
-Browse a backup elsewhere — in a dashboard, or a viewer of your own — from a
-browse-only export of its history:
+Browse a backup's history in a SQLite export:
 
 ```bash
 # Sealed to the view key in a key file, made readable by you alone when missing
 backup export mybackup mybackup.bkv --key-file ~/.backup/mybackup.view
 # Look at what you are about to share: the SQLite file the sealed one holds
 backup unseal mybackup.bkv mybackup.db --key-file ~/.backup/mybackup.view
-sqlite3 mybackup.db 'SELECT count(*) FROM Entries'
 backup export mybackup v3.bkv --version 3 --key-file ~/.backup/mybackup.view
 backup export mybackup mybackup-plain.db --plain   # use a new path; never overwrites
 ```
@@ -2753,6 +2750,57 @@ itself: sizes, times to the nanosecond, the shape of the tree and its changes
 between versions tell when the machine is used and can identify known files (a
 stock file is recognised by its path and size), and the times of the runs and
 of the export are in it.
+
+Open the unsealed copy read-only. The queries below use export format 1.
+
+```sh
+sqlite3 -readonly -header -column mybackup.db
+```
+
+List the exported versions and their dates in UTC.
+
+```sql
+SELECT version, datetime(started_at, 'unixepoch') AS started_utc,
+       datetime(completed_at, 'unixepoch') AS completed_utc
+FROM Versions
+ORDER BY version;
+```
+
+List the regular files of version 2. Change `2` to a version from the list.
+
+```sql
+SELECT coalesce(d.shown, CAST(d.path AS TEXT)) AS directory,
+       coalesce(e.shown, CAST(e.name AS TEXT)) AS name,
+       e.size, e.id, hex(d.path) AS dir_hex, hex(e.name) AS name_hex
+FROM Versions AS v
+JOIN Entries AS e ON v.version BETWEEN e.first_version AND e.last_version
+JOIN Dirs AS d ON d.dir = e.dir
+WHERE v.version = 2 AND e.kind = 'file'
+ORDER BY d.path, e.name;
+```
+
+`path` and `name` are BLOBs. The listing uses `shown` for names that need
+escaping. For example, `name-` followed by byte `FF` appears as `name-\xFF`.
+The hex columns give the exact bytes for a lookup.
+
+Show one path's history, with an `absent` row for each exported version that
+lacks the path. Replace the example directory with its absolute stored path
+and the name with its bytes. Copy either hex column into an `X'...'` literal
+for an exact match, or use `CAST('notes.txt' AS BLOB)` for a UTF-8 name.
+
+```sql
+WITH path_entries AS (
+    SELECT e.first_version, e.last_version, e.kind, e.size, e.id
+    FROM Entries AS e
+    JOIN Dirs AS d ON d.dir = e.dir
+    WHERE d.path = CAST('/home/alice/docs' AS BLOB)
+      AND e.name = X'6E616D652DFF'
+)
+SELECT v.version, coalesce(e.kind, 'absent') AS kind, e.size, e.id
+FROM Versions AS v
+LEFT JOIN path_entries AS e ON v.version BETWEEN e.first_version AND e.last_version
+ORDER BY v.version;
+```
 
 The file is made new, readable and writable by you alone (mode 0600), and
 never replaces one that exists. A command that fails removes it, and says so
@@ -3363,6 +3411,9 @@ do (the backup is not ok, or 36 hours passed without a version):
 ```bash
 0 7 * * * backup -q status mybackup --max-age 36h
 ```
+
+To run the backup itself on a schedule and check it after, see the
+[systemd, launchd and FreeBSD examples](docs/schedules.md).
 
 For a monitoring system, keep the status, and the object only when one was
 written (status 0 or 1 with an object; on an error before it, standard output
