@@ -1,0 +1,92 @@
+# Packs and Copies
+
+Each regular file names a row in `Contents`. Its ordered `ContentChunks`
+manifest covers its size with dense sequence numbers and contiguous offsets.
+`Chunks` deduplicates by keyed hash. A chunk can have several `Encodings`,
+each with its own encoding digest, pack key and sequence number. `PackEntries`
+maps each encoding to its byte range in every pack that contains it. Reclaiming
+a pack preserves the encodings and wraps that another pack still uses. The
+catalog checks manifests, pack extents and key wraps before verification or
+publication.
+
+A destination holds only what the catalog records. A chunk is held when at
+least one pack containing an encoding has a counted `PackCopies` row there.
+A version is held in `HeldVersions` once
+every distinct chunk of its file contents is covered. A run checks new
+entries against the preceding version's holding when it can and checks full
+coverage when it cannot. A new copy or a skipped destination marks holdings
+for a history check when that destination is next admitted. Repair also
+checks earlier versions.
+`VersionSeals` requires `acked_gen >= seal_gen`. The threshold covers the
+version's `needs_gen` and, for each chunk, the earliest generation that records
+a usable copy there. An incremental calculation can conservatively raise
+that threshold. A confirmed loss removes holding for versions it uncovers and
+raises the threshold for surviving copies when needed, in the loss transaction.
+A run that finds a pack gone or damaged while copying it says so, holds
+nothing new there in that run, still publishes there, and leaves the record
+to `verify --repair`. Until then the next run and the seals of earlier
+versions still go by the record.
+
+Run and repair count copies only after an intent, a create or confirmation,
+and a catalog commit. `propose_pack` records the pack map, encodings, keys,
+wraps and initial `WriteIntents` together. `engine::write::write_pack` creates
+or confirms the pack and records its copy against the attempt number. Before
+further writes, reconciliation counts a matching pack after confirmation,
+discards an absent attempt, and records a foreign object as a conflict. An
+uncertain read preserves the intent and its keys. The confirmation of a pack
+that reads back whole and equal is a create again on a disk, which syncs it,
+and that read itself at S3, where a complete read confirms a durable object
+(`BlobStore::complete_read_confirms_durable`): the pack is not sent again. Run admits destinations,
+reconciles writes and resumes publications before scanning. Its pack writer
+drains during the scan, and an interrupted scan leaves no version. A pack with no remaining
+copy or intent is removed with its unused encodings and wraps when eligible
+for reclamation.
+
+## Backfill and Repair
+
+Before sealing a missing chunk from source, run looks for a counted copy in
+the catalog. Backfill tries counted locations in destination order, then
+pack order within each destination, and plans each pack once per reader
+and target. Repair pages counted packs by their first admitted holder in
+destination order, then by pack ID. Both take a pack whole when the target
+needs more than half its bytes. For a whole selection, both try counted
+holders in destination order until a whole read succeeds, then read ranges
+for the chunks still owed. Backfill starts with the holder that selected
+the pack. It gives a verified whole pack a fresh salt. Repair gives every
+counted whole transfer a fresh salt. Only exact write-intent reconciliation
+may confirm a pack at its old name.
+For partial selections, both read the needed encodings in merged ranges,
+check each encoding digest, and batch verified encodings under a fresh salt.
+Repair records late losses in scratch and revisits packs that could cover
+the affected destination. An uncertain read excludes that holder from
+new holdings for the repair. A planned write can confirm identical bytes
+already at its intended name.
+After counted reads and late-loss revisits, repair visits each retiring pack
+once for live chunks an active destination still lacks and has not already
+batched. It tries retiring holders in destination order until a whole pack
+verifies, then batches only the needed chunks under fresh salts. A failed
+retiring read changes no copy record, and a holder with an uncertain read (of
+its marker or of any object) is no reader for the rest of that repair, in this
+pass as in the others. A counted whole transfer batches needed
+live chunks under fresh salts at a destination with a retiring row for that
+pack. An intact orphan with no such debt is left off record; repair uses only
+an existence check for that decision.
+A found pack without a counted copy at its destination, including an orphaned
+map pinned by an intent or conflict, supplies only live missing chunks in
+fresh-salted packs. Repair leaves its old object and map as fallback and
+finishes checked replacements before probing another object. Only exact
+write-intent reconciliation counts a found pack by its old name.
+A conflicting object stays in place and on record, and the same
+encodings are proposed again under a fresh pack name. `verify --repair` searches for pack objects with neither a counted copy nor
+a write intent, such as packs left on a destination that was removed and
+added again. Prune inventories objects for known orphan maps when it applies
+a retention rule.
+Verification pages through pack copies and owed chunks. The size check reads
+a mismatched object before treating the length as damage.
+`--deep` hashes the whole pack. A sink error or an uncertain read preserves
+the record. A failed range needs confirmation from a whole-object check
+before repair can record damage. At a writable destination, repair salvages
+intact encodings still needed there. After confirmed damage it takes the
+copy off record even if it could not salvage it, then continues with the
+remaining copies and debt. Verification also checks counted copies that no
+version uses.

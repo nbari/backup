@@ -1,0 +1,70 @@
+# Verification and Status
+
+## Verification
+
+A check names each pack copy it finds gone or damaged
+(`VerifyReport::lost_copies`, a `Sample`) by its object as the store names
+it (`Store::object_name`: the escaped path on a disk, the name in the bucket
+at S3, the destination by its label), and the command line shows the first
+20 and how many more.
+
+`verify` checks the credited head by digest always, and the manifest and
+mapped pieces (`check_credited`) by size with a read to confirm a mismatch,
+or by digest with `--deep`. A check also judges the newest head at each
+destination with an identity (`verify::heads`): read-only, no writer lock,
+no mnemonic. It judges the marker first by admission's rule
+(`destination::marked_as_on_record`, with the key cache; `NotOnRecord` for a
+marker missing, of another length, not this backup's or another
+destination's: `HeadState::NotThisDestination`, its newest head not
+compared; the credited-head check is made as anywhere, and the summary tells
+to settle the marker before a repair), then the newest head, the key cache
+authenticating a newer one (without a usable key cache the destination is
+`HeadState::NoKeyCache`, told once in the summary, no trouble per
+destination), the floor reread around the look up
+to `PUBLISHED_TRIES` times. Not this destination, rolled back, replaced,
+newer, not a head or not checked fails the check; `verify` right after a
+recovery shows the source `as on record` (its head digest is the adopted
+floor) when it still shows the recovered head and its marker and head can
+be read, and still fails for want of credit until a run or repair admitted
+and published to every destination that owes it (after a recovery of an
+older `--generation`, the newer head still there is refused);
+a repair reports
+the generation on record at each destination it admitted. A check rereads the credit and pending evidence across a
+concurrent publication (`published_last`). Missing local state makes the
+check inconclusive and repair requests a fresh publication. An uncertain
+remote read preserves credit. On confirmed loss, `withdraw_credit` keeps
+the floor, withdraws credit and cancels pending attempts whose checked
+state cannot prove independence. Only acknowledgment of a fresh publication
+clears the fresh requirement. Repair checks marker-identified destinations
+it refused through `identified_store`, and defers writes there until
+admission. `without_latest_catalog` checks the latest version by the seal rule.
+
+## Status
+
+`status` (`engine::status`, `SqliteCatalog::status`) reads the catalog alone
+in one read transaction under the readers' lock: no destination, mnemonic
+or scratch, and the catalog and the key cache are left unchanged (a first
+reader can create the empty `{name}.read` and SQLite's side files). Per
+destination it reports holding and the seal by the
+`VersionSeals` rule, unconfirmed writes, conflicts, publication credit and
+pending prune deletes. It counts owed chunks only at an enrolled destination
+that is not detached and does not hold the latest version, in one indexed
+aggregate over `Chunks`; at a destination that is detached or was never
+enrolled all four coverage numbers are null in JSON, also where it holds the
+version on record (`DestinationStatus::can_hold_records`). Ok means at least
+one destination is configured, the latest completed version is sealed at
+every destination, none is refused by its record alone
+(`storage::refused_by_record`, the rule `Store::open` applies), none has a
+credit without matching evidence (`SqliteCatalog::credited_in`, as `verify`
+asks it), no destination has `publication_fresh` (stricter than `view`:
+credit stays on a distrusted catalog until `verify --repair`, and every call
+says so until a fresh publication is acknowledged), the version is not dated
+more than `CLOCK_TOLERANCE` ahead of the clock, and it is not older than
+`--max-age`, and no missing-mount unread roots are recorded for it (bounded
+sample and count; not waived by `--allow-behind`): exit 0, else 1 after the reasons. A floor
+with no credit and no retained head, in a catalog with a recovered
+publication, is told as not published since the recovery, not as a
+withdrawn credit. Text output escapes control characters
+(`utils::format::escaped_text`). `--json` is a versioned interface
+(`JSON_SCHEMA` 3) compared whole in a test. Count timed, overdue, held and
+other pending deletes locally; canary waits appear only in prune.

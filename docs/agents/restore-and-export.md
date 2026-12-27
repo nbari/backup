@@ -1,0 +1,112 @@
+# Restore and Export
+
+## Restore
+
+`restore` (`src/engine/restore`) opens the catalog read-only and shares its
+reader lock. It
+resolves the version and the files before the mnemonic is asked for, and checks
+the mnemonic against the catalog's public key before fetching a pack range
+or creating output. The indexed plan groups chunks by pack in the scratch database and avoids SQLite temporary b-trees.
+Restore streams a whole pack when it needs more than half, or merges nearby
+ranges otherwise. An incomplete read is retried by encoding on the same
+source. The restore queue ranks counted locations by destination before pack
+priority, moving failed connections behind reachable destinations. Off-record
+reads follow the counted locations. Restore checks each encoding digest and
+chunk id, sets the staged file to its full length and skips writes for zero
+chunks. It keeps up to 16 staged files open and reopens them by their recorded
+identities. There can be one parked staged file per distinct content still in
+progress, up to the number of distinct contents selected. An interrupted
+restore can leave these private staging directories behind.
+When an unfinished restore sees a newer catalog, it keeps its open sources by
+marker identity and kind, and tries only newly recorded copy rows. It trusts
+the marker identities in the catalog it opens without reading markers again.
+A destination renamed or replaced during a restore can make a file
+fail authentication, but cannot yield wrong content. Local and authenticated
+replans share a limit of three. It considers open sources' newest heads first
+and keeps trying an image that adds no work within that limit. A lost staged
+seed deliberately replays its counted and retiring readers. Holder attempts,
+off-record attempts and their copy fingerprints live in scratch; the catalog
+snapshot is released before destination reads. A replan keeps locations for
+completed chunks of unfinished files so a lost seed can replay them. Rebasing
+clears the numeric pack key cache before keys from the new image are used.
+The staged file is published after a sequential read matches its keyed hash
+to the content id. Other files of that content are copied from it and checked
+again. Entries are written only through `restore::output` (`Output::stage`, `Staged::publish`,
+`make_directory`, `make_special`, `settle_directory`; a file is made,
+filled and given its attributes in a private directory of the restore in its
+own directory (`Output::staging_in`, removed before directories are settled),
+and a temporary file that is not published is removed), which works relative to the opened
+`--into` directory, never follows a link below it, never writes into a
+directory of the backup or replaces a link that leads to one (known by device
+and file number), and never replaces what exists unless `--overwrite` is given
+(then a file, a link, or a pipe where a pipe is recorded, by a rename).
+Without it, a file, a link or a pipe is put in place by a rename that does
+not replace (`renameat_with` and `NOREPLACE` on Linux and macOS), or by a
+hard link and the removal of the temporary name where the system (FreeBSD)
+or the filesystem has no such rename (`Output::put_in_place`); that
+fallback, and on every system the link in the staging that gives a file
+another name of its set (`Output::link`), can leave a second name of a file
+when a restore is killed.
+Without it, nothing that exists is changed (its content, mode, owner,
+modification time and names), but a selected directory of the restorer's
+own (root: the recorded owner's or root's), which is settled like one the
+restore made; an existing `--into` that stands for the source `/` is used
+as it is and never settled. Reading a file to compare it can move its
+access time, linking a missing name of a set to the file there moves that
+file's link count and change time, and making or removing entries moves a
+directory's times. A file, a link or a pipe that exists is in place only
+when it already is what the restore would have made there
+(`restore::existing`, `as_restored`, the time to the nanosecond): its
+attributes as a restore gives them and, for a file, its number of names
+those of its set among the selected names that lead to it, then its
+content read once from a descriptor opened (by name, without following a
+link, with `O_NONBLOCK`, without taking a terminal) and checked to be the
+regular file looked at, and compared by the keyed digest
+(`Output::examine`, `Output::keep`); it is used for the other names of its
+content, so nothing is fetched for it. Anything else, a file the restorer
+may not read included, is left alone and reported. The tree below
+`--into` has to stay as it is while a restore runs: the restore holds
+descriptors, not the way to them, so a directory another user moves
+elsewhere takes what is restored into it along, and a restore into a
+directory others can write is not protected against them.
+
+## Export
+
+`export` (`src/engine/export`) writes a browse-only copy of a backup's history:
+a new SQLite file with a schema and a format number of its own (`build`),
+made from one snapshot of the catalog. It opens the catalog with
+`open_to_read` (the shared reader lock, no writer lock: an ordinary run goes
+on; 1 with rollback advice when its first read still finds a hot journal,
+75 when it reaches the reader lock while a migrating or recovering writer
+holds it exclusively; neither creates the export) and builds the export in a
+private scratch directory through `open_work`, in one transaction, reading
+the entries through `idx_entries_path_history` a row at a time with no
+temporary b-tree (its plan test). Only columns `inventory` marks exported go
+in: no key, wrap, content or chunk id, pack name, marker identity,
+namespace, owner, inode or device number, and nothing of what the catalog
+records of a destination's address (a destination is its number and kind,
+with its pack totals in a full export and 0 in a one-version one). The
+names, paths and link targets of the user's files are exported as they are
+(whatever they spell, a destination's path included), as bytes with
+`escaped_path`'s spelling beside those that differ; the warning and the
+README say so, and what sizes and times tell. The inventory test reads
+`pragma_table_xinfo`, generated columns included. The output (and a key
+file the export makes) is `export::made::Made`: made through a descriptor
+of its directory, new, given mode 0600 whatever the umask, never replacing what exists, synced with
+that directory, and on a failure removed only through it after the name's
+device and file number match the file still held open (a name that leads
+elsewhere is left and reported; the window between that check and the
+unlink is documented there). A key made for the export is given through the
+caller's `give_key`, inside the engine, so a key that cannot be given
+removes the export by the same rule. By default it is sealed (`seal`) to a view key: 32 random bytes
+unrelated to the mnemonic (`key`), made per export and printed once, or kept
+in an owner-only key file. The envelope is `backupV\0 ‖ 1 ‖ salt`, then the
+frames of `utils::sealing` (`compressed_frames`, shared with blobs, whose
+bytes it leaves as they were) under HKDF-SHA256 of the view key and salt, the
+header as associated data; `tests/fixtures/export/sealed-1.kat` pins it.
+`unseal` (`export::unseal`) streams a sealed export through
+`seal::open_into` (the shared `Unframer`) into a `Made` file, checks its
+SQLite header for the export's `application_id` and format (the marks alone:
+a view key seals as well as it opens), and removes it on any failure it
+returns from (a killed `export` or `unseal` leaves what it wrote); it needs no configuration directory (`start` does not make
+one for it), backup or lock. No command reads an export as a catalog.

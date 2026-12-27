@@ -1,0 +1,195 @@
+# Prune
+
+## Admission and S3 Version History
+
+`prune` takes the writer lock before opening the catalog. It pins every
+configured destination, authenticates its marker and fences its tip. It uses
+the catalog key from the cache or derives it in memory. S3 uses each
+destination's ordinary s3m config unless given a private `--s3-admin-config`
+with a different access key ID at the same place for every S3 host; a bad
+override never falls back. The pruning host needs the usable routine config
+too, for comparison. Both AWS credential override variables must be
+unset, even if their value would be empty. A separate key adds protection
+only where grants can leave archival delete out of the routine key
+(AWS IAM, for example) and the delete-capable key stays off the backup
+host. Routine writes still require get and list. A separate key adds nothing
+where all writers can delete. A stolen S3 key cannot decrypt backup contents;
+metadata such as counts and sizes remains visible. Bucket Object Lock protects
+retained versions from deletion. One key suffices; the separate key is optional.
+Prune examines at most 64 candidate heads at or above the recorded floor
+and requires manual removal if all 64 are conclusively invalid and more
+candidates remain.
+Before `already_clean`, a canary at any destination or a writable open,
+`Admitted::check_buckets` checks all S3 buckets. Outside R2 only versioning
+never set, MFA Delete absent and Object Lock off allow key-only deletion.
+`storage::s3::versioning` reads `GetBucketVersioning` with strict status;
+Enabled with MFA Delete absent or disabled uses version-qualified deletes;
+Suspended, MFA Delete enabled and contradictory answers refuse preflight.
+Prune rechecks the recorded retention
+and bucket settings before each bucket's canary and again after the marker
+and tip fence, before opening the catalog to write.
+Before committing new retention, prune proves deletion with a journaled canary at
+every destination, including the S3 Object Lock and version checks, and
+rechecks the markers and tips. A read-only check can finish a prune that has
+no committed work, retention changes, or aged unpinned catalog objects
+without sending a create or delete.
+Key-only prune accepts a conclusively ignored completion at its canary,
+with the same journaled bytes and unchanged delete proof. A new versioned
+canary challenge first requires a refused completion at a temporary name;
+leave that probe to the lifecycle rule rather than send a key-only delete.
+Resuming a bound canary or reusing a receipt does not grant permission for
+multipart uploads. The object, upload and version listing readers allow only
+the exact `ServerSideEncryptionEnabled` field as an inert text extension,
+once at the top of a page, without attributes or children.
+
+For enabled buckets inspect the complete head history even before that
+return. `preflight::qualified::prove` supplies the gate to both cleanup
+passes. Require the routine grants and `s3:GetBucketVersioning`,
+`s3:GetBucketObjectLockConfiguration`, `s3:ListBucketVersions`,
+`s3:GetObjectVersion`, `s3:DeleteObjectVersion` and, when locked,
+`s3:GetObjectRetention` and `s3:GetObjectLegalHold`. With a bucket default
+allow short `s3:PutObjectRetention` only at `packs/*/*.canary` under the
+namespace: 60 seconds COMPLIANCE, synchronized clock, never bypass. Keep
+the synced journal; success receipts last 48 hours under identical bindings.
+Recheck settings and marker, ID, digest and locks before dispatch; no
+key-only fallback. Ambiguous history (markers, extra versions, null IDs)
+needs manual review and is never cleared. `prune --abandon-delete DESTINATION
+ATTEMPT` cancels parked receipts under lock without any delete, never a
+retiring copy. Ordinary prune alone settles an absent pack after complete
+empty history, ordinary listing and HEAD 404, survivor proof and fence;
+`PackRetirements::settle_absent` checks the exact retirement generation and
+barrier in the same pass, with no outstanding write. Count it separately
+from removed bytes. Count a dispatched versioned delete as removed when
+confirmed, even on resume. Retiring work can block new retention. Repair is unchanged.
+
+## Retention and Settlement
+
+Prune reconciles pack writes and resumes pending publications, then settles
+earlier retirements and delete intents. With a positive rule it marks the
+union of kept versions using one time, always keeps the latest completed
+ID, checks counted coverage, repacks selected mixed copies and confirms their
+baseline before committing retention. The expired IDs remain as pruned rows
+to preserve interval endpoints. With a rule, prune also retires known orphan
+objects listed at their recorded length, excluding packs pinned by a write
+or active delete intent or by a live chunk without counted coverage.
+The same transaction clears the orphan flag for those retirements. Repair
+handles orphan maps whose objects were absent or could not be identified.
+Each destination keeps enough counted data to restore the kept versions.
+Prune publishes retirement barriers, removes
+older heads, sweeps unreachable catalog objects, and proves retiring packs
+can go. Each pass uses the same marker-pinned stores. If the survivor proof
+requires newer retained catalogs, prune can repeat those stages within two
+barrier publications per mark. Classify before settlement. Apart from R2,
+require unsent, unconfirmed timed versioned attempts with pack intents
+matching **all** retiring copies by hash and length (`only_dated_waits`).
+The exception is pack cleanup actually withheld everywhere for a dated
+head: `Config.prune_dated_head_wait` is a one-use digest of the marker
+set, barriers, retiring packs and generations at all sites, and unsent
+timed non-pack receipts including a head outside R2. The pinned R2 outlets
+qualify by kind; their intents neither supply nor veto a dated wait.
+A missing intent alone never qualifies. Consume
+before settlement; a stop before the skip has no such record. Require
+successful settlement, no remaining non-R2 work and each marker's pending
+keys exactly its R2 lock refusals this invocation (both sets may be empty).
+A remaining date defers selection; a confirmation alone is no known wait.
+Recheck S3 fences and settings, enabled history and bound 48-hour receipts
+immediately before the selection on both the first and settling paths.
+Give the new mark its own publication budget and repeat
+the closure and survivor proofs. A stopped pass resumes with fresh proof
+even without a policy. A failure at one destination does not stop
+another destination from cleaning up its catalog. A failed proof of credit
+or surviving data keeps the pack deletes that depend on it pending.
+
+## Delete Intents and Head Cleanup
+
+Archival deletion has its own `DeleteIntents` journal. A bounded batch of
+typed pack, head, manifest or piece keys is committed with its destination
+marker, attempt and barrier before the store is touched. Pending rows survive
+denial and uncertain proof; only confirmed absence settles a row. A settled
+pack copy is `deleted` until its map is removed. A removed destination's
+intents become inactive, and recovery drops them in pages with the retiring
+rows. Run and repair do not dispatch archival deletes.
+A complete, well-formed provider listing that falsely reports absence cannot
+be detected by the deletion check. A writer that can rename within a disk
+destination can replace an object between inspection and unlink; deletion
+never follows a link or removes a directory.
+Disk deletion records the reason for each unconfirmed object on its journal
+row. A missing object parent confirms absence only after its nearest existing
+ancestor is synced and the path is checked again from the pinned namespace.
+An edit preserves another marker's pending pack deletion when the removed
+destination holds a counted copy of that pack. Pending head or catalog object
+deletes do not fence an unrelated destination edit.
+The archival journal allocates cleanup attempts from a persistent counter.
+Recording a new attempt deactivates an older pending intent for the same
+marker and object name in that transaction. Head cleanup runs under the lock
+after publication settlement. It checks both retained heads and the distinct
+manifest and piece objects of their local closures at the destination before
+resuming or recording a head delete. A confirmed remote loss distrusts both
+closures and requires a fresh publication; an uncertain read leaves older
+heads in place. Only authenticated heads below the older witness are deleted.
+An authenticated head between the witnesses raises the publication barrier
+and gets another acknowledgment before deletion. Invalid heads stay in place.
+
+## Catalog and Pack Cleanup
+
+The catalog sweep follows older-head dispatch. It checks
+that every head left at a marker belongs to a retained, pending or pinned
+locked closure, including names that typed inventory cannot classify.
+It pins manifests and
+pieces from the checked local state of both retained heads, pending attempts
+and their exact reuse bases in indexed scratch. At R2, `sweep::locked`
+pages pending head intents, checks the current lock refusals and authenticates
+each head again before pinning its manifest and pieces. Publication cleanup
+keeps older R2 states until the sweep accounts for every head. Without checked
+state for the exact manifest, open it with a recipient's phrase, not the key
+cache. An unresolved closure withholds the sweep and fails prune. A lock alone
+does neither. Pins use family and hash,
+regardless of a listing's length. A timestamped S3 inventory or no-follow
+disk inventory supplies age; objects younger than `STAGING_IDLE` remain for
+retry. An old object outside every pin gets a synced delete intent before
+its family is dispatched. A stopped intent is checked against the current
+pins and age again before dispatch.
+
+Pack cleanup follows barrier publication, head cleanup and the catalog sweep
+under the same lock. It takes the head report for the retained pair and fences
+the marker and tip. A retiring copy can go only when the kept versions remain
+held and sealed there, both retained heads there cover the retirement, and
+every other configured marker has valid credit at least that old. Cleanup
+uses the head cleanup proof for that exact pair, checks that the objects
+are still present, and proves the closures again on a later invocation. It
+selects one encoding from a counted copy recorded by the older head for each
+live chunk in the retiring packs. The
+selection is indexed in scratch and grouped by survivor pack. It checks
+digests in merged ranges or in the whole pack when most of it is needed.
+A later survivor raises the publication barrier for a later pass. A failed
+range needs a whole-object check before cleanup can record a loss. A
+confirmed loss leaves the retiring bytes and map for repair, which refills
+holdings when it restores coverage. Uncertain reads leave the evidence and
+bytes in place. A stopped pack intent needs the same proof again, and one
+that fails the gate is given up with its reason. Pack dispatch sends the
+proved intents by name. A settled copy is deleted on record and pins
+nothing: once no other copy and no write of the pack is left, its map goes in
+that transaction with the encodings and wraps nothing else uses. The barrier clears after the last retiring copy and pending
+pack intent are settled. Run and repair do not send archival deletes.
+
+## Dry Run and Reporting
+
+`prune --dry-run` uses one read-only catalog snapshot and private scratch
+(a `.backup-scratch-*` directory in the configuration directory; system temp
+for root, foreign readers or an unwritable configuration; the mark of a
+preview is a file there, as is the one a live prune makes before it decides
+that nothing is to do).
+It streams expired versions, pack candidates and repack input costs, recorded
+work, the number of known orphan packs to look for, and the pins in available
+local closure evidence. It opens no destination
+and takes no writer lock. Live prune reports expired versions, deleted packs
+and bytes, heads removed, catalog objects swept, and why work remains. Age
+and R2 locks on archival deletes, dated version retention and expected
+canary waits are successful deferrals. A legal hold takes precedence over
+a date on the same object and fails prune (exit 1). Name the held object
+and report independent dated waits too. Uncertain deletes also exit 1;
+report them separately as due for recheck. Live `--json` reports the
+summary even with `-q`. Without `-q`,
+report the locked count and an example even on success. A locked canary,
+a denied delete or a failed proof still fails. Unsettled work that needs
+attention returns status 1, and a busy lock returns 75.

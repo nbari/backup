@@ -1,0 +1,100 @@
+# Source Scanning
+
+SQLite metadata correctness is the priority. The project scans files, hashes
+content, tracks versions, stores deduplicated chunks in encrypted packs at
+local and S3 destinations, verifies and repairs those copies, and restores the
+files of a version. A version's `Entries` record each file's content with its
+mode, owner and mtime; `StatCache` keeps the latest observation of each, and
+a file whose signature (`utils::stat::Signature`: size, mtime, ctime, inode,
+device) matches one that was not racy and not torn is not read during the
+scan. Backfill or repair may reopen it. The scan reads the cache a directory
+at a time (`SqliteCatalog::cached_directory`). The observation is the
+`fstat` of the open descriptor from before the read, and a
+file whose path names another file by the end of the read is torn, and it is written in the transaction
+that records the version (`record_scan`), as is `read_again`, which makes the
+next run read a file the run left out. `run --ignore-inode` and
+`--ignore-ctime` leave that field out of the comparison
+(`Signature::matches_but`), as a FAT or exFAT volume does the change time
+(`walk::Volume`, told once per mount point, never per file); a row found so,
+with the field moved, is weak in it (`StatCache.weak`, `utils::stat::Unchecked`),
+and a run that compares the field reads the file. Every run records the
+identity of each volume with its mount point as it tells it, never carried
+(`MountPoints.volume_id`, `walk::Volume::id`): on Linux the `f_fsid` where it
+is the filesystem's own (not zero, not the device number, as FAT, exFAT and
+XFS give), else the link in `/dev/disk/by-uuid` to its block device
+(`walk::DiskUuids`, read once per run when a volume needs it); none on macOS
+and FreeBSD. Another one than on record there has its files read, and so has
+one without an identity to compare (now or on record) where the change time
+is left out (`Volumes` in `src/engine/run.rs`). What a scan could not read (a file, or
+a directory it could not list, with what is below it) is an unread root of
+the version (`UnreadRoots`): the entries it covers are carried as they were,
+and an entry ends only when it was confirmed absent (`Recording::end`: not seen,
+and no unread root covers it). The walk (`engine::walk`) opens each directory from the one
+it is in, never through a link, checks it is the directory its listing named
+(device and file number), reads its files of rules once and matches what is
+below it against what it read; whatever it cannot tell is a
+`Walked::Unread`. A directory is told only once it is opened and checked,
+with the attributes of what was opened; a file or another entry is told with
+the descriptor of the directory it was listed in (`walk::Listed`), and the
+scan looks at it, opens it and checks it from there (`source::SourceScan`,
+`observe_other_at`), never through its path again; a configured file is
+read from its directory opened one name at a time without a link
+(`walk::open_plainly`). The scan cuts, hashes and seals the bytes from one read
+and records their manifest, including for a torn file. Manifests commit
+during the scan, before the version. A manifest can be on record without
+any version that references it, and the next read of that content finds it
+`AlreadyOnRecord`. Backfill may reopen a file the scan did not read, without
+following links, and checks the resulting whole-content id against the scan.
+A file takes a worker's place before its task is spawned, so what waits to be
+scanned, and the directories it holds open, stay as few as the workers. Each
+version records its mount points (`MountPoints`: the
+root of a mount where the system tells, a directory on another device than
+its parent where it does not, with the device and file number of the root;
+and the mount point each source and configured file is on, `volume_of`).
+One of the version before that nothing is mounted on now (`unmounted_above`;
+not the directory that was mounted on itself) is not gone into, nor is the
+way to it trusted when it is missing or no directory: an unread root (and
+still a mount point) until `run --accept-unmounted` lets go what is at or
+below the path. Live and dry runs warn once per missing mount unless `-q`.
+Until a version newer than the latest recovered publication's `latest_version`
+is completed, run refuses a source with missing recorded mounts at or above it
+(for a configured file, at or above its directory: `gone_above`) before
+admission and again after scanning, unless `--carry-unmounted`. After
+scanning it also refuses a source directory with a missing mount below it if
+its walk queued no file. Neither refusal records a version; dry run warns
+instead. Repair, prune and destination edits do not end the check.
+`show NAME` checks all recorded mounts at or above each source (for a
+configured file, its directory), nearest first, and below each source
+directory, by `volume_gone`, which follows a link on the way as the walk does
+not. Unnamed `show` checks none. Directories, symlinks (the bytes they
+hold, never followed), pipes, sockets and devices are entries of their own
+kind (`Entries.kind`, `utils::stat::Special`), with no content (a source
+root's own entry is keyed by its own path and the empty name, `entry_key`
+in `src/db/sqlite.rs`, so `/` can be a source); a query that
+goes by content (holding, verify, restore of files) takes `kind = 'file'`
+entries only, by their `content_id`. A restore makes directories, links and
+pipes, and gives every entry its mode and mtime (its owner when root
+restores), a directory after what is in it; sockets and devices are left
+out. The names of one file (hard links: one device and file number, more
+than one link, the same content and attributes, not torn) are a set of the
+version (`Entries.link_group`, numbered in `LinkGroups` and never numbered
+again, kept from the version before while the set is as it was;
+`link_groups` in `src/db/sqlite.rs`); a carried name of a set is a name of
+the file its cache row last saw, so it keeps a set of one name read, and
+keeps another file from taking the set's number. Within a run, a name of
+a file of more than one name is given the content of another name without
+a read (`LinkedReads` in `src/engine/run.rs`, not with `--rehash`) only
+when both looks were not racy, the read was not torn, and the two agree
+(signature and attributes). Concurrent cache misses for names of the same
+file wait for the first reader. A file is kept from its first read until all
+its names were seen (read or given it), at most 65,536 at once. A restore goes through
+the names of a content one set at a time, and gives a name the file of the
+first name of its set it put in place on that volume (`Output::link`: the
+file held open, linked in the staging, checked to be that file, put in
+place like a file), and writes it apart where it cannot.
+
+## Ignore Rules and Progress
+
+Default scan ignores come from `.backupignore`. `.gitignore` is only used with
+`--gitignore`; `--no-ignore` disables ignore files. Progress is shown by
+default, while `-q` suppresses user-facing output.
