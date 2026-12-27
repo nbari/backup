@@ -1,5 +1,6 @@
 //! A backup at an S3 destination, from `new` to `verify`, against the
 //! bucket on loopback that the tests' s3m config names `mock`.
+mod outage;
 mod retention;
 
 use crate::{

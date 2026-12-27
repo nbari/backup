@@ -6,7 +6,7 @@
 //! created again. Parts require proof of the completion condition.
 
 use super::{
-    Multipart, S3Store, body,
+    Multipart, S3Store, Tries, body,
     error::{Kind, Op},
 };
 use crate::storage::{
@@ -101,10 +101,9 @@ impl S3Store {
         let lock = self
             .object_lock()
             .map_err(|kind| self.error(Op::Create, key, kind))?;
-        let mut tried = 0;
+        let mut tries = Tries::default();
         let mut gone = false;
         loop {
-            tried += 1;
             let reader = body::PartReader::new(blob, 0..len);
             let sent = self
                 .archival_put(
@@ -116,6 +115,7 @@ impl S3Store {
                 .await;
             let kind = match sent {
                 Ok(answer) => {
+                    self.observe(None);
                     etagged(answer.get("ETag").map(String::as_str))
                         .map_err(|kind| self.error(Op::Create, key, kind))?;
                     return Ok(());
@@ -126,20 +126,32 @@ impl S3Store {
                 // What a create found at the name and is gone since is
                 // created once more, and no more: an object that comes and
                 // goes is not this one.
-                Kind::Precondition | Kind::BucketLock => match self.compare(key, blob).await? {
-                    Compared::Same => return Ok(()),
-                    Compared::Other => return Err(AlreadyThere { key: key.clone() }.into()),
-                    Compared::Gone if !gone && tried < self.inner.policy.tries => gone = true,
-                    Compared::Gone => return Err(self.error(Op::Create, key, kind).into()),
-                },
-                Kind::Conflict if tried < self.inner.policy.tries => {}
-                kind if kind.is_transient() && tried < self.inner.policy.tries => {}
-                kind => return Err(self.error(Op::Create, key, kind).into()),
+                Kind::Precondition | Kind::BucketLock => {
+                    self.observe(Some(kind));
+                    match self.compare(key, blob).await? {
+                        Compared::Same => return Ok(()),
+                        Compared::Other => return Err(AlreadyThere { key: key.clone() }.into()),
+                        Compared::Gone if !gone && self.retry_ordinary(&mut tries).await => {
+                            gone = true;
+                            continue;
+                        }
+                        Compared::Gone => {}
+                    }
+                }
+                _ if self
+                    .retry_after(
+                        Op::Create,
+                        kind,
+                        &mut tries,
+                        kind.is_transient() || kind == Kind::Conflict,
+                    )
+                    .await =>
+                {
+                    continue;
+                }
+                _ => {}
             }
-            if tried >= self.inner.policy.tries {
-                return Err(self.error(Op::Create, key, kind).into());
-            }
-            tokio::time::sleep(self.pause(tried)).await;
+            return Err(self.error(Op::Create, key, kind).into());
         }
     }
 

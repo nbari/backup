@@ -262,7 +262,7 @@ impl Sample {
             AbortMultipartUpload::new(&self.name(), id)
                 .request_if_open(self.store.s3())
                 .await
-                .map_err(|e| self.store.error(Op::Abort, &self.key, Kind::of(&e)))?;
+                .map_err(|e| self.store.error_of(Op::Abort, &self.key, &e))?;
         }
         self.store.settle_canary_uploads(&self.key).await
     }

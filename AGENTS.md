@@ -585,6 +585,19 @@ far off or a missing bucket stay the sweep's error, and a probe delete
 answered 404 is done only when the bucket is there), proved so again when `run` or `verify
 --repair` admits it, before anything is written there, and checked against the destinations on
 record by its `Place` (the origin and the whole path its client sends to).
+After admission in `run` or `verify --repair`, S3 requests share one
+three-minute connection-outage clock per store and its clones. Ordinary server
+answers clear the clock (a request-timeout answer and the diagnostic HEAD
+do not). The deadline bounds starting extra attempts, not finishing them:
+the last attempt can run past it. After expiry, a request already past its
+ordinary tries stops retrying on a continued loss; new requests still get their
+ordinary tries. Pack writes go to destinations one after the other, so the
+others wait while one is retried. The command warns once per outage unless
+`-q`, when it grants the first retry beyond the ordinary tries. Admission,
+other commands and other failures keep their ordinary retry rules.
+A HEAD 403 with a readable server date more than 15 minutes from the
+request clock, or a `RequestTimeTooSkewed` refusal, gives clock advice
+without changing the refusal's classification.
 A stored target is never printed: messages name a destination by
 `storage::label` (an S3 target by its canonical spelling, anything that may
 name S3 by its number), and `start` refuses a value that may name S3 where
@@ -633,6 +646,11 @@ opens the plan by path, as the catalog and the key cache are opened by path
 in the configuration directory: the temporary base, the configuration directory
 and the directories above them must be writable only by the user (a sticky
 `/tmp` is fine), or whoever can rename them can redirect what is opened.
+An out-of-space catalog or scratch database error names the configuration
+or temporary directory on this machine, not a destination. `SQLITE_FULL`
+while planning a publication may instead be from SQLite's own temporary
+directory. A run says no new version was
+recorded only when it has not completed the version transaction.
 
 `engine::catalog_pages` seals pieces and manifests with version-2 framing
 from `utils::sealing`: a zstd stream in authenticated 64 KiB frames under a

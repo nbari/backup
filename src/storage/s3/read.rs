@@ -10,7 +10,7 @@
 //! a resume gives no evidence of damage.
 
 use super::{
-    S3Store,
+    S3Store, Tries,
     error::{Kind, Op, S3Error},
 };
 use crate::{
@@ -21,9 +21,9 @@ use anyhow::{Result, anyhow, bail};
 use reqwest::{Response, header};
 use s3m_core::s3::{
     RequestOptions,
-    actions::{GetObject, HeadObject},
+    actions::{GetObject, HeadAnswer, HeadObject},
 };
-use std::{collections::BTreeMap, io, io::Write, ops::Range};
+use std::{collections::BTreeMap, io, io::Write, ops::Range, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
 /// How much is handed to the sink at a time.
@@ -51,22 +51,52 @@ impl S3Store {
 
     async fn head(&self, key: &ObjectKey, name: &str) -> Result<ObjectMeta, S3Error> {
         let head = HeadObject::new(name, None);
+        if !self.prunes_r2() {
+            let headers = match self
+                .retrying(Op::Head, key, || async {
+                    Ok(head.request(self.s3()).await?)
+                })
+                .await
+            {
+                Ok(headers) => headers,
+                Err(mut err) => {
+                    if err.kind.refuses_keys() {
+                        let at = (self.clock)();
+                        if let Ok(Ok(answer)) =
+                            tokio::time::timeout(Duration::from_secs(10), head.answer(self.s3()))
+                                .await
+                        {
+                            err.clock_skew = head_clock_skew(at, &answer);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            return meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)));
+        }
         let headers = self
             .retrying(Op::Head, key, || async {
-                if !self.prunes_r2() {
-                    return Ok(head.request(self.s3()).await?);
-                }
+                let at = (self.clock)();
                 // Even a HEAD miss can name a delete marker.
                 let answer = head.answer(self.s3()).await?;
                 if answer.headers.contains_key("x-amz-delete-marker") {
                     return Err(Kind::VersionedObject);
                 }
                 if answer.status != 200 {
-                    return Err(Kind::of_status(answer.status, None));
+                    let kind = Kind::of_status(answer.status, None);
+                    if let Some(skew) = head_clock_skew(at, &answer) {
+                        return Ok(Err((kind, skew)));
+                    }
+                    return Err(kind);
                 }
-                Ok(answer.headers)
+                Ok(Ok(answer.headers))
             })
-            .await?;
+            .await?
+            .map_err(|(kind, skew)| {
+                let mut err = self.error(Op::Head, key, kind);
+                err.clock_skew = Some(skew);
+                err
+            })?;
         meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)))
     }
 
@@ -129,15 +159,29 @@ impl S3Store {
         }
         let name = self.name(key);
         let want = range.end - range.start;
-        Ok(self
+        let read = self
             .retrying(Op::Get, key, || async {
                 let request = GetObject::new(&name, None).range(range.clone())?;
-                let mut response = request.request(self.s3(), &RequestOptions::new()).await?;
+                let mut response = match request.request(self.s3(), &RequestOptions::new()).await {
+                    Ok(response) => response,
+                    Err(err) => return self.clock_refusal(key, &err).map(Err),
+                };
                 self.check_marker(response.headers())?;
                 check_range(&response, &range)?;
-                collect(&mut response, want).await
+                collect(&mut response, want).await.map(Ok)
             })
-            .await?)
+            .await?;
+        Ok(read?)
+    }
+
+    /// The error of a read refused for this machine's clock, which is not
+    /// tried again. Any other failure is its kind.
+    fn clock_refusal(&self, key: &ObjectKey, err: &s3m_core::s3::Error) -> Result<S3Error, Kind> {
+        let refused = self.error_of(Op::Get, key, err);
+        if refused.clock_refused {
+            return Ok(refused);
+        }
+        Err(Kind::of(err))
     }
 
     pub(super) async fn read_range_into<W: Write + Send + 'static>(
@@ -152,21 +196,60 @@ impl S3Store {
         }
         let name = self.name(key);
         let request = GetObject::new(&name, None).range(range.clone())?;
-        let mut response = self
-            .retrying(Op::Get, key, || async {
-                let response = request.request(self.s3(), &RequestOptions::new()).await?;
-                self.check_marker(response.headers())?;
-                check_range(&response, &range)?;
-                Ok(response)
-            })
-            .await?;
         let (queue, batches) = mpsc::channel(QUEUED);
         let guard = self.guard.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let _guard = guard;
             drain(batches, sink, false)
         });
-        let result = self.stream_range(key, &range, &mut response, &queue).await;
+        let mut tries = Tries::default();
+        let mut sent = 0;
+        let result = loop {
+            let attempt = async {
+                let mut response = request
+                    .request(self.s3(), &RequestOptions::new())
+                    .await
+                    .map_err(|err| {
+                        let kind = Kind::of(&err);
+                        if kind.is_transient() {
+                            RangeFailure::Request(kind)
+                        } else {
+                            RangeFailure::Refused(self.error_of(Op::Get, key, &err))
+                        }
+                    })?;
+                self.check_marker(response.headers())?;
+                check_range(&response, &range)?;
+                self.stream_range(&range, &mut response, &queue, &mut sent)
+                    .await
+                    .map_err(|err| match err {
+                        RangeFailure::Request(kind) if !self.is_admitted() => {
+                            RangeFailure::Body(kind)
+                        }
+                        other => other,
+                    })
+            }
+            .await;
+            match attempt {
+                Ok(()) => {
+                    self.observe(None);
+                    break Ok(());
+                }
+                Err(RangeFailure::Request(kind)) => {
+                    if !self
+                        .retry_after(Op::Get, kind, &mut tries, sent == 0 && kind.is_transient())
+                        .await
+                    {
+                        break Err(self.error(Op::Get, key, kind).into());
+                    }
+                }
+                Err(RangeFailure::Refused(err)) => {
+                    self.observe(Some(err.kind));
+                    break Err(err.into());
+                }
+                Err(RangeFailure::Body(kind)) => break Err(self.error(Op::Get, key, kind).into()),
+                Err(RangeFailure::Sink) => break Err(sink_gone()),
+            }
+        };
         drop(queue);
         let (sink, _) = worker.await?.map_err(SinkFailed)?;
         result?;
@@ -175,40 +258,29 @@ impl S3Store {
 
     async fn stream_range(
         &self,
-        key: &ObjectKey,
         range: &Range<u64>,
         response: &mut Response,
         queue: &mpsc::Sender<Batch>,
-    ) -> Result<()> {
+        sent: &mut u64,
+    ) -> Result<(), RangeFailure> {
         let len = range.end - range.start;
-        let mut sent = 0;
         let mut batch = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| self.error(Op::Get, key, Kind::from(err)))?
-        {
-            if chunk.len() as u64 > len - sent - batch.len() as u64 {
-                return Err(self
-                    .error(
-                        Op::Get,
-                        key,
-                        Kind::Protocol("an answer longer than the requested range"),
-                    )
-                    .into());
+        while let Some(chunk) = response.chunk().await.map_err(Kind::from)? {
+            if chunk.len() as u64 > len - *sent - batch.len() as u64 {
+                return Err(Kind::Protocol("an answer longer than the requested range").into());
             }
             batch.extend_from_slice(&chunk);
             if batch.len() >= BATCH {
-                hand(queue, &mut batch, &mut sent)
+                hand(queue, &mut batch, sent)
                     .await
-                    .map_err(|_| sink_gone())?;
+                    .map_err(|_| RangeFailure::Sink)?;
             }
         }
-        hand(queue, &mut batch, &mut sent)
+        hand(queue, &mut batch, sent)
             .await
-            .map_err(|_| sink_gone())?;
-        if sent != len {
-            return Err(self.error(Op::Get, key, Kind::BodyInterrupted).into());
+            .map_err(|_| RangeFailure::Sink)?;
+        if *sent != len {
+            return Err(Kind::BodyInterrupted.into());
         }
         Ok(())
     }
@@ -219,11 +291,15 @@ impl S3Store {
         lengths: Option<&[u64]>,
     ) -> Result<Vec<u8>> {
         let name = self.name(key);
-        Ok(self
+        let read = self
             .retrying(Op::Get, key, || async {
-                let mut response = GetObject::new(&name, None)
+                let mut response = match GetObject::new(&name, None)
                     .request(self.s3(), &RequestOptions::new())
-                    .await?;
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err) => return self.clock_refusal(key, &err).map(Err),
+                };
                 self.check_marker(response.headers())?;
                 identity(&response)?;
                 // A whole read asked for no range: an answer that names one
@@ -244,9 +320,10 @@ impl S3Store {
                 if lengths.is_some_and(|allowed| !allowed.contains(&len)) {
                     return Err(Kind::Protocol("an answer with an unexpected length"));
                 }
-                collect(&mut response, len).await
+                collect(&mut response, len).await.map(Ok)
             })
-            .await?)
+            .await?;
+        Ok(read?)
     }
 
     /// Read the whole object under `key`, `len` bytes long, into `sink`:
@@ -419,9 +496,8 @@ impl S3Store {
         let mut sent = 0_u64;
         let mut resumed = false;
         let mut interrupted = false;
-        let mut tried = 0;
+        let mut tries = Tries::default();
         loop {
-            tried += 1;
             if sent > 0 {
                 let (ack, accepted) = oneshot::channel();
                 if queue.send(Batch::Flush(ack)).await.is_err() || accepted.await.is_err() {
@@ -429,12 +505,18 @@ impl S3Store {
                 }
             }
             match self.get_from(key, &name, len, &mut sent, queue, tag).await {
-                Ok(()) => return Ok(resumed),
+                Ok(()) => {
+                    self.observe(None);
+                    return Ok(resumed);
+                }
                 Err(Failure::Final(err)) => return Err(err),
                 Err(Failure::NotFound) => return Err(self.absent(key).await),
                 Err(Failure::Transient(kind)) => {
                     interrupted |= kind == Kind::BodyInterrupted;
-                    if !self.can_retry(Op::Get, kind, tried) || (sent > 0 && !resumable) {
+                    if !self
+                        .retry_after(Op::Get, kind, &mut tries, sent == 0 || resumable)
+                        .await
+                    {
                         let kind = if interrupted && !(self.restoring && kind == Kind::Unreachable)
                         {
                             Kind::BodyInterrupted
@@ -445,7 +527,6 @@ impl S3Store {
                     }
                     resumed |= sent > 0;
                     tracing::debug!(destination = %self.label(), %kind, sent, "reading on");
-                    tokio::time::sleep(self.pause(tried)).await;
                 }
             }
         }
@@ -479,7 +560,10 @@ impl S3Store {
         tag: &mut Option<String>,
     ) -> Result<(), Failure> {
         let from = *sent;
-        let final_error = |kind| Failure::Final(undecided(self.error(Op::Get, key, kind)));
+        let final_error = |kind| {
+            self.observe(Some(kind));
+            Failure::Final(undecided(self.error(Op::Get, key, kind)))
+        };
         let request = if from == 0 {
             GetObject::new(name, None)
         } else {
@@ -489,7 +573,17 @@ impl S3Store {
         };
         let mut response = match request.request(self.s3(), &RequestOptions::new()).await {
             Ok(response) => response,
-            Err(err) => return Err(Failure::of(self, key, Kind::of(&err))),
+            Err(err) => {
+                let kind = Kind::of(&err);
+                if kind.is_transient() || kind == Kind::NotFound {
+                    if kind == Kind::NotFound {
+                        self.observe(Some(kind));
+                    }
+                    return Err(Failure::of(self, key, kind));
+                }
+                self.observe(Some(kind));
+                return Err(Failure::Final(undecided(self.error_of(Op::Get, key, &err))));
+            }
         };
         self.check_marker(response.headers()).map_err(final_error)?;
         identity(&response).map_err(final_error)?;
@@ -559,7 +653,10 @@ impl S3Store {
         queue: &mpsc::Sender<Batch>,
         retry: bool,
     ) -> Result<(), Failure> {
-        let final_error = |kind| Failure::Final(undecided(self.error(Op::Get, key, kind)));
+        let final_error = |kind| {
+            self.observe(Some(kind));
+            Failure::Final(undecided(self.error(Op::Get, key, kind)))
+        };
         let mut batch = Vec::new();
         loop {
             match response.chunk().await {
@@ -574,16 +671,38 @@ impl S3Store {
                     }
                 }
                 Ok(None) => break,
-                Err(err) if retry => return Err(Failure::of(self, key, Kind::from(err))),
+                Err(err) if retry || (*sent == 0 && self.is_admitted()) => {
+                    return Err(Failure::of(self, key, Kind::from(err)));
+                }
                 Err(err) => return Err(final_error(Kind::from(err))),
             }
         }
         hand(queue, &mut batch, sent).await?;
         if len.is_some_and(|len| *sent != len) {
+            if !retry && *sent == 0 && self.is_admitted() {
+                return Err(Failure::Transient(Kind::BodyInterrupted));
+            }
             return Err(final_error(Kind::BodyInterrupted));
         }
         Ok(())
     }
+}
+
+pub(super) fn head_clock_skew(at: std::time::SystemTime, answer: &HeadAnswer) -> Option<i64> {
+    if answer.status != 403 {
+        return None;
+    }
+    clock_offset(at, answer.headers.get("date")?)
+}
+
+fn clock_offset(at: std::time::SystemTime, date: &str) -> Option<i64> {
+    let server = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(date)
+        .ok()?;
+    // Compare at the whole-second precision of the signed request and Date.
+    let seconds = jiff::Timestamp::try_from(at).ok()?.as_second() - server.as_second();
+    let magnitude = seconds.abs();
+    (magnitude > 15 * 60).then(|| ((magnitude + 30) / 60) * seconds.signum())
 }
 
 fn check_range(response: &Response, range: &Range<u64>) -> Result<(), Kind> {
@@ -674,6 +793,20 @@ enum Failure {
     NotFound,
     /// The read is over: this error.
     Final(anyhow::Error),
+}
+
+enum RangeFailure {
+    Request(Kind),
+    /// Answered, and not to be asked again.
+    Refused(S3Error),
+    Body(Kind),
+    Sink,
+}
+
+impl From<Kind> for RangeFailure {
+    fn from(kind: Kind) -> Self {
+        Self::Request(kind)
+    }
 }
 
 impl Failure {

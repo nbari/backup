@@ -433,6 +433,20 @@ must be sent again in full, and the service must accept the whole request.
 If the service takes more than a minute to answer after a very long PUT,
 backup sends it again; the create-only condition lets backup check whether
 the first PUT already stored the right bytes.
+
+After `run` or `verify --repair` admits an S3 destination, a lost connection
+can start extra attempts for up to three minutes. All requests to that
+destination share the same outage window; ordinary server answers end it
+(a request-timeout answer and the diagnostic HEAD do not). The last
+attempt can run past the deadline; the deadline does not cancel it. After the
+window expires, a request already past its ordinary tries stops retrying
+if the connection is still lost; new requests still get their ordinary tries.
+Pack writes go to destinations one after the other, so the others wait while
+one is retried. Admission, other
+commands, and errors other than connection loss keep their ordinary retries.
+Without `-q`, the command warns once per outage, when it grants the first
+retry beyond the ordinary tries.
+
 An unclear probe answer is an error. `new` and `edit` then write the marker,
 as at a disk. A destination that is in another of the
 backup, or has one in it (the same bucket of the same endpoint, whatever the
@@ -691,7 +705,8 @@ length, and that it was not judged). Reading the marker shows that the key
 can read there, not that it can run a backup. If that read fails for any
 reason (a wrong secret, an unknown or expired key, a clock too far off, a
 bucket that is not there), nothing is probed and the destination "could
-not be checked". Then it reads the bucket's default Object Lock retention,
+not be checked". When S3 reports clock skew, set the clock on the machine
+running backup. Then the check reads the bucket's default Object Lock retention,
 sends a delete to four distinct new names, one in each archival directory
 (`packs/`, `catalog-pieces/`, `catalog-manifests/`, `heads/`), and a PUT
 without the create-only condition to one new name under `.tmp/`. A denied

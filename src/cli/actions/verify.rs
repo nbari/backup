@@ -5,7 +5,7 @@ use crate::{
     },
     engine::verify::{
         Depth, Found, HeadState, MarkerRead, ProtectionReport, Sample, VerifyReport, protection,
-        verify_to,
+        verify_reporting,
     },
     storage::{retention::Retention, s3::protection::Protection},
 };
@@ -39,8 +39,13 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // that finds another command at work says so and changes nothing. A check
         // only reads and needs no lock.
         let lock = if repair {
-            let lock = lock_backup(globals, &name, wait).await?;
-            migrate_backup(globals, &name, wait, &lock).await?;
+            let configuration = |err| crate::db::space::configuration(err, &globals.home);
+            let lock = lock_backup(globals, &name, wait)
+                .await
+                .map_err(configuration)?;
+            migrate_backup(globals, &name, wait, &lock)
+                .await
+                .map_err(configuration)?;
             Some(lock)
         } else {
             None
@@ -50,7 +55,10 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // and uses the naming key to confirm they still match. Resolving the
         // key may prompt for the mnemonic. A check needs no secret.
         let keys = if let Some(lock) = &lock {
-            Some(resolve_keys(&globals.home, &name, lock)?)
+            Some(
+                resolve_keys(&globals.home, &name, lock)
+                    .map_err(|err| crate::db::space::configuration(err, &globals.home))?,
+            )
         } else {
             None
         };
@@ -58,8 +66,16 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // Comparing the bytes of a copy with the catalog needs no secret either:
         // the hash on record is of the stored bytes.
         let depth = if deep { Depth::Bytes } else { Depth::Size };
-        let report =
-            verify_to(&globals.home, &name, lock, keys, depth, temp_dir.as_deref()).await?;
+        let report = verify_reporting(
+            &globals.home,
+            &name,
+            lock,
+            keys,
+            depth,
+            temp_dir.as_deref(),
+            super::outage_warning(globals.quiet),
+        )
+        .await?;
 
         if !globals.quiet {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {

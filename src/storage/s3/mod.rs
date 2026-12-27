@@ -37,6 +37,8 @@ mod tests_answers;
 #[cfg(test)]
 mod tests_lock;
 #[cfg(test)]
+mod tests_outage;
+#[cfg(test)]
 mod tests_retention;
 
 use self::{
@@ -56,6 +58,9 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
+use tokio::time::Instant;
+
+pub(crate) type OutageWarning = fn(&str);
 
 /// Whether `etag` is an `ETag` that says something: a tag in quotes, weak or
 /// not, with something in the quotes. A tag of quotes alone, or of blanks,
@@ -87,7 +92,7 @@ const PARTS_IN_FLIGHT: usize = 8;
 /// this module's tests.
 #[derive(Clone, Copy, Debug)]
 struct Policy {
-    /// How many times a request is sent at most.
+    /// How many times a request is sent under the ordinary rules.
     tries: u32,
     /// The pause before the first retry, doubled for each one after it.
     pause: Duration,
@@ -119,6 +124,33 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    const OUTAGE_BOUND: Duration = Duration::from_mins(3);
+    const OUTAGE_PAUSE_CAP: Duration = Duration::from_secs(15);
+}
+
+struct Patience {
+    since: Option<Instant>,
+    episode: u64,
+    warn: Option<OutageWarning>,
+    warned: bool,
+}
+
+#[derive(Default)]
+struct Tries {
+    spent: u32,
+    losses: u32,
+    extended: Option<u64>,
+}
+
+impl Tries {
+    fn spend(&mut self) -> u32 {
+        self.spent += std::mem::take(&mut self.losses) + 1;
+        self.extended = None;
+        self.spent
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 enum Multipart {
     #[default]
@@ -135,6 +167,9 @@ struct Inner {
     label: String,
     policy: Policy,
     multipart: Mutex<Multipart>,
+    patience: Mutex<Option<Patience>>,
+    #[cfg(test)]
+    retry_time: Option<Arc<mock::RetryTime>>,
     /// The parts that may be on their way at once, from every upload of the
     /// store.
     parts: Arc<tokio::sync::Semaphore>,
@@ -366,6 +401,9 @@ impl S3Store {
                 label: target.to_string(),
                 policy,
                 multipart: Mutex::default(),
+                patience: Mutex::default(),
+                #[cfg(test)]
+                retry_time: mock::RETRY_TIME.try_with(Arc::clone).ok(),
                 parts: Arc::new(tokio::sync::Semaphore::new(PARTS_IN_FLIGHT)),
             }),
             guard: None,
@@ -393,10 +431,124 @@ impl S3Store {
         self
     }
 
-    fn can_retry(&self, op: Op, kind: Kind, tried: u32) -> bool {
-        kind.is_transient()
-            && tried < self.inner.policy.tries
-            && !(self.restoring && op == Op::Get && kind == Kind::Unreachable)
+    pub(crate) fn admitted_for_writes(&self, warn: Option<OutageWarning>) {
+        self.inner
+            .patience
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(Patience {
+                since: None,
+                episode: 0,
+                warn,
+                warned: false,
+            });
+    }
+
+    fn is_admitted(&self) -> bool {
+        self.inner
+            .patience
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn observe(&self, kind: Option<Kind>) -> Option<(Instant, u64)> {
+        let mut state = self
+            .inner
+            .patience
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = state.as_mut()?;
+        match kind {
+            Some(kind) if kind.connection_lost() => {
+                let since = *state.since.get_or_insert_with(|| retry_now(&self.inner));
+                Some((since, state.episode))
+            }
+            Some(Kind::Timeout | Kind::Local) => None,
+            _ => {
+                if state.since.take().is_some() {
+                    state.episode = state.episode.wrapping_add(1);
+                }
+                state.warned = false;
+                None
+            }
+        }
+    }
+
+    async fn retry_after(&self, op: Op, kind: Kind, tries: &mut Tries, eligible: bool) -> bool {
+        let since = self.observe(Some(kind));
+        if !eligible || (self.restoring && op == Op::Get && kind == Kind::Unreachable) {
+            return false;
+        }
+        let Some((since, episode)) = since else {
+            return self.retry_ordinary(tries).await;
+        };
+        let deadline = since + Policy::OUTAGE_BOUND;
+        let now = retry_now(&self.inner);
+        // Another request answered between sends. Charge the loss in the
+        // new episode to the ordinary budget before extending again.
+        if tries.extended.is_some_and(|old| old != episode) {
+            return self.retry_ordinary(tries).await;
+        }
+        if tries.extended.is_none() {
+            if now >= deadline {
+                return self.retry_ordinary(tries).await;
+            }
+            tries.losses += 1;
+            let used = tries.spent + tries.losses;
+            if used < self.inner.policy.tries {
+                sleep_retry_until(&self.inner, (now + self.pause(used, None)).min(deadline)).await;
+                return true;
+            }
+        }
+        if now >= deadline {
+            return false;
+        }
+        let pause = self
+            .pause(self.inner.policy.tries, Some(Policy::OUTAGE_PAUSE_CAP))
+            .max(Duration::from_millis(1));
+        let next = now + pause;
+        sleep_retry_until(&self.inner, next.min(deadline)).await;
+        let warn = {
+            let mut state = self
+                .inner
+                .patience
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(state) = state.as_mut() else {
+                return false;
+            };
+            if state.episode != episode {
+                // The connection just came back: give an ordinary allowance
+                // instead of an extended retry against the old clock. This
+                // can happen once per episode change and spends ordinary budget.
+                tries.losses = 0;
+                return tries.spend() < self.inner.policy.tries;
+            }
+            if retry_now(&self.inner) >= deadline {
+                return false;
+            }
+            let warn = (!state.warned).then_some(state.warn).flatten();
+            state.warned = true;
+            warn
+        };
+        // Once extended, this streak does not take ordinary tries away
+        // from failures that occur after the outage.
+        tries.losses = 0;
+        tries.extended = Some(episode);
+        if let Some(warn) = warn {
+            warn(self.label());
+        }
+        true
+    }
+
+    async fn retry_ordinary(&self, tries: &mut Tries) -> bool {
+        let used = tries.spend();
+        if used >= self.inner.policy.tries {
+            return false;
+        }
+        sleep_retry_until(&self.inner, retry_now(&self.inner) + self.pause(used, None)).await;
+        true
     }
 
     /// What the destination is called in a message.
@@ -430,6 +582,23 @@ impl S3Store {
                 }
                 other => other,
             },
+            clock_skew: None,
+            clock_refused: false,
+        }
+    }
+
+    /// The error of a request that failed with `err`. A clock that the server
+    /// names in its refusal changes the advice, never the kind.
+    fn error_of(
+        &self,
+        op: Op,
+        object: &dyn std::fmt::Display,
+        err: &s3m_core::s3::Error,
+    ) -> S3Error {
+        let kind = Kind::of(err);
+        S3Error {
+            clock_refused: kind.refuses_keys() && err.code() == Some("RequestTimeTooSkewed"),
+            ..self.error(op, object, kind)
         }
     }
 
@@ -445,17 +614,20 @@ impl S3Store {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Kind>>,
     {
-        let mut tried = 0;
+        let mut tries = Tries::default();
         loop {
-            tried += 1;
             match send().await {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => {
+                    self.observe(None);
+                    return Ok(answer);
+                }
                 Err(kind) => {
-                    if !self.can_retry(op, kind, tried) {
+                    if !self
+                        .retry_after(op, kind, &mut tries, kind.is_transient())
+                        .await
+                    {
                         return Err(self.error(op, object, kind));
                     }
-                    tracing::debug!(destination = %self.inner.label, %op, %kind, tried, "retrying");
-                    tokio::time::sleep(self.pause(tried)).await;
                 }
             }
         }
@@ -463,12 +635,31 @@ impl S3Store {
 
     /// The pause before try `tried + 1`: the policy's pause doubled for each
     /// try after the first, between half of it and all of it.
-    fn pause(&self, tried: u32) -> Duration {
+    fn pause(&self, tried: u32, cap: Option<Duration>) -> Duration {
         let full = self
             .inner
             .policy
             .pause
             .saturating_mul(1 << tried.saturating_sub(1).min(16));
-        full.mul_f64(0.5 + rand::random::<f64>() / 2.0)
+        cap.map_or(full, |cap| full.min(cap))
+            .mul_f64(0.5 + rand::random::<f64>() / 2.0)
     }
+}
+
+fn retry_now(#[cfg(test)] inner: &Inner, #[cfg(not(test))] _: &Inner) -> Instant {
+    #[cfg(test)]
+    if let Some(time) = &inner.retry_time {
+        return time.now();
+    }
+    Instant::now()
+}
+
+async fn sleep_retry_until(#[cfg(test)] inner: &Inner, #[cfg(not(test))] _: &Inner, next: Instant) {
+    #[cfg(test)]
+    if let Some(time) = &inner.retry_time {
+        time.advance_to(next);
+        tokio::task::yield_now().await;
+        return;
+    }
+    tokio::time::sleep_until(next).await;
 }

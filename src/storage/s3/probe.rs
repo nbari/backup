@@ -180,9 +180,8 @@ impl S3Store {
         blob: &Spooled,
         uncertain: &mut bool,
     ) -> Result<()> {
-        let mut tried = 0;
+        let mut tries = super::Tries::default();
         loop {
-            tried += 1;
             let previous_uncertain = *uncertain;
             let kind = match self.put_if_none(name, blob, uncertain).await {
                 Ok(Put::Unversioned) => return Ok(()),
@@ -199,12 +198,17 @@ impl S3Store {
                 // the bytes before deleting the canary.
                 return Ok(());
             }
-            let retry = self.can_retry(Op::Create, kind, tried)
-                || (kind == Kind::Conflict && tried < self.inner.policy.tries);
+            let retry = self
+                .retry_after(
+                    Op::Create,
+                    kind,
+                    &mut tries,
+                    kind.is_transient() || kind == Kind::Conflict,
+                )
+                .await;
             if !retry {
                 return Err(self.error(Op::Create, key, kind).into());
             }
-            tokio::time::sleep(self.pause(tried)).await;
         }
     }
 

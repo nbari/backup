@@ -221,6 +221,13 @@ impl Kind {
                 | Self::Server(500 | 502..=504)
         )
     }
+
+    pub(super) const fn connection_lost(self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable | Self::Transport | Self::BodyInterrupted
+        )
+    }
 }
 
 impl From<ClientError> for Kind {
@@ -254,6 +261,9 @@ impl fmt::Display for Kind {
                 "S3 refused deletion with the destination key; retry with --s3-admin-config FILE",
             ),
             Self::Unsupported => f.write_str("the S3 provider does not support this operation"),
+            Self::NotAccepted(_, Some("RequestTimeTooSkewed"))
+            | Self::AdminNotAccepted(_, Some("RequestTimeTooSkewed"))
+            | Self::Status(_, Some("RequestTimeTooSkewed")) => clock_advice(f, None),
             Self::NotAccepted(status, code) | Self::AdminNotAccepted(status, code) => {
                 write!(f, "the keys were not accepted ({status}")?;
                 if let Some(code) = code {
@@ -287,6 +297,15 @@ impl fmt::Display for Kind {
     }
 }
 
+fn clock_advice(f: &mut fmt::Formatter<'_>, minutes: Option<i64>) -> fmt::Result {
+    f.write_str("the server refused the request because this machine's clock is off")?;
+    if let Some(minutes) = minutes {
+        let direction = if minutes > 0 { "ahead" } else { "behind" };
+        write!(f, " (about {} minutes {direction})", minutes.unsigned_abs())?;
+    }
+    f.write_str("; set this machine's clock")
+}
+
 /// A failure at an S3 destination.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct S3Error {
@@ -298,15 +317,23 @@ pub struct S3Error {
     pub object: String,
     /// What went wrong.
     pub kind: Kind,
+    /// Signed minutes from a HEAD's Date, used only for advice.
+    pub(crate) clock_skew: Option<i64>,
+    /// The body explicitly named a clock refusal.
+    pub(crate) clock_refused: bool,
 }
 
 impl fmt::Display for S3Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "could not {} {} at {}: {}",
-            self.op, self.object, self.destination, self.kind
-        )
+            "could not {} {} at {}: ",
+            self.op, self.object, self.destination
+        )?;
+        if self.clock_refused || self.clock_skew.is_some() {
+            return clock_advice(f, self.clock_skew);
+        }
+        self.kind.fmt(f)
     }
 }
 
@@ -339,6 +366,13 @@ mod tests {
             (503, "SlowDown", Kind::Throttled),
             (429, "Other", Kind::Throttled),
             (400, "RequestTimeout", Kind::Timeout),
+            (403, "RequestTimeout", Kind::AccessDenied),
+            (403, "RequestTimeTooSkewed", Kind::AccessDenied),
+            (
+                400,
+                "RequestTimeTooSkewed",
+                Kind::Status(400, Some("RequestTimeTooSkewed")),
+            ),
             (500, "InternalError", Kind::Server(500)),
             (301, "PermanentRedirect", Kind::Redirect(301)),
             (307, "SlowDown", Kind::Redirect(307)),
@@ -454,6 +488,8 @@ mod tests {
             destination: "s3://host/bucket".to_string(),
             object: "the destination marker".to_string(),
             kind: Kind::of(&api(403, secret, secret)),
+            clock_skew: None,
+            clock_refused: false,
         };
         for shown in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
             assert!(!shown.contains("SECRET"), "{shown}");

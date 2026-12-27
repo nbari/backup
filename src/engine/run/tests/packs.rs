@@ -1721,6 +1721,33 @@ async fn a_conflict_found_at_reconcile_leaves_other_writes_holding_and_publicati
 }
 
 #[tokio::test]
+async fn a_full_spool_reports_its_directory_and_leaves_no_version() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    fs::write(backup.source()?.join("file"), b"bytes to seal into a pack")?;
+    let temporary = backup.root.path().join("scratch");
+    fs::create_dir(&temporary)?;
+    let mut request = backup.request(None)?;
+    request.temp_dir = Some(temporary.clone());
+    let hooks = Hooks {
+        scratch: Some(Scratch::full_writes(&temporary)),
+        ..Hooks::default()
+    };
+    let Err(err) = HOOKS.scope(hooks, run(request)).await else {
+        anyhow::bail!("a full spool did not stop the run");
+    };
+    let shown = format!("{err:#}");
+    let directory = escaped_path(&temporary);
+    assert!(
+        shown.contains(&format!("temporary directory {directory}")),
+        "{shown}"
+    );
+    assert!(shown.contains("not a destination"), "{shown}");
+    assert!(shown.contains("No new version was recorded"), "{shown}");
+    assert_eq!(backup.catalog()?.latest_version()?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_catalog_error_during_sealing_fails_a_run_that_has_lost_chunks() -> Result<()> {
     let backup = PackBackup::new(1)?;
     let mut bytes = backup.uncut_prefix()?;

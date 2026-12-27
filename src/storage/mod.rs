@@ -1252,6 +1252,12 @@ pub enum Store {
 }
 
 impl Store {
+    pub(crate) fn admitted_for_writes(&self, warn: Option<s3::OutageWarning>) {
+        if let Self::S3(store) = self {
+            store.admitted_for_writes(warn);
+        }
+    }
+
     /// The store of the backup of `namespace` at the destination `target` of
     /// kind `kind`, or `None` when it is detached (at no place). An S3 target
     /// is reached through the host of s3m's config ([`s3::open::config_file`]).

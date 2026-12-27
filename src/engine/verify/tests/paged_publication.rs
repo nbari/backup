@@ -680,6 +680,46 @@ async fn paged_publication_checks_changed_and_compacted_pages_before_recording_h
     flip_page(true).await
 }
 
+#[tokio::test]
+async fn a_full_publication_plan_reports_the_temporary_directory_after_recording_the_version()
+-> Result<()> {
+    let fx = setup(1).await?;
+    let temp = tempfile::tempdir()?;
+    let temp = temp.path().canonicalize()?;
+    let before = fx.catalog()?.latest_version()?.context("initial version")?;
+    let run = with_hook(
+        |event| {
+            if matches!(event, Event::Hashed(_)) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    None,
+                )
+                .into());
+            }
+            Ok(())
+        },
+        run_again_in(&fx, Some(temp.clone())),
+    )
+    .await?;
+    let [outcome] = run.destinations.as_slice() else {
+        anyhow::bail!("expected one destination");
+    };
+    let crate::engine::run::DestinationOutcome::Failed(reason) = &outcome.outcome else {
+        anyhow::bail!("expected a publication failure");
+    };
+    let temp = crate::utils::format::escaped_path(&temp);
+    assert!(
+        reason.contains(&format!("temporary directory {temp}")),
+        "{reason}"
+    );
+    assert!(!reason.contains("configuration directory"), "{reason}");
+    assert!(reason.contains("SQLITE_TMPDIR or TMPDIR"), "{reason}");
+    assert!(reason.contains("not at a destination"), "{reason}");
+    assert!(!reason.contains("No new version was recorded"), "{reason}");
+    assert_eq!(fx.catalog()?.latest_version()?, Some(before + 1));
+    Ok(())
+}
+
 async fn flip_page(compacting: bool) -> Result<()> {
     let fx = setup(1).await?;
     if compacting {

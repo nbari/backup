@@ -219,3 +219,19 @@ pub enum Action {
         protection: bool,
     },
 }
+
+fn outage_warning(quiet: bool) -> Option<crate::storage::s3::OutageWarning> {
+    (!quiet).then_some(|label| {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Warning: {label}: connection lost; the command keeps trying for up to 3 minutes"
+        );
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn quiet_commands_do_not_install_an_outage_warning() {
+    assert!(outage_warning(true).is_none());
+    assert!(outage_warning(false).is_some());
+}

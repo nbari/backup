@@ -325,8 +325,13 @@ async fn snapshot(publisher: &Publisher<'_>) -> Result<(Snapshot, File)> {
         .call(move |catalog| {
             let (directory, _) = scratch(&base)?;
             let mut stage = Snapshot(directory);
-            stage.0.create_database_file(STAGED_SNAPSHOT)?;
-            catalog.paged_snapshot_into(&stage.path())?;
+            stage
+                .0
+                .create_database_file(STAGED_SNAPSHOT)
+                .map_err(|err| crate::db::space::temporary(err, &base))?;
+            catalog
+                .paged_snapshot_into(&stage.path())
+                .map_err(|err| crate::db::space::temporary(err, &base))?;
             let file = stage.0.database_file()?;
             Ok((stage, file))
         })
@@ -376,7 +381,9 @@ async fn draft(
     publisher
         .recorder
         .call(move |_| {
-            Ok(Draft::plan(snapshot, &inputs, &candidates).map(|draft| (draft, directory)))
+            Ok(Draft::plan(snapshot, &inputs, &candidates)
+                .map_err(|err| crate::db::space::publication_plan(err, inputs.scratch.directory()))
+                .map(|draft| (draft, directory)))
         })
         .await
 }
@@ -418,7 +425,10 @@ impl Draft {
                 by_plan,
             ) {
                 Ok(attempt) => attempts.push(attempt),
-                Err(err) => troubles.push((candidate.target.id, format!("{err:#}"))),
+                Err(err) => {
+                    let err = crate::db::space::publication_plan(err, inputs.scratch.directory());
+                    troubles.push((candidate.target.id, format!("{err:#}")));
+                }
             }
         }
         Ok(Self {
@@ -504,20 +514,27 @@ impl Draft {
         directory: &PublicationDir,
         before_attempt: impl Fn(i64) -> Result<()>,
     ) -> Result<super::Troubles> {
+        let temporary = |err| crate::db::space::temporary(err, self.stage.path());
         let mut shared = Work::new(
             self.stage.path(),
             "CREATE TABLE Installed (hash BLOB PRIMARY KEY) WITHOUT ROWID;",
-        )?;
-        let shared = shared.db.transaction()?;
+        )
+        .map_err(temporary)?;
+        let shared = shared
+            .db
+            .transaction()
+            .map_err(|err| temporary(err.into()))?;
         let mut troubles = Vec::new();
         for attempt in &self.attempts {
             let dest = attempt.pending.publication.dest_id;
             before_attempt(dest)?;
             if let Err(err) = self.keep_attempt(directory, attempt, &shared) {
+                let config = directory.path.parent().unwrap_or(&directory.path);
+                let err = crate::db::space::configuration(err, config);
                 troubles.push((dest, format!("{err:#}")));
             }
         }
-        shared.commit()?;
+        shared.commit().map_err(|err| temporary(err.into()))?;
         Ok(troubles)
     }
 
@@ -532,6 +549,7 @@ impl Draft {
             attempt.pending.publication.dest_id,
         );
         let stage = self.stage.path();
+        let temporary = |err: rusqlite::Error| crate::db::space::temporary(err.into(), stage);
         for piece in attempt.pieces.pieces() {
             let piece = piece?;
             let common = directory.path.join(state::shared_piece_name(
@@ -539,13 +557,15 @@ impl Draft {
                 &hex::encode(piece.sealed.hash),
             ));
             let installed: bool = shared
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM Installed WHERE hash = ?1)")?
-                .query_row([piece.sealed.hash], |row| row.get(0))?;
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM Installed WHERE hash = ?1)")
+                .and_then(|mut stmt| stmt.query_row([piece.sealed.hash], |row| row.get(0)))
+                .map_err(temporary)?;
             if !installed {
                 move_kept(&staged_piece(stage, piece), &common)?;
                 shared
-                    .prepare_cached("INSERT INTO Installed VALUES (?1)")?
-                    .execute([piece.sealed.hash])?;
+                    .prepare_cached("INSERT INTO Installed VALUES (?1)")
+                    .and_then(|mut stmt| stmt.execute([piece.sealed.hash]))
+                    .map_err(temporary)?;
             }
             let own = piece_path(directory, generation, dest, piece);
             keep_link(&common, &own, |from, to| fs::hard_link(from, to))
@@ -570,6 +590,11 @@ fn staged_piece(stage: &Path, piece: Piece) -> PathBuf {
 }
 
 fn move_kept(from: &Path, to: &Path) -> Result<()> {
+    File::options()
+        .write(true)
+        .open(from)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| crate::db::space::temporary(err.into(), from.parent().unwrap_or(from)))?;
     install(from, to, |from, to| fs::rename(from, to))
         .with_context(|| format!("cannot keep {}", escaped_path(to)))
 }
@@ -579,7 +604,6 @@ fn install(
     to: &Path,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    File::options().write(true).open(from)?.sync_all()?;
     // The private publication directory is changed under the backup lock.
     match fs::symlink_metadata(to) {
         Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),

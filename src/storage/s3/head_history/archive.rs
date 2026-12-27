@@ -108,11 +108,17 @@ impl S3Store {
             }
         }
         let listed = self.exact_entry(key, &name).await?;
+        let at = (self.clock)();
         let current = HeadObject::new(&name, None)
             .without_checksum()
             .answer(self.s3())
             .await
-            .map_err(|e| self.error(Op::Head, key, Kind::of(&e)))?;
+            .map_err(|e| self.error_of(Op::Head, key, &e))?;
+        if let Some(skew) = crate::storage::s3::read::head_clock_skew(at, &current) {
+            let mut err = self.error(Op::Head, key, Kind::AccessDenied);
+            err.clock_skew = Some(skew);
+            bail!(err);
+        }
         ensure!(
             !current.headers.contains_key("x-amz-delete-marker")
                 && current.headers.get("x-amz-version-id") == found.as_ref().map(|v| &v.id),
@@ -163,7 +169,7 @@ impl S3Store {
         let mut response = GetObject::new(&self.name(key), Some(version.id.clone()))
             .request(self.s3(), &RequestOptions::new())
             .await
-            .map_err(|e| error(Kind::of(&e)))?;
+            .map_err(|e| self.error_of(Op::Get, key, &e))?;
         let headers = response.headers();
         ensure!(
             response.status() == StatusCode::OK
@@ -224,7 +230,7 @@ impl S3Store {
         let action = DeleteObject::new(&name).version_id(Some(id.to_owned()));
         let (url, headers) = action
             .sign(self.s3(), &tools::sha256_digest(""), None, None)
-            .map_err(|e| self.error(Op::Delete, key, Kind::of(&e)))?;
+            .map_err(|e| self.error_of(Op::Delete, key, &e))?;
         let send = request::request(
             self.s3().client(),
             url,

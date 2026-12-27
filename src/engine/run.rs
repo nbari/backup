@@ -392,7 +392,7 @@ type Scanned = ScanFile;
 /// cannot be scanned or the metadata database cannot be updated.
 pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
     let mut probes = Vec::new();
-    let mut result = run_with_probes(request, &mut probes).await?;
+    let mut result = run_with_probes(request, &mut probes, None).await?;
     result.warnings.extend(probes);
     Ok(result)
 }
@@ -401,10 +401,33 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
 pub(crate) async fn run_with_probes(
     mut request: RunBackupRequest,
     probes: &mut Vec<String>,
+    outage_warning: Option<crate::storage::s3::OutageWarning>,
 ) -> Result<RunBackupResult> {
     // Absolute from here on, as the lock is: the run works on the backup the lock
     // was taken for, wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
+    let config = request.config_dir.clone();
+    run_inner(
+        request,
+        RunWarnings {
+            probes,
+            outage_warning,
+        },
+    )
+    .await
+    .map_err(|err| crate::db::space::configuration(err, &config))
+}
+
+struct RunWarnings<'a> {
+    probes: &'a mut Vec<String>,
+    outage_warning: Option<crate::storage::s3::OutageWarning>,
+}
+
+async fn run_inner(
+    request: RunBackupRequest,
+    warnings: RunWarnings<'_>,
+) -> Result<RunBackupResult> {
+    use crate::db::space;
     request
         .lock
         .ensure_covers(&request.config_dir, &request.name)?;
@@ -420,7 +443,7 @@ pub(crate) async fn run_with_probes(
         "No backup named \"{}\" found. Create a new backup first.",
         request.name
     );
-    let preview = request.lock.read_catalog()?;
+    let preview = request.lock.read_catalog().map_err(space::unrecorded)?;
     let (accepted, nothing_to_let_go) = let_go(&preview, &request.accept_unmounted)?;
     let directories = preview.configured_directories()?;
     let files = preview.configured_files()?;
@@ -436,15 +459,15 @@ pub(crate) async fn run_with_probes(
         preview
     } else {
         drop(preview);
-        SqliteCatalog::open(&db_file)?
+        SqliteCatalog::open(&db_file).map_err(space::unrecorded)?
     };
     let lock: LockShare = Arc::new(request.lock);
     // A walk holds a descriptor for each level of the directory it is in.
     crate::engine::walk::raise_descriptor_limit();
 
-    let temp = request.temp_dir.as_deref().unwrap_or(&request.config_dir);
-    let temp = std::path::absolute(temp)?;
-    let scratch = scratch_of(&temp, request.dry_run)?;
+    let temp = std::path::absolute(request.temp_dir.as_deref().unwrap_or(&request.config_dir))?;
+    let scratch = scratch_of(&temp, request.dry_run)
+        .map_err(|err| space::unrecorded(space::temporary(err, &temp)))?;
     // The key caches are left out of the sources. One that cannot be looked
     // at is told before anything is changed too.
     let mut key_caches = KeyCaches::of(&request.config_dir).await?;
@@ -487,7 +510,7 @@ pub(crate) async fn run_with_probes(
         request.dry_run,
         &nothing_to_let_go,
         request.allow_absent,
-        probes,
+        warnings,
     )
     .await?;
     let scanned_file_count = scan.file_count;
@@ -521,8 +544,13 @@ async fn scan_and_store(
     dry_run: bool,
     nothing_to_let_go: &[PathBuf],
     allow_absent: bool,
-    probes: &mut Vec<String>,
+    warnings: RunWarnings<'_>,
 ) -> Result<(ScanResults, usize, Recorded)> {
+    use crate::db::space::unrecorded;
+    let RunWarnings {
+        probes,
+        outage_warning,
+    } = warnings;
     let check = ctx.check_mounts;
     if dry_run {
         start_log(
@@ -559,16 +587,27 @@ async fn scan_and_store(
     // local setup error below (the log or the scan database cannot be
     // opened) stops the run: both are work the next run would do, and
     // doing it again changes nothing.
-    let ready = ready_targets(catalog, lock, publisher, allow_absent, probes).await?;
-    start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go).await?;
-    let files = ScanWork::open(temp, lock.clone())?;
+    let ready = ready_targets(
+        catalog,
+        lock,
+        publisher,
+        allow_absent,
+        probes,
+        outage_warning,
+    )
+    .await
+    .map_err(unrecorded)?;
+    start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go)
+        .await
+        .map_err(unrecorded)?;
+    let files = ScanWork::open(temp, lock.clone()).map_err(unrecorded)?;
     ctx.live_scratch = files.directory_identity;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
-    let writers = packs.start_scan(stop)?;
+    let writers = packs.start_scan(stop).map_err(unrecorded)?;
     ctx.packing = Some(writers.files());
     let scanned = scan(ctx, Some(&files)).await;
-    writers.finish().await?;
-    let (mut scan, reported) = scanned?;
+    writers.finish().await.map_err(unrecorded)?;
+    let (mut scan, reported) = scanned.map_err(unrecorded)?;
     probes.extend(scan.unmounted.warnings());
     if let Some(check) = check {
         check.refuse(std::mem::take(&mut scan.unmounted.whole))?;
@@ -659,7 +698,12 @@ async fn start_log(log: &Path, catalog: &Path, nothing_to_let_go: &[PathBuf]) ->
 /// repair adds to it.
 pub(super) async fn keep_log_private(log: &Path, catalog: &Path) -> Result<()> {
     let (log, catalog) = (log.to_path_buf(), catalog.to_path_buf());
-    tokio::task::spawn_blocking(move || private_log(&log, &catalog).map(drop)).await?
+    tokio::task::spawn_blocking(move || {
+        private_log(&log, &catalog)
+            .map(drop)
+            .map_err(|err| crate::db::space::configuration(err, log.parent().unwrap_or(&log)))
+    })
+    .await?
 }
 
 /// Open the skipped-files log `log` without following a link and without
@@ -696,10 +740,10 @@ fn private_log(log: &Path, catalog: &Path) -> Result<rustix::fd::OwnedFd> {
         Errno::LOOP | Errno::MLINK => refused("is a link"),
         // A directory, or a pipe with nobody to read it.
         Errno::ISDIR | Errno::NXIO => refused("is not a regular file"),
-        err => anyhow!(
-            "cannot open the skipped-files log {}: {err}",
+        err => anyhow::Error::new(err).context(format!(
+            "cannot open the skipped-files log {}",
             escaped_path(log)
-        ),
+        )),
     })?;
     let seen = fstat(&file)?;
     if FileType::from_raw_mode(seen.st_mode) != FileType::RegularFile {
@@ -939,6 +983,10 @@ tokio::task_local! {
 
 impl ScanWork {
     fn open(base: &Path, lock: LockShare) -> Result<Arc<Self>> {
+        Self::open_in(base, lock).map_err(|err| crate::db::space::temporary(err, base))
+    }
+
+    fn open_in(base: &Path, lock: LockShare) -> Result<Arc<Self>> {
         const NAME: &str = "scan.sqlite";
         let shorter = || {
             format!(
@@ -956,7 +1004,7 @@ impl ScanWork {
         let directory = work.held.as_mut().context("scan scratch is missing")?;
         directory.create_database_file(NAME).with_context(shorter)?;
         let mut last_name_gone = false;
-        let files = ScanFiles::open(&path, || {
+        let files = ScanFiles::open(&path, base, || {
             last_name_gone = directory.unlink_database_file(NAME)?;
             #[cfg(test)]
             if let Ok(entry) = HIDDEN_SCAN_ENTRY.try_with(|entry| *entry) {
@@ -1045,7 +1093,8 @@ async fn store_and_record(
     catalog: &SqliteCatalog,
     lock: &LockShare,
 ) -> Result<Recorded> {
-    let upload = packs.store(&ctx).await?;
+    use crate::db::space::unrecorded;
+    let upload = packs.store(&ctx).await.map_err(unrecorded)?;
     let PreparedTargets {
         destinations,
         targets,
@@ -1084,7 +1133,8 @@ async fn store_and_record(
             admitted: holding.clone(),
         },
     )
-    .await?;
+    .await
+    .map_err(unrecorded)?;
 
     // The version is on record: the catalog that has it is published at the
     // destinations, and seals there what they hold of it.
@@ -1138,6 +1188,7 @@ async fn ready_targets(
     publisher: &Publisher<'_>,
     allow_absent: bool,
     probes: &mut Vec<String>,
+    outage_warning: Option<crate::storage::s3::OutageWarning>,
 ) -> Result<PreparedTargets> {
     let destinations = catalog.destinations()?;
     let failures = Failures::default();
@@ -1161,6 +1212,12 @@ async fn ready_targets(
     let admitted = active_target_ids(&targets, &failures);
     if admitted.is_empty() && newer {
         return Err(stopped(&targets, &unopened, &destinations, &failures));
+    }
+    for target in targets
+        .iter()
+        .filter(|target| admitted.contains(&target.id))
+    {
+        target.store.admitted_for_writes(outage_warning);
     }
     reconcile_targets(
         publisher.recorder,
@@ -2834,10 +2891,15 @@ async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
 
     // One entry per line, even for a path with a line break in its name.
     let message = message.replace('\n', "\\n").replace('\r', "\\r");
-    file.write_all(format!("{message}\n").as_bytes()).await?;
+    let local = |err: std::io::Error| {
+        crate::db::space::configuration(err.into(), log_file.parent().unwrap_or(Path::new(".")))
+    };
+    file.write_all(format!("{message}\n").as_bytes())
+        .await
+        .map_err(local)?;
     // tokio hands the write to a blocking thread: without the flush the entry may
     // land after this returns, and after a later entry.
-    file.flush().await?;
+    file.flush().await.map_err(local)?;
 
     Ok(())
 }

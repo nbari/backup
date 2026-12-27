@@ -75,6 +75,70 @@ pub(super) fn kind(err: &anyhow::Error) -> Option<Kind> {
 }
 
 #[tokio::test]
+async fn clock_refusals_give_advice_without_changing_the_kind() -> Result<()> {
+    use std::{sync::Arc, time::UNIX_EPOCH};
+    let (mock, store) = store().await?;
+    // 2027-01-01 at midnight UTC.
+    let store = store.with_clock(Arc::new(|| UNIX_EPOCH + Duration::from_hours(499_656)));
+    for (date, advice) in [
+        (
+            Some("Thu, 31 Dec 2026 23:44:59 GMT"),
+            Some("15 minutes ahead"),
+        ),
+        (Some("Thu, 31 Dec 2026 23:45:00 GMT"), None),
+        (Some("Fri, 01 Jan 2027 00:15:00 GMT"), None),
+        (
+            Some("Fri, 01 Jan 2027 00:15:01 GMT"),
+            Some("15 minutes behind"),
+        ),
+        (Some("not a date"), None),
+        (None, None),
+    ] {
+        for method in ["HEAD", "GET"] {
+            mock.hook(move |request, _| {
+                (request.method == method).then(|| {
+                    let reply = if method == "HEAD" {
+                        Reply::new(403)
+                    } else {
+                        Reply::error(403, "RequestTimeTooSkewed")
+                    };
+                    date.map_or_else(|| reply.clone(), |date| reply.clone().header("Date", date))
+                        .into()
+                })
+            });
+            let result = if method == "HEAD" {
+                store.head(&ObjectKey::Marker).await.map(|_| ())
+            } else {
+                store.get(&ObjectKey::Marker, None).await.map(|_| ())
+            };
+            let err = result
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected 403"))?;
+            assert_eq!(kind(&err), Some(Kind::AccessDenied));
+            let shown = format!("{err:#}");
+            if let Some(advice) = advice.filter(|_| method == "HEAD") {
+                assert!(shown.contains(advice), "{date:?}: {shown}");
+            }
+            let skew = method == "GET" || advice.is_some();
+            assert_eq!(
+                shown.contains("set this machine's clock"),
+                skew,
+                "{date:?}: {shown}"
+            );
+            assert_eq!(shown.contains("check the keys"), !skew, "{date:?}: {shown}");
+        }
+    }
+    mock.hook(|_, _| Some(Reply::error(403, "AccessDenied").into()));
+    let err = store
+        .get(&ObjectKey::Marker, None)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected 403"))?;
+    assert!(format!("{err:#}").contains("check the keys"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_disconnect_after_the_request_is_a_transport_error() -> Result<()> {
     let (mock, store) = store_with(Policy {
         tries: 1,
@@ -1146,7 +1210,10 @@ async fn a_sweep_is_quiet_only_for_a_policy_denial() -> Result<()> {
             let err = store.sweep_exclusive(Duration::ZERO).await.unwrap_err();
             assert_eq!(kind(&err), Some(failed), "{status} {code} aborts: {aborts}");
             if matches!(failed, Kind::NotAccepted(..)) {
-                assert!(format!("{err:#}").contains("s3m's config.yml"), "{err:#}");
+                let shown = format!("{err:#}");
+                let clock = code == "RequestTimeTooSkewed";
+                assert_eq!(shown.contains("set this machine's clock"), clock, "{shown}");
+                assert_eq!(shown.contains("s3m's config.yml"), !clock, "{shown}");
             }
         }
     }

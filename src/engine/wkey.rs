@@ -239,8 +239,11 @@ pub fn write_keys(
     let encoded = Zeroizing::new(general_purpose::STANDARD.encode(bytes.as_slice()));
 
     let path = wkey_path(config_dir, name);
-    let trouble = |err: &dyn std::fmt::Display| {
-        anyhow!("Cannot write the key cache {}: {err}", escaped_path(&path))
+    let trouble = |err: std::io::Error| {
+        anyhow::Error::new(err).context(format!(
+            "Cannot write the key cache {}",
+            escaped_path(&path)
+        ))
     };
     let tmp = new_cache_path(config_dir, name);
     remove_leftover(config_dir, name)?;
@@ -249,7 +252,7 @@ pub fn write_keys(
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
-        .map_err(|err| trouble(&err))?;
+        .map_err(trouble)?;
     let written = file
         .write_all(encoded.as_bytes())
         .and_then(|()| file.write_all(b"\n"))
@@ -258,11 +261,11 @@ pub fn write_keys(
     drop(file);
     if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(trouble(&err));
+        return Err(trouble(err));
     }
     std::fs::File::open(config_dir)
         .and_then(|directory| directory.sync_all())
-        .map_err(|err| trouble(&err))
+        .map_err(trouble)
 }
 
 /// Remove the file a write of the cache that was stopped left (it may hold
@@ -281,10 +284,12 @@ fn remove_leftover(config_dir: &Path, name: &str) -> Result<()> {
         Err(err) => return Err(err.into()),
     }
     match std::fs::remove_file(&tmp) {
-        Err(err) if err.kind() != ErrorKind::NotFound => Err(anyhow!(
-            "Cannot remove {}, left by a write of the key cache: {err}",
-            escaped_path(&tmp)
-        )),
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            Err(anyhow::Error::new(err).context(format!(
+                "Cannot remove {}, left by a write of the key cache",
+                escaped_path(&tmp)
+            )))
+        }
         _ => Ok(()),
     }
 }

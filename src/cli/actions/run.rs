@@ -417,7 +417,7 @@ async fn prepare_run(
 
 async fn run_reporting(request: RunBackupRequest, quiet: bool) -> Result<RunBackupResult> {
     let mut probes = Vec::new();
-    let result = run_with_probes(request, &mut probes).await;
+    let result = run_with_probes(request, &mut probes, super::outage_warning(quiet)).await;
     if !quiet {
         for warning in probes {
             eprintln!("Warning: {warning}");
@@ -491,7 +491,10 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             &accept_unmounted,
             carry_unmounted,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            crate::db::space::unrecorded(crate::db::space::configuration(err, &globals.home))
+        })?;
         let backup_name = name.clone();
 
         let progress = progress_renderer(globals.quiet)?;

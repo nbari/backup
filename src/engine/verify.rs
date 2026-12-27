@@ -288,21 +288,59 @@ pub async fn verify_to(
     depth: Depth,
     temp_dir: Option<&Path>,
 ) -> Result<VerifyReport> {
+    verify_reporting(config_dir, name, repair, keys, depth, temp_dir, None).await
+}
+
+pub(crate) async fn verify_reporting(
+    config_dir: &Path,
+    name: &str,
+    repair: Option<CatalogLock>,
+    keys: Option<Keys>,
+    depth: Depth,
+    temp_dir: Option<&Path>,
+    outage_warning: Option<crate::storage::s3::OutageWarning>,
+) -> Result<VerifyReport> {
     // Absolute, as the lock is: a repair works on the backup the lock was taken
     // for, wherever the working directory goes meanwhile.
     let config_dir = std::path::absolute(config_dir)?;
-    let (catalog, lock) = open_catalog(&config_dir, name, repair)?;
-    let repair = lock.is_some();
-    check_catalog(&catalog).await?;
+    let catalog = open_catalog(&config_dir, name, repair)
+        .map_err(|err| crate::db::space::configuration(err, &config_dir))?;
+    check_catalog(&catalog.0).await?;
+    verify_catalog(
+        (&config_dir, name),
+        catalog,
+        keys,
+        depth,
+        temp_dir,
+        outage_warning,
+    )
+    .await
+}
 
+async fn verify_catalog(
+    (config_dir, name): (&Path, &str),
+    (catalog, lock): (SqliteCatalog, Option<Arc<CatalogLock>>),
+    keys: Option<Keys>,
+    depth: Depth,
+    temp_dir: Option<&Path>,
+    outage_warning: Option<crate::storage::s3::OutageWarning>,
+) -> Result<VerifyReport> {
+    let repair = lock.is_some();
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
     let (scratch, _private) = scratch_for(repair, temp_dir, catalog.db_path())?;
-    let local = ((config_dir.as_path(), name), &scratch);
+    let local = ((config_dir, name), &scratch);
     // Read once: the destinations a check looks at are those it compares
     // with the destinations at its end.
     let configured = catalog.destinations()?;
-    let (stores, refused) = stores_for(&catalog, &configured, lock.as_ref(), keys.as_ref()).await?;
+    let (stores, refused) = stores_for(
+        &catalog,
+        &configured,
+        lock.as_ref(),
+        keys.as_ref(),
+        outage_warning,
+    )
+    .await?;
     let recorder = lock
         .as_ref()
         .map(|lock| Recorder::new(catalog.clone(), lock.clone()));
@@ -334,14 +372,14 @@ pub async fn verify_to(
         .zip(keys.as_ref())
         .map(|(recorder, keys)| Publisher {
             recorder,
-            config_dir: &config_dir,
+            config_dir,
             name,
             key: &keys.catalog_key,
             public_key,
             scratch: &scratch,
         });
     let mut report = VerifyReport::of(stores.len() + refused.len());
-    heads::check(repair, &catalog, &stores, (&config_dir, name), &mut report).await?;
+    heads::check(repair, &catalog, &stores, (config_dir, name), &mut report).await?;
     let outlets = outlets(&stores, &publications.blocked);
     let (reconciled, resumed) = match &publisher {
         Some(publisher) => ready_stores(publisher, &stores, &outlets, &mut report).await?,
@@ -349,11 +387,7 @@ pub async fn verify_to(
     };
 
     report.troubles.extend(refused);
-    let mut unresolved = HashSet::new();
-    for (dest_id, trouble) in reconciled {
-        report.troubles.push(trouble);
-        unresolved.insert(dest_id);
-    }
+    let mut unresolved = unreconciled(reconciled, &mut report.troubles);
     report.troubles.merge(publications.troubles);
     report.republish_requested = publications.republish_requested;
     let repairing = keys
@@ -410,6 +444,16 @@ pub async fn verify_to(
     Ok(report)
 }
 
+fn unreconciled(reconciled: Troubles, troubles: &mut Sample) -> HashSet<i64> {
+    reconciled
+        .into_iter()
+        .map(|(id, trouble)| {
+            troubles.push(trouble);
+            id
+        })
+        .collect()
+}
+
 async fn check_catalog(catalog: &SqliteCatalog) -> Result<()> {
     let catalog = catalog.clone();
     tokio::task::spawn_blocking(move || catalog.check()).await?
@@ -427,10 +471,10 @@ fn scratch_for(
         .parent()
         .ok_or_else(|| anyhow!("Catalog has no directory"))?;
     if repair {
-        return Ok((
-            Scratch::ready(std::path::absolute(temp_dir.unwrap_or(config))?)?,
-            None,
-        ));
+        let temp = std::path::absolute(temp_dir.unwrap_or(config))?;
+        let scratch =
+            Scratch::ready(&temp).map_err(|err| crate::db::space::temporary(err.into(), &temp))?;
+        return Ok((scratch, None));
     }
     let base = super::ownership::reader_base(db, temp_dir)?;
     if base.external.is_none() {
@@ -462,7 +506,10 @@ async fn hold_checked(
         // The transaction goes through on this thread even when the caller no
         // longer waits for the report.
         let _lock = lock;
-        catalog.hold_complete_versions(&checked)
+        catalog.hold_complete_versions(&checked).map_err(|err| {
+            let db = catalog.db_path();
+            crate::db::space::configuration(err, db.parent().unwrap_or(db))
+        })
     })
     .await?
 }
@@ -499,11 +546,15 @@ async fn stores_for(
     configured: &[Destination],
     lock: Option<&Arc<CatalogLock>>,
     keys: Option<&Keys>,
+    outage_warning: Option<crate::storage::s3::OutageWarning>,
 ) -> Result<(Vec<Dest>, Vec<Refusal>)> {
     let (stores, unopened) = usable_stores(catalog, configured, lock)?;
     if lock.is_some() {
         let keys = keys.ok_or_else(|| anyhow!("A repair needs the keys of the backup"))?;
         let (admitted, mut refused) = admit_stores(catalog, stores, &keys.catalog_key).await?;
+        for dest in &admitted {
+            dest.store.admitted_for_writes(outage_warning);
+        }
         refused.extend(unopened);
         Ok((admitted, refused))
     } else {
@@ -2814,7 +2865,7 @@ mod tests {
             let catalog = fx.catalog()?;
             let configured = catalog.destinations()?;
             let began = Began::of(&catalog, &configured)?;
-            let (stores, _) = stores_for(&catalog, &configured, None, None).await?;
+            let (stores, _) = stores_for(&catalog, &configured, None, None, None).await?;
             let scratch = Scratch::new(&fx.cfg);
             let mut report = VerifyReport::of(stores.len());
             let stepper = Stepper::hold().await?;

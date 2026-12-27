@@ -368,7 +368,9 @@ fn prepare_scratch(
             },
         }
     };
-    prepare().with_context(|| format!("cannot prepare scratch in {}", escaped_path(base)))
+    prepare()
+        .with_context(|| format!("cannot prepare scratch in {}", escaped_path(base)))
+        .map_err(|err| crate::db::space::temporary(err, base))
 }
 
 const PACK_PLAN_FILE: &str = "packs.sqlite";
@@ -390,6 +392,11 @@ impl PackPlan {
     }
 
     pub(super) fn with<T>(&self, op: impl FnOnce(&PackWork) -> Result<T>) -> Result<T> {
+        self.with_work(op)
+            .map_err(|err| crate::db::space::temporary(err, &self.base))
+    }
+
+    fn with_work<T>(&self, op: impl FnOnce(&PackWork) -> Result<T>) -> Result<T> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if open.is_none() {
             let (mut directory, _) = scratch(&self.base)?;
@@ -413,7 +420,10 @@ impl PackPlan {
 
     pub(super) fn if_open<T>(&self, op: impl FnOnce(&PackWork) -> Result<T>) -> Result<Option<T>> {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.as_ref().map(|(work, _)| op(work)).transpose()
+        open.as_ref()
+            .map(|(work, _)| op(work))
+            .transpose()
+            .map_err(|err| crate::db::space::temporary(err, &self.base))
     }
 
     pub(super) fn finish(&self) -> Option<String> {

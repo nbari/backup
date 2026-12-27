@@ -18,6 +18,7 @@ pub(crate) const SCAN_BATCH: usize = 256;
 
 pub(crate) struct ScanFiles {
     db: Mutex<Connection>,
+    base: PathBuf,
 }
 
 pub(crate) struct ScanFile {
@@ -28,7 +29,11 @@ pub(crate) struct ScanFile {
 }
 
 impl ScanFiles {
-    pub(crate) fn open(path: &Path, unlink: impl FnOnce() -> Result<()>) -> Result<Self> {
+    pub(crate) fn open(
+        path: &Path,
+        base: &Path,
+        unlink: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         // Use POSIX locking on all supported platforms, including macOS.
         let db = Connection::open_with_flags_and_vfs(
             path,
@@ -58,14 +63,17 @@ impl ScanFiles {
                  PRIMARY KEY (hash, directory, name)
              ) WITHOUT ROWID;",
         )?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self {
+            db: Mutex::new(db),
+            base: base.to_path_buf(),
+        })
     }
 
     pub(super) fn of_slice(files: &[ScannedFile]) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("scan.sqlite");
         std::fs::File::create_new(&path)?;
-        let scan = Self::open(&path, || Ok(std::fs::remove_file(&path)?))?;
+        let scan = Self::open(&path, directory.path(), || Ok(std::fs::remove_file(&path)?))?;
         for batch in files.chunks(SCAN_BATCH) {
             let batch: Vec<_> = batch
                 .iter()
@@ -87,6 +95,10 @@ impl ScanFiles {
     }
 
     pub(crate) fn append(&self, batch: &[ScanFile]) -> Result<()> {
+        self.append_rows(batch).map_err(|err| self.full(err))
+    }
+
+    fn append_rows(&self, batch: &[ScanFile]) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
@@ -134,7 +146,9 @@ impl ScanFiles {
 
     pub(crate) fn index_contents(&self) -> Result<()> {
         let started = std::time::Instant::now();
-        self.db().execute(INDEX_CONTENTS, [])?;
+        self.db()
+            .execute(INDEX_CONTENTS, [])
+            .map_err(|err| self.full(err.into()))?;
         tracing::debug!("Indexed scanned contents in {:?}", started.elapsed());
         Ok(())
     }
@@ -187,6 +201,10 @@ impl ScanFiles {
     }
 
     pub(crate) fn remove(&self, paths: &[PathBuf]) -> Result<()> {
+        self.remove_rows(paths).map_err(|err| self.full(err))
+    }
+
+    fn remove_rows(&self, paths: &[PathBuf]) -> Result<()> {
         let db = self.db();
         let mut stmt = db.prepare_cached("DELETE FROM files WHERE directory = ?1 AND name = ?2")?;
         for path in paths {
@@ -194,6 +212,10 @@ impl ScanFiles {
             stmt.execute(params![parent, name])?;
         }
         Ok(())
+    }
+
+    fn full(&self, err: anyhow::Error) -> anyhow::Error {
+        crate::db::space::temporary(err, &self.base)
     }
 
     pub(super) fn linked(db: &Connection) -> Result<Vec<ScannedFile>> {
@@ -272,6 +294,44 @@ mod tests {
     use std::{fs, process::Command};
 
     #[test]
+    fn a_full_scan_database_names_the_temporary_directory() -> Result<()> {
+        let root = TempRoot::new()?;
+        let temp = root.path().join("temp");
+        fs::create_dir(&temp)?;
+        let path = temp.join("scan.sqlite");
+        fs::File::create_new(&path)?;
+        let scan = ScanFiles::open(&path, &temp, || Ok(fs::remove_file(&path)?))?;
+        {
+            let db = scan.db();
+            let pages: u32 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            db.pragma_update(None, "max_page_count", pages)?;
+        }
+        let batch = (0..SCAN_BATCH)
+            .map(|i| ScanFile {
+                file: ScannedFile::of(temp.join(format!("file-{i}")), ContentId::named("content")),
+                read: true,
+                cached: false,
+                sealed: false,
+            })
+            .collect::<Vec<_>>();
+        let Err(err) = scan.append(&batch) else {
+            anyhow::bail!("scan should reach its page limit");
+        };
+        assert!(matches!(err.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(err, _)) if err.code == rusqlite::ErrorCode::DiskFull));
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains(&format!(
+                "temporary directory {}",
+                crate::utils::format::escaped_path(&temp)
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("configuration directory"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
     fn scan_queries_use_the_database_btrees() -> Result<()> {
         let files = ScanFiles::of_slice(&[])?;
         let db = files.db();
@@ -311,7 +371,7 @@ mod tests {
     fn exercise_live_scan(directory: &Path) -> Result<ScanFiles> {
         let path = directory.join("scan.sqlite");
         fs::File::create_new(&path)?;
-        let files = ScanFiles::open(&path, || Ok(fs::remove_file(&path)?))?;
+        let files = ScanFiles::open(&path, directory, || Ok(fs::remove_file(&path)?))?;
         {
             let db = files.db();
             assert_eq!(

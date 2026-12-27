@@ -128,12 +128,18 @@ impl Sample {
             .store
             .xml_response(&request, None, false)
             .await
-            .map_err(|e| self.store.error(Op::List, &self.key, Kind::of(&e)))?;
+            .map_err(|e| self.store.error_of(Op::List, &self.key, &e))?;
         let id = history(xml, &self.store.inner.bucket, &name)?;
+        let at = (self.store.clock)();
         let current = HeadObject::new(&name, None)
             .answer(self.store.s3())
             .await
-            .map_err(|e| self.store.error(Op::Head, &self.key, Kind::of(&e)))?;
+            .map_err(|e| self.store.error_of(Op::Head, &self.key, &e))?;
+        if let Some(skew) = crate::storage::s3::read::head_clock_skew(at, &current) {
+            let mut err = self.store.error(Op::Head, &self.key, Kind::AccessDenied);
+            err.clock_skew = Some(skew);
+            bail!(err);
+        }
         ensure!(
             !current.headers.contains_key("x-amz-delete-marker")
                 && current.headers.get("x-amz-version-id") == id.as_ref(),
@@ -150,7 +156,7 @@ impl Sample {
         let mut response = GetObject::new(&name, Some(id.clone()))
             .request(self.store.s3(), &RequestOptions::new())
             .await
-            .map_err(|e| self.store.error(Op::Get, &self.key, Kind::of(&e)))?;
+            .map_err(|e| self.store.error_of(Op::Get, &self.key, &e))?;
         ensure!(
             !response.headers().contains_key("x-amz-delete-marker")
                 && response
@@ -217,7 +223,7 @@ impl super::S3Store {
         let (status, xml) = self
             .xml_response(action, None, true)
             .await
-            .map_err(|e| self.error(Op::Get, key, Kind::of(&e)))?;
+            .map_err(|e| self.error_of(Op::Get, key, &e))?;
         if status == StatusCode::OK {
             return Ok(Some(xml));
         }

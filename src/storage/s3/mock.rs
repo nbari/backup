@@ -92,6 +92,40 @@ impl From<Reply> for Answer {
 
 type Hook = Box<dyn FnMut(&Request, &mut State) -> Option<Answer> + Send>;
 
+/// Advance only retry sleeps; loopback HTTP and request timeouts still use
+/// real time. Concurrent sleepers can advance to the same instant.
+pub(crate) struct RetryTime {
+    start: tokio::time::Instant,
+    millis: std::sync::atomic::AtomicU64,
+}
+
+impl RetryTime {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            start: tokio::time::Instant::now(),
+            millis: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.millis.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(super) fn now(&self) -> tokio::time::Instant {
+        self.start + self.elapsed()
+    }
+
+    pub(super) fn advance_to(&self, at: tokio::time::Instant) {
+        let millis = u64::try_from(at.duration_since(self.start).as_millis()).unwrap_or(u64::MAX);
+        self.millis
+            .fetch_max(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static RETRY_TIME: std::sync::Arc<RetryTime>;
+}
+
 /// The mode and the retain-until date an object was created with.
 pub type Held = (Option<String>, Option<String>);
 

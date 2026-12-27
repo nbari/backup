@@ -11,7 +11,7 @@
 //! best effort; what is left is swept at the next admission.
 
 use super::{
-    PARTS_PER_UPLOAD, S3Store, body,
+    PARTS_PER_UPLOAD, S3Store, Tries, body,
     error::{Kind, Op},
     write::Compared,
 };
@@ -50,7 +50,7 @@ impl S3Store {
         let len = blob.digest().len;
         let size = part_size(len, self.inner.policy.part, self.inner.policy.max_parts)?;
         let mut fresh = 0;
-        let mut completing = 0;
+        let mut completing = Tries::default();
         loop {
             if !self.multipart_proved() {
                 return self.create_in_one_put(key, blob).await;
@@ -69,9 +69,8 @@ impl S3Store {
             {
                 Completed::Done => return Ok(()),
                 Completed::SinglePut => return self.create_in_one_put(key, blob).await,
-                Completed::Again if fresh < FRESH && completing < self.inner.policy.tries => {
+                Completed::Again if fresh < FRESH && self.retry_ordinary(&mut completing).await => {
                     fresh += 1;
-                    tokio::time::sleep(self.pause(completing)).await;
                 }
                 Completed::Again => {
                     return Err(self
@@ -99,9 +98,7 @@ impl S3Store {
             self.initiation(name)
         };
         let started = self
-            .retrying(Op::Upload, key, || async {
-                Ok(request.request(self.s3()).await?)
-            })
+            .start_retrying(key, || request.request(self.s3()))
             .await?;
         if started.upload_id.trim().is_empty() {
             bail!(self.error(
@@ -119,6 +116,45 @@ impl S3Store {
             ));
         }
         Ok(started.upload_id)
+    }
+
+    pub(super) async fn start_retrying<T, F, Fut>(
+        &self,
+        key: &(dyn std::fmt::Display + Sync),
+        mut send: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, s3m_core::s3::Error>>,
+    {
+        let mut tries = Tries::default();
+        let mut attempted = 0_u32;
+        let mut unsent_only = true;
+        loop {
+            attempted = attempted.saturating_add(1);
+            let err = match send().await {
+                Ok(answer) => {
+                    self.observe(None);
+                    return Ok(answer);
+                }
+                Err(err) => err,
+            };
+            let kind = Kind::of(&err);
+            // A lost answer may have created an upload. Only a streak of
+            // provably unsent requests can go past the original send budget.
+            unsent_only &= kind == Kind::Unreachable;
+            let retry = if unsent_only {
+                self.retry_after(Op::Upload, kind, &mut tries, true).await
+            } else {
+                self.observe(Some(kind));
+                kind.is_transient()
+                    && attempted < self.inner.policy.tries
+                    && self.retry_ordinary(&mut tries).await
+            };
+            if !retry {
+                return Err(self.error_of(Op::Upload, key, &err).into());
+            }
+        }
     }
 
     /// Send the parts of `blob`, a few at a time. When one fails no other
@@ -209,7 +245,7 @@ impl S3Store {
         })
     }
 
-    /// Complete `upload`, counting each try in `completing`, the budget that
+    /// Complete `upload`, using `completing`, the budget that
     /// every completion of the create shares.
     async fn complete(
         &self,
@@ -218,14 +254,13 @@ impl S3Store {
         upload: &str,
         parts: BTreeMap<u16, Part>,
         blob: &Spooled,
-        completing: &mut u32,
+        completing: &mut Tries,
     ) -> Result<Completed> {
         loop {
             if !self.multipart_proved() {
                 self.abort(name, upload).await;
                 return Ok(Completed::SinglePut);
             }
-            *completing += 1;
             let request =
                 CompleteMultipartUpload::new(name, upload, parts.clone(), None).if_none_match();
             let kind = match request.request(self.s3()).await {
@@ -234,10 +269,12 @@ impl S3Store {
                         && result.key == name
                         && super::is_etag(&result.e_tag) =>
                 {
+                    self.observe(None);
                     return Ok(Completed::Done);
                 }
                 // Not the answer of this upload: the intent stays on record.
                 Ok(_) => {
+                    self.observe(None);
                     return Err(self
                         .error(
                             Op::Complete,
@@ -249,26 +286,35 @@ impl S3Store {
                 Err(err) => self.create_error(&err),
             };
             match kind {
-                Kind::NoSuchUpload => return self.compared(key, blob).await,
+                Kind::NoSuchUpload => {
+                    self.observe(Some(kind));
+                    return self.compared(key, blob).await;
+                }
                 Kind::Precondition | Kind::BucketLock => {
+                    self.observe(Some(kind));
                     let compared = self.compared(key, blob).await;
                     self.abort(name, upload).await;
                     return compared;
                 }
                 Kind::Conflict => {
+                    self.observe(Some(kind));
                     self.abort(name, upload).await;
                     return Ok(Completed::Again);
                 }
                 // An answer that cannot be told may be a completion that was
                 // done: complete again, within the budget, and never abort.
-                kind if (kind.is_transient() || ambiguous(kind))
-                    && *completing < self.inner.policy.tries =>
-                {
-                    tokio::time::sleep(self.pause(*completing)).await;
-                    continue;
+                _ => {
+                    let uncertain = kind.is_transient() || ambiguous(kind);
+                    if self
+                        .retry_after(Op::Complete, kind, completing, uncertain)
+                        .await
+                    {
+                        continue;
+                    }
+                    if !uncertain {
+                        self.abort(name, upload).await;
+                    }
                 }
-                kind if kind.is_transient() || ambiguous(kind) => {}
-                _ => self.abort(name, upload).await,
             }
             return Err(self.error(Op::Complete, key, kind).into());
         }
@@ -287,8 +333,15 @@ impl S3Store {
     /// admission.
     pub(super) async fn abort(&self, name: &str, upload: &str) {
         let request = AbortMultipartUpload::new(name, upload);
-        if let Err(err) = request.request_if_open(self.s3()).await {
-            tracing::debug!(destination = %self.label(), kind = %Kind::of(&err), "an upload was not aborted");
+        match request.request_if_open(self.s3()).await {
+            Ok(()) => {
+                self.observe(None);
+            }
+            Err(err) => {
+                let kind = Kind::of(&err);
+                self.observe(Some(kind));
+                tracing::debug!(destination = %self.label(), %kind, "an upload was not aborted");
+            }
         }
     }
 }

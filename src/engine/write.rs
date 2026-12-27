@@ -55,7 +55,48 @@ impl Recorder {
     /// Run in the caller's thread, for a command that already runs synchronously.
     pub(crate) fn call_inline<T>(&self, op: impl FnOnce(&SqliteCatalog) -> Result<T>) -> Result<T> {
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        op(&self.catalog)
+        op(&self.catalog).map_err(|err| {
+            let db = self.catalog.db_path();
+            crate::db::space::configuration(err, db.parent().unwrap_or(db))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_catalog_names_the_configuration_directory() -> Result<()> {
+        let root = crate::engine::testing::TempRoot::new()?;
+        let path = root.path().join("t.db");
+        let catalog = SqliteCatalog::initialize(&path)?;
+        let lock = CatalogLock::try_acquire(root.path(), "t")?;
+        let recorder = Recorder::new(catalog, Arc::new(lock));
+        let Err(err) = recorder.call_inline(|catalog| {
+            let conn = rusqlite::Connection::open(catalog.db_path())?;
+            let pages: u32 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            conn.pragma_update(None, "max_page_count", pages)?;
+            conn.execute(
+                "INSERT INTO Config VALUES ('full-test', hex(zeroblob(1048576)))",
+                [],
+            )?;
+            Ok(())
+        }) else {
+            anyhow::bail!("catalog should reach its page limit");
+        };
+        assert!(matches!(err.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(err, _)) if err.code == rusqlite::ErrorCode::DiskFull));
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains(&format!(
+                "configuration directory {}",
+                crate::utils::format::escaped_path(root.path())
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("temporary directory"), "{shown}");
+        Ok(())
     }
 }
 

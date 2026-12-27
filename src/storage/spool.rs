@@ -19,6 +19,7 @@ use crate::utils::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::File,
     io::{self, Write},
     os::unix::fs::FileExt,
@@ -55,6 +56,8 @@ pub struct Scratch {
     pack_budget: PackBudget,
     /// The length of the parts whose SHA-256 is taken, when it is.
     parts: Option<u64>,
+    #[cfg(test)]
+    full_writes: bool,
 }
 
 impl Scratch {
@@ -66,6 +69,8 @@ impl Scratch {
             in_memory: SPOOL_MEMORY,
             pack_budget: PackBudget::Process,
             parts: None,
+            #[cfg(test)]
+            full_writes: false,
         }
     }
 
@@ -80,6 +85,14 @@ impl Scratch {
     #[cfg(test)]
     pub(crate) fn pack_memory_left(&self) -> usize {
         self.pack_budget.available().load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_writes(directory: impl Into<PathBuf>) -> Self {
+        Self {
+            full_writes: true,
+            ..Self::with_pack_budget(directory, 0).keeping_in_memory(0)
+        }
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -182,18 +195,26 @@ impl Scratch {
     /// A file of the scratch directory that has no name: it is gone when it
     /// is closed.
     pub(crate) fn file(&self) -> io::Result<File> {
-        self.unnamed_file().map_err(|err| self.trouble(&err))
+        self.unnamed_file().map_err(|err| self.trouble(err))
     }
 
     /// Add the temporary directory to an error from its file.
-    fn trouble(&self, err: &io::Error) -> io::Error {
+    fn trouble(&self, err: io::Error) -> io::Error {
         io::Error::new(
             err.kind(),
-            format!(
-                "cannot keep a temporary file in the temporary directory {}: {err}",
-                escaped_path(&self.directory)
-            ),
+            ScratchFileError {
+                directory: escaped_path(&self.directory),
+                cause: err,
+            },
         )
+    }
+
+    fn write(&self, file: &mut File, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if self.full_writes {
+            return Err(self.trouble(io::Error::from_raw_os_error(libc::ENOSPC)));
+        }
+        file.write(bytes).map_err(|err| self.trouble(err))
     }
 
     fn unnamed_file(&self) -> io::Result<File> {
@@ -233,6 +254,47 @@ impl Scratch {
 
         Ok(file)
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ScratchFileError {
+    directory: String,
+    cause: io::Error,
+}
+
+impl fmt::Display for ScratchFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot keep a temporary file in the temporary directory {}: {}",
+            self.directory, self.cause
+        )?;
+        if self.cause.raw_os_error() == Some(libc::ENOSPC) {
+            f.write_str(" (this machine is out of space there, not a destination)")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ScratchFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_spool_keeps_its_directory_and_the_unrecorded_version_notice() {
+    let scratch = Scratch::new("/test/full-scratch");
+    let err = scratch.trouble(io::Error::from_raw_os_error(libc::ENOSPC));
+    let err = crate::db::space::configuration(err.into(), Path::new("/test/catalog"));
+    let shown = format!("{:#}", crate::db::space::unrecorded(err));
+    assert!(
+        shown.contains("temporary directory /test/full-scratch"),
+        "{shown}"
+    );
+    assert!(!shown.contains("/test/catalog"), "{shown}");
+    assert!(shown.contains("No new version was recorded"), "{shown}");
 }
 
 #[derive(Clone, Debug)]
@@ -357,12 +419,12 @@ impl Spool {
                 let file = self.scratch.file()?;
                 file.write_all_at(held, 0)
                     .and_then(|()| file.write_all_at(bytes, offset))
-                    .map_err(|err| self.scratch.trouble(&err))?;
+                    .map_err(|err| self.scratch.trouble(err))?;
                 self.body = Body::File(file);
             }
             Body::File(file) => file
                 .write_all_at(bytes, offset)
-                .map_err(|err| self.scratch.trouble(&err))?,
+                .map_err(|err| self.scratch.trouble(err))?,
         }
         self.digest_bytes(bytes)
     }
@@ -459,16 +521,12 @@ impl Write for Spool {
             Body::Memory(held, _) => {
                 let mut file = self.scratch.file()?;
                 file.write_all(held)
-                    .map_err(|err| self.scratch.trouble(&err))?;
-                let taken = file
-                    .write(bytes)
-                    .map_err(|err| self.scratch.trouble(&err))?;
+                    .map_err(|err| self.scratch.trouble(err))?;
+                let taken = self.scratch.write(&mut file, bytes)?;
                 self.body = Body::File(file);
                 taken
             }
-            Body::File(file) => file
-                .write(bytes)
-                .map_err(|err| self.scratch.trouble(&err))?,
+            Body::File(file) => self.scratch.write(file, bytes)?,
         };
         let taken = bytes.get(..taken).unwrap_or_default();
         self.digest_bytes(taken)?;

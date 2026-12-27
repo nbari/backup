@@ -922,6 +922,8 @@ mod tests {
             kind: Kind::Unreachable,
             destination: alternate.name.clone(),
             object: pack.hash.to_string(),
+            clock_skew: None,
+            clock_refused: false,
         };
         reads.ahead = Some(Prefetch {
             request,
