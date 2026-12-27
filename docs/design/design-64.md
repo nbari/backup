@@ -18,7 +18,8 @@ growth. Content comes from a fixed seed, so a run can be repeated.
 | `history` | 50, 150 and 500 versions of 10,000 files | 1 % changed, 0.1 % added and 0.1 % deleted before each run |
 
 The default `large` sizes stop at 4 GiB. To measure 50 GiB per file, request
-`--sets large --sizes large=50`.
+`--sets large --sizes large=50`. Three such files need about 450 GiB above the
+reserve; `--large-files 1` measures one file per set and needs about 150 GiB.
 
 `history` is one backup measured when it reaches each number of versions. The
 number is that of the completed versions on record, whatever made them. A run
@@ -180,11 +181,13 @@ Do nothing to an ambiguous container or directory.
 
 `--sets` takes a comma-separated subset of `small,large,deep,history`.
 `--sizes 'small=10000,100000;large=50'` overrides the listed sets' sizes
-(GiB per file for `large`; 50 needs about 450 GiB above the reserve). History
+(GiB per file for `large`; 50 needs about 150 GiB above the
+reserve for each of the `--large-files`). History
 checkpoints must be at least 3 and at least two versions apart.
 `--destinations` takes `disk`, `s3`, or both.
 
-`--smoke` uses fixed sizes instead: 100 small files, three 1 MiB files,
+`--smoke` uses fixed sizes instead: 100 small files, 1 MiB files (three, or as
+many as `--large-files` says),
 20 levels, and checkpoints at versions 3 and 6 with 100 files. This
 exercises the full-path limit and history continuation after a prune.
 The offline checks cover growth, sampling, safety refusals, failure handling,

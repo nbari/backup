@@ -126,7 +126,9 @@ class ScaleTests(unittest.TestCase):
         binary = self.binary("fixture")
         for flags, text in ((("--keep-free", "10000000"), "insufficient disk space"),
                             (("--sets", "unknown"), "--sets expects"),
-                            (("--sizes", "small=1"), "cannot override --smoke")):
+                            (("--sizes", "small=1"), "cannot override --smoke"),
+                            (("--large-files", "0"), "--large-files must be 1, 2 or 3"),
+                            (("--large-files", "4"), "--large-files must be 1, 2 or 3")):
             result = subprocess.run(self.command(binary, *flags), capture_output=True, timeout=4)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(text.encode(), result.stderr)
@@ -387,6 +389,17 @@ elif sys.argv[2] == "rm":
         guard = Guard(self.root, 0)
         tree = Tree(os.fsencode(self.root / "source"), "small", 100, 64, True, guard.check)
         return Experiment(Path(sys.executable), self.root, guard, tree, destination, lambda _: None)
+
+    def test_large_file_count_sets_files_and_space(self) -> None:
+        for count in (1, 3):
+            root = self.root / f"large-{count}"
+            tree = Tree(os.fsencode(root), "large", 1, 64, True, lambda: None, count)
+            tree.create()
+            tree.change()
+            self.assertEqual(sorted(path.name for path in root.iterdir()),
+                             [f"file-{i}" for i in range(count)])
+            self.assertEqual(tree.files, count)
+            self.assertEqual(tree.input_bound, sum(path.stat().st_size for path in root.iterdir()))
 
     def test_prune_swap_restores_original_state_after_interrupt(self) -> None:
         exp = self.experiment()

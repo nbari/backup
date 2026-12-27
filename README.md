@@ -3953,7 +3953,7 @@ space reserve is 60 GiB. `scripts/measure-scale.py table RESULTS...` renders
 the JSON lines as Markdown. The measurements are opt-in; only the short
 offline checks run in `just test`. See [scale measurements](docs/design/design-64.md)
 for the inputs and what the numbers mean.
-The results of 0.5.2 are in
+The results of 0.5.2, and of 0.5.4 for a file of 50 GiB, are in
 [docs/measurements/scale-2026-12.md](docs/measurements/scale-2026-12.md).
 
 `just test` also runs the end-to-end scripts against an S3 service when

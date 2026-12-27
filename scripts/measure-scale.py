@@ -78,6 +78,8 @@ def benchmark(args: argparse.Namespace) -> int:
         raise MeasurementError("--destinations expects disk, s3, or disk,s3")
     if not 0 <= args.seed < 2**64 or args.keep_free < 0:
         raise MeasurementError("need an unsigned 64-bit seed and a nonnegative keep-free value")
+    if not 1 <= args.large_files <= 3:
+        raise MeasurementError("--large-files must be 1, 2 or 3")
     if not math.isfinite(args.command_timeout) or args.command_timeout <= 0 or args.service_memory <= 0:
         raise MeasurementError("command timeout and service memory must be positive and finite")
     work, results = new_path(args.work), new_path(args.results)
@@ -125,6 +127,7 @@ def benchmark(args: argparse.Namespace) -> int:
             emit({"type": "header", "schema": 1, "version": version, "sha256": digest, "machine": host,
                   "sample_interval_seconds": INTERVAL, "self_check": self_check, "seed": args.seed,
                   "settings": {"sets": chosen, "destinations": destinations, "smoke": args.smoke,
+                               "large_files": args.large_files,
                                "keep_free_gib": args.keep_free, "keep": args.keep,
                                "command_timeout_seconds": args.command_timeout,
                                "service_memory_gib": args.service_memory}})
@@ -134,7 +137,7 @@ def benchmark(args: argparse.Namespace) -> int:
                     for group in groups:
                         root = work / f"{kind}-{group[0]}-{destination}"
                         tree = Tree(os.fsencode(root / "source"), kind, group[0], args.seed,
-                                    args.smoke, guard.check)
+                                    args.smoke, guard.check, args.large_files)
                         experiment = Experiment(binary, root, guard, tree, destination, emit,
                                                 timeout=args.command_timeout,
                                                 service_memory=args.service_memory, keep=args.keep)
@@ -209,6 +212,8 @@ def main() -> int:
         run.add_argument("--" + name, type=Path, required=True)
     run.add_argument("--sets", default="small,large,deep,history")
     run.add_argument("--sizes", help="override sizes: SET=N,N[;SET=N,N]; large sizes in GiB per file")
+    run.add_argument("--large-files", type=int, default=3, metavar="N",
+                     help="files in each large set, 1 to 3 (default: 3)")
     run.add_argument("--destinations", default="disk,s3")
     run.add_argument("--keep-free", type=int, default=60, metavar="GIB")
     run.add_argument("--keep", action="store_true", help="retain fixture data, not containers or credentials")

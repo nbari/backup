@@ -96,6 +96,7 @@ class Tree:
     seed: int
     smoke: bool
     guard: Callable[[], None]
+    large_files: int = 3
     edits: int = 0
     slots: dict[int, int] = field(default_factory=dict)
 
@@ -110,12 +111,12 @@ class Tree:
     @property
     def files(self) -> int:
         """How many regular files there are."""
-        return {"large": 3, "deep": 1}.get(self.kind, self.count)
+        return {"large": self.large_files, "deep": 1}.get(self.kind, self.count)
 
     @property
     def input_bound(self) -> int:
         if self.kind == "large":
-            return 3 * self.file_size
+            return self.large_files * self.file_size
         if self.kind == "deep":
             return self.size * 8192
         return self.count * 8192
@@ -146,7 +147,7 @@ class Tree:
         return self.small_name(min(1, self.count - 1))
 
     def large_write(self, *, changed: bool) -> None:
-        for i in range(3):
+        for i in range(self.large_files):
             rng = random.Random(f"{self.seed}:{i}:{self.edits}")
             with open(os.path.join(self.root, b"file-%d" % i), "r+b" if changed else "xb") as stream:
                 remaining = max(1, self.file_size // 100) if changed else self.file_size
