@@ -342,7 +342,17 @@ pub(crate) fn writable_close(path: &Path) -> Result<impl Fn() -> Result<bool> + 
         io::Errno,
     };
     use std::mem::MaybeUninit;
-    let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+    // The user's other processes share a small number of these (128 as a rule):
+    // wait for a free one.
+    let patience = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let watch = loop {
+        match inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC) {
+            Err(Errno::MFILE) if std::time::Instant::now() < patience => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            watch => break watch?,
+        }
+    };
     let wd = inotify::add_watch(&watch, path, WatchFlags::CLOSE_WRITE)?;
     Ok(move || {
         let mut buf = [MaybeUninit::uninit(); 256];
