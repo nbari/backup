@@ -249,13 +249,19 @@ impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => f.write_str("there is no object at its name"),
-            Self::NoSuchBucket => f.write_str("the bucket is not there"),
+            Self::NoSuchBucket => f.write_str(
+                "the bucket is not there: check the bucket name and endpoint, then rerun the \
+                 command",
+            ),
             Self::NoSuchUpload => f.write_str("the upload is not there"),
-            Self::AccessDenied => {
-                f.write_str("access denied: check the keys of the host in s3m's config.yml")
-            }
+            Self::AccessDenied => f.write_str(
+                "S3 access denied: check the credentials, permissions and bucket policy. Check any \
+                     AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY overrides of s3m's config.yml, \
+                     then rerun the command",
+            ),
             Self::AdminAccessDenied => f.write_str(
-                "access denied by S3: check the credentials and grants in the S3 admin config",
+                "access denied by S3: check the credentials, permissions and bucket policy, \
+                 including the credentials and grants in the S3 admin config",
             ),
             Self::DestinationDeleteDenied => f.write_str(
                 "S3 refused deletion with the destination key; retry with --s3-admin-config FILE",
@@ -264,22 +270,59 @@ impl fmt::Display for Kind {
             Self::NotAccepted(_, Some("RequestTimeTooSkewed"))
             | Self::AdminNotAccepted(_, Some("RequestTimeTooSkewed"))
             | Self::Status(_, Some("RequestTimeTooSkewed")) => clock_advice(f, None),
+            Self::NotAccepted(401, _) => {
+                f.write_str("S3 refused the credentials (401): ")?;
+                credentials(f, false)
+            }
+            Self::AdminNotAccepted(401, _) => {
+                f.write_str("S3 refused the credentials (401): ")?;
+                credentials(f, true)
+            }
+            Self::NotAccepted(
+                status,
+                Some(
+                    code @ ("SignatureDoesNotMatch"
+                    | "InvalidAccessKeyId"
+                    | "ExpiredToken"
+                    | "InvalidToken"),
+                ),
+            )
+            | Self::AdminNotAccepted(
+                status,
+                Some(
+                    code @ ("SignatureDoesNotMatch"
+                    | "InvalidAccessKeyId"
+                    | "ExpiredToken"
+                    | "InvalidToken"),
+                ),
+            ) => {
+                write!(f, "the keys were not accepted ({status} {code}): ")?;
+                credentials(f, matches!(self, Self::AdminNotAccepted(..)))
+            }
             Self::NotAccepted(status, code) | Self::AdminNotAccepted(status, code) => {
-                write!(f, "the keys were not accepted ({status}")?;
+                write!(f, "S3 refused the request ({status}")?;
                 if let Some(code) = code {
                     write!(f, " {code}")?;
                 }
-                if matches!(self, Self::AdminNotAccepted(..)) {
-                    f.write_str("): check the credentials in the S3 admin config")
+                let config = if matches!(self, Self::AdminNotAccepted(..)) {
+                    "the S3 admin config"
                 } else {
-                    f.write_str("): check the keys of the host in s3m's config.yml")
-                }
+                    "s3m's config.yml, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY where set"
+                };
+                write!(
+                    f,
+                    "): check the credentials, permissions and bucket policy. This client uses {config}"
+                )
             }
             Self::Throttled => f.write_str("the server asks to slow down"),
             Self::Server(status) => write!(f, "an error of the server ({status})"),
             Self::Timeout => f.write_str("no answer in time"),
             Self::BodyInterrupted => f.write_str("the response body was interrupted"),
-            Self::Unreachable => f.write_str("the connection failed before sending the request"),
+            Self::Unreachable => f.write_str(
+                "cannot reach S3: the connection failed before the request was sent. \
+                 Check the host endpoint in s3m's config.yml and the \
+                 connection, then rerun the command",
+            ),
             Self::Transport => f.write_str("the connection failed"),
             Self::Protocol(what) => write!(f, "{what}"),
             Self::Precondition => f.write_str("an object is at its name already"),
@@ -294,6 +337,17 @@ impl fmt::Display for Kind {
             Self::Status(status, None) => write!(f, "refused ({status})"),
             Self::Local => f.write_str("the request could not be made"),
         }
+    }
+}
+
+fn credentials(f: &mut fmt::Formatter<'_>, admin: bool) -> fmt::Result {
+    if admin {
+        f.write_str("check the credentials in the S3 admin config")
+    } else {
+        f.write_str(
+            "check the host credentials in s3m's config.yml and any AWS_ACCESS_KEY_ID and \
+             AWS_SECRET_ACCESS_KEY overrides, then rerun the command",
+        )
     }
 }
 
@@ -321,10 +375,34 @@ pub struct S3Error {
     pub(crate) clock_skew: Option<i64>,
     /// The body explicitly named a clock refusal.
     pub(crate) clock_refused: bool,
+    /// Rendering only; does not change the retry or refusal kind.
+    pub(crate) admin: bool,
 }
 
 impl fmt::Display for S3Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.admin && self.kind == Kind::Unreachable {
+            return write!(
+                f,
+                "cannot reach S3: the connection failed before the request was sent. Check the \
+                 host endpoint in the S3 admin config and the connection, then rerun the command; \
+                 could not {} {} at {}",
+                self.op, self.object, self.destination
+            );
+        }
+        if !self.clock_refused
+            && self.clock_skew.is_none()
+            && matches!(
+                self.kind,
+                Kind::NoSuchBucket | Kind::AccessDenied | Kind::NotAccepted(..) | Kind::Unreachable
+            )
+        {
+            return write!(
+                f,
+                "{}; could not {} {} at {}",
+                self.kind, self.op, self.object, self.destination
+            );
+        }
         write!(
             f,
             "could not {} {} at {}: ",
@@ -351,6 +429,20 @@ mod tests {
             message: Some(message.to_string()),
             details: format!("{status} {code} {message}"),
         })
+    }
+
+    #[test]
+    fn a_refused_clock_is_told_as_the_clock_whatever_the_status() {
+        for kind in [
+            Kind::NotAccepted(401, Some("RequestTimeTooSkewed")),
+            Kind::AdminNotAccepted(401, Some("RequestTimeTooSkewed")),
+        ] {
+            let shown = kind.to_string();
+            assert!(
+                shown.contains("clock") && !shown.contains("credentials"),
+                "{shown}"
+            );
+        }
     }
 
     #[test]
@@ -471,6 +563,50 @@ mod tests {
     }
 
     #[test]
+    fn routine_s3_setup_errors_say_what_to_check_before_retrying() {
+        for (kind, cause, advice) in [
+            (
+                Kind::NoSuchBucket,
+                "the bucket is not there",
+                "check the bucket name and endpoint",
+            ),
+            (
+                Kind::Unreachable,
+                "cannot reach S3",
+                "before the request was sent. Check the host endpoint in s3m's config.yml",
+            ),
+            (
+                Kind::AccessDenied,
+                "S3 access denied",
+                "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY overrides",
+            ),
+            (
+                Kind::NotAccepted(403, Some("InvalidAccessKeyId")),
+                "the keys were not accepted",
+                "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY overrides",
+            ),
+        ] {
+            let shown = S3Error {
+                op: Op::Head,
+                destination: "s3://host/bucket".to_string(),
+                object: "the destination marker".to_string(),
+                kind,
+                clock_skew: None,
+                clock_refused: false,
+                admin: false,
+            }
+            .to_string();
+            assert!(
+                shown.starts_with(cause)
+                    && shown.split_once("; could not").is_some_and(|(first, _)| {
+                        first.contains(advice) && first.contains("rerun the command")
+                    }),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
     fn a_request_builder_error_is_local() -> anyhow::Result<()> {
         let Err(err) = reqwest::Client::new().get("not an absolute URL").build() else {
             anyhow::bail!("an invalid URL gave a request");
@@ -482,7 +618,7 @@ mod tests {
 
     #[test]
     fn an_error_shows_no_text_of_the_answer() {
-        let secret = "SECRET-sentinel";
+        let secret = "PROVIDER-REPLY-CANARY";
         let err = S3Error {
             op: Op::Get,
             destination: "s3://host/bucket".to_string(),
@@ -490,11 +626,29 @@ mod tests {
             kind: Kind::of(&api(403, secret, secret)),
             clock_skew: None,
             clock_refused: false,
+            admin: false,
         };
         for shown in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
-            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(!shown.contains("PROVIDER-REPLY"), "{shown}");
         }
         let unknown = Kind::of(&api(400, secret, secret));
-        assert!(!format!("{unknown} {unknown:?}").contains("SECRET"));
+        assert!(!format!("{unknown} {unknown:?}").contains("PROVIDER-REPLY"));
+    }
+
+    #[test]
+    fn an_unexplained_protection_refusal_does_not_blame_credentials() {
+        for code in [None, Some("UNKNOWN-CANARY"), Some("NoSuchBucket")] {
+            let kind = Kind::of_denial_status(403, code);
+            assert!(!kind.refuses_keys());
+            let shown = kind.to_string();
+            assert!(shown.starts_with("S3 refused the request (403"), "{shown}");
+            assert!(
+                shown.contains("check the credentials")
+                    && shown.contains("permissions and bucket policy")
+                    && !shown.contains("keys were not accepted"),
+                "{shown}"
+            );
+            assert!(!shown.contains("UNKNOWN-CANARY"), "{shown}");
+        }
     }
 }

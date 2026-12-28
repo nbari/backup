@@ -98,9 +98,14 @@ fn hidden(err: &clap::Error, args: &[OsString]) -> Option<String> {
         return None;
     }
     let kind = err.kind().as_str().unwrap_or("invalid arguments");
+    let advice = if err.kind() == clap::error::ErrorKind::ValueValidation {
+        ". Check source paths, access and types, and other option values before rerunning the command"
+    } else {
+        ""
+    };
     Some(format!(
         "error: the command line is not valid ({kind}); it has what may be an S3 target, which \
-         is not shown\n\nFor more information, try '--help'."
+         is not shown{advice}.\n\nFor more information, try '--help'."
     ))
 }
 
@@ -220,6 +225,29 @@ mod tests {
             "s3://host/bucket",
         ])?;
         assert_eq!(s3_in_a_path(&matches), None);
+
+        let missing = tmp.path().join("missing");
+        let args = [
+            OsString::from("backup"),
+            "new".into(),
+            "n".into(),
+            "-d".into(),
+            missing.into_os_string(),
+            "--to".into(),
+            url.into(),
+        ];
+        let Err(err) = commands::new(default_config_dir()).try_get_matches_from(&args) else {
+            anyhow::bail!("a missing source was accepted");
+        };
+        let told = hidden(&err, &args).context("an S3 target was not hidden")?;
+        assert!(!told.contains("CANARY"), "{told}");
+        assert!(
+            told.lines().next().is_some_and(|line| {
+                line.contains("Check source paths, access and types")
+                    && line.contains("rerunning the command")
+            }),
+            "{told}"
+        );
         Ok(())
     }
 

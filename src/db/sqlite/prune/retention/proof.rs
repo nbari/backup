@@ -59,6 +59,7 @@ pub(super) fn build(tx: &Transaction<'_>) -> Result<()> {
             let kind = super::super::DestinationKind::from_tag(row.get_ref(1)?.as_str()?)
                 .ok_or_else(|| anyhow!("Unknown destination kind in the catalog"))?;
             let label = crate::storage::label(kind, dest, row.get_ref(2)?.as_str()?);
+            let label = crate::utils::format::escaped_text(&label);
             ensure!(
                 covered,
                 "The kept versions lack checked pack coverage at {label}. Run verify --repair."

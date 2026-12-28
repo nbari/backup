@@ -3,6 +3,7 @@ use crate::{
         actions::{Action, new::print_recovery_phrase},
         globals::GlobalArgs,
     },
+    engine::recipients::parse_phrase,
     utils::{crypto::content_keypair, recipient::recipient_string},
 };
 use anyhow::{Result, anyhow};
@@ -43,14 +44,18 @@ fn handle_to(
     let phrase = if new {
         let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
         let phrase = Zeroizing::new(mnemonic.to_string());
-        print_recovery_phrase(out, &phrase)?;
+        print_recovery_phrase(
+            out,
+            &phrase,
+            "Write these words down and keep them off this machine. You need them to use \
+             this recipient's access.",
+        )?;
         writeln!(out)?;
         phrase
     } else {
         ask()?
     };
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
-        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+    let mnemonic = parse_phrase(&phrase)?;
     let (_, public_key) = content_keypair(&mnemonic)?;
     writeln!(out, "{}", recipient_string(&public_key))?;
     if !quiet {
@@ -117,6 +122,8 @@ mod tests {
             .find_map(|line| line.strip_prefix("[ ")?.strip_suffix(" ]"))
             .ok_or_else(|| anyhow!("no phrase printed: {out}"))?;
         assert_eq!(phrase.split_whitespace().count(), 12);
+        assert!(out.contains("You need them to use this recipient's access."));
+        assert!(!out.contains("this backup"));
         let (_, public_key) =
             content_keypair(&Mnemonic::parse_in_normalized(Language::English, phrase)?)?;
         let line = out
@@ -132,7 +139,10 @@ mod tests {
         let mut out = Vec::new();
         let err = handle_to(false, false, &mut out, given("not a phrase at all"));
         assert!(
-            err.is_err_and(|err| err.to_string() == "Invalid recovery mnemonic"),
+            err.is_err_and(|err| err.to_string().contains(
+                "Invalid recovery mnemonic. Rerun the command and enter the complete phrase, \
+                 all its words in order."
+            )),
             "a phrase that is not one was taken"
         );
         assert_eq!(out, b"");

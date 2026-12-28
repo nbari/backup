@@ -16,14 +16,14 @@ impl fmt::Display for FullDirectory {
         if self.sqlite_spill {
             return write!(
                 f,
-                "Space on this machine, not at a destination, ran out in the {} directory {} \
+                "The disk or quota on this machine, not at a destination, ran out of space in the {} directory {} \
                  or in SQLite's own temporary directory (SQLITE_TMPDIR or TMPDIR sets it)",
                 self.kind, self.path
             );
         }
         write!(
             f,
-            "The {} directory {} is out of space on this machine, not at a destination",
+            "The disk or quota for the {} directory {} is out of space on this machine, not at a destination",
             self.kind, self.path
         )
     }
@@ -40,8 +40,11 @@ fn full(err: &Error) -> bool {
         sqlite_full(cause)
             || cause
                 .downcast_ref::<io::Error>()
-                .is_some_and(|err| err.raw_os_error() == Some(libc::ENOSPC))
-            || cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOSPC)
+                .is_some_and(|err| matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)))
+            || matches!(
+                cause.downcast_ref::<rustix::io::Errno>(),
+                Some(&rustix::io::Errno::NOSPC | &rustix::io::Errno::DQUOT)
+            )
     })
 }
 

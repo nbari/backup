@@ -1,13 +1,95 @@
 # backup
 
 `backup` is an early-stage Rust CLI for building a secure, content-addressable
-backup system.
+backup system. It scans files, computes keyed content identifiers, tracks
+versions, and **compresses, encrypts, and writes deduplicated chunks in packs**
+to one or more local directories or S3-compatible buckets. It can restore
+files from any backed-up version.
 
-The implementation covers the metadata engine, key management, and the write
-path: scanning files, computing keyed content identifiers, detecting
-changes, tracking versions, and **compressing, encrypting, and writing
-deduplicated chunks in packs** to one or more destinations (local directories and
-S3-compatible buckets), and restoring the files of a version from them.
+## Quick start
+
+**Write down the 12 words `backup new` prints and keep them off this machine.**
+Every restore of file contents needs a recipient's phrase; the configuration
+directory alone cannot open the backup's files, but it lets you read file names
+and history and lets scheduled backups continue without the words. With the
+founding phrase and a destination that holds a complete published version, you
+can recover that version on another machine. An added recipient also needs the
+[backup reference](#recovering-as-a-recipient) and a publication that includes them.
+
+Release archives are available for Linux (static musl) and macOS, both x86_64
+and arm64. [Verify the download](RELEASING.md#verify-a-download) before extracting
+it; the checksum command there needs GNU `sha256sum`. On FreeBSD, build from the
+release source with `cargo build --release` and use `target/release/backup`.
+
+In a terminal, from the directory with the extracted `./backup` (or from
+`target/release` after building), paste this five-minute rehearsal. It stops
+at the first failure and uses only a new private directory, not your default
+configuration. An ordinary destination directory is fine for a rehearsal,
+not for protecting files from disk failure.
+
+At recovery, enter the words you wrote down, check the version, and type `yes`.
+Enter the words again at restore. `run` stores the version and reports whether
+it can be recovered from the destination alone; `status` shows what is on record
+without opening a destination; `verify --deep` reads and checks the stored
+copies. `recover` + `restore` + `cmp` test the words and the selected file
+without using the original catalog (`cmp` is silent if the bytes match).
+
+```sh
+backup_bin=./backup &&
+demo=$(mktemp -d) &&
+demo=$(CDPATH= cd "$demo" && pwd -P) &&
+source_dir="$demo/source" &&
+destination="$demo/destination" &&
+mkdir "$source_dir" "$demo/destination" &&
+mkdir -m 700 "$demo/recovered" &&
+printf 'hello from backup\n' > "$source_dir/note.txt" &&
+(
+    export TMPDIR="$demo" &&
+    "$backup_bin" --config "$demo/config" new first -d "$source_dir" -t "$destination" &&
+    "$backup_bin" --config "$demo/config" run first &&
+    "$backup_bin" --config "$demo/config" status first &&
+    "$backup_bin" --config "$demo/config" verify first --deep &&
+    "$backup_bin" --config "$demo/recovered" recover first --from "$destination" &&
+    "$backup_bin" --config "$demo/recovered" restore first "$source_dir/note.txt" --into "$demo/restored" &&
+    cmp "$source_dir/note.txt" "$demo/restored$source_dir/note.txt"
+)
+```
+
+`"$demo/recovered"` is for this restore only. Never run, repair, or prune from
+it. For a real handoff, [stop the original writer](#recovering-a-backup) first.
+
+**S3 instead:** Set up a host in [s3m's configuration](#s3-destinations) and
+create a disposable bucket for the rehearsal. Replace only the `destination=`
+line with `destination="s3://lab/my-bucket/${demo##*/}" &&`, using your rehearsal
+host and bucket. This gives the rehearsal its own prefix. When finished, remove
+the disposable bucket and its contents.
+
+To remove just the local rehearsal directory created above: `test -n "$demo" && rm -r -- "$demo"`.
+
+### Your first real backup
+
+To use `backup` on your `PATH`, install it separately (this replaces any
+existing `backup` at that path), then add `$HOME/.local/bin` to your `PATH`:
+
+```sh
+mkdir -p "$HOME/.local/bin" &&
+install -m 755 ./backup "$HOME/.local/bin/backup"
+```
+
+Use your real source and a writable destination on **another disk** (or an
+S3 bucket); a failed disk can take both the source and a copy on that disk.
+Check that your backup disk is mounted first: `backup new` creates missing
+directories, so otherwise it could write to the disk underneath the mount point.
+
+```sh
+backup new mybackup -d /path/to/your/files -t /mnt/backup-disk/mybackup &&
+backup run mybackup &&
+backup verify mybackup --deep
+```
+
+These are different recovery words. Save them offline and test them the same
+way by recovering into a separate empty configuration directory, then
+restoring and comparing a file. See [Usage](#usage) for more.
 
 ## Current status
 
@@ -1764,8 +1846,9 @@ each stays refused until those heads are removed by hand, and a backup whose
 every destination holds one stops its runs (see the heads a run checks,
 above).
 
-Before the recovered backup runs, stop the former host's scheduled runs: a
-backup has one writer. The destination recovered from is not counted as
+Before running, repairing or pruning from the recovered backup, stop the
+original writer, including scheduled jobs: a backup has one writer. The
+destination recovered from is not counted as
 holding a recoverable copy until the next `run` or `verify --repair` publishes
 the catalog there again. Run `backup verify mybackup` (with `--deep` to read
 every pack) before relying on the other destinations, and **before the first
@@ -2104,7 +2187,7 @@ Your recovery phrase is:
 
 [ desert palm evil short another nasty minimum filter flame cake endorse cup ]
 ...
-Please write this down and store it in a safe place.
+Write these words down and keep them off this machine. You need them to use this recipient's access.
 
 backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186
 Give this line to the owner of the backup. Keep your phrase offline; never type it on their machine.
@@ -2399,7 +2482,7 @@ for a healthy one left away longer:
 
 ```text
   /mnt/backup-a: 1 pack(s) stored, version 12 can be recovered from here alone, catalog generation 13
-  /mnt/backup-b: absent (its disk is not mounted), nothing stored; the newest version sealed here is 11, completed 2026-12-12 02:00:04 UTC (7d 0h 0m 2s ago)
+  /mnt/backup-b: absent, nothing stored; the newest version sealed here is 11, completed 2026-12-12 02:00:04 UTC (7d 0h 0m 2s ago)
 ```
 
 The run exits with status 0 when one destination at least holds and seals
@@ -2481,8 +2564,9 @@ backup status mybackup --max-age 36h --allow-behind 8d
 ```
 
 **Prune only with every disk attached, after a repair.** Prune needs every
-destination: with a disk away it refuses ("is its disk mounted?"), and with
-both attached it says "Prune has work pending." until every disk holds the
+destination. With a disk away it refuses and asks you to check the path and
+mount the original disk if applicable. With both attached it says
+"Prune has work pending." until every disk holds the
 kept versions ("Run verify --repair."). So: attach both, `verify --repair`,
 then `prune`.
 

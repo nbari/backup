@@ -134,7 +134,7 @@ async fn looked_at(
                 HeadState::Unknown(format!(
                     "{}: the head on record changed while the heads there were looked at: \
                      check again once no run is publishing",
-                    dest.name
+                    dest.display_name()
                 ))
             }),
         });
@@ -201,10 +201,10 @@ async fn look(
     floor: Option<(u64, [u8; 32])>,
     key: &Result<Option<CatalogKey>>,
 ) -> Result<HeadState> {
+    let shown = dest.display_name();
     let unread = |err: anyhow::Error| {
         HeadState::Unknown(format!(
-            "{}: the heads there cannot be looked at: {err:#}",
-            dest.name
+            "{shown}: the heads there cannot be looked at: {err:#}"
         ))
     };
     let key = match key {
@@ -226,7 +226,7 @@ async fn look(
     };
     // Held to one namespace, once its marker is the one on record, while the
     // heads are listed and read.
-    let store = match destination::marked_as_on_record(&dest.name, ident, &dest.store, key).await {
+    let store = match destination::marked_as_on_record(&shown, ident, &dest.store, key).await {
         Ok(store) => store,
         Err(err) if err.is::<destination::NotOnRecord>() => {
             return Ok(HeadState::NotThisDestination(format!("{err:#}")));
@@ -273,7 +273,7 @@ async fn look(
         }
         (fenced, ..) => fenced,
     };
-    state(catalog, &dest.name, floor, seen, fenced)
+    state(catalog, &shown, floor, seen, fenced)
 }
 
 /// What the fence makes of `seen`, whose bytes are `bytes`, once its tag is

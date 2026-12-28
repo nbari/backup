@@ -147,7 +147,12 @@ fn print_config(name: &str, result: &EditBackupResult) {
     let files: Vec<String> = result.files.iter().map(|p| escaped_path(p)).collect();
     print_section("Directories", &dirs);
     print_section("Files", &files);
-    print_section("Destinations", &result.destinations);
+    let destinations: Vec<String> = result
+        .destinations
+        .iter()
+        .map(|at| escaped_path(std::path::Path::new(at)))
+        .collect();
+    print_section("Destinations", &destinations);
     let recipients: Vec<String> = result.recipients.iter().map(recipient_line).collect();
     print_section("Recipients", &recipients);
     match &result.reference {

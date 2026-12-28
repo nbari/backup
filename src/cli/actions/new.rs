@@ -68,7 +68,12 @@ fn handle_to<W: Write>(
         // nothing stored under its keys could ever be recovered.
         // The output is let go before anything else: what is taken back may log
         // there, from a thread of its own.
-        let given = print_recovery_phrase(&mut out(), created.recovery_phrase());
+        let given = print_recovery_phrase(
+            &mut out(),
+            created.recovery_phrase(),
+            "Write these words down and keep them off this machine. Without them, or those of \
+             another recipient, nobody can restore this backup.",
+        );
         if let Err(err) = given {
             return Err(created.abandon(anyhow!(
                 "The recovery phrase could not be shown ({err}): the backup was not \
@@ -84,6 +89,7 @@ fn handle_to<W: Write>(
 pub(crate) fn print_recovery_phrase(
     out: &mut impl Write,
     recovery_phrase: &str,
+    advice: &str,
 ) -> std::io::Result<()> {
     let words: Vec<&str> = recovery_phrase.split_whitespace().collect();
 
@@ -97,10 +103,7 @@ pub(crate) fn print_recovery_phrase(
         }
     }
 
-    writeln!(
-        out,
-        "\n\nPlease write this down and store it in a safe place."
-    )?;
+    writeln!(out, "\n\n{advice}")?;
     out.flush()
 }
 
@@ -195,7 +198,10 @@ mod tests {
 
         let mut out = Vec::new();
         handle_to(new(&cfg), || &mut out, |_| {})?;
-        assert!(String::from_utf8(out)?.contains("Your recovery phrase is"));
+        let shown = String::from_utf8(out)?;
+        assert!(shown.contains("Your recovery phrase is"));
+        assert!(shown.contains("keep them off this machine"));
+        assert!(shown.contains("nobody can restore this backup"));
         SqliteCatalog::open(&cfg.join("t.db"))?;
 
         Ok(())

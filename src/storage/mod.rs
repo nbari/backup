@@ -743,27 +743,27 @@ pub enum NotMounted {
     },
 }
 
+pub(crate) const CHECK_DISK_PATH: &str =
+    ". Check its path; if it is on a disk, mount the original disk. Then rerun the command";
+
 impl fmt::Display for NotMounted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // A destination is text (its path as it was given), never a source
-        // path.
+        use crate::utils::format::escaped_path;
+
         match self {
             Self::Missing { destination } => write!(
                 f,
-                "the destination {} is not there: is its disk mounted? A run does not make \
-                 it; it is made when the destination is added",
-                destination.display()
+                "the destination {} is not there{CHECK_DISK_PATH}",
+                escaped_path(destination)
             ),
             Self::EmptyMountPoint {
                 destination,
                 namespace,
             } => write!(
                 f,
-                "the destination {} holds no directory of this backup ({namespace}): is its \
-                 disk mounted? The directory is made when the \
-                 destination is added; for a new disk, remove the destination (`backup edit \
-                 --rm-to`) and add it again (`--to`), which forgets what the old one held",
-                destination.display()
+                "the destination {} holds no directory of this backup{CHECK_DISK_PATH} \
+                 (backup directory: {namespace})",
+                escaped_path(destination)
             ),
         }
     }
@@ -785,9 +785,8 @@ pub struct NoNamespace {
 
 impl fmt::Display for NoNamespace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // A destination is text (its path as it was given), never a source
-        // path.
-        let (destination, namespace) = (self.destination.display(), &self.namespace);
+        let destination = crate::utils::format::escaped_path(&self.destination);
+        let namespace = &self.namespace;
         match &self.unsure {
             None => write!(
                 f,
@@ -1239,6 +1238,7 @@ pub fn refused_by_record(kind: DestinationKind, target: &str) -> Option<&'static
 /// has no store until `edit` points it at a place.
 #[must_use]
 pub fn skipped(target: &str) -> String {
+    let target = crate::utils::format::escaped_text(target);
     format!("{target} is detached, at no path: skipped (`backup edit` points it at one)")
 }
 

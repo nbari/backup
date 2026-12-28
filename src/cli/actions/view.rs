@@ -134,7 +134,10 @@ pub(crate) fn seal_lines(seals: &[DestinationSeal]) -> Vec<String> {
             ),
             (None, _) => "no (chunks of this version are missing)".to_string(),
         };
-        lines.push(format!("  {}: {state}", seal.label()));
+        lines.push(format!(
+            "  {}: {state}",
+            crate::utils::format::escaped_text(&seal.label())
+        ));
     }
 
     lines

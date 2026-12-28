@@ -32,9 +32,12 @@ pub(super) async fn retire(
     let mut mark = build_mark()?;
     mark.select_repack(limits)?;
     for outlet in outlets {
-        check_copies(&mark, outlet, deep)
-            .await
-            .with_context(|| format!("Checking packs at {}", outlet.name))?;
+        check_copies(&mark, outlet, deep).await.with_context(|| {
+            format!(
+                "Checking packs at {}",
+                crate::utils::format::escaped_text(outlet.name)
+            )
+        })?;
     }
     mark.check_current()?;
     *orphans = mark.check_orphan_survivors()?;
@@ -127,7 +130,8 @@ struct Replacing<'a, F> {
 
 impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
     async fn at(&self, mark: &mut RetentionMark, outlet: &Outlet<'_>) -> Result<()> {
-        mark.prepare_needed(outlet.dest_id, outlet.name)?;
+        let label = crate::utils::format::escaped_text(outlet.name);
+        mark.prepare_needed(outlet.dest_id, &label)?;
         if !mark.needs_repack()? {
             return Ok(());
         }
@@ -150,8 +154,7 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
         }
         ensure!(
             !mark.needs_repack()?,
-            "The kept versions lack checked pack coverage at {}. Run verify --repair.",
-            outlet.name
+            "The kept versions lack checked pack coverage at {label}. Run verify --repair."
         );
         if let Some(pack) = builder.and_then(Repack::finish) {
             self.write(mark, outlet, pack).await?;
@@ -238,14 +241,15 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
             },
         )
         .await?;
+        let label = crate::utils::format::escaped_text(outlet.name);
         match result {
             Wrote::Copy => {}
             Wrote::Failed(err) => {
-                return Err(err.context(format!("Writing replacement at {}", outlet.name)));
+                return Err(err.context(format!("Writing replacement at {label}")));
             }
-            Wrote::Foreign => anyhow::bail!("Replacement conflicts at {}", outlet.name),
+            Wrote::Foreign => anyhow::bail!("Replacement conflicts at {label}"),
             Wrote::Refused(reason) => {
-                anyhow::bail!("Replacement refused at {}: {reason}", outlet.name)
+                anyhow::bail!("Replacement refused at {label}: {reason}")
             }
         }
         mark.after_repack_writes()?;
@@ -312,7 +316,7 @@ async fn baseline(
                 .iter()
                 .any(|credit| credit.dest_id == at.dest_id && tip_matches(credit, tip))),
             "The baseline is no longer the highest catalog at {}",
-            at.name
+            crate::utils::format::escaped_text(at.name)
         );
     }
     mark.after_repack_writes()

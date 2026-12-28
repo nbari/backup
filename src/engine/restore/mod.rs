@@ -903,11 +903,11 @@ fn sources(
         match Store::open(destination.kind, &destination.target, namespace) {
             Ok(Some(store)) => sources.push(Source {
                 id: destination.id,
-                name: destination.label(),
+                name: destination.display_label(),
                 store: store.for_owner(owner),
             }),
             Ok(None) => {}
-            Err(err) => unread.push(format!("{}: {err:#}", destination.label())),
+            Err(err) => unread.push(format!("{}: {err:#}", destination.display_label())),
         }
     }
     (sources, unread)

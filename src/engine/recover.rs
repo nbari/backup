@@ -37,10 +37,11 @@ use crate::{
             recovery::assemble,
             slot::Slot,
         },
-        create::{Staging, check_name, directory_of, ensure_names_free, put_in_place},
+        create::{PlaceFor, Staging, check_name, directory_of, ensure_names_free, put_in_place},
         destination::{MarkerVerdict, judge_marker},
         lock::CatalogLock,
         published::{MARKER_LEN, read_marker},
+        recipients::{ENTER_COMPLETE_PHRASE, parse_phrase},
         scratch::ScratchDirectory,
         wkey,
     },
@@ -55,7 +56,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, anyhow};
-use bip39::{Language, Mnemonic};
+use bip39::Mnemonic;
 use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -201,6 +202,7 @@ impl Recovery {
             &config_dir.join(format!("{name}.db")),
             &wkey::wkey_path(&config_dir, name),
             name,
+            PlaceFor::Recover,
         )?;
         Ok(Self {
             config_dir,
@@ -285,8 +287,13 @@ impl Recovery {
         let from = from.as_str();
         let reference = reference.map(Reference::parse).transpose()?;
         let phrase = phrase()?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
-            .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+        let mnemonic = parse_phrase(&phrase).map_err(|err| {
+            if reference.is_none() {
+                anyhow!("{err} {ADDED_RECIPIENT_REFERENCE}")
+            } else {
+                err
+            }
+        })?;
         drop(phrase);
         let (keys, expect) = keys_for(
             kind,
@@ -301,10 +308,10 @@ impl Recovery {
         let _recovering = lock_directory(&self.config_dir)?;
         if let Some(other) = catalog_of(&self.config_dir, &keys)? {
             return Err(anyhow!(
-                "The backup \"{other}\" in this configuration directory is this backup: it \
-                 would have two catalogs, each writing at its destinations. Remove that one \
-                 (`{other}.db` and `{other}.wkey`) to recover it as \"{}\"",
-                self.name
+                "The backup \"{other}\" in {} is this backup. Rerun `recover` with `--config` \
+                 pointing to a new, empty directory. Do not use both catalogs to write to \
+                 the destinations.",
+                escaped_path(&self.config_dir)
             ));
         }
 
@@ -351,7 +358,7 @@ impl Recovery {
             return Err(given_up(&staging, err));
         }
         let db_path = self.config_dir.join(format!("{}.db", self.name));
-        if let Err(error) = put_in_place(&staging, &db_path, &keys) {
+        if let Err(error) = put_in_place(&staging, &db_path, &keys, PlaceFor::Recover) {
             return Err(if damaged.is_empty() {
                 error
             } else {
@@ -393,7 +400,12 @@ impl Recovery {
                 let on_record = found
                     .open_into(&staging, keys, &self.config_dir)
                     .await
-                    .with_context(|| format!("cannot recover the catalog at {from}"))?;
+                    .with_context(|| {
+                        format!(
+                            "cannot recover the catalog at {}",
+                            escaped_path(Path::new(from))
+                        )
+                    })?;
                 let probed = found.probe(&on_record, keys).await;
                 let staged = found.adopt(&staging, from, &on_record, &probed)?;
                 found.reopen(&staged, keys, &on_record, &probed).await?;
@@ -470,9 +482,10 @@ impl Selection {
         self.asked_within()?;
         match self.at_least {
             Some(least) if generation < least => Err(anyhow!(
-                "{from}: the newest authenticated catalog there is generation {generation}, \
+                "{}: the newest authenticated catalog there is generation {generation}, \
                  below generation {least} given with --at-least: the destination was rolled \
-                 back, or that catalog was never published there. Nothing was installed"
+                  back, or that catalog was never published there. Nothing was installed",
+                escaped_path(Path::new(from))
             )),
             _ => Ok(()),
         }
@@ -596,7 +609,7 @@ pub(crate) fn uncontradicted(
     at: &str,
 ) -> Result<(), Contradicted> {
     let why = witnesses.iter().find_map(|witness| {
-        let name = &witness.name;
+        let name = crate::utils::format::escaped_text(&witness.name);
         match witness.seen {
             Witnessed::Newer(newer) => Some(format!(
                 "{name} holds generation {newer} of the catalog, newer than generation \
@@ -693,9 +706,10 @@ fn place_of(from: &str) -> Result<(DestinationKind, String)> {
                  is not shown: it may carry keys)"
             ))
         }
-        DestinationKind::Filesystem if !Path::new(from).is_absolute() => {
-            Err(anyhow!("Destination path must be absolute: {from}"))
-        }
+        DestinationKind::Filesystem if !Path::new(from).is_absolute() => Err(anyhow!(
+            "Destination path must be absolute: {}",
+            escaped_path(Path::new(from))
+        )),
         DestinationKind::Filesystem => Ok((DestinationKind::Filesystem, from.to_string())),
         DestinationKind::Detached => Err(anyhow!(
             "A backup can be recovered only from a path or an S3 target, not {from}"
@@ -709,6 +723,7 @@ fn place_of(from: &str) -> Result<(DestinationKind, String)> {
 /// without the backup's namespace is the phrase of another backup, or of none
 /// there; anything else is the error of the look.
 fn first_open_failed(from: &str, err: &anyhow::Error) -> anyhow::Error {
+    let path = escaped_path(Path::new(from));
     let away = err
         .chain()
         .find_map(|cause| cause.downcast_ref::<NotMounted>());
@@ -718,28 +733,35 @@ fn first_open_failed(from: &str, err: &anyhow::Error) -> anyhow::Error {
         .map(|found| found.unsure.clone());
     match (away, unsure) {
         (Some(NotMounted::Missing { .. }), _) => anyhow!(
-            "The destination {from} is not there: is its disk mounted? Check the destination."
+            "The destination {path} is not there. Check its path; if it is on a disk, mount \
+             the original disk. Then rerun recovery."
         ),
         (Some(NotMounted::EmptyMountPoint { .. }), _) => anyhow!(
-            "{} If {from} is where a disk is mounted, nothing is mounted there now: mount it.",
+            "{} If {path} is where a disk is mounted, nothing is mounted there now: mount \
+             the original disk.",
             no_backup_of_the_phrase(from)
         ),
         (None, Some(None)) => anyhow!("{}", no_backup_of_the_phrase(from)),
         (None, Some(Some(why))) => anyhow!(
-            "{} Whether a volume is mounted at {from} cannot be told: {why}",
+            "{} Whether a volume is mounted at {path} cannot be told: {why}",
             no_backup_of_the_phrase(from)
         ),
-        (None, None) => anyhow!("{from}: {err:#}"),
+        (None, None) => anyhow!("{path}: {err:#}"),
     }
 }
+
+const ADDED_RECIPIENT_REFERENCE: &str =
+    "If you are an added recipient, give the backup reference with --reference.";
 
 /// What a recovery says when nothing of the backup of its phrase is at
 /// `from`: the phrase is a valid one (it gave the backup's keys), so it is
 /// another backup's, or the destination holds none.
 fn no_backup_of_the_phrase(from: &str) -> String {
+    let from = crate::utils::format::escaped_path(Path::new(from));
     format!(
-        "No backup of this recovery phrase is at {from}: the phrase is a valid one, and it opens \
-         another backup or none here. Check the phrase and the destination."
+        "No backup of this recovery phrase is at {from}. Check the destination and use this \
+         backup's founding phrase: rerun recovery and {ENTER_COMPLETE_PHRASE}. \
+         {ADDED_RECIPIENT_REFERENCE}"
     )
 }
 
@@ -758,10 +780,17 @@ async fn marker_at(store: &Store, kind: DestinationKind, from: &str) -> Result<V
         Ok(marker) => return Ok(marker),
         Err(err) => err,
     };
+    let from = escaped_path(Path::new(from));
     let unread = |err: &anyhow::Error| anyhow!("{from}: the marker of the destination: {err:#}");
     let absent = err.is::<Absent>() || matches!(store.head(&ObjectKey::Marker).await, Ok(None));
     if !absent {
-        return Err(unread(&err));
+        let mut told = unread(&err);
+        // A key scoped to the backup is refused at the namespace of the
+        // phrase of an added recipient.
+        if kind == DestinationKind::S3 {
+            told = anyhow!("{told:#}. {ADDED_RECIPIENT_REFERENCE}");
+        }
+        return Err(told);
     }
     let heads = store.highest().await;
     let found = match (kind, heads) {
@@ -772,7 +801,7 @@ async fn marker_at(store: &Store, kind: DestinationKind, from: &str) -> Result<V
                  phrase is at {from} (other objects were not looked for): the phrase is a valid \
                  one, and it opens another backup here or none, or this backup's marker and \
                  heads were removed there. Check the phrase and the destination. Nothing can be \
-                 recovered from it."
+                 recovered from it. {ADDED_RECIPIENT_REFERENCE}"
             ));
         }
         (DestinationKind::S3, Err(look)) => {
@@ -877,13 +906,15 @@ async fn recipient_keys(
     reference: &Reference,
 ) -> Result<BackupKeys> {
     let namespace = Namespace::of(reference.public_key());
-    let store = Store::open(kind, from, &namespace)
+    let opened = Store::open(kind, from, &namespace);
+    let from = escaped_path(Path::new(from));
+    let store = opened
         .map_err(|err| anyhow!("{from}: {err:#}"))?
         .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?;
     let store = store.pinned().await.map_err(|err| {
         anyhow!(
-            "No backup of this reference is at {from} (another backup's, or a disk that is not \
-             mounted): {err:#}"
+            "No backup of this reference is at {from} (another backup's, or a disk that is \
+                 not mounted): {err:#}"
         )
     })?;
     let generation = match generation {
@@ -1350,14 +1381,16 @@ impl Found {
         expect: Option<PublicKey>,
     ) -> Result<Self> {
         let namespace = Namespace::of(&keys.public_key);
+        let path = escaped_path(Path::new(from));
         let store = Store::open(kind, from, &namespace)
-            .map_err(|err| anyhow!("{from}: {err:#}"))?
-            .ok_or_else(|| anyhow!("{from} has no store"))?;
+            .map_err(|err| anyhow!("{path}: {err:#}"))?
+            .ok_or_else(|| anyhow!("{path} has no store"))?;
         let store = store
             .pinned()
             .await
             .map_err(|err| first_open_failed(from, &err))?;
         let marker = marker_at(&store, kind, from).await?;
+        let from = path;
         let ident =
             read_marker(&keys.catalog_key, &marker).map_err(|err| anyhow!("{from}: {err:#}"))?;
 
@@ -1705,8 +1738,9 @@ impl Found {
             _ if read(from) => from.to_string(),
             _ => {
                 return Err(anyhow!(
-                    "{from} leads to another directory than the one recovered from: it changed \
-                     meanwhile"
+                    "{} leads to another directory than the one recovered from: it changed \
+                     meanwhile",
+                    escaped_path(Path::new(from))
                 ));
             }
         };
@@ -1889,7 +1923,22 @@ mod tests {
         testing::{TempRoot, namespace_dir},
     };
     use crate::utils::hash::BlobDigest;
+    use bip39::Language;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn uncertain_mount_details_escape_the_path_each_time() {
+        let from = "/disk\nrecovery";
+        let source = anyhow::Error::new(NoNamespace {
+            destination: PathBuf::from(from),
+            namespace: "test-namespace".to_string(),
+            unsure: Some("mount status unavailable".to_string()),
+        });
+        let shown = format!("{:?}", first_open_failed(from, &source));
+        assert_eq!(shown.matches(r"/disk\x0Arecovery").count(), 2, "{shown}");
+        assert!(!shown.contains(from), "{shown}");
+        assert!(shown.contains("mount status unavailable"), "{shown}");
+    }
 
     #[tokio::test]
     async fn an_invalid_reference_is_refused_without_asking_for_a_phrase() -> Result<()> {
@@ -2138,6 +2187,36 @@ mod tests {
     /// backup apart from a disk that is not there, from the backup's
     /// directory without its marker, and from a marker that cannot be read.
     #[tokio::test]
+    async fn recovery_refuses_a_name_taken_after_confirmation() -> Result<()> {
+        let fx = fixture_of(1).await?;
+        let from = fx.dest(0)?.to_str().context("nontext destination")?;
+        let cfg = fx.other_host("new-host")?;
+        let occupied = cfg.join("t.db-wal");
+        let err = Recovery::begin(&cfg, "t")?
+            .recover(
+                from,
+                None,
+                || Ok(Zeroizing::new(fx.phrase.clone())),
+                |_| {
+                    fs::write(&occupied, b"leftover")?;
+                    Ok(true)
+                },
+            )
+            .await
+            .err()
+            .context("recovery installed a catalog over a leftover name")?;
+        let shown = format!("{err:#}");
+        assert!(shown.contains(&escaped_path(&occupied)), "{shown}");
+        assert!(
+            shown.contains("`--config` pointing to a new, empty directory"),
+            "{shown}"
+        );
+        assert!(!cfg.join("t.db").exists());
+        assert_eq!(fs::read(&occupied)?, b"leftover");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_recovery_tells_what_its_first_look_found() -> Result<()> {
         let fx = fixture().await?;
         let from = fx.dest(0)?;
@@ -2153,20 +2232,33 @@ mod tests {
         };
         let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
         let phrase_of_another = format!(
-            "No backup of this recovery phrase is at {}: the phrase is a valid one, and it opens \
-             another backup or none here. Check the phrase and the destination.",
-            from.display()
+            "No backup of this recovery phrase is at {}. Check the destination and use this \
+             backup's founding phrase: rerun recovery and enter the complete phrase, all its \
+             words in order.",
+            crate::utils::format::escaped_path(from)
         );
 
         let said = told(fx.recover(&cfg, from, None, &other.to_string()).await)?;
         assert!(said.starts_with(&phrase_of_another), "{said}");
+        assert!(
+            said.contains("give the backup reference with --reference"),
+            "{said}"
+        );
         assert!(!said.contains("marker"), "{said}");
+        let said = told(fx.recover(&cfg, from, None, "not a phrase").await)?;
+        assert!(said.starts_with("Invalid recovery mnemonic."), "{said}");
+        assert!(
+            said.contains("give the backup reference with --reference"),
+            "{said}"
+        );
 
         let away = from.with_file_name("away");
         fs::rename(from, &away)?;
         let said = told(fx.recover(&cfg, from, None, &fx.phrase).await)?;
         assert!(
-            said.contains("is not there: is its disk mounted?"),
+            said.contains(
+                "is not there. Check its path; if it is on a disk, mount the original disk."
+            ),
             "{said}"
         );
         assert!(
@@ -2596,7 +2688,11 @@ mod tests {
         stamp(&same, 45)?;
         refused(
             fx.recover(&cfg, from, None, &fx.phrase).await,
-            "The backup \"old\" in this configuration directory is this backup",
+            &format!(
+                "The backup \"old\" in {} is this backup. Rerun `recover` with `--config` \
+                 pointing to a new, empty directory",
+                escaped_path(&cfg)
+            ),
         )?;
         stamp(&same, 44)?;
         refused(
@@ -3197,8 +3293,13 @@ mod tests {
         let from = fx.dest(0)?;
         let existing = fx.recover(&fx.cfg, from, None, &fx.phrase).await;
         assert!(
-            existing.is_err_and(|err| err.to_string().contains("already exists")),
-            "a backup was recovered over another"
+            existing.is_err_and(|err| {
+                let shown = err.to_string();
+                shown.starts_with("A backup with the name 't' already exists.")
+                    && shown.contains(&escaped_path(&fx.cfg))
+                    && shown.contains("`--config` pointing to a new, empty directory")
+            }),
+            "recovery did not refuse with advice for the selected configuration"
         );
 
         let cfg = fx.other_host("new-host")?;

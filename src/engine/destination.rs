@@ -438,7 +438,7 @@ pub(crate) async fn admit(
     store: &Store,
     key: &CatalogKey,
 ) -> Result<Admitted> {
-    let target = &destination.label();
+    let target = &destination.display_label();
     let (store, tip) = pin_and_fence(catalog, destination, store, key).await?;
     // The authenticated tip becomes the floor before we trust the records here.
     if let Some(tip) = &tip
@@ -515,7 +515,7 @@ async fn pin_for(
     key: &CatalogKey,
     prune: bool,
 ) -> Result<(Store, Option<Tip>)> {
-    let target = &destination.label();
+    let target = &destination.display_label();
     let ident = destination.ident.ok_or_else(|| {
         anyhow!("{target} was not enrolled: remove it (`backup edit --rm-to`) and add it again")
     })?;
@@ -655,7 +655,7 @@ async fn take_tip(
     ident: [u8; 16],
     prune: bool,
 ) -> Result<Option<Tip>> {
-    let target = &destination.label();
+    let target = &destination.display_label();
     let floor = destination.heads.floor;
     let tip = match store.highest().await? {
         None => None,

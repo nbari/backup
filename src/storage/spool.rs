@@ -200,13 +200,7 @@ impl Scratch {
 
     /// Add the temporary directory to an error from its file.
     fn trouble(&self, err: io::Error) -> io::Error {
-        io::Error::new(
-            err.kind(),
-            ScratchFileError {
-                directory: escaped_path(&self.directory),
-                cause: err,
-            },
-        )
+        scratch_file_error(&self.directory, err)
     }
 
     fn write(&self, file: &mut File, bytes: &[u8]) -> io::Result<usize> {
@@ -262,6 +256,16 @@ pub(crate) struct ScratchFileError {
     cause: io::Error,
 }
 
+fn scratch_file_error(directory: &Path, cause: io::Error) -> io::Error {
+    io::Error::new(
+        cause.kind(),
+        ScratchFileError {
+            directory: escaped_path(directory),
+            cause,
+        },
+    )
+}
+
 impl fmt::Display for ScratchFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -269,8 +273,8 @@ impl fmt::Display for ScratchFileError {
             "cannot keep a temporary file in the temporary directory {}: {}",
             self.directory, self.cause
         )?;
-        if self.cause.raw_os_error() == Some(libc::ENOSPC) {
-            f.write_str(" (this machine is out of space there, not a destination)")?;
+        if matches!(self.cause.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+            f.write_str(" (the disk or quota on this machine is out of space, not a destination)")?;
         }
         Ok(())
     }
@@ -446,6 +450,7 @@ impl Spool {
         }
         Spooled {
             digest: self.digester.digest(),
+            directory: Some(self.scratch.directory),
             body: Arc::new(self.body),
             parts: self.parts.map(|parts| Arc::new(parts.finish())),
         }
@@ -545,6 +550,7 @@ impl Write for Spool {
 #[derive(Clone)]
 pub struct Spooled {
     body: Arc<Body>,
+    directory: Option<Arc<Path>>,
     digest: BlobDigest,
     parts: Option<Arc<PartDigests>>,
 }
@@ -555,6 +561,7 @@ impl Spooled {
     pub fn of(blob: Vec<u8>) -> Self {
         Self {
             digest: BlobDigest::of(&blob),
+            directory: None,
             body: Arc::new(Body::Memory(blob, None)),
             parts: None,
         }
@@ -591,7 +598,7 @@ impl Spooled {
             Body::File(file) => loop {
                 match file.read_at(buf, offset) {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    read => return read,
+                    read => return read.map_err(|err| self.read_error(err)),
                 }
             },
         }
@@ -619,32 +626,33 @@ impl Spooled {
     /// Returns an error if the object cannot be read in full,
     /// or if `out` cannot be written to.
     pub fn write_to<W: Write + ?Sized>(&self, out: &mut W) -> io::Result<()> {
-        let file = match &*self.body {
-            Body::Memory(blob, _) => return out.write_all(blob),
-            Body::File(file) => file,
-        };
+        if let Some(blob) = self.in_memory() {
+            return out.write_all(blob);
+        }
 
         let mut buffer = vec![0_u8; COPY_LEN];
         let mut offset = 0_u64;
         while offset < self.digest.len {
-            let size = match file.read_at(&mut buffer, offset) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "a spooled blob ends before its length",
-                    ));
-                }
-                Ok(size) => size,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            };
-            let left = usize::try_from(self.digest.len - offset).unwrap_or(usize::MAX);
-            let part = buffer.get(..size.min(left)).unwrap_or_default();
+            let size = self.read_at(&mut buffer, offset)?;
+            if size == 0 {
+                return Err(self.read_error(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "a spooled blob ends before its length",
+                )));
+            }
+            let part = buffer.get(..size).unwrap_or_default();
             out.write_all(part)?;
             offset = offset.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
         }
 
         Ok(())
+    }
+
+    fn read_error(&self, err: io::Error) -> io::Error {
+        match &self.directory {
+            Some(directory) => scratch_file_error(directory, err),
+            None => err,
+        }
     }
 }
 
@@ -839,6 +847,42 @@ mod tests {
         spooled.write_to(&mut written)?;
         assert_eq!(written, b"firstthen");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_spooled_names_scratch_for_a_short_file_backed_spool() -> Result<()> {
+        use crate::storage::{BlobStore, ObjectKey, local::LocalStore};
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("scratch\nhere");
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(&destination)?;
+        let scratch = Scratch::new(&dir).keeping_in_memory(0);
+        let mut spool = scratch.spool();
+        spool.write_all(b"sealed")?;
+        let Body::File(file) = &spool.body else {
+            anyhow::bail!("the spool did not spill");
+        };
+        file.set_len(0)?;
+        let blob = spool.finish();
+        let key = ObjectKey::CatalogPiece(blob.digest());
+        let store = LocalStore::new(&destination);
+        let Err(err) = store.create_spooled(&key, &blob).await else {
+            anyhow::bail!("the truncated spool was accepted");
+        };
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains(&format!("temporary directory {}", escaped_path(&dir))),
+            "{shown}"
+        );
+        assert!(shown.contains("ends before its length"), "{shown}");
+        assert!(!shown.contains(&escaped_path(&destination)), "{shown}");
         Ok(())
     }
 

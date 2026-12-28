@@ -413,7 +413,7 @@ async fn ordinary_head_keeps_status_first_and_probes_only_denials() -> Result<()
         .err()
         .context("expected a denied HEAD")?;
     assert_eq!(kind(&err), Some(Kind::AccessDenied));
-    assert!(err.to_string().contains("check the keys"));
+    assert!(err.to_string().contains("check the credentials"));
     assert_eq!(mock.state().log.len(), 2);
     Ok(())
 }
@@ -514,7 +514,7 @@ async fn a_stalled_diagnostic_head_returns_the_original_denial() -> Result<()> {
         .err()
         .context("expected the original denial")?;
     assert_eq!(kind(&err), Some(Kind::AccessDenied));
-    assert!(err.to_string().contains("check the keys"));
+    assert!(err.to_string().contains("check the credentials"));
     assert_eq!(mock.state().log.len(), 2);
     Ok(())
 }
@@ -537,7 +537,7 @@ async fn a_clock_the_server_refuses_is_named_by_every_read_and_an_upload_start()
             let shown = format!("{err:#}");
             assert_eq!(kind(&err), Some(Kind::AccessDenied), "{shown}");
             assert_eq!(shown.contains("set this machine's clock"), clock, "{shown}");
-            assert_eq!(shown.contains("check the keys"), !clock, "{shown}");
+            assert_eq!(shown.contains("check the credentials"), !clock, "{shown}");
         }
     }
     Ok(())

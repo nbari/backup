@@ -1742,6 +1742,7 @@ async fn a_full_spool_reports_its_directory_and_leaves_no_version() -> Result<()
         "{shown}"
     );
     assert!(shown.contains("not a destination"), "{shown}");
+    assert!(shown.contains("disk or quota"), "{shown}");
     assert!(shown.contains("No new version was recorded"), "{shown}");
     assert_eq!(backup.catalog()?.latest_version()?, None);
     Ok(())

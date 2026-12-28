@@ -103,7 +103,12 @@ impl Created {
     /// one: an error after that leaves only the key cache out, which the
     /// phrase gives again.
     pub fn finish(self) -> Result<CreateBackupResult> {
-        match put_in_place(&self.staging, &self.result.db_path, &self.keys) {
+        match put_in_place(
+            &self.staging,
+            &self.result.db_path,
+            &self.keys,
+            PlaceFor::New,
+        ) {
             Ok(()) => Ok(self.result),
             // Not in place: the markers are of no backup.
             Err(err) if err.is::<NotPlaced>() => Err(self.written.taken_back(err)),
@@ -151,13 +156,14 @@ pub(crate) fn put_in_place(
     staging: &Staging,
     db_path: &Path,
     keys: &crate::utils::crypto::BackupKeys,
+    command: PlaceFor,
 ) -> Result<()> {
     let config_dir = db_path.parent().unwrap_or_else(|| Path::new("/"));
     let name = &staging.name;
     // Under the lock, and looked at again: nothing is replaced, and the
     // catalog goes in place only where no file of another is beside it.
     let wkey_path = wkey::wkey_path(config_dir, name);
-    let placed = ensure_names_free(db_path, &wkey_path, name).and_then(|()| {
+    let placed = ensure_names_free(db_path, &wkey_path, name, command).and_then(|()| {
         super::lock::prepare_reader_lock(db_path, &staging.catalog())?;
         std::fs::rename(staging.catalog(), db_path)
             .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))
@@ -535,7 +541,7 @@ pub(crate) fn make_destination_directories<'a>(
         .iter()
         .filter(|dest| dest.kind == DestinationKind::Filesystem)
     {
-        let label = dest.label();
+        let label = dest.display_label();
         seen.push((Place::of(&dest.target, &label)?.0, label));
     }
     let name = std::ffi::OsStr::new(namespace.as_str());
@@ -673,7 +679,7 @@ pub(crate) fn create_with_probes(
 
     // Whatever is there under a name this backup would use (a link to a
     // catalog included) is not this `new`'s: it is not taken over.
-    ensure_names_free(&db_path, &wkey_path, &request.name)?;
+    ensure_names_free(&db_path, &wkey_path, &request.name, PlaceFor::New)?;
 
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
@@ -986,14 +992,42 @@ fn sync_directory(directory: &Path) -> Result<()> {
         .map_err(|err| anyhow!("Cannot sync {}: {err}", escaped_path(directory)))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PlaceFor {
+    New,
+    Recover,
+}
+
 /// Refuse to make the backup `name` where anything is under one of the names
 /// it keeps its files at (see [`made_paths`]): none of it is taken over.
 ///
 /// # Errors
 /// Returns an error that names what is there, or says that it cannot be told.
-pub(crate) fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) -> Result<()> {
+pub(crate) fn ensure_names_free(
+    db_path: &Path,
+    wkey_path: &Path,
+    name: &str,
+    command: PlaceFor,
+) -> Result<()> {
+    let retry = match command {
+        PlaceFor::New => "Rerun `new` with a different name.",
+        PlaceFor::Recover => "Rerun `recover` with `--config` pointing to a new, empty directory.",
+    };
+    let dir = db_path
+        .parent()
+        .ok_or_else(|| anyhow!("Catalog has no directory"))?;
     if !is_absent(db_path)? {
-        return Err(anyhow!("A backup with the name '{name}' already exists"));
+        let config = escaped_path(dir);
+        let advice = match command {
+            PlaceFor::New => format!(
+                "To inspect it, run `backup --config <directory> show {name}` with the same \
+                 configuration directory ({config}). {retry}"
+            ),
+            PlaceFor::Recover => format!("It is in the configuration directory {config}. {retry}"),
+        };
+        return Err(anyhow!(
+            "A backup with the name '{name}' already exists. {advice}"
+        ));
     }
     // What a backup of the name published from is not this one's either.
     let publication = db_path
@@ -1005,8 +1039,7 @@ pub(crate) fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) ->
     {
         if !is_absent(&left)? {
             return Err(anyhow!(
-                "{} is left from a backup named '{name}' that is not there any more: remove \
-                 it to create the backup again",
+                "{} is left from a backup named '{name}'. {retry}",
                 escaped_path(&left)
             ));
         }
@@ -1017,9 +1050,6 @@ pub(crate) fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) ->
         .as_encoded_bytes()
         .to_ascii_lowercase();
     prefix.extend_from_slice(b".format-");
-    let dir = db_path
-        .parent()
-        .ok_or_else(|| anyhow!("Catalog has no directory"))?;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry
@@ -1029,7 +1059,7 @@ pub(crate) fn ensure_names_free(db_path: &Path, wkey_path: &Path, name: &str) ->
             .is_some_and(|name| name.eq_ignore_ascii_case(&prefix))
         {
             return Err(anyhow!(
-                "{} is left from a backup named '{name}'. Move it away to create the backup again.",
+                "{} is left from a backup named '{name}'. {retry}",
                 escaped_path(&entry.path())
             ));
         }
@@ -1084,6 +1114,64 @@ pub(crate) fn get_unique_dir_parents(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refuses_leftover(file: &str) -> Result<()> {
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let cfg = tmp.path().join("cfg\nhere");
+        let src = tmp.path().join("src");
+        make_config_dir(&cfg)?;
+        std::fs::create_dir(&src)?;
+        let left = cfg.join(file);
+        std::fs::write(&left, b"leftover")?;
+        let Err(err) = create(CreateBackupRequest {
+            retention: Vec::new(),
+            name: "t".to_string(),
+            config_dir: cfg,
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: Vec::new(),
+        }) else {
+            bail!("new accepted a leftover name");
+        };
+        let shown = format!("{err:#}");
+        assert!(shown.contains(&escaped_path(&left)), "{shown}");
+        assert!(
+            shown.contains("Rerun `new` with a different name"),
+            "{shown}"
+        );
+        assert_eq!(std::fs::read(left)?, b"leftover");
+        Ok(())
+    }
+
+    #[test]
+    fn new_refuses_leftover_journal() -> Result<()> {
+        refuses_leftover("t.db-journal")
+    }
+
+    #[test]
+    fn new_refuses_leftover_wal() -> Result<()> {
+        refuses_leftover("t.db-wal")
+    }
+
+    #[test]
+    fn new_refuses_leftover_shm() -> Result<()> {
+        refuses_leftover("t.db-shm")
+    }
+
+    #[test]
+    fn new_refuses_leftover_key_cache() -> Result<()> {
+        refuses_leftover("t.wkey")
+    }
+
+    #[test]
+    fn new_refuses_leftover_publication() -> Result<()> {
+        refuses_leftover(".t.publish")
+    }
+
+    #[test]
+    fn new_refuses_leftover_old_format() -> Result<()> {
+        refuses_leftover("T.DB.FORMAT-48")
+    }
 
     #[test]
     fn destination_names_reserve_publications_and_scratch_with_names() {
@@ -1236,7 +1324,16 @@ mod tests {
         let Err(err) = created(request()) else {
             return Err(anyhow!("a finished backup was made anew"));
         };
-        assert!(err.to_string().contains("already exists"), "{err:#}");
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with("A backup with the name 't' already exists.")
+                && shown
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("`backup --config <directory> show t`")
+                        && line.contains(&escaped_path(&cfg))),
+            "{shown}"
+        );
 
         Ok(())
     }

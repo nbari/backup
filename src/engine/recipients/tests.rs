@@ -478,15 +478,16 @@ async fn adding_needs_the_phrase_of_an_active_recipient() -> Result<()> {
         add((&fx.cfg, "t"), &string_of(PHRASE_B)?, no_phrase, &|_| {}),
         "no terminal",
     )?;
-    refused(fx.add(PHRASE_B, wrong), "Invalid recovery mnemonic")?;
     refused(
-        fx.add(PHRASE_B, unrelated),
-        "Incorrect mnemonic: it is not the phrase of a recipient of backup \"t\"",
+        fx.add(PHRASE_B, wrong),
+        "enter the complete phrase, all its words in order",
     )?;
-    refused(
-        fx.add(PHRASE_B, PHRASE_B),
-        "Incorrect mnemonic: it is not the phrase of a recipient of backup \"t\"",
-    )?;
+    for phrase in [unrelated, PHRASE_B] {
+        refused(
+            fx.add(PHRASE_B, phrase),
+            "Incorrect mnemonic for backup \"t\". Use an active recipient's phrase",
+        )?;
+    }
     assert_eq!(rows()?, 1);
 
     // B stopped while being added: its phrase adds nobody.
@@ -1018,7 +1019,7 @@ async fn a_recipient_phrase_unlocks_the_key_cache() -> Result<()> {
     for (phrase, told) in [
         (
             UNRELATED,
-            "Incorrect mnemonic: it is not the phrase of a recipient of backup \"t\"",
+            "Incorrect mnemonic for backup \"t\". Use an active recipient's phrase",
         ),
         (PHRASE_C, "is still being added"),
     ] {

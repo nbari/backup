@@ -18,7 +18,8 @@
 use super::{
     AlreadyThere, BlobStore, CatalogObjects, Generation, InventoryEntry, Namespace, NoNamespace,
     NotMounted, ObjectFamily, ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed,
-    Undecided, digest_from_name, pack_listing, spool::Spooled,
+    Undecided, digest_from_name, pack_listing,
+    spool::{ScratchFileError, Spooled},
 };
 use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Context, Result, anyhow, bail};
@@ -605,6 +606,9 @@ impl LocalStore {
         let path = parent_path.join(name);
         match mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
             Ok(()) | Err(Errno::EXIST) => {}
+            Err(err @ (Errno::NOSPC | Errno::DQUOT)) => {
+                return Err(destination_full("make", &path, err.into()));
+            }
             Err(err) => return Err(entry_error("make", &path, err)),
         }
         let directory = open_directory_below(parent, name)
@@ -724,7 +728,7 @@ impl Denied {
 /// in a slash, [`without_trailing_slash`]): a link that leads nowhere, a file, or a
 /// path through something that is not a directory is another error.
 fn base_refused(base: &Path, err: Errno) -> anyhow::Error {
-    let refused = |why: &str| anyhow!("cannot open the destination {}: {why}", base.display());
+    let refused = |why: &str| anyhow!("cannot open the destination {}: {why}", escaped_path(base));
     match err {
         Errno::NOENT => {
             match rustix::fs::statat(
@@ -801,9 +805,10 @@ fn sync_directory_fd(directory: &OwnedFd, path: &Path, durability: Durability) -
         {
             Ok(false)
         }
-        Err(err) => Err(anyhow!(
-            "cannot sync the directory {}: {err}",
-            path.display()
+        Err(err) => Err(destination_write_error(
+            "sync the directory",
+            path,
+            err.into(),
         )),
     }
 }
@@ -1644,10 +1649,10 @@ fn create_by_link(
 ) -> Result<Fingerprint> {
     let object = path.join(name);
     let (tmp, mut file) = temporary_file(tmp_directory, tmp_path, name)?;
-    let written = blob.write_to(&mut file).and_then(|()| sync_object(&file));
+    let written = write_object(blob, &mut file, &object);
     if let Err(err) = written {
         let _ = unlinkat(tmp_directory, tmp.as_str(), AtFlags::empty());
-        return Err(anyhow!("cannot write {}: {err}", object.display()));
+        return Err(err);
     }
 
     let linked = match linkat(
@@ -1672,8 +1677,41 @@ fn create_by_link(
             Ok(fingerprint(&rustix::fs::fstat(&file)?))
         }
         Err(Errno::EXIST) => confirm(directory, path, name, blob, durability),
+        Err(err @ (Errno::NOSPC | Errno::DQUOT)) => {
+            Err(destination_full("create", &object, err.into()))
+        }
         Err(err) => Err(entry_error("create", &object, err)),
     }
+}
+
+fn write_object(blob: &Spooled, file: &mut std::fs::File, path: &Path) -> Result<()> {
+    blob.write_to(file).map_err(|err| {
+        if err
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ScratchFileError>)
+        {
+            err.into()
+        } else {
+            destination_write_error("write", path, err)
+        }
+    })?;
+    sync_object(file).map_err(|err| destination_write_error("sync", path, err))
+}
+
+fn destination_write_error(action: &str, path: &Path, err: io::Error) -> anyhow::Error {
+    if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        destination_full(action, path, err)
+    } else {
+        anyhow::Error::new(err).context(format!("cannot {action} {}", escaped_path(path)))
+    }
+}
+
+fn destination_full(action: &str, path: &Path, err: io::Error) -> anyhow::Error {
+    anyhow::Error::new(err).context(format!(
+        "the destination disk or quota is out of space: make more space available without removing \
+         backup data, then rerun the command. Cannot {action} {}",
+        escaped_path(path)
+    ))
 }
 
 /// Whether `err` is a filesystem saying that it has no hard links.
@@ -1820,20 +1858,20 @@ fn confirm(
         differs: false,
     };
     blob.write_to(&mut compared)
-        .map_err(|err| anyhow!("cannot read {}: {err}", object.display()))?;
+        .map_err(|err| anyhow!("cannot read {}: {err}", escaped_path(&object)))?;
     let Compared { mut file, differs } = compared;
     let mut past = [0_u8; 1];
     let other = differs || file.read(&mut past)? != 0;
     // A file written to while it was compared is neither taken nor said to
     // be another object: what it is was not seen.
-    let changed = || anyhow!("{} changed while it was compared", object.display());
+    let changed = || anyhow!("{} changed while it was compared", escaped_path(&object));
     if fingerprint(&rustix::fs::fstat(&file)?) != opened {
         return Err(changed());
     }
     if other {
         return Err(Taken.into());
     }
-    sync_object(&file).map_err(|err| anyhow!("cannot sync {}: {err}", object.display()))?;
+    sync_object(&file).map_err(|err| destination_write_error("sync", &object, err))?;
     sync_directory_fd(directory, path, durability)?;
     if fingerprint(&rustix::fs::fstat(&file)?) != opened {
         return Err(changed());
@@ -2105,13 +2143,16 @@ fn temporary_file(directory: &OwnedFd, path: &Path, name: &str) -> Result<(Strin
         ) {
             Ok(fd) => return Ok((tmp, std::fs::File::from(fd))),
             Err(Errno::EXIST) => {}
+            Err(err @ (Errno::NOSPC | Errno::DQUOT)) => {
+                return Err(destination_full("make a file in", path, err.into()));
+            }
             Err(err) => return Err(directory_error("make a file in", path, err)),
         }
     }
 
     Err(anyhow!(
         "no name for a temporary file is free in {}",
-        path.display()
+        escaped_path(path)
     ))
 }
 
@@ -2125,14 +2166,18 @@ fn temporary_file(directory: &OwnedFd, path: &Path, name: &str) -> Result<(Strin
 /// is a record of.
 fn write_then_rename(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Result<()> {
     let (tmp, mut file) = temporary_file(directory, path, name)?;
-    let written = blob.write_to(&mut file).and_then(|()| sync_object(&file));
+    let object = path.join(name);
+    let written = write_object(blob, &mut file, &object);
     drop(file);
-    let renamed = written
-        .map_err(|err| anyhow!("cannot write {}: {err}", path.join(name).display()))
-        .and_then(|()| {
-            renameat(directory, tmp.as_str(), directory, name)
-                .map_err(|err| entry_error("put", &path.join(name), err))
-        });
+    let renamed = written.and_then(|()| {
+        renameat(directory, tmp.as_str(), directory, name).map_err(|err| {
+            if matches!(err, Errno::NOSPC | Errno::DQUOT) {
+                destination_full("put", &object, err.into())
+            } else {
+                entry_error("put", &object, err)
+            }
+        })
+    });
     if let Err(err) = renamed {
         // Its own: made by this put, under a name nothing else had.
         let _ = unlinkat(directory, tmp.as_str(), AtFlags::empty());
@@ -2156,7 +2201,13 @@ fn make_root(root: &Path, names: &Names) -> Result<()> {
     }
 
     let above = made_above(root, &mut made)?;
-    std::fs::create_dir_all(root)?;
+    std::fs::create_dir_all(root).map_err(|err| {
+        if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+            destination_full("make", root, err)
+        } else {
+            err.into()
+        }
+    })?;
     // From the top down, so that a name is taken off only when those above it
     // are.
     for path in above.into_iter().rev() {
@@ -2381,6 +2432,9 @@ fn make_directories_held(
         let next_path = path.join(name);
         match mkdirat(&directory, name, Mode::from_raw_mode(0o777)) {
             Ok(()) | Err(Errno::EXIST) => {}
+            Err(err @ (Errno::NOSPC | Errno::DQUOT)) => {
+                return Err(destination_full("make", &next_path, err.into()));
+            }
             Err(err) => return Err(entry_error("make", &next_path, err)),
         }
         let next = openat(
@@ -2413,12 +2467,23 @@ pub fn make_directory_on_disk(directory: &Path) -> Result<()> {
 /// mounts) says so, and that is not a failure of the store: what it keeps of a
 /// name is then its own business.
 fn sync_directory(directory: &Path) -> Result<()> {
-    match std::fs::File::open(directory).and_then(|handle| handle.sync_all()) {
+    let file = match std::fs::File::open(directory) {
+        Ok(file) => file,
+        Err(err) if cannot_be_asked_of_a_directory(&err) => return Ok(()),
+        Err(err) => {
+            return Err(anyhow!(
+                "cannot sync the directory {}: {err}",
+                escaped_path(directory)
+            ));
+        }
+    };
+    match file.sync_all() {
         Ok(()) => Ok(()),
         Err(err) if cannot_be_asked_of_a_directory(&err) => Ok(()),
-        Err(err) => Err(anyhow!(
-            "cannot sync the directory {}: {err}",
-            directory.display()
+        Err(err) => Err(destination_write_error(
+            "sync the directory",
+            directory,
+            err,
         )),
     }
 }
@@ -3422,7 +3487,7 @@ mod tests {
                 .err()
                 .ok_or_else(|| anyhow!("written where there is no destination"))?;
             assert!(
-                format!("{err:#}").contains("is its disk mounted?"),
+                format!("{err:#}").contains("mount the original disk"),
                 "{err:#}"
             );
             assert!(crate::storage::not_mounted(&err), "{err:#}");
@@ -3442,7 +3507,7 @@ mod tests {
                 .err()
                 .ok_or_else(|| anyhow!("an answer about a disk that is not mounted"))?;
             assert!(
-                format!("{err:#}").contains("is its disk mounted?"),
+                format!("{err:#}").contains("mount the original disk"),
                 "{err:#}"
             );
         }
@@ -3480,6 +3545,57 @@ mod tests {
     fn away(err: &anyhow::Error) -> Option<&NotMounted> {
         err.chain()
             .find_map(|cause| cause.downcast_ref::<NotMounted>())
+    }
+
+    #[test]
+    fn a_full_destination_disk_says_to_retry_before_the_write_details() {
+        let object = Path::new("/test/line\nbreak");
+        let err = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let shown = format!("{:#}", destination_write_error("write", object, err));
+        assert!(
+            shown.starts_with("the destination disk or quota is out of space:")
+                && shown
+                    .split_once(". Cannot write")
+                    .is_some_and(|(advice, _)| {
+                        advice.contains("without removing backup data")
+                            && advice.contains("rerun the command")
+                    }),
+            "{shown}"
+        );
+        assert!(shown.contains(r"/test/line\x0Abreak"), "{shown}");
+        assert!(shown.contains("os error 28"), "{shown}");
+
+        let err = std::io::Error::from_raw_os_error(libc::EIO);
+        let shown = format!("{:#}", destination_write_error("write", object, err));
+        assert!(shown.starts_with("cannot write"), "{shown}");
+        assert!(!shown.contains("out of space"), "{shown}");
+    }
+
+    #[test]
+    fn a_disk_that_is_away_says_to_mount_it_without_removing_the_destination() {
+        let destination = PathBuf::from("/mnt/line\nbreak");
+        let namespace = "backup-directory";
+        let advice =
+            "Check its path; if it is on a disk, mount the original disk. Then rerun the command";
+        for error in [
+            NotMounted::Missing {
+                destination: destination.clone(),
+            },
+            NotMounted::EmptyMountPoint {
+                destination,
+                namespace: namespace.to_string(),
+            },
+        ] {
+            let shown = error.to_string();
+            assert!(shown.contains(r"/mnt/line\x0Abreak"), "{shown}");
+            assert!(
+                shown
+                    .split_once(advice)
+                    .is_some_and(|(first, _)| !first.contains(namespace)),
+                "{shown}"
+            );
+            assert!(!shown.contains("--rm-to"), "{shown}");
+        }
     }
 
     /// A destination is away (what admission opens, [`LocalStore::pinned`])

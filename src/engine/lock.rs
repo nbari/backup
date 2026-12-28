@@ -69,17 +69,15 @@ impl fmt::Display for CatalogBusy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Backup \"{}\" is in use by another backup command",
+            "Backup \"{}\" is in use by another backup command. Wait for it to finish, then \
+             rerun your command. With --wait, `run`, `verify --repair` and `prune` wait \
+             themselves. Nothing was changed.",
             self.name
         )?;
         if let Some(holder) = self.holder {
-            write!(f, " (process {holder})")?;
+            write!(f, " Lock holder: process {holder}.")?;
         }
-        write!(
-            f,
-            "; nothing was changed. Try again when it has finished (`run`, \
-             `verify --repair` and `prune` wait for it with --wait)."
-        )
+        Ok(())
     }
 }
 

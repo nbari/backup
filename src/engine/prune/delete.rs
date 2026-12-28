@@ -51,7 +51,7 @@ pub(crate) async fn resume_heads(
         return Err(anyhow::Error::new(HeadsRefused(refused)).context(format!(
             "{}: {refused} journaled delete(s) named a head that is not below the older \
              retained catalog (generation {older}); nothing was sent",
-            dest.label()
+            dest.display_label()
         )));
     }
     resume_for(catalog, dest, store, key, Some("head")).await
@@ -126,9 +126,13 @@ async fn check_unversioned(
                 DeleteWait::ModeChanged,
                 "delete mode changed; inspect before --abandon-delete",
             )?;
-            anyhow::bail!("delete mode changed at {}", dest.label());
+            anyhow::bail!("delete mode changed at {}", dest.display_label());
         }
-        ensure!(row.wait.is_none(), "delete is parked at {}", dest.label());
+        ensure!(
+            row.wait.is_none(),
+            "delete is parked at {}",
+            dest.display_label()
+        );
     }
     Ok(())
 }
@@ -236,7 +240,7 @@ async fn resume_for(
     if !denied.is_empty() {
         anyhow::bail!(
             "{}: one or more deletes remain pending ({})",
-            dest.label(),
+            dest.display_label(),
             denied.join("; ")
         );
     }
@@ -504,7 +508,7 @@ pub(super) async fn fence(
     ensure!(
         found == expected,
         "{}: the tip moved during deletion",
-        dest.label()
+        dest.display_label()
     );
     Ok(pinned)
 }

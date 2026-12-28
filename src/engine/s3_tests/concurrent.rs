@@ -196,7 +196,10 @@ async fn disk_before_s3_pack(reply: Reply) -> Result<()> {
             return Err(anyhow!("expected two destinations"));
         };
         assert!(
-            matches!(&remote.outcome, DestinationOutcome::Failed(why) if why.contains("cannot store pack") && why.contains("access denied")),
+            matches!(&remote.outcome, DestinationOutcome::Failed(why)
+            if why.split_once("; cannot store pack").is_some_and(|(first, _)| {
+                first.contains("access denied") && first.contains("rerun the command")
+            })),
             "{remote:?}"
         );
     }

@@ -34,6 +34,14 @@ use std::path::{Path, PathBuf};
 use x25519_dalek::PublicKey;
 use zeroize::Zeroizing;
 
+pub(crate) const ENTER_COMPLETE_PHRASE: &str = "enter the complete phrase, all its words in order";
+
+pub(crate) fn parse_phrase(phrase: &str) -> Result<Mnemonic> {
+    Mnemonic::parse_in_normalized(Language::English, phrase.trim()).map_err(|_| {
+        anyhow!("Invalid recovery mnemonic. Rerun the command and {ENTER_COMPLETE_PHRASE}.")
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -74,17 +82,18 @@ pub struct Unlocked {
 pub fn unlock(catalog: &SqliteCatalog, mnemonic: &Mnemonic, name: &str) -> Result<Unlocked> {
     let public_key = catalog.public_key()?;
     let (private_key, own) = content_keypair(mnemonic)?;
-    let recipient = catalog.recipient(&own)?.ok_or_else(|| {
-        anyhow!("Incorrect mnemonic: it is not the phrase of a recipient of backup \"{name}\"")
-    })?;
+    let wrong_phrase = || {
+        anyhow!(
+            "Incorrect mnemonic for backup \"{name}\". Use an active recipient's phrase: \
+             rerun the command and {ENTER_COMPLETE_PHRASE}."
+        )
+    };
+    let recipient = catalog.recipient(&own)?.ok_or_else(wrong_phrase)?;
     let Some(slot) = recipient.slot else {
         // The founding recipient, whose phrase derives the keys. The bytes are
         // compared with the backup's public key: two encodings of one point
         // compare equal as keys, and a key is wrapped to the bytes on record.
-        ensure!(
-            own.as_bytes() == public_key.as_bytes(),
-            "Incorrect mnemonic: it is not the phrase of a recipient of backup \"{name}\""
-        );
+        ensure!(own.as_bytes() == public_key.as_bytes(), wrong_phrase());
         return Ok(Unlocked {
             keys: backup_keys(mnemonic)?,
             own,
@@ -216,8 +225,7 @@ pub fn add(
     let recipient = parse_recipient(string)?;
     let (_lock, catalog, config_dir) = locked(config_dir, name)?;
     let phrase = ask()?;
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
-        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+    let mnemonic = parse_phrase(&phrase)?;
     drop(phrase);
     let unlocked = unlock(&catalog, &mnemonic, name)?;
     let keys = &unlocked.keys;

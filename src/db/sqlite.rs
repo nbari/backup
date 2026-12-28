@@ -249,6 +249,11 @@ impl Destination {
         crate::storage::label(self.kind, self.id, &self.target)
     }
 
+    /// The label on one line in a diagnostic.
+    pub(crate) fn display_label(&self) -> String {
+        crate::utils::format::escaped_path(Path::new(&self.label()))
+    }
+
     /// [`Destination::label`], with what the catalog records of the retention
     /// of an S3 destination (read from the catalog, not from the bucket:
     /// unset is not unlocked).
@@ -3964,7 +3969,7 @@ fn unmoved_disk(tx: &Connection, destinations: &[&String], adding: bool) -> Resu
                  added has its marker, so none is where its disk is, and its records would \
                  be lost. Add the path where its disk is, or give it up in an edit that adds \
                  nothing to let its records go",
-                row.label()
+                crate::utils::format::escaped_path(Path::new(&row.label()))
             ));
         }
     }
@@ -3998,7 +4003,7 @@ fn set_destinations_in(
                 return Err(anyhow!(
                     "Cannot add the destination {}: it has the marker of the detached \
                      destination {}, which was {}; its records are not of this place",
-                    crate::storage::label(kind, 0, target),
+                    crate::utils::format::escaped_text(&crate::storage::label(kind, 0, target)),
                     detached.target,
                     if kind == DestinationKind::S3 {
                         "a disk"
@@ -4072,7 +4077,7 @@ fn set_destinations_in(
             anyhow::ensure!(
                 !other_pending,
                 "Cannot remove {}: it holds a pack needed as evidence for another destination's pending delete",
-                destination.label()
+                destination.display_label()
             );
             packs::delete_destination(tx, destination.id)?;
             changed = true;
@@ -4196,7 +4201,10 @@ fn give_up_place(
             rebound.removed.push(shown);
             return Ok(());
         }
-        return Err(anyhow!("{shown} is on record without an identity"));
+        return Err(anyhow!(
+            "{} is on record without an identity",
+            crate::utils::format::escaped_text(&shown)
+        ));
     };
     let detached = DestinationKind::detached_target_of(other_kind, &ident);
     tx.execute(

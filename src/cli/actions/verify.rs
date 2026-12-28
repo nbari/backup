@@ -281,7 +281,11 @@ fn print_heads(report: &VerifyReport) {
     }
     println!("Catalog heads:");
     for head in &report.heads {
-        println!("  {}: {}", head.name, head_line(&head.state));
+        println!(
+            "  {}: {}",
+            crate::utils::format::escaped_text(&head.name),
+            head_line(&head.state)
+        );
     }
 }
 
@@ -380,15 +384,27 @@ fn trouble_summary(troubles: &Sample, repair: bool) -> Option<String> {
             "checked"
         }
     );
+    let mut disk_advice = false;
+    let check_disk = crate::storage::CHECK_DISK_PATH;
     for trouble in troubles.iter().take(TROUBLES_SHOWN) {
         summary.push_str("\n  ");
-        summary.push_str(trouble);
+        if !repair && trouble.contains(check_disk) {
+            disk_advice = true;
+            summary.push_str(&trouble.replace(check_disk, ""));
+        } else {
+            summary.push_str(trouble);
+        }
     }
     let more = troubles.len().saturating_sub(TROUBLES_SHOWN);
     if more > 0 {
         summary.push_str("\n  (and ");
         summary.push_str(&more.to_string());
         summary.push_str(" more)");
+    }
+    if disk_advice {
+        summary.push_str(
+            "\nCheck each missing destination's path; if it is on a disk, mount the original disk.",
+        );
     }
     // A check only reads; a repair has recorded what it found gone.
     summary.push_str(if repair {
@@ -607,7 +623,7 @@ fn protection_text(name: &str, report: &ProtectionReport) -> String {
     );
     let mut probed = false;
     for destination in &report.destinations {
-        let label = &destination.label;
+        let label = crate::utils::format::escaped_text(&destination.label);
         let said = match &destination.found {
             Found::S3(marker, found) => {
                 probed = true;

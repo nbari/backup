@@ -1086,7 +1086,8 @@ async fn an_absent_disk_is_told_apart_and_completed_when_it_comes_back() -> Resu
     let (v2, reports) = rig.run().await?;
     let reason = failed(&reports, "b")?;
     assert!(
-        reason.contains("is not there: is its disk mounted?"),
+        reason
+            .contains("is not there. Check its path; if it is on a disk, mount the original disk."),
         "{reason}"
     );
     assert_eq!(dirty()?, 1);

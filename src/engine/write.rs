@@ -317,6 +317,7 @@ enum PackIssue {
 }
 
 pub(crate) fn pack_conflict(hash: PackHash, name: &str) -> String {
+    let name = crate::utils::format::escaped_text(name);
     format!("another object is at the name of pack {hash} at {name}, and is left as it is")
 }
 
@@ -366,7 +367,7 @@ async fn reconcile_pack(
                 Wrote::Foreign => Some(foreign()),
                 Wrote::Failed(err) => Some(PackIssue::Failed(format!(
                     "cannot put on disk pack {hash} that a write left at {}: {err:#}",
-                    place.name
+                    crate::utils::format::escaped_text(place.name)
                 ))),
                 Wrote::Refused(reason) => Some(PackIssue::Failed(reason)),
             })
@@ -389,7 +390,7 @@ async fn reconcile_pack(
         }
         BlobCopy::Unread(err) => Ok(Some(PackIssue::Failed(format!(
             "cannot tell what a write of pack {hash} left at {}: {err:#}",
-            place.name
+            crate::utils::format::escaped_text(place.name)
         )))),
     }
 }

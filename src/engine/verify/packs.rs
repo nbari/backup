@@ -99,7 +99,7 @@ pub(super) async fn repair(
         if admitted {
             targets.push(RepairTarget {
                 id: dest.id,
-                name: dest.name.clone(),
+                name: dest.display_name(),
                 store: dest.store.clone(),
                 writable: !unresolved.contains(&dest.id),
                 readable: outcome.readable,
@@ -174,12 +174,13 @@ async fn check_destination(
                 outcome.missing_chunks = missing_chunks(catalog, dest.id)?;
             }
         }
-        Ok(None) => outcome
-            .troubles
-            .push(format!("{}: the destination marker is missing", dest.name)),
+        Ok(None) => outcome.troubles.push(format!(
+            "{}: the destination marker is missing",
+            dest.display_name()
+        )),
         Err(err) => outcome
             .troubles
-            .push(format!("cannot look at {}: {err:#}", dest.name)),
+            .push(format!("cannot look at {}: {err:#}", dest.display_name())),
     }
     Ok(outcome)
 }
@@ -239,7 +240,7 @@ async fn check_copies(
                     writable = false;
                     outcome.troubles.push(format!(
                         "cannot check pack {hash} at {}: {err:#}",
-                        dest.name
+                        dest.display_name()
                     ));
                 }
                 BlobCopy::Blob(whole) => {
@@ -260,7 +261,7 @@ async fn check_copies(
                     outcome.damaged += usize::from(damaged);
                     outcome.lost.push(format!(
                         "{}: {} ({})",
-                        dest.name,
+                        dest.display_name(),
                         dest.store.object_name(&ObjectKey::Pack(hash, len)),
                         if damaged { "damaged" } else { "gone" }
                     ));
@@ -300,7 +301,8 @@ async fn repair_damaged(
         *writable = false;
         outcome.troubles.push(format!(
             "cannot salvage pack {} at {}: {err:#}",
-            pack.hash, dest.name
+            pack.hash,
+            dest.display_name()
         ));
     }
     Ok(BlobCopy::Damaged)

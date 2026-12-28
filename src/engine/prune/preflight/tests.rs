@@ -648,7 +648,7 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
         .err()
         .context("offline disk passed")?;
     assert!(
-        format!("{err:#}").contains("is its disk mounted"),
+        format!("{err:#}").contains("mount the original disk"),
         "{err:#}"
     );
     assert!(!fx.disk.exists());

@@ -505,7 +505,14 @@ impl PackRun {
                     }
                     Wrote::Refused(reason) => reason,
                     Wrote::Foreign => format!("another object is at the name of pack {hash}"),
-                    Wrote::Failed(err) => format!("cannot store pack {hash}: {err:#}"),
+                    Wrote::Failed(err) => {
+                        let message = format!("{err:#}");
+                        if let Some((first, detail)) = message.split_once('\n') {
+                            format!("{first}; cannot store pack {hash}\n{detail}")
+                        } else {
+                            format!("{message}; cannot store pack {hash}")
+                        }
+                    }
                 };
                 fail(&self.failures, index, &why);
             }

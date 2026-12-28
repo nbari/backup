@@ -4,13 +4,14 @@ use crate::{
         globals::GlobalArgs,
     },
     engine::{
+        recipients::parse_phrase,
         restore::{RestoreOptions, RestoreReport, restore, select_as},
         view::Reading,
     },
     utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
-use bip39::{Language, Mnemonic};
+use bip39::Mnemonic;
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -61,7 +62,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         }
     }
 
-    let mnemonic = ask_for_mnemonic(&name)?;
+    let mnemonic = ask_for_mnemonic(&name, rpassword::prompt_password)?;
     let options = RestoreOptions {
         temp_dir,
         into,
@@ -131,17 +132,18 @@ fn conclude(report: &RestoreReport) -> Result<()> {
 }
 
 /// Ask for the recovery mnemonic of backup `name`.
-fn ask_for_mnemonic(name: &str) -> Result<Mnemonic> {
-    let phrase = rpassword::prompt_password(format!(
+fn ask_for_mnemonic(
+    name: &str,
+    prompt: impl FnOnce(String) -> std::io::Result<String>,
+) -> Result<Mnemonic> {
+    let phrase = prompt(format!(
         "Enter the recovery mnemonic for \"{name}\" to restore: "
     ))
     .map_err(|err| {
         anyhow!("Cannot ask for the recovery mnemonic, which needs a terminal: {err}")
     })?;
     let phrase = Zeroizing::new(phrase);
-
-    Mnemonic::parse_in_normalized(Language::English, phrase.trim())
-        .map_err(|_| anyhow!("Invalid recovery mnemonic"))
+    parse_phrase(&phrase)
 }
 
 /// What was not restored and why, one line for each file: these are printed
@@ -321,6 +323,22 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_malformed_restore_phrase_says_how_to_retry() -> Result<()> {
+        let Err(err) = ask_for_mnemonic("t", |_| Ok("not a phrase".into())) else {
+            anyhow::bail!("a malformed phrase was accepted");
+        };
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with("Invalid recovery mnemonic.")
+                && shown.lines().next().is_some_and(|line| {
+                    line.contains("enter the complete phrase, all its words in order")
+                }),
+            "{shown}"
+        );
+        Ok(())
+    }
 
     /// A file removed after a restore comes back when the restore is run
     /// again: the summary tells what was restored apart from what was in

@@ -584,6 +584,7 @@ impl S3Store {
             },
             clock_skew: None,
             clock_refused: false,
+            admin: self.admin,
         }
     }
 

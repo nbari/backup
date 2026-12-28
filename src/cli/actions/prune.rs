@@ -89,7 +89,10 @@ pub(crate) async fn live_to(
                         }
                         for at in &summary.destinations {
                             for reason in at.reasons.iter().chain(&at.locked) {
-                                failures.push(format!("{}: {reason}", at.label));
+                                failures.push(format!(
+                                    "{}: {reason}",
+                                    crate::utils::format::escaped_text(&at.label)
+                                ));
                             }
                         }
                     }
@@ -162,18 +165,19 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
 }
 
 fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) -> Result<()> {
+    let label = crate::utils::format::escaped_text(&at.label);
     if at.cancelled != 0 {
         writeln!(
             output,
-            "  Cancelled {} parked delete(s) at {}. No delete sent; run prune again for fresh proof.",
-            at.cancelled, at.label
+            "  Cancelled {} parked delete(s) at {label}. No delete sent; run prune again for fresh proof.",
+            at.cancelled
         )?;
     }
     if at.given_up != 0 || at.settled != 0 {
         writeln!(
             output,
-            "  {}: settled {} absent pack(s) without deleting bytes; gave up {} pack delete(s).",
-            at.label, at.settled, at.given_up
+            "  {label}: settled {} absent pack(s) without deleting bytes; gave up {} pack delete(s).",
+            at.settled, at.given_up
         )?;
     }
     if let Some(name) = &at.canary {
@@ -182,23 +186,21 @@ fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) ->
     if let Some(until) = at.earliest_retry {
         writeln!(
             output,
-            "  Earliest recheck at {}: {}",
-            at.label,
+            "  Earliest recheck at {label}: {}",
             Timestamp::from_second(until)?
         )?;
     }
     if at.waiting_for_heads {
         writeln!(
             output,
-            "  Pending heads at {} hold back the catalog sweep there and pack deletion everywhere.",
-            at.label
+            "  Pending heads at {label} hold back the catalog sweep there and pack deletion everywhere."
         )?;
     }
     if !at.delete_samples.is_empty() {
         writeln!(
             output,
-            "  Destination {} ({}): {} retained, {} on legal hold, {} awaiting confirmation, {} blocked, {} to recheck.",
-            at.id, at.label, at.timed, at.held, at.confirmations, at.blockers, at.uncertain
+            "  Destination {} ({label}): {} retained, {} on legal hold, {} awaiting confirmation, {} blocked, {} to recheck.",
+            at.id, at.timed, at.held, at.confirmations, at.blockers, at.uncertain
         )?;
         for sample in &at.delete_samples {
             writeln!(output, "    {}", crate::utils::format::escaped_text(sample))?;
@@ -206,8 +208,8 @@ fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) ->
     }
     writeln!(
         output,
-        "{} removed {} pack(s) ({} bytes), {} head(s), and {} catalog object(s).",
-        at.label, at.packs, at.bytes, at.heads, at.catalog
+        "{label} removed {} pack(s) ({} bytes), {} head(s), and {} catalog object(s).",
+        at.packs, at.bytes, at.heads, at.catalog
     )?;
     writeln!(
         output,
@@ -323,6 +325,7 @@ fn preview_record(
             acknowledged,
             barrier,
         } => {
+            let label = crate::utils::format::escaped_text(&label);
             writeln!(
                 output,
                 "{label} has {write_intents} pending pack writes and {pending_heads} pending publication heads"
@@ -354,6 +357,7 @@ fn preview_record(
             dead,
             action,
         } => {
+            let label = crate::utils::format::escaped_text(&label);
             let key = ObjectKey::Pack(hash, len);
             if dead == 0 {
                 writeln!(output, "{label} {action} {key} ({len} bytes)")?;
@@ -369,6 +373,7 @@ fn preview_record(
             name,
             reason,
         } => {
+            let label = crate::utils::format::escaped_text(&label);
             writeln!(
                 output,
                 "{label} has a pending delete of {name}{}",
@@ -383,6 +388,7 @@ fn preview_record(
             manifest,
             evidence,
         } => {
+            let label = crate::utils::format::escaped_text(&label);
             writeln!(
                 output,
                 "{label} records a {evidence} closure at generation {generation}"

@@ -21,7 +21,6 @@
 use crate::utils::{crypto::Identity, format::escaped_path, hash::open_plain, tag::CatalogKey};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
-use bip39::{Language, Mnemonic};
 use std::{
     ffi::OsStr,
     io::{ErrorKind, Read, Write},
@@ -409,8 +408,7 @@ pub(crate) fn derive_backup_keys(
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<crate::utils::crypto::BackupKeys> {
     let phrase = ask()?;
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
-        .map_err(|_| anyhow!("Invalid recovery mnemonic"))?;
+    let mnemonic = crate::engine::recipients::parse_phrase(&phrase)?;
     Ok(crate::engine::recipients::unlock(catalog, &mnemonic, name)?.keys)
 }
 

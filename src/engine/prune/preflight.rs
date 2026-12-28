@@ -72,10 +72,11 @@ impl Admitted {
             return Ok(None);
         }
         let gate = history::Gate::inspect(self, base, clock).await?;
-        for (dest, label, store, _) in &mut self.entries {
+        for (dest, _, store, _) in &mut self.entries {
             ensure!(
                 gate.binding(dest.id).is_some() == self.versioned.contains(&dest.id),
-                "Delete mode changed at {label}"
+                "Delete mode changed at {}",
+                dest.display_label()
             );
             if let (Store::S3(s3), Some(binding)) = (store, gate.binding(dest.id)) {
                 s3.apply_prune_settings(binding, dest.retention, clock);
@@ -111,7 +112,7 @@ impl Admitted {
 
     pub(super) async fn prove_legacy(&self, config: &Path, name: &str) -> Result<()> {
         let staging = staging(config, name);
-        for (dest, label, store, _) in &self.entries {
+        for (dest, _, store, _) in &self.entries {
             if self.versioned.contains(&dest.id) {
                 continue;
             }
@@ -124,17 +125,21 @@ impl Admitted {
                 if error.is::<LockedCanary>() {
                     continue;
                 }
-                return Err(error.context(format!("Cannot prove deletion at {label}")));
+                return Err(
+                    error.context(format!("Cannot prove deletion at {}", dest.display_label()))
+                );
             }
         }
         Ok(())
     }
 
     pub(super) async fn recheck(&mut self) -> Result<()> {
-        for (dest, label, store, tip) in &mut self.entries {
+        for (dest, _, store, tip) in &mut self.entries {
             *tip = destination::pin_for_prune(&self.catalog, dest, store, &self.key)
                 .await
-                .with_context(|| format!("Cannot recheck {label} after preflight"))?
+                .with_context(|| {
+                    format!("Cannot recheck {} after preflight", dest.display_label())
+                })?
                 .1;
         }
         for (dest, label, store, _) in &self.entries {
@@ -219,7 +224,7 @@ pub(super) async fn open(
         let label = dest.label();
         let (store, tip) = destination::pin_for_prune(&catalog, &dest, &store, &key)
             .await
-            .with_context(|| format!("Cannot admit {label}"))?;
+            .with_context(|| format!("Cannot admit {}", dest.display_label()))?;
         entries.push((dest, label, store, tip));
     }
     let mut admitted = Admitted {
@@ -255,7 +260,7 @@ fn open_stores(
     }
     destinations
         .iter()
-        .map(|dest| open(dest).with_context(|| format!("Cannot open {}", dest.label())))
+        .map(|dest| open(dest).with_context(|| format!("Cannot open {}", dest.display_label())))
         .collect()
 }
 

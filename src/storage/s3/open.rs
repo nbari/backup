@@ -42,6 +42,11 @@ pub enum OpenError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unreadable(path, io::ErrorKind::NotFound) => write!(
+                f,
+                "s3m's config file is missing: create {} with the host, then rerun the command",
+                escaped_path(path)
+            ),
             Self::Unreadable(path, kind) => {
                 write!(f, "cannot read s3m's config {}: {kind}", escaped_path(path))
             }
@@ -53,7 +58,7 @@ impl fmt::Display for OpenError {
             Self::NoHost(path, host) => {
                 write!(
                     f,
-                    "host {host} is not in s3m's config {}",
+                    "host {host} is not in s3m's config: add it to {} and rerun the command",
                     escaped_path(path)
                 )
             }
@@ -318,7 +323,12 @@ mod tests {
             Ok(_) => "taken".to_string(),
         };
 
-        assert!(refused(&file).starts_with("cannot read s3m's config"));
+        let missing = refused(&file);
+        assert!(
+            missing.starts_with("s3m's config file is missing: create ")
+                && missing.contains("with the host, then rerun the command"),
+            "{missing}"
+        );
         std::fs::write(&file, "hosts: [SECRET: {")?;
         let invalid = refused(&file);
         assert!(invalid.contains("is not a valid s3m config"), "{invalid}");
@@ -326,7 +336,12 @@ mod tests {
             &file,
             "hosts:\n  other:\n    endpoint: x\n    access_key: SECRET\n",
         )?;
-        assert!(refused(&file).starts_with("host store is not in"));
+        let no_host = refused(&file);
+        assert!(
+            no_host.starts_with("host store is not in s3m's config: add it to ")
+                && no_host.contains("and rerun the command"),
+            "{no_host}"
+        );
         std::fs::write(
             &file,
             "hosts:\n  store:\n    endpoint: http://10.0.0.1\n    access_key: SECRET\n    \
@@ -337,7 +352,7 @@ mod tests {
             endpoint.starts_with("the endpoint of host store is plain http"),
             "{endpoint}"
         );
-        for shown in [&invalid, &endpoint] {
+        for shown in [&invalid, &no_host, &endpoint] {
             assert!(!shown.contains("SECRET"), "{shown}");
         }
         Ok(())

@@ -149,7 +149,10 @@ async fn send_attempts(
         if let Some((_, reason)) = failed.iter().find(|(id, _)| *id == dest) {
             outcome.troubles.push((
                 dest,
-                format!("cannot publish the catalog at {}: {reason}", outlet.name),
+                format!(
+                    "cannot publish the catalog at {}: {reason}",
+                    crate::utils::format::escaped_text(outlet.name)
+                ),
             ));
         } else {
             group.push((outlet, attempt));
@@ -281,7 +284,7 @@ fn report_unread(
                 id,
                 format!(
                     "cannot read the publication state at {}: {err:#}",
-                    outlet.name
+                    crate::utils::format::escaped_text(outlet.name)
                 ),
             ));
         }
@@ -295,7 +298,10 @@ fn report_all(outcome: &mut Published, outlets: &[Outlet<'_>], ids: &[i64], err:
     {
         outcome.troubles.push((
             outlet.dest_id,
-            format!("cannot publish the catalog at {}: {err}", outlet.name),
+            format!(
+                "cannot publish the catalog at {}: {err}",
+                crate::utils::format::escaped_text(outlet.name)
+            ),
         ));
     }
 }

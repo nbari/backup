@@ -125,7 +125,11 @@ async fn clock_refusals_give_advice_without_changing_the_kind() -> Result<()> {
                 skew,
                 "{date:?}: {shown}"
             );
-            assert_eq!(shown.contains("check the keys"), !skew, "{date:?}: {shown}");
+            assert_eq!(
+                shown.contains("check the credentials"),
+                !skew,
+                "{date:?}: {shown}"
+            );
         }
     }
     mock.hook(|_, _| Some(Reply::error(403, "AccessDenied").into()));
@@ -134,7 +138,7 @@ async fn clock_refusals_give_advice_without_changing_the_kind() -> Result<()> {
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected 403"))?;
-    assert!(format!("{err:#}").contains("check the keys"));
+    assert!(format!("{err:#}").contains("check the credentials"));
     Ok(())
 }
 
@@ -447,6 +451,29 @@ async fn a_transient_failure_is_tried_again() -> Result<()> {
     let err = store.get(&ObjectKey::Marker, None).await.unwrap_err();
     assert_eq!(kind(&err), Some(Kind::AccessDenied));
     assert_eq!(mock.state().log.len(), before + 1);
+
+    mock.hook(|_, _| Some(Reply::error(401, "Unauthorized").into()));
+    for (admin, expected_kind, config) in [
+        (false, Kind::AccessDenied, "s3m's config.yml"),
+        (true, Kind::AdminAccessDenied, "the S3 admin config"),
+    ] {
+        let mut store = store.clone();
+        store.admin = admin;
+        for head in [false, true] {
+            let result = if head {
+                store.head(&ObjectKey::Marker).await.map(|_| ())
+            } else {
+                store.get(&ObjectKey::Marker, None).await.map(|_| ())
+            };
+            let err = result.unwrap_err();
+            assert_eq!(kind(&err), Some(expected_kind), "{err:#}");
+            let shown = format!("{err:#}");
+            assert!(
+                shown.contains("check the credentials") && shown.contains(config),
+                "{shown}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -471,6 +498,22 @@ async fn restore_does_not_retry_an_unreachable_get() -> Result<()> {
         assert_eq!(result.unwrap_err().kind, kind);
         assert_eq!(attempts, expected, "{kind:?}");
     }
+    let mut admin = ordinary;
+    admin.admin = true;
+    let err = admin
+        .retrying(Op::Get, &ObjectKey::Marker, || {
+            std::future::ready(Err::<(), _>(Kind::Unreachable))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, Kind::Unreachable);
+    let shown = err.to_string();
+    assert!(
+        shown.contains("before the request was sent")
+            && shown.contains("the S3 admin config")
+            && !shown.contains("config.yml"),
+        "{shown}"
+    );
     Ok(())
 }
 

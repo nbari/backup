@@ -95,7 +95,7 @@ impl Failed {
         };
         Some(format!(
             "cannot publish generation {generation} of the catalog at {}: {reason}",
-            outlet.name
+            crate::utils::format::escaped_text(outlet.name)
         ))
     }
 }

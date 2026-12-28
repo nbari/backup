@@ -5,6 +5,7 @@ use crate::{
     },
     db::sqlite::LatestVersion,
     engine::{
+        recipients::ENTER_COMPLETE_PHRASE,
         run::{
             CarryUnmounted, DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback,
             RunBackupRequest, RunBackupResult, RunProgress, check_before_keys, run_with_probes,
@@ -13,7 +14,7 @@ use crate::{
         wkey::{self, Keys},
     },
     utils::{
-        format::{escaped_path, format_duration, utc},
+        format::{escaped_path, escaped_text, format_duration, utc},
         stat::Unchecked,
     },
 };
@@ -228,14 +229,16 @@ pub(crate) fn ask_phrase(
             "Enter the recovery mnemonic for \"{name}\" to unlock: "
         ))
         .map(Zeroizing::new)
-        .map_err(|err| {
-            anyhow!(
-                "The key cache {} is missing and the recovery mnemonic could not be asked \
-                 for ({err}): run the command once from a terminal to write the cache again.",
-                escaped_path(&cache)
-            )
-        })
+        .map_err(|err| key_prompt_error(&cache, &err))
     }
+}
+
+fn key_prompt_error(cache: &Path, err: &std::io::Error) -> anyhow::Error {
+    anyhow!(
+        "The key cache is missing and the recovery phrase could not be read. Rerun the \
+         command in a terminal and {ENTER_COMPLETE_PHRASE}.\nKey cache: {}. Prompt error: {err}",
+        escaped_path(cache)
+    )
 }
 
 /// One line per configured destination: what the run stored there, whether
@@ -255,6 +258,7 @@ fn destination_lines(version: i64, destinations: &[DestinationReport], now: i64)
                 generation,
                 outcome,
             } = destination;
+            let target = escaped_text(target);
             let state = match outcome {
                 DestinationOutcome::Supplied if *sealed => {
                     format!("{stored} pack(s) stored, version {version} can be recovered from here alone")
@@ -290,15 +294,14 @@ fn absent_state(last_sealed: Option<LatestVersion>, now: i64) -> String {
         Some(sealed) => {
             let age = u64::try_from(now.saturating_sub(sealed.completed_at)).unwrap_or(0);
             format!(
-                "absent (its disk is not mounted), nothing stored; the newest version sealed \
+                "absent, nothing stored; the newest version sealed \
                  here is {}, completed {} ({} ago)",
                 sealed.version,
                 utc(sealed.completed_at),
                 format_duration(Duration::from_secs(age))
             )
         }
-        None => "absent (its disk is not mounted), nothing stored; no version is sealed here"
-            .to_string(),
+        None => "absent, nothing stored; no version is sealed here".to_string(),
     }
 }
 
@@ -317,19 +320,21 @@ fn destination_failures(
 ) -> Option<String> {
     let reason = |destination: &DestinationReport| match &destination.outcome {
         DestinationOutcome::Failed(reason) | DestinationOutcome::Absent { reason, .. } => {
-            Some(format!("  {}: {reason}", destination.target))
+            Some(format!("  {}: {reason}", escaped_text(&destination.target)))
         }
         DestinationOutcome::Supplied | DestinationOutcome::Detached => None,
     };
     // Why one does not seal the version, whatever its outcome.
-    let unsealed = |destination: &DestinationReport| match &destination.outcome {
-        DestinationOutcome::Supplied => format!(
-            "  {}: supplied, but version {version} is not sealed there",
-            destination.target
-        ),
-        DestinationOutcome::Detached => format!("  {}: detached, at no path", destination.target),
-        DestinationOutcome::Failed(reason) | DestinationOutcome::Absent { reason, .. } => {
-            format!("  {}: {reason}", destination.target)
+    let unsealed = |destination: &DestinationReport| {
+        let target = escaped_text(&destination.target);
+        match &destination.outcome {
+            DestinationOutcome::Supplied => {
+                format!("  {target}: supplied, but version {version} is not sealed there")
+            }
+            DestinationOutcome::Detached => format!("  {target}: detached, at no path"),
+            DestinationOutcome::Failed(reason) | DestinationOutcome::Absent { reason, .. } => {
+                format!("  {target}: {reason}")
+            }
         }
     };
     let absent = |destination: &DestinationReport| {
@@ -362,11 +367,17 @@ fn destination_failures(
         } else {
             "none was supplied in full and sealed"
         };
-        let reasons: Vec<String> = destinations.iter().map(unsealed).collect();
+        let (failed, other): (Vec<_>, Vec<_>) = destinations.iter().partition(|destination| {
+            matches!(
+                destination.outcome,
+                DestinationOutcome::Failed(_) | DestinationOutcome::Absent { .. }
+            )
+        });
+        let reasons: Vec<String> = failed.into_iter().chain(other).map(unsealed).collect();
         return Some(format!(
-            "Version {version} was recorded, but no destination holds and seals it: {which}:\n\
-             {}\n{closing}",
-            reasons.join("\n")
+            "{}\nVersion {version} was recorded, but no destination holds and seals it: \
+             {which}.\n{closing}",
+            reasons.join("\n").trim_start()
         ));
     }
     let failed: Vec<String> = destinations
@@ -379,10 +390,10 @@ fn destination_failures(
     }
 
     Some(format!(
-        "Version {version} was recorded, but {} destination(s) could not be supplied:\n{}\n\
+        "{}\nVersion {version} was recorded, but {} destination(s) could not be supplied.\n\
          {closing}",
-        failed.len(),
-        failed.join("\n")
+        failed.join("\n").trim_start(),
+        failed.len()
     ))
 }
 
@@ -577,6 +588,21 @@ mod tests {
     };
     use std::fs;
 
+    #[test]
+    fn a_missing_cache_says_to_retry_at_a_terminal_before_the_prompt_error() {
+        let err = std::io::Error::from_raw_os_error(libc::ENXIO);
+        let shown = key_prompt_error(Path::new("/test/line\nbreak.wkey"), &err).to_string();
+        assert!(
+            shown.lines().next().is_some_and(|line| {
+                line.contains("The key cache is missing")
+                    && line.contains("Rerun the command in a terminal and enter the complete phrase, all its words in order")
+            }),
+            "{shown}"
+        );
+        assert!(shown.contains(r"/test/line\x0Abreak.wkey"), "{shown}");
+        assert!(shown.contains(&format!("Prompt error: {err}")), "{shown}");
+    }
+
     /// The cache is used when it is the backup's; without it the phrase is
     /// asked for, taken only if it is the backup's, and the cache written
     /// again; a cache of another backup is refused, not replaced.
@@ -613,8 +639,11 @@ mod tests {
 
         fs::remove_file(&cache)?;
         for (phrase, refusal) in [
-            (theirs.as_str(), "Incorrect mnemonic"),
-            ("not a phrase", "Invalid recovery mnemonic"),
+            (theirs.as_str(), "Use an active recipient's phrase"),
+            (
+                "not a phrase",
+                "enter the complete phrase, all its words in order",
+            ),
         ] {
             let Err(err) = wkey::unlock(&cfg, "t", given(phrase)) else {
                 return Err(anyhow!("took {phrase}"));
@@ -708,7 +737,7 @@ mod tests {
             ),
             "{told}"
         );
-        assert_eq!(told.matches("is its disk mounted?").count(), 2, "{told}");
+        assert_eq!(told.matches("mount the original disk").count(), 2, "{told}");
         assert_eq!(versions(&fx.cfg)?, 4);
         Ok(())
     }
@@ -827,6 +856,13 @@ mod tests {
             return Err(anyhow!("a run started although the backup is locked"));
         };
         assert_eq!(exit::status(&err), exit::BUSY, "{err:#}");
+        assert!(
+            err.to_string().starts_with(
+                "Backup \"t\" is in use by another backup command. Wait for it to finish, then \
+                rerun your command."
+            ),
+            "{err:#}"
+        );
         assert!(!cache.exists());
         // Nothing but what enrollment made: the marker and the directory its
         // temporary file was in.
@@ -1199,8 +1235,8 @@ mod tests {
             assert_eq!(
                 destination_failures("t", 7, &destinations, needs_seal).as_deref(),
                 Some(
-                    "Version 7 was recorded, but 1 destination(s) could not be supplied:\n  \
-                     /mnt/b: cannot store abc: disk full\n\
+                    "/mnt/b: cannot store abc: disk full\n\
+                     Version 7 was recorded, but 1 destination(s) could not be supplied.\n\
                      Once a destination can be used again (the reason says what that takes), \
                      the next run stores there what its version needs and seals there the \
                      earlier versions whose chunks it already holds; `backup verify t --repair` \
@@ -1235,16 +1271,19 @@ mod tests {
             generation: None,
             outcome,
         };
-        let unsealed = [
-            report("/mnt/c", false, DestinationOutcome::Detached),
-            report("/mnt/d", true, DestinationOutcome::Supplied),
-        ];
-        let told = destination_failures("t", 7, &unsealed, true);
+        let detached = report("/mnt/c", false, DestinationOutcome::Detached);
+        let supplied = report("/mnt/d", true, DestinationOutcome::Supplied);
+        let failed = report(
+            "/mnt/e",
+            false,
+            DestinationOutcome::Failed("disk full".into()),
+        );
+        let told = destination_failures("t", 7, &[detached, failed, supplied], true);
         assert!(
             told.as_deref().is_some_and(|told| told.starts_with(
-                "Version 7 was recorded, but no destination holds and seals it: none was \
-                 supplied in full and sealed:\n  /mnt/c: detached, at no path\n  /mnt/d: \
-                 supplied, but version 7 is not sealed there\n"
+                "/mnt/e: disk full\n  /mnt/c: detached, at no path\n  /mnt/d: supplied, but version 7 is not \
+                 sealed there\nVersion 7 was recorded, but no destination holds and seals it: \
+                 none was supplied in full and sealed.\n"
             )),
             "{told:?}"
         );
@@ -1275,7 +1314,9 @@ mod tests {
         };
         let completed = 1_700_000_000;
         let away = |last_sealed| DestinationOutcome::Absent {
-            reason: "the destination /mnt/b is not there: is its disk mounted?".to_string(),
+            reason: "the destination /mnt/b is not there. Check its path; if it is on a disk, \
+                     mount the original disk. Then rerun the command"
+                .to_string(),
             last_sealed,
         };
         let sealed_here = Some(LatestVersion {
@@ -1286,17 +1327,12 @@ mod tests {
         let absent = report("/mnt/b", false, away(sealed_here));
         assert_eq!(
             destination_lines(7, std::slice::from_ref(&absent), completed + 90_061),
-            [
-                "  /mnt/b: absent (its disk is not mounted), nothing stored; the newest version \
-              sealed here is 5, completed 2023-11-14 22:13:20 UTC (1d 1h 1m 1s ago)"
-            ]
+            ["  /mnt/b: absent, nothing stored; the newest version \
+              sealed here is 5, completed 2023-11-14 22:13:20 UTC (1d 1h 1m 1s ago)"]
         );
         assert_eq!(
             destination_lines(7, &[report("/mnt/c", false, away(None))], completed),
-            [
-                "  /mnt/c: absent (its disk is not mounted), nothing stored; no version is sealed \
-              here"
-            ]
+            ["  /mnt/c: absent, nothing stored; no version is sealed here"]
         );
         assert_eq!(
             destination_failures("t", 7, &[attached.clone(), absent.clone()], true),
@@ -1311,9 +1347,10 @@ mod tests {
         assert_eq!(
             destination_failures("t", 7, &[unsealed, absent.clone()], true).as_deref(),
             Some(
-                "Version 7 was recorded, but no destination holds and seals it: every \
-                 destination was absent or failed:\n  /mnt/a: disk full\n  /mnt/b: the \
-                 destination /mnt/b is not there: is its disk mounted?\n\
+                "/mnt/a: disk full\n  /mnt/b: the destination /mnt/b is not there. Check its path; \
+                 if it is on a disk, mount the original disk. Then rerun the command\n\
+                 Version 7 was recorded, but no destination holds and seals it: every \
+                 destination was absent or failed.\n\
                  Once a destination can be used again (the reason says what that takes), the \
                  next run stores there what its version needs and seals there the earlier \
                  versions whose chunks it already holds; `backup verify t --repair` supplies \
@@ -1329,8 +1366,8 @@ mod tests {
         let told = destination_failures("t", 7, &[attached, absent, failed], true);
         assert!(
             told.as_deref().is_some_and(|told| told.starts_with(
-                "Version 7 was recorded, but 1 destination(s) could not be supplied:\n  \
-                 /mnt/c: disk full\n"
+                "/mnt/c: disk full\n\
+                 Version 7 was recorded, but 1 destination(s) could not be supplied.\n"
             )),
             "{told:?}"
         );

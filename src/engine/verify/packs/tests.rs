@@ -232,7 +232,7 @@ async fn a_destination_that_is_not_mounted_is_unread() -> Result<()> {
         report
             .troubles
             .iter()
-            .any(|why| why.contains("is its disk mounted?"))
+            .any(|why| why.contains("mount the original disk"))
     );
     assert_eq!(backup.catalog()?.losses()?, 0);
     Ok(())

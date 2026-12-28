@@ -63,7 +63,7 @@ pub fn is_alphanumeric() -> ValueParser {
 #[derive(Clone)]
 struct Source {
     kind: &'static str,
-    is_kind: fn(&Path) -> bool,
+    is_kind: fn(&fs::Metadata) -> bool,
 }
 
 impl TypedValueParser for Source {
@@ -75,20 +75,34 @@ impl TypedValueParser for Source {
         _arg: Option<&Arg>,
         value: &OsStr,
     ) -> std::result::Result<PathBuf, clap::Error> {
-        fs::canonicalize(value)
-            .ok()
-            .filter(|path| (self.is_kind)(path))
-            .ok_or_else(|| {
-                let kind = self.kind;
-                clap::Error::raw(
-                    ErrorKind::ValueValidation,
-                    format!(
-                        "Invalid {kind} path or {kind} does not exist: '{}'\n",
-                        escaped_path(Path::new(value))
-                    ),
-                )
-                .with_cmd(cmd)
-            })
+        let kind = self.kind;
+        let invalid = |why: &str| {
+            clap::Error::raw(
+                ErrorKind::ValueValidation,
+                format!("{why}\nSource: '{}'\n", escaped_path(Path::new(value))),
+            )
+            .with_cmd(cmd)
+        };
+        let lookup_failed = |err: std::io::Error| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                invalid(&format!(
+                    "Source {kind} does not exist. Pass an existing {kind} and rerun the command."
+                ))
+            } else {
+                invalid(&format!(
+                    "Cannot look up the source {kind}: {err}. Check the source path and \
+                     access, then rerun the command."
+                ))
+            }
+        };
+        let path = fs::canonicalize(value).map_err(lookup_failed)?;
+        let metadata = fs::metadata(&path).map_err(lookup_failed)?;
+        if !(self.is_kind)(&metadata) {
+            return Err(invalid(&format!(
+                "Source exists but is not a {kind}. Pass a {kind} and rerun the command."
+            )));
+        }
+        Ok(path)
     }
 }
 
@@ -150,7 +164,7 @@ pub fn removed_destination() -> ValueParser {
 pub fn is_file() -> ValueParser {
     ValueParser::new(Source {
         kind: "file",
-        is_kind: Path::is_file,
+        is_kind: fs::Metadata::is_file,
     })
 }
 
@@ -160,7 +174,7 @@ pub fn is_file() -> ValueParser {
 pub fn is_dir() -> ValueParser {
     ValueParser::new(Source {
         kind: "directory",
-        is_kind: Path::is_dir,
+        is_kind: fs::Metadata::is_dir,
     })
 }
 
@@ -380,6 +394,13 @@ mod tests {
             .err()
             .ok_or_else(|| anyhow!("a missing file was accepted"))?
             .to_string();
+        assert!(
+            error.lines().next().is_some_and(|line| {
+                line.contains("Source file does not exist")
+                    && line.contains("Pass an existing file and rerun")
+            }),
+            "{error}"
+        );
         assert!(error.contains("two\\x0Alines\\xFF'"), "{error}");
         assert!(!error.contains("two\n"), "{error}");
         assert!(!error.contains('\u{FFFD}'), "{error}");

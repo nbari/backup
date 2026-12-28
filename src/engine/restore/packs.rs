@@ -924,6 +924,7 @@ mod tests {
             object: pack.hash.to_string(),
             clock_skew: None,
             clock_refused: false,
+            admin: false,
         };
         reads.ahead = Some(Prefetch {
             request,

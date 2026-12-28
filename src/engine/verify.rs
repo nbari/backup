@@ -677,7 +677,7 @@ async fn check_credited(
         Evidence::Unread(err) => {
             checked.troubles.push(format!(
                 "{}: cannot read the local publication state for generation {generation}: {err:#}",
-                dest.name
+                dest.display_name()
             ));
             false
         }
@@ -785,13 +785,18 @@ impl ClosureCheck<'_> {
             BlobCopy::Unread(err) => {
                 self.troubles.push(format!(
                     "{}: cannot look at the published {what} {}: {err:#}",
-                    self.dest.name, self.generation
+                    self.dest.display_name(),
+                    self.generation
                 ));
                 return false;
             }
         };
         self.lost.get_or_insert_with(|| {
-            format!("{}: {what} {} is {status}", self.dest.name, self.generation)
+            format!(
+                "{}: {what} {} is {status}",
+                self.dest.display_name(),
+                self.generation
+            )
         });
         true
     }
@@ -807,7 +812,8 @@ impl ClosureCheck<'_> {
                 Err(err) => {
                     self.troubles.push(format!(
                         "{}: cannot read the piece list for generation {}: {err:#}",
-                        self.dest.name, self.generation
+                        self.dest.display_name(),
+                        self.generation
                     ));
                     *lost = None;
                     return;
@@ -820,7 +826,8 @@ impl ClosureCheck<'_> {
             {
                 self.troubles.push(format!(
                     "{}: cannot keep the lost pieces for generation {}: {err:#}",
-                    self.dest.name, self.generation
+                    self.dest.display_name(),
+                    self.generation
                 ));
                 *lost = None;
             }
@@ -837,7 +844,7 @@ async fn request_fresh(
     let generation = credit.generation;
     let missing = format!(
         "{}: local publication state for generation {generation} is missing or invalid",
-        dest.name
+        dest.display_name()
     );
     if let Some(recorder) = recorder {
         recorder
@@ -869,7 +876,10 @@ async fn check_pending_evidence(
             Evidence::Lost => "missing or invalid".to_string(),
             Evidence::Unread(err) => format!("unreadable: {err:#}"),
         };
-        let name = label.map_or_else(|| format!("destination {id}"), |(_, name, _)| name.clone());
+        let name = label.map_or_else(
+            || format!("destination {id}"),
+            |(_, name, _)| crate::utils::format::escaped_text(name),
+        );
         found.troubles.push(format!(
             "{name}: local publication state for pending generation {generation} is {detail} \
              (check inconclusive)"
@@ -1015,11 +1025,11 @@ enum Behind {
 /// far as the catalog knows: it has no publication credit there, and the
 /// catalog that head names there was not checked.
 fn behind_at(catalog: &SqliteCatalog, dest: &Dest, heads: &[HeadReport]) -> Result<Behind> {
-    let name = &dest.name;
     let state = heads
         .iter()
-        .find(|head| head.name == *name)
+        .find(|head| head.name == dest.name)
         .map(|head| &head.state);
+    let name = dest.display_name();
     let lacking = || {
         Behind::Lacking(format!(
             "{name}: no catalog published there has the latest version, with the keys as they \
@@ -1096,10 +1106,10 @@ fn unpublished(
                     format!(
                         "{}: retention publication is pending; recovering the latest version \
                          from there alone is not confirmed until it is published",
-                        dest.name
+                        dest.display_name()
                     )
                 } else {
-                    format!("{}: retention publication is pending", dest.name)
+                    format!("{}: retention publication is pending", dest.display_name())
                 });
             } else if behind && alone {
                 match behind_at(catalog, dest, heads)? {
@@ -1308,7 +1318,7 @@ fn usable_stores(
                     identified: None,
                     why: format!(
                         "{}: {err:#}; nothing there was checked or repaired",
-                        destination.label()
+                        destination.display_label()
                     ),
                 });
                 continue;
@@ -1390,6 +1400,12 @@ struct Dest {
     ident: Option<[u8; 16]>,
     /// The highest generation found there when it was admitted.
     seen: u64,
+}
+
+impl Dest {
+    fn display_name(&self) -> String {
+        crate::utils::format::escaped_text(&self.name)
+    }
 }
 
 /// What a repair works with.
@@ -3568,7 +3584,7 @@ mod tests {
             repaired
                 .troubles
                 .iter()
-                .any(|trouble| trouble.contains("is its disk mounted?")),
+                .any(|trouble| trouble.contains("mount the original disk")),
             "{:?}",
             repaired.troubles
         );

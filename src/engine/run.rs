@@ -1261,7 +1261,7 @@ fn stopped(
         })
         .chain(unopened.iter().filter_map(|(id, why)| {
             let destination = destinations.iter().find(|known| known.id == *id)?;
-            Some(format!("\n  {}: {why}", destination.label()))
+            Some(format!("\n  {}: {why}", destination.display_label()))
         }))
         .collect::<String>();
     anyhow!(
@@ -1375,7 +1375,7 @@ fn usable_targets(
         match Store::open(destination.kind, &destination.target, namespace) {
             Ok(Some(store)) => targets.push(Target {
                 id: destination.id,
-                name: destination.label(),
+                name: destination.display_label(),
                 store: store
                     .for_owner(rustix::process::geteuid().as_raw())
                     .holding(lock.clone()),
@@ -6362,7 +6362,7 @@ mod tests {
         assert_eq!(healthy.outcome, DestinationOutcome::Supplied);
         assert!(
             matches!(&unmounted.outcome, DestinationOutcome::Failed(err)
-                if err.contains("is its disk mounted?")),
+                if err.contains("mount the original disk")),
             "{:?}",
             unmounted.outcome
         );

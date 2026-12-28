@@ -5,9 +5,11 @@ use crate::{
         Witnessed,
     },
     storage::DestinationKind,
+    utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 /// Handle the recover action.
@@ -225,7 +227,7 @@ fn warn_damaged<'a>(
         let _ = writeln!(
             err,
             "Warning: {}: {}",
-            witness.name,
+            crate::utils::format::escaped_text(&witness.name),
             witnessed(&witness.seen, generation)
         );
     }
@@ -272,7 +274,7 @@ fn told(out: &mut impl Write, name: &str, trusted: &Trusted) -> std::io::Result<
     writeln!(
         out,
         "About to install the catalog of \"{name}\" from {}:",
-        trusted.at
+        escaped_path(Path::new(&trusted.at))
     )?;
     writeln!(
         out,
@@ -290,7 +292,7 @@ fn told(out: &mut impl Write, name: &str, trusted: &Trusted) -> std::io::Result<
         writeln!(
             out,
             "    {}: {}",
-            witness.name,
+            crate::utils::format::escaped_text(&witness.name),
             witnessed(&witness.seen, trusted.generation)
         )?;
     }
@@ -340,7 +342,8 @@ fn witnessed(seen: &Witnessed, generation: u64) -> String {
 
 /// What a recovery says once the backup `name` was recovered.
 fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::Result<()> {
-    let (at, version) = (&recovered.at, recovered.version);
+    let version = recovered.version;
+    let at = escaped_path(Path::new(&recovered.at));
     writeln!(
         out,
         "Recovered \"{name}\" from {at}: version {version} is its latest, as published there \
@@ -370,12 +373,14 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
         )?;
     }
     if let Some(moved_from) = &recovered.rebound.moved_from {
+        let moved_from = crate::utils::format::escaped_text(moved_from);
         writeln!(
             out,
             "That destination was on record at {moved_from}; it is {at} now."
         )?;
     }
     for (was, detached) in &recovered.rebound.detached {
+        let was = crate::utils::format::escaped_text(was);
         let add = if DestinationKind::detached_layout(detached) == Some(DestinationKind::S3) {
             "add it where it is (`backup edit {name} --to <s3-target>`)"
         } else {
@@ -389,12 +394,14 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
         )?;
     }
     for removed in &recovered.rebound.removed {
+        let removed = escaped_path(Path::new(removed));
         writeln!(
             out,
             "{removed} was on record where {at} is, and was never enrolled: it is removed."
         )?;
     }
     for unread in &recovered.unread {
+        let unread = escaped_path(Path::new(unread));
         writeln!(
             out,
             "{unread} could not be looked at, to tell whether it is {at} under another name: it \
@@ -407,7 +414,7 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
             DestinationKind::Detached => " (detached)",
             DestinationKind::S3 | DestinationKind::Filesystem => "",
         };
-        writeln!(out, "  {}{note}", destination.label())?;
+        writeln!(out, "  {}{note}", destination.display_label())?;
     }
     writeln!(
         out,

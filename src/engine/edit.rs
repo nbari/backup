@@ -467,7 +467,7 @@ fn destination_removals(
             Some(destination) => bail!(
                 "destination #{id} is {}: remove it by its target (--rm-to), not by its \
                  number",
-                destination.label()
+                destination.display_label()
             ),
             None => unmatched.push(format!("destination #{id}")),
         }
@@ -512,7 +512,7 @@ fn no_move_onto_a_destination(
         Some(taken) => Err(anyhow!(
             "{} is a destination already: a destination given up in the same edit is not \
              moved there. Give it up in an edit of its own, or add a path that is not one",
-            taken.label()
+            taken.display_label()
         )),
         None => Ok(()),
     }
