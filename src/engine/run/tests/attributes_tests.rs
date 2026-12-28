@@ -462,12 +462,19 @@ async fn missing_attribute_entries_are_reported_even_when_the_look_is_cached() -
     let file = File::open(backup.src.join("a.txt"))?;
     // A tiny value with too many eligible names is a stable omission.
     for i in 0..=encoding::NAMES {
-        fsetxattr(
+        match fsetxattr(
             &file,
             format!("user.{i:03}").as_str(),
             b"x",
             XattrFlags::empty(),
-        )?;
+        ) {
+            // ext4 keeps all attributes of a file in one block.
+            Err(rustix::io::Errno::NOSPC) => {
+                eprintln!("skipped: this filesystem has no room for so many attributes");
+                return Ok(());
+            }
+            set => set?,
+        }
     }
     tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
     let missing = |run: &crate::engine::run::RunBackupResult| {

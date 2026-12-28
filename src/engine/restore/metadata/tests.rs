@@ -261,7 +261,13 @@ fn extra_attributes_are_only_notices_on_a_directory_not_taken() -> Result<()> {
 
 #[test]
 fn directory_admission_checks_effective_acl_grants_only_when_known() -> Result<()> {
-    let recorded = named_acl(7);
+    let mut recorded = named_acl(7);
+    // Never the user who runs the tests: the entry of an owner grants nothing.
+    let stranger = rustix::process::geteuid().as_raw() + 1;
+    recorded
+        .get_mut(16..20)
+        .context("named user")?
+        .copy_from_slice(&stranger.to_le_bytes());
     let mut less = recorded.clone();
     less.get_mut(30..32)
         .context("named group rights")?
