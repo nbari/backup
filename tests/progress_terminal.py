@@ -17,6 +17,8 @@ import termios
 import time
 
 CLEAR = b"\r\x1b[2K"
+# Only ends a hang: an instrumented build on a loaded host is slow.
+PATIENCE = 180
 SCAN = CLEAR + b"Scan"
 
 
@@ -29,7 +31,7 @@ class Terminal:
         self.out.write_bytes(b"")
         self.err.write_bytes(b"")
         self.seen = bytearray()
-        self.deadline = time.monotonic() + 25
+        self.deadline = time.monotonic() + PATIENCE
         self.pid, self.master = pty.fork()
         if self.pid == 0:
             try:
@@ -183,7 +185,7 @@ def real_cli(binary, root, only=None):
         with Terminal(root, cmd(*run), ignore=ignore) as tty:
             tty.until(SCAN)
             tty.send(b"\x03")
-            tty.deadline = time.monotonic() + (10 if ignore else 2)
+            tty.deadline = time.monotonic() + (PATIENCE if ignore else 2)
             tty.finish(0 if ignore else -signal.SIGINT)
 
     for at_question in (False, True):
