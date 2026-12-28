@@ -15,6 +15,16 @@ struct Record<'a> {
     rest: &'a [u8],
 }
 
+/// Borrow the members of a set after `check` has validated the whole encoding.
+pub(super) fn members(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut rest = data.get(2..).unwrap_or_default();
+    std::iter::from_fn(move || {
+        let next = record(rest).ok()?;
+        rest = next.rest;
+        Some((next.name, next.value))
+    })
+}
+
 fn record(data: &[u8]) -> Result<Record<'_>> {
     let (&len, tail) = data
         .split_first()

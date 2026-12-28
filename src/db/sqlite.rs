@@ -658,6 +658,18 @@ pub struct RestoreEntry {
     pub attributes: Attributes,
     /// The set of names of one file (hard links) it is in, in its version.
     pub link_group: Option<i64>,
+    pub(crate) extended: RestoreAttributes,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RestoreAttributes {
+    pub id: Option<i64>,
+    pub state: u8,
+    pub system: u8,
+    pub access: u8,
+    pub default: u8,
+    pub missing: u8,
+    pub carried: bool,
 }
 
 pub(crate) struct RestoreSnapshot {
@@ -665,6 +677,8 @@ pub(crate) struct RestoreSnapshot {
     pub files: Vec<RestoreEntry>,
     pub others: Vec<ScannedEntry>,
     pub above: Vec<ScannedEntry>,
+    pub directory_attributes: HashMap<PathBuf, RestoreAttributes>,
+    pub attribute_hashes: HashMap<i64, ContentId>,
 }
 
 /// A file entry for browsing: its stable id (`Entries.entry_id`) and full path.
@@ -4399,8 +4413,16 @@ const RESTORE_COLUMNS: &str = "Paths.path, Entries.name, Contents.hash,
 /// through it costs more than reading the history in the order it was written
 /// (measured with `listing_a_long_history`).
 fn restore_entries(conn: &Connection, version: i64) -> Result<Vec<RestoreEntry>> {
+    restore_entries_with(conn, version, RESTORE_COLUMNS)
+}
+
+fn restore_entries_with(
+    conn: &Connection,
+    version: i64,
+    columns: &str,
+) -> Result<Vec<RestoreEntry>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {RESTORE_COLUMNS}
+        "SELECT {columns}
          FROM Entries
          JOIN Paths ON Paths.path_id = Entries.path_id
          JOIN Contents ON Contents.content_id = Entries.content_id
@@ -4437,6 +4459,11 @@ fn restore_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RestoreEntry> {
             mtime_nsec: row.get(7)?,
         },
         link_group: row.get(8)?,
+        extended: if row.as_ref().column_count() > 10 {
+            RestoreAttributes::from_row(row, 10)?
+        } else {
+            RestoreAttributes::default()
+        },
     })
 }
 

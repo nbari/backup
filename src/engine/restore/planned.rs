@@ -56,6 +56,15 @@ pub(super) async fn restore_files(
     files.sort_unstable_by(|a, b| {
         (a.hash, a.link_group, &a.path).cmp(&(b.hash, b.link_group, &b.path))
     });
+    let mut groups = std::collections::HashMap::new();
+    for entry in &files {
+        if let Some(group) = entry.link_group {
+            let current = (entry.hash, super::metadata::link_metadata(entry));
+            if *groups.entry(group).or_insert(current) != current {
+                context.notices.note(&entry.path, super::metadata::SPLIT);
+            }
+        }
+    }
     directory.create_database_file(PLAN_FILE)?;
     let (reader_generation, source_destinations, plan) = {
         let catalog = context

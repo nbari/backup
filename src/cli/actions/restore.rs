@@ -225,6 +225,7 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
         lines.push(format!("(and {more} more not as on record)"));
     }
 
+    lines.extend(report.metadata_warnings.iter().cloned());
     for (path, reason) in problems.iter().take(FAILURES_SHOWN) {
         let reason = reason.unwrap_or("exists and was left alone (see --overwrite)");
         lines.push(format!("Not restored: {}: {reason}", escaped_path(path)));

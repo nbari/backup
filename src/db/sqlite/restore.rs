@@ -1,20 +1,35 @@
 //! The version and the scope of a restore, read in one catalog snapshot.
 
 use super::{
-    OTHER_COLUMNS, RESTORE_COLUMNS, RestoreSnapshot, SqliteCatalog, completed_version_in,
-    joined_path, other_entries, other_entry, path_bytes, restore_entries, restore_entry,
-    subtree_bounds,
+    OTHER_COLUMNS, RESTORE_COLUMNS, RestoreAttributes, RestoreSnapshot, Special, SqliteCatalog,
+    completed_version_in, format_number, joined_path, other_entries, other_entry, path_bytes,
+    restore_entries_with, restore_entry, subtree_bounds,
 };
 use crate::{
     engine::view::{Reading, ViewTarget, path_named},
-    utils::format::escaped_path,
+    utils::{attributes::encoding, format::escaped_path, hash::ContentId},
 };
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 #[cfg(test)]
 mod tests;
+
+const FILE_METADATA: &str = "Entries.attrs_id, Entries.attrs_state, Entries.attrs_system,
+    Entries.access_acl, Entries.default_acl, Entries.attrs_missing";
+
+fn file_columns(extended: bool) -> Cow<'static, str> {
+    if extended {
+        Cow::Owned(format!("{RESTORE_COLUMNS}, {FILE_METADATA}"))
+    } else {
+        Cow::Borrowed(RESTORE_COLUMNS)
+    }
+}
 
 impl SqliteCatalog {
     pub(crate) fn restore_snapshot(
@@ -33,20 +48,127 @@ impl SqliteCatalog {
                 |row| row.get::<_, Option<i64>>(0),
             )?,
         };
-        let selected = version
+        let extended = format_number(&tx)? >= 49;
+        #[cfg(test)]
+        let extended = extended
+            && (!super::migrate::uses_test_formats() || super::has_table(&tx, "AttributeSets")?);
+        let mut selected = version
             .map(|version| match target {
                 None => Ok(RestoreSnapshot {
                     version,
-                    files: restore_entries(&tx, version)?,
+                    files: restore_entries_with(&tx, version, &file_columns(extended))?,
                     others: other_entries(&tx, version)?,
                     above: Vec::new(),
+                    directory_attributes: HashMap::new(),
+                    attribute_hashes: HashMap::new(),
                 }),
-                Some((target, reading)) => scoped(&tx, name, version, target, reading),
+                Some((target, reading)) => scoped(&tx, name, version, target, reading, extended),
             })
             .transpose()?;
+        if extended && let Some(selection) = &mut selected {
+            extended_attributes(&tx, selection)?;
+        }
         tx.commit()?;
         Ok(selected)
     }
+
+    pub(crate) fn restore_attribute_set(&self, id: i64, hash: ContentId) -> Result<Vec<u8>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "SELECT CASE WHEN length(data) <= ?2 THEN data END
+             FROM AttributeSets WHERE set_id = ?1 AND hash = ?3",
+        )?;
+        Ok(query.query_row(
+            params![id, i64::try_from(encoding::MAX_ENCODED)?, hash],
+            |row| {
+                let data = row.get_ref(0)?.as_blob()?;
+                if blake3::hash(data).as_bytes() != hash.as_bytes() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                Ok(data.to_vec())
+            },
+        )?)
+    }
+}
+
+impl RestoreAttributes {
+    pub(super) fn from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(start)?,
+            state: row.get(start + 1)?,
+            system: row.get::<_, Option<u8>>(start + 2)?.unwrap_or(0),
+            access: row.get(start + 3)?,
+            default: row.get(start + 4)?,
+            missing: row.get(start + 5)?,
+            carried: false,
+        })
+    }
+}
+
+fn extended_attributes(conn: &Connection, selection: &mut RestoreSnapshot) -> Result<()> {
+    let mut unread = conn.prepare("SELECT path, subtree FROM UnreadRoots WHERE version_id = ?1")?;
+    let mut roots = unread.query([selection.version])?;
+    let (mut exact_roots, mut subtrees) = (HashSet::new(), HashSet::new());
+    while let Some(row) = roots.next()? {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+        let path = PathBuf::from(OsString::from_vec(row.get(0)?));
+        if row.get(1)? {
+            subtrees.insert(path);
+        } else {
+            exact_roots.insert(path);
+        }
+    }
+    let carried = |path: &Path| {
+        exact_roots.contains(path)
+            || (!subtrees.is_empty() && path.ancestors().any(|p| subtrees.contains(p)))
+    };
+    for file in &mut selection.files {
+        if file.extended.access == 2 {
+            file.extended.carried = carried(&file.path);
+        }
+    }
+    for directory in selection.others.iter().chain(&selection.above) {
+        if directory.special != Special::Directory {
+            continue;
+        }
+        for scope in exact(&directory.path) {
+            let row = scope.read(conn, selection.version, Rows::DirectoryAttributes, |rows| {
+                rows.next()?
+                    .map(|row| RestoreAttributes::from_row(row, 0))
+                    .transpose()
+            })?;
+            if let Some(mut attrs) = row {
+                attrs.carried =
+                    (attrs.access == 2 || attrs.default == 2) && carried(&directory.path);
+                selection
+                    .directory_attributes
+                    .insert(directory.path.clone(), attrs);
+                break;
+            }
+        }
+    }
+    let mut hash_of = conn.prepare(
+        "SELECT CASE WHEN typeof(hash) = 'blob' AND length(hash) = 32 THEN hash END
+         FROM AttributeSets WHERE set_id = ?1",
+    )?;
+    for id in selection
+        .files
+        .iter()
+        .map(|file| file.extended)
+        .chain(selection.directory_attributes.values().copied())
+        .filter_map(|attrs| attrs.id)
+    {
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            selection.attribute_hashes.entry(id)
+            && let Some(hash) = hash_of
+                .query_row([id], |row| row.get::<_, Option<ContentId>>(0))
+                .optional()?
+                .flatten()
+        {
+            slot.insert(hash);
+        }
+    }
+    Ok(())
 }
 
 /// Two keys can name the same path: a source root and a child of its parent.
@@ -69,10 +191,11 @@ enum Scope<'a> {
 enum Rows {
     Any,
     NonDirectory,
-    Files,
+    Files(bool),
     Others,
     Directories,
     Specials,
+    DirectoryAttributes,
 }
 
 impl Scope<'_> {
@@ -83,16 +206,29 @@ impl Scope<'_> {
             Self::Below(..) => "Paths.path > ?2 AND Paths.path < ?3",
         };
         let (columns, join, kind) = match rows {
-            Rows::Any => ("1", "", ""),
-            Rows::NonDirectory => ("1", "", "AND Entries.kind <> 'dir'"),
-            Rows::Files => (
-                RESTORE_COLUMNS,
+            Rows::Any => (Cow::Borrowed("1"), "", ""),
+            Rows::NonDirectory => (Cow::Borrowed("1"), "", "AND Entries.kind <> 'dir'"),
+            Rows::Files(extended) => (
+                file_columns(extended),
                 "CROSS JOIN Contents ON Contents.content_id = Entries.content_id",
                 "AND Entries.kind = 'file'",
             ),
-            Rows::Others => (OTHER_COLUMNS, "", "AND Entries.kind <> 'file'"),
-            Rows::Directories => (OTHER_COLUMNS, "", "AND Entries.kind = 'dir'"),
-            Rows::Specials => (OTHER_COLUMNS, "", "AND Entries.kind NOT IN ('file', 'dir')"),
+            Rows::Others => (
+                Cow::Borrowed(OTHER_COLUMNS),
+                "",
+                "AND Entries.kind <> 'file'",
+            ),
+            Rows::Directories => (Cow::Borrowed(OTHER_COLUMNS), "", "AND Entries.kind = 'dir'"),
+            Rows::Specials => (
+                Cow::Borrowed(OTHER_COLUMNS),
+                "",
+                "AND Entries.kind NOT IN ('file', 'dir')",
+            ),
+            Rows::DirectoryAttributes => (
+                Cow::Borrowed(FILE_METADATA),
+                "",
+                "AND Entries.kind = 'dir' AND Entries.attrs_state != 0",
+            ),
         };
         // Drive the lookups from the byte path index, even for a catalog
         // whose statistics would favor scanning entries by version.
@@ -176,6 +312,7 @@ fn scoped(
     version: i64,
     target: &ViewTarget,
     reading: Reading,
+    extended: bool,
 ) -> Result<RestoreSnapshot> {
     let wanted = match target {
         ViewTarget::Id(id) => id_path(conn, version, *id)?.ok_or_else(|| {
@@ -199,7 +336,13 @@ fn scoped(
     let mut others = Vec::new();
     if shadowed {
         for scope in exact(&path) {
-            scope.collect(conn, version, Rows::Files, &mut files, restore_entry)?;
+            scope.collect(
+                conn,
+                version,
+                Rows::Files(extended),
+                &mut files,
+                restore_entry,
+            )?;
             scope.collect(conn, version, Rows::Specials, &mut others, other_entry)?;
         }
     } else {
@@ -208,7 +351,13 @@ fn scoped(
         }
         let (directory, first, end) = subtree_bounds(&path);
         for scope in [Scope::Children(&directory), Scope::Below(&first, &end)] {
-            scope.collect(conn, version, Rows::Files, &mut files, restore_entry)?;
+            scope.collect(
+                conn,
+                version,
+                Rows::Files(extended),
+                &mut files,
+                restore_entry,
+            )?;
             scope.collect(conn, version, Rows::Others, &mut others, other_entry)?;
         }
     }
@@ -232,5 +381,7 @@ fn scoped(
         files,
         others,
         above,
+        directory_attributes: HashMap::new(),
+        attribute_hashes: HashMap::new(),
     })
 }

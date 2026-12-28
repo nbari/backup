@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    db::sqlite::{RestoreEntry, ScannedEntry, ViewEntry, assert_indexed_queries},
+    db::sqlite::{RestoreEntry, ScannedEntry, ViewEntry, assert_indexed_queries, restore_entries},
     engine::view::parse_target,
     utils::{format::escaped_path, stat::Special},
 };
@@ -33,7 +33,7 @@ fn restore_scope_seeks_both_indexes_without_scans_or_sorts() -> Result<()> {
         for rows in [
             Rows::Any,
             Rows::NonDirectory,
-            Rows::Files,
+            Rows::Files(true),
             Rows::Others,
             Rows::Directories,
             Rows::Specials,

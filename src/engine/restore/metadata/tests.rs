@@ -1,0 +1,530 @@
+use super::*;
+use crate::engine::restore::{
+    output::{Examined, Output, OutputOptions, Settled, Stage},
+    tests::extended::{named_acl, wire},
+};
+use anyhow::Context as _;
+use std::{ffi::OsString, fs, os::unix::fs::MetadataExt as _};
+
+fn attr(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut bytes = [0; 256];
+    match rustix::fs::fgetxattr(file, name, &mut bytes) {
+        Ok(n) => Ok(Some(bytes.get(..n).context("short test buffer")?.to_vec())),
+        Err(rustix::io::Errno::NODATA) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn put(file: &File, name: &[u8], bytes: &[u8]) -> Result<()> {
+    Ok(rustix::fs::fsetxattr(
+        file,
+        name,
+        bytes,
+        rustix::fs::XattrFlags::empty(),
+    )?)
+}
+
+fn metadata(access: u8, default: u8, acl: &[u8], plain: &[(&[u8], &[u8])]) -> Result<Metadata> {
+    if access == 0 {
+        return Ok(Metadata::default());
+    }
+    let mut data = vec![1, 1];
+    for (name, value) in [(ACCESS, acl), (DEFAULT, acl)]
+        .into_iter()
+        .zip([access, default])
+        .filter_map(|(item, state)| (state == 2).then_some(item))
+        .chain(plain.iter().copied())
+    {
+        let encoded = wire(1, name, value);
+        data.extend_from_slice(encoded.get(2..).context("missing attribute")?);
+    }
+    Ok(Metadata {
+        record: RestoreAttributes {
+            state: 1,
+            system: 1,
+            access,
+            default,
+            ..RestoreAttributes::default()
+        },
+        set: if data.len() == 2 {
+            Set::default()
+        } else {
+            Set::checked(data, 1, 0o740, access == 2, default == 2)?
+        },
+        invalid: false,
+        unread: false,
+    })
+}
+
+fn wanted(file: &File) -> Result<Attributes> {
+    let stat = rustix::fs::fstat(file)?;
+    Ok(Attributes {
+        mode: 0o740,
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        mtime_sec: stat.st_mtime,
+        mtime_nsec: u32::try_from(stat.st_mtime_nsec)?,
+    })
+}
+
+#[test]
+fn existing_directories_fill_only_missing_metadata_unless_overwritten() -> Result<()> {
+    let recorded = named_acl(7);
+    let mut different = recorded.clone();
+    different
+        .get_mut(32..36)
+        .context("named group")?
+        .copy_from_slice(&1003_u32.to_le_bytes());
+    let default_other = named_acl(6);
+    let cases = [
+        (0, Some(&different), Some(&different), 0o741, 0o740),
+        (1, None, None, 0o700, 0o740),
+        (1, Some(&different), Some(&different), 0o741, 0o740),
+        (2, None, Some(&recorded), 0o700, 0o740),
+        (2, Some(&recorded), Some(&recorded), 0o740, 0o740),
+        (2, Some(&different), Some(&different), 0o741, 0o740),
+        (3, Some(&different), Some(&different), 0o741, 0o740),
+        (3, None, None, 0o700, 0o700),
+        (3, None, None, 0o755, 0o740),
+    ];
+    for overwrite in [false, true] {
+        for (state, local, kept, initial, kept_mode) in cases {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("d");
+            fs::create_dir(&path)?;
+            let file = File::open(&path)?;
+            if let Some(local) = local {
+                put(&file, ACCESS, local)?;
+            }
+            set_mode(&file, initial)?;
+            let local_default = local
+                .filter(|&acl| acl == &recorded)
+                .or(local.map(|_| &default_other));
+            if let Some(acl) = local_default {
+                put(&file, DEFAULT, acl)?;
+            }
+            put(&file, b"user.local", b"extra")?;
+            put(&file, b"user.present", b"local")?;
+            let wanted = wanted(&file)?;
+            let saved = metadata(
+                state,
+                state,
+                &recorded,
+                &[(b"user.missing", b"new"), (b"user.present", b"recorded")],
+            )?;
+            for pass in 0..2 {
+                let output = Output::open(
+                    dir.path(),
+                    OutputOptions {
+                        overwrite,
+                        ..OutputOptions::default()
+                    },
+                )?;
+                let names = [OsString::from("d")];
+                let (inode, _) = output.prepare_directory(&names, &wanted, None, &saved)?;
+                let (settled, _, problems) =
+                    output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+                let (expected_acl, expected_mode) = if overwrite && state != 0 {
+                    (
+                        (state == 2).then_some(&recorded),
+                        if state == 3 { 0o700 } else { 0o740 },
+                    )
+                } else {
+                    (kept, kept_mode)
+                };
+                let expected_access = expected_acl.cloned();
+                assert_eq!(attr(&file, ACCESS)?, expected_access, "{state} {overwrite}");
+                assert_eq!(
+                    permissions_of(&rustix::fs::fstat(&file)?),
+                    expected_mode,
+                    "{state} {overwrite}"
+                );
+                let replace = overwrite && state != 0;
+                let default = if replace {
+                    (state == 2).then(|| recorded.clone())
+                } else if let Some(acl) = local_default {
+                    Some(acl.clone())
+                } else {
+                    (state == 2).then(|| recorded.clone())
+                };
+                assert_eq!(attr(&file, DEFAULT)?, default, "{state} {overwrite}");
+                check_plain_case(&file, state, replace)?;
+                if pass == 1 {
+                    assert!(
+                        matches!(settled, Settled::Found { changed: false, .. }),
+                        "{state} {overwrite}: {settled:?}"
+                    );
+                }
+                if pass == 0 && !overwrite && state != 0 {
+                    assert!(problems.differs(), "{state}");
+                }
+                if !overwrite && state == 3 && local.is_none() {
+                    assert_eq!(problems.0 & (ACCESS_LOST | DIFFERENT_ACL), ACCESS_LOST);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn default_acl_is_settled_independently_of_an_absent_access_acl() -> Result<()> {
+    for overwrite in [false, true] {
+        for state in [1, 2, 3] {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir(dir.path().join("d"))?;
+            let file = File::open(dir.path().join("d"))?;
+            let local = named_acl(6);
+            let recorded = named_acl(7);
+            put(&file, DEFAULT, &local)?;
+            set_mode(&file, 0o700)?;
+            let saved = metadata(1, state, &recorded, &[])?;
+            let wanted = wanted(&file)?;
+            let names = ["d".into()];
+            let output = Output::open(
+                dir.path(),
+                OutputOptions {
+                    overwrite,
+                    ..OutputOptions::default()
+                },
+            )?;
+            let (inode, _) = output.prepare_directory(&names, &wanted, None, &saved)?;
+            output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+            assert!(attr(&file, ACCESS)?.is_none());
+            assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o740);
+            assert_eq!(
+                attr(&file, DEFAULT)?,
+                if overwrite {
+                    (state == 2).then_some(recorded)
+                } else {
+                    Some(local)
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_plain_case(file: &File, state: u8, replace: bool) -> Result<()> {
+    for (name, expected) in [
+        (
+            b"user.present".as_slice(),
+            Some(if replace {
+                b"recorded".as_slice()
+            } else {
+                b"local".as_slice()
+            }),
+        ),
+        (
+            b"user.local".as_slice(),
+            (!replace).then_some(b"extra".as_slice()),
+        ),
+        (
+            b"user.missing".as_slice(),
+            (state != 0).then_some(b"new".as_slice()),
+        ),
+    ] {
+        assert_eq!(
+            attr(file, name)?.as_deref(),
+            expected,
+            "{state} {replace} {name:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn extra_attributes_are_only_notices_on_a_directory_not_taken() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("d"))?;
+    let file = File::open(dir.path().join("d"))?;
+    rustix::fs::fchown(&file, Some(rustix::fs::Uid::from_raw(1002)), None)?;
+    put(&file, b"user.extra", b"local")?;
+    set_mode(&file, 0o750)?;
+    let mut wanted = wanted(&file)?;
+    wanted.uid = 1001;
+    wanted.mode = 0o750;
+    let saved = metadata(1, 1, &[], &[])?;
+    let names = ["d".into()];
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    let (inode, _) = output.prepare_directory(&names, &wanted, None, &saved)?;
+    let (settled, _, notes) =
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    assert!(matches!(settled, Settled::Kept(_)));
+    assert_eq!(notes.0, DIFFERENT_PLAIN);
+    assert_eq!(attr(&file, b"user.extra")?, Some(b"local".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn directory_admission_checks_effective_acl_grants_only_when_known() -> Result<()> {
+    let recorded = named_acl(7);
+    let mut less = recorded.clone();
+    less.get_mut(30..32)
+        .context("named group rights")?
+        .copy_from_slice(&0_u16.to_le_bytes());
+    let mut other_group = recorded.clone();
+    other_group
+        .get_mut(32..36)
+        .context("named group")?
+        .copy_from_slice(&1003_u32.to_le_bytes());
+    let mut owning_group = recorded.clone();
+    owning_group
+        .get_mut(22..24)
+        .context("owning group rights")?
+        .copy_from_slice(&4_u16.to_le_bytes());
+    let mut named_user = recorded.clone();
+    named_user
+        .get_mut(14..16)
+        .context("named user rights")?
+        .copy_from_slice(&4_u16.to_le_bytes());
+    let mut masked = recorded.clone();
+    masked
+        .get_mut(14..16)
+        .context("named user rights")?
+        .copy_from_slice(&2_u16.to_le_bytes());
+    for overwrite in [false, true] {
+        for (state, acl, refuses) in [
+            (0, &other_group, false),
+            (1, &recorded, true),
+            (1, &less, false),
+            (2, &recorded, false),
+            (2, &less, false),
+            (2, &other_group, true),
+            (2, &owning_group, true),
+            (2, &named_user, true),
+            (2, &masked, false),
+            (3, &other_group, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir(dir.path().join("d"))?;
+            let file = File::open(dir.path().join("d"))?;
+            put(&file, ACCESS, acl)?;
+            let saved = metadata(state, 1, &recorded, &[])?;
+            let output = Output::open(
+                dir.path(),
+                OutputOptions {
+                    overwrite,
+                    ..OutputOptions::default()
+                },
+            )?;
+            let mut wanted = wanted(&file)?;
+            let names = [OsString::from("d")];
+            let next = Some(std::ffi::OsStr::new("file"));
+            let opened = output.prepare_directory(&names, &wanted, next, &saved);
+            assert_eq!(
+                opened.is_err(),
+                refuses,
+                "{state} {overwrite} {acl:?}: {opened:?}"
+            );
+            if refuses {
+                assert!(format!("{opened:?}").contains("access ACL"));
+            }
+            wanted.mode = 0o700;
+            assert!(
+                output
+                    .prepare_directory(&names, &wanted, next, &Metadata::default())
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stopped_restore_leaves_the_prepared_mode_and_rerun_settles_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("d"))?;
+    let file = File::open(dir.path().join("d"))?;
+    let acl = named_acl(7);
+    let mut wanted = wanted(&file)?;
+    wanted.mode = 0o700;
+    set_mode(&file, 0o755)?;
+    let saved = metadata(3, 1, &acl, &[])?;
+    let names = ["d".into()];
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    output.prepare_directory(&names, &wanted, None, &saved)?;
+    drop(output);
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    let (inode, _) = output.prepare_directory(&names, &wanted, None, &saved)?;
+    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    assert_eq!(notes.0, ACCESS_LOST);
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
+    assert!(attr(&file, ACCESS)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn read_only_equal_acl_survives_owner_write_after_an_interruption() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("d"))?;
+    let file = File::open(dir.path().join("d"))?;
+    put(&file, ACCESS, &named_acl(7))?;
+    set_mode(&file, 0o555)?;
+    let acl = attr(&file, ACCESS)?.context("access ACL")?;
+    let mut wanted = wanted(&file)?;
+    wanted.mode = 0o555;
+    let saved = Metadata {
+        record: RestoreAttributes {
+            state: 1,
+            system: 1,
+            access: 2,
+            default: 1,
+            ..RestoreAttributes::default()
+        },
+        set: Set::checked(wire(1, ACCESS, &acl), 1, wanted.mode, true, false)?,
+        ..Metadata::default()
+    };
+    let names = ["d".into()];
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    output.prepare_directory(&names, &wanted, None, &saved)?;
+    drop(output);
+    if rustix::process::geteuid().is_root() {
+        set_mode(&file, 0o755)?;
+    } else {
+        assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o755);
+    }
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    let (inode, _) = output.prepare_directory(&names, &wanted, None, &saved)?;
+    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    assert_eq!(notes.0, 0);
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o555);
+    assert_eq!(attr(&file, ACCESS)?, Some(acl));
+    Ok(())
+}
+
+#[test]
+fn a_refused_access_acl_leaves_existing_mode_or_overwrites_it_privately() -> Result<()> {
+    for overwrite in [false, true] {
+        for initial in [0o700, 0o751, 0o777] {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir(dir.path().join("d"))?;
+            let file = File::open(dir.path().join("d"))?;
+            set_mode(&file, initial)?;
+            let wanted = wanted(&file)?;
+            let recorded = named_acl(7);
+            let saved = metadata(2, 2, &recorded, &[])?;
+            let names = ["d".into()];
+            let output = Output::open(
+                dir.path(),
+                OutputOptions {
+                    overwrite,
+                    ..OutputOptions::default()
+                },
+            )?;
+            let (inode, _) = output.prepare_directory(&names, &wanted, None, &saved)?;
+            restore::REFUSE_ACL_WRITE.set(true);
+            let settled = output.settle_directory_metadata(&names, inode, &wanted, false, &saved);
+            restore::REFUSE_ACL_WRITE.set(false);
+            let (settled, _, notes) = settled?;
+            assert_eq!(attr(&file, ACCESS)?, None);
+            assert_eq!(attr(&file, DEFAULT)?, None);
+            assert_eq!(
+                permissions_of(&rustix::fs::fstat(&file)?),
+                if overwrite { 0o700 } else { initial & 0o740 }
+            );
+            assert_eq!(
+                notes.0,
+                (if overwrite { PRIVATE } else { ACCESS_LOST }) | DEFAULT_LOST
+            );
+            assert!(
+                matches!(settled, Settled::Found { changed, .. } if changed == (initial != 0o700))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refused_plain_attributes_are_recognized_again_without_replacing_the_file() -> Result<()> {
+    let name = b"user.refused";
+    let saved = metadata(1, 1, &[], &[(name, b"value")])?;
+    for errno in [
+        libc::EOPNOTSUPP,
+        libc::ENOSPC,
+        libc::EDQUOT,
+        libc::E2BIG,
+        libc::EPERM,
+        libc::EACCES,
+    ] {
+        let dir = tempfile::tempdir()?;
+        let output = Output::open(dir.path(), OutputOptions::default())?;
+        let names = ["file".into()];
+        let Stage::At(stage) = output.stage(&names)? else {
+            anyhow::bail!("no stage")
+        };
+        let file = File::open(dir.path())?;
+        let wanted = wanted(&file)?;
+        {
+            let _refusal = restore::PlainRefusal::at(name, errno);
+            let (_, first) = stage.apply_metadata(&wanted, false, &saved)?;
+            assert_eq!(first.0 & PLAIN, PLAIN);
+            stage.publish(0)?;
+            let original = dir.path().join("file").metadata()?;
+            drop(output); // A published inode survives its interrupted restore.
+            for _ in 0..2 {
+                let output = Output::open(dir.path(), OutputOptions::default())?;
+                let Examined::File(file) = output.examine(&names, 0)? else {
+                    anyhow::bail!("not a file")
+                };
+                let (same, notes) = file.compare_metadata(&wanted, false, &saved);
+                assert!(same && notes.only_plain_differs());
+                assert!(file.probe_plain(&output, &names, &saved)?);
+                assert_eq!(original.ino(), dir.path().join("file").metadata()?.ino());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn access_acl_takes_priority_over_plain_attributes_that_use_its_space() -> Result<()> {
+    let acl = named_acl(7);
+    let saved = metadata(
+        2,
+        1,
+        &acl,
+        &[(b"user.crowds-acl", b"no room"), (b"user.fits", b"keep")],
+    )?;
+    let file = tempfile::tempfile()?;
+    let wanted = wanted(&file)?;
+    restore::SPACE_FOR_ACL.set(true);
+    let mut problems = saved.write_plain(file.as_fd(), false);
+    let result = saved.set_access(&file, &wanted, &rustix::fs::fstat(&file)?, &mut problems);
+    restore::SPACE_FOR_ACL.set(false);
+    assert_eq!(result?, 0o740);
+    assert_eq!(attr(&file, ACCESS)?, Some(acl));
+    assert_eq!(attr(&file, b"user.crowds-acl")?, None);
+    assert_eq!(
+        attr(&file, b"user.fits")?.as_deref(),
+        Some(b"keep".as_slice())
+    );
+    assert_eq!(problems.0, PLAIN);
+    Ok(())
+}
+
+#[test]
+fn a_kept_acl_costs_a_directory_its_set_id_bit_only_when_the_record_is_unknown() -> Result<()> {
+    for (state, expected) in [(1, 0o2700), (3, 0o700)] {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("d"))?;
+        let file = File::open(dir.path().join("d"))?;
+        let local = named_acl(5);
+        put(&file, ACCESS, &local)?;
+        let mut wanted = wanted(&file)?;
+        wanted.mode = 0o2700;
+        set_mode(&file, 0o2750)?;
+        let saved = metadata(state, 1, &local, &[])?;
+        let output = Output::open(dir.path(), OutputOptions::default())?;
+        let names = [OsString::from("d")];
+        let (inode, _) = output.prepare_directory(&names, &wanted, None, &saved)?;
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+        assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), expected);
+        assert!(attr(&file, ACCESS)?.is_some());
+    }
+    Ok(())
+}

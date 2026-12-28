@@ -164,7 +164,9 @@ A restore never holds back a file for its ACL. It gives it privately and tells.
    inherited access ACL is removed.
 4. A recorded access ACL is given only if owner and group are the recorded ones
    as read back, and only on Linux. The mode is given with it, and both are
-   read back and must be what was asked.
+   read back and must be what was asked. If ordinary values leave no space for
+   the ACL, remove the ordinary values that can be replaced, give the ACL
+   first, then give what still fits.
 5. With no ACL (absent, or never looked at) the mode decides as in 0.5.4. With
    a recorded one that cannot be given, or an unknown one, the entry gets no
    ACL, its owner's bits and nothing for group and others, and no set-id bits.
@@ -173,15 +175,33 @@ A restore never holds back a file for its ACL. It gives it privately and tells.
    is refused as 0.5.4 refuses a wider mode, with the same override.
 6. A default ACL that is unknown or refused is told: files made there later
    may get other rights than at the source.
-7. Existing directories are prepared, settled, kept or refused by the rules of
-   0.5.4. An ACL that gives more than the recorded access counts as a wider
-   mode there. Attributes are given only where that settling happens.
+7. Prepare existing directories by the mode test of 0.5.4. Without overwrite,
+   add missing recorded attributes and ACLs; keep present ones and tell
+   differences. Settle the mode as in 0.5.4 for state 0, absent ACLs on both
+   sides, or a recorded ACL confirmed in place (owner-entry and mask changes
+   alone do not distinguish it). Otherwise group and other bits are the
+   intersection of the mode first found and the recorded mode, with no set-id
+   for private or unknown access. A stopped restore can leave a directory
+   owner-only or make a read-only directory owner-writable, as in 0.5.4.
+   Running it again settles the directory. Overwrite writes ordinary
+   attributes before the mode, removes extras for complete sets and makes
+   unknown access private; state 0 leaves both ACLs alone either way.
 
-An existing file is in place by the rules of 0.5.4. A difference in attributes
-or ACL is told; `--overwrite` corrects it. It may give its content to missing
+   A directory not taken differs by mode and owner alone. It refuses children
+   under the old mode test or when a readable access ACL grants more than the
+   known record. Compare effective rights, including recorded named denials
+   and the recorded owner's and owning group's rights. With no live ACL only
+   the mode test of 0.5.4 applies. Unknown or unreadable ACLs also use that test.
+
+An existing file is in place by the rules of 0.5.4, with attributes and ACL
+compared only if the record looked. A missing value refused on a disposable
+staged file for support, space, quota, size or permissions is not a difference.
+It may give its content to missing
 files, but is linked to another name only if its access and attributes are
 those the restore would give. Names of a group that recorded different ones
-are written apart, and told.
+are written apart, and told. The comparison is of metadata to be given, not
+the recording state, originating system or omission flags in themselves.
+An empty complete set and a legacy no-set record can share an inode.
 
 An incomplete set applies captured plain attributes only; it is not evidence
 that some other allowed name is absent. A complete set never proves that a

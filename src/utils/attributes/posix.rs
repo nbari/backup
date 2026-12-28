@@ -1,8 +1,8 @@
 //! Linux's little-endian POSIX ACL xattr. The mode of a default ACL is
 //! independent of the directory's access mode.
 
-pub(super) const ACCESS: &[u8] = b"system.posix_acl_access";
-pub(super) const DEFAULT: &[u8] = b"system.posix_acl_default";
+pub(crate) const ACCESS: &[u8] = b"system.posix_acl_access";
+pub(crate) const DEFAULT: &[u8] = b"system.posix_acl_default";
 
 /// Linux may return the named IDs out of order. Sort only within each named
 /// run, leaving validation of tags, duplicates and all other fields to `mode`.
@@ -62,6 +62,118 @@ pub(super) fn mode(bytes: &[u8]) -> Option<u32> {
     Some((owner? << 6) | (mask.unwrap_or(group?) << 3) | other?)
 }
 
+/// Compare grants, not the raw entries or the mask itself. The caller has
+/// already checked the ordinary mode, including the owner's permissions.
+pub(super) fn grants_more(
+    current: &[u8],
+    current_ids: (u32, u32),
+    recorded: Option<&[u8]>,
+    recorded_mode: u32,
+    recorded_ids: (u32, u32),
+) -> bool {
+    let Some(current_mode) = mode(current) else {
+        return false;
+    };
+    let current_entries = entries(current);
+    let recorded_entries = recorded.map_or(&[][..], entries);
+    let grant = |entry: &[u8; 8]| {
+        let (tag, id, _) = acl_entry(*entry);
+        match tag {
+            // The owner's named entry is never used: the owner has its own bits.
+            2 if id == current_ids.0 => false,
+            2 | 4 | 8 | 32 => {
+                let id = if tag == 4 { current_ids.1 } else { id };
+                effective(current_entries, current_mode, current_ids, tag, id)
+                    & !effective(recorded_entries, recorded_mode, recorded_ids, tag, id)
+                    != 0
+            }
+            _ => false,
+        }
+    };
+    current_entries.iter().any(grant)
+        || recorded_entries.iter().any(|&entry| {
+            let (tag, _, _) = acl_entry(entry);
+            matches!(tag, 2 | 8) && grant(&entry)
+        })
+}
+
+fn effective(entries: &[[u8; 8]], mode: u32, (uid, gid): (u32, u32), tag: u16, id: u32) -> u32 {
+    let other = mode & 7;
+    let mask = (mode >> 3) & 7;
+    let entry = |tag, id| {
+        entries
+            .binary_search_by_key(&(tag, id), |&entry| {
+                let (tag, id, _) = acl_entry(entry);
+                (tag, id)
+            })
+            .ok()
+            .and_then(|index| entries.get(index))
+            .map(|&entry| acl_entry(entry).2 & mask)
+    };
+    match tag {
+        2 if id == uid => (mode >> 6) & 7,
+        2 => entry(2, id).unwrap_or(other),
+        4 | 8 if id == gid => entry(4, u32::MAX).unwrap_or(mask) | entry(8, id).unwrap_or(0),
+        4 | 8 => entry(8, id).unwrap_or(other),
+        _ => other,
+    }
+}
+
+fn entries(bytes: &[u8]) -> &[[u8; 8]] {
+    bytes
+        .split_first_chunk::<4>()
+        .map_or(&[], |(_, entries)| entries.as_chunks::<8>().0)
+}
+
+/// Equal but for what a change of mode, or a restore stopped before it opened
+/// the access it gave, leaves: the owner's entry, the mask, and others closed
+/// together with the mask.
+pub(super) fn same_access(current: &[u8], recorded: &[u8]) -> bool {
+    let closed = mode(current).is_some_and(|mode| mode.trailing_zeros() >= 6);
+    mode(current).is_some()
+        && current.len() == recorded.len()
+        && entries(current)
+            .iter()
+            .zip(entries(recorded))
+            .all(|(&a, &b)| {
+                a == b
+                    || match (acl_entry(a).0, acl_entry(b).0) {
+                        (1, 1) | (16, 16) => true,
+                        (32, 32) => closed,
+                        _ => false,
+                    }
+            })
+}
+
+/// The ACL that chmod would leave on this inode.
+pub(super) fn with_mode(acl: &[u8], mode: u32) -> Vec<u8> {
+    let masked = entries(acl).iter().any(|&entry| acl_entry(entry).0 == 16);
+    let mut acl = acl.to_vec();
+    if let Some((_, entries)) = acl.split_first_chunk_mut::<4>() {
+        for entry in entries.as_chunks_mut::<8>().0 {
+            let bits = match acl_entry(*entry).0 {
+                1 => mode >> 6,
+                4 if !masked => mode >> 3,
+                16 => mode >> 3,
+                32 => mode,
+                _ => continue,
+            };
+            if let Some(slot) = entry.get_mut(2..4) {
+                slot.copy_from_slice(&(u16::try_from(bits & 7).unwrap_or_default()).to_le_bytes());
+            }
+        }
+    }
+    acl
+}
+
+fn acl_entry([t0, t1, p0, p1, i0, i1, i2, i3]: [u8; 8]) -> (u16, u32, u32) {
+    (
+        u16::from_le_bytes([t0, t1]),
+        u32::from_le_bytes([i0, i1, i2, i3]),
+        u32::from(u16::from_le_bytes([p0, p1])),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +214,73 @@ mod tests {
         ] {
             assert_eq!(mode(&invalid), None, "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn an_acl_closed_by_a_stopped_restore_is_still_the_recorded_one() {
+        let acl = |user, mask, other| {
+            encode(&[
+                (1, 7, u32::MAX),
+                (2, user, 10),
+                (4, 5, u32::MAX),
+                (16, mask, u32::MAX),
+                (32, other, u32::MAX),
+            ])
+        };
+        let recorded = acl(5, 5, 5);
+        assert!(same_access(&with_mode(&recorded, 0o700), &recorded));
+        assert!(same_access(&acl(5, 1, 5), &recorded));
+        assert!(!same_access(&acl(5, 5, 0), &recorded));
+        assert!(!same_access(&acl(4, 0, 0), &recorded));
+    }
+
+    #[test]
+    fn named_grants_respect_recorded_owner_group_and_denials() {
+        let (owner, group, mask, other) = (
+            (1, 7, u32::MAX),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 4, u32::MAX),
+        );
+        let live = encode(&[
+            owner,
+            (2, 4, 10),
+            (4, 0, u32::MAX),
+            (8, 4, 20),
+            mask,
+            (32, 0, u32::MAX),
+        ]);
+        assert!(!grants_more(&live, (11, 21), None, 0o740, (10, 20)));
+        assert!(grants_more(&live, (11, 21), None, 0o740, (12, 20)));
+        assert!(grants_more(&live, (11, 21), None, 0o740, (10, 22)));
+        // A redundant entry of the live owner, who is another user on record.
+        let own = encode(&[owner, (2, 4, 11), group, mask, other]);
+        assert!(!grants_more(&own, (11, 21), None, 0o744, (12, 21)));
+        assert!(grants_more(&own, (13, 21), None, 0o740, (12, 21)));
+        let harmless = encode(&[owner, (2, 4, 14), group, mask, other]);
+        assert!(!grants_more(
+            &harmless,
+            (11, 21),
+            Some(&own),
+            0o744,
+            (12, 21)
+        ));
+        let live = encode(&[owner, group, (8, 4, 20), mask, other]);
+        let denied_user = encode(&[owner, (2, 0, 10), group, (8, 4, 20), mask, other]);
+        let denied_group = encode(&[owner, group, (8, 0, 22), mask, other]);
+        assert!(grants_more(
+            &live,
+            (11, 21),
+            Some(&denied_user),
+            0o744,
+            (11, 21)
+        ));
+        assert!(grants_more(
+            &live,
+            (11, 21),
+            Some(&denied_group),
+            0o744,
+            (11, 21)
+        ));
     }
 }

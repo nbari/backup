@@ -17,6 +17,7 @@
 use super::{
     ContentOutcome, Context, Placed, Stage, check_content, copy_content, discarded,
     linked_to_one_of,
+    metadata::{InodeMetadata, Problems, link_metadata},
     output::{Examined, Existing, Inode},
     place_of, publish, stage, unavailable,
 };
@@ -43,6 +44,7 @@ enum Look {
     File {
         existing: Arc<Existing>,
         linked: bool,
+        problems: Problems,
     },
     /// Something else, which is left alone.
     Other,
@@ -53,10 +55,16 @@ enum Look {
 struct Seen {
     /// The files found to be the content, by what they are, each with the
     /// set of names (hard links) of the name it was found under.
-    files: HashMap<Inode, Option<i64>>,
+    files: HashMap<Inode, Option<LinkKey>>,
     /// For each set of names looked at, how many of its names lead to each
     /// file: found once for the whole set.
-    sets: HashMap<i64, HashMap<Inode, i128>>,
+    sets: HashMap<LinkKey, HashMap<Inode, i128>>,
+}
+
+type LinkKey = (i64, InodeMetadata);
+
+fn link_key(entry: &RestoreEntry) -> Option<LinkKey> {
+    Some((entry.link_group?, link_metadata(entry)))
 }
 
 impl Seen {
@@ -74,12 +82,12 @@ impl Seen {
         entry: &RestoreEntry,
         inode: Inode,
     ) -> i128 {
-        let Some(group) = entry.link_group else {
+        let Some(group) = link_key(entry) else {
             return 1;
         };
         let counts = self.sets.entry(group).or_insert_with(|| {
             let mut counts = HashMap::new();
-            for name in names.iter().filter(|name| name.link_group == Some(group)) {
+            for name in names.iter().filter(|name| link_key(name) == Some(group)) {
                 // One that cannot be looked at leads to nothing known.
                 let at =
                     place_of(context, &name.path).and_then(|place| context.output.inode_at(&place));
@@ -99,12 +107,12 @@ impl Seen {
 /// be taken is told.
 pub(super) async fn met(context: &Context<'_>, names: &[RestoreEntry]) -> Met {
     if context.output.overwrites() {
-        let takes = names.iter().any(|name| {
-            matches!(
-                place_of(context, &name.path).and_then(|names| context.output.is_taken(&names)),
-                Ok(false)
-            )
-        });
+        let mut takes = false;
+        for entry in names {
+            if let Ok(place) = place_of(context, &entry.path) {
+                takes |= matches!(context.output.is_taken(&place), Ok(false));
+            }
+        }
         return if takes {
             Met::Fetch
         } else {
@@ -116,11 +124,14 @@ pub(super) async fn met(context: &Context<'_>, names: &[RestoreEntry]) -> Met {
     let mut missing = Vec::new();
     for (index, entry) in names.iter().enumerate() {
         match look(context, names, entry, &mut seen, &mut told).await {
-            Ok(Look::File { existing, .. }) => {
+            Ok(Look::File {
+                existing, problems, ..
+            }) => {
                 let found = Found {
                     names,
                     seed: index,
                     existing,
+                    problems,
                     missing: &missing,
                 };
                 return Met::Told(found.complete(context, seen, told).await);
@@ -154,22 +165,34 @@ async fn look(
         Examined::Other => return Ok(Look::Other),
         Examined::File(existing) => existing,
     };
+    let metadata = context.metadata(entry.extended, &entry.attributes);
+    let (same, mut problems) =
+        existing.compare_metadata(&entry.attributes, context.owner, &metadata);
+    if same
+        && problems.only_plain_differs()
+        && let Ok(true) = existing.probe_plain(&context.output, &place, &metadata)
+    {
+        problems = problems.plain_refused();
+    }
+    if !same || problems.differs() {
+        context.notices.note(&entry.path, problems.left_alone());
+        return Ok(Look::Other);
+    }
     if let Some(set) = seen.files.get(&existing.inode()) {
         // One file under two names: as on record only for two names of a
         // set. Files of their own on record are not one file.
-        return Ok(if set.is_some() && *set == entry.link_group {
+        return Ok(if set.is_some() && *set == link_key(entry) {
             Look::File {
                 existing: Arc::from(existing),
                 linked: true,
+                problems,
             }
         } else {
             Look::Other
         });
     }
     // What this restore would not have made is not read.
-    if !existing.as_restored(&entry.attributes, context.owner)
-        || existing.links() != seen.names_of(context, names, entry, existing.inode())
-    {
+    if existing.links() != seen.names_of(context, names, entry, existing.inode()) {
         return Ok(Look::Other);
     }
     let (id, key, size) = (entry.hash, context.naming_key.clone(), entry.size);
@@ -185,11 +208,12 @@ async fn look(
     if !context.output.keep(&existing)? {
         return Ok(Look::Other);
     }
-    seen.files.insert(existing.inode(), entry.link_group);
+    seen.files.insert(existing.inode(), link_key(entry));
     outcome.checked += size;
     Ok(Look::File {
         existing: Arc::from(existing),
         linked: false,
+        problems,
     })
 }
 
@@ -198,6 +222,7 @@ struct Found<'a> {
     names: &'a [RestoreEntry],
     seed: usize,
     existing: Arc<Existing>,
+    problems: Problems,
     /// The names before it that were missing: the others before it are
     /// told already.
     missing: &'a [usize],
@@ -272,13 +297,26 @@ impl Found<'_> {
                 Ok(Look::File {
                     existing: self.existing.clone(),
                     linked: false,
+                    problems: self.problems,
                 })
             } else {
                 look(context, self.names, entry, seen, outcome).await
             };
             match looked {
-                Ok(Look::File { existing, linked }) => {
-                    keep(context, entry, &existing, linked, &mut placed, outcome);
+                Ok(Look::File {
+                    existing,
+                    linked,
+                    problems,
+                }) => {
+                    keep(
+                        context,
+                        entry,
+                        &existing,
+                        linked,
+                        problems,
+                        &mut placed,
+                        outcome,
+                    );
                 }
                 Ok(Look::Missing) => missing.push(entry),
                 Ok(Look::Other) => outcome.existing.push(entry.path.clone()),
@@ -334,8 +372,7 @@ impl Found<'_> {
         if let Some(progress) = context.progress {
             progress.advance(0, len);
         }
-        let at = (&entry.path, &entry.attributes, entry.link_group);
-        publish(context, staged, len, at, placed, outcome).await;
+        publish(context, staged, len, entry, placed, outcome).await;
     }
 }
 
@@ -348,6 +385,7 @@ fn keep(
     entry: &RestoreEntry,
     existing: &Arc<Existing>,
     linked: bool,
+    problems: Problems,
     placed: &mut Vec<Placed>,
     outcome: &mut ContentOutcome,
 ) {
@@ -356,11 +394,15 @@ fn keep(
     outcome.already += 1;
     outcome.linked += usize::from(linked);
     outcome.tally(&entry.path, given, &entry.attributes);
-    if entry.link_group.is_none() {
+    context.notices.note(&entry.path, problems);
+    if entry.link_group.is_none() || problems.set_unavailable() {
         return;
     }
     let device = existing.inode().0;
-    if placed.iter().any(|placed| placed.origin.device() == device) {
+    if placed
+        .iter()
+        .any(|placed| placed.origin.device() == device && placed.matches(entry))
+    {
         if !linked {
             outcome.apart += 1;
         }
@@ -368,7 +410,9 @@ fn keep(
         placed.push(Placed {
             origin: Arc::new(origin),
             attributes: entry.attributes,
+            metadata: link_metadata(entry),
             given,
+            problems,
         });
     }
 }

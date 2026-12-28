@@ -6,6 +6,7 @@ mod nfs4;
 mod platform;
 mod policy;
 mod posix;
+pub(crate) mod restore;
 
 pub(crate) const SYSTEM: u8 = platform::SYSTEM;
 

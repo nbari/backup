@@ -390,6 +390,18 @@ def mapped():
         scenario("teardown removes mapped-owner trees", plant)
         assert outside.read_text() == "untouched", "mapped sweep followed a link"
 
+def mapped_acl():
+    binary = os.environ.get("BACKUP_TEST_ACL_BINARY")
+    if not binary:
+        print("skip: provide the library test executable in BACKUP_TEST_ACL_BINARY")
+        return
+    test = "engine::restore::tests::extended::mapped_ids_receive_only_the_recorded_acl_access"
+    result = drill.Runtime().call("unshare", str(Path(binary).resolve()), "--exact", test,
+                                  "--nocapture")
+    assert result.returncode == 0 and b"1 passed" in result.stdout, result
+    assert b"mapped access probes passed" in result.stdout, result
+    print("pass: restored ACL access under mapped IDs")
+
 
 def attach_timeout(run):
     guest = hold(run, "B")
@@ -529,7 +541,8 @@ cases = {"refusal": refused, "terminal": lambda: scenario("terminal and artifact
          "isolation": lambda: scenario("disk and private loopback isolation", isolation),
          "teardown": teardown, "late": lambda: scenario("late write blocks cleanup receipt", late),
          "pause": planned_pause, "writer": lambda: scenario("only one writer at a time", writer_fence),
-         "mapped": mapped, "binding": lambda: scenario("namespace removal requires the recorded binding",
+         "mapped": mapped, "mapped-acl": mapped_acl,
+         "binding": lambda: scenario("namespace removal requires the recorded binding",
                                                        wrong_namespace_binding),
          "mapped-deadline": lambda: scenario("mapped removal reports its own deadline", mapped_deadline),
          "killed": killed_launcher,

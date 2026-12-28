@@ -1367,7 +1367,11 @@ pub(in crate::engine::restore) fn read_context<'a>(
     let naming_key = std::sync::Arc::new(identity.naming_key.clone());
     let keys = crate::engine::restore::packs::PackKeys::new(catalog.public_key()?);
     Ok(Context {
+        metadata_catalog: catalog.clone(),
         catalog: std::sync::Mutex::new(catalog),
+        directory_attributes: std::collections::HashMap::new(),
+        attribute_hashes: std::collections::HashMap::new(),
+        notices: crate::engine::restore::metadata::Notices::default(),
         identity,
         temp_dir: crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
         private_key,

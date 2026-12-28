@@ -32,7 +32,7 @@ clears the numeric pack key cache before keys from the new image are used.
 The staged file is published after a sequential read matches its keyed hash
 to the content id. Other files of that content are copied from it and checked
 again. Entries are written only through `restore::output` (`Output::stage`, `Staged::publish`,
-`make_directory`, `make_special`, `settle_directory`; a file is made,
+`prepare_directory`, `make_special`, `settle_directory_metadata`; a file is made,
 filled and given its attributes in a private directory of the restore in its
 own directory (`Output::staging_in`, removed before directories are settled),
 and a temporary file that is not published is removed), which works relative to the opened
@@ -69,6 +69,61 @@ may not read included, is left alone and reported. The tree below
 descriptors, not the way to them, so a directory another user moves
 elsewhere takes what is restored into it along, and a restore into a
 directory others can write is not protected against them.
+
+The selected entries keep attribute-set IDs and digests, not payloads. The
+original catalog supplies one bounded, checked set at a time; a replan
+changes copy locations, not the metadata selected for output. Under an unread
+root of the chosen version, a recorded ACL is not trusted. The authenticated
+recovery reader already checks the sets one at a time in the catalog image,
+and the restore scratch database does not copy them.
+
+`restore::metadata` gives ordinary attributes on the source system only.
+Incomplete sets don't prove that other names were absent. On Linux, staging
+and new directories are stripped of inherited POSIX ACLs before use.
+A directory's default ACL is given at settlement. Files receive content,
+ordinary attributes, ownership, and then access ACL and mode, with read-back
+before the modification time. If the access ACL is unknown or cannot be
+given and confirmed with the correct owner, group and mode, the restore tries
+to leave only the recorded owner's permission bits, with no set-id bits.
+The existing wider-mode rule applies. Native macOS and FreeBSD ACLs and
+server-enforced permissions are not under this guarantee.
+
+When the record looked, repeat comparisons include the ordinary attributes and
+access ACL that would be given, along with mode, owner, group, time, selected link count,
+length and content. Differing files are left alone and replaced only with
+`--overwrite`. On a volume that refuses ordinary attribute writes for
+support, space, quota, size or permissions, an otherwise matching file is accepted and
+the omission is told. A disposable stage on the same volume can replay the
+attribute writes; the existing file is never changed for this check. In files,
+new directories and overwritten ones, ACLs take priority when plain attributes
+and ACLs cannot both fit.
+
+Without `--overwrite`, settled directories fill missing attributes and ACLs
+without replacing existing ones. A kept, unknown or unconfirmed access ACL
+limits group and other bits to the intersection of found and recorded modes.
+Private or unknown access gets no set-id bits. An ACL changed only in the
+owner entry or mask takes the recorded mode again. Preparation uses the 0.5.4
+mode test. A stopped restore can leave a directory owner-only or owner-writable
+if read-only; another run settles it. Overwrite writes attributes before the
+mode, clears extras for complete sets and makes unknown access private. State
+0 applies the legacy mode and keeps both ACLs.
+
+Directories kept as they are, including ancestors of a scoped selection,
+use the legacy mode and ownership checks for status; attributes and ACL
+differences are notices. A readable access ACL is a further
+refusal only if it grants more effective access through the mask than a known
+recorded ACL or the recorded mode for known absence. Compare named users and
+groups, the owner, the owning group and others, honoring recorded named
+denials. Never-read, unknown and unsupported
+ACLs use only the mode check. A refusal due to ACL grants says so.
+
+A shared inode requires the same metadata to be given, even if it was
+recorded differently (a legacy record and a complete record without
+attributes can match). Names with conflicting metadata can still copy the
+verified content. Notices distinguish left alone, corrected, could not be
+given, unread after a retry, and invalid. Counts by kind include up to four
+escaped paths and no values; metadata loss alone is nonfatal as for an owner
+that could not be given.
 
 ## Export
 

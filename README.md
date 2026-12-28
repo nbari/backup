@@ -99,8 +99,8 @@ forks) on macOS, and the user namespace on FreeBSD. Linux access and default
 ACLs are also recorded. Each value and ACL is limited to 64 KiB; ordinary
 attributes share a limit of 256 names and 256 KiB per entry. Values are in
 clear in the private local catalog and sealed in catalog publications.
-Exports contain neither names nor values. **Restore does not apply the
-recorded extended attributes or ACLs yet.**
+Exports contain neither names nor values. Restore gives ordinary attributes
+on the same kind of system and restores Linux POSIX access and default ACLs.
 
 Scans report missing attributes by kind, with a count and up to four affected
 paths, never values. This includes oversize and unreadable attributes, file
@@ -110,7 +110,7 @@ attributes or ACLs, including entries reused from earlier runs.
 On Linux a readable NFSv4 ACL with only non-inheriting allow/deny entries for
 `OWNER@`, `GROUP@` and `EVERYONE@` is treated as mode-only, with no omission.
 NFSv4 ACLs are not saved or restored. Other or unreadable NFSv4 ACLs are
-recorded as unknown; the planned ACL restore will make those entries private
+recorded as unknown; restore makes those entries private
 to their owner rather than trust the recorded mode alone.
 Scans silently ignore security labels (`security.selinux`, `security.ima`,
 `security.evm`, Smack and others), `trusted.*`, `user.overlay.*`,
@@ -159,10 +159,6 @@ Implemented:
   is missing where, with `status` (text or JSON, and an exit status for cron)
 - export a browse-only copy of a backup's history, sealed to a view key by
   default (`export`), and browse the SQLite copy written by `unseal`
-
-Not implemented yet:
-
-- access control lists and extended attributes
 
 ## Usage
 
@@ -3087,7 +3083,9 @@ above the selection does not).
   (the mode narrowed as described under *Owners* below when it is not its
   recorded owner's or group's; the modification time to the nanosecond);
   your own (when root restores: the recorded owner's), with the recorded
-  group where the restore could give it; and as many names (hard links) as
+  group where the restore could give it; the plain extended attributes the
+  restore gives and the access ACL or its private fallback, if the record
+  looked at them; and as many names (hard links) as
   the names of its set selected in this restore that lead to it, one for a
   file of no set. Only the selected names count: one name of a set restored
   again on its own, while its other names are in place below the same
@@ -3099,7 +3097,7 @@ above the selection does not).
   refused); it is read once and compared with the backup by the same keyed
   digest a restored file passes before it is put in place. When it matches, nothing is fetched for
   it and nothing of it is changed. Anything else (another length, mode, time,
-  owner or number of names, or other bytes) is left alone, not read when its
+  owner, attributes, ACL or number of names, or other bytes) is left alone, not read when its
   attributes already differ, and reported, and the exit status is 1. A
   restore gives what it makes these attributes before it puts it in place,
   so what a stopped restore put in place passes. On a filesystem that keeps
@@ -3110,6 +3108,11 @@ above the selection does not).
   file on record with a mode that gives you no read access, restored by you
   and not as root) cannot be compared: it is reported as existing, the
   other files go on, and `--overwrite` restores it again.
+  If the volume cannot store ordinary attributes, or refuses particular
+  values for space, quota, size or permissions, the restore reports what it could not
+  give. A repeat accepts an otherwise matching file without those values
+  and does not replace it. It can try the attribute writes on a disposable
+  file on the same volume, never on the file it is checking.
 - A missing file is given its content from a name of the same content that
   is in place: as a hard link where the backup has the two as one file,
   otherwise as a copy that is checked again. Its content is fetched only
@@ -3121,19 +3124,30 @@ above the selection does not).
   the owner, mode and time a restore gives it (it is not opened). Either is
   left as it is. Anything else is left alone and reported.
 - A selected directory that is there (a directory, not a link to one) and is
-  your own (when root restores: the recorded owner's or root's) is used like
-  one the restore made: nobody but you gets more than its recorded mode while
-  it is filled, and it is given its recorded mode and time (and owner, for
-  root) after what is in it, also if you changed them since. So a restore
-  that was stopped, which leaves the directories it made its owner's alone
-  with the time they were made, is completed by running it again. The
-  summary tells how many directories that were there were given their mode
-  and time again. A directory of another owner is used as it is: it is
-  reported when its mode (or, when root restores, its owner) is not the one
-  this restore gives, and nothing is restored into it when it gives others
-  more than on record (`--overwrite` gives it its own). An existing
-  `--into` that stands for the source `/` (a backup of `/`) is used as it
-  is and never settled.
+  your own (when root restores: the recorded owner's or root's) is settled
+  after its contents. Without `--overwrite`, add missing recorded attributes
+  and ACLs, keep existing ones, and tell differences. Its mode is settled as
+  before, except that a kept, unknown or refused access ACL limits group and
+  other permissions to what both the mode found and the record allow. Private
+  or unknown access gets no set-id bits. An ACL differing only in the owner
+  entry or mask is the recorded ACL; it takes the recorded mode again.
+  A stopped restore can leave the directory open only to its owner, or make a
+  read-only directory writable by its owner. Run the restore again to settle it.
+  With `--overwrite`, give the record, clearing extra ordinary names for a
+  complete set, and set the mode last. If the record never looked, neither ACL
+  is replaced or removed either way. For a directory of another owner left in
+  place, only its mode and applicable ownership decide whether it differs;
+  attributes and ACL differences are notices. An existing `--into` for the
+  source `/` is never settled.
+- A directory left as it is, including a directory above the selection, can
+  refuse what would go into it if it is unreadable, its mode gives more access
+  than on record (including the sticky-bit check), or its readable POSIX
+  access ACL grants a right not on record. The ACL check compares the
+  effective rights of each named user, named group, owning group, and
+  everyone else, using the mask where it applies. It honors recorded denials
+  and the rights of the recorded owner and owning group. With no live ACL,
+  or an unknown, unreadable or never-read record, only the mode is checked.
+  An ACL refusal names the ACL. `--wider-modes` still applies above the selection.
 - The summary tells the files restored apart from those that were in place
   (with the bytes read to check them), and the directories, links and pipes
   that were there already; what is there and differs is listed as before.
@@ -3207,12 +3221,8 @@ Current limits of `restore`:
   volume.
 - **What is left as it is.** Sockets and devices are recorded and listed as
   left out, not made (a program makes its socket), and pipes are not made on
-  macOS. A directory of the selection that exists and is your own (or any,
-  with `--overwrite`) gives nobody but its owner more than the recorded mode
-  while it is filled, and takes its attributes at the end, like one the
-  restore makes; a restore that is stopped can leave it writable by its
-  owner, until it is run again. One of another owner keeps its attributes
-  (see *A restore run again* above). The directories of
+  macOS. Existing directories follow the settlement and refusal rules in
+  *A restore run again* above. The directories of
   the backup above what is selected come with it (a single file is restored
   with the directories it was in, made with their attributes, or checked
   when they exist: one that exists keeps its own, and one that gives others
@@ -3222,8 +3232,34 @@ Current limits of `restore`:
   on the way that is not in the backup (`--into` itself, the directories
   above a source) is its owner's alone (`0700`). A directory that exists and
   that the restoring user may not read (`0300` for its owner) is not restored
-  into, even with `--overwrite`: give that user read access first. Access
-  control lists and extended attributes are not restored.
+  into, even with `--overwrite`: give that user read access first.
+- **Extended attributes and ACLs.** Files and settled directories get the
+  recorded ordinary attributes only on the same kind of system. An incomplete
+  set does not tell the restore to erase attributes it did not record.
+  Linux staging directories and new directories discard inherited POSIX ACLs
+  before use; a directory gets its recorded default ACL only when it is
+  finished. A recorded access ACL is given only with the recorded owner and
+  group, and is checked together with the final mode. If access cannot be
+  restored or was unknown (including an older ACL carried under an unread
+  root), a file or a new or overwritten directory keeps only its recorded
+  owner permission bits, without set-id bits or access for anyone else.
+  If a plain attribute crowds out an ACL there, the ACL takes priority and
+  only the ordinary values that still fit are given. An entry from an older catalog that
+  never looked at attributes still uses the recorded mode, not an inherited
+  Linux POSIX ACL. An existing file with different recorded attributes or an
+  ACL is left alone unless `--overwrite` is given.
+  Restore reports each kind of metadata problem once, with a count and up to
+  four paths. As with an owner that could not be given, metadata loss alone
+  does not make a completed restore fail. Review any missing ACL before
+  sharing the output: the owner or root can widen access by hand by granting
+  only the intended permissions or reapplying a trusted ACL. A missing
+  default ACL also changes what future children may inherit. If the volume
+  will not keep private permissions, the usual `--wider-modes` rule applies.
+  File capabilities, security labels, file flags, non-POSIX ACLs, and the ACLs
+  of macOS and FreeBSD are not restored. On those two systems a directory may
+  still hand down its native ACL; the same limitation applies to servers
+  that map owners or enforce their own ACLs. Use the same mapping of numeric
+  users and groups for backup and restore.
 - Hard links: the names in the backup of one file (one device and file
   number, read with the same content and attributes) are recorded as a set,
   and a restore gives the second and later names of a set as links to the
@@ -3232,7 +3268,9 @@ Current limits of `restore`:
   alone. Where a link cannot be made (another volume, a filesystem without
   hard links, too many links), or the file in place is no longer the one
   restored, the name is written as a file of its own; the summary tells how
-  many names were linked.
+  many names were linked. Recorded metadata that disagrees within a set of
+  hard links is reported and the differing names are written apart, even
+  when they can reuse the same restored content.
 - There is no restore to the original paths by default: `--into` is required.
   (`--into /` writes each file where it was, with the limits above.)
 - A file is written, and given its mode, owner and time, in a directory of

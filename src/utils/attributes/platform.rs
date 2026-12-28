@@ -42,8 +42,59 @@ pub(super) fn get(fd: BorrowedFd<'_>, name: &[u8], buf: &mut [u8]) -> io::Result
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn set(fd: BorrowedFd<'_>, name: &[u8], value: &[u8]) -> io::Result<()> {
+    Ok(rustix::fs::fsetxattr(
+        fd,
+        name,
+        value,
+        rustix::fs::XattrFlags::empty(),
+    )?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn remove(fd: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
+    Ok(rustix::fs::fremovexattr(fd, name)?)
+}
+
 #[cfg(target_os = "freebsd")]
 use std::{ffi::CString, os::fd::AsRawFd, ptr};
+
+#[cfg(target_os = "freebsd")]
+pub(super) fn set(fd: BorrowedFd<'_>, name: &[u8], value: &[u8]) -> io::Result<()> {
+    let name = CString::new(name)?;
+    // SAFETY: the borrowed descriptor, terminated name and initialized
+    // input slice live through the call; the kernel reads at most its length.
+    let written = unsafe {
+        libc::extattr_set_fd(
+            fd.as_raw_fd(),
+            libc::EXTATTR_NAMESPACE_USER,
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+        )
+    };
+    match usize::try_from(written) {
+        Ok(n) if n == value.len() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+        Err(_) => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+pub(super) fn remove(fd: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
+    let name = CString::new(name)?;
+    // SAFETY: the borrowed descriptor and NUL-terminated name stay live
+    // through the synchronous call; it does not take ownership of either.
+    let result = unsafe {
+        libc::extattr_delete_fd(fd.as_raw_fd(), libc::EXTATTR_NAMESPACE_USER, name.as_ptr())
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 #[cfg(target_os = "freebsd")]
 pub(super) fn list(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {

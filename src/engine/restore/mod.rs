@@ -15,6 +15,7 @@
 //! from a restored file and checked again before publishing.
 
 mod existing;
+mod metadata;
 mod output;
 mod packs;
 mod plan;
@@ -23,7 +24,9 @@ mod planned;
 mod stop;
 
 use crate::{
-    db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
+    db::sqlite::{
+        Destination, DestinationSeal, RestoreAttributes, RestoreEntry, ScannedEntry, SqliteCatalog,
+    },
     engine::{
         progress::{Phase, Progress},
         view::{Reading, parse_target},
@@ -68,6 +71,8 @@ pub struct Selection {
     /// The directories of the backup above the path selected: made, or
     /// checked, with what is selected, and only then.
     above: Vec<ScannedEntry>,
+    directory_attributes: HashMap<PathBuf, RestoreAttributes>,
+    attribute_hashes: HashMap<i64, ContentId>,
 }
 
 impl Selection {
@@ -175,6 +180,8 @@ pub fn select_as(
         files: snapshot.files,
         others: snapshot.others,
         above: snapshot.above,
+        directory_attributes: snapshot.directory_attributes,
+        attribute_hashes: snapshot.attribute_hashes,
     }))
 }
 
@@ -241,6 +248,8 @@ pub struct RestoreReport {
     /// have no set-id bit of another, and their group no more access than
     /// everyone else.
     pub not_owned: Vec<(PathBuf, String)>,
+    /// Bounded summaries of metadata not given or found different.
+    pub metadata_warnings: Vec<String>,
     /// The entries in place with more access than on record: the volume
     /// restored into did not keep the mode they were given (one without
     /// modes, such as FAT).
@@ -291,6 +300,10 @@ struct Source {
 /// What restoring a content needs.
 struct Context<'a> {
     catalog: Mutex<SqliteCatalog>,
+    metadata_catalog: SqliteCatalog,
+    directory_attributes: HashMap<PathBuf, RestoreAttributes>,
+    attribute_hashes: HashMap<i64, ContentId>,
+    notices: metadata::Notices,
     /// The backup's identity, and the recipient's own private key: the
     /// phrase may be any active recipient's.
     identity: Identity,
@@ -308,6 +321,26 @@ struct Context<'a> {
     /// run by root, who alone may give them.
     owner: bool,
     progress: Option<&'a Progress>,
+}
+
+impl Context<'_> {
+    fn metadata(&self, record: RestoreAttributes, attrs: &Attributes) -> metadata::Metadata {
+        let hash = record
+            .id
+            .and_then(|id| self.attribute_hashes.get(&id))
+            .copied();
+        metadata::Metadata::load(record, &self.metadata_catalog, hash, attrs.mode)
+    }
+
+    fn directory_metadata(&self, directory: &ScannedEntry) -> metadata::Metadata {
+        self.metadata(
+            self.directory_attributes
+                .get(&directory.path)
+                .copied()
+                .unwrap_or_default(),
+            &directory.attributes,
+        )
+    }
 }
 
 /// What restoring one content did for the files that have it.
@@ -418,6 +451,8 @@ pub(crate) async fn restore_reporting(
         mut files,
         mut others,
         above,
+        directory_attributes,
+        attribute_hashes,
     } = selection;
 
     // Each hard-link set can hold a file and directory open on each volume.
@@ -483,7 +518,11 @@ pub(crate) async fn restore_reporting(
     };
 
     let context = Context {
+        metadata_catalog: catalog.clone(),
         catalog: Mutex::new(catalog),
+        directory_attributes,
+        attribute_hashes,
+        notices: metadata::Notices::default(),
         identity,
         temp_dir,
         private_key,
@@ -496,31 +535,45 @@ pub(crate) async fn restore_reporting(
         owner: rustix::process::geteuid().is_root(),
         progress,
     };
+    restore_selection(&context, files, others, &above_paths, scratch, &mut report).await?;
+    report.metadata_warnings = context.notices.warnings();
+    report.sort_paths();
+    Ok(report)
+}
+
+async fn restore_selection(
+    context: &Context<'_>,
+    files: Vec<RestoreEntry>,
+    others: Vec<ScannedEntry>,
+    above_paths: &HashMap<PathBuf, OsString>,
+    scratch: Option<(
+        super::scratch::ScratchDirectory,
+        crate::storage::spool::Scratch,
+    )>,
+    report: &mut RestoreReport,
+) -> Result<()> {
     // Prepare directories by path, with parents before their children.
     let (mut directories, specials): (Vec<_>, Vec<_>) = others
         .into_iter()
         .partition(|other| other.special == Special::Directory);
     directories.sort_by(|a, b| a.path.cmp(&b.path));
-    let made = make_directories(&context, &directories, &above_paths, &mut report).await;
-    let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
-    start_progress(progress, &files);
+    let made = make_directories(context, &directories, above_paths, report).await;
+    let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, report);
+    start_progress(context.progress, &files);
     let restored = match scratch {
-        Some(scratch) => restore_with_scratch(&context, files, scratch, &mut report).await,
+        Some(scratch) => Box::pin(restore_with_scratch(context, files, scratch, report)).await,
         None => Ok(()),
     };
-    if let Some(progress) = progress {
+    if let Some(progress) = context.progress {
         progress.show(Phase::Idle);
     }
 
     #[cfg(test)]
     stop::before_settle().await;
     // Settle directories after files, links, pipes and scratch cleanup.
-    make_specials(&context, &specials, &mut report).await;
-    settle_directories(&context, made, &mut report).await;
-    restored?;
-    report.sort_paths();
-
-    Ok(report)
+    make_specials(context, &specials, report).await;
+    settle_directories(context, made, report).await;
+    restored
 }
 
 fn start_progress(progress: Option<&Progress>, files: &[RestoreEntry]) {
@@ -651,8 +704,9 @@ async fn make_directories<'a>(
                 let (output, attributes) = (context.output.clone(), directory.attributes);
                 let next = above.get(&directory.path).cloned();
                 let selected = next.is_none();
+                let metadata = context.directory_metadata(directory);
                 match tokio::task::spawn_blocking(move || {
-                    output.make_directory(&names, &attributes, next.as_deref())
+                    output.prepare_directory(&names, &attributes, next.as_deref(), &metadata)
                 })
                 .await
                 {
@@ -874,12 +928,14 @@ async fn settle_directories(
         };
         let output = context.output.clone();
         let (attributes, owner) = (directory.attributes, context.owner);
+        let metadata = context.directory_metadata(directory);
         let settled = tokio::task::spawn_blocking(move || {
-            output.settle_directory(&names, made, &attributes, owner)
+            output.settle_directory_metadata(&names, made, &attributes, owner, &metadata)
         })
         .await;
         match settled {
-            Ok(Ok((settled, stale))) => {
+            Ok(Ok((settled, stale, problems))) => {
+                context.notices.note(&directory.path, problems);
                 if !stale.is_empty() {
                     let mut at = context.root.to_path_buf();
                     at.extend(directory.path.iter().skip(1));
@@ -1176,10 +1232,7 @@ async fn restore_content(
     let mut set = (None, Vec::new());
     for entry in paths {
         let RestoreEntry {
-            path,
-            attributes,
-            link_group,
-            ..
+            path, link_group, ..
         } = entry;
         if *link_group != set.0 {
             set = (*link_group, Vec::new());
@@ -1211,15 +1264,7 @@ async fn restore_content(
             }
             staged
         };
-        publish(
-            context,
-            staged,
-            len,
-            (path, attributes, *link_group),
-            &mut set.1,
-            &mut outcome,
-        )
-        .await;
+        publish(context, staged, len, entry, &mut set.1, &mut outcome).await;
     }
     close(kept.file).await;
     outcome
@@ -1229,14 +1274,19 @@ async fn publish(
     context: &Context<'_>,
     staged: Staged,
     len: u64,
-    (path, attributes, group): (&PathBuf, &Attributes, Option<i64>),
+    entry: &RestoreEntry,
     placed: &mut Vec<Placed>,
     outcome: &mut ContentOutcome,
 ) {
-    let origin = group.and_then(|_| staged.origin().ok().map(Arc::new));
-    let (attributes, owner) = (*attributes, context.owner);
+    let path = &entry.path;
+    let origin = entry
+        .link_group
+        .and_then(|_| staged.origin().ok().map(Arc::new));
+    let (attributes, owner) = (entry.attributes, context.owner);
+    let metadata = context.metadata(entry.extended, &attributes);
     let published = tokio::task::spawn_blocking(move || {
-        let given = match staged.apply(&attributes, owner) {
+        let applied = staged.apply_metadata(&attributes, owner, &metadata);
+        let (given, problems) = match applied {
             Ok(given) => given,
             Err(err) => {
                 return Err(match staged.discard() {
@@ -1245,25 +1295,30 @@ async fn publish(
                 });
             }
         };
-        Ok::<_, anyhow::Error>((staged.publish(len)?, given))
+        Ok::<_, anyhow::Error>((staged.publish(len)?, given, problems))
     });
     match published.await {
-        Ok(Ok((Written::Restored(bytes), given))) => {
+        Ok(Ok((Written::Restored(bytes), given, problems))) => {
             outcome.placed(context.progress, 0);
             outcome.bytes += bytes;
             outcome.tally(path, given, &attributes);
-            if let Some(origin) = origin {
-                placed.retain(|placed| placed.origin.device() != origin.device());
+            context.notices.note(path, problems);
+            if let Some(origin) = origin.filter(|_| !problems.set_unavailable()) {
+                placed.retain(|placed| {
+                    placed.origin.device() != origin.device() || !placed.matches(entry)
+                });
                 placed.push(Placed {
                     origin,
                     attributes,
+                    metadata: metadata::link_metadata(entry),
                     given,
+                    problems,
                 });
             }
             #[cfg(test)]
             stop::after_placed().await;
         }
-        Ok(Ok((Written::Exists, _))) => outcome.existing.push(path.clone()),
+        Ok(Ok((Written::Exists, _, _))) => outcome.existing.push(path.clone()),
         Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
     }
@@ -1273,7 +1328,15 @@ async fn publish(
 struct Placed {
     origin: Arc<Origin>,
     attributes: Attributes,
+    metadata: metadata::InodeMetadata,
     given: Given,
+    problems: metadata::Problems,
+}
+
+impl Placed {
+    fn matches(&self, entry: &RestoreEntry) -> bool {
+        self.metadata == metadata::link_metadata(entry)
+    }
 }
 
 /// Give the file at `path` its place as another name of the first of
@@ -1285,10 +1348,7 @@ async fn linked_to_one_of(
     placed: &[Placed],
     outcome: &mut ContentOutcome,
 ) -> bool {
-    for placed in placed
-        .iter()
-        .filter(|placed| placed.attributes == entry.attributes)
-    {
+    for placed in placed.iter().filter(|placed| placed.matches(entry)) {
         if another_name(context, entry, placed, outcome).await {
             return true;
         }
@@ -1321,6 +1381,7 @@ async fn another_name(
             outcome.placed(context.progress, entry.size);
             outcome.linked += 1;
             outcome.tally(path, placed.given, &placed.attributes);
+            context.notices.note(path, placed.problems);
         }
         Ok(Linked::Exists) => outcome.existing.push(path.clone()),
         Ok(Linked::Apart(_)) => return false,
@@ -1495,6 +1556,8 @@ fn read_staged(
 #[cfg(test)]
 mod tests {
     mod again;
+    #[cfg(target_os = "linux")]
+    pub(super) mod extended;
     mod ownership;
     pub(super) mod packs;
 
