@@ -118,8 +118,10 @@ system-managed macOS names such as `com.apple.provenance`, and file flags.
 Attributes of links and special files are not queried.
 
 On Linux an attribute-only change can invalidate the content cache, so the next
-run reads the file again; held chunks need not be packed again. On macOS a
-resource fork within the size limit may update the file's access time when read.
+run reads the file again; held chunks need not be packed again. On ZFS,
+network volumes and others not known to show a change of attributes in a file's
+times, each run opens every file to look at them. On macOS a resource fork
+within the size limit may update the file's access time when read.
 
 Implemented:
 

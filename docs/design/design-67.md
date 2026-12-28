@@ -93,7 +93,8 @@ Nothing else is opened for its attributes.
 
 - An unchanged, not racy signature keeps the recorded set on a trusted volume,
   regardless of `--ignore-ctime` or `--ignore-inode`. On untrusted volumes
-  attributes are looked at each run.
+  attributes are looked at each run. ZFS is not trusted: on FreeBSD
+  a change of attributes does not move the change time of the file.
 - The decision to use cached content stays that of 0.5.4. Attributes looked at
   apart are taken only from the file of the current listing, the same before
   and after. While the cache still has weak evidence in any ignored field,

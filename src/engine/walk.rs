@@ -177,20 +177,27 @@ impl Volume {
 #[cfg(target_os = "linux")]
 fn attrs_ctime(filesystem: &rustix::fs::StatFs) -> bool {
     // Only known local filesystems; a network or userspace server can return
-    // stale change times even when it supplies them for content caching.
+    // stale change times even when it supplies them for content caching. Nor
+    // ZFS: on FreeBSD a change of attributes does not show there.
     matches!(
         filesystem.f_type,
-        0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x794c_7630 | 0x2fc1_2fc1 | 0xf2f5_2010
+        0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x794c_7630 | 0xf2f5_2010
     )
 }
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 fn attrs_ctime(filesystem: &rustix::fs::StatFs) -> bool {
     let name = filesystem.f_fstypename.map(i8::cast_unsigned);
-    matches!(
-        name.split(|&byte| byte == 0).next(),
-        Some(b"apfs" | b"hfs" | b"ufs" | b"zfs")
-    )
+    name.split(|&byte| byte == 0)
+        .next()
+        .is_some_and(is_attrs_ctime_name)
+}
+
+/// ZFS on FreeBSD is none of them: setting or removing an attribute there
+/// leaves the change time of the file as it was (seen on 14.4).
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn is_attrs_ctime_name(name: &[u8]) -> bool {
+    matches!(name, b"apfs" | b"hfs" | b"ufs")
 }
 
 /// The `f_fsid` that `fsid` looks at, of a filesystem mounted from the
@@ -1580,6 +1587,17 @@ mod tests {
         }
         for other in [&b"apfs"[..], b"hfs", b"ufs", b"zfs", b"msdo", b""] {
             assert!(!is_fat_name(other));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn a_change_of_attributes_alone_is_not_expected_to_show_on_zfs() {
+        for told in [&b"apfs"[..], b"hfs", b"ufs"] {
+            assert!(is_attrs_ctime_name(told));
+        }
+        for other in [&b"zfs"[..], b"nfs", b"fusefs", b"tmpfs", b""] {
+            assert!(!is_attrs_ctime_name(other));
         }
     }
 
