@@ -2,7 +2,7 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""Compile the reviewed README blocks to argv; never evaluate shell text."""
+"""Compile the reviewed blocks of docs/recovery.md to argv; never evaluate shell text."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+# The page with the procedure, from the root of the repository.
+PROCEDURE = "docs/recovery.md"
 BIN = "/usr/local/bin/backup"
 CONFIGURED = (BIN, "-c", "{CONFIG}")
 GRAMMAR = {
@@ -95,11 +97,11 @@ class Block:
 
 def parse(text: str) -> dict[str, Block]:
     lines = text.splitlines(keepends=True)
-    heading = "#### Recovering on a new machine\n"
+    heading = "## Recovering on a new machine\n"
     if lines.count(heading) != 1:
         raise ProcedureError("missing or duplicate recovery procedure section")
     start = lines.index(heading) + 1
-    end = next((i for i in range(start, len(lines)) if re.match(r"^#{1,4} ", lines[i])),
+    end = next((i for i in range(start, len(lines)) if re.match(r"^#{1,2} ", lines[i])),
                len(lines))
     blocks = {}
     keys = iter(GRAMMAR)

@@ -1,7 +1,7 @@
 # Command reference
 
-Every command of `backup` with its options and their defaults. The [README](../README.md)
-explains how things work and why; each command below links to its part of it.
+Every command of `backup` with its options and their defaults. The pages it
+links to explain how things work and why.
 `backup COMMAND --help` prints the same options with more detail.
 
 | To do this | Use |
@@ -28,7 +28,7 @@ explains how things work and why; each command below links to its part of it.
 
 A **destination** is a path (`/mnt/disk/mybackup`) or an S3 target
 (`s3://HOST/BUCKET`, with `/PREFIX` or without), where `HOST` is a name in
-[s3m's configuration](../README.md#s3-destinations).
+[s3m's configuration](s3.md).
 
 A **duration** is a positive whole number and a unit: `s`, `m`, `h`, `d` or
 `w`. For example, `36h` or `2w`.
@@ -56,11 +56,11 @@ backup new mybackup -d /home/alice -t /mnt/disk/mybackup -t s3://aws/my-bucket/b
 | `-d`, `--dir DIRECTORY` | | Adds a directory. Repeatable. |
 | `-f`, `--file FILE` | | Adds a single file. Repeatable. |
 | `-t`, `--to DESTINATION` | | Adds a destination. Repeatable. **Mount a backup disk first**: a missing directory is made, also on the disk underneath an empty mount point. Without a destination, runs record metadata only and no contents are stored. |
-| `--s3-retention TARGET MODE DAYS` | the bucket's own | Locks new backup objects at that S3 destination with Object Lock. `MODE` is `compliance` or `governance`, `DAYS` is 1 to 365. The bucket needs Object Lock, and [a default retention, if it has one, has to fit](../README.md#retention-at-an-s3-destination). Repeatable, once per destination. |
+| `--s3-retention TARGET MODE DAYS` | the bucket's own | Locks new backup objects at that S3 destination with Object Lock. `MODE` is `compliance` or `governance`, `DAYS` is 1 to 365. The bucket needs Object Lock, and [a default retention, if it has one, has to fit](protected-bucket.md#retention-at-an-s3-destination). Repeatable, once per destination. |
 
-More: [Usage](../README.md#usage),
-[S3 destinations](../README.md#s3-destinations),
-[A protected S3 bucket](../README.md#a-protected-s3-bucket).
+More: [Usage](backing-up.md#usage),
+[S3 destinations](s3.md),
+[A protected S3 bucket](protected-bucket.md).
 
 ## backup edit
 
@@ -89,8 +89,8 @@ backup edit mybackup -t s3://aws/my-bucket/backups
 
 A change of recipients cannot be combined with another change.
 
-More: [Rotating disks](../README.md#rotating-disks),
-[Recipients](../README.md#recipients).
+More: [Rotating disks](rotating-disks.md),
+[Recipients](recipients.md).
 
 ## backup run
 
@@ -119,12 +119,12 @@ backup run mybackup --dry-run
 | `--ignore-ctime` | off | Takes a file as unchanged without comparing its change time, for example after a `chown -R`. A weaker check. |
 | `--accept-unmounted PATH` | | Says that **every** volume once mounted at or below `PATH` is gone for good. What was on them and is not there now ends with this version. Without it, their entries are kept. Repeatable. |
 | `--carry-unmounted` | off | For the first run after a recovery, which refuses when a source has no files because its volume is not mounted: goes on and keeps the old entries. |
-| `--allow-absent` | off | For [rotated disks](../README.md#rotating-disks) that are mount points of their own: a path that is missing or an empty mount point is absent, not a failure. Another destination has to seal the version, and any other trouble still fails the run. |
+| `--allow-absent` | off | For [rotated disks](rotating-disks.md) that are mount points of their own: a path that is missing or an empty mount point is absent, not a failure. Another destination has to seal the version, and any other trouble still fails the run. |
 | `--temp-dir DIR` | the configuration directory | Where the pack plan and packs over 4 MiB are kept during the run. |
 | `--wait` | off | Waits for another command that is changing this backup, instead of exiting with status 75. |
 
-More: [Ignore rules](../README.md#ignore-rules),
-[Runs, interruption and locking](../README.md#runs-interruption-and-locking),
+More: [Ignore rules](backing-up.md#ignore-rules),
+[Runs, interruption and locking](backing-up.md#runs-interruption-and-locking),
 [schedules](schedules.md).
 
 ## backup show
@@ -174,7 +174,7 @@ backup status mybackup --max-age 36h
 | `--allow-behind DURATION` | none | A destination may lack the latest version while the newest one it seals is no older than this and another destination seals the latest. Other trouble still counts. For rotated disks. |
 | `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read. |
 
-More: [Where a backup stands](../README.md#where-a-backup-stands).
+More: [Where a backup stands](monitoring.md).
 
 ## backup verify
 
@@ -195,7 +195,7 @@ backup verify mybackup --repair
 | `--wait` | off | With `--repair`: waits for another command that is changing this backup, instead of exiting with status 75. |
 | `--protection` | off | Tries what the key of each S3 destination may do at a few new names, by sending deletes and a write, which can leave a small object or delete markers. It checks no packs, and status 0 only means that the tries were answered: read the report. Do not schedule it. Not with `--deep` or `--repair`. |
 
-More: [A protected S3 bucket](../README.md#a-protected-s3-bucket).
+More: [A protected S3 bucket](protected-bucket.md).
 
 ## backup restore
 
@@ -250,7 +250,7 @@ catalog. From a rehearsal, only recover and restore.
 | `--generation N` | the latest there | Recovers from exactly this publication, even if another destination shows a newer or a conflicting catalog. Without it, the recovery stops when it finds such a catalog, but it cannot know of every one: compare the version and date it shows. Not below `--at-least`. |
 | `--at-least GENERATION` | | Refuses a catalog older than this generation, and installs one that reaches it without asking for `yes`. It still asks for the words. `run` and `verify` print the generation. |
 
-More: [Recovering a backup](../README.md#recovering-a-backup).
+More: [Recovering a backup](recovery.md).
 
 ## backup prune
 
@@ -288,7 +288,7 @@ that fails may have removed versions or packs before that.
 Hours, days, weeks, months and years are in UTC, and those without a version
 do not count.
 
-More: [Pruning a backup](../README.md#pruning-a-backup).
+More: [Pruning a backup](pruning.md).
 
 ## backup recipient
 
@@ -315,7 +315,7 @@ To add someone:
 **A recipient is a co-owner, not a reader.** Neither line is secret; the words
 are. To recover, they also need access to a destination.
 
-More: [Recipients](../README.md#recipients).
+More: [Recipients](recipients.md).
 
 ## backup export
 

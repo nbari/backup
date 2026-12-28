@@ -3,8 +3,8 @@
 # Then a backup in a protected bucket, end to end through the binary, with a key
 # that may not delete. With an administrator's key (used by this script
 # alone, never given to the tool) it makes a bucket with Object Lock and a
-# default COMPLIANCE retention of one day, the lifecycle rules of the README,
-# a routine key whose policy is the README's routine policy (no delete), and
+# default COMPLIANCE retention of one day, the lifecycle rules of docs/protected-bucket.md,
+# a routine key whose policy is that page's routine policy (no delete), and
 # a key for prune with permission to inspect head history. With the routine key it
 # runs `new`, `run`, a second `run`, `verify`, `verify --deep`, `verify
 # --repair`, a `run` stopped while a pack is on its way and run again, and
@@ -14,7 +14,7 @@
 # family and `.tmp/` probes inherit a COMPLIANCE retain-until date, and
 # that the routine key is refused what it must not do.
 #
-# Then an attack and part of the README's way back ("After an attack"),
+# Then an attack and part of the page's way back ("After an attack"),
 # with the backup host's own catalog: the administrator's key, standing in
 # for a key that may write over, replaces a real pack and the newest head
 # with other bytes of the same length; `verify --deep` fails and names both;
@@ -31,7 +31,7 @@
 # markers, unfinished uploads and the catalog unchanged, with no canary
 # object or upload.
 #
-# What this script cannot show, and the README's checklist for AWS S3 lists:
+# What this script cannot show, and the AWS S3 checklist of docs/development.md lists:
 # - AWS S3 refuses an upload into a bucket with a default retention unless
 #   it carries a checksum header. The tool reads the bucket's Object Lock
 #   configuration when it adds the destination and when a command admits
@@ -366,7 +366,7 @@ namespace="$(versions | sed -n "s|^$prefix/\([^/]*\)/destination .*|\1|p" | head
 [[ -n "$namespace" ]] || fail "new left no destination marker in the bucket"
 root="$prefix/$namespace"
 
-# The lifecycle rules of the README, on this backup's namespace.
+# The lifecycle rules of docs/protected-bucket.md, on this backup's namespace.
 cat >"$work/lifecycle.xml" <<EOF
 <LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Rule>
@@ -525,7 +525,7 @@ grep -qF "  ${target}: $attacked_pack (damaged)" "$work/attacked.log" ||
 grep -qF "REPLACED: head ${newest_head##*/} there is not the one on record" "$work/attacked.log" ||
   fail "verify --deep did not name the replaced head: $(cat "$work/attacked.log")"
 
-# The way back, as the README says: each replaced object is reinstated from
+# The way back, as the page says: each replaced object is reinstated from
 # the newest version written before the attack. A pack is named by the
 # BLAKE3 of its bytes, so that version is checked against its name where
 # b3sum is installed; a head is not, and this one is the newest, which

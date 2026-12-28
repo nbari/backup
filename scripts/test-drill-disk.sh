@@ -28,7 +28,7 @@ from drill_disk_proof import (
     CREDIT, RETENTION, Tip, prune_report, recovery_refusal, retained_heads, scan_report, swept_objects, verify_report,
 )
 from drill_disk_session import DrillFailure, Procedure, Result
-from drill_procedure import ProcedureError, parse
+from drill_procedure import PROCEDURE, ProcedureError, parse
 from drill_disk import old_enough
 from drill_scale import MIB, Scale
 from drill_s3_client import Client, local_profile
@@ -44,30 +44,30 @@ def rejects(label, fault, test):
         raise AssertionError(f"mutation passed: {label}")
 
 
-readme = Path("../README.md").read_text()
-assert parse(readme)["verify-deep"].expand({"CONFIG": "/catalog", "NAME": "safe"})[-1] == "--deep"
-assert parse(readme)["show"].expand({"CONFIG": "/catalog", "NAME": "safe"})[-2:] == ("show", "safe")
-block = re.search(r"<!-- drill:verify -->\n```bash\n.*\n```\n", readme)[0]
-other = re.search(r"<!-- drill:verify-deep -->\n```bash\n.*\n```\n", readme)[0]
+page = (Path("..") / PROCEDURE).read_text()
+assert parse(page)["verify-deep"].expand({"CONFIG": "/catalog", "NAME": "safe"})[-1] == "--deep"
+assert parse(page)["show"].expand({"CONFIG": "/catalog", "NAME": "safe"})[-2:] == ("show", "safe")
+block = re.search(r"<!-- drill:verify -->\n```bash\n.*\n```\n", page)[0]
+other = re.search(r"<!-- drill:verify-deep -->\n```bash\n.*\n```\n", page)[0]
 for label, mutant in {
-    "changed flag": readme.replace(other, other.replace("--deep", "--repair")),
-    "unnamed show": readme.replace(' show "{NAME}"\n', ' show\n'),
-    "extra command": readme.replace(block, block.replace("\n```\n", "\nfalse\n```\n")),
-    "bad quoting": readme.replace(block, block.replace('"{NAME}"', '"{NAME}')),
-    "missing README block": readme.replace(block, ""),
-    "reordered blocks": readme.replace(block, "@block@").replace(other, block).replace("@block@", other),
-    "substitution": readme.replace(block, block.replace('"{NAME}"', '"$(id)"')),
-    "redirection": readme.replace(block, block.replace('"{NAME}"', '"{NAME}" > log')),
-    "unknown placeholder": readme.replace(block, block.replace('{NAME}', '{OTHER}')),
-    "unmarked command block": readme.replace(block, "```sh\nbackup verify rehearsal --repair\n```\n\n" + block),
-    "unmarked tilde fence": readme.replace(block, "  ~~~bash\nfalse\n  ~~~\n\n" + block),
-    "unmarked indented command": readme.replace(block, "    backup verify rehearsal --repair\n\n" + block),
-    "unmarked HTML pre block": readme.replace(block, "<PRE class='code'><code>backup run rehearsal</code></PRE>\n\n" + block),
-    "unmarked HTML code block": readme.replace(block, "<code>\nbackup verify rehearsal\n</code>\n\n" + block),
-    "unmarked HTML sample": readme.replace(block, "Run <SAMP>backup run rehearsal</SAMP>.\n" + block),
-    "unmarked HTML keyboard": readme.replace(block, "Type <kbd>backup verify rehearsal</kbd>.\n" + block),
-    "unmarked quoted indented block": readme.replace(block, ">     backup verify rehearsal\n\n" + block),
-    "unmarked list item code": readme.replace(block, "1.     backup verify rehearsal\n\n" + block),
+    "changed flag": page.replace(other, other.replace("--deep", "--repair")),
+    "unnamed show": page.replace(' show "{NAME}"\n', ' show\n'),
+    "extra command": page.replace(block, block.replace("\n```\n", "\nfalse\n```\n")),
+    "bad quoting": page.replace(block, block.replace('"{NAME}"', '"{NAME}')),
+    "missing block of the page": page.replace(block, ""),
+    "reordered blocks": page.replace(block, "@block@").replace(other, block).replace("@block@", other),
+    "substitution": page.replace(block, block.replace('"{NAME}"', '"$(id)"')),
+    "redirection": page.replace(block, block.replace('"{NAME}"', '"{NAME}" > log')),
+    "unknown placeholder": page.replace(block, block.replace('{NAME}', '{OTHER}')),
+    "unmarked command block": page.replace(block, "```sh\nbackup verify rehearsal --repair\n```\n\n" + block),
+    "unmarked tilde fence": page.replace(block, "  ~~~bash\nfalse\n  ~~~\n\n" + block),
+    "unmarked indented command": page.replace(block, "    backup verify rehearsal --repair\n\n" + block),
+    "unmarked HTML pre block": page.replace(block, "<PRE class='code'><code>backup run rehearsal</code></PRE>\n\n" + block),
+    "unmarked HTML code block": page.replace(block, "<code>\nbackup verify rehearsal\n</code>\n\n" + block),
+    "unmarked HTML sample": page.replace(block, "Run <SAMP>backup run rehearsal</SAMP>.\n" + block),
+    "unmarked HTML keyboard": page.replace(block, "Type <kbd>backup verify rehearsal</kbd>.\n" + block),
+    "unmarked quoted indented block": page.replace(block, ">     backup verify rehearsal\n\n" + block),
+    "unmarked list item code": page.replace(block, "1.     backup verify rehearsal\n\n" + block),
 }.items():
     rejects(label, ProcedureError, lambda: parse(mutant))
 

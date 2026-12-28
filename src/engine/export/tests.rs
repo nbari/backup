@@ -638,16 +638,16 @@ async fn names_are_bytes_with_their_spelling() -> Result<()> {
     Ok(())
 }
 
-/// The queries of the README run on the schema of the export format and
+/// The queries of `docs/exporting.md` run on the schema of the export format and
 /// give what the text says: a name that is not UTF-8 by its spelling, a file
 /// a version does not have as `absent`, and no directory among the files.
 #[test]
-fn the_queries_of_the_readme_run_on_an_export() -> Result<()> {
+fn the_queries_of_the_page_run_on_an_export() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let readme = fs::read_to_string(root.join("README.md"))?;
-    let (_, export) = readme
+    let page = fs::read_to_string(root.join("docs/exporting.md"))?;
+    let (_, export) = page
         .split_once("SELECT version, datetime(started_at")
-        .context("no list of versions in the README")?;
+        .context("no list of versions in the page")?;
     let export = format!("```sql\nSELECT version, datetime(started_at{export}");
     let queries: Vec<&str> = export
         .split("```sql\n")
@@ -656,7 +656,7 @@ fn the_queries_of_the_readme_run_on_an_export() -> Result<()> {
         .filter_map(|rest| rest.split("```").next())
         .collect();
     let [versions, files, history] = queries.as_slice() else {
-        anyhow::bail!("{} queries in the README", queries.len());
+        anyhow::bail!("{} queries in the page", queries.len());
     };
     let conn = Connection::open_in_memory()?;
     conn.execute_batch(&fs::read_to_string(root.join(format!(

@@ -1,0 +1,57 @@
+# backup
+
+> A command line tool for Linux, macOS and FreeBSD that makes encrypted, deduplicated, versioned backups of files to local disks and S3-compatible buckets. A 12-word phrase restores them.
+
+Rules to keep when helping someone use it:
+
+- Never ask for the 12 words, and never let them be put in a chat, a file, a script or a command line. `backup` asks for them on the terminal, and the person types them there.
+- `backup new` and `backup recipient --new` print 12 words once, also with `-q`. Have the person run them in their own private terminal and write the words down. Do not run them where the output is recorded.
+- The destination must be another disk than the one with the files, or an S3 bucket. Mount a backup disk before `backup new` or `backup edit -t`. A missing directory is made, also on the disk underneath an empty mount point.
+- Preview every `backup prune` with `--dry-run`, show the person the list, and get their approval. A prune deletes old versions for good. Run it soon after with the same options, and preview again if a run came between or time has passed: with `--keep-within`, versions also age out.
+- A backup has one writer. From a catalog made with `backup recover` for a rehearsal, only recover and restore: no `run`, `verify --repair` or `prune`.
+- Do not delete or move files in `~/.backup` (the catalogs) or at a destination by hand.
+- Do not delete a source because a run or a check succeeded: a run can leave out a file it could not read, or keep its earlier contents, and says so. Before that, read its warnings, run `backup verify NAME --deep`, then restore and compare everything that is to be deleted.
+- `backup COMMAND --help` describes the installed version. If it differs from these pages, trust it.
+
+Steps for a first backup:
+
+1. Install: a package from https://github.com/nbari/backup/releases/latest, or `cargo install backup --locked`
+2. Create: `backup new NAME -d DIRECTORY -t DESTINATION` (`-d` and `-t` can be repeated; a destination is a path or `s3://HOST/BUCKET[/PREFIX]`, with HOST from `~/.config/s3m/config.yml`, or `$S3M_HOME/config.yml`)
+3. Back up: `backup run NAME`
+4. Check: `backup verify NAME --deep`
+5. Restore: `backup restore NAME [PATH] --into DIRECTORY` (asks for the words; PATH is the absolute path as `backup view NAME` shows it; add `--version N` for an older version)
+
+Other tasks:
+
+- List backups: `backup show`
+- Browse files: `backup view NAME [PATH]`
+- Is the last backup recent and recorded at every destination? `backup status NAME --max-age 36h` (exit status 0 is yes; add `--json` for a program). It reads the catalog only: `backup verify NAME` checks the copies.
+- Remove old versions: `backup prune NAME --keep-daily 7 --keep-weekly 4 --dry-run`, then without `--dry-run`
+- Recover on another machine: `backup recover NAME --from DESTINATION`, and only if that succeeds `backup restore NAME --into DIRECTORY`. If `recover` said that the destination holds only an older version whole, add `--version N` with that number. For a rehearsal give both the same new, empty `-c DIRECTORY`.
+- Leave files out: a `.backupignore` file with `.gitignore` patterns
+
+Exit statuses: 0 success, 1 failure, 2 command line not understood, 75 another command is at work on the backup (try again later).
+
+## Documentation
+
+- [Command reference](https://raw.githubusercontent.com/nbari/backup/main/docs/commands.md): every command, option, default and exit status
+- [Getting started](https://raw.githubusercontent.com/nbari/backup/main/docs/getting-started.md): a rehearsal to copy and paste
+- [Backing up](https://raw.githubusercontent.com/nbari/backup/main/docs/backing-up.md): runs, sources, ignore rules, databases, locking
+- [What is saved](https://raw.githubusercontent.com/nbari/backup/main/docs/what-is-saved.md): attributes and kinds of files that are kept
+- [Browsing and restoring](https://raw.githubusercontent.com/nbari/backup/main/docs/restoring.md): view, restore, what is replaced, owners and modes
+- [Recovering a backup](https://raw.githubusercontent.com/nbari/backup/main/docs/recovery.md): when the catalog or the machine is lost
+- [Checking and repairing copies](https://raw.githubusercontent.com/nbari/backup/main/docs/verifying.md): verify, --deep and --repair
+- [Pruning a backup](https://raw.githubusercontent.com/nbari/backup/main/docs/pruning.md): retention rules, space, deletion rights at S3
+- [S3 destinations](https://raw.githubusercontent.com/nbari/backup/main/docs/s3.md): hosts, targets and providers
+- [A protected S3 bucket](https://raw.githubusercontent.com/nbari/backup/main/docs/protected-bucket.md): key policies, Object Lock and what to do after an attack
+- [Rotating disks](https://raw.githubusercontent.com/nbari/backup/main/docs/rotating-disks.md): disks that are not always attached
+- [Recipients](https://raw.githubusercontent.com/nbari/backup/main/docs/recipients.md): let another person or phrase recover the backup
+- [Where a backup stands](https://raw.githubusercontent.com/nbari/backup/main/docs/monitoring.md): status, its JSON and monitoring
+- [Schedules](https://raw.githubusercontent.com/nbari/backup/main/docs/schedules.md): systemd, launchd and FreeBSD examples
+- [Exporting the history](https://raw.githubusercontent.com/nbari/backup/main/docs/exporting.md): the list of files as SQLite, and queries for it
+- [Catalog format and upgrades](https://raw.githubusercontent.com/nbari/backup/main/docs/upgrading.md): what a newer release does to a backup
+- [Security model](https://raw.githubusercontent.com/nbari/backup/main/docs/security.md): what each key can open
+
+## Optional
+
+- [Development](https://raw.githubusercontent.com/nbari/backup/main/docs/development.md): build, test and release

@@ -140,7 +140,7 @@ class Procedure:
         with self.evidence.open("a") as log:
             log.write(json.dumps(dict(role=session.role.role, block=step, digest=block.digest,
                                       argv=safe), sort_keys=True) + "\n")
-        print(f"README {session.role.role} {step} {block.digest} argv {json.dumps(safe)}", flush=True)
+        print(f"procedure {session.role.role} {step} {block.digest} argv {json.dumps(safe)}", flush=True)
         return (*args, *extra)
 
     def configure_s3(self, session: Session, credentials: bytes, *, origin: tuple[str, str] | None = None) -> None:
@@ -157,7 +157,7 @@ class Procedure:
                          "import stat; assert stat.S_IMODE(os.fstat(fd).st_mode)==0o600;"
                          "f=os.fdopen(fd,'wb'); f.write(sys.stdin.buffer.read()); f.close()"),
                         data=data).ok("install private S3 host data")
-        print(f"README {session.role.role} s3-host {block.digest} configured", flush=True)
+        print(f"procedure {session.role.role} s3-host {block.digest} configured", flush=True)
 
     def install(self, session: Session) -> None:
         # Run the checks in the writable extraction directory, with the

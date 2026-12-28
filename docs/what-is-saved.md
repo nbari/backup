@@ -1,0 +1,75 @@
+# What is saved
+
+Which attributes are kept, and what the tool does today.
+See the [overview](../README.md) and the [command reference](commands.md).
+
+## Current status
+
+Scans record extended attributes of regular files and directories: `user.*`
+except `user.overlay.*` on Linux, ordinary attributes (including resource
+forks) on macOS, and the user namespace on FreeBSD. Linux access and default
+ACLs are also recorded. Each value and ACL is limited to 64 KiB; ordinary
+attributes share a limit of 256 names and 256 KiB per entry. Values are in
+clear in the private local catalog and sealed in catalog publications.
+Exports contain neither names nor values. Restore gives ordinary attributes
+on the same kind of system and restores Linux POSIX access and default ACLs.
+
+Scans report missing attributes by kind, with a count and up to four affected
+paths, never values. This includes oversize and unreadable attributes, file
+capabilities, and ACL kinds not kept (including NFSv4, macOS and FreeBSD ACLs).
+Each recorded version also reports how many of its entries have missing
+attributes or ACLs, including entries reused from earlier runs.
+On Linux a readable NFSv4 ACL with only non-inheriting allow/deny entries for
+`OWNER@`, `GROUP@` and `EVERYONE@` is treated as mode-only, with no omission.
+NFSv4 ACLs are not saved or restored. Other or unreadable NFSv4 ACLs are
+recorded as unknown; restore makes those entries private
+to their owner rather than trust the recorded mode alone.
+Scans silently ignore security labels (`security.selinux`, `security.ima`,
+`security.evm`, Smack and others), `trusted.*`, `user.overlay.*`,
+system-managed macOS names such as `com.apple.provenance`, and file flags.
+Attributes of links and special files are not queried.
+
+On Linux an attribute-only change can invalidate the content cache, so the next
+run reads the file again; held chunks need not be packed again. On ZFS,
+network volumes and others not known to show a change of attributes in a file's
+times, each run opens every file to look at them. On macOS a resource fork
+within the size limit may update the file's access time when read.
+
+Implemented:
+
+- create named backup definitions
+- generate a BIP-39 recovery mnemonic and derive the backup's keys from it
+  (the catalog stores the recipient public key and wrapped pack keys)
+- more than one recipient (at most 16): co-owners with phrases of their own,
+  each of whom can recover and restore the backup alone (see
+  [Recipients](recipients.md))
+- track configured files and directories
+- scan the filesystem
+- compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
+- a random key for each pack, wrapped (sealed) to the backup public key
+- detect new, changed, unchanged, and deleted files; a file whose size, times
+  and inode are as the last run saw them is not read again (see `--rehash`)
+- record each file's mode, owner and modification time with its content, and
+  directories (empty ones too), symlinks (not followed), pipes, sockets and
+  devices as what they are
+- store version history in SQLite
+- keep enough metadata to query historical snapshots
+- split new file content with keyed FastCDC, deduplicate by keyed chunk id,
+  and compress (zstd) and encrypt (ChaCha20-Poly1305) new chunks into packs
+- record each file content as an ordered list of chunks and each destination's
+  pack copies, so each version says where it can be restored from
+- S3-compatible destinations (`s3://host/bucket/prefix`), reached through a host
+  of [s3m](https://github.com/s3m/s3m)'s configuration
+- verify stored packs against the catalog and repair missing chunks
+  (copy from a healthy destination, or re-seal from the source file)
+- lock a backup while a command changes it (`run`, `verify --repair`, `prune`,
+  `edit`, `new`, `recover`), so overlapping writers cannot interleave
+- restore the files of a version (all of them, a directory or one file) into a
+  directory, with their content checked against the catalog
+- keep hard links: the names of one file in the backup are restored as one
+  file again (see [Restoring](restoring.md#restoring))
+- apply retention with `prune` and reclaim unused packs and old catalogs
+- tell whether the latest version is sealed at every destination, and what
+  is missing where, with `status` (text or JSON, and an exit status for cron)
+- export a browse-only copy of a backup's history, sealed to a view key by
+  default (`export`), and browse the SQLite copy written by `unseal`

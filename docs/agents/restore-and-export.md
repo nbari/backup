@@ -144,7 +144,7 @@ with its pack totals in a full export and 0 in a one-version one). The
 names, paths and link targets of the user's files are exported as they are
 (whatever they spell, a destination's path included), as bytes with
 `escaped_path`'s spelling beside those that differ; the warning and the
-README say so, and what sizes and times tell. The inventory test reads
+`docs/exporting.md` say so, and what sizes and times tell. The inventory test reads
 `pragma_table_xinfo`, generated columns included. The output (and a key
 file the export makes) is `export::made::Made`: made through a descriptor
 of its directory, new, given mode 0600 whatever the umask, never replacing what exists, synced with

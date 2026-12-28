@@ -109,7 +109,7 @@ def digest(path: bytes, seen: os.stat_result) -> str:
 
 
 def capture(source: bytes, into: bytes | None) -> Manifest:
-    # README "whole original path": skip only structural directories. Walk
+    # docs/restoring.md "whole original path": skip only structural directories. Walk
     # all of OUT so siblings, staging debris and substituted links survive.
     source = absolute(source)
     if source == b"/":
@@ -128,8 +128,8 @@ def capture(source: bytes, into: bytes | None) -> Manifest:
             raise Invalid(f"unknown type or duplicate path: {key!r}")
         if kind == "dir" and key in ancestors:
             continue
-        # README "A restore run again" and "Current limits": atime and
-        # ctime can move; no ACLs or xattrs. Only files have a logical
+        # docs/restoring.md "A restore run again" and "Current limits": atime and
+        # ctime can move. ACLs and xattrs are not compared. Only files have a logical
         # length to restore, not directories, links or special entries.
         row: Row = dict(type=kind, mode=stat.S_IMODE(info.st_mode),
                         uid=info.st_uid, gid=info.st_gid, mtime_ns=info.st_mtime_ns)
@@ -146,7 +146,7 @@ def capture(source: bytes, into: bytes | None) -> Manifest:
             row["target"] = os.readlink(path).hex()
         rows[key] = row
 
-    # README "Hard links": a set of selected names, not a link count or
+    # docs/restoring.md "Hard links": a set of selected names, not a link count or
     # an identity shared across trees. Include independent singletons.
     for names in groups.values():
         label = min(names).hex()
@@ -197,7 +197,7 @@ def load(path: bytes) -> Manifest:
     return rows
 
 
-# README "What is left as it is"; engine/restore/mod.rs::left_out.
+# docs/restoring.md "What is left as it is"; engine/restore/mod.rs::left_out.
 SOCKET: Final = b"a socket is made by the program that listens on it"
 DEVICE: Final = b"devices are recorded, not restored"
 MAC_PIPE: Final = b"pipes are not restored on macOS"
@@ -242,7 +242,7 @@ def differences(before: Manifest, after: Manifest,
             yield f"{key!r}: missing entry"
         else:
             for field in sorted(expected.keys() | actual.keys()):
-                # README "A restore run again": link bytes, owner and
+                # docs/restoring.md "A restore run again": link bytes, owner and
                 # time. Symlink modes are observed, not compared.
                 if field == "mode" and expected["type"] == actual["type"] == "link":
                     continue

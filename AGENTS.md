@@ -29,7 +29,7 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo fmt --all -- --check`: verify formatting.
 - `just test`: check formatting, run clippy, the tests with `--nocapture`,
   then the release script tests (`scripts/test-release-*.sh`), the
-  generator, manifest, README parser and disk proof tests
+  generator, manifest, recovery procedure parser and disk proof tests
   (`scripts/test-drill-manifest.sh` and `scripts/test-drill-disk.sh` without
   `--integration`, Python 3.9 or newer), and the portable offline terminal,
   events and workspace tests (`scripts/test-drill-runtime-offline.sh`,
@@ -62,7 +62,11 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
 `docs/commands.md` is the command reference. When an option is added, removed
 or changed, update its table there; a test in `src/cli/commands/mod.rs`
-compares the option names. The README's own diagrams are in
+compares the option names. Keep `README.md` short: the details live in one page
+per topic under `docs/`, which the README and `llms.txt` list. Messages of the
+program name "After an attack" and "Prune canary journal" in the README, so
+it keeps links by those names. The recovery scripts compile the marked blocks
+of `docs/recovery.md`. The README's own diagrams are in
 `.github/diagrams/overview`: edit the D2 source and the Mermaid version
 together, and render the SVG with the command in `RELEASING.md`.
 

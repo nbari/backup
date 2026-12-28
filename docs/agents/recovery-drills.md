@@ -28,7 +28,7 @@
   at start, or plus eight times at resume. Resume with `--resume RUN_ID
   --report /private/new-report.json` after the recorded witnesses are
   older than 24 hours, using the same state base, unchanged drill scripts
-  and README, and the phrases and reference from the private channel.
+  and `docs/recovery.md`, and the phrases and reference from the private channel.
   An explicitly repeated payload must match. The report is synced before
   teardown and must be outside the drill state. `--teardown RUN_ID` disposes
   of the run without resuming.

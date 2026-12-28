@@ -31,7 +31,7 @@ from drill_disk_proof import (
 )
 from drill_disk_session import BACKUP, NAME, SOURCE, Answer, DrillFailure, Procedure, diagnostic, require
 from drill_disk_steps import Disk
-from drill_procedure import ProcedureError, parse
+from drill_procedure import PROCEDURE, ProcedureError, parse
 from drill_remote import Remote
 from drill_remote_profile import MAX_REMOTE_MIB, Profile, load_profile
 from drill_runtime import GUEST_SCRIPTS, SCRIPTS, Run, execute
@@ -423,13 +423,13 @@ def multipart_control(store: S3 | Remote, tip: Tip, objects: dict) -> None:
 
 
 def source_digests(recorded: dict | None = None) -> dict:
-    paths = {"README.md": SCRIPTS.parent / "README.md"}
+    paths = {PROCEDURE: SCRIPTS.parent / PROCEDURE}
     for name in ("drill-recovery.sh", *DATA_SCRIPTS):
         paths[name] = SCRIPTS / name
     paths.update((path.name, path) for path in SCRIPTS.glob("drill_*.py") if not path.stem.endswith("_test"))
     if recorded is not None:
-        require("README.md" in recorded, "paused source digests missing")
-        for name in ("README.md", *sorted((paths.keys() | recorded.keys()) - {"README.md"})):
+        require(PROCEDURE in recorded, "paused with another procedure page: resume with the checkout that paused it")
+        for name in (PROCEDURE, *sorted((paths.keys() | recorded.keys()) - {PROCEDURE})):
             require(name in paths and paths[name].is_file()
                     and hashlib.sha256(paths[name].read_bytes()).hexdigest() == recorded.get(name),
                     f"{name} changed since pause")
@@ -623,11 +623,11 @@ def main(*, versioned_rehearsal: bool = False) -> int:
 
     def work(run: Run) -> int:
         try:
-            readme = (SCRIPTS.parent / "README.md").read_bytes()
-            revision = hashlib.sha256(readme).hexdigest()
+            page = (SCRIPTS.parent / PROCEDURE).read_bytes()
+            revision = hashlib.sha256(page).hexdigest()
             if args.resume:
                 evidence = read_evidence(run, "pause")
-                blocks = parse(readme.decode())
+                blocks = parse(page.decode())
                 resumed = drill_archive.Archive(**evidence["archive"])
                 try:
                     verified = drill_archive.verify(run.path / "inputs" / resumed.name,
@@ -645,7 +645,7 @@ def main(*, versioned_rehearsal: bool = False) -> int:
                     completion_report(disk, output, evidence)
             else:
                 run.scale = requested or Scale()
-                blocks = parse(readme.decode())
+                blocks = parse(page.decode())
                 archive = drill_archive.verify(args.archive, args.checksums, args.trusted_digest)
                 require(shutil.disk_usage(run.path).free >= run.scale.free_bytes(),
                         "insufficient space for the whole rehearsal")
@@ -662,12 +662,12 @@ def main(*, versioned_rehearsal: bool = False) -> int:
 
     def start(run, archive, blocks, revision):
         sources = source_digests()
-        print(f"README SHA256 {revision}", flush=True)
+        print(f"{PROCEDURE} SHA256 {revision}", flush=True)
         print(f"rehearsal version={archive.version} archive_sha256={archive.digest} "
               f"binary_sha256={archive.binary_digest} seed=62 random_mib={run.scale.mib} "
               f"small_files={run.scale.small}", flush=True)
         save_evidence(run.path / "manifests" / "procedure.json", dict(
-            readme_sha256=revision, blocks={name: block.digest for name, block in blocks.items()},
+            procedure_path=PROCEDURE, procedure_sha256=revision, blocks={name: block.digest for name, block in blocks.items()},
             started_at_ns=time.time_ns(), sources=sources,
         ))
         for name in DATA_SCRIPTS:

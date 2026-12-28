@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 import drill_disk
 from drill_disk_proof import DAY_NS, inventory
+from drill_procedure import PROCEDURE
 from drill_disk_session import NAME, PYTHON, SOURCE, SOURCE_MOUNT, DrillFailure, Session
 from drill_runtime import Runtime
 from drill_workspace import RUN_ID
@@ -115,7 +116,7 @@ def test_binding(base: Path, run_id: str) -> list:
     return [str(base), base_info.st_dev, base_info.st_ino, run_id, run_info.st_dev, run_info.st_ino]
 
 
-def resume_with_young_witnesses(binding: list, run_id: str, mode: str, readme_root: str) -> int:
+def resume_with_young_witnesses(binding: list, run_id: str, mode: str, procedure_root: str) -> int:
     # The installed binary, disk inventory and mtimes are never overridden.
     # This worker is forked from the test that created the run. There is
     # deliberately no command-line entry for executing it.
@@ -234,8 +235,8 @@ def resume_with_young_witnesses(binding: list, run_id: str, mode: str, readme_ro
           patch.object(Session, "command", interrupt_write),
           patch.object(drill_disk.Disk, "run_version", check_c_fence),
           patch.object(sys, "argv", [sys.argv[0], "--resume", run_id, "--report", str(base / "report.json")])):
-        if readme_root:
-            drill_disk.SCRIPTS = Path(readme_root) / "scripts"
+        if procedure_root:
+            drill_disk.SCRIPTS = Path(procedure_root) / "scripts"
         return drill_disk.main()
 
 
@@ -324,7 +325,7 @@ def audit(base: Path, credentials: list[bytes]) -> int:
     def fail_walk(error: OSError) -> None:
         raise error
 
-    copied = {"README.md": SCRIPT.parent.parent / "README.md"}
+    copied = {"recovery.md": SCRIPT.parent.parent / PROCEDURE}
     for name in ("drill_guest.py", "drill_terminal.py", "drill_disk_guest.py", "drill_scale.py",
                  "drill-generate.py", "drill-manifest.py", "drill_s3_wire.py"):
         copied[name] = SCRIPT.parent / name
@@ -332,7 +333,7 @@ def audit(base: Path, credentials: list[bytes]) -> int:
     def incidental(path: Path, data: mmap.mmap) -> bool:
         # Exempt only exact, independently known public bytes from the
         # otherwise ambiguous bare-word check. Structured leaks still fail.
-        if path.parent.name in {"inputs", base.name} and path.name in copied:
+        if (path.parent.name in {"inputs", base.name} or path == base / PROCEDURE) and path.name in copied:
             reference = copied[path.name].read_bytes()
             return len(data) == len(reference) and data[:] == reference
         if ("nested", "source") not in tuple(zip(path.parts, path.parts[1:])) or len(data) > 6:
@@ -419,8 +420,8 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
             run, = root.iterdir()
             binding = test_binding(base, run.name)
 
-            def resume(mode="normal", readme_root="", *, run_id=run.name):
-                return lambda: resume_with_young_witnesses(binding, run_id, mode, readme_root)
+            def resume(mode="normal", procedure_root="", *, run_id=run.name):
+                return lambda: resume_with_young_witnesses(binding, run_id, mode, procedure_root)
 
             if s3:
                 if s3_finish:
@@ -522,11 +523,12 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
             no_tty("missing-image", resume("image-missing"),
                    "pinned image not installed")
 
-            readme = base / "README.md"
-            readme.write_bytes(SCRIPT.parent.parent.joinpath("README.md").read_bytes() + b"\nChanged.\n")
-            no_tty("changed-readme", resume("normal", str(base)),
-                   "README.md changed since pause")
-            readme.write_bytes(SCRIPT.parent.parent.joinpath("README.md").read_bytes())
+            page = base / PROCEDURE
+            page.parent.mkdir()
+            page.write_bytes(SCRIPT.parent.parent.joinpath(PROCEDURE).read_bytes() + b"\nChanged.\n")
+            no_tty("changed-procedure", resume("normal", str(base)),
+                   f"{PROCEDURE} changed since pause")
+            page.write_bytes(SCRIPT.parent.parent.joinpath(PROCEDURE).read_bytes())
             import shutil
             shutil.copytree(SCRIPT.parent, base / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
             altered = base / "scripts/drill_scale.py"

@@ -27,7 +27,7 @@ from drill_disk import Transcript, completion_report, multipart_control, private
 from drill_disk_proof import Tip
 from drill_disk_session import PYTHON, DrillFailure, Procedure, Session
 from drill_disk_steps import Disk
-from drill_procedure import ProcedureError, parse
+from drill_procedure import PROCEDURE, ProcedureError, parse
 from drill_remote import Remote
 from drill_remote_profile import Budget, COUNTERS, KEYS as ADMITTED, Profile, load_profile
 from drill_remote_relay import Relay, connect_origin
@@ -166,7 +166,7 @@ def settings():
 
 
 def private_configuration():
-    block = parse((SCRIPTS.parent / "README.md").read_text())["s3-host"]
+    block = parse((SCRIPTS.parent / PROCEDURE).read_text())["s3-host"]
     values = dict(HOST="drill", ENDPOINT=approval("r2").endpoint, REGION="auto", ACCESS_KEY=ACCESS.decode())
     accepted = ""
     for char in map(chr, range(256)):
@@ -593,7 +593,7 @@ def audit_identifiers():
             manifests = run.directory("manifests")
             store = Remote.start(run, profile, KEYS)
             archive = Archive("example.tar.gz", "0.0.0", "a" * 64, "example/backup", "b" * 64)
-            blocks = parse((SCRIPTS.parent / "README.md").read_text())
+            blocks = parse((SCRIPTS.parent / PROCEDURE).read_text())
             procedure = Procedure(blocks, archive, manifests / "argv.jsonl")
             disk = Disk(run, procedure, store)
             forbidden = (ACCESS, SECRET, ACCOUNT.encode(), profile.host.encode(), BUCKET.encode(),

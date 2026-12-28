@@ -1,7 +1,7 @@
 # Recovery drills, December 2026
 
-The [recovery procedure](../../README.md#recovering-on-a-new-machine) of the
-README, run from each kind of destination between 2026-12-22 and 2026-12-26:
+The recovery procedure of the README (now in
+[its own page](../recovery.md#recovering-on-a-new-machine)), run from each kind of destination between 2026-12-22 and 2026-12-26:
 the development README, and for the published 0.5.2 the README of its tag. The
 `show` step and the text on mounts have changed since. The marked commands of
 the procedure are read out of the README and run with the placeholders

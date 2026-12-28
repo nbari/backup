@@ -73,7 +73,7 @@ jobs:
       - name: Test drill generator and manifest
         run: bash scripts/test-drill-manifest.sh
 
-      - name: Test recovery README and disk proof contracts offline
+      - name: Test recovery procedure and disk proof contracts offline
         run: bash scripts/test-drill-disk.sh
 
       - name: Test drill terminal, events and workspace offline
