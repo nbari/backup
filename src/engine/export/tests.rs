@@ -318,7 +318,7 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
         // The release a format needs is no secret, and can be the one that
         // makes the export, which says so.
         (
-            "SELECT value FROM Config WHERE name NOT LIKE 'minimum_release:%'",
+            "SELECT value FROM Config WHERE name NOT GLOB 'minimum_release:*'",
             true,
         ),
         ("SELECT public_key FROM Recipients", true),
