@@ -25,7 +25,7 @@ use crate::{
     utils::{
         chunk::PackKey,
         crypto::{BackupKeys, Identity, backup_keys, content_keypair},
-        recipient::{Reference, parse_recipient, recipient_string},
+        recipient::{Reference, parse_new_recipient, parse_recipient, recipient_string},
     },
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -211,7 +211,7 @@ fn locked(config_dir: &Path, name: &str) -> Result<(CatalogLock, SqliteCatalog, 
 /// starts, then how many keys were wrapped after each page.
 ///
 /// # Errors
-/// Returns an error if the string is not a recipient string, the backup is
+/// Returns an error if the string is not one `backup recipient` makes, the backup is
 /// busy ([`crate::engine::lock::CatalogBusy`]), the phrase is not one of an
 /// active recipient or gives other keys than the key cache, the recipient is
 /// the founding one, active or being removed, the backup has 16 recipients,
@@ -222,7 +222,7 @@ pub fn add(
     ask: AskPhrase,
     progress: &dyn Fn(u64),
 ) -> Result<Added> {
-    let recipient = parse_recipient(string)?;
+    let recipient = parse_new_recipient(string)?;
     let (_lock, catalog, config_dir) = locked(config_dir, name)?;
     let phrase = ask()?;
     let mnemonic = parse_phrase(&phrase)?;

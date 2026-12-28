@@ -87,6 +87,42 @@ pub fn parse_recipient(text: &str) -> Result<PublicKey> {
     Ok(public_key)
 }
 
+/// The public key a recipient string to add gives: [`parse_recipient`], and
+/// the key must be written the one way `backup recipient` writes it.
+///
+/// X25519 takes other spellings of the same key (a value of 2^255 - 19 or
+/// more, or the top bit set), but a wrap is bound to the bytes it was made
+/// for: the phrase gives the canonical ones, and could not open it. Removing
+/// a recipient takes [`parse_recipient`] alone, so that one added under such
+/// a spelling by an earlier release can still be removed.
+///
+/// # Errors
+/// Returns an error as [`parse_recipient`] does, or if the key is written in
+/// another way.
+pub fn parse_new_recipient(text: &str) -> Result<PublicKey> {
+    let public_key = parse_recipient(text)?;
+    if !canonical(public_key.as_bytes()) {
+        bail!(
+            "This recipient string was not made by `backup recipient`: its key is written in a \
+             way the recipient's phrase could not open. Ask them for the string that \
+             `backup recipient` prints"
+        );
+    }
+    Ok(public_key)
+}
+
+/// Whether `key` is less than 2^255 - 19, as X25519 writes every public key.
+fn canonical(key: &[u8; 32]) -> bool {
+    /// 2^255 - 19, little endian.
+    const PRIME: [u8; 32] = {
+        let mut prime = [0xff; 32];
+        prime[0] = 0xed;
+        prime[31] = 0x7f;
+        prime
+    };
+    key.iter().rev().lt(PRIME.iter().rev())
+}
+
 /// The hexadecimal after `prefix` of `text`, which must be `len` long.
 fn decoded(text: &str, prefix: &str, len: usize, what: &str) -> Result<Vec<u8>> {
     let Some(rest) = text.strip_prefix(prefix) else {

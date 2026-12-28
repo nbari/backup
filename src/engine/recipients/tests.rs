@@ -542,6 +542,48 @@ async fn adding_refuses_what_is_not_a_new_recipient() -> Result<()> {
     Ok(())
 }
 
+/// A key spelled another way than X25519 writes it takes a wrap its phrase
+/// could not open: it is refused before the phrase is asked for. One that an
+/// earlier release added can be removed.
+#[tokio::test]
+async fn a_recipient_whose_phrase_could_not_open_the_backup_is_not_added() -> Result<()> {
+    let backup = Fixture::new().await?;
+    let mut bytes = keypair(PHRASE_B)?.1.to_bytes();
+    bytes[31] |= 0x80;
+    let other_spelling = PublicKey::from(bytes);
+    let string = recipient_string(&other_spelling);
+    let not_asked: AskPhrase = Box::new(|| bail!("the phrase was asked for"));
+    refused(
+        add((&backup.cfg, "t"), &string, not_asked, &|_| {}),
+        "was not made by `backup recipient`",
+    )?;
+    assert!(backup.catalog()?.recipient(&other_spelling)?.is_none());
+
+    // Why: what is wrapped to that spelling does not open with the phrase.
+    let (wrapped, ephemeral) = crate::utils::crypto::encrypt(&[7; 32], &other_spelling, b"test")?;
+    let (private, _) = keypair(PHRASE_B)?;
+    assert!(crate::utils::crypto::unwrap_key(&wrapped, &ephemeral, &private, b"test").is_err());
+
+    // As 0.5.5 and earlier left it on record.
+    {
+        let keys = wkey::cached_keys(&backup.cfg, "t")?;
+        let (_lock, catalog, _) = locked(&backup.cfg, "t")?;
+        let slot = Slot::seal(
+            &other_spelling,
+            &keys.naming_key,
+            &keys.catalog_key,
+            &Namespace::of(&catalog.public_key()?),
+        )?;
+        catalog.begin_adding(&other_spelling, &slot.0)?;
+    }
+    assert!(backup.catalog()?.recipient(&other_spelling)?.is_some());
+    assert_eq!(remove((&backup.cfg, "t"), &string)?.string, string);
+    assert!(backup.catalog()?.recipient(&other_spelling)?.is_none());
+    // The right string of the same phrase is added.
+    backup.add(PHRASE_B, &backup.phrase)?;
+    Ok(())
+}
+
 /// An add stopped once its row is made, or after any page of keys, goes on
 /// when it is given again: in the end every live key has exactly one wrap
 /// for the recipient, and the pages never held more than [`PAGE`] keys.

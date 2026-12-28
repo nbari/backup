@@ -197,3 +197,39 @@ fn a_reference_of_other_keys_does_not_match() -> Result<()> {
     assert!(!reference.matches(&forged.naming_key, forged.catalog_key.as_bytes()));
     Ok(())
 }
+
+/// Other spellings of a key are told from the one X25519 writes, at the
+/// boundary and with the top bit set.
+#[test]
+fn only_the_canonical_spelling_of_a_key_is_added() -> Result<()> {
+    let good = identity(OTHER_PHRASE)?.public_key;
+    assert_eq!(parse_new_recipient(&recipient_string(&good))?, good);
+
+    let mut top_bit = good.to_bytes();
+    top_bit[31] |= 0x80;
+    // 2^255 - 19 + 9 is another spelling of the base point, 9.
+    let mut above = [0xff; 32];
+    above[0] = 0xf6;
+    above[31] = 0x7f;
+    for key in [top_bit, above] {
+        let text = recipient_string(&PublicKey::from(key));
+        // Removing one that an earlier release added still finds it.
+        assert_eq!(parse_recipient(&text)?.to_bytes(), key);
+        let told = message(parse_new_recipient(&text))?;
+        assert!(
+            told.contains("was not made by `backup recipient`"),
+            "{told}"
+        );
+        assert!(!told.contains(&text), "{told}");
+    }
+
+    let mut prime = [0xff; 32];
+    prime[0] = 0xed;
+    prime[31] = 0x7f;
+    assert!(!canonical(&prime));
+    prime[0] = 0xec;
+    assert!(canonical(&prime));
+    assert!(canonical(&[0; 32]));
+    assert!(!canonical(&[0xff; 32]));
+    Ok(())
+}
