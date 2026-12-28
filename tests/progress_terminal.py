@@ -126,7 +126,9 @@ class Terminal:
 def cleared_before(output, marker):
     before, sep, _ = output.rpartition(marker)
     assert sep, f"{marker!r} absent"
-    frames = list(re.finditer(re.escape(CLEAR) + rb"[^\r\n\x1b]+", before))
+    # A frame ends in a bare carriage return; a message printed right after a
+    # clear ends its line in CR LF.
+    frames = list(re.finditer(re.escape(CLEAR) + rb"[^\r\n\x1b]+\r(?!\n)", before))
     assert frames and CLEAR in before[frames[-1].end():], before[-400:]
 
 
