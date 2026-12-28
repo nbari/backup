@@ -1,0 +1,41 @@
+direction: down
+
+classes: {
+  step: {
+    style.border-radius: 8
+  }
+  store: {
+    shape: cylinder
+  }
+  checkpoint: {
+    style.border-radius: 8
+    style.stroke-width: 3
+  }
+}
+
+destination: "One destination with a whole version" {
+  copy: "Encrypted copy\nof the catalog"
+  packs: "Encrypted packs"
+}
+words: "The 12 words of backup new\nThey open the catalog\nand the packs" {
+  class: checkpoint
+}
+machine: "Another machine" {
+  label.near: bottom-center
+  recover: "backup recover" {
+    class: step
+  }
+  catalog: "Catalog" {
+    class: store
+  }
+  restore: "backup restore" {
+    class: step
+  }
+  files: "Your files\nFrom a version you choose"
+  recover -> catalog -> restore -> files
+}
+
+destination.copy -> machine.recover
+destination.packs -> machine.restore
+words -> machine.recover
+words -> machine.restore

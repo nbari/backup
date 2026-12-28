@@ -60,6 +60,12 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
   `CHANGELOG.md` yet; the bump and the release use one when it exists.
 - `just coverage`: generate HTML coverage under `target/coverage/html`.
 
+`docs/commands.md` is the command reference. When an option is added, removed
+or changed, update its table there; a test in `src/cli/commands/mod.rs`
+compares the option names. The README's own diagrams are in
+`.github/diagrams/overview`: edit the D2 source and the Mermaid version
+together, and render the SVG with the command in `RELEASING.md`.
+
 Tracing is off by default. Use `RUST_LOG=backup=debug cargo run -- run
 mybackup` for internal diagnostics.
 

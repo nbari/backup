@@ -6,6 +6,72 @@ versions, and **compresses, encrypts, and writes deduplicated chunks in packs**
 to one or more local directories or S3-compatible buckets. It can restore
 files from any backed-up version.
 
+## How it works
+
+Each `backup run` records a new version. It reads the files that may have
+changed and splits them into chunks. Chunks it has not stored before are
+compressed, encrypted and written in packs to each destination that can be used.
+The catalog on your machine records names, versions and where each chunk is. An
+encrypted copy of it goes to each of those destinations too. The run tells which
+files it could not read, and `backup verify` checks the copies.
+
+![Backup flow from files through chunks and the catalog to encrypted packs and an encrypted catalog copy at each destination](.github/diagrams/overview/backup.svg)
+
+[D2 source](.github/diagrams/overview/backup.d2)
+
+<details>
+<summary>Mermaid version</summary>
+
+```mermaid
+flowchart TD
+    subgraph machine["Your machine"]
+        source["Files and directories"] --> scan["Scan<br/>Read what may have changed"]
+        scan --> split["Split into chunks<br/>Keep each one once"]
+        split --> seal["Compress and encrypt<br/>new chunks into packs"]
+        split -->|record| catalog[("Catalog<br/>Names, versions and<br/>where each chunk is")]
+    end
+    subgraph destinations["Each usable destination: a disk or S3"]
+        packs["Encrypted packs"]
+        copy["Encrypted copy<br/>of the catalog"]
+    end
+    seal -->|store| packs
+    catalog -->|publish| copy
+```
+
+</details>
+
+So one destination that holds a whole version and its catalog, and the 12 words
+`backup new` printed, are enough to get the files back on another machine that
+can read that destination. (An added [recipient](#recipients) uses their own
+words and the backup reference, with a catalog that includes them.)
+
+![Recovery flow from one destination and the 12 words through backup recover and backup restore to the files](.github/diagrams/overview/recovery.svg)
+
+[D2 source](.github/diagrams/overview/recovery.d2)
+
+<details>
+<summary>Mermaid version</summary>
+
+```mermaid
+flowchart TD
+    subgraph destination["One destination with a whole version"]
+        copy["Encrypted copy<br/>of the catalog"]
+        packs["Encrypted packs"]
+    end
+    words["The 12 words of backup new<br/>They open the catalog<br/>and the packs"]
+    subgraph machine["Another machine"]
+        recover["backup recover"] --> catalog[("Catalog")]
+        catalog --> restore["backup restore"]
+        restore --> files["Your files<br/>From a version you choose"]
+    end
+    copy --> recover
+    packs --> restore
+    words --> recover
+    words --> restore
+```
+
+</details>
+
 ## Quick start
 
 **Write down the 12 words `backup new` prints and keep them off this machine.**
@@ -90,6 +156,30 @@ backup verify mybackup --deep
 These are different recovery words. Save them offline and test them the same
 way by recovering into a separate empty configuration directory, then
 restoring and comparing a file. See [Usage](#usage) for more.
+
+## Commands
+
+The [command reference](docs/commands.md) lists every option of every command,
+with its default.
+
+| Command | What it does | Options you will use most |
+|---|---|---|
+| [`new`](docs/commands.md#backup-new) | Makes a backup and prints its 12 words | `-d` directory, `-f` file, `-t` destination |
+| [`edit`](docs/commands.md#backup-edit) | Changes sources, destinations and recipients | `-d`, `-f`, `-t`, `--rm-dir`, `--rm-to`, `--add-recipient` |
+| [`run`](docs/commands.md#backup-run) | Records and stores a new version | `--dry-run`, `--gitignore`, `--allow-absent` |
+| [`show`](docs/commands.md#backup-show) | Lists the backups | |
+| [`view`](docs/commands.md#backup-view) | Browses the files of a version | `--version`, `--depth` |
+| [`status`](docs/commands.md#backup-status) | Tells whether every destination has the latest version, and any trouble on record | `--max-age`, `--json` |
+| [`verify`](docs/commands.md#backup-verify) | Checks the copies, and supplies missing ones | `--deep`, `--repair` |
+| [`restore`](docs/commands.md#backup-restore) | Writes files of a version into a directory | `--into`, `--version`, `--overwrite` |
+| [`recover`](docs/commands.md#backup-recover) | Brings a backup back from a destination | `--from`, `--reference` |
+| [`prune`](docs/commands.md#backup-prune) | Removes old versions and frees space | `--keep-last`, `--keep-daily`, `--dry-run` |
+| [`recipient`](docs/commands.md#backup-recipient) | Prints the line that lets an owner add you | `--new` |
+| [`export`](docs/commands.md#backup-export) | Writes a sealed file listing without contents | `--key-file`, `--version` |
+| [`unseal`](docs/commands.md#backup-unseal) | Opens such a listing | `--key-file` |
+
+Every command takes `-c DIR` for another configuration directory than
+`~/.backup`, and `-q` for no progress or summary output.
 
 ## Current status
 

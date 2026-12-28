@@ -1,0 +1,353 @@
+# Command reference
+
+Every command of `backup` with its options and their defaults. The [README](../README.md)
+explains how things work and why; each command below links to its part of it.
+`backup COMMAND --help` prints the same options with more detail.
+
+| To do this | Use |
+|---|---|
+| Set up a backup | [`new`](#backup-new), [`edit`](#backup-edit) |
+| Back up | [`run`](#backup-run) |
+| Look at what is there | [`show`](#backup-show), [`view`](#backup-view), [`status`](#backup-status) |
+| Check and mend the copies | [`verify`](#backup-verify) |
+| Get files back | [`restore`](#backup-restore), [`recover`](#backup-recover) |
+| Remove old versions | [`prune`](#backup-prune) |
+| Let someone else recover | [`recipient`](#backup-recipient) |
+| Share the file listing only | [`export`](#backup-export), [`unseal`](#backup-unseal) |
+
+## Options of every command
+
+| Option | Default | What it does |
+|---|---|---|
+| `-c`, `--config DIR` | `~/.backup` | The directory with the catalogs and key caches. Give the same one to every command of a backup. Without a home directory the default is `/tmp/.backup`. |
+| `-q`, `--quiet` | off | Leaves out progress and summary output. Errors and the exit status stay. |
+| `-h`, `--help` | | `-h` prints a summary. `--help` prints more where a command has more to say. |
+
+`backup -V` prints the version, `backup --version` more about the build, and
+`backup help COMMAND` the help of a command.
+
+A **destination** is a path (`/mnt/disk/mybackup`) or an S3 target
+(`s3://HOST/BUCKET`, with `/PREFIX` or without), where `HOST` is a name in
+[s3m's configuration](../README.md#s3-destinations).
+
+A **duration** is a positive whole number and a unit: `s`, `m`, `h`, `d` or
+`w`. For example, `36h` or `2w`.
+
+## Exit statuses
+
+| Status | Meaning |
+|---|---|
+| `0` | The command succeeded. For `status`: the backup is ok. A `prune` may still have work waiting, which it tells. |
+| `1` | The command failed. For `status`: the backup is not ok, or its catalog could not be read. |
+| `2` | The command line was not understood. A value refused later, such as an unknown retention mode, gives `1`. |
+| `75` | Another command is at work on this backup. Try again later. |
+
+## backup new
+
+Makes a backup and prints its **12 recovery words once**. Write them down and
+keep them off this machine.
+
+```sh
+backup new mybackup -d /home/alice -t /mnt/disk/mybackup -t s3://aws/my-bucket/backups
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `-d`, `--dir DIRECTORY` | | Adds a directory. Repeatable. |
+| `-f`, `--file FILE` | | Adds a single file. Repeatable. |
+| `-t`, `--to DESTINATION` | | Adds a destination. Repeatable. **Mount a backup disk first**: a missing directory is made, also on the disk underneath an empty mount point. Without a destination, runs record metadata only and no contents are stored. |
+| `--s3-retention TARGET MODE DAYS` | the bucket's own | Locks new backup objects at that S3 destination with Object Lock. `MODE` is `compliance` or `governance`, `DAYS` is 1 to 365. The bucket needs Object Lock, and [a default retention, if it has one, has to fit](../README.md#retention-at-an-s3-destination). Repeatable, once per destination. |
+
+More: [Usage](../README.md#usage),
+[S3 destinations](../README.md#s3-destinations),
+[A protected S3 bucket](../README.md#a-protected-s3-bucket).
+
+## backup edit
+
+Changes what a backup covers, where it is stored and who can recover it.
+Without a change it prints the configuration and the recipients, and the backup
+reference if the key cache is there.
+
+```sh
+backup edit mybackup -d /srv/data --rm-dir /home/bob
+backup edit mybackup -t s3://aws/my-bucket/backups
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `-d`, `--dir DIRECTORY` | | Adds a directory. Repeatable. |
+| `-f`, `--file FILE` | | Adds a single file. Repeatable. |
+| `-t`, `--to DESTINATION` | | Adds a destination. Repeatable. **Mount a backup disk first**: a missing directory is made, also on the disk underneath an empty mount point. |
+| `--rm-dir DIRECTORY` | | Removes a directory. It need not exist any more. Repeatable. |
+| `--rm-file FILE` | | Removes a file. It need not exist any more. Repeatable. |
+| `--rm-to DESTINATION` | | Removes a destination, with the record of what it holds. Repeatable. |
+| `--rm-id NUMBER` | | Removes a destination by its number, for one that is shown without its target. Repeatable. |
+| `--s3-retention TARGET MODE DAYS` | as it was | Sets the Object Lock retention of new backup objects there, as for `new`. |
+| `--clear-s3-retention TARGET` | | Goes back to the bucket's own retention for new objects. It changes no setting of the bucket. Repeatable. |
+| `--add-recipient RECIPIENT` | | Lets the holder of another phrase recover the backup. Takes the line `backup recipient` printed, and asks for the phrase of an active recipient (yours). |
+| `--rm-recipient RECIPIENT` | | Gives that recipient no new keys. **This is not revocation**: they can still read what they could before. The founding recipient cannot be removed. |
+
+A change of recipients cannot be combined with another change.
+
+More: [Rotating disks](../README.md#rotating-disks),
+[Recipients](../README.md#recipients).
+
+## backup run
+
+Scans the sources, records a new version, and stores the new contents and the
+catalog at every destination it can use. A destination that could not be
+supplied makes it exit with status 1. The version is usually recorded all the
+same, but some troubles stop the run before its scan. Files that could not be
+read are counted, and listed in the skipped-files log it names.
+
+A run says what a destination holds by its records, while
+[`verify`](#backup-verify) checks the copies there. Use `verify --deep` before
+you rely on them, and never delete a source on the word of a run alone.
+
+```sh
+backup run mybackup
+backup run mybackup --dry-run
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--dry-run` | off | Previews the scan and records no version. It does not check the destinations, and it writes the skipped-files log anew. |
+| `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Ignore files count for directories only: they never leave out a file added with `-f` outside them. |
+| `--no-ignore` | off | Applies no ignore files. Not with `--gitignore`. |
+| `--rehash` | off | Reads every file, also those that look unchanged. For sources whose times cannot be trusted, such as FAT, some network volumes, or after the clock was set back. |
+| `--ignore-inode` | off | Takes a file as unchanged without comparing its inode number, for a filesystem that makes them up. A weaker check. |
+| `--ignore-ctime` | off | Takes a file as unchanged without comparing its change time, for example after a `chown -R`. A weaker check. |
+| `--accept-unmounted PATH` | | Says that **every** volume once mounted at or below `PATH` is gone for good. What was on them and is not there now ends with this version. Without it, their entries are kept. Repeatable. |
+| `--carry-unmounted` | off | For the first run after a recovery, which refuses when a source has no files because its volume is not mounted: goes on and keeps the old entries. |
+| `--allow-absent` | off | For [rotated disks](../README.md#rotating-disks) that are mount points of their own: a path that is missing or an empty mount point is absent, not a failure. Another destination has to seal the version, and any other trouble still fails the run. |
+| `--temp-dir DIR` | the configuration directory | Where the pack plan and packs over 4 MiB are kept during the run. |
+| `--wait` | off | Waits for another command that is changing this backup, instead of exiting with status 75. |
+
+More: [Ignore rules](../README.md#ignore-rules),
+[Runs, interruption and locking](../README.md#runs-interruption-and-locking),
+[schedules](schedules.md).
+
+## backup show
+
+Lists the backups. With a name it shows that one, and checks the mount points
+recorded for its sources.
+
+```sh
+backup show
+backup show mybackup
+```
+
+It has only the options of every command.
+
+## backup view
+
+Browses the file tree of a version, from the catalog on this machine. `browse`
+is another name for it. It asks for no recovery words.
+
+```sh
+backup view mybackup
+backup view mybackup /home/alice/documents --depth 0
+```
+
+The second argument is an absolute path to look into, or a file id from the
+listing (`7` or `'#7'`, in quotes).
+
+| Option | Default | What it does |
+|---|---|---|
+| `--version VERSION` | the latest | The version to look at. |
+| `-d`, `--depth LEVELS` | `2` | How many levels to show. `0` shows the whole tree. |
+| `--literal` | off | Takes the path byte for byte. Without it, a path works both as it is and as a listing writes it (`\xNN`, `\\`), and one that could be either is refused. |
+
+## backup status
+
+Tells from the catalog alone how the backup stands: whether the latest version
+is sealed at every destination, and any trouble on record. It opens no destination: to check the copies themselves, use
+[`verify`](#backup-verify).
+
+```sh
+backup status mybackup --max-age 36h
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--max-age DURATION` | no limit | Not ok when the latest version completed longer ago. |
+| `--allow-behind DURATION` | none | A destination may lack the latest version while the newest one it seals is no older than this and another destination seals the latest. Other trouble still counts. For rotated disks. |
+| `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read. |
+
+More: [Where a backup stands](../README.md#where-a-backup-stands).
+
+## backup verify
+
+Checks at each destination that the recorded packs are there with the right
+size, that no chunk is missing, and that the published catalog is there.
+
+```sh
+backup verify mybackup
+backup verify mybackup --deep
+backup verify mybackup --repair
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--deep` | off | Reads the recorded copies in full and compares their bytes. It finds damage a size cannot show, and downloads all of those copies from an S3 destination. To mend such damage, give it together with `--repair`. |
+| `--repair` | off | Supplies what is missing from another destination, or from the source files. It may ask for the recovery words. |
+| `--temp-dir DIR` | the configuration directory | With `--repair`: where the pack plan and packs over 4 MiB are kept. |
+| `--wait` | off | With `--repair`: waits for another command that is changing this backup, instead of exiting with status 75. |
+| `--protection` | off | Tries what the key of each S3 destination may do at a few new names, by sending deletes and a write, which can leave a small object or delete markers. It checks no packs, and status 0 only means that the tries were answered: read the report. Do not schedule it. Not with `--deep` or `--repair`. |
+
+More: [A protected S3 bucket](../README.md#a-protected-s3-bucket).
+
+## backup restore
+
+Writes files of a version below a directory, each at its whole original path.
+It asks for the recovery words.
+
+```sh
+backup restore mybackup --into ~/restored
+backup restore mybackup /home/alice/documents --version 12 --into ~/restored
+```
+
+The second argument is the absolute path of a file or directory, or a file id.
+Without it, the whole version is restored, except sockets and devices (and named
+pipes on macOS), which are reported as left out.
+
+| Option | Default | What it does |
+|---|---|---|
+| `-C`, `--into DIR` | required | The directory to restore into. It is made when missing. |
+| `--version VERSION` | the latest | The version to restore from. |
+| `--overwrite` | off | Replaces files, links and pipes that exist, and gives directories that exist their recorded attributes. A directory is never replaced by a file. Without it nothing is replaced, but a directory that exists and is part of the restore can get its recorded attributes, or narrower permissions. |
+| `--wider-modes` | off | Goes on where others may get more access than on record: on a volume that keeps no permissions (FAT), or below a directory that already gives more. Such entries are reported. |
+| `--literal` | off | Takes the path byte for byte, as for `view`. |
+| `--temp-dir DIR` | see below | Where private scratch files are kept. Choose a directory outside the backup's sources. |
+
+Scratch files go to the configuration directory if you own it and the catalog.
+Otherwise they go to the system's temporary directory, and a `--temp-dir` has to
+be outside the configuration directory.
+
+## backup recover
+
+Brings back a backup whose catalog is lost, from one of its destinations. Then
+use [`restore`](#backup-restore) to get the files.
+
+```sh
+mkdir -m 700 ~/recovered &&
+backup -c ~/recovered recover mybackup --from s3://aws/my-bucket/backups &&
+backup -c ~/recovered restore mybackup --into ~/restored
+```
+
+The configuration directory must not hold this backup already, so the example
+uses a new one. That also makes it a safe rehearsal.
+
+It shows which catalog it found and installs it when you type `yes`. Nothing
+is written at the destination. **A backup has one writer**: before you run,
+repair or prune the recovered backup, stop everything that uses the former
+catalog. From a rehearsal, only recover and restore.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--from DESTINATION` | required | The destination to recover from: the path where it is mounted now, or its S3 target. |
+| `--reference REFERENCE` | | Recovers as an added recipient, with your own words and the `backup-ref-…` line the owner gave you. |
+| `--generation N` | the latest there | Recovers from exactly this publication, even if another destination shows a newer or a conflicting catalog. Without it, the recovery stops when it finds such a catalog, but it cannot know of every one: compare the version and date it shows. Not below `--at-least`. |
+| `--at-least GENERATION` | | Refuses a catalog older than this generation, and installs one that reaches it without asking for `yes`. It still asks for the words. `run` and `verify` print the generation. |
+
+More: [Recovering a backup](../README.md#recovering-a-backup).
+
+## backup prune
+
+Removes the versions that no rule keeps and frees the space only they used.
+Preview first with `--dry-run`.
+
+```sh
+backup prune mybackup --keep-last 3 --keep-daily 7 --dry-run
+backup prune mybackup --keep-last 3 --keep-daily 7
+```
+
+A version stays when **any** rule keeps it, and the one with the highest number
+always stays. Without a rule no version is removed: prune only finishes earlier
+work. It can leave work waiting, for a lock to end for example, and says so. One
+that fails may have removed versions or packs before that.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--keep-last N` | `0` | Keeps the N most recently completed versions. |
+| `--keep-hourly N` | `0` | Keeps the newest version of each of the last N hours that have one. |
+| `--keep-daily N` | `0` | The same for days. |
+| `--keep-weekly N` | `0` | The same for ISO weeks, which start on Monday. |
+| `--keep-monthly N` | `0` | The same for months. |
+| `--keep-yearly N` | `0` | The same for years. |
+| `--keep-within DURATION` | none | Keeps every version completed within this time. |
+| `--dry-run` | off | Estimates from the catalog what would go, and changes nothing. It opens no destination, so `--deep`, `--wait` and `--s3-admin-config` do nothing with it. |
+| `--deep` | off | Reads and checks every pack that is used as proof before a delete. |
+| `--min-dead-percent PERCENT` | `50` | A pack that also holds data still needed is replaced when more than this share of its stored chunk bytes is unused. |
+| `--max-repack BYTES` | `0` | Also repacks such packs at or below that share, until the packs read for it add up to this many bytes. Each copy counts in full. |
+| `--s3-admin-config FILE` | the destination's key | A separate s3m configuration with the key that may delete, for buckets where the everyday key may not. |
+| `--abandon-delete DESTINATION ATTEMPT` | | Cancels a parked delete at a versioned destination, by the two numbers prune printed, after you looked at it. It sends no delete. Not with `--dry-run`, `--deep`, retention or repacking options. |
+| `--json` | off | Prints the result as JSON. Not with `--dry-run`. |
+| `--wait` | off | Waits for another command that is changing this backup, instead of exiting with status 75. |
+
+Hours, days, weeks, months and years are in UTC, and those without a version
+do not count.
+
+More: [Pruning a backup](../README.md#pruning-a-backup).
+
+## backup recipient
+
+Prints the `backup-recipient-…` line that lets the owner of a backup add you.
+Run it on your own machine: it writes nothing and needs no backup.
+
+```sh
+backup recipient --new
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--new` | off | Makes 12 new words and prints them once, then the line. Without it, the command asks for words you already have. |
+
+To add someone:
+
+1. They run `backup recipient --new`, keep the words and send you the line.
+2. You run `backup edit mybackup --add-recipient LINE` with your own words,
+   and send them the `backup-ref-…` line it prints.
+3. You run `backup run mybackup`. From then on they can recover the catalog from
+   each destination where that run published it, and restore the versions that
+   destination holds in full.
+
+**A recipient is a co-owner, not a reader.** Neither line is secret; the words
+are. To recover, they also need access to a destination.
+
+More: [Recipients](../README.md#recipients).
+
+## backup export
+
+Writes a new file with the history of a backup to browse: full paths, link
+targets, sizes, permissions, times and versions, and paths that could not be
+read, but no file contents. It is sealed to a view key. Write it outside the
+backup's sources.
+
+```sh
+backup export mybackup history.sealed --key-file view.key
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--key-file PATH` | the key is printed once | Seals to the view key in this file, which is made when it does not exist. Others must have no access to it (mode `0600`). |
+| `--version VERSION` | every completed one | Exports one version only. |
+| `--plain` | off | Writes a plain SQLite file that anyone can read. Not with `--key-file`. |
+| `--temp-dir DIR` | as for [`restore`](#backup-restore) | Where private scratch files are kept. |
+
+Whoever has the view key can read all of that. Look at it with `unseal` and
+`sqlite3` before you share it.
+
+## backup unseal
+
+Turns a sealed export back into a new, readable SQLite file. It needs no backup.
+
+```sh
+backup unseal history.sealed history.sqlite --key-file view.key
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--key-file PATH` | asked for | Reads the view key from this file, which must exist and be private to you. |
+
+Use the file only after exit status 0.

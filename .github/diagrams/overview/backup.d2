@@ -1,0 +1,37 @@
+direction: down
+
+classes: {
+  step: {
+    style.border-radius: 8
+  }
+  store: {
+    shape: cylinder
+  }
+}
+
+machine: "Your machine" {
+  source: "Files and directories"
+  scan: "Scan\nRead what may have changed" {
+    class: step
+  }
+  split: "Split into chunks\nKeep each one once" {
+    class: step
+  }
+  seal: "Compress and encrypt\nnew chunks into packs" {
+    class: step
+  }
+  catalog: "Catalog\nNames, versions and\nwhere each chunk is" {
+    class: store
+  }
+  source -> scan -> split -> seal
+  split -> catalog: "record"
+}
+
+destinations: "Each usable destination: a disk or S3" {
+  label.near: bottom-center
+  packs: "Encrypted packs"
+  copy: "Encrypted copy\nof the catalog"
+}
+
+machine.seal -> destinations.packs: "store"
+machine.catalog -> destinations.copy: "publish"

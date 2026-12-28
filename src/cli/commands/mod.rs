@@ -91,6 +91,72 @@ mod tests {
         Ok(())
     }
 
+    /// `docs/commands.md` has a section for each command, whose table names
+    /// exactly the options the command takes, with their short forms.
+    #[test]
+    fn the_reference_lists_every_option() -> Result<()> {
+        let page = include_str!("../../../docs/commands.md");
+        let rows = |heading: &str| -> Result<Vec<String>> {
+            let mut lines = page.lines().skip_while(|line| *line != heading);
+            lines
+                .next()
+                .with_context(|| format!("no section {heading:?}"))?;
+            let mut options: Vec<String> = lines
+                .take_while(|line| !line.starts_with("## "))
+                .filter(|line| line.starts_with("| `-"))
+                .map(|line| {
+                    line.split('|')
+                        .nth(1)
+                        .unwrap_or_default()
+                        .split([' ', '`', ','])
+                        .filter(|word| word.starts_with('-'))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            options.sort();
+            Ok(options)
+        };
+        let options = |command: &Command| -> Vec<String> {
+            let mut options: Vec<String> =
+                command
+                    .get_arguments()
+                    .filter(|arg| !arg.is_hide_set())
+                    .filter_map(|arg| {
+                        let long = arg.get_long()?;
+                        Some(arg.get_short().map_or_else(
+                            || format!("--{long}"),
+                            |short| format!("-{short} --{long}"),
+                        ))
+                    })
+                    .collect();
+            options.sort();
+            options
+        };
+
+        let command = new(PathBuf::from("."));
+        let mut global = options(&command);
+        global.push("-h --help".to_string());
+        global.sort();
+        assert_eq!(rows("## Options of every command")?, global);
+
+        let mut sections: Vec<String> = Vec::new();
+        for sub in command.get_subcommands() {
+            let heading = format!("## backup {}", sub.get_name());
+            assert_eq!(rows(&heading)?, options(sub), "{heading}");
+            sections.push(heading);
+        }
+        sections.sort();
+        let mut documented: Vec<&str> = page
+            .lines()
+            .filter(|line| line.starts_with("## backup "))
+            .collect();
+        documented.sort_unstable();
+        assert_eq!(documented, sections);
+
+        Ok(())
+    }
+
     #[test]
     fn test_version_flags() -> Result<()> {
         for (flag, expected) in [
