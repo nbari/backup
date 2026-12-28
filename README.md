@@ -3624,8 +3624,14 @@ control lists. If you use a release from 0.5.1 up to 0.5.4:
 
 - Install 0.5.5 and run `backup run NAME` once. That run brings the catalog
   forward and keeps the old one beside it as `NAME.db.format-48`, which takes as
-  much space again. Until then `status`, `restore`, `verify`, `export` and
-  `run --dry-run` only ask for that run.
+  much space again. Until then commands that only read, such as `status`,
+  `restore`, `verify` and `export`, are refused with a message.
+- To restore before anything else, run `backup verify NAME --repair` instead. It
+  brings the catalog forward and adds no version. It may then ask for the
+  recovery phrase, or end with an error if a destination is away or something
+  cannot be repaired: once it has said that it brought the catalog forward, you
+  can restore. A `run` would record the source as it is now, with what it has
+  lost.
 - Releases before 0.5.5 cannot open the catalog afterwards, nor recover from
   what 0.5.5 has published. Upgrade each machine you may recover on as well.
 - The first run opens every file once to look at its attributes. It does not
@@ -3688,7 +3694,7 @@ Each step commits its changes and format number together. After an
 interruption in WAL mode, run the writing command again. It resumes from
 the last committed format, not from the copy. Read-only commands never
 migrate. When they find a supported older format, they tell you to run
-`backup run NAME`. Recovery brings a supported older catalog forward in
+`backup verify NAME --repair` or `backup run NAME`. Recovery brings a supported older catalog forward in
 staging before installing it.
 
 **If SQLite says the catalog needs rollback processing**, leave the

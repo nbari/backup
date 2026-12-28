@@ -3153,8 +3153,12 @@ impl std::fmt::Display for NeedsMigration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Catalog format {} needs migration. Run `backup run {}` or another command that writes to bring it forward.",
-            self.format, self.name
+            "Catalog format {} needs migration: an earlier release wrote it, and nothing is lost. \
+             Before a restore, run `backup verify {name} --repair` once: it brings the catalog \
+             forward and adds no version, even if it then reports a problem. Otherwise the next \
+             `backup run {name}` does it.",
+            self.format,
+            name = self.name
         )
     }
 }

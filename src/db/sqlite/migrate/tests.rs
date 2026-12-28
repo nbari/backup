@@ -313,6 +313,10 @@ fn migration_readers_and_writers_refuse_an_older_supported_format() -> Result<()
     let before = fs::read(&path)?;
     for open in [SqliteCatalog::open_to_read, SqliteCatalog::open] {
         let err = refusal(open(&path))?.downcast::<NeedsMigration>()?;
+        // With the source lost, a run would record it empty.
+        let told = err.to_string();
+        let (repair, run) = (told.find("--repair` once"), told.find("`backup run "));
+        assert!(repair.is_some() && repair < run, "{told}");
         assert_eq!(err.format, 43);
         assert!(err.to_string().contains("backup run t"));
         assert_eq!(fs::read(&path)?, before);

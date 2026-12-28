@@ -222,7 +222,7 @@ fn migrate_from(source: Connection, path: &Path, formats: Formats, from: i64) ->
     drop(source);
     let release = formats.release_for(from)?.map_or_else(
         || "No release opens this intermediate format directly".to_owned(),
-        |release| format!("The copy can be read by backup {release}"),
+        |release| format!("The copy can be read by backup {release} or later"),
     );
     let saved = format!(
         "Copy of format {from} kept at {}. {release}",
