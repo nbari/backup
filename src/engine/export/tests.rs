@@ -315,7 +315,12 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
         Ok(())
     };
     for (sql, required) in [
-        ("SELECT value FROM Config", true),
+        // The release a format needs is no secret, and can be the one that
+        // makes the export, which says so.
+        (
+            "SELECT value FROM Config WHERE name NOT LIKE 'minimum_release:%'",
+            true,
+        ),
         ("SELECT public_key FROM Recipients", true),
         ("SELECT wrapped FROM KeyWraps", true),
         ("SELECT ephemeral_public_key FROM KeyWraps", true),
@@ -389,6 +394,7 @@ async fn no_secret_and_no_pruned_path_is_exported() -> Result<()> {
     }
     assert!(!contains(&plain_bytes, b"DESTMARKER"));
     assert!(!contains(&plain_bytes, b"PRUNEDMARK"));
+    assert!(!contains(&plain_bytes, b"minimum_release"));
     assert!(contains(&plain_bytes, b"keep.txt"));
 
     let conn = export_db(&backup.at("plain.db"))?;
