@@ -55,9 +55,9 @@ pub(crate) const PAGE: usize = 64;
 /// What a removal is told as, whenever it is made: removing is not
 /// revocation.
 pub const NOT_REVOCATION: &str = "Newly sealed chunks and new catalogs are not sealed to that \
-     phrase. Reused pack keys and inherited catalog pieces can still be readable. Removing is \
-     not revocation: the recipient keeps what they could read before and the keys that \
-     authenticate catalogs. Use a new phrase for a separate backup with different keys.";
+     entry. Reused pack keys and inherited catalog pieces can still be readable. Removing is \
+     not revocation: a recipient keeps the keys they obtained and can still open what was \
+     sealed to them. Use a new phrase for a separate backup with different keys.";
 
 /// The keys a phrase unlocks a backup with, and the recipient it is of.
 pub struct Unlocked {

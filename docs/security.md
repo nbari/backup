@@ -4,8 +4,14 @@ What each key can do, and what a stolen one gives away.
 See the [overview](../README.md) and the [command reference](commands.md).
 
 Backups are designed around an untrusted remote store: the backup host holds
-the public key and the cached naming and catalog keys, never the
-content-decryption (private) key.
+the public key and the cached naming and catalog keys. It never stores the
+content-decryption (private) key, and with a usable key cache a run does not
+need it. A command that makes or takes a recovery phrase has the private key
+in memory while it works. `new` and `recipient --new` make a phrase and print
+it; `recipient`, `restore`, `recover` and `edit --add-recipient` ask for one.
+A command that needs the key cache asks when the cache is missing, and
+`prune` can also ask when it has to open the manifest of a locked head. A
+host that somebody else controls at that moment can read the phrase.
 
 - **Recovery root:** a 12-word BIP-39 mnemonic. Three independent keys are
   derived from it with HKDF-SHA256, each under a label of its own: the X25519
@@ -22,7 +28,7 @@ content-decryption (private) key.
   recipient's public key, kept in the catalog and carried in every head.
   So every recipient can restore, recover, run, repair, prune and change
   the recipients: each one is a co-owner, and nothing of it is read-only.
-  A backup host still never holds a private key, the founding one or any
+  A backup host still stores no private key, the founding one or any
   other; adding a recipient needs the phrase of an active one, because
   only a private key opens the pack keys that are wrapped again.
 - **Backup reference:** `backup-ref-...`, the backup's founding public key
@@ -165,10 +171,25 @@ content-decryption (private) key.
   address; sealed (the default), it is readable by whoever holds its view key,
   plain by whoever has the file.
 - **Limitation:** because `<name>.wkey` is a persistent plaintext cache, a local
-  root user can read the naming key and de-anonymize the identifiers, and could
-  tag a publication head for the backup: one such head at a destination it can
-  write makes runs refuse that destination, and one at every destination stops
-  the runs of the backup. Content still needs the mnemonic to decrypt. Keyring/TPM-backed key storage is future work.
+  root user can read the naming key and de-anonymize the identifiers. With the
+  catalog key and write access to a destination, whoever has the cache can
+  also publish a false catalog there that passes every check of its
+  authenticity. `run` and `verify --repair` refuse to write to a destination
+  whose newest head is one they do not know of or a replacement of the one on
+  record. `verify` reports it when it has a usable key cache to check the head
+  with. A run that is not a dry run stops before it scans when no destination
+  is left to write to and one of them holds such a newer head.
+  A recovery on a new machine knows less. The version and the date that it
+  shows come from the catalog it was offered, and so does the list of the
+  other destinations it checks. If one of those holds a newer publication, or
+  another one of the same generation, the recovery is refused; a false catalog
+  can leave them out. If you suspect one, recover from a copy you trust, or
+  give `--generation` a publication that you checked in another way and that is
+  still whole: naming a generation skips the refusal for other publications at
+  the other destinations.
+  Recipients who received the backup's catalog key keep it when they are
+  removed.
+  Content still needs the mnemonic to decrypt. Keyring/TPM-backed key storage is future work.
 
 Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3 (keyed), and
 BIP-39. Keys, and the buffers that hold an opened frame or chunk, are wiped

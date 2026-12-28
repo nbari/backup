@@ -194,7 +194,7 @@ backup edit docs --rm-recipient backup-recipient-d1e0188067b7ed55bee3692582194eb
 
 ```text
 Removed: backup-recipient-d1e0188067b7ed55bee3692582194ebf68814e1736f9e1873af08ba89cad484b1ce58186. It is no longer given new keys.
-Newly sealed chunks and new catalogs are not sealed to that phrase. Reused pack keys and inherited catalog pieces can still be readable. Removing is not revocation: the recipient keeps what they could read before and the keys that authenticate catalogs. Use a new phrase for a separate backup with different keys.
+Newly sealed chunks and new catalogs are not sealed to that entry. Reused pack keys and inherited catalog pieces can still be readable. Removing is not revocation: a recipient keeps the keys they obtained and can still open what was sealed to them. Use a new phrase for a separate backup with different keys.
 ```
 
 No phrase is needed. The recipient is set as being removed, and from then

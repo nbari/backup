@@ -105,7 +105,8 @@ pub fn parse_new_recipient(text: &str) -> Result<PublicKey> {
         bail!(
             "This recipient string was not made by `backup recipient`: its key is written in a \
              way the recipient's phrase could not open. Ask them for the string that \
-             `backup recipient` prints"
+             `backup recipient` prints. If this one is listed as being added, take it out \
+             with `--rm-recipient`"
         );
     }
     Ok(public_key)
