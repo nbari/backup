@@ -3,9 +3,8 @@
 use super::{
     Carried, ContentId, Failures, HashMap, NamingKey, PathBuf, PreparedTargets, Publisher,
     Recorder, Result, RunProgress, ScanFiles, ScanWork, ScannedEntry, Special, SqliteCatalog, Stop,
-    Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, acquire_worker_id,
-    active_target_ids, escaped_path, fail, log_skipped_entry, new_worker_pool, note_incomplete,
-    settle,
+    Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, active_target_ids, escaped_path,
+    fail, log_skipped_entry, note_incomplete, settle,
 };
 use crate::{
     db::sqlite::Recorded,
@@ -125,7 +124,7 @@ impl PackRun {
     }
 
     async fn supply_scan(self: &Arc<Self>, ctx: &UploadCtx<'_>) -> Result<Vec<PathBuf>> {
-        let show_progress = ctx.progress.is_some();
+        let show_progress = ctx.progress.is_some() || ctx.meter.is_some();
         if ctx.all_cached {
             let active = self.active();
             let unheld = self
@@ -137,6 +136,9 @@ impl PackRun {
             if unheld.is_empty() {
                 if let Some(progress) = ctx.progress {
                     progress(RunProgress::StorePhaseStarted(0));
+                }
+                if let Some(meter) = ctx.meter {
+                    meter.start(super::Phase::Contents, Some(0), None);
                 }
                 return Ok(Vec::new());
             }
@@ -266,8 +268,14 @@ impl PackRun {
         if let Some(progress) = ctx.progress {
             progress(RunProgress::StorePhaseStarted(groups));
         }
+        if let Some(meter) = ctx.meter {
+            meter.start(super::Phase::Contents, Some(groups as u64), None);
+        }
         if plans.is_empty() {
             self.flush_backfills().await?;
+            if let Some(meter) = ctx.meter {
+                meter.advance(examined as u64, 0);
+            }
             if let Some(progress) = ctx.progress {
                 progress(RunProgress::ContentGroupsExamined(examined));
             }
@@ -276,6 +284,9 @@ impl PackRun {
         self.backfill_scanned(files, plans, next).await?;
         next = None;
         let (plans, examined) = plan_scanned(files, &mut next, self).await?;
+        if let Some(meter) = ctx.meter {
+            meter.advance(examined as u64, 0);
+        }
         if let Some(progress) = ctx.progress {
             progress(RunProgress::ContentGroupsExamined(examined));
         }
@@ -297,6 +308,9 @@ impl PackRun {
                 );
                 let examined;
                 (page, examined) = plan_scanned(files, &mut next, self).await?;
+                if let Some(meter) = ctx.meter {
+                    meter.advance(examined as u64, 0);
+                }
                 if let Some(progress) = ctx.progress {
                     progress(RunProgress::ContentGroupsExamined(examined));
                 }
@@ -334,7 +348,6 @@ impl PackRun {
         writers: &PackWriters,
         workers: usize,
     ) -> Result<Vec<PathBuf>> {
-        let available = new_worker_pool(workers);
         let mut plans = plans.into_iter();
         let mut skipped = Vec::new();
         loop {
@@ -345,32 +358,18 @@ impl PackRun {
                 let sender = writers.sealers.send.clone();
                 let stop = ctx.stop.clone();
                 let progress = ctx.progress.cloned();
-                let available = available.clone();
+                let meter = ctx.meter.cloned();
                 let skipped_log = ctx.skipped_files_log.to_path_buf();
                 tasks.push(tokio::spawn(async move {
                     anyhow::ensure!(
                         !stop.load(Ordering::Relaxed),
                         "The run stopped before storing the content"
                     );
-                    let worker = acquire_worker_id(&available)?;
-                    let progress_path = if progress.is_some() {
-                        plan.files
-                            .sources(plan.hash, None)?
-                            .into_iter()
-                            .next()
-                            .map(|(path, _)| path)
-                    } else {
-                        None
-                    };
-                    if let (Some(progress), Some(path)) = (&progress, &progress_path) {
-                        progress(RunProgress::ProcessingFile {
-                            worker_id: worker.id(),
-                            path: path.clone(),
-                        });
-                    }
                     let result = run.supply_packed(plan, &pool, &sender, &skipped_log).await;
+                    if let Some(meter) = meter {
+                        meter.advance(1, 0);
+                    }
                     if let Some(progress) = progress {
-                        progress(RunProgress::WorkerFinished(worker.id()));
                         progress(RunProgress::FileFinished);
                     }
                     result
@@ -737,7 +736,7 @@ impl ScanPacking {
 
     pub(super) fn chunk_opened(
         &self,
-        file: &std::fs::File,
+        file: impl std::io::Read,
         stop: &AtomicBool,
     ) -> Result<std::io::Result<(ContentId, Manifest)>> {
         let mut worker = self.pool.checkout().context("No pack worker available")?;

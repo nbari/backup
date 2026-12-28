@@ -32,6 +32,67 @@ pub(super) async fn publish_snapshot(
 }
 
 #[tokio::test]
+async fn issue_70_recover_counts_only_the_current_attempts_staged_pieces() -> Result<()> {
+    use crate::engine::{
+        catalog_pages::recovery::{PiecePause, READER_PIECE_PAUSE},
+        progress::Count,
+    };
+    use std::sync::Arc;
+
+    let fx = fixture_of(1).await?;
+    let snapshot = fx.tmp.path().join("progress-image");
+    pages::snapshot(&fx.cfg, &snapshot)?;
+    publish_snapshot(&fx, &snapshot, 2, 1).await?;
+    let bytes = fs::metadata(&snapshot)?.len();
+    let cfg = fx.other_host("progress-recovery")?;
+    let from = fx.dest(0)?.to_string_lossy();
+    let progress = Arc::new(Progress::default());
+    let recovery = Recovery::begin(&cfg, "t")?.with_progress(Some(progress.clone()));
+    let pause = Arc::new(PiecePause {
+        started: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let mut staged = Box::pin(READER_PIECE_PAUSE.scope(
+        pause.clone(),
+        recovery.recover(
+            &from,
+            Selection::default(),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
+            CONFIRMED,
+        ),
+    ));
+    tokio::select! {
+        biased;
+        () = pause.started.notified() => {},
+        _ = &mut staged => anyhow::bail!("the first assembly was not paused"),
+    }
+    // An authentic advance after assembly started, without changing the
+    // image dimensions. Both attempts have one piece in this fixture.
+    publish_snapshot(&fx, &snapshot, 3, 1).await?;
+    pause.resume.notify_one();
+    tokio::select! {
+        biased;
+        () = pause.started.notified() => {},
+        _ = &mut staged => anyhow::bail!("no second assembly after head advanced"),
+    }
+    let retried = progress.snapshot().context("missing progress at retry")?;
+    assert_eq!(retried.done, Count::default());
+    assert_eq!((retried.items, retried.bytes), (Some(1), Some(bytes)));
+    pause.resume.notify_one();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(10), staged).await??;
+    assert_eq!(report.generation, 3);
+    assert!(progress.snapshot().is_none());
+    assert_eq!(
+        progress
+            .counting_snapshot()
+            .context("missing final progress")?
+            .done,
+        Count { items: 1, bytes }
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn every_version_restores_from_a_single_paged_publication() -> Result<()> {
     let fx = fixture().await?;
     let snapshots = ["first", "unchanged", "second", "third"].map(|name| fx.tmp.path().join(name));

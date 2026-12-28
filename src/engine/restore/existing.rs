@@ -278,7 +278,7 @@ impl Found<'_> {
             };
             match looked {
                 Ok(Look::File { existing, linked }) => {
-                    keep(entry, &existing, linked, &mut placed, outcome);
+                    keep(context, entry, &existing, linked, &mut placed, outcome);
                 }
                 Ok(Look::Missing) => missing.push(entry),
                 Ok(Look::Other) => outcome.existing.push(entry.path.clone()),
@@ -302,7 +302,7 @@ impl Found<'_> {
         placed: &mut Vec<Placed>,
         outcome: &mut ContentOutcome,
     ) {
-        if linked_to_one_of(context, &entry.path, &entry.attributes, placed, outcome).await {
+        if linked_to_one_of(context, entry, placed, outcome).await {
             return;
         }
         let staged = match stage(context, &entry.path).await {
@@ -331,6 +331,9 @@ impl Found<'_> {
             outcome.failed.push((entry.path.clone(), reason));
             return;
         }
+        if let Some(progress) = context.progress {
+            progress.advance(0, len);
+        }
         let at = (&entry.path, &entry.attributes, entry.link_group);
         publish(context, staged, len, at, placed, outcome).await;
     }
@@ -341,6 +344,7 @@ impl Found<'_> {
 /// are missing are given (`placed`); another that is a file of its own is in
 /// place as content, and told apart.
 fn keep(
+    context: &Context<'_>,
     entry: &RestoreEntry,
     existing: &Arc<Existing>,
     linked: bool,
@@ -348,7 +352,7 @@ fn keep(
     outcome: &mut ContentOutcome,
 ) {
     let given = existing.given(&entry.attributes);
-    outcome.restored += 1;
+    outcome.placed(context.progress, entry.size);
     outcome.already += 1;
     outcome.linked += usize::from(linked);
     outcome.tally(&entry.path, given, &entry.attributes);

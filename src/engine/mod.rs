@@ -7,6 +7,7 @@ pub mod lock;
 pub(crate) mod ownership;
 // The run starts building packs in a later step.
 pub(crate) mod pack;
+pub(crate) mod progress;
 pub mod prune;
 pub(crate) mod publish;
 pub mod published;

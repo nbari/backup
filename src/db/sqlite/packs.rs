@@ -159,6 +159,8 @@ pub(crate) struct PackToCheck {
     pub recorded_gen: Option<i64>,
 }
 
+type PackWork = (u64, u64);
+
 /// An encoding's location in one pack, with the copies on record for it.
 #[cfg(test)]
 pub(crate) struct EncodingSource {
@@ -173,6 +175,19 @@ pub(crate) struct EncodingSource {
 }
 
 impl SqliteCatalog {
+    fn counted_pack_work(conn: &Connection, dest: i64, last: i64) -> Result<PackWork> {
+        let (items, bytes) = conn.query_row(
+            "SELECT count(*), coalesce(sum(p.len), 0)
+             FROM PackCopies AS pc INDEXED BY idx_packcopies_destination
+             CROSS JOIN Packs AS p USING (pack_id)
+             WHERE pc.dest_id = ?1 AND pc.pack_id <= ?2
+               AND pc.state IN ('uploaded', 'verified')",
+            params![dest, last],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        Ok((u64::try_from(items)?, u64::try_from(bytes)?))
+    }
+
     pub(crate) fn last_counted_pack(&self, dest: i64) -> Result<i64> {
         let conn = self.pool.get()?;
         Ok(conn
@@ -189,7 +204,22 @@ impl SqliteCatalog {
         first: i64,
         limit: usize,
     ) -> Result<Vec<PackToCheck>> {
+        self.packs_page_with_total(dest_id, first, limit, None)
+            .map(|(page, _)| page)
+    }
+
+    pub(crate) fn packs_page_with_total(
+        &self,
+        dest_id: i64,
+        first: i64,
+        limit: usize,
+        total_through: Option<i64>,
+    ) -> Result<(Vec<PackToCheck>, Option<PackWork>)> {
         let conn = self.pool.get()?;
+        // For the display only: a copy recorded between the two reads is worth
+        // no transaction here.
+        let total =
+            total_through.and_then(|last| Self::counted_pack_work(&conn, dest_id, last).ok());
         let mut stmt = conn.prepare_cached(
             "SELECT pc.pack_id, p.hash, p.len, pc.recorded_gen
              FROM PackCopies AS pc CROSS JOIN Packs AS p USING (pack_id)
@@ -207,7 +237,7 @@ impl SqliteCatalog {
                 recorded_gen: Some(row.get(3)?),
             });
         }
-        Ok(page)
+        Ok((page, total))
     }
 
     pub(crate) fn copy_still_counted(&self, pack: &PackToCheck, dest: i64) -> Result<bool> {

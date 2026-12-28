@@ -7,6 +7,7 @@ use crate::{
     db::sqlite::{PackToCheck, SqliteCatalog},
     engine::{
         pack::repack,
+        progress::{Phase, Progress},
         run::{RepairTarget, cleanup_skipped_log, keep_log_private, repair_packs},
         scratch::PackPlan,
         seal::Sealing,
@@ -19,17 +20,35 @@ use crate::{
 };
 use anyhow::Result;
 use futures::{StreamExt, stream};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc, time::Instant};
+
+/// `work` shown as repair, its time left out of the rate of the checks.
+async fn as_repair<T>(progress: Option<&Progress>, work: impl Future<Output = T>) -> T {
+    let Some(progress) = progress else {
+        return work.await;
+    };
+    progress.show(Phase::Repair);
+    let since = Instant::now();
+    let done = work.await;
+    progress.resume_after(since.elapsed());
+    done
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Checks<'a> {
+    pub depth: Depth,
+    pub progress: Option<&'a Progress>,
+}
 
 pub(super) async fn check(
     catalog: &SqliteCatalog,
-    depth: Depth,
+    checks: Checks<'_>,
     stores: &[Dest],
     report: &mut VerifyReport,
 ) -> Result<()> {
     let mut outcomes = Vec::with_capacity(stores.len());
     for dest in stores {
-        outcomes.push(check_destination(catalog, depth, dest, None, false).await?);
+        outcomes.push(check_destination(catalog, checks, dest, None, false).await?);
     }
 
     // An edit can delete a destination and its copies while the check runs.
@@ -57,7 +76,7 @@ pub(super) async fn check(
 
 pub(super) async fn repair(
     repair: Repair<'_>,
-    depth: Depth,
+    checks: Checks<'_>,
     stores: &[Dest],
     identified: &[Dest],
     report: &mut VerifyReport,
@@ -81,8 +100,14 @@ pub(super) async fn repair(
         .chain(identified.iter().map(|dest| (dest, false)))
     {
         let writable = admitted && !unresolved.contains(&dest.id);
-        let outcome =
-            check_destination(repair.catalog, depth, dest, Some((repair, &work)), writable).await?;
+        let outcome = check_destination(
+            repair.catalog,
+            checks,
+            dest,
+            Some((repair, &work)),
+            writable,
+        )
+        .await?;
         report.repaired_by_copy += outcome.salvaged;
         report.troubles.merge(outcome.conflicts);
         copies.checked += outcome.copies.checked;
@@ -106,19 +131,30 @@ pub(super) async fn repair(
             });
         }
     }
-    let supplied = repair_packs(
-        repair.catalog,
-        repair.recorder,
-        Sealing {
-            naming_key: repair.naming_key.clone(),
-            scratch: repair.scratch.clone(),
-        },
-        targets,
-        work.clone(),
-        skipped_log,
-    )
-    .await?;
-    cleanup_skipped_log(skipped_log).await?;
+    if let Some(progress) = checks.progress {
+        progress.show(Phase::Repair);
+    }
+    let supplied = async {
+        let supplied = repair_packs(
+            repair.catalog,
+            repair.recorder,
+            Sealing {
+                naming_key: repair.naming_key.clone(),
+                scratch: repair.scratch.clone(),
+            },
+            targets,
+            work.clone(),
+            skipped_log,
+        )
+        .await?;
+        cleanup_skipped_log(skipped_log).await?;
+        anyhow::Ok(supplied)
+    }
+    .await;
+    if let Some(progress) = checks.progress {
+        progress.show(Phase::Idle);
+    }
+    let supplied = supplied?;
     copies.missing += supplied.lost_copies;
     report.pack_copies = copies;
     report.damaged += supplied.damaged_copies;
@@ -158,7 +194,7 @@ struct Outcome {
 
 async fn check_destination(
     catalog: &SqliteCatalog,
-    depth: Depth,
+    checks: Checks<'_>,
     dest: &Dest,
     repair: Option<(Repair<'_>, &Arc<PackPlan>)>,
     writable: bool,
@@ -168,8 +204,12 @@ async fn check_destination(
     // it can be reported as lacking all its owed chunks.
     match dest.store.head(&ObjectKey::Marker).await {
         Ok(Some(_)) => {
-            outcome.readable =
-                check_copies(catalog, depth, dest, &mut outcome, repair, writable).await?;
+            let readable =
+                check_copies(catalog, checks, dest, &mut outcome, repair, writable).await;
+            if let Some(progress) = checks.progress {
+                progress.show(Phase::Idle);
+            }
+            outcome.readable = readable?;
             if outcome.readable && repair.is_none() {
                 outcome.missing_chunks = missing_chunks(catalog, dest.id)?;
             }
@@ -187,7 +227,7 @@ async fn check_destination(
 
 async fn check_copies(
     catalog: &SqliteCatalog,
-    depth: Depth,
+    checks: Checks<'_>,
     dest: &Dest,
     outcome: &mut Outcome,
     repair: Option<(Repair<'_>, &Arc<PackPlan>)>,
@@ -200,8 +240,17 @@ async fn check_copies(
     } else {
         i64::MAX
     };
+    let mut start = checks.progress;
     loop {
-        let page = catalog.packs_page(dest.id, first, CONTENTS_PAGE)?;
+        let page = if let Some(progress) = start.take() {
+            let (page, total) =
+                catalog.packs_page_with_total(dest.id, first, CONTENTS_PAGE, Some(last))?;
+            let (items, bytes) = total.unzip();
+            progress.start(Phase::Verify(dest.id), items, bytes);
+            page
+        } else {
+            catalog.packs_page(dest.id, first, CONTENTS_PAGE)?
+        };
         let page: Vec<_> = page
             .into_iter()
             .take_while(|pack| pack.id <= last)
@@ -211,7 +260,11 @@ async fn check_copies(
         // could not confirm absence or damage.
         let mut checked = stream::iter(page)
             .map(|pack| async move {
-                let found = look(&dest.store, &pack, depth).await;
+                let found = look(&dest.store, &pack, checks.depth).await;
+                if let Some(progress) = checks.progress {
+                    // The amount of copy work retired, not the bytes successfully read.
+                    progress.advance(1, pack.len);
+                }
                 (pack, found)
             })
             .buffer_unordered(scan_worker_count());
@@ -224,15 +277,15 @@ async fn check_copies(
             if matches!(found, BlobCopy::Damaged)
                 && let Some((repair, work)) = repair
             {
-                found = Box::pin(repair_damaged(
+                let repaired = Box::pin(repair_damaged(
                     repair,
                     work,
                     dest,
                     &pack,
                     outcome,
                     &mut writable,
-                ))
-                .await?;
+                ));
+                found = as_repair(checks.progress, repaired).await?;
             }
             match found {
                 BlobCopy::Unread(err) => {
@@ -254,7 +307,7 @@ async fn check_copies(
                 copy => {
                     let damaged = matches!(copy, BlobCopy::Damaged);
                     if !damaged && let Some((repair, _)) = repair {
-                        lose(repair, hash, dest.id).await?;
+                        as_repair(checks.progress, lose(repair, hash, dest.id)).await?;
                     }
                     outcome.copies.checked += 1;
                     outcome.copies.missing += 1;

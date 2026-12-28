@@ -2060,7 +2060,7 @@ async fn stop_and_go_on(interruption: Interruption) -> Result<Resumed> {
 /// put is given up and its chunks go in fresh packs, each put once.
 #[tokio::test]
 async fn a_run_stopped_at_s3_sends_no_recorded_pack_again() -> Result<()> {
-    let resumed = stop_and_go_on(Interruption::BeforeSecondPut).await?;
+    let resumed = Box::pin(stop_and_go_on(Interruption::BeforeSecondPut)).await?;
     assert_eq!(resumed.landed, resumed.recorded);
     assert_eq!(resumed.sent_to_recorded(), Vec::<&String>::new());
     Ok(())
@@ -2076,7 +2076,7 @@ async fn a_run_stopped_at_s3_sends_no_recorded_pack_again() -> Result<()> {
 /// read of the unrecorded pack, whole, is what confirms it.
 #[tokio::test]
 async fn a_run_stopped_at_s3_between_put_and_record_sends_no_landed_pack_again() -> Result<()> {
-    let resumed = stop_and_go_on(Interruption::BeforeSecondRecord).await?;
+    let resumed = Box::pin(stop_and_go_on(Interruption::BeforeSecondRecord)).await?;
     assert_eq!(resumed.sent_to_recorded(), Vec::<&String>::new());
     assert_eq!(
         resumed.writes_to_landed(),

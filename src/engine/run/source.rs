@@ -4,6 +4,7 @@ use super::{
     LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader, Stop, Unchecked, Volumes,
     log_key_cache, log_skipped_entry, packs::ScanPacking,
 };
+use crate::engine::progress::{Progress, ScanRead};
 use crate::utils::{
     format::escaped_path,
     hash::{ReadObservation, hash_read, open_plain_at},
@@ -13,7 +14,7 @@ use anyhow::{Context, Result};
 use rustix::fs::{AtFlags, FileType, statat};
 use std::{
     collections::HashSet,
-    io,
+    io::{self, Read},
     os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, PoisonError},
@@ -25,6 +26,7 @@ pub(super) struct SourceScan {
     key_caches: HashSet<(u64, u64)>,
     naming_key: NamingKey,
     packing: Option<Arc<ScanPacking>>,
+    meter: Option<Arc<Progress>>,
     stop: Stop,
     _lock: LockShare,
     linked_reads: InFlightLinks,
@@ -77,6 +79,23 @@ enum ReadFile {
     Unread(io::Error),
 }
 
+struct SourceReader<'a, R> {
+    input: R,
+    credit: Option<ScanRead<'a>>,
+}
+
+impl<R: Read> Read for SourceReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buffer)?;
+        if n != 0
+            && let Some(credit) = &self.credit
+        {
+            credit.read(n as u64);
+        }
+        Ok(n)
+    }
+}
+
 impl SourceScan {
     pub(super) fn new(ctx: &ScanCtx<'_>, volumes: Arc<Volumes>) -> Self {
         Self {
@@ -85,6 +104,7 @@ impl SourceScan {
             key_caches: ctx.key_caches.files.clone(),
             naming_key: ctx.naming_key.clone(),
             packing: ctx.packing.clone(),
+            meter: ctx.meter.cloned(),
             stop: ctx.stop.clone(),
             _lock: ctx.lock.clone(),
             linked_reads: InFlightLinks::default(),
@@ -143,6 +163,12 @@ impl SourceScan {
                 .await?;
                 Ok(None)
             }
+        }
+    }
+
+    pub(super) fn file_finished(&self) {
+        if let Some(meter) = &self.meter {
+            meter.advance(1, 0);
         }
     }
 
@@ -249,15 +275,27 @@ impl SourceScan {
             return Ok(ReadFile::KeyCache);
         }
 
-        let (hash, size, manifest) = if let Some(packing) = packing {
-            #[cfg(test)]
+        #[cfg(test)]
+        if let Some(packing) = packing {
             packing.opened(&path)?;
-            match packing.chunk_opened(&file, &self.stop)? {
+        }
+        let reader = SourceReader {
+            input: &file,
+            credit: self.meter.as_ref().map(|meter| {
+                meter.scan_read(
+                    &path,
+                    observation.observed.signature.size,
+                    std::time::Instant::now(),
+                )
+            }),
+        };
+        let (hash, size, manifest) = if let Some(packing) = packing {
+            match packing.chunk_opened(reader, &self.stop)? {
                 Ok((hash, manifest)) => (hash, manifest.size(), Some(manifest)),
                 Err(err) => return Ok(ReadFile::Unread(err)),
             }
         } else {
-            match hash_read(&file, &self.naming_key) {
+            match hash_read(reader, &self.naming_key) {
                 Ok((hash, size)) => (hash, size, None),
                 Err(err) => return Ok(ReadFile::Unread(err)),
             }
@@ -315,7 +353,57 @@ fn observe_at(path: &Path, directory: &OwnedFd) -> io::Result<Observed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::progress::{Phase, Progress};
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn issue_70b_failed_and_shrunk_reads_release_only_their_remaining_shares() -> Result<()> {
+        let progress = Progress::with_scan_workers(2);
+        progress.start(Phase::Scan, None, None);
+        let snapshot = || progress.snapshot().context("missing scan");
+        let other = progress.scan_read(Path::new("other"), 5, std::time::Instant::now());
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let path = tmp.path().join("short");
+        let mut remaining = Vec::new();
+        for fail in [true, false] {
+            std::fs::write(&path, b"abc_______")?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            let size = file.metadata()?.len();
+            let credit = Some(progress.scan_read(&path, size, std::time::Instant::now()));
+            file.set_len(3)?;
+            let mut reader = SourceReader {
+                input: file.chain(FailAtEof(fail)),
+                credit,
+            };
+            let mut buffer = [0; 4];
+            assert_eq!(reader.read(&mut buffer)?, 3);
+            remaining.push(snapshot()?.active_bytes);
+            assert_eq!(reader.read(&mut buffer).is_err(), fail);
+            drop(reader);
+            remaining.push(snapshot()?.active_bytes);
+        }
+        assert_eq!(remaining, [12, 5, 12, 5]);
+        other.read(8);
+        drop(other);
+        assert_eq!(snapshot()?.active_bytes, 0);
+        assert_eq!(snapshot()?.done.bytes, 14);
+        Ok(())
+    }
+
+    struct FailAtEof(bool);
+
+    impl Read for FailAtEof {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if self.0 {
+                Err(io::Error::other("read failed"))
+            } else {
+                Ok(0)
+            }
+        }
+    }
 
     #[test]
     fn a_link_read_leaves_other_inodes_free() -> Result<()> {

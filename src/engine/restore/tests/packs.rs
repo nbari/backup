@@ -138,6 +138,90 @@ async fn a_tampered_pack_fails_only_files_that_need_the_damaged_chunk() -> Resul
 }
 
 #[tokio::test]
+async fn issue_70_restore_counts_staging_before_retry_even_if_file_fails() -> Result<()> {
+    use crate::engine::{
+        progress::Count,
+        restore::packs::{Event, WATCH},
+    };
+
+    let fx = backup(2)?;
+    let byte = uncut_bytes(&fx.naming_key)
+        .next()
+        .context("missing fixture byte")?;
+    let mut large = vec![byte; MAX_CHUNK_LEN];
+    large.extend(b"tail of the selected file");
+    fx.put("file", &large)?;
+    fx.run().await?;
+    let head = encoding(&fx, &large, 0)?;
+    let tail = encoding(&fx, &large, 1)?;
+    assert_eq!(
+        head.pack, tail.pack,
+        "retry must revisit a partly read pack"
+    );
+    damage_encoding(&pack_path(&fx, 0, &tail)?, &tail)?;
+    let size = large.len() as u64;
+
+    for succeeds in [true, false] {
+        if !succeeds {
+            damage_encoding(&pack_path(&fx, 1, &tail)?, &tail)?;
+        }
+        let progress = Arc::new(Progress::default());
+        let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = samples.clone();
+        let counts = progress.clone();
+        let watch = Arc::new(move |event, hash| {
+            if event == Event::Decoded
+                && hash == head.pack
+                && let Some(snapshot) = counts.snapshot()
+            {
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(snapshot.done);
+            }
+        });
+        let selected = select(&fx.cfg, "t", None, None)?.context("missing version")?;
+        let options = RestoreOptions {
+            into: fx.out(if succeeds { "retry-good" } else { "retry-bad" }),
+            temp_dir: None,
+            overwrite: false,
+            wider_modes: false,
+        };
+        let report = WATCH
+            .scope(
+                watch,
+                restore_reporting(selected, &fx.mnemonic, &options, Some(&progress)),
+            )
+            .await?;
+        let samples = samples.lock().unwrap_or_else(PoisonError::into_inner);
+        let staged = Count {
+            items: 0,
+            bytes: MAX_CHUNK_LEN as u64,
+        };
+        let last = Count {
+            items: 0,
+            bytes: if succeeds { size } else { staged.bytes },
+        };
+        assert_eq!(samples.as_slice(), &[staged, last]);
+        assert_eq!(report.is_complete(), succeeds, "{report:?}");
+        let after = progress
+            .counting_snapshot()
+            .context("missing final restore progress")?;
+        assert_eq!(
+            (after.items, after.bytes, after.done),
+            (
+                Some(1),
+                Some(size),
+                Count {
+                    bytes: last.bytes,
+                    items: u64::from(succeeds)
+                }
+            )
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn packs_are_read_from_the_second_destination_with_or_without_a_record() -> Result<()> {
     let fx = backup(2)?;
     let content = b"stored at both destinations";
@@ -1294,6 +1378,7 @@ pub(in crate::engine::restore) fn read_context<'a>(
         root: out,
         kept_out: &[],
         owner: false,
+        progress: None,
     })
 }
 
@@ -1409,6 +1494,7 @@ async fn lost_parked_seed_replay(retiring: bool, off_record: bool) -> Result<()>
         packs::{Event, WATCH},
         planned::STAGED_FILE_BUDGET,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     let fx = backup(1)?;
     let head = b"a shared first chunk";
@@ -1447,19 +1533,44 @@ async fn lost_parked_seed_replay(retiring: bool, off_record: bool) -> Result<()>
     let away = fx.out("a-lost-moved-away");
     let did_remove = Arc::new(std::sync::OnceLock::new());
     let done = did_remove.clone();
-    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reads = Arc::new(AtomicUsize::new(0));
     let seen = reads.clone();
+    let progress = Arc::new(Progress::default());
+    let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let counts = progress.clone();
+    let observed = samples.clone();
     let hook = Arc::new(move |event, hash| {
         if event == Event::Decoding {
-            seen.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(hash);
+            if hash == first.hash {
+                seen.fetch_add(1, Relaxed);
+            }
             if hash == second.hash {
                 done.get_or_init(|| fs::rename(&removed, &away));
             }
         }
+        if event == Event::Decoded
+            && hash == first.hash
+            && let Some(sample) = counts.snapshot()
+        {
+            observed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(sample.done);
+        }
     });
-    let report = WATCH.scope(hook, fx.restore_all(&out)).await?;
+    let selection = select(&fx.cfg, "t", None, None)?.context("missing version")?;
+    let options = RestoreOptions {
+        into: out.clone(),
+        temp_dir: None,
+        overwrite: false,
+        wider_modes: false,
+    };
+    let report = WATCH
+        .scope(
+            hook,
+            restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)),
+        )
+        .await?;
     assert!(matches!(did_remove.get(), Some(Ok(()))));
     assert_eq!(report.restored, tails.len(), "{report:?}");
     let file_failures: Vec<_> = report
@@ -1472,14 +1583,57 @@ async fn lost_parked_seed_replay(retiring: bool, off_record: bool) -> Result<()>
     };
     assert_eq!(failure.0, fx.src.join("a-lost/file"));
     assert_eq!(fs::read(fx.restored(&out, "z-twin/file"))?, expected);
+    assert_eq!(reads.load(Relaxed), 2);
+    check_lost_seed_progress(
+        &progress,
+        &samples.lock().unwrap_or_else(PoisonError::into_inner),
+        head.len(),
+        &tails,
+    )
+}
+
+fn check_lost_seed_progress(
+    progress: &Progress,
+    samples: &[crate::engine::progress::Count],
+    head: usize,
+    tails: &[&[u8]],
+) -> Result<()> {
+    use crate::engine::progress::Count;
+    let (tail, fillers) = tails.split_first().context("missing tail")?;
+    let size = tails
+        .iter()
+        .map(|tail| (head + tail.len()) as u64)
+        .sum::<u64>();
     assert_eq!(
-        reads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|hash| **hash == first.hash)
-            .count(),
-        2
+        samples,
+        &[
+            Count {
+                items: 0,
+                bytes: (head * tails.len()) as u64
+            },
+            Count {
+                items: fillers.len() as u64,
+                // The head written again after the loss is counted again.
+                bytes: size - tail.len() as u64 + head as u64
+            },
+        ],
+    );
+    let after = progress
+        .counting_snapshot()
+        .context("missing final restore progress")?;
+    assert_eq!(
+        (after.items, after.bytes),
+        (
+            Some((tails.len() + 1) as u64),
+            Some(size + (head + tail.len()) as u64)
+        )
+    );
+    assert_eq!(
+        after.done,
+        Count {
+            items: tails.len() as u64,
+            bytes: size + head as u64
+        }
     );
     Ok(())
 }

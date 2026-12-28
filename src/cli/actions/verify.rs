@@ -1,11 +1,11 @@
 use crate::{
     cli::{
-        actions::{Action, lock_backup, migrate_backup, run::resolve_keys},
+        actions::{Action, lock_backup, migrate_backup, progress::Display, run::resolve_keys},
         globals::GlobalArgs,
     },
     engine::verify::{
-        Depth, Found, HeadState, MarkerRead, ProtectionReport, Sample, VerifyReport, protection,
-        verify_reporting,
+        Depth, Found, HeadState, MarkerRead, ProtectionReport, Reporting, Sample, VerifyReport,
+        protection, verify_reporting,
     },
     storage::{retention::Retention, s3::protection::Protection},
 };
@@ -23,6 +23,7 @@ const TROUBLES_SHOWN: usize = 20;
 /// backup is not whole when the command is done: a check that found a copy
 /// missing or damaged, a repair that could not recover a content.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    let progress = Display::start(&action, globals.quiet);
     if let Action::Verify {
         name,
         repair,
@@ -66,16 +67,21 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // Comparing the bytes of a copy with the catalog needs no secret either:
         // the hash on record is of the stored bytes.
         let depth = if deep { Depth::Bytes } else { Depth::Size };
-        let report = verify_reporting(
+        let result = verify_reporting(
             &globals.home,
             &name,
             lock,
             keys,
             depth,
             temp_dir.as_deref(),
-            super::outage_warning(globals.quiet),
+            Reporting {
+                outage_warning: super::outage_warning(globals.quiet),
+                progress: progress.as_ref().map(|display| display.counts().as_ref()),
+            },
         )
-        .await?;
+        .await;
+        drop(progress);
+        let report = result?;
 
         if !globals.quiet {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {

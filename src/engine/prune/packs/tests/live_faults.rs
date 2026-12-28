@@ -310,7 +310,7 @@ async fn assert_resumes_at(point: Point) -> Result<()> {
         if let Some(deny) = deny {
             deny.store(false, Relaxed);
         }
-        backup.each_alone().await?;
+        Box::pin(backup.each_alone()).await?;
         let catalog = backup.catalog()?;
         let has_old_version = select(&backup.cfg, "t", None, Some(1)).is_ok();
         assert_eq!(has_old_version, point == Point::BeforeMark);
@@ -376,7 +376,7 @@ async fn assert_resumes_at(point: Point) -> Result<()> {
             "{point:?}"
         );
         retry_after_stop(&backup, &admin, original, last, point).await?;
-        backup.each_alone().await?;
+        Box::pin(backup.each_alone()).await?;
         assert!(!backup.path(original)?.exists(), "{point:?}");
         assert!(
             !mock::shared()

@@ -610,7 +610,16 @@ async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
     set_destinations(backup.root(), "t", &[remaining])?;
 
     let mut report = VerifyReport::of(stores.len());
-    check(&catalog, Depth::Size, &stores, &mut report).await?;
+    check(
+        &catalog,
+        Checks {
+            depth: Depth::Size,
+            progress: None,
+        },
+        &stores,
+        &mut report,
+    )
+    .await?;
     assert_eq!(report.destinations, 1);
     assert_eq!(counts(&report), (1, 0, 0, 0));
     published_last(

@@ -2146,9 +2146,24 @@ with status 75, or waits with `--wait` on `run`, `verify --repair` or
 `prune`. Overlapping readers can prolong the wait. Leave both lock files in
 place.
 
-Runs show scan progress by default, including active hashing workers and the
-SQLite metadata write phase. Use `-q` or `--quiet` to suppress progress and
-summary output.
+`run`, `verify --deep`, `restore`, and `recover` show a progress line on
+foreground terminal stderr. The estimate is for the current phase. A first
+run shows what it has read and the rate; it learns the file total only near
+the end of the walk, so time left appears late. Read bytes include rereads,
+and the scan shows a slow file's path and takes open files into account in
+its estimate.
+
+Deep verify shows copies and their expected bytes **checked**, including
+checks that end with a damaged, missing, or unreadable copy. Restore
+shows files and logical bytes **done**. Retries can count staged bytes
+again; if the byte total is reached with files left, only file progress
+continues. Recovery
+shows catalog bytes **staged**, not installed. The line switches to an
+untimed phase for work such as repair or publication.
+
+Redirected stderr, JSON output, `TERM=dumb`, and background jobs never
+draw progress. Use `-q` or `--quiet` to suppress progress and summaries.
+Ctrl-C behaves as usual; the last progress line may remain on screen.
 
 Preview a run without updating metadata:
 

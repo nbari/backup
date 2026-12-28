@@ -122,7 +122,7 @@ async fn exercise(fault: Fault, cli: Option<bool>) -> Result<()> {
     let mut probes = Vec::new();
     let result = RETRY_TIME
         .scope(time.clone(), async {
-            run_with_probes(run_request(&cfg)?, &mut probes, Some(warn)).await
+            run_with_probes(run_request(&cfg)?, &mut probes, Some(warn), None).await
         })
         .await?;
     let remote = result

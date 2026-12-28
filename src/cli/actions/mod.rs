@@ -1,6 +1,7 @@
 pub mod edit;
 pub mod export;
 pub mod new;
+pub(crate) mod progress;
 pub mod prune;
 pub mod recipient;
 pub mod recover;
@@ -222,10 +223,9 @@ pub enum Action {
 
 fn outage_warning(quiet: bool) -> Option<crate::storage::s3::OutageWarning> {
     (!quiet).then_some(|label| {
-        let _ = writeln!(
-            std::io::stderr(),
+        let _ = progress::stderr_message(format_args!(
             "Warning: {label}: connection lost; the command keeps trying for up to 3 minutes"
-        );
+        ));
     })
 }
 

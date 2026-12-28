@@ -34,12 +34,13 @@ use crate::{
     engine::{
         catalog_pages::{
             head::{EARLIER_FORMAT_LEN, HEAD_LENGTHS, Head, unauthenticated_slots},
-            recovery::assemble,
+            recovery::{assemble, assemble_reporting},
             slot::Slot,
         },
         create::{PlaceFor, Staging, check_name, directory_of, ensure_names_free, put_in_place},
         destination::{MarkerVerdict, judge_marker},
         lock::CatalogLock,
+        progress::{Phase, Progress},
         published::{MARKER_LEN, read_marker},
         recipients::{ENTER_COMPLETE_PHRASE, parse_phrase},
         scratch::ScratchDirectory,
@@ -69,6 +70,7 @@ pub struct Recovery {
     config_dir: PathBuf,
     name: String,
     _lock: CatalogLock,
+    progress: Option<std::sync::Arc<Progress>>,
 }
 
 /// What a recovery did.
@@ -208,7 +210,13 @@ impl Recovery {
             config_dir,
             name: name.to_string(),
             _lock: lock,
+            progress: None,
         })
+    }
+
+    pub(crate) fn with_progress(mut self, progress: Option<std::sync::Arc<Progress>>) -> Self {
+        self.progress = progress;
+        self
     }
 
     /// Recover the backup from the destination `from`, by the head of the
@@ -328,7 +336,9 @@ impl Recovery {
             version: found.head.version,
             completed_at: staged.completed_at,
             completed_versions: staged.completed_versions,
-            witnesses: found.witnesses(&staged.destinations, &keys).await,
+            witnesses: self
+                .checking_witnesses(found.witnesses(&staged.destinations, &keys))
+                .await,
             ask: selection.at_least.is_none(),
         };
         if let Err(err) = accepted(&trusted, selection, confirm) {
@@ -336,13 +346,13 @@ impl Recovery {
         }
         // The answer may have taken any time: what was confirmed is looked
         // at again before it is installed.
-        let (damaged, checked) = found
-            .still_as_staged(
+        let (damaged, checked) = self
+            .checking_witnesses(found.still_as_staged(
                 &staged,
                 &keys,
                 selection.generation.is_some(),
                 &trusted.witnesses,
-            )
+            ))
             .await;
         if let Err(err) = checked {
             // An unconfirmed source says what to do itself, and is looked
@@ -383,6 +393,17 @@ impl Recovery {
         })
     }
 
+    async fn checking_witnesses<T>(&self, read: impl Future<Output = T>) -> T {
+        if let Some(progress) = &self.progress {
+            progress.show(Phase::Witnesses);
+        }
+        let result = read.await;
+        if let Some(progress) = &self.progress {
+            progress.show(Phase::Idle);
+        }
+        result
+    }
+
     /// Stage the catalog `found` at `from` names, adopted, and check the head
     /// at the destination once more once it is staged. Without
     /// an `explicit` generation, a newer head found there meanwhile is taken
@@ -395,10 +416,13 @@ impl Recovery {
         keys: &BackupKeys,
     ) -> Result<(RecoveryStaging, Staged)> {
         loop {
+            if let Some(progress) = &self.progress {
+                progress.show(Phase::Idle);
+            }
             let staging = RecoveryStaging(Staging::make(&self.config_dir, &self.name)?);
             let staged = async {
                 let on_record = found
-                    .open_into(&staging, keys, &self.config_dir)
+                    .open_into(&staging, keys, &self.config_dir, self.progress.as_deref())
                     .await
                     .with_context(|| {
                         format!(
@@ -412,6 +436,9 @@ impl Recovery {
                 Ok::<_, anyhow::Error>(staged)
             }
             .await;
+            if let Some(progress) = &self.progress {
+                progress.show(Phase::Idle);
+            }
             match staged {
                 Ok(staged) => match found.final_check(keys, explicit.is_some()).await {
                     Ok(true) => staging.remove()?,
@@ -1497,6 +1524,7 @@ impl Found {
         staging: &Staging,
         keys: &BackupKeys,
         config_dir: &Path,
+        progress: Option<&Progress>,
     ) -> Result<Vec<Destination>> {
         let path = staging.catalog();
         let file = std::fs::OpenOptions::new()
@@ -1506,13 +1534,14 @@ impl Found {
             .mode(0o600)
             .open(&path)?;
         let scratch = Scratch::ready(config_dir.to_path_buf())?;
-        let file = assemble(
+        let file = assemble_reporting(
             &self.store,
             self.head,
             &keys.identity,
             &keys.private_key,
             &scratch,
             file,
+            progress,
         )
         .await?;
         file.sync_all()?;

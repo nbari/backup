@@ -55,6 +55,8 @@ use zeroize::Zeroizing;
 /// Per-backup naming key shared across scan workers to key content identifiers.
 pub type NamingKey = Arc<Zeroizing<[u8; 32]>>;
 
+use super::progress::{Phase, Progress};
+
 pub type ProgressCallback = Arc<dyn Fn(RunProgress) + Send + Sync>;
 
 #[derive(Clone, Debug)]
@@ -65,11 +67,6 @@ pub enum RunProgress {
     ContentGroupsExamined(usize),
     MetadataFilesWritten(usize),
     MetadataWriteStarted(usize),
-    ProcessingFile {
-        worker_id: usize,
-        path: PathBuf,
-    },
-    WorkerFinished(usize),
     /// Start of the store phase, with the number of contents to process.
     StorePhaseStarted(usize),
 }
@@ -392,16 +389,17 @@ type Scanned = ScanFile;
 /// cannot be scanned or the metadata database cannot be updated.
 pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
     let mut probes = Vec::new();
-    let mut result = run_with_probes(request, &mut probes, None).await?;
+    let mut result = run_with_probes(request, &mut probes, None, None).await?;
     result.warnings.extend(probes);
     Ok(result)
 }
 
-#[instrument(name = "run", skip(request, probes))]
+#[instrument(name = "run", skip(request, probes, meter))]
 pub(crate) async fn run_with_probes(
     mut request: RunBackupRequest,
     probes: &mut Vec<String>,
     outage_warning: Option<crate::storage::s3::OutageWarning>,
+    meter: Option<&Arc<Progress>>,
 ) -> Result<RunBackupResult> {
     // Absolute from here on, as the lock is: the run works on the backup the lock
     // was taken for, wherever the working directory goes meanwhile.
@@ -413,6 +411,7 @@ pub(crate) async fn run_with_probes(
             probes,
             outage_warning,
         },
+        meter,
     )
     .await
     .map_err(|err| crate::db::space::configuration(err, &config))
@@ -426,6 +425,7 @@ struct RunWarnings<'a> {
 async fn run_inner(
     request: RunBackupRequest,
     warnings: RunWarnings<'_>,
+    meter: Option<&Arc<Progress>>,
 ) -> Result<RunBackupResult> {
     use crate::db::space;
     request
@@ -486,6 +486,7 @@ async fn run_inner(
         files: &files,
         ignore_rules: request.ignore_rules,
         progress: request.progress.as_ref(),
+        meter,
         skipped_files_log: &skipped_files_log,
         key_caches: &key_caches,
         live_scratch: None,
@@ -513,10 +514,9 @@ async fn run_inner(
         warnings,
     )
     .await?;
-    let scanned_file_count = scan.file_count;
-    let mut skipped_entries = scan.skipped_entries + stored.upload_skipped;
     // Counted after the decision to close deleted files, which they must not block.
-    skipped_entries += reported_entries + nothing_to_let_go.len();
+    let skipped_entries =
+        scan.skipped_entries + stored.upload_skipped + reported_entries + nothing_to_let_go.len();
 
     if skipped_entries == 0 {
         cleanup_skipped_log(&skipped_files_log).await?;
@@ -524,7 +524,7 @@ async fn run_inner(
 
     Ok(RunBackupResult {
         version: stored.version,
-        scanned_files: scanned_file_count,
+        scanned_files: scan.file_count,
         read_files: scan.read_files,
         torn_files: scan.torn_files,
         skipped_entries,
@@ -576,6 +576,7 @@ async fn scan_and_store(
         accept_unmounted,
         skipped_files_log,
         progress,
+        meter,
         stop,
         ..
     } = ctx;
@@ -625,6 +626,7 @@ async fn scan_and_store(
             let_go: accept_unmounted,
             skipped_files_log,
             progress,
+            meter,
             stop,
         },
         publisher,
@@ -806,6 +808,7 @@ struct ScanCtx<'a> {
     files: &'a [PathBuf],
     ignore_rules: IgnoreRules,
     progress: Option<&'a ProgressCallback>,
+    meter: Option<&'a Arc<Progress>>,
     skipped_files_log: &'a Path,
     /// The key caches, which are never scanned.
     key_caches: &'a KeyCaches,
@@ -820,6 +823,9 @@ struct ScanCtx<'a> {
 /// still at work are waited for before the error is returned (see
 /// [`settle`]).
 async fn scan(ctx: ScanCtx<'_>, files: Option<&Arc<ScanWork>>) -> Result<(ScanResults, usize)> {
+    if let Some(meter) = ctx.meter {
+        meter.start(Phase::Scan, None, None);
+    }
     let writer = files.map(|files| {
         let files = files.clone();
         let (send, mut receive) = tokio::sync::mpsc::channel::<Vec<Scanned>>(2);
@@ -856,6 +862,9 @@ async fn scan_sources(
     let queued = queue_scan_tasks(queue, ctx).await?;
     if let Some(progress) = ctx.progress {
         progress(RunProgress::FilesDiscovered(queued.queued_files));
+    }
+    if let Some(meter) = ctx.meter {
+        meter.totals(Some(queued.queued_files as u64), None);
     }
     while !queue.tasks.is_empty() {
         queue.drain().await?;
@@ -1074,6 +1083,7 @@ struct UploadCtx<'a> {
     let_go: &'a [PathBuf],
     skipped_files_log: &'a Path,
     progress: Option<&'a ProgressCallback>,
+    meter: Option<&'a Arc<Progress>>,
     stop: &'a Stop,
 }
 
@@ -1110,6 +1120,13 @@ async fn store_and_record(
     let upload_skipped = upload.read_again.len();
 
     let progress = ctx.progress.cloned();
+    if let Some(meter) = ctx.meter {
+        meter.start(
+            Phase::Metadata,
+            Some((ctx.file_count - upload_skipped) as u64),
+            None,
+        );
+    }
     if let Some(progress) = &progress {
         progress(RunProgress::MetadataWriteStarted(
             ctx.file_count - upload_skipped,
@@ -1121,6 +1138,7 @@ async fn store_and_record(
         catalog,
         lock,
         progress,
+        ctx.meter.cloned(),
         ScanRecordOwned {
             files: ctx.files,
             file_count: ctx.file_count - upload_skipped,
@@ -1140,6 +1158,9 @@ async fn store_and_record(
     // destinations, and seals there what they hold of it.
     // What was left pending of an earlier one and could not be taken up is
     // told only where this one did not take its place.
+    if let Some(meter) = ctx.meter {
+        meter.start(Phase::Publish, None, None);
+    }
     let outcome = publish(publisher, &outlets(targets, admitted)).await?;
     note_troubles(
         targets,
@@ -1320,16 +1341,18 @@ async fn record_version(
     catalog: &SqliteCatalog,
     lock: &LockShare,
     progress: Option<ProgressCallback>,
+    meter: Option<Arc<Progress>>,
     record: ScanRecordOwned,
 ) -> Result<(i64, Option<String>)> {
     let catalog = catalog.clone();
     let lock = lock.clone();
     tokio::task::spawn_blocking(move || {
         let _lock = lock;
-        let progress_callback = progress.as_ref().map(|progress| -> Box<dyn Fn(usize)> {
-            let progress = progress.clone();
-            Box::new(move |written| progress(RunProgress::MetadataFilesWritten(written)))
-        });
+        let progress_callback = |written| {
+            if let Some(progress) = &progress {
+                progress(RunProgress::MetadataFilesWritten(written));
+            }
+        };
 
         let version = catalog.create_version()?;
         let started = std::time::Instant::now();
@@ -1347,7 +1370,10 @@ async fn record_version(
             &record.files,
             record.file_count,
             record.has_links,
-            progress_callback.as_deref(),
+            progress
+                .as_ref()
+                .map(|_| &progress_callback as &dyn Fn(usize)),
+            meter.as_deref(),
         );
         debug!(
             "recorded the scan of version {} in {:?}",
@@ -1577,17 +1603,12 @@ struct ScanSpawner {
     /// What the volumes found ask of the comparison with the cache.
     volumes: Arc<Volumes>,
     semaphore: Arc<Semaphore>,
-    available_workers: WorkerPool,
     skipped_files_log: PathBuf,
-    progress: Option<ProgressCallback>,
     sources: Arc<source::SourceScan>,
-    stop: Stop,
-    /// How many files were handed to it so far.
+    progress: Option<ProgressCallback>,
     found: std::sync::atomic::AtomicUsize,
+    stop: Stop,
 }
-
-/// How many files found a run tells of at a time while it walks.
-const FOUND_STEP: usize = 256;
 
 impl ScanSpawner {
     /// Scan the file at `file_path`, from the directory it was listed in when
@@ -1598,16 +1619,12 @@ impl ScanSpawner {
         let permit = self.semaphore.clone().acquire_owned().await?;
         let log_file = self.skipped_files_log.clone();
         let progress = self.progress.clone();
-        // The walk goes on as the files are scanned: what it found so far is
-        // the total for now.
-        let found = self.found.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(progress) = progress
-            .as_ref()
-            .filter(|_| found.is_multiple_of(FOUND_STEP))
-        {
-            progress(RunProgress::FilesDiscovered(found));
+        if let Some(progress) = &progress {
+            let found = self.found.fetch_add(1, Ordering::Relaxed) + 1;
+            if found.is_multiple_of(256) {
+                progress(RunProgress::FilesDiscovered(found));
+            }
         }
-        let available_workers = self.available_workers.clone();
         let stop = self.stop.clone();
         let sources = self.sources.clone();
 
@@ -1616,25 +1633,15 @@ impl ScanSpawner {
             if stop.load(Ordering::Relaxed) {
                 return Ok(Err((file_path, false)));
             }
-            // `worker` releases its id on drop (incl. on panic/error).
-            let worker = acquire_worker_id(&available_workers)?;
-            let finished = progress.clone();
             let listed = directory.clone();
-            let scanned = process_file(
-                file_path.clone(),
-                directory,
-                log_file,
-                progress,
-                worker.id(),
-                sources,
-            )
-            .await;
+            let scanned = sources.read(file_path.clone(), directory, &log_file).await;
             if scanned.is_err() {
                 stop.store(true, Ordering::Relaxed);
             }
             let scanned = scanned?;
-            if let Some(finished) = finished {
-                finished(RunProgress::FileFinished);
+            sources.file_finished();
+            if let Some(progress) = progress {
+                progress(RunProgress::FileFinished);
             }
             // Listed as a file, a directory by now: what is below it was not
             // listed, nor told absent.
@@ -1692,10 +1699,9 @@ async fn queue_scan_tasks(tasks: &mut ScanQueue<'_>, ctx: &ScanCtx<'_>) -> Resul
         sources: Arc::new(source::SourceScan::new(ctx, volumes.clone())),
         volumes,
         semaphore: Arc::new(Semaphore::new(worker_count)),
-        available_workers: new_worker_pool(worker_count),
         skipped_files_log: skipped_files_log.to_path_buf(),
-        progress: ctx.progress.cloned(),
         stop: ctx.stop.clone(),
+        progress: ctx.progress.cloned(),
         found: std::sync::atomic::AtomicUsize::new(0),
     };
     let mut queued = QueuedScan::default();
@@ -2469,53 +2475,6 @@ fn found_configured_file(
     }
 }
 
-/// Pool of free worker ids (used only for labelling progress rows). A plain
-/// `std::sync::Mutex` is fine: the critical section is just a pop/push, never held
-/// across an `.await`.
-type WorkerPool = Arc<Mutex<Vec<usize>>>;
-
-#[must_use]
-fn new_worker_pool(worker_count: usize) -> WorkerPool {
-    Arc::new(Mutex::new((1..=worker_count).rev().collect()))
-}
-
-/// A borrowed worker id that returns itself to the pool on drop, so a panicking
-/// task can't leak its id (which would shrink the labelled-worker space on a retry
-/// within the same process).
-struct WorkerId {
-    id: usize,
-    pool: WorkerPool,
-}
-
-impl WorkerId {
-    fn id(&self) -> usize {
-        self.id
-    }
-}
-
-impl Drop for WorkerId {
-    fn drop(&mut self) {
-        // Recover from poisoning: the data (a Vec of ids) is still valid even if a
-        // previous holder panicked, and we never hold this lock across a panic point.
-        self.pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(self.id);
-    }
-}
-
-fn acquire_worker_id(pool: &WorkerPool) -> Result<WorkerId> {
-    let id = pool
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .pop()
-        .ok_or_else(|| anyhow!("No scan worker id available"))?;
-    Ok(WorkerId {
-        id,
-        pool: pool.clone(),
-    })
-}
-
 impl ScanResults {
     fn accept(&mut self, result: Result<Scanned, Unscanned>) -> Option<Scanned> {
         match result {
@@ -2562,34 +2521,6 @@ async fn collect_scan_results(
         }
     }
     Ok(scan)
-}
-
-/// Scan one file: its content id, and what it is. A file that is as the last
-/// scan saw it (by the catalog in `cache`) is not read: its content is the one
-/// on record. With no cache (`--rehash`) every file is read.
-async fn process_file(
-    file_path: PathBuf,
-    directory: Arc<OwnedFd>,
-    skipped_files_log: PathBuf,
-    progress: Option<ProgressCallback>,
-    worker_id: usize,
-    sources: Arc<source::SourceScan>,
-) -> Result<Option<Scanned>> {
-    if let Some(progress) = &progress {
-        progress(RunProgress::ProcessingFile {
-            worker_id,
-            path: file_path.clone(),
-        });
-    }
-
-    let scanned = sources
-        .read(file_path, directory, &skipped_files_log)
-        .await?;
-    if let Some(progress) = &progress {
-        progress(RunProgress::WorkerFinished(worker_id));
-    }
-
-    Ok(scanned)
 }
 
 /// How many directories of the stat cache a scan keeps at hand. The walk
@@ -2944,6 +2875,7 @@ mod tests {
             files,
             ignore_rules,
             progress: None,
+            meter: None,
             skipped_files_log: log,
             key_caches: &KeyCaches::none(),
             live_scratch: None,
@@ -3151,24 +3083,21 @@ mod tests {
     }
 
     #[test]
-    fn worker_id_guard_returns_id_to_pool_on_drop() -> Result<()> {
-        let pool = new_worker_pool(2);
-
-        let a = acquire_worker_id(&pool)?;
-        let b = acquire_worker_id(&pool)?;
-        let id_a = a.id();
-
-        // Pool exhausted while both guards are held.
-        assert!(acquire_worker_id(&pool).is_err());
-
-        // Dropping a guard returns its id; the next acquire reuses it.
+    fn issue_70_scan_slot_reuse_never_makes_a_read_fail() {
+        let meter = Progress::with_scan_workers(2);
+        meter.start(Phase::Scan, None, None);
+        let now = std::time::Instant::now();
+        let a = meter.scan_read(Path::new("a"), 1, now);
+        let _b = meter.scan_read(Path::new("b"), 2, now);
+        let c = meter.scan_read(Path::new("c"), 4, now);
+        c.read(4);
+        assert_eq!(
+            meter.snapshot().map(|s| (s.active_bytes, s.done.bytes)),
+            Some((3, 4))
+        );
         drop(a);
-        let c = acquire_worker_id(&pool)?;
-        assert_eq!(c.id(), id_a);
-
-        drop(b);
-        drop(c);
-        Ok(())
+        let _d = meter.scan_read(Path::new("d"), 8, now);
+        assert_eq!(meter.snapshot().map(|s| s.active_bytes), Some(10));
     }
 
     fn hash_content(naming_key: &NamingKey, content: &str) -> ContentId {
@@ -5067,6 +4996,116 @@ mod tests {
         assert!(err.to_string().contains("try a shorter --temp-dir"));
         assert_eq!(fs::read_dir(path)?.count(), 0);
         assert_eq!(backup.catalog()?.latest_version()?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_run_counts_reads_separately_from_the_final_walk_total() -> Result<()> {
+        let backup = FileBackup::new()?;
+        for index in 0..256 {
+            fs::write(backup.src.join(format!("duplicate-{index}")), b"same")?;
+        }
+        fs::hard_link(backup.src.join("duplicate-0"), backup.src.join("linked"))?;
+        // The first observation must not be racy for the second run to hit
+        // the stat cache, even on a filesystem with coarse timestamps.
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+            .await;
+        for (expected_read, expected_bytes) in [(258, 256 * 4 + 16 + 12), (0, 0)] {
+            let meter = Arc::new(Progress::with_scan_workers(scan_worker_count()));
+            let scan = Arc::new(Mutex::new(None));
+            let observed = scan.clone();
+            let counts = meter.clone();
+            let request = backup.request(Some(Arc::new(move |event| {
+                if matches!(event, RunProgress::StorePhaseStarted(_)) {
+                    *observed.lock().unwrap_or_else(PoisonError::into_inner) = counts.snapshot();
+                }
+            })))?;
+            let report = run_with_probes(request, &mut Vec::new(), None, Some(&meter)).await?;
+            assert_eq!(report.read_files, expected_read);
+            let scan = scan
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .context("missing scan")?;
+            assert_eq!(
+                (scan.done.items, scan.done.bytes, scan.items),
+                (259, expected_bytes, Some(259))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_torn_sources_still_credit_the_bytes_actually_read() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let changed = backup.src.join("torn");
+        fs::write(&changed, b"short")?;
+        let hook = pack_testing::Hooks {
+            source_opened: Some(Arc::new(move |path| {
+                if path == changed {
+                    fs::write(path, b"a longer file")?;
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let meter = Arc::new(Progress::with_scan_workers(scan_worker_count()));
+        let observed = Arc::new(Mutex::new(None));
+        let counts = meter.clone();
+        let seen = observed.clone();
+        let request = backup.request(Some(Arc::new(move |event| {
+            if matches!(event, RunProgress::StorePhaseStarted(_)) {
+                *seen.lock().unwrap_or_else(PoisonError::into_inner) = counts.snapshot();
+            }
+        })))?;
+        let result = pack_testing::HOOKS
+            .scope(
+                hook,
+                run_with_probes(request, &mut Vec::new(), None, Some(&meter)),
+            )
+            .await?;
+        assert_eq!(result.torn_files, 1);
+        let scan = observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .context("no scan counts")?;
+        assert_eq!(
+            (scan.done.items, scan.done.bytes, scan.active_bytes),
+            (3, 16 + 12 + 13, 0)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70b_dry_and_packed_scans_credit_the_same_large_file() -> Result<()> {
+        let backup = FileBackup::new()?;
+        fs::remove_file(backup.src.join("a.txt"))?;
+        fs::remove_file(&backup.configured_file)?;
+        let size = 3 * crate::utils::chunk::MAX_CHUNK_LEN + 1;
+        let file = std::fs::File::create(backup.src.join("large"))?;
+        file.set_len(size as u64)?;
+
+        for dry_run in [true, false] {
+            let meter = Arc::new(Progress::with_scan_workers(scan_worker_count()));
+            let observed = Arc::new(Mutex::new(None));
+            let seen = observed.clone();
+            let counts = meter.clone();
+            let progress: ProgressCallback = Arc::new(move |event| {
+                if matches!(event, RunProgress::StorePhaseStarted(_)) {
+                    *seen.lock().unwrap_or_else(PoisonError::into_inner) = counts.snapshot();
+                }
+            });
+            let mut request = backup.request(Some(progress))?;
+            request.dry_run = dry_run;
+            let report = run_with_probes(request, &mut Vec::new(), None, Some(&meter)).await?;
+            assert_eq!(report.read_files, 1);
+            let sample = if dry_run {
+                meter.snapshot()
+            } else {
+                *observed.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+            .context("missing scan progress")?;
+            assert_eq!((sample.done.items, sample.done.bytes), (1, size as u64));
+        }
         Ok(())
     }
 

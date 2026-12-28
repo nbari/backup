@@ -2450,7 +2450,10 @@ async fn deep_repair_of_intact_packs_needs_no_scratch_writes() -> Result<()> {
             naming_key: &keys.naming_key,
             scratch: &scratch,
         },
-        Depth::Bytes,
+        Checks {
+            depth: Depth::Bytes,
+            progress: None,
+        },
         &stores,
         &[],
         &mut report,
@@ -2497,7 +2500,10 @@ async fn an_evidence_sink_failure_aborts_repair_and_keeps_the_copy() -> Result<(
             naming_key: &keys.naming_key,
             scratch: &scratch,
         },
-        Depth::Size,
+        Checks {
+            depth: Depth::Size,
+            progress: None,
+        },
         &stores,
         &[],
         &mut VerifyReport::of(stores.len()),
@@ -2886,12 +2892,12 @@ async fn second_retiring_holder_after_first_fails(damaged: bool) -> Result<()> {
 
 #[tokio::test]
 async fn a_gone_first_retiring_holder_does_not_hide_the_second() -> Result<()> {
-    second_retiring_holder_after_first_fails(false).await
+    Box::pin(second_retiring_holder_after_first_fails(false)).await
 }
 
 #[tokio::test]
 async fn a_damaged_first_retiring_holder_does_not_hide_the_second() -> Result<()> {
-    second_retiring_holder_after_first_fails(true).await
+    Box::pin(second_retiring_holder_after_first_fails(true)).await
 }
 
 #[tokio::test]

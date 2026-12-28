@@ -2,6 +2,7 @@
 
 use super::{ManifestAt, PAGE_SIZE, Piece, head::Head, manifest::Manifest, open_piece, work::Work};
 use crate::{
+    engine::progress::{Phase, Progress},
     storage::{
         BlobCopy, BlobStore, Namespace, ObjectKey, read_object,
         spool::{Scratch, Spooled},
@@ -42,11 +43,30 @@ pub(crate) async fn assemble(
     identity: &Identity,
     private_key: &StaticSecret,
     scratch: &Scratch,
-    mut file: File,
+    file: File,
 ) -> Result<File> {
+    assemble_reporting(store, head, identity, private_key, scratch, file, None).await
+}
+
+pub(crate) async fn assemble_reporting(
+    store: &impl BlobStore,
+    head: Head,
+    identity: &Identity,
+    private_key: &StaticSecret,
+    scratch: &Scratch,
+    mut file: File,
+    progress: Option<&Progress>,
+) -> Result<File> {
+    if let Some(progress) = progress {
+        progress.start(Phase::Recover, None, None);
+    }
     let namespace = Namespace::of(&identity.public_key);
     let manifest = open_manifest(store, head, private_key, &namespace, scratch).await?;
     let image = manifest.image();
+    let size = u64::from(image.pages) * u64::from(PAGE_SIZE);
+    if let Some(progress) = progress {
+        progress.totals(Some(manifest.pieces().len() as u64), Some(size));
+    }
     let grouped = group_runs(&manifest, scratch)?;
     for (index, piece) in manifest.pieces().enumerate() {
         let piece = piece?;
@@ -58,9 +78,14 @@ pub(crate) async fn assemble(
         )
         .await?;
         let plain = open_piece(&sealed, piece, private_key, &namespace, scratch)?;
-        place(&grouped.db, &file, index, piece, &plain)?;
+        let staged = place(&grouped.db, &file, index, piece, &plain)?;
+        if let Some(progress) = progress {
+            progress.advance(1, staged);
+        }
     }
-    let size = u64::from(image.pages) * u64::from(PAGE_SIZE);
+    if let Some(progress) = progress {
+        progress.show(Phase::Idle);
+    }
     ensure!(
         file.metadata()?.len() == size,
         "recovered catalog image length differs"
@@ -135,15 +160,17 @@ fn group_runs(manifest: &Manifest, scratch: &Scratch) -> Result<Work> {
     Ok(plan)
 }
 
-fn place(db: &Connection, file: &File, index: usize, piece: Piece, plain: &Spooled) -> Result<()> {
+fn place(db: &Connection, file: &File, index: usize, piece: Piece, plain: &Spooled) -> Result<u64> {
     let mut runs =
         db.prepare_cached("SELECT page, slot, count FROM Runs WHERE piece = ?1 ORDER BY page")?;
     let mut rows = runs.query([u32::try_from(index)?])?;
     let mut buffer = vec![0; usize::from(piece.pages.min(16)) * PAGE_SIZE as usize];
+    let mut staged = 0;
     while let Some(row) = rows.next()? {
         let page = u64::from(row.get::<_, u32>(0)?);
         let slot = usize::from(row.get::<_, u16>(1)?) * PAGE_SIZE as usize;
         let len = usize::from(row.get::<_, u16>(2)?) * PAGE_SIZE as usize;
+        staged += len as u64;
         let mut input = super::Reader {
             blob: plain,
             offset: slot as u64,
@@ -161,5 +188,5 @@ fn place(db: &Connection, file: &File, index: usize, piece: Piece, plain: &Spool
             left -= n;
         }
     }
-    Ok(())
+    Ok(staged)
 }

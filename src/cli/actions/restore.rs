@@ -1,11 +1,11 @@
 use crate::{
     cli::{
-        actions::{Action, view::seal_lines},
+        actions::{Action, progress::Display, view::seal_lines},
         globals::GlobalArgs,
     },
     engine::{
         recipients::parse_phrase,
-        restore::{RestoreOptions, RestoreReport, restore, select_as},
+        restore::{RestoreOptions, RestoreReport, restore_reporting, select_as},
         view::Reading,
     },
     utils::format::escaped_path,
@@ -27,6 +27,7 @@ const FAILURES_SHOWN: usize = 50;
 /// if the mnemonic is not the one of the backup, or if a selected file was not
 /// restored: the command succeeds only when every one of them is in place.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    let progress = Display::start(&action, globals.quiet);
     let Action::Restore {
         name,
         target,
@@ -74,7 +75,15 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     }) {
         eprintln!("{told}");
     }
-    let report = restore(selection, &mnemonic, &options).await?;
+    let result = restore_reporting(
+        selection,
+        &mnemonic,
+        &options,
+        progress.as_ref().map(|display| display.counts().as_ref()),
+    )
+    .await;
+    drop(progress);
+    let report = result?;
     drop(mnemonic);
 
     for line in problem_lines(&report) {
@@ -322,6 +331,7 @@ fn summary_lines(report: &RestoreReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::restore::restore;
     use std::path::PathBuf;
 
     #[test]

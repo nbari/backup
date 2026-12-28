@@ -486,7 +486,12 @@ impl Stages<'_, '_> {
             cursor = (file, occurrence.seq);
             let result = self.write_one(file, occurrence.offset, bytes, hole, report);
             match result {
-                Ok(true) => self.plan.wrote(&occurrence, unrecorded, hole)?,
+                Ok(true) => {
+                    self.plan.wrote(&occurrence, unrecorded, hole)?;
+                    if let Some(progress) = self.context.progress {
+                        progress.advance(0, bytes.len() as u64);
+                    }
+                }
                 Ok(false) => {}
                 Err(err) => self
                     .plan

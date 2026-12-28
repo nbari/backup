@@ -1,11 +1,14 @@
 use anyhow::Result;
+use std::io::{self, IsTerminal};
 use tracing_subscriber::{EnvFilter, Registry, fmt, layer::SubscriberExt};
 
 /// Start the telemetry layer
 /// # Errors
 /// Will return an error if the telemetry layer fails to start
 pub fn init() -> Result<()> {
+    let terminal = io::stdout().is_terminal();
     let fmt_layer = fmt::layer()
+        .with_writer(move || super::actions::progress::TraceWriter(terminal))
         .without_time()
         .with_level(false)
         .with_file(false)

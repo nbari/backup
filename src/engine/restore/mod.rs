@@ -24,7 +24,10 @@ mod stop;
 
 use crate::{
     db::sqlite::{Destination, DestinationSeal, RestoreEntry, ScannedEntry, SqliteCatalog},
-    engine::view::{Reading, parse_target},
+    engine::{
+        progress::{Phase, Progress},
+        view::{Reading, parse_target},
+    },
     storage::{DestinationKind, Namespace, Store},
     utils::{
         crypto::Identity,
@@ -262,6 +265,15 @@ pub struct RestoreReport {
 }
 
 impl RestoreReport {
+    fn sort_paths(&mut self) {
+        self.existing.sort();
+        self.failed.sort();
+        self.left_out.sort();
+        self.not_owned.sort();
+        self.wider.sort();
+        self.stale.sort();
+    }
+
     /// Whether every selected entry is in place, but those left out.
     #[must_use]
     pub fn is_complete(&self) -> bool {
@@ -295,6 +307,7 @@ struct Context<'a> {
     /// Whether entries get their owner and group: only when the restore is
     /// run by root, who alone may give them.
     owner: bool,
+    progress: Option<&'a Progress>,
 }
 
 /// What restoring one content did for the files that have it.
@@ -322,6 +335,13 @@ impl RestoreReport {
 }
 
 impl ContentOutcome {
+    fn placed(&mut self, progress: Option<&Progress>, size: u64) {
+        if let Some(progress) = progress {
+            progress.advance(1, size);
+        }
+        self.restored += 1;
+    }
+
     /// Tell the file at `path`, in place, by what it was `given` of its
     /// attributes.
     fn tally(&mut self, path: &Path, given: Given, recorded: &Attributes) {
@@ -380,6 +400,15 @@ pub async fn restore(
     selection: Selection,
     mnemonic: &Mnemonic,
     options: &RestoreOptions,
+) -> Result<RestoreReport> {
+    restore_reporting(selection, mnemonic, options, None).await
+}
+
+pub(crate) async fn restore_reporting(
+    selection: Selection,
+    mnemonic: &Mnemonic,
+    options: &RestoreOptions,
+    progress: Option<&Progress>,
 ) -> Result<RestoreReport> {
     let Selection {
         catalog,
@@ -465,6 +494,7 @@ pub async fn restore(
         root: &root,
         kept_out: &kept_out,
         owner: rustix::process::geteuid().is_root(),
+        progress,
     };
     // Prepare directories by path, with parents before their children.
     let (mut directories, specials): (Vec<_>, Vec<_>) = others
@@ -473,10 +503,14 @@ pub async fn restore(
     directories.sort_by(|a, b| a.path.cmp(&b.path));
     let made = make_directories(&context, &directories, &above_paths, &mut report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, &mut report);
+    start_progress(progress, &files);
     let restored = match scratch {
         Some(scratch) => restore_with_scratch(&context, files, scratch, &mut report).await,
         None => Ok(()),
     };
+    if let Some(progress) = progress {
+        progress.show(Phase::Idle);
+    }
 
     #[cfg(test)]
     stop::before_settle().await;
@@ -484,14 +518,18 @@ pub async fn restore(
     make_specials(&context, &specials, &mut report).await;
     settle_directories(&context, made, &mut report).await;
     restored?;
-    report.existing.sort();
-    report.failed.sort();
-    report.left_out.sort();
-    report.not_owned.sort();
-    report.wider.sort();
-    report.stale.sort();
+    report.sort_paths();
 
     Ok(report)
+}
+
+fn start_progress(progress: Option<&Progress>, files: &[RestoreEntry]) {
+    if let Some(progress) = progress.filter(|_| !files.is_empty()) {
+        let bytes = files
+            .iter()
+            .fold(0_u64, |total, file| total.saturating_add(file.size));
+        progress.start(Phase::Restore, Some(files.len() as u64), Some(bytes));
+    }
 }
 
 async fn restore_with_scratch(
@@ -1136,18 +1174,17 @@ async fn restore_content(
     let mut seed = Some(staged);
     // A link can use only another name of the same set on the same volume.
     let mut set = (None, Vec::new());
-
-    for RestoreEntry {
-        path,
-        attributes,
-        link_group,
-        ..
-    } in paths
-    {
+    for entry in paths {
+        let RestoreEntry {
+            path,
+            attributes,
+            link_group,
+            ..
+        } = entry;
         if *link_group != set.0 {
             set = (*link_group, Vec::new());
         }
-        if linked_to_one_of(context, path, attributes, &set.1, &mut outcome).await {
+        if linked_to_one_of(context, entry, &set.1, &mut outcome).await {
             continue;
         }
         let staged = if let Some(seed) = seed.take() {
@@ -1168,6 +1205,9 @@ async fn restore_content(
                 let reason = discarded(staged, format!("{err:#}")).await;
                 outcome.failed.push((path.clone(), reason));
                 continue;
+            }
+            if let Some(progress) = context.progress {
+                progress.advance(0, len);
             }
             staged
         };
@@ -1209,7 +1249,7 @@ async fn publish(
     });
     match published.await {
         Ok(Ok((Written::Restored(bytes), given))) => {
-            outcome.restored += 1;
+            outcome.placed(context.progress, 0);
             outcome.bytes += bytes;
             outcome.tally(path, given, &attributes);
             if let Some(origin) = origin {
@@ -1241,16 +1281,15 @@ struct Placed {
 /// that told what became of it.
 async fn linked_to_one_of(
     context: &Context<'_>,
-    path: &Path,
-    attributes: &Attributes,
+    entry: &RestoreEntry,
     placed: &[Placed],
     outcome: &mut ContentOutcome,
 ) -> bool {
     for placed in placed
         .iter()
-        .filter(|placed| placed.attributes == *attributes)
+        .filter(|placed| placed.attributes == entry.attributes)
     {
-        if another_name(context, path, placed, outcome).await {
+        if another_name(context, entry, placed, outcome).await {
             return true;
         }
     }
@@ -1262,10 +1301,11 @@ async fn linked_to_one_of(
 /// written apart.
 async fn another_name(
     context: &Context<'_>,
-    path: &Path,
+    entry: &RestoreEntry,
     placed: &Placed,
     outcome: &mut ContentOutcome,
 ) -> bool {
+    let path = &entry.path;
     let linked = match place_of(context, path) {
         Ok(names) => {
             let (output, origin) = (context.output.clone(), placed.origin.clone());
@@ -1278,15 +1318,13 @@ async fn another_name(
     };
     match linked {
         Ok(Linked::Restored) => {
-            outcome.restored += 1;
+            outcome.placed(context.progress, entry.size);
             outcome.linked += 1;
             outcome.tally(path, placed.given, &placed.attributes);
         }
-        Ok(Linked::Exists) => outcome.existing.push(path.to_path_buf()),
+        Ok(Linked::Exists) => outcome.existing.push(path.clone()),
         Ok(Linked::Apart(_)) => return false,
-        Err(err) => outcome
-            .failed
-            .push((path.to_path_buf(), format!("{err:#}"))),
+        Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
     }
     true
 }
@@ -3103,6 +3141,209 @@ mod tests {
         }
         assert!(select(&fx.cfg, "t", Some(OsStr::new("relative/path")), None).is_err());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_restore_meter_only_spans_regular_files() -> Result<()> {
+        use anyhow::Context as _;
+        for has_file in [false, true] {
+            let fx = backup(1)?;
+            std::os::unix::fs::symlink("file", fx.src.join("link"))?;
+            if has_file {
+                fx.put("file", b"regular file")?;
+            }
+            fx.run().await?;
+            let selection = select(&fx.cfg, "t", None, None)?.context("missing version")?;
+            let options = RestoreOptions {
+                into: fx.out("before-settle"),
+                temp_dir: None,
+                overwrite: false,
+                wider_modes: false,
+            };
+            let progress = Progress::default();
+            let stop = stop::Stop::at(stop::Point::Settle);
+            let mut restore = Box::pin(stop::STOP.scope(
+                stop.clone(),
+                restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)),
+            ));
+            tokio::select! {
+                () = stop.reached.notified() => {}
+                result = &mut restore => anyhow::bail!("did not pause before settling: {result:?}"),
+            }
+            assert!(progress.snapshot().is_none());
+            assert_eq!(progress.counting_snapshot().is_some(), has_file);
+            assert!(!fx.restored(&options.into, "link").is_symlink());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70b_restore_counts_the_seed_before_placing_its_twin() -> Result<()> {
+        use crate::engine::progress::Count;
+        use anyhow::Context as _;
+        let fx = backup(1)?;
+        let data = b"same data, independent files";
+        fx.put("a", data)?;
+        fx.put("b", data)?;
+        fx.run().await?;
+        let selection = select(&fx.cfg, "t", None, None)?.context("missing version")?;
+        let out = fx.out("one-twin");
+        let options = RestoreOptions {
+            into: out.clone(),
+            temp_dir: None,
+            overwrite: false,
+            wider_modes: false,
+        };
+        let progress = Progress::default();
+        let stop = stop::Stop::at(stop::Point::Placed(0));
+        let mut restore = Box::pin(stop::STOP.scope(
+            stop.clone(),
+            restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)),
+        ));
+        tokio::select! {
+            () = stop.reached.notified() => {}
+            result = &mut restore => anyhow::bail!("did not pause after the first name: {result:?}"),
+        }
+        assert_eq!(fs::read(fx.restored(&out, "a"))?, data);
+        assert!(!fx.restored(&out, "b").exists());
+        let sample = progress.snapshot().context("missing restore progress")?;
+        assert_eq!(
+            (sample.items, sample.bytes),
+            (Some(2), Some(2 * data.len() as u64))
+        );
+        assert_eq!(
+            sample.done,
+            Count {
+                items: 1,
+                bytes: data.len() as u64
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_restore_counts_each_name_once_after_fallback_and_when_resumed() -> Result<()>
+    {
+        use crate::engine::progress::Count;
+        let fx = backup(2)?;
+        let same = b"twins";
+        fx.put("a", same)?;
+        fx.put("b", same)?;
+        fx.run().await?;
+        fx.damage(0, same, 0)?;
+        let options = RestoreOptions {
+            temp_dir: None,
+            into: fx.out("progress"),
+            overwrite: false,
+            wider_modes: false,
+        };
+        for expected_already in [0, 2] {
+            if expected_already == 2 {
+                // A second run must count the files even without a usable
+                // pack: both names already contain the right data.
+                fs::remove_file(fx.pack(1, same)?)?;
+            }
+            let selection =
+                select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
+            let progress = Progress::default();
+            let report =
+                restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)).await?;
+            assert!(report.is_complete(), "{report:?}");
+            assert_eq!(report.already, expected_already);
+            let sample = progress
+                .counting_snapshot()
+                .ok_or_else(|| anyhow!("missing restore progress"))?;
+            assert_eq!((sample.items, sample.bytes), (Some(2), Some(10)));
+            assert_eq!(
+                sample.done,
+                Count {
+                    items: 2,
+                    bytes: 10
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_restore_counts_a_missing_twin_given_the_content_in_place() -> Result<()> {
+        use crate::engine::progress::Count;
+        let fx = backup(1)?;
+        let same = b"twins";
+        fx.put("a", same)?;
+        fx.put("b", same)?;
+        fx.run().await?;
+        let options = RestoreOptions {
+            temp_dir: None,
+            into: fx.out("twin"),
+            overwrite: false,
+            wider_modes: false,
+        };
+        let selected = || select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"));
+        restore(selected()?, &fx.mnemonic, &options).await?;
+        fs::remove_file(fx.restored(&options.into, "b"))?;
+        let progress = Progress::default();
+        let report =
+            restore_reporting(selected()?, &fx.mnemonic, &options, Some(&progress)).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(report.already, 1);
+        let sample = progress
+            .counting_snapshot()
+            .ok_or_else(|| anyhow!("missing restore progress"))?;
+        assert_eq!(
+            sample.done,
+            Count {
+                items: 2,
+                bytes: 10
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_restore_counts_empty_and_linked_names_not_a_failed_peer() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let fx = backup(1)?;
+        let data = b"shared";
+        fx.put("a", data)?;
+        fs::hard_link(fx.src.join("a"), fx.src.join("b"))?;
+        fx.put("empty", b"")?;
+        fx.put("reject", data)?;
+        fx.run().await?;
+
+        let out = fx.out("mixed");
+        fs::create_dir_all(fx.restored(&out, ""))?;
+        fs::write(fx.restored(&out, "reject"), b"original")?;
+        let options = RestoreOptions {
+            into: out.clone(),
+            temp_dir: None,
+            overwrite: false,
+            wider_modes: false,
+        };
+        let selection = select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
+        let progress = Progress::default();
+        let report = restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)).await?;
+        assert!(!report.is_complete());
+        assert_eq!(fs::read(fx.restored(&out, "reject"))?, b"original");
+        assert_eq!(
+            fs::metadata(fx.restored(&out, "a"))?.ino(),
+            fs::metadata(fx.restored(&out, "b"))?.ino()
+        );
+        assert_eq!(fs::metadata(fx.restored(&out, "empty"))?.len(), 0);
+        let sample = progress
+            .counting_snapshot()
+            .ok_or_else(|| anyhow!("no restore counts"))?;
+        let bytes = 2 * data.len() as u64;
+        assert_eq!(
+            (
+                sample.done.items,
+                sample.done.bytes,
+                sample.items,
+                sample.bytes
+            ),
+            (3, bytes, Some(4), Some(3 * data.len() as u64))
+        );
         Ok(())
     }
 

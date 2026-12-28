@@ -443,6 +443,16 @@ async fn store_progress_counts_unchanged_content_groups_across_pages() -> Result
         *progress.lock().unwrap_or_else(PoisonError::into_inner),
         Some((257, 257))
     );
+    // The terminal's meter knows the groups without that callback.
+    fs::write(source.join("0"), b"changed again")?;
+    let meter = Arc::new(crate::engine::progress::Progress::with_scan_workers(1));
+    let mut probes = Vec::new();
+    super::super::run_with_probes(backup.request(None)?, &mut probes, None, Some(&meter)).await?;
+    let starts = meter.starts.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        starts.contains(&(super::super::Phase::Contents, Some(257))),
+        "{starts:?}"
+    );
     Ok(())
 }
 

@@ -1,15 +1,14 @@
 use crate::{
     cli::{
-        actions::{Action, lock_backup, migrate_backup},
+        actions::{Action, lock_backup, migrate_backup, progress::Display},
         globals::GlobalArgs,
     },
     db::sqlite::LatestVersion,
     engine::{
         recipients::ENTER_COMPLETE_PHRASE,
         run::{
-            CarryUnmounted, DestinationOutcome, DestinationReport, IgnoreRules, ProgressCallback,
-            RunBackupRequest, RunBackupResult, RunProgress, check_before_keys, run_with_probes,
-            scan_worker_count,
+            CarryUnmounted, DestinationOutcome, DestinationReport, IgnoreRules, RunBackupRequest,
+            RunBackupResult, check_before_keys, run_with_probes,
         },
         wkey::{self, Keys},
     },
@@ -19,8 +18,7 @@ use crate::{
     },
 };
 use anyhow::{Result, anyhow};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 use tracing::instrument;
 use zeroize::Zeroizing;
 
@@ -37,162 +35,6 @@ const fn unchecked(ignore_inode: bool, ignore_ctime: bool) -> Unchecked {
     } else {
         ino
     }
-}
-
-struct RunProgressRenderer {
-    multi: MultiProgress,
-    spinner: ProgressBar,
-    workers: Arc<Vec<ProgressBar>>,
-}
-
-impl RunProgressRenderer {
-    fn new() -> Result<Self> {
-        let multi = MultiProgress::new();
-        let spinner = multi.add(ProgressBar::new(0));
-        let worker_style = ProgressStyle::with_template("{spinner:.green} worker {prefix}: {msg}")?;
-
-        spinner.set_style(ProgressStyle::with_template(
-            "{spinner:.green} {pos}/{len} {msg}",
-        )?);
-        spinner.enable_steady_tick(Duration::from_millis(100));
-        spinner.set_message("Discovering files");
-
-        let workers = (1..=scan_worker_count())
-            .map(|worker_id| {
-                let worker = multi.add(ProgressBar::new_spinner());
-                worker.set_style(worker_style.clone());
-                worker.set_prefix(format!("{worker_id:02}"));
-                worker.set_message("idle");
-                worker.enable_steady_tick(Duration::from_millis(100));
-                worker
-            })
-            .collect::<Vec<_>>();
-
-        Ok(Self {
-            multi,
-            spinner,
-            workers: Arc::new(workers),
-        })
-    }
-
-    fn callback(&self) -> ProgressCallback {
-        let spinner = self.spinner.clone();
-        let workers = self.workers.clone();
-
-        Arc::new(move |progress| match progress {
-            // Told as the walk goes, then once it is over: the files scanned
-            // meanwhile stay counted.
-            RunProgress::FilesDiscovered(total_files) => match u64::try_from(total_files) {
-                Ok(total_files) => {
-                    spinner.set_length(total_files);
-                    if total_files == 0 {
-                        spinner.set_message("No files to scan");
-                    } else {
-                        spinner.set_message("Scanning files");
-                    }
-                }
-                Err(err) => {
-                    spinner.set_message(format!("Unable to display progress total: {err}"));
-                }
-            },
-            RunProgress::FileFinished => {
-                spinner.inc(1);
-            }
-            RunProgress::ContentGroupsExamined(groups) => {
-                spinner.inc(u64::try_from(groups).unwrap_or(u64::MAX));
-            }
-            RunProgress::MetadataFilesWritten(written_files) => {
-                match u64::try_from(written_files) {
-                    Ok(written_files) => {
-                        spinner.set_position(written_files);
-                    }
-                    Err(err) => {
-                        spinner.set_message(format!("Unable to display metadata progress: {err}"));
-                    }
-                }
-            }
-            RunProgress::StorePhaseStarted(total_contents) => match u64::try_from(total_contents) {
-                Ok(total_contents) => {
-                    spinner.set_length(total_contents);
-                    spinner.set_position(0);
-                    if total_contents == 0 {
-                        spinner.set_message("No new data to store");
-                    } else {
-                        spinner.set_message("Checking and storing data");
-                    }
-                }
-                Err(err) => {
-                    spinner.set_message(format!("Unable to display store total: {err}"));
-                }
-            },
-            RunProgress::MetadataWriteStarted(total_files) => match u64::try_from(total_files) {
-                Ok(total_files) => {
-                    spinner.set_length(total_files);
-                    spinner.set_position(0);
-                    spinner.set_message("Writing metadata to SQLite");
-                    for worker in &*workers {
-                        worker.finish_and_clear();
-                    }
-                }
-                Err(err) => {
-                    spinner.set_message(format!("Unable to display metadata total: {err}"));
-                }
-            },
-            RunProgress::ProcessingFile { worker_id, path } => {
-                if let Some(index) = worker_id.checked_sub(1)
-                    && let Some(worker) = workers.get(index)
-                {
-                    worker.set_message(escaped_path(&path));
-                }
-            }
-            RunProgress::WorkerFinished(worker_id) => {
-                if let Some(index) = worker_id.checked_sub(1)
-                    && let Some(worker) = workers.get(index)
-                {
-                    worker.set_message("idle");
-                }
-            }
-        })
-    }
-
-    fn finish(&self, result: &RunBackupResult) {
-        self.spinner.finish_and_clear();
-        for worker in &*self.workers {
-            worker.finish_and_clear();
-        }
-
-        if let Err(err) = self.multi.clear() {
-            tracing::debug!("Failed to clear progress output: {err}");
-        }
-
-        println!(
-            "Scanned {} files ({} read, the others unchanged).",
-            result.scanned_files, result.read_files
-        );
-        if result.torn_files > 0 {
-            println!(
-                "{} files changed while they were read: each is recorded as it was read, and \
-                 the next run reads it again. See log: {}",
-                result.torn_files,
-                escaped_path(&result.skipped_files_log)
-            );
-        }
-        if result.skipped_entries > 0 {
-            println!(
-                "Skipped {} entries. See log: {}",
-                result.skipped_entries,
-                escaped_path(&result.skipped_files_log)
-            );
-        }
-    }
-}
-
-fn progress_renderer(quiet: bool) -> Result<Option<RunProgressRenderer>> {
-    if quiet {
-        return Ok(None);
-    }
-
-    Ok(Some(RunProgressRenderer::new()?))
 }
 
 /// Resolve the keys of a backup, prompting for the mnemonic if the cache is
@@ -426,15 +268,48 @@ async fn prepare_run(
     Ok((lock, keys))
 }
 
-async fn run_reporting(request: RunBackupRequest, quiet: bool) -> Result<RunBackupResult> {
+async fn run_reporting(
+    request: RunBackupRequest,
+    quiet: bool,
+    progress: Option<Display>,
+) -> Result<RunBackupResult> {
     let mut probes = Vec::new();
-    let result = run_with_probes(request, &mut probes, super::outage_warning(quiet)).await;
+    let result = run_with_probes(
+        request,
+        &mut probes,
+        super::outage_warning(quiet),
+        progress.as_ref().map(Display::counts),
+    )
+    .await;
+    drop(progress);
     if !quiet {
         for warning in probes {
             eprintln!("Warning: {warning}");
         }
     }
     result
+}
+
+fn print_scan(result: &RunBackupResult) {
+    println!(
+        "Scanned {} files ({} read, the others unchanged).",
+        result.scanned_files, result.read_files
+    );
+    if result.torn_files > 0 {
+        println!(
+            "{} files changed while they were read: each is recorded as it was read, and \
+             the next run reads it again. See log: {}",
+            result.torn_files,
+            escaped_path(&result.skipped_files_log)
+        );
+    }
+    if result.skipped_entries > 0 {
+        println!(
+            "Skipped {} entries. See log: {}",
+            result.skipped_entries,
+            escaped_path(&result.skipped_files_log)
+        );
+    }
 }
 
 fn print_result(name: &str, result: &RunBackupResult, dry_run: bool) {
@@ -467,6 +342,7 @@ fn print_result(name: &str, result: &RunBackupResult, dry_run: bool) {
 #[instrument(skip(action, globals))]
 pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
     let timer = globals.timer.start();
+    let progress = Display::start(&action, globals.quiet);
 
     if let Action::Run {
         name,
@@ -508,9 +384,6 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         })?;
         let backup_name = name.clone();
 
-        let progress = progress_renderer(globals.quiet)?;
-        let progress_callback = progress.as_ref().map(RunProgressRenderer::callback);
-
         let request = RunBackupRequest {
             name,
             config_dir: globals.home,
@@ -522,24 +395,15 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             carry_unmounted: carry_unmounted.then_some(CarryUnmounted),
             allow_absent,
             temp_dir,
-            progress: progress_callback,
+            progress: None,
             naming_key: keys.naming_key,
             catalog_key: keys.catalog_key,
             lock,
         };
-        let result = run_reporting(request, globals.quiet).await?;
-
-        if let Some(progress) = progress {
-            progress.finish(&result);
-        } else if !globals.quiet && result.skipped_entries > 0 {
-            println!(
-                "Skipped {} entries. See log: {}",
-                result.skipped_entries,
-                escaped_path(&result.skipped_files_log)
-            );
-        }
+        let result = run_reporting(request, globals.quiet, progress).await?;
 
         if !globals.quiet {
+            print_scan(&result);
             for warning in result.scratch_warnings.iter().chain(&result.warnings) {
                 eprintln!("Warning: {warning}");
             }

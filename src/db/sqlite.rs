@@ -2083,6 +2083,7 @@ impl SqliteCatalog {
             record.scanned_files.len(),
             record.scanned_files.iter().any(ScannedFile::link_candidate),
             progress,
+            None,
         )
     }
 
@@ -2093,6 +2094,7 @@ impl SqliteCatalog {
         scanned_file_count: usize,
         has_links: bool,
         progress: Option<&dyn Fn(usize)>,
+        meter: Option<&crate::engine::progress::Progress>,
     ) -> Result<()> {
         let ScanRecord {
             version,
@@ -2150,6 +2152,7 @@ impl SqliteCatalog {
             written: 0,
             files: scanned_file_count,
             progress,
+            meter,
         };
         recording.scan_files(&found)?;
         recording.close_unvisited()?;
@@ -4550,6 +4553,7 @@ fn found_others<'a>(
 /// the catalog one directory at a time: the active entries of a directory and
 /// their cache rows are read once, and only what differs is written.
 struct Recording<'a> {
+    meter: Option<&'a crate::engine::progress::Progress>,
     conn: &'a Connection,
     version: i64,
     /// The set of names each file of more than one name is in.
@@ -4813,10 +4817,13 @@ impl Recording<'_> {
     /// at the last one.
     fn recorded(&mut self) {
         self.written += 1;
-        if let Some(progress) = self.progress
-            && (self.written.is_multiple_of(100) || self.written == self.files)
-        {
-            progress(self.written);
+        if self.written.is_multiple_of(100) || self.written == self.files {
+            if let Some(meter) = self.meter {
+                meter.set_items(self.written as u64);
+            }
+            if let Some(progress) = self.progress {
+                progress(self.written);
+            }
         }
     }
 }

@@ -22,6 +22,7 @@ use crate::{
         catalog_pages::head::stored_len,
         destination,
         lock::CatalogLock,
+        progress::Progress,
         publish::{
             Evidence, Outlet, Publisher, Troubles, credited_closure, pending_state_evidence,
             publish, resume, withdraw_publication_credit,
@@ -288,7 +289,22 @@ pub async fn verify_to(
     depth: Depth,
     temp_dir: Option<&Path>,
 ) -> Result<VerifyReport> {
-    verify_reporting(config_dir, name, repair, keys, depth, temp_dir, None).await
+    verify_reporting(
+        config_dir,
+        name,
+        repair,
+        keys,
+        depth,
+        temp_dir,
+        Reporting::default(),
+    )
+    .await
+}
+
+#[derive(Default)]
+pub(crate) struct Reporting<'a> {
+    pub outage_warning: Option<crate::storage::s3::OutageWarning>,
+    pub progress: Option<&'a Progress>,
 }
 
 pub(crate) async fn verify_reporting(
@@ -298,7 +314,7 @@ pub(crate) async fn verify_reporting(
     keys: Option<Keys>,
     depth: Depth,
     temp_dir: Option<&Path>,
-    outage_warning: Option<crate::storage::s3::OutageWarning>,
+    reporting: Reporting<'_>,
 ) -> Result<VerifyReport> {
     // Absolute, as the lock is: a repair works on the backup the lock was taken
     // for, wherever the working directory goes meanwhile.
@@ -306,13 +322,17 @@ pub(crate) async fn verify_reporting(
     let catalog = open_catalog(&config_dir, name, repair)
         .map_err(|err| crate::db::space::configuration(err, &config_dir))?;
     check_catalog(&catalog.0).await?;
+    let pack_checks = packs::Checks {
+        depth,
+        progress: reporting.progress.filter(|_| depth == Depth::Bytes),
+    };
     verify_catalog(
         (&config_dir, name),
         catalog,
         keys,
-        depth,
+        pack_checks,
         temp_dir,
-        outage_warning,
+        reporting.outage_warning,
     )
     .await
 }
@@ -321,7 +341,7 @@ async fn verify_catalog(
     (config_dir, name): (&Path, &str),
     (catalog, lock): (SqliteCatalog, Option<Arc<CatalogLock>>),
     keys: Option<Keys>,
-    depth: Depth,
+    pack_checks: packs::Checks<'_>,
     temp_dir: Option<&Path>,
     outage_warning: Option<crate::storage::s3::OutageWarning>,
 ) -> Result<VerifyReport> {
@@ -329,7 +349,6 @@ async fn verify_catalog(
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
     let (scratch, _private) = scratch_for(repair, temp_dir, catalog.db_path())?;
-    let local = ((config_dir, name), &scratch);
     // Read once: the destinations a check looks at are those it compares
     // with the destinations at its end.
     let configured = catalog.destinations()?;
@@ -355,8 +374,8 @@ async fn verify_catalog(
             &catalog.publication_credits()?,
             Some(recorder),
             stores.iter().chain(&identified),
-            depth,
-            local,
+            pack_checks.depth,
+            ((config_dir, name), &scratch),
         )
         .await?
     } else {
@@ -407,7 +426,7 @@ async fn verify_catalog(
         let skipped_log = config_dir.join(format!("{name}-repair-skipped_files.log"));
         Box::pin(packs::repair(
             repairing,
-            depth,
+            pack_checks,
             &stores,
             &identified,
             &mut report,
@@ -416,7 +435,7 @@ async fn verify_catalog(
         ))
         .await?;
     } else {
-        packs::check(&catalog, depth, &stores, &mut report).await?;
+        packs::check(&catalog, pack_checks, &stores, &mut report).await?;
     }
     if let Some(began) = &began {
         // What a check tells is lacking: the published catalogs as they are
@@ -425,10 +444,10 @@ async fn verify_catalog(
         published_last(
             &catalog,
             (&stores, stores.iter().chain(&identified)),
-            depth,
+            pack_checks.depth,
             began,
             &mut report,
-            local,
+            ((config_dir, name), &scratch),
         )
         .await?;
     }
@@ -437,7 +456,9 @@ async fn verify_catalog(
         hold_checked(lock, catalog.clone(), &stores, &unresolved).await?;
     }
     if let Some(publisher) = &publisher {
-        publish_repair(publisher, &outlets, resumed, publications.lost, &mut report).await?;
+        pack_checks
+            .publish(publisher, &outlets, resumed, publications.lost, &mut report)
+            .await?;
         report.heads = heads::admitted(&catalog, &configured, &stores)?;
     }
 
@@ -1175,36 +1196,46 @@ async fn read_publication_object<S: BlobStore>(
 /// could not be taken up, where this one did not take its place. A catalog
 /// that was `lost` at a destination is republished there if a newer
 /// publication went through there since, and still lost otherwise.
-async fn publish_repair(
-    publisher: &Publisher<'_>,
-    outlets: &[Outlet<'_>],
-    resumed: Troubles,
-    lost: Vec<Lost>,
-    report: &mut VerifyReport,
-) -> Result<()> {
-    let outcome = publish(publisher, outlets).await?;
-    // A newer confirmed publication puts the lost generation right.
-    let credits = publisher.recorder.call(SqliteCatalog::destinations).await?;
-    for lost in lost {
-        let replaced = credits.iter().any(|destination| {
-            destination.id == lost.dest_id
-                && u64::try_from(destination.heads.acked_gen)
-                    .is_ok_and(|acked| acked > lost.generation)
-        });
-        if replaced {
-            report.republished.push(lost.what);
-        } else {
-            report.lost_catalogs.push(lost.what);
+impl packs::Checks<'_> {
+    async fn publish(
+        self,
+        publisher: &Publisher<'_>,
+        outlets: &[Outlet<'_>],
+        resumed: Troubles,
+        lost: Vec<Lost>,
+        report: &mut VerifyReport,
+    ) -> Result<()> {
+        if let Some(progress) = self.progress {
+            progress.show(crate::engine::progress::Phase::Publish);
         }
+        let outcome = publish(publisher, outlets).await;
+        if let Some(progress) = self.progress {
+            progress.show(crate::engine::progress::Phase::Idle);
+        }
+        let outcome = outcome?;
+        // A newer confirmed publication puts the lost generation right.
+        let credits = publisher.recorder.call(SqliteCatalog::destinations).await?;
+        for lost in lost {
+            let replaced = credits.iter().any(|destination| {
+                destination.id == lost.dest_id
+                    && u64::try_from(destination.heads.acked_gen)
+                        .is_ok_and(|acked| acked > lost.generation)
+            });
+            if replaced {
+                report.republished.push(lost.what);
+            } else {
+                report.lost_catalogs.push(lost.what);
+            }
+        }
+        let outstanding = outcome.outstanding(resumed);
+        report.troubles.extend(
+            outstanding
+                .into_iter()
+                .chain(outcome.troubles)
+                .map(|(_, trouble)| trouble),
+        );
+        Ok(())
     }
-    let outstanding = outcome.outstanding(resumed);
-    report.troubles.extend(
-        outstanding
-            .into_iter()
-            .chain(outcome.troubles)
-            .map(|(_, trouble)| trouble),
-    );
-    Ok(())
 }
 
 /// Make the admitted `stores` ready for a repair: what a run or a repair that
@@ -1830,6 +1861,128 @@ mod tests {
     /// lock and no naming key, so it needs no secret.
     async fn deep_check(fx: &Fixture) -> Result<VerifyReport> {
         verify_to(&fx.cfg, "t", None, None, Depth::Bytes, None).await
+    }
+
+    #[tokio::test]
+    async fn issue_70_deep_verify_counts_pack_copies_not_deduplicated_names() -> Result<()> {
+        use crate::engine::progress::Count;
+        let data = b"two names, one pack";
+        let fx = build(&[("a", data), ("b", data)], 1, false).await?;
+        let id = blake3_keyed_bytes(data, &fx.naming_key);
+        let len = fs::metadata(fx.store(0)?.path(&id)?)?.len();
+        for missing in [false, true] {
+            if missing {
+                fx.store(0)?.remove(&id)?;
+            }
+            let progress = Progress::default();
+            let report = verify_reporting(
+                &fx.cfg,
+                "t",
+                None,
+                None,
+                Depth::Bytes,
+                None,
+                Reporting {
+                    progress: Some(&progress),
+                    ..Reporting::default()
+                },
+            )
+            .await?;
+            assert_eq!(report.pack_copies.missing, usize::from(missing));
+            assert!(progress.snapshot().is_none());
+            let sample = progress
+                .counting_snapshot()
+                .ok_or_else(|| anyhow!("missing pack progress"))?;
+            assert_eq!((sample.items, sample.bytes), (Some(1), Some(len)));
+            assert_eq!(
+                sample.done,
+                Count {
+                    items: 1,
+                    bytes: len
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_deep_repair_credits_damaged_and_missing_copies_before_repair() -> Result<()> {
+        let fx = setup(2).await?;
+        fs::write(fx.src.join("second"), b"a separate pack")?;
+        run_again(&fx).await?;
+        let damaged = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        let missing = blake3_keyed_bytes(b"a separate pack", &fx.naming_key);
+        let last = fx.store(1)?;
+        let catalog = fx.catalog()?;
+        let last_dest = catalog
+            .destinations()?
+            .pop()
+            .context("missing last destination")?
+            .id;
+        assert_eq!(catalog.packs_page(last_dest, i64::MIN, 3)?.len(), 2);
+        let bytes =
+            fs::metadata(last.path(&damaged)?)?.len() + fs::metadata(last.path(&missing)?)?.len();
+        cut_short(&last, &damaged)?;
+        last.remove(&missing)?;
+        let meter = Progress::default();
+        let report = verify_reporting(
+            &fx.cfg,
+            "t",
+            Some(fx.lock()?),
+            Some(fx.keys.clone()),
+            Depth::Bytes,
+            None,
+            Reporting {
+                progress: Some(&meter),
+                ..Reporting::default()
+            },
+        )
+        .await?;
+        assert_eq!((report.pack_copies.missing, report.damaged), (2, 1));
+        assert_eq!(report.repaired_by_copy, 2);
+        assert!(meter.snapshot().is_none());
+        let checked = meter.counting_snapshot().context("no pack checks")?;
+        assert_eq!((checked.done.items, checked.done.bytes), (2, bytes));
+        assert_eq!((checked.items, checked.bytes), (Some(2), Some(bytes)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue_70_counted_pack_work_agrees_with_each_page_boundary() -> Result<()> {
+        let fx = setup(2).await?;
+        fs::write(fx.src.join("second"), b"a separate pack")?;
+        run_again(&fx).await?;
+        let catalog = fx.catalog()?;
+        let [first, second] = catalog
+            .destinations()?
+            .try_into()
+            .map_err(|_| anyhow!("expected two destinations"))?;
+        let gone = blake3_keyed_bytes(b"hello world", &fx.naming_key);
+        fx.store(1)?.remove(&gone)?;
+        verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
+        let total = |dest, last| {
+            catalog
+                .packs_page_with_total(dest, i64::MIN, 1, Some(last))
+                .map(|(_, total)| total)
+        };
+        for destination in [first.id, second.id] {
+            let (mut first, mut items, mut bytes) = (i64::MIN, 0, 0);
+            assert_eq!(total(destination, first)?, Some((0, 0)));
+            while let Some(pack) = catalog.packs_page(destination, first, 1)?.pop() {
+                items += 1;
+                bytes += pack.len;
+                assert_eq!(total(destination, pack.id)?, Some((items, bytes)));
+                first = pack.id + 1;
+            }
+            assert!(items >= 2);
+            assert_eq!(total(destination, i64::MAX)?, Some((items, bytes)));
+        }
+        rusqlite::Connection::open(catalog.db_path())?
+            .execute_batch("DROP INDEX idx_packcopies_destination")?;
+        let (page, total) = catalog.packs_page_with_total(first.id, i64::MIN, 1, Some(i64::MAX))?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(total, None);
+        Ok(())
     }
 
     /// A copy that was cut short is not the blob: the size that the destination

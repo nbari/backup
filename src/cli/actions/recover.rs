@@ -1,5 +1,11 @@
 use crate::{
-    cli::{actions::Action, globals::GlobalArgs},
+    cli::{
+        actions::{
+            Action,
+            progress::{Display, without_line},
+        },
+        globals::GlobalArgs,
+    },
     engine::recover::{
         AfterAnswer, Contradicted, InstallFailed, Recovered, Recovery, Selection, Trusted, Witness,
         Witnessed,
@@ -18,6 +24,8 @@ use zeroize::Zeroizing;
 /// Returns an error if the backup cannot be recovered: see
 /// [`Recovery::begin`] and [`Recovery::recover`].
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    // There is nothing to draw until assembly starts, after the phrase prompt.
+    let progress = Display::start(&action, globals.quiet);
     let Action::Recover {
         name,
         from,
@@ -30,35 +38,29 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     };
     // The name is checked, and held, before the phrase is asked for.
     let recovery = Recovery::begin(&globals.home, &name)?;
+    let recovery =
+        recovery.with_progress(progress.as_ref().map(|display| display.counts().clone()));
     let (asked, shown, quiet) = (name.clone(), name.clone(), globals.quiet);
     let selection = Selection {
         generation,
         at_least,
     };
+    let confirm = |trusted: &Trusted| without_line(|| confirm_shown(&shown, quiet)(trusted));
     let recovered = match &reference {
         Some(reference) => {
             recovery
-                .recover_recipient(
-                    &from,
-                    reference,
-                    selection,
-                    ask(&asked, true),
-                    confirm_shown(&shown, quiet),
-                )
+                .recover_recipient(&from, reference, selection, ask(&asked, true), confirm)
                 .await
         }
         None => {
             recovery
-                .recover(
-                    &from,
-                    selection,
-                    ask(&asked, false),
-                    confirm_shown(&shown, quiet),
-                )
+                .recover(&from, selection, ask(&asked, false), confirm)
                 .await
         }
-    }
-    .inspect_err(|err| told_before_refusal(&mut std::io::stderr().lock(), err))?;
+    };
+    drop(progress);
+    let recovered =
+        recovered.inspect_err(|err| told_before_refusal(&mut std::io::stderr().lock(), err))?;
     // Found only in the look after the answer: told also to a quiet command.
     warn_damaged(
         &mut std::io::stderr().lock(),
@@ -99,8 +101,8 @@ fn confirm_shown(shown: &str, quiet: bool) -> impl FnOnce(&Trusted) -> Result<bo
     move |trusted| {
         let console = Console {
             out_is_terminal: std::io::stdout().is_terminal(),
-            out: std::io::stdout().lock(),
-            err: std::io::stderr().lock(),
+            out: std::io::stdout(),
+            err: std::io::stderr(),
             quiet,
         };
         confirm_on(console, shown, trusted, Tty::open)
