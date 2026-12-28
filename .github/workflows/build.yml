@@ -80,6 +80,9 @@ jobs:
           RUST_BACKTRACE: 1
         run: cargo test --locked -- --nocapture
 
+      - name: Load the LaunchAgent of docs/schedules.md
+        run: bash scripts/test-schedule-launchd.sh
+
       - name: Build (aarch64)
         uses: ./.github/actions/build-binary
         with:
