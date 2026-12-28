@@ -8,7 +8,8 @@ for phase in baseline candidate; do
     repo="$temp/$phase"
     git init -q -b sandbox "$repo"
     cd "$repo"
-    mkdir -p src .justfiles bin
+    mkdir -p src .justfiles .github/scripts bin
+    cp "$root/.github/scripts/project-watchers.sh" .github/scripts/
     cp "$root/.justfiles/release.just" .justfiles/
     cat > Cargo.toml <<'TOML'
 [package]
@@ -40,8 +41,8 @@ sed 's/version = "0.1.0"/version = "0.1.1"/' Cargo.toml > manifest.tmp
 mv manifest.tmp Cargo.toml
 STUB
     # External watchers and branch overrides belong to the caller, not this fixture.
-    printf '#!/bin/sh\nexit 1\n' > bin/pgrep
-    chmod +x bin/cargo-set-version bin/pgrep
+    printf '#!/bin/sh\nexit 0\n' > bin/ps
+    chmod +x bin/cargo-set-version bin/ps
     git add .
     git -c user.name=Test -c user.email=test@example.org commit -qm initial --no-gpg-sign
     git remote add origin "$repo"
@@ -59,6 +60,57 @@ STUB
     fi
     echo "Passed: failed $phase gate preserved the staged and unstaged changes"
 done
+
+# Only a cargo-watch that may concern the project holds a bump back. The process
+# is real, for its directory; what ps tells of it is given.
+mkdir -p "$temp/watch/project/src" "$temp/watch/other" "$temp/watch/bin"
+watch=$(cd "$temp/watch" && pwd -P)
+cat > "$watch/bin/ps" <<'STUB'
+#!/bin/sh
+case "$*" in
+    "-axo pid=,ucomm=") printf '    1 init\n%s %s\n' "$WATCHER" "$COMMAND" ;;
+    "-ww -o args= -p $WATCHER") printf '%s\n' "$ARGUMENTS" ;;
+    "-p $WATCHER") kill -0 "$WATCHER" ;;
+    *) exit 2 ;;
+esac
+STUB
+chmod +x "$watch/bin/ps"
+expect_watcher() {
+    local wanted=$1 directory=$2 command=$3 arguments=$4 watcher got
+    cd "$directory"
+    sleep 60 &
+    watcher=$!
+    cd "$watch"
+    got=$(WATCHER=$watcher COMMAND=$command ARGUMENTS=$arguments PATH="$watch/bin:$PATH" \
+        bash "$root/.github/scripts/project-watchers.sh" "$watch/project")
+    kill "$watcher"
+    wait "$watcher" 2>/dev/null || true
+    if [[ "$wanted" == held && "$got" != "$watcher" || "$wanted" == free && -n "$got" ]]; then
+        echo "$command in $directory with '$arguments': expected $wanted, found '$got'" >&2
+        exit 1
+    fi
+}
+tool=/opt/bin/cargo-watch
+expect_watcher held "$watch/project" cargo-watch "$tool watch -x test"
+expect_watcher held "$watch/project/src" "$tool" "$tool watch -x test"
+expect_watcher held "$watch" "$tool" "$tool watch -x test"
+expect_watcher held "$watch/other" "$tool" "$tool watch -w ../project"
+expect_watcher held "$watch/other" "$tool" "$tool watch -s 'cd \"$watch/project\" && make'"
+expect_watcher held "$watch/project" "$tool" ""
+ln -s "$watch/project" "$watch/other/link"
+expect_watcher held "$watch/other" "$tool" "$tool watch -w link/src -x test"
+expect_watcher held "$watch/other" "$tool" "$tool watch -w link"
+ln -s "$watch/project/src" "$watch/other/below"
+touch "$watch/project/src/file"
+ln -s "$watch/project/src/file" "$watch/other/alias"
+expect_watcher held "$watch/other" "$tool" "$tool watch -w below/.. -x test"
+expect_watcher held "$watch/other" "$tool" "$tool watch -w ./alias -x test"
+mkdir "$watch/elsewhere"
+ln -s "$watch/elsewhere" "$watch/other/away"
+expect_watcher free "$watch/other" "$tool" "$tool watch -w away -x test"
+expect_watcher free "$watch/other" "$tool" "$tool watch -w ../elsewhere -x test"
+expect_watcher free "$watch/project" bash "bash -c 'echo cargo-watch'"
+echo "Passed: only a cargo-watch that may concern this project holds a bump back"
 
 # Exercise the same helper used by the candidate hook and by GitHub Actions.
 mkdir "$temp/notes"
