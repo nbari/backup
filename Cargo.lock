@@ -159,7 +159,7 @@ dependencies = [
  "jiff",
  "libc",
  "md5",
- "quick-xml 0.43.0",
+ "quick-xml",
  "r2d2",
  "r2d2_sqlite",
  "rand 0.10.5",
@@ -1489,21 +1489,11 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.112"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "quick-xml"
-version = "0.42.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
-dependencies = [
- "memchr",
- "serde",
 ]
 
 [[package]]
@@ -1919,9 +1909,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "s3m-core"
-version = "0.29.1"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "664c26e80709fbb19014be1ca33fd8ab06f86e375904783f5f068d8a056bdb71"
+checksum = "1ee22de6f9fbc71781d2db0b89d87370200f4f09759fbfdbe508d9805546bd48"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1942,7 +1932,7 @@ dependencies = [
  "log",
  "md5",
  "percent-encoding",
- "quick-xml 0.42.0",
+ "quick-xml",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",
@@ -2303,9 +2293,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
