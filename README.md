@@ -3388,7 +3388,7 @@ differ.
 
 ```text
 Backup "mybackup": not ok
-Catalog format:       48
+Catalog format:       49
 Versions:             2 completed, 0 pruned
 Latest version:       2, completed 2026-12-19 19:02:30 UTC (0s ago)
 
@@ -3466,7 +3466,7 @@ output stays empty:
   "reasons": [
     "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there"
   ],
-  "catalog_format": 48,
+  "catalog_format": 49,
   "versions": {
     "completed": 2,
     "pruned": 0
@@ -3618,7 +3618,20 @@ at a time (for example under `flock`).
 Catalog format 48 (0.5.1) and later formats are carried forward by migration
 steps. Published heads of format 3, catalog pieces and manifests with
 envelope framing 2, and the destination marker of 0.5.1 stay readable.
-This release still writes format 48, so there is no migration yet.
+
+Release 0.5.5 writes format 49, which records extended attributes and access
+control lists. If you use a release from 0.5.1 up to 0.5.4:
+
+- Install 0.5.5 and run `backup run NAME` once. That run brings the catalog
+  forward and keeps the old one beside it as `NAME.db.format-48`, which takes as
+  much space again. Until then `status`, `restore`, `verify`, `export` and
+  `run --dry-run` only ask for that run.
+- Releases before 0.5.5 cannot open the catalog afterwards, nor recover from
+  what 0.5.5 has published. Upgrade each machine you may recover on as well.
+- The first run opens every file once to look at its attributes. It does not
+  read unchanged content again.
+- Versions made before the upgrade have no attributes or access control lists
+  on record and restore as they did.
 
 The [0.5.1 capture recipe](tests/fixtures/compat/0.5.1/README.md) describes
 the backup made with that release for upgrade testing. Checkout tests

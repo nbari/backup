@@ -53,8 +53,8 @@ A command that writes to a catalog or to a destination works under the backup's
 lock (`CatalogLock` in `src/engine/lock.rs`): `prune`, `run` and `verify --repair` are
 given it by the caller, which takes it before anything else; `edit` and `new`
 take it themselves. The first writing command brings a supported older
-catalog forward under that lock before opening it (`MIGRATIONS` is empty
-at format 48). The migration takes the exclusive `{name}.read` lock (a
+catalog forward under that lock before opening it (`MIGRATIONS` has
+one step for each format after 48). The migration takes the exclusive `{name}.read` lock (a
 reader holding it makes the command exit with 75, or wait with `--wait`)
 and keeps a pre-migration SQLite copy as
 `{name}.db.format-{N}`. Publish without replacement. Reuse only a
