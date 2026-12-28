@@ -877,6 +877,8 @@ async fn zero_chunks_restore_as_internal_and_trailing_holes() -> Result<()> {
     let reports_holes = seek(&probe, SeekFrom::Hole(0)).is_ok_and(|offset| offset == BLOCK as u64)
         && seek(&probe, SeekFrom::Hole((2 * BLOCK) as u64))
             .is_ok_and(|offset| offset == (3 * BLOCK) as u64);
+    // UFS on FreeBSD keeps the last block of a file, a hole or not.
+    let holds_the_end = seek(&probe, SeekFrom::Data((3 * BLOCK) as u64)).is_ok();
     for name in ["sparse", "twin"] {
         let path = fx.restored(&out, name);
         let file = File::open(&path)?;
@@ -892,10 +894,12 @@ async fn zero_chunks_restore_as_internal_and_trailing_holes() -> Result<()> {
                 seek(&file, SeekFrom::Hole((2 * BLOCK) as u64))?,
                 (3 * BLOCK) as u64
             );
-            assert_eq!(
-                seek(&file, SeekFrom::Data((3 * BLOCK) as u64)),
-                Err(rustix::io::Errno::NXIO)
-            );
+            if !holds_the_end {
+                assert_eq!(
+                    seek(&file, SeekFrom::Data((3 * BLOCK) as u64)),
+                    Err(rustix::io::Errno::NXIO)
+                );
+            }
         }
     }
     Ok(())

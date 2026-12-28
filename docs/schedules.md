@@ -169,5 +169,10 @@ With a stand-in for `backup` whose `run` and `status` each returned 0, 1 and 75:
   same units ran as user units: the timer started the job, a failure
   started the failure service, and a busy `run` with a good `status` did not.
 
-The LaunchAgent parses as a property list, but was not loaded on macOS. The cron
-line was not run by cron on FreeBSD.
+On FreeBSD 14.4, cron ran the line as `alice` at its time. It mailed the message
+when `run` returned 1 or `status` returned 75, and nothing when `run` returned
+75 and `status` 0.
+
+The LaunchAgent is loaded on macOS by `scripts/test-schedule-launchd.sh`, which
+the CI runs: launchd starts it at its time, the output is in the two files, and
+the job has the exit status of the script.
