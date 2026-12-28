@@ -36,6 +36,12 @@ pub struct Attributes {
     pub mtime_nsec: u32,
 }
 
+impl Attributes {
+    pub(crate) fn same_access(self, other: Self) -> bool {
+        (self.mode, self.uid, self.gid) == (other.mode, other.uid, other.gid)
+    }
+}
+
 /// An entry that is not a regular file, with what a restore needs to make it
 /// again. It has no content, and nothing of it is read but its link target.
 #[derive(Clone, Debug, Eq, PartialEq)]

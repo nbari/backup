@@ -251,7 +251,8 @@ impl Snapshot {
 #[tokio::test(flavor = "current_thread")]
 async fn release_051_reports_only_the_unrepresentable_name() -> Result<()> {
     let _formats = super::test_formats(super::UPGRADE);
-    let (original, listing) = super::migrated(&data().join("t.db"))?;
+    let (original, listing) =
+        super::migrated(&data().join("t.db"), super::UPGRADE, super::CHANGES)?;
     let capture = Capture::read()?;
     let cfg = super::temp_config()?;
     capture.relocate(

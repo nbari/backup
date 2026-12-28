@@ -93,6 +93,34 @@ restoring and comparing a file. See [Usage](#usage) for more.
 
 ## Current status
 
+Scans record extended attributes of regular files and directories: `user.*`
+except `user.overlay.*` on Linux, ordinary attributes (including resource
+forks) on macOS, and the user namespace on FreeBSD. Linux access and default
+ACLs are also recorded. Each value and ACL is limited to 64 KiB; ordinary
+attributes share a limit of 256 names and 256 KiB per entry. Values are in
+clear in the private local catalog and sealed in catalog publications.
+Exports contain neither names nor values. **Restore does not apply the
+recorded extended attributes or ACLs yet.**
+
+Scans report missing attributes by kind, with a count and up to four affected
+paths, never values. This includes oversize and unreadable attributes, file
+capabilities, and ACL kinds not kept (including NFSv4, macOS and FreeBSD ACLs).
+Each recorded version also reports how many of its entries have missing
+attributes or ACLs, including entries reused from earlier runs.
+On Linux a readable NFSv4 ACL with only non-inheriting allow/deny entries for
+`OWNER@`, `GROUP@` and `EVERYONE@` is treated as mode-only, with no omission.
+NFSv4 ACLs are not saved or restored. Other or unreadable NFSv4 ACLs are
+recorded as unknown; the planned ACL restore will make those entries private
+to their owner rather than trust the recorded mode alone.
+Scans silently ignore security labels (`security.selinux`, `security.ima`,
+`security.evm`, Smack and others), `trusted.*`, `user.overlay.*`,
+system-managed macOS names such as `com.apple.provenance`, and file flags.
+Attributes of links and special files are not queried.
+
+On Linux an attribute-only change can invalidate the content cache, so the next
+run reads the file again; held chunks need not be packed again. On macOS a
+resource fork within the size limit may update the file's access time when read.
+
 Implemented:
 
 - create named backup definitions

@@ -27,7 +27,36 @@ const RELEASE_SCHEMA: &str = include_str!("../../../../tests/fixtures/catalog/sc
 
 // One independent change to the release listing per step, in migration order.
 type Change = fn(&mut String) -> Result<()>;
-const CHANGES: &[Change] = &[];
+const CHANGES: &[Change] = &[|listing| {
+    use std::fmt::Write as _;
+    let mut next = String::with_capacity(listing.len());
+    let mut suffix = "";
+    for line in listing.lines() {
+        if let Some(table) = line.strip_prefix("table ") {
+            suffix = "";
+            if table.starts_with("Chunks ") {
+                next.push_str("table AttributeSets set_id,hash,data\n");
+            } else if table.starts_with("Config ") {
+                writeln!(&mut next, "{line}\n  \"minimum_release:49\" \"0.5.5\"")?;
+                continue;
+            } else if table.starts_with("Entries ") {
+                writeln!(
+                    &mut next,
+                    "{line},attrs_id,attrs_state,access_acl,default_acl,attrs_missing,attrs_system"
+                )?;
+                suffix = " NULL 0 0 0 0 NULL";
+                continue;
+            } else if table.starts_with("StatCache ") {
+                writeln!(&mut next, "{line},attrs_seen")?;
+                suffix = " 0";
+                continue;
+            }
+        }
+        writeln!(&mut next, "{line}{suffix}")?;
+    }
+    *listing = next;
+    Ok(())
+}];
 
 fn check_formats(chain: Formats, changes: &[Change]) -> Result<()> {
     ensure!(chain.oldest == 48, "The catalog floor moved from 48");

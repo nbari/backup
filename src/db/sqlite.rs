@@ -25,6 +25,7 @@ use std::{
 };
 use x25519_dalek::PublicKey;
 
+mod attributes;
 mod check;
 mod contents;
 mod delete_intents;
@@ -49,7 +50,7 @@ pub use packs::{PackEntry, PackProposal, RecipientWrap, WriteIntent};
 pub(crate) use prune::PruneRecord;
 pub(crate) use prune::{OrphanSummary, PackRetirements, PlannedPrune, RepackLimits, RetentionMark};
 pub use recipients::{Begun, Recipient, RecipientState, Unwrapped};
-pub(crate) use scan_files::{SCAN_BATCH, ScanFile, ScanFiles};
+pub(crate) use scan_files::{AttributeLook, SCAN_BATCH, ScanFile, ScanFiles};
 pub use status::{
     CatalogStatus, Coverage, Deletes, DestinationStatus, LatestVersion, Publication,
     REFUSALS_SHOWN, Tally,
@@ -100,7 +101,7 @@ pub use status::{
 ///
 /// Format 48 (0.5.1) is the permanent floor. Raise only the current format
 /// and add a migration and embedded schema for each new format.
-pub(crate) const CATALOG_FORMAT: i64 = 48;
+pub(crate) const CATALOG_FORMAT: i64 = 49;
 pub(crate) const OLDEST_FORMAT: i64 = 48;
 
 /// The highest generation a catalog allocates. A threshold one above it
@@ -128,7 +129,7 @@ const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
 /// trust ([`SqliteCatalog::cached_directory`]), by name.
 #[derive(Debug, Default)]
 pub struct CachedFiles {
-    files: HashMap<OsString, (ContentId, Signature)>,
+    files: HashMap<OsString, (ContentId, Signature, bool)>,
     /// The fields the observation of a file was not checked on, for the
     /// files that have any (`StatCache.weak`): apart, and empty unless a run
     /// left a field out, so that a file costs no more memory without them.
@@ -149,7 +150,7 @@ impl CachedFiles {
         signature: &Signature,
         unchecked: Unchecked,
     ) -> Option<(ContentId, Unchecked)> {
-        let (id, cached) = self.files.get(name)?;
+        let (id, cached, _) = self.files.get(name)?;
         let weak = if self.weak.is_empty() {
             Unchecked::NONE
         } else {
@@ -157,6 +158,14 @@ impl CachedFiles {
         };
         (unchecked.has(weak) && signature.matches_but(cached, unchecked))
             .then(|| (*id, weak.with(signature.differing(cached, unchecked))))
+    }
+
+    pub(crate) fn attribute_evidence(&self, name: &OsStr, signature: &Signature) -> (bool, bool) {
+        self.files
+            .get(name)
+            .map_or((false, false), |(_, seen, attrs)| {
+                (seen == signature, *attrs)
+            })
     }
 }
 
@@ -2141,6 +2150,7 @@ impl SqliteCatalog {
             groups,
             carried: &carried,
             scan_files: &files,
+            attribute_sets: attributes::Sets::default(),
             carried_parent: None,
             // Read only where something is carried (see [`Recording::end`]).
             others: if carried.is_empty() {
@@ -2163,7 +2173,7 @@ impl SqliteCatalog {
                 continue;
             };
             tx.prepare_cached(
-                "UPDATE StatCache SET racy = 1
+                "UPDATE StatCache SET racy = 1, attrs_seen = 0
                  WHERE entry_id = (
                      SELECT Entries.entry_id FROM Entries
                      JOIN Paths ON Paths.path_id = Entries.path_id
@@ -2301,7 +2311,7 @@ impl SqliteCatalog {
         let mut stmt = conn.prepare_cached(
             "SELECT Entries.name, Contents.hash, StatCache.size, StatCache.mtime_ns,
                     StatCache.ctime_ns, StatCache.ino, StatCache.dev, StatCache.nlink,
-                    StatCache.weak
+                    StatCache.weak, StatCache.attrs_seen
              FROM Paths
              JOIN Entries ON Entries.path_id = Paths.path_id
              JOIN StatCache ON StatCache.entry_id = Entries.entry_id
@@ -2323,17 +2333,38 @@ impl SqliteCatalog {
                     nlink: from_stored(row.get(7)?),
                 },
                 Unchecked::from_bits(row.get(8)?),
+                row.get(9)?,
             ))
         })?;
         let mut cached = CachedFiles::default();
         for row in rows {
-            let (name, id, signature, weak) = row?;
+            let (name, id, signature, weak, attrs_seen) = row?;
             if weak != Unchecked::NONE {
                 cached.weak.insert(name.clone(), weak);
             }
-            cached.files.insert(name, (id, signature));
+            cached.files.insert(name, (id, signature, attrs_seen));
         }
         Ok(cached)
+    }
+
+    pub(crate) fn stored_attribute_bytes(&self) -> Result<u64> {
+        let bytes: i64 = self.pool.get()?.query_row(
+            "SELECT COALESCE(sum(length(data)), 0) FROM AttributeSets",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(bytes)?)
+    }
+
+    /// Count the entries of the version just recorded, including carried entries.
+    pub(crate) fn current_missing_attributes(&self) -> Result<u64> {
+        let count: i64 = self.pool.get()?.query_row(
+            "SELECT count(*) FROM Entries INDEXED BY idx_entries_attrs_missing
+             WHERE last_version IS NULL AND attrs_missing != 0",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(count)?)
     }
 
     /// Query restorable path/hash entries for a version.
@@ -2933,6 +2964,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     tx.execute_batch(packs::SCHEMA)?;
     tx.execute_batch(delete_intents::SCHEMA)?;
     tx.execute_batch(contents::SCHEMA)?;
+    tx.execute_batch(attributes::SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     migrate::release::stamp_current(&tx)?;
     tx.commit()?;
@@ -4512,7 +4544,7 @@ struct Found<'a> {
 #[derive(Clone, Copy)]
 enum FoundEntry<'a> {
     /// A regular file, with the content it was scanned with.
-    File(&'a ScannedFile),
+    File(&'a ScannedFile, bool, Option<attributes::Metadata>),
     /// An entry of another kind, which has no content.
     Other(&'a ScannedEntry),
 }
@@ -4560,6 +4592,7 @@ struct Recording<'a> {
     groups: HashMap<&'a Path, i64>,
     carried: &'a Carried,
     scan_files: &'a Connection,
+    attribute_sets: attributes::Sets,
     carried_parent: Option<(PathBuf, bool)>,
     /// The paths of the entries that are not regular files the scan saw: one
     /// it saw under a key other than the one it is carried under is not kept
@@ -4621,12 +4654,18 @@ impl Recording<'_> {
                         cmp::Ordering::Greater => break,
                     }
                 }
+                let attrs = attributes::Metadata::staged(file, 20)?
+                    .map(|attrs| {
+                        self.attribute_sets
+                            .transfer(self.conn, self.scan_files, attrs)
+                    })
+                    .transpose()?;
                 names.record(
                     self,
                     &Found {
                         directory: &directory,
                         name,
-                        entry: FoundEntry::File(&scan_files::scanned(file)?),
+                        entry: FoundEntry::File(&scan_files::scanned(file)?, file.get(19)?, attrs),
                     },
                 )?;
                 row = scanned.next()?;
@@ -4660,25 +4699,47 @@ impl Recording<'_> {
         entry: &Found<'_>,
     ) -> Result<()> {
         match entry.entry {
-            FoundEntry::File(file) => {
+            FoundEntry::File(file, attrs_seen, attrs) => {
                 let group = self.groups.get(file.path.as_path()).copied();
-                if active.same_file(file, group) {
+                let same_file = active.same_file(file, group);
+                let (attrs, attrs_seen) = match attrs {
+                    Some(attrs) => (attrs, attrs_seen),
+                    None if active.kind != "file" => (attributes::Metadata::default(), false),
+                    None if !same_file
+                        && !active.attributes.same_access(file.observed.attributes) =>
+                    {
+                        (active.attrs.access_unconfirmed(self.conn, false)?, false)
+                    }
+                    None => (active.attrs, attrs_seen),
+                };
+                let cache = CacheRow::of(file, attrs_seen);
+                if same_file && active.attrs.same(attrs) {
                     // A file seen as it was: its cache row is written only
                     // when what was seen of it changed.
-                    let cache = CacheRow::of(file);
                     if active.cache != Some(cache) {
                         observe(self.conn, active.entry_id, cache)?;
                     }
                 } else {
                     self.close(active.entry_id)?;
-                    self.start_file(path_id, entry, file, group)?;
+                    self.start_file(path_id, entry, file, group, (cache, attrs))?;
                 }
                 self.recorded();
             }
             FoundEntry::Other(other) => {
-                if !active.same_other(other) {
+                let attrs = match self.other_attributes(other)? {
+                    Some(attrs) => attrs,
+                    None if other.special == Special::Directory && active.kind == "dir" => {
+                        if active.attributes.same_access(other.attributes) {
+                            active.attrs
+                        } else {
+                            active.attrs.access_unconfirmed(self.conn, true)?
+                        }
+                    }
+                    None => attributes::Metadata::default(),
+                };
+                if !active.same_other(other) || !active.attrs.same(attrs) {
                     self.close(active.entry_id)?;
-                    self.start_other(path_id, entry, other)?;
+                    self.start_other(path_id, entry, other, attrs)?;
                 }
             }
         }
@@ -4688,12 +4749,21 @@ impl Recording<'_> {
     /// A name the scan saw that is not active starts an entry.
     fn unseen(&mut self, path_id: &mut Option<i64>, entry: &Found<'_>) -> Result<()> {
         match entry.entry {
-            FoundEntry::File(file) => {
+            FoundEntry::File(file, attrs_seen, attrs) => {
                 let group = self.groups.get(file.path.as_path()).copied();
-                self.start_file(path_id, entry, file, group)?;
+                self.start_file(
+                    path_id,
+                    entry,
+                    file,
+                    group,
+                    (CacheRow::of(file, attrs_seen), attrs.unwrap_or_default()),
+                )?;
                 self.recorded();
             }
-            FoundEntry::Other(other) => self.start_other(path_id, entry, other)?,
+            FoundEntry::Other(other) => {
+                let attrs = self.other_attributes(other)?.unwrap_or_default();
+                self.start_other(path_id, entry, other, attrs)?;
+            }
         }
         Ok(())
     }
@@ -4702,11 +4772,12 @@ impl Recording<'_> {
     /// record already (it was stored when it was read, or it is of a version
     /// that has it), and the entry starts with what was seen of it.
     fn start_file(
-        &self,
+        &mut self,
         path_id: &mut Option<i64>,
         entry: &Found<'_>,
         file: &ScannedFile,
         group: Option<i64>,
+        (cache, attrs): (CacheRow, attributes::Metadata),
     ) -> Result<()> {
         let path_id = directory_id(self.conn, path_id, entry.directory)?;
         let content_id = self
@@ -4723,16 +4794,30 @@ impl Recording<'_> {
             self.version,
             file,
         )?;
-        observe(self.conn, entry_id, CacheRow::of(file))
+        attrs.write(self.conn, entry_id, &mut self.attribute_sets)?;
+        observe(self.conn, entry_id, cache)
+    }
+
+    fn other_attributes(&mut self, other: &ScannedEntry) -> Result<Option<attributes::Metadata>> {
+        if other.special == Special::Directory
+            && let Some(look) = scan_files::directory_attributes(self.scan_files, &other.path)?
+        {
+            return self
+                .attribute_sets
+                .transfer(self.conn, self.scan_files, look)
+                .map(Some);
+        }
+        Ok(None)
     }
 
     /// Start the entry of what the scan saw at `entry` that is not a regular
     /// file.
     fn start_other(
-        &self,
+        &mut self,
         path_id: &mut Option<i64>,
         entry: &Found<'_>,
         other: &ScannedEntry,
+        attrs: attributes::Metadata,
     ) -> Result<()> {
         let path_id = directory_id(self.conn, path_id, entry.directory)?;
         let attributes = other.attributes;
@@ -4757,7 +4842,11 @@ impl Recording<'_> {
                 attributes.mtime_sec,
                 attributes.mtime_nsec,
             ])?;
-        Ok(())
+        attrs.write(
+            self.conn,
+            self.conn.last_insert_rowid(),
+            &mut self.attribute_sets,
+        )
     }
 
     /// End the entry of a name that is not there any more: it takes its cache
@@ -4885,6 +4974,7 @@ struct Active {
     torn: bool,
     link_group: Option<i64>,
     cache: Option<CacheRow>,
+    attrs: attributes::Metadata,
 }
 
 impl Active {
@@ -4939,11 +5029,12 @@ struct CacheRow {
     nlink: u64,
     racy: bool,
     weak: u8,
+    attrs_seen: bool,
 }
 
 impl CacheRow {
     /// What the scan saw of `file`.
-    fn of(file: &ScannedFile) -> Self {
+    fn of(file: &ScannedFile, attrs_seen: bool) -> Self {
         let seen = file.observed.signature;
         Self {
             size: seen.size,
@@ -4954,6 +5045,7 @@ impl CacheRow {
             nlink: seen.nlink,
             racy: file.racy || file.torn,
             weak: file.weak.bits(),
+            attrs_seen,
         }
     }
 }
@@ -4967,7 +5059,9 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
                 Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec,
                 Entries.mtime_nsec, Entries.torn, Entries.link_group, StatCache.entry_id,
                 StatCache.size, StatCache.mtime_ns, StatCache.ctime_ns, StatCache.ino,
-                StatCache.dev, StatCache.nlink, StatCache.racy, StatCache.weak
+                StatCache.dev, StatCache.nlink, StatCache.racy, StatCache.weak,
+                StatCache.attrs_seen, Entries.attrs_id, Entries.attrs_state,
+                Entries.access_acl, Entries.default_acl, Entries.attrs_missing, Entries.attrs_system
          FROM Paths
          JOIN Entries ON Entries.path_id = Paths.path_id
          LEFT JOIN Contents ON Contents.content_id = Entries.content_id
@@ -4989,6 +5083,7 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
                 nlink: from_stored(row.get(21)?),
                 racy: row.get(22)?,
                 weak: row.get(23)?,
+                attrs_seen: row.get(24)?,
             })
         } else {
             None
@@ -5014,6 +5109,14 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
             torn: row.get(13)?,
             link_group: row.get(14)?,
             cache,
+            attrs: attributes::Metadata {
+                id: row.get(25)?,
+                state: row.get(26)?,
+                access: row.get(27)?,
+                default: row.get(28)?,
+                missing: row.get(29)?,
+                system: row.get(30)?,
+            },
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -5056,12 +5159,13 @@ fn directory_id(conn: &Connection, path_id: &mut Option<i64>, directory: &[u8]) 
 /// when there is none.
 fn observe(conn: &Connection, entry_id: i64, seen: CacheRow) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak, attrs_seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (entry_id) DO UPDATE SET
              size = excluded.size, mtime_ns = excluded.mtime_ns,
              ctime_ns = excluded.ctime_ns, ino = excluded.ino, dev = excluded.dev,
-             nlink = excluded.nlink, racy = excluded.racy, weak = excluded.weak",
+             nlink = excluded.nlink, racy = excluded.racy, weak = excluded.weak,
+             attrs_seen = excluded.attrs_seen",
     )?
     .execute(params![
         entry_id,
@@ -5073,6 +5177,7 @@ fn observe(conn: &Connection, entry_id: i64, seen: CacheRow) -> Result<()> {
         to_stored(seen.nlink),
         seen.racy,
         seen.weak,
+        seen.attrs_seen,
     ])?;
 
     Ok(())

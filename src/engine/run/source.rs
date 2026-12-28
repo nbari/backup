@@ -1,11 +1,12 @@
 //! Observe each source and read its bytes only when the scan needs them.
 
 use super::{
-    LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader, Stop, Unchecked, Volumes,
-    log_key_cache, log_skipped_entry, packs::ScanPacking,
+    AttributeLook, LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader, Stop,
+    Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking,
 };
 use crate::engine::progress::{Progress, ScanRead};
 use crate::utils::{
+    attributes::{self, Notices, Snapshot},
     format::escaped_path,
     hash::{ReadObservation, hash_read, open_plain_at},
     stat::Observed,
@@ -15,14 +16,15 @@ use rustix::fs::{AtFlags, FileType, statat};
 use std::{
     collections::HashSet,
     io::{self, Read},
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, PoisonError},
     time::SystemTime,
 };
 
 pub(super) struct SourceScan {
-    cache: Option<Arc<StatCacheReader>>,
+    cache: Arc<StatCacheReader>,
+    rehash: bool,
     key_caches: HashSet<(u64, u64)>,
     naming_key: NamingKey,
     packing: Option<Arc<ScanPacking>>,
@@ -30,6 +32,10 @@ pub(super) struct SourceScan {
     stop: Stop,
     _lock: LockShare,
     linked_reads: InFlightLinks,
+    volumes: Arc<Volumes>,
+    notices: Arc<Notices>,
+    #[cfg(test)]
+    attribute_open: Option<super::packs::testing::AttributeOpen>,
 }
 
 /// Coordinate cache misses for names of the same file.
@@ -68,7 +74,7 @@ impl Drop for LinkRead<'_> {
 }
 
 enum CacheLook {
-    Hit(ScannedFile),
+    Hit(Scanned),
     Link(Observed),
     Miss,
 }
@@ -97,10 +103,10 @@ impl<R: Read> Read for SourceReader<'_, R> {
 }
 
 impl SourceScan {
-    pub(super) fn new(ctx: &ScanCtx<'_>, volumes: Arc<Volumes>) -> Self {
+    pub(super) fn new(ctx: &ScanCtx<'_>, volumes: Arc<Volumes>, notices: Arc<Notices>) -> Self {
         Self {
-            cache: (!ctx.rehash)
-                .then(|| Arc::new(StatCacheReader::new(ctx.catalog.clone(), volumes))),
+            cache: Arc::new(StatCacheReader::new(ctx.catalog.clone(), volumes.clone())),
+            rehash: ctx.rehash,
             key_caches: ctx.key_caches.files.clone(),
             naming_key: ctx.naming_key.clone(),
             packing: ctx.packing.clone(),
@@ -108,6 +114,13 @@ impl SourceScan {
             stop: ctx.stop.clone(),
             _lock: ctx.lock.clone(),
             linked_reads: InFlightLinks::default(),
+            volumes,
+            notices,
+            #[cfg(test)]
+            attribute_open: super::packs::testing::HOOKS
+                .try_with(|hooks| hooks.attribute_open.clone())
+                .ok()
+                .flatten(),
         }
     }
 
@@ -119,17 +132,14 @@ impl SourceScan {
     ) -> Result<Option<Scanned>> {
         let cached = self.cached(&path, directory.clone()).await?;
         let result = match cached {
-            CacheLook::Hit(file) if self.is_key_cache(&file.observed) => ReadFile::KeyCache,
-            CacheLook::Hit(file) => ReadFile::Found(Scanned {
-                file,
-                read: false,
-                cached: true,
-                sealed: false,
-            }),
+            CacheLook::Hit(scanned) if self.is_key_cache(&scanned.file.observed) => {
+                ReadFile::KeyCache
+            }
+            CacheLook::Hit(scanned) => ReadFile::Found(scanned),
             look => {
                 let (scan, opened_path) = (self.clone(), path.clone());
                 let job = move |packing: Option<&ScanPacking>| {
-                    scan.read_or_link(opened_path, &directory, look, packing)
+                    scan.read_or_link(opened_path, &directory, &look, packing)
                 };
                 match &self.packing {
                     Some(packing) => packing.read(move |packing| job(Some(packing))).await?,
@@ -172,11 +182,24 @@ impl SourceScan {
         }
     }
 
-    async fn cached(&self, path: &Path, directory: Arc<OwnedFd>) -> Result<CacheLook> {
-        let Some(cache) = self.cache.clone() else {
+    pub(super) fn directory_attributes(
+        &self,
+        fd: BorrowedFd<'_>,
+        observed: Observed,
+        path: &Path,
+    ) -> Snapshot {
+        let look = attributes::stable(fd, observed, true, true);
+        self.notices.note(look.missing, path);
+        look
+    }
+
+    async fn cached(self: &Arc<Self>, path: &Path, directory: Arc<OwnedFd>) -> Result<CacheLook> {
+        if self.rehash {
             return Ok(CacheLook::Miss);
-        };
+        }
+        let cache = self.cache.clone();
         let path = path.to_path_buf();
+        let scan = self.clone();
         tokio::task::spawn_blocking(move || {
             let clock = SystemTime::now();
             let Ok(observed) = observe_at(&path, &directory) else {
@@ -188,7 +211,14 @@ impl SourceScan {
                 .and_then(|(parent, name)| {
                     let unchecked = cache.volumes.unchecked_on(observed.signature.dev)?;
                     match cache.directory(parent) {
-                        Ok(files) => files.unchanged(name, &observed.signature, unchecked),
+                        Ok(files) => files.unchanged(name, &observed.signature, unchecked).map(
+                            |(hash, weak)| {
+                                let trust = scan.volumes.trust_attributes(observed.signature.dev);
+                                let (full, seen) =
+                                    files.attribute_evidence(name, &observed.signature);
+                                (hash, weak, trust, full, seen)
+                            },
+                        ),
                         Err(err) => {
                             tracing::debug!(
                                 "the stat cache could not be used, the file is read: {err:#}"
@@ -197,14 +227,39 @@ impl SourceScan {
                         }
                     }
                 });
-            if let Some((hash, weak)) = hit {
-                return CacheLook::Hit(ScannedFile {
-                    path,
-                    hash,
-                    observed,
-                    racy: false,
-                    torn: false,
-                    weak,
+            if let Some((hash, weak, trust, full, seen)) = hit {
+                let checked = weak == Unchecked::NONE;
+                let attrs = if trust && full && seen && checked {
+                    AttributeLook::Cached
+                } else if scan.is_key_cache(&observed) {
+                    AttributeLook::NotSeen
+                } else {
+                    let look = scan.look_only(&path, &directory, observed, checked);
+                    if !look.reusable()
+                        && full
+                        && trust
+                        && checked
+                        && check_named(&path, &directory, observed).is_ok()
+                    {
+                        AttributeLook::NotSeen
+                    } else {
+                        let seen = look.reusable() && !observed.is_racy(clock) && trust;
+                        AttributeLook::Read(look, seen)
+                    }
+                };
+                return CacheLook::Hit(Scanned {
+                    file: ScannedFile {
+                        path,
+                        hash,
+                        observed,
+                        racy: false,
+                        torn: false,
+                        weak,
+                    },
+                    read: false,
+                    cached: true,
+                    sealed: false,
+                    attrs,
                 });
             }
             if observed.signature.nlink > 1 && !observed.is_racy(clock) {
@@ -217,14 +272,43 @@ impl SourceScan {
         .context("Stat cache worker stopped")
     }
 
+    fn look_only(
+        &self,
+        path: &Path,
+        directory: &OwnedFd,
+        listed: Observed,
+        record_access: bool,
+    ) -> Snapshot {
+        let look = || -> std::result::Result<Snapshot, u8> {
+            let name = path.file_name().ok_or(attributes::UNSTABLE)?;
+            check_named(path, directory, listed)?;
+            #[cfg(test)]
+            if let Some(open) = &self.attribute_open {
+                open(path).map_err(|err| look_error(&err))?;
+            }
+            let file = open_plain_at(directory.as_fd(), name)
+                .map_err(|err| look_error(&err))?
+                .ok_or(attributes::UNSTABLE)?;
+            if Observed::of(&file.metadata().map_err(|err| look_error(&err))?) != listed {
+                return Err(attributes::UNSTABLE);
+            }
+            let snapshot = attributes::stable(file.as_fd(), listed, false, record_access);
+            check_named(path, directory, listed)?;
+            Ok(snapshot)
+        };
+        let look = look().unwrap_or_else(|bit| Snapshot::failed(false, bit));
+        self.notices.note(look.missing, path);
+        look
+    }
+
     fn read_or_link(
         &self,
         path: PathBuf,
         directory: &OwnedFd,
-        look: CacheLook,
+        look: &CacheLook,
         packing: Option<&ScanPacking>,
     ) -> Result<ReadFile> {
-        let (CacheLook::Link(listed), Some(cache)) = (look, &self.cache) else {
+        let CacheLook::Link(listed) = look else {
             return self.read_opened(path, directory, packing);
         };
         let _link = self
@@ -236,8 +320,16 @@ impl SourceScan {
             && observed.signature.ino == listed.signature.ino
             && !self.is_key_cache(&observed)
             && !observed.is_racy(clock)
-            && let Some(hash) = cache.linked_content(&observed)
+            && let Some((hash, attrs)) = self.cache.linked_content(&observed)
         {
+            let trust = self.volumes.trust_attributes(observed.signature.dev);
+            let attrs = if let Some(attrs) = attrs.filter(|_| trust).filter(Snapshot::reusable) {
+                self.notices.note(attrs.missing, &path);
+                attrs
+            } else {
+                self.look_only(&path, directory, observed, true)
+            };
+            let attrs_seen = trust && attrs.reusable();
             return Ok(ReadFile::Found(Scanned {
                 file: ScannedFile {
                     path,
@@ -250,6 +342,7 @@ impl SourceScan {
                 read: false,
                 cached: false,
                 sealed: false,
+                attrs: AttributeLook::Read(attrs, attrs_seen),
             }));
         }
         self.read_opened(path, directory, packing)
@@ -300,12 +393,16 @@ impl SourceScan {
                 Err(err) => return Ok(ReadFile::Unread(err)),
             }
         };
+        let attrs = attributes::stable(file.as_fd(), observation.observed, false, true);
         let hashed = match observation.finish(&file, hash, size, || {
             observe_at(&path, directory).ok().map(|now| now.signature)
         }) {
             Ok(hashed) => hashed,
             Err(err) => return Ok(ReadFile::Unread(err)),
         };
+        self.notices.note(attrs.missing, &path);
+        let trust = self.volumes.trust_attributes(hashed.observed.signature.dev);
+        let attrs_seen = attrs.reusable() && !hashed.racy && !hashed.torn && trust;
         let sealed = if let (Some(packing), Some(manifest)) = (packing, manifest) {
             packing.record(hash, manifest)?;
             // The read supplied every chunk of the manifest that is now on record.
@@ -321,14 +418,33 @@ impl SourceScan {
             torn: hashed.torn,
             weak: Unchecked::NONE,
         };
-        if let Some(cache) = &self.cache {
-            cache.remember(&file);
+        if !self.rehash {
+            self.cache.remember(&file, attrs_seen.then_some(&attrs));
         }
+        // A content read (including --rehash) can succeed even when its
+        // attribute look fails. Keep previous metadata only with full evidence.
+        let preserve = !attrs.reusable()
+            && !hashed.torn
+            && trust
+            && file
+                .path
+                .parent()
+                .zip(file.path.file_name())
+                .is_some_and(|(parent, name)| {
+                    self.cache.directory(parent).is_ok_and(|files| {
+                        files.attribute_evidence(name, &file.observed.signature).0
+                    })
+                });
         Ok(ReadFile::Found(Scanned {
             file,
             read: true,
             cached: false,
             sealed,
+            attrs: if preserve {
+                AttributeLook::NotSeen
+            } else {
+                AttributeLook::Read(attrs, attrs_seen)
+            },
         }))
     }
 
@@ -346,7 +462,27 @@ fn observe_at(path: &Path, directory: &OwnedFd) -> io::Result<Observed> {
     if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
         Ok(Observed::of_stat(&stat))
     } else {
-        Err(io::Error::other("not a regular file any more"))
+        Err(io::Error::from_raw_os_error(libc::ESTALE))
+    }
+}
+
+fn check_named(
+    path: &Path,
+    directory: &OwnedFd,
+    expected: Observed,
+) -> std::result::Result<(), u8> {
+    let now = observe_at(path, directory).map_err(|err| look_error(&err))?;
+    if now == expected {
+        Ok(())
+    } else {
+        Err(attributes::UNSTABLE)
+    }
+}
+
+fn look_error(err: &io::Error) -> u8 {
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::ESTALE) => attributes::UNSTABLE,
+        _ => attributes::REFUSED,
     }
 }
 

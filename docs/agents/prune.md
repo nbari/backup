@@ -1,5 +1,8 @@
 # Prune
 
+The retention transaction sweeps unreferenced attribute sets after its entry
+sweep; older publications keep their sets until those publications are pruned.
+
 ## Admission and S3 Version History
 
 `prune` takes the writer lock before opening the catalog. It pins every

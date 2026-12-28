@@ -1,7 +1,12 @@
 //! Regular files observed by a scan, kept on disk until the version commits.
 
-use super::{ScannedFile, joined_path, path_bytes};
+use super::{
+    ScannedFile,
+    attributes::{Metadata, intern},
+    joined_path, path_bytes,
+};
 use crate::utils::{
+    attributes::Snapshot,
     hash::ContentId,
     stat::{Attributes, Observed, Signature, Unchecked},
 };
@@ -26,8 +31,79 @@ pub(crate) struct ScanFile {
     pub read: bool,
     pub cached: bool,
     pub sealed: bool,
+    pub attrs: AttributeLook,
 }
 
+pub(crate) enum AttributeLook {
+    NotSeen,
+    Cached,
+    Read(Snapshot, bool),
+    Staged(StagedLook),
+}
+
+pub(crate) struct StagedLook {
+    state: i64,
+    access: i64,
+    default: i64,
+    missing: u8,
+    system: u8,
+    set: Option<i64>,
+    bytes: usize,
+    seen: bool,
+}
+
+impl StagedLook {
+    fn new(look: &Snapshot, set: Option<i64>, seen: bool) -> Self {
+        Self {
+            state: look.state,
+            access: look.access,
+            default: look.default,
+            missing: look.missing,
+            system: look.system,
+            set,
+            bytes: look.data.as_ref().map_or(0, |data| data.len()),
+            seen,
+        }
+    }
+}
+
+impl AttributeLook {
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Read(look, _) => look.data.as_ref().map_or(0, |data| data.len()),
+            Self::Staged(look) => look.bytes,
+            Self::NotSeen | Self::Cached => 0,
+        }
+    }
+
+    fn seen(&self) -> bool {
+        matches!(
+            self,
+            Self::Cached | Self::Staged(StagedLook { seen: true, .. })
+        )
+    }
+
+    pub(crate) fn stage(&mut self, files: Option<&ScanFiles>) -> Result<()> {
+        if let Self::Read(look, seen) = self {
+            let set = match (files, look.data.as_deref()) {
+                (Some(files), Some(data)) => intern(&files.db(), data)
+                    .map(Some)
+                    .map_err(|err| files.full(err))?,
+                _ => None,
+            };
+            *self = Self::Staged(StagedLook::new(look, set, *seen));
+        }
+        Ok(())
+    }
+
+    fn staged(&self) -> Result<Option<&StagedLook>> {
+        match self {
+            Self::Staged(look) => Ok(Some(look)),
+            Self::Cached | Self::NotSeen => Ok(None),
+            Self::Read(..) => anyhow::bail!("Attribute bytes reached the scan row writer"),
+        }
+    }
+}
 impl ScanFiles {
     pub(crate) fn open(
         path: &Path,
@@ -49,6 +125,9 @@ impl ScanFiles {
              PRAGMA synchronous = OFF;
              PRAGMA temp_store = FILE;
              PRAGMA cache_size = -8192;
+             CREATE TABLE AttributeSets (
+                 set_id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE, data BLOB NOT NULL
+             );
              CREATE TABLE files (
                  directory BLOB NOT NULL, name BLOB NOT NULL, hash BLOB NOT NULL,
                  size INTEGER NOT NULL, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL,
@@ -56,7 +135,15 @@ impl ScanFiles {
                  mode INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
                  sec INTEGER NOT NULL, nsec INTEGER NOT NULL, racy INTEGER NOT NULL,
                  torn INTEGER NOT NULL, weak INTEGER NOT NULL, read INTEGER NOT NULL,
-                 sealed INTEGER NOT NULL, PRIMARY KEY (directory, name)
+                 sealed INTEGER NOT NULL, attrs_seen INTEGER NOT NULL,
+                 attrs_state INTEGER, access_acl INTEGER, default_acl INTEGER,
+                 attrs_missing INTEGER, attrs_system INTEGER, attrs_id INTEGER,
+                 PRIMARY KEY (directory, name)
+             ) WITHOUT ROWID;
+             CREATE TABLE directories (
+                 path BLOB PRIMARY KEY, attrs_state INTEGER NOT NULL,
+                 access_acl INTEGER NOT NULL, default_acl INTEGER NOT NULL,
+                 attrs_missing INTEGER NOT NULL, attrs_system INTEGER NOT NULL, attrs_id INTEGER
              ) WITHOUT ROWID;
              CREATE TABLE files_by_hash (
                  hash BLOB NOT NULL, directory BLOB NOT NULL, name BLOB NOT NULL,
@@ -83,6 +170,7 @@ impl ScanFiles {
                     read: true,
                     cached: false,
                     sealed: false,
+                    attrs: AttributeLook::NotSeen,
                 })
                 .collect();
             scan.append(&batch)?;
@@ -102,14 +190,18 @@ impl ScanFiles {
         if batch.is_empty() {
             return Ok(());
         }
-        let values = iter::repeat_n("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let values = iter::repeat_n(
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            batch.len(),
+        )
+        .collect::<Vec<_>>()
+        .join(",");
         let db = self.db();
         let mut stmt = db.prepare_cached(&format!("INSERT INTO files VALUES {values}"))?;
         let mut parameter = 1;
         for item in batch {
             let file = &item.file;
+            let look = item.attrs.staged()?;
             let (dir, name) = key(&file.path).context("Invalid scanned file path")?;
             let Observed {
                 signature: s,
@@ -135,12 +227,43 @@ impl ScanFiles {
                 file.weak.bits(),
                 item.read,
                 item.sealed,
+                item.attrs.seen(),
+                look.map(|look| look.state),
+                look.map(|look| look.access),
+                look.map(|look| look.default),
+                look.map(|look| look.missing),
+                look.map(|look| look.system),
+                look.and_then(|look| look.set),
             ] {
                 stmt.raw_bind_parameter(parameter, value)?;
                 parameter += 1;
             }
         }
         stmt.raw_execute()?;
+        Ok(())
+    }
+
+    pub(crate) fn append_directory(&self, path: &Path, look: &Snapshot) -> Result<()> {
+        let db = self.db();
+        let id = look
+            .data
+            .as_deref()
+            .map(|data| intern(&db, data))
+            .transpose()
+            .map_err(|err| self.full(err))?;
+        db.prepare_cached("INSERT OR REPLACE INTO directories VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    path_bytes(path),
+                    look.state,
+                    look.access,
+                    look.default,
+                    look.missing,
+                    look.system,
+                    id,
+                ])
+            })
+            .map_err(|err| self.full(err.into()))?;
         Ok(())
     }
 
@@ -226,6 +349,18 @@ impl ScanFiles {
     }
 }
 
+pub(super) fn directory_attributes(db: &Connection, path: &Path) -> Result<Option<Metadata>> {
+    use rusqlite::OptionalExtension as _;
+    Ok(db
+        .prepare_cached(
+            "SELECT attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id
+         FROM directories WHERE path = ?1",
+        )?
+        .query_row([path_bytes(path)], |row| Metadata::staged(row, 0))
+        .optional()?
+        .flatten())
+}
+
 // Build only when planning needs it. Inserting into the existing primary key
 // keeps the index in the scan database without a separate SQLite sorter.
 const INDEX_CONTENTS: &str = "INSERT INTO files_by_hash SELECT hash, directory, name FROM files";
@@ -294,6 +429,56 @@ mod tests {
     use std::{fs, process::Command};
 
     #[test]
+    fn large_sets_are_shared_on_disk_before_file_rows_are_queued() -> Result<()> {
+        let scan = ScanFiles::of_slice(&[])?;
+        let data = std::sync::Arc::new(vec![7; 240 * 1024]);
+        let look = Snapshot {
+            data: Some(data.clone()),
+            state: 1,
+            missing: 0,
+            system: 1,
+            access: 1,
+            default: 0,
+        };
+        let mut batch = Vec::with_capacity(SCAN_BATCH);
+        for i in 0..SCAN_BATCH {
+            let mut attrs = AttributeLook::Read(look.clone(), true);
+            attrs.stage(Some(&scan))?;
+            assert!(matches!(attrs, AttributeLook::Staged(_)));
+            assert_eq!(std::sync::Arc::strong_count(&data), 2);
+            batch.push(ScanFile {
+                file: ScannedFile::of(
+                    PathBuf::from(format!("/src/file-{i}")),
+                    ContentId::named("content"),
+                ),
+                read: false,
+                cached: true,
+                sealed: false,
+                attrs,
+            });
+        }
+        scan.append(&batch)?;
+        let db = scan.db();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*), sum(length(data)) FROM AttributeSets",
+                [],
+                |r| { Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)) }
+            )?,
+            (1, i64::try_from(data.len())?)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM files JOIN AttributeSets ON attrs_id = set_id WHERE attrs_seen",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            i64::try_from(SCAN_BATCH)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_full_scan_database_names_the_temporary_directory() -> Result<()> {
         let root = TempRoot::new()?;
         let temp = root.path().join("temp");
@@ -312,6 +497,7 @@ mod tests {
                 read: true,
                 cached: false,
                 sealed: false,
+                attrs: AttributeLook::NotSeen,
             })
             .collect::<Vec<_>>();
         let Err(err) = scan.append(&batch) else {
@@ -393,6 +579,7 @@ mod tests {
                         read: true,
                         cached: false,
                         sealed: true,
+                        attrs: AttributeLook::NotSeen,
                     }
                 })
                 .collect::<Vec<_>>();

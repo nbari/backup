@@ -193,6 +193,11 @@ async fn busy_and_unsupported_are_not_rollback_refusals() -> Result<()> {
     let home = testing::temp_config()?;
     let dir = home.path();
     seed(dir, "delete")?;
+    rusqlite::Connection::open(dir.join("t.db"))?.pragma_update(
+        None,
+        "user_version",
+        sqlite::OLDEST_FORMAT - 1,
+    )?;
     let gate = reader_lock(&dir.join("t.db"), true)?;
     let busy = refusal(command(dir, "status t").await)?;
     assert_eq!(exit::status(&busy), 75);

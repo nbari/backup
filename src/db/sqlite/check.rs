@@ -24,6 +24,7 @@ pub(super) fn catalog(conn: &Connection) -> Result<()> {
 
 fn check(conn: &Connection) -> Result<()> {
     check_history(conn)?;
+    super::attributes::check(conn)?;
     check_recipients(conn)?;
     check_packs(conn)
 }

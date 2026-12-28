@@ -89,6 +89,8 @@ catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 
 ## Format Compatibility and Changes
 
+The name rule of an encoding never changes.
+
 From 0.5.1 on, carry catalog format 48 and every later format forward by
 migration. Keep heads of format 3, catalog manifests and pieces of framing 2
 and the destination marker of 0.5.1 readable. Formats before 0.5.1 keep

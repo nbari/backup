@@ -8,8 +8,9 @@ pub(crate) use unmounted::check_before_keys;
 
 use crate::{
     db::sqlite::{
-        CachedFiles, Carried, Destination, DestinationSeal, LatestVersion, MountPoint, SCAN_BATCH,
-        ScanFile, ScanFiles, ScanRecord, ScannedEntry, ScannedFile, SqliteCatalog, UnreadRoot,
+        AttributeLook, CachedFiles, Carried, Destination, DestinationSeal, LatestVersion,
+        MountPoint, SCAN_BATCH, ScanFile, ScanFiles, ScanRecord, ScannedEntry, ScannedFile,
+        SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
@@ -365,6 +366,8 @@ struct ScanResults {
     has_links: bool,
     /// How many of `files` changed while they were read.
     torn_files: usize,
+    attribute_bytes: usize,
+    attribute_warnings: Vec<String>,
 }
 
 /// A file as the scan has it, and whether it was read for that.
@@ -560,6 +563,7 @@ async fn scan_and_store(
         )
         .await?;
         let (scan, reported) = scan(ctx, None).await?;
+        probes.extend(scan.attributes_warning());
         probes.extend(scan.unmounted.warnings());
         if let Some(check) = check
             && let Err(refusal) = check.refuse(scan.unmounted.whole.clone())
@@ -609,6 +613,7 @@ async fn scan_and_store(
     let scanned = scan(ctx, Some(&files)).await;
     writers.finish().await.map_err(unrecorded)?;
     let (mut scan, reported) = scanned.map_err(unrecorded)?;
+    probes.append(&mut scan.attribute_warnings);
     probes.extend(scan.unmounted.warnings());
     if let Some(check) = check {
         check.refuse(std::mem::take(&mut scan.unmounted.whole))?;
@@ -636,8 +641,30 @@ async fn scan_and_store(
         lock,
     )
     .await?;
+    match catalog.current_missing_attributes() {
+        Ok(0) => (),
+        Ok(count) => probes.push(format!(
+            "Entries with missing extended attributes or ACLs: {count}"
+        )),
+        Err(err) => probes.push(format!(
+            "Could not count entries with missing extended attributes: {err}"
+        )),
+    }
+    if scan.attribute_bytes != 0 {
+        stored.warnings.extend(attribute_size_warning(catalog));
+    }
     stored.warnings.extend(packs.work.finish());
     Ok((scan, reported, stored))
+}
+
+fn attribute_size_warning(catalog: &SqliteCatalog) -> Option<String> {
+    match catalog.stored_attribute_bytes() {
+        Ok(bytes) if bytes > 256 * 1024 * 1024 => Some(format!(
+            "The catalog stores {bytes} bytes of extended attribute sets (over 256 MiB)"
+        )),
+        Ok(_) => None,
+        Err(_) => Some("Could not total the catalog's extended attribute sets".to_owned()),
+    }
 }
 
 /// The mount points of the last version at or below `paths`, made
@@ -843,8 +870,10 @@ async fn scan(ctx: ScanCtx<'_>, files: Option<&Arc<ScanWork>>) -> Result<(ScanRe
         tasks: &mut tasks,
         results: Some(ScanResults::default()),
         files: writer.as_ref().map(|(send, _)| send),
+        work: files,
     };
-    let scanned = scan_sources(&mut queue, &ctx).await;
+    let notices = Arc::new(crate::utils::attributes::Notices::default());
+    let scanned = scan_sources(&mut queue, &ctx, &notices).await;
     if scanned.is_err() {
         settle(ctx.stop, &mut tasks).await;
     }
@@ -852,14 +881,18 @@ async fn scan(ctx: ScanCtx<'_>, files: Option<&Arc<ScanWork>>) -> Result<(ScanRe
         drop(send);
         writer.await??;
     }
-    scanned
+    scanned.map(|(mut scan, count)| {
+        scan.attribute_warnings = notices.warnings();
+        (scan, count)
+    })
 }
 
 async fn scan_sources(
     queue: &mut ScanQueue<'_>,
     ctx: &ScanCtx<'_>,
+    notices: &Arc<crate::utils::attributes::Notices>,
 ) -> Result<(ScanResults, usize)> {
-    let queued = queue_scan_tasks(queue, ctx).await?;
+    let queued = queue_scan_tasks(queue, ctx, notices).await?;
     if let Some(progress) = ctx.progress {
         progress(RunProgress::FilesDiscovered(queued.queued_files));
     }
@@ -885,9 +918,29 @@ struct ScanQueue<'a> {
     tasks: &'a mut ScanTasks,
     results: Option<ScanResults>,
     files: Option<&'a tokio::sync::mpsc::Sender<Vec<Scanned>>>,
+    work: Option<&'a Arc<ScanWork>>,
 }
 
 impl ScanQueue<'_> {
+    fn directory(
+        &mut self,
+        spawner: &ScanSpawner,
+        held: &Listed,
+        observed: Observed,
+    ) -> Result<()> {
+        let look =
+            spawner
+                .sources
+                .directory_attributes(held.directory.as_fd(), observed, &held.path);
+        if let Some(results) = self.results.as_mut() {
+            results.count_attributes(Some(&look));
+        }
+        if let Some(files) = self.work {
+            files.append_directory(&held.path, &look)?;
+        }
+        Ok(())
+    }
+
     async fn push(&mut self, task: ScanTask) -> Result<()> {
         self.tasks.push(task);
         if self.tasks.len() >= SCAN_BATCH * 2 && self.results.is_some() {
@@ -1605,10 +1658,16 @@ struct ScanSpawner {
     semaphore: Arc<Semaphore>,
     skipped_files_log: PathBuf,
     sources: Arc<source::SourceScan>,
+    work: Option<Arc<ScanWork>>,
     progress: Option<ProgressCallback>,
     found: std::sync::atomic::AtomicUsize,
     stop: Stop,
 }
+
+// The scratch staging jobs hold at most one encoded set per worker. The
+// directory walk can stage one more without waiting for those workers.
+const ATTRIBUTE_WORKERS: usize =
+    (32 * 1024 * 1024 / crate::utils::attributes::encoding::MAX_ENCODED) - 1;
 
 impl ScanSpawner {
     /// Scan the file at `file_path`, from the directory it was listed in when
@@ -1627,6 +1686,7 @@ impl ScanSpawner {
         }
         let stop = self.stop.clone();
         let sources = self.sources.clone();
+        let work = self.work.clone();
 
         Ok(tokio::spawn(async move {
             let _permit = permit;
@@ -1645,7 +1705,20 @@ impl ScanSpawner {
             }
             // Listed as a file, a directory by now: what is below it was not
             // listed, nor told absent.
-            if let Some(scanned) = scanned {
+            if let Some(mut scanned) = scanned {
+                // A worker holds its slot until it has dropped its payload.
+                // Task results and the row writer carry only scratch IDs.
+                if work.is_some() && scanned.attrs.bytes() != 0 {
+                    scanned = tokio::task::spawn_blocking(move || {
+                        scanned
+                            .attrs
+                            .stage(work.as_deref().map(|work| &work.files))?;
+                        Ok::<_, anyhow::Error>(scanned)
+                    })
+                    .await??;
+                } else {
+                    scanned.attrs.stage(None)?;
+                }
                 return Ok(Ok(scanned));
             }
             let unread = tokio::task::spawn_blocking(move || {
@@ -1685,7 +1758,11 @@ fn mounts_on_record(ctx: &ScanCtx<'_>) -> Result<(Mounts, Arc<Volumes>)> {
 ///
 /// Ignore rules apply to the directory walks only: a configured file is an
 /// explicit choice and is always scanned.
-async fn queue_scan_tasks(tasks: &mut ScanQueue<'_>, ctx: &ScanCtx<'_>) -> Result<QueuedScan> {
+async fn queue_scan_tasks(
+    tasks: &mut ScanQueue<'_>,
+    ctx: &ScanCtx<'_>,
+    notices: &Arc<crate::utils::attributes::Notices>,
+) -> Result<QueuedScan> {
     let ScanCtx {
         directories,
         files,
@@ -1696,9 +1773,14 @@ async fn queue_scan_tasks(tasks: &mut ScanQueue<'_>, ctx: &ScanCtx<'_>) -> Resul
     let (mounts, volumes) = mounts_on_record(ctx)?;
     let worker_count = scan_worker_count();
     let spawner = ScanSpawner {
-        sources: Arc::new(source::SourceScan::new(ctx, volumes.clone())),
+        sources: Arc::new(source::SourceScan::new(
+            ctx,
+            volumes.clone(),
+            notices.clone(),
+        )),
         volumes,
-        semaphore: Arc::new(Semaphore::new(worker_count)),
+        semaphore: Arc::new(Semaphore::new(worker_count.min(ATTRIBUTE_WORKERS))),
+        work: tasks.work.cloned(),
         skipped_files_log: skipped_files_log.to_path_buf(),
         stop: ctx.stop.clone(),
         progress: ctx.progress.cloned(),
@@ -1850,14 +1932,15 @@ async fn walk_source(
                 .mounts
                 .push(spawner.volumes.found((path, dev, ino, volume))),
             Walked::Within { dev, parent } => spawner.volumes.within(dev, parent),
-            Walked::Directory { path, attributes } => {
-                pending_files.remove(path.as_path());
+            Walked::Directory { held, observed } => {
+                pending_files.remove(held.path.as_path());
+                tasks.directory(spawner, &held, observed)?;
                 // The source itself too, `/` included: its entry is keyed by
                 // its own path (see `record_scan`).
                 queued.others.push(ScannedEntry {
-                    path,
+                    path: held.path,
                     special: Special::Directory,
-                    attributes,
+                    attributes: observed.attributes,
                 });
             }
             Walked::Other(Listed { path, directory }) => {
@@ -2476,9 +2559,31 @@ fn found_configured_file(
 }
 
 impl ScanResults {
+    fn count_attributes(&mut self, look: Option<&crate::utils::attributes::Snapshot>) {
+        if let Some(data) = look.and_then(|look| look.data.as_ref()) {
+            self.add_attribute_bytes(data.len());
+        }
+    }
+
+    fn add_attribute_bytes(&mut self, bytes: usize) {
+        self.attribute_bytes = self.attribute_bytes.saturating_add(bytes);
+    }
+
+    fn attributes_warning(&self) -> Vec<String> {
+        let mut warnings = self.attribute_warnings.clone();
+        if self.attribute_bytes > 256 * 1024 * 1024 {
+            warnings.push(format!(
+                "Scan observed {} bytes of extended attribute sets (over 256 MiB)",
+                self.attribute_bytes
+            ));
+        }
+        warnings
+    }
+
     fn accept(&mut self, result: Result<Scanned, Unscanned>) -> Option<Scanned> {
         match result {
             Ok(scanned) => {
+                self.add_attribute_bytes(scanned.attrs.bytes());
                 self.file_count += 1;
                 self.read_files += usize::from(scanned.read);
                 self.cached_files += usize::from(scanned.cached);
@@ -2549,44 +2654,75 @@ const LINKED_READS: usize = 65_536;
 /// The files of more than one name a scan read, with what they were seen
 /// as and how many of their names were seen.
 #[derive(Default)]
-struct LinkedReads(HashMap<(u64, u64), (Observed, ContentId, u64)>);
+struct LinkedReads(HashMap<(u64, u64), LinkedRead>, usize);
+
+type LinkedRead = (
+    Observed,
+    ContentId,
+    u64,
+    Option<crate::utils::attributes::Snapshot>,
+);
 
 impl LinkedReads {
     /// Keep the content of `file`, a name read of a file with more than one
     /// name, when it was not changing and not changed while it was read.
     /// Each name seen counts toward releasing the record.
-    fn remember(&mut self, file: &ScannedFile) {
+    fn remember(&mut self, file: &ScannedFile, attrs: Option<&crate::utils::attributes::Snapshot>) {
         let signature = file.observed.signature;
         if signature.nlink < 2 || file.racy || file.torn {
             return;
         }
         let key = (signature.dev, signature.ino);
-        if let Some((seen, _, names)) = self.0.get_mut(&key) {
+        if let Some((seen, _, names, _)) = self.0.get_mut(&key) {
             if seen.signature.matches(&signature) && seen.attributes == file.observed.attributes {
                 *names += 1;
                 if *names >= signature.nlink.max(seen.signature.nlink) {
-                    self.0.remove(&key);
+                    self.remove(key);
                 }
             }
         } else if self.0.len() < LINKED_READS {
-            self.0.insert(key, (file.observed, file.hash, 1));
+            let attrs = attrs.filter(|look| self.1 + Self::size(Some(look)) <= 8 * 1024 * 1024);
+            self.1 += Self::size(attrs);
+            self.0
+                .insert(key, (file.observed, file.hash, 1, attrs.cloned()));
+        }
+    }
+
+    fn size(attrs: Option<&crate::utils::attributes::Snapshot>) -> usize {
+        attrs
+            .and_then(|look| look.data.as_ref())
+            .map_or(0, |data| data.len())
+    }
+
+    fn remove(&mut self, key: (u64, u64)) {
+        if let Some((_, _, _, attrs)) = self.0.remove(&key) {
+            self.1 -= Self::size(attrs.as_ref());
         }
     }
 
     /// The content of the file seen as `observed`, which is not changing,
     /// under another name: when a name of it was seen as it is now, to the
     /// nanosecond and with the same attributes.
-    fn content_of(&mut self, observed: &Observed) -> Option<ContentId> {
+    fn content_of(
+        &mut self,
+        observed: &Observed,
+    ) -> Option<(ContentId, Option<crate::utils::attributes::Snapshot>)> {
         let signature = observed.signature;
         let key = (signature.dev, signature.ino);
-        let (seen, hash, names) = self.0.get_mut(&key)?;
+        let (seen, hash, names, attrs) = self.0.get_mut(&key)?;
         if !signature.matches(&seen.signature) || seen.attributes != observed.attributes {
             return None;
         }
-        let found = *hash;
+        let found = (
+            *hash,
+            attrs
+                .as_ref()
+                .filter(|_| seen.signature == signature)
+                .cloned(),
+        );
         *names += 1;
         if *names >= signature.nlink.max(seen.signature.nlink) {
-            self.0.remove(&key);
+            self.remove(key);
         }
         Some(found)
     }
@@ -2609,6 +2745,7 @@ struct Volumes {
     /// What each device that asks for more leaves out besides the run;
     /// `None`: the cache of its files is not trusted.
     by_device: Mutex<HashMap<u64, Option<Unchecked>>>,
+    attrs_ctime: Mutex<HashMap<u64, bool>>,
 }
 
 impl Volumes {
@@ -2618,6 +2755,7 @@ impl Volumes {
             recorded,
             any: AtomicBool::new(false),
             by_device: Mutex::new(HashMap::new()),
+            attrs_ctime: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2632,6 +2770,12 @@ impl Volumes {
     /// the same device number, may show files of the same size, mtime and
     /// made-up inode, and only its identity would tell.
     fn found(&self, (path, dev, ino, volume): (PathBuf, u64, u64, Volume)) -> MountPoint {
+        self.attrs_ctime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(dev)
+            .and_modify(|trust| *trust &= volume.attrs_ctime)
+            .or_insert(volume.attrs_ctime);
         let no_ctime = self.run.has(Unchecked::CTIME) || volume.no_ctime;
         let trusted = match (self.recorded.get(&path), volume.id) {
             (Some(was), Some(now)) => *was == now,
@@ -2664,6 +2808,17 @@ impl Volumes {
     /// compared as those of `parent` are, so another volume mounted where
     /// one was on record has its subvolumes read as well.
     fn within(&self, dev: u64, parent: u64) {
+        {
+            let mut devices = self
+                .attrs_ctime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let trust = devices.get(&parent).copied().unwrap_or(false);
+            devices
+                .entry(dev)
+                .and_modify(|own| *own &= trust)
+                .or_insert(trust);
+        }
         if !self.any.load(Ordering::Acquire) {
             return;
         }
@@ -2706,6 +2861,17 @@ impl Volumes {
             None => Some(self.run),
         }
     }
+
+    fn trust_attributes(&self, dev: u64) -> bool {
+        self.unchecked_on(dev).is_some()
+            && self
+                .attrs_ctime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&dev)
+                .copied()
+                .unwrap_or(false)
+    }
 }
 
 /// What the cache has of one directory, once a worker has read it (`None`:
@@ -2731,18 +2897,21 @@ impl StatCacheReader {
 
     /// Keep the content of `file` for its other names (see
     /// [`LinkedReads::remember`]).
-    fn remember(&self, file: &ScannedFile) {
+    fn remember(&self, file: &ScannedFile, attrs: Option<&crate::utils::attributes::Snapshot>) {
         if file.observed.signature.nlink > 1 {
             self.linked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remember(file);
+                .remember(file, attrs);
         }
     }
 
     /// The content of the file seen as `observed` under another name (see
     /// [`LinkedReads::content_of`]).
-    fn linked_content(&self, observed: &Observed) -> Option<ContentId> {
+    fn linked_content(
+        &self,
+        observed: &Observed,
+    ) -> Option<(ContentId, Option<crate::utils::attributes::Snapshot>)> {
         self.linked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2837,6 +3006,9 @@ async fn log_skipped_entry(log_file: &Path, message: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[path = "attributes_tests.rs"]
+    mod attributes;
     mod packs;
 
     use super::*;
@@ -2892,8 +3064,10 @@ mod tests {
                 tasks,
                 results: None,
                 files: None,
+                work: None,
             },
             &ctx,
+            &Arc::default(),
         )
         .await
     }
@@ -2905,6 +3079,7 @@ mod tests {
             tasks: &mut tasks,
             results: Some(ScanResults::default()),
             files: None,
+            work: None,
         };
         let files = SCAN_BATCH * 4;
         for _ in 0..files {
@@ -2915,6 +3090,7 @@ mod tests {
                         read: false,
                         cached: true,
                         sealed: false,
+                        attrs: AttributeLook::NotSeen,
                     }))
                 }))
                 .await?;
@@ -2995,17 +3171,17 @@ mod tests {
             torn,
             weak: Unchecked::NONE,
         };
-        let id = Some(ContentId::from_bytes([1; 32]));
+        let id = Some((ContentId::from_bytes([1; 32]), None));
 
         let mut reads = LinkedReads::default();
         // One name, changing, or torn: nothing kept.
-        reads.remember(&file(observed(1, 3), false, false));
-        reads.remember(&file(observed(2, 3), true, false));
-        reads.remember(&file(observed(2, 3), false, true));
+        reads.remember(&file(observed(1, 3), false, false), None);
+        reads.remember(&file(observed(2, 3), true, false), None);
+        reads.remember(&file(observed(2, 3), false, true), None);
         assert_eq!(reads.content_of(&observed(2, 3)), None);
 
         // Three names: the two others get it, then it is let go.
-        reads.remember(&file(observed(3, 3), false, false));
+        reads.remember(&file(observed(3, 3), false, false), None);
         assert_eq!(reads.content_of(&observed(3, 4)), None);
         let mut other = observed(3, 3);
         other.attributes.mode = 0o600;
@@ -3017,13 +3193,13 @@ mod tests {
 
         // Names read at once by other workers are counted as well: the file
         // is let go once all its names were seen, one way or the other.
-        reads.remember(&file(observed(3, 3), false, false));
-        reads.remember(&file(observed(3, 3), false, false));
+        reads.remember(&file(observed(3, 3), false, false), None);
+        reads.remember(&file(observed(3, 3), false, false), None);
         assert_eq!(reads.content_of(&observed(3, 3)), id);
         assert!(reads.0.is_empty());
         // A read of the file changed since is not counted.
-        reads.remember(&file(observed(2, 3), false, false));
-        reads.remember(&file(observed(2, 4), false, false));
+        reads.remember(&file(observed(2, 3), false, false), None);
+        reads.remember(&file(observed(2, 4), false, false), None);
         assert_eq!(reads.0.len(), 1);
     }
 
@@ -4192,7 +4368,16 @@ mod tests {
         let (none, ctime) = (Unchecked::NONE, Unchecked::CTIME);
         let recorded: HashMap<PathBuf, u64> = [(PathBuf::from("/m"), 7)].into_iter().collect();
         let at = |path: &str, dev: u64, no_ctime: bool, id: Option<u64>| {
-            (PathBuf::from(path), dev, 2, Volume { no_ctime, id })
+            (
+                PathBuf::from(path),
+                dev,
+                2,
+                Volume {
+                    no_ctime,
+                    id,
+                    attrs_ctime: !no_ctime,
+                },
+            )
         };
 
         // The default: the same identity, or none to compare, keeps
@@ -6923,7 +7108,11 @@ mod tests {
         ) {
             match walked {
                 Walked::File(file) => files.push(file.path),
-                Walked::Other(Listed { path, .. }) | Walked::Directory { path, .. } => {
+                Walked::Other(Listed { path, .. })
+                | Walked::Directory {
+                    held: Listed { path, .. },
+                    ..
+                } => {
                     others.push(path);
                 }
                 Walked::Mount { .. } | Walked::Within { .. } | Walked::Skipped { .. } => {}

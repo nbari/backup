@@ -12,7 +12,7 @@
 
 use crate::utils::{
     format::escaped_path,
-    stat::{Attributes, Observed, is_mount_root},
+    stat::{Observed, is_mount_root},
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustix::{
@@ -83,10 +83,7 @@ pub(crate) enum Walked {
     /// A directory, the one walked included (at depth 0), as the walk
     /// opened it and checked it was the one listed: told once it is, with
     /// the attributes of what was opened.
-    Directory {
-        path: PathBuf,
-        attributes: Attributes,
-    },
+    Directory { held: Listed, observed: Observed },
     /// Anything else: a symlink (never followed), a pipe, a socket or a
     /// device, with the directory it was listed in.
     Other(Listed),
@@ -123,6 +120,7 @@ pub(crate) struct Volume {
     /// FAT or exFAT: they keep no change time of their own, so a ctime
     /// there is no evidence that a file is unchanged.
     pub no_ctime: bool,
+    pub attrs_ctime: bool,
     /// The identity of the volume, which another volume does not share;
     /// `None` when none is told. On Linux it is the `f_fsid` of the
     /// filesystem when that is one of its own, and otherwise the one of its
@@ -170,9 +168,29 @@ impl Volume {
         };
         Self {
             no_ctime: keeps_no_ctime(filesystem),
+            attrs_ctime: attrs_ctime(filesystem),
             id: own_fsid(fsid, dev).or_else(|| disks.of(dev)),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn attrs_ctime(filesystem: &rustix::fs::StatFs) -> bool {
+    // Only known local filesystems; a network or userspace server can return
+    // stale change times even when it supplies them for content caching.
+    matches!(
+        filesystem.f_type,
+        0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x794c_7630 | 0x2fc1_2fc1 | 0xf2f5_2010
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn attrs_ctime(filesystem: &rustix::fs::StatFs) -> bool {
+    let name = filesystem.f_fstypename.map(i8::cast_unsigned);
+    matches!(
+        name.split(|&byte| byte == 0).next(),
+        Some(b"apfs" | b"hfs" | b"ufs" | b"zfs")
+    )
 }
 
 /// The `f_fsid` that `fsid` looks at, of a filesystem mounted from the
@@ -827,9 +845,13 @@ impl Walk<'_> {
             return self.unread(path, true, unmounted(path));
         }
         // What was opened is the directory listed: it is told as it is.
+        let fd = Arc::new(fd);
         self.out.push_back(Walked::Directory {
-            path: path.to_path_buf(),
-            attributes: Observed::of_stat(&stat).attributes,
+            held: Listed {
+                path: path.to_path_buf(),
+                directory: fd.clone(),
+            },
+            observed: Observed::of_stat(&stat),
         });
         if mounted {
             self.out.push_back(Walked::Mount {
@@ -870,7 +892,7 @@ impl Walk<'_> {
             }
         }
         self.stack.push(Frame {
-            fd: Arc::new(fd),
+            fd,
             dev,
             path: path.to_path_buf(),
             rules,
@@ -1518,7 +1540,7 @@ mod tests {
         let shapes: Vec<(&str, PathBuf)> = found(&root, IgnoreRules::none())
             .into_iter()
             .map(|walked| match walked {
-                Walked::Directory { path, .. } => ("directory", path),
+                Walked::Directory { held, .. } => ("directory", held.path),
                 Walked::File(file) => ("file", file.path),
                 Walked::Other(other) => ("other", other.path),
                 Walked::Mount { path, .. } => ("mount", path),

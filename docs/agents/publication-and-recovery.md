@@ -1,5 +1,9 @@
 # Catalog Publication, Recovery, and Recipients
 
+Format-49 attribute sets are sealed inside the catalog image, not published
+separately. The shared catalog checker validates their encodings, platform
+and entry references, and Linux ACL structure and access mode before adoption.
+
 ## Catalog Framing
 
 `engine::catalog_pages` seals pieces and manifests with version-2 framing

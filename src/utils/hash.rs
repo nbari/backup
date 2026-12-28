@@ -304,7 +304,8 @@ fn hash_from(file: &mut impl Read, hasher: &mut blake3::Hasher) -> io::Result<u6
 /// [`open_plain`] opens one at a path.
 pub(crate) fn open_plain_at(directory: BorrowedFd<'_>, name: &OsStr) -> io::Result<Option<File>> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let file = match openat(directory, name, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(err) => {

@@ -472,6 +472,14 @@ fn prepare_piece(
     paths: Vec<PathBuf>,
     scratch: &super::Scratch,
 ) -> (Option<Spooled>, Vec<Result<(), Failed>>) {
+    // Blocking workers can retain allocator space from earlier pieces, even
+    // though only one is in flight. Spill large pieces from the first byte.
+    const PIECE_MEMORY: usize = 1024 * 1024;
+    let memory = if digest.len <= PIECE_MEMORY as u64 {
+        PIECE_MEMORY
+    } else {
+        0
+    };
     let mut shared = None;
     // Hold the checked inode open while comparing every other name to it.
     let mut pinned = None;
@@ -485,13 +493,7 @@ fn prepare_piece(
                 .map_err(|err| Failed::Uncertain(err.into()))?;
             let found = (meta.dev(), meta.ino());
             if identity != Some(found) {
-                let bytes = checked_bytes(
-                    &path,
-                    &file,
-                    digest,
-                    scratch,
-                    crate::storage::spool::SPOOL_MEMORY,
-                )?;
+                let bytes = checked_bytes(&path, &file, digest, scratch, memory)?;
                 if shared.is_none() {
                     shared = Some(bytes);
                     identity = Some(found);
@@ -658,6 +660,7 @@ async fn finish(
 mod tests {
     use super::*;
     use crate::engine::testing::TempRoot;
+    use anyhow::Context as _;
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
@@ -690,6 +693,24 @@ mod tests {
                 Err(Failed::LostBytes)
             ]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_large_pieces_use_disk_without_changing_the_bytes_sent() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let path = tmp.path().join("piece");
+        let payload = vec![53; 2 * 1024 * 1024];
+        fs::write(&path, &payload)?;
+        let digest = BlobDigest::of(&payload);
+        let (shared, checked) =
+            prepare_piece(digest, vec![path], &super::super::Scratch::new(tmp.path()));
+        assert!(matches!(checked.as_slice(), [Ok(())]));
+        let shared = shared.context("piece lost after verification")?;
+        assert!(shared.in_memory().is_none());
+        let mut sent = Vec::new();
+        shared.write_to(&mut sent)?;
+        assert_eq!(sent, payload);
         Ok(())
     }
 }

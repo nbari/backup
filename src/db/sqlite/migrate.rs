@@ -40,14 +40,18 @@ pub(crate) struct Migration {
 // Carry every format from 0.5.1 forward. Append each new format's step with
 // its first release and append its schema below; never move the floor.
 const OLDEST_RELEASE: &str = "0.5.1";
-const MIGRATIONS: [Migration; 0] = [];
+const MIGRATIONS: [Migration; 1] = [Migration {
+    release: "0.5.5",
+    apply: |tx, _| Ok(tx.execute_batch(super::attributes::SCHEMA)?),
+}];
 const _: () = assert!(MIGRATIONS.len() as u64 == (CATALOG_FORMAT - OLDEST_FORMAT).cast_unsigned());
 // Keep the rebuild entry points checked in builds while no step is shipped.
 const _: Step = |tx, rebuild| rebuild.tables(tx, |tables| tables.table("", |_, _| Ok(())));
 
-const SCHEMAS: [&str; MIGRATIONS.len() + 1] = [include_str!(
-    "../../../tests/fixtures/catalog/schema-48.sql"
-)];
+const SCHEMAS: [&str; MIGRATIONS.len() + 1] = [
+    include_str!("../../../tests/fixtures/catalog/schema-48.sql"),
+    include_str!("../../../tests/fixtures/catalog/schema-49.sql"),
+];
 
 // Fresh catalogs stamped one format behind still have the current schema.
 #[cfg(test)]
@@ -67,6 +71,11 @@ pub(crate) struct Formats {
 #[cfg(test)]
 thread_local! {
     static TEST_FORMATS: std::cell::Cell<Option<Formats>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn uses_test_formats() -> bool {
+    TEST_FORMATS.get().is_some()
 }
 
 pub(crate) fn formats() -> Formats {

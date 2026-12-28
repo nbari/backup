@@ -992,11 +992,14 @@ pub(in crate::engine) mod testing {
         Arc<dyn Fn(i64, PackHash) -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>;
 
     type SourceOpened = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
+    pub(in crate::engine) type AttributeOpen =
+        Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
     #[derive(Clone, Default)]
     pub(in crate::engine) struct Hooks {
         pub scratch: Option<crate::storage::spool::Scratch>,
         pub source_opened: Option<SourceOpened>,
+        pub attribute_open: Option<AttributeOpen>,
         pub before_write: Option<BeforeWrite>,
         pub hold_write: Option<HoldWrite>,
         pub before_merge_copy: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,

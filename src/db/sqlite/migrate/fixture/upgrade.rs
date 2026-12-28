@@ -7,7 +7,7 @@ mod working;
 
 use super::{
     Change, Formats, Migration, RELEASE_SCHEMA, SqliteCatalog, bring_forward, check_formats,
-    write_listing,
+    formats, write_listing,
 };
 use crate::{
     db::sqlite::migrate::test_formats,
@@ -132,8 +132,9 @@ fn private_copy(input: &Path) -> Result<TempDir> {
     Ok(dir)
 }
 
-fn migrated(input: &Path) -> Result<(TempDir, String)> {
-    check_formats(UPGRADE, CHANGES)?;
+fn migrated(input: &Path, chain: Formats, changes: &[Change]) -> Result<(TempDir, String)> {
+    check_formats(chain, changes)?;
+    let _formats = test_formats(chain);
     let dir = private_copy(input)?;
     let path = dir.path().join("t.db");
     let mut expected = fs::read_to_string(data().join("t.expected"))?;
@@ -150,10 +151,10 @@ fn migrated(input: &Path) -> Result<(TempDir, String)> {
             steps: &[],
         },
     )?;
-    for change in CHANGES {
+    for change in changes {
         change(&mut expected)?;
     }
-    compare(&path, &expected, UPGRADE)?;
+    compare(&path, &expected, chain)?;
     Ok((dir, expected))
 }
 
@@ -164,7 +165,7 @@ fn release_051_migrates_a_private_copy_of_a_read_only_catalog() -> Result<()> {
     let input = dir.path().join("t.db");
     fs::copy(data().join("t.db"), &input)?;
     fs::set_permissions(&input, fs::Permissions::from_mode(0o444))?;
-    let (working, _) = migrated(&input)?;
+    let (working, _) = migrated(&input, UPGRADE, CHANGES)?;
     let copy = working.path().join("t.db");
     assert_eq!(copy.metadata()?.permissions().mode() & 0o7777, 0o600);
     assert_eq!(input.metadata()?.permissions().mode() & 0o7777, 0o444);
@@ -173,8 +174,8 @@ fn release_051_migrates_a_private_copy_of_a_read_only_catalog() -> Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn release_051_migrates_intact_and_restores_from_either_site() -> Result<()> {
-    let _formats = test_formats(UPGRADE);
-    let (original, listing) = migrated(&data().join("t.db"))?;
+    let chain = formats();
+    let (original, listing) = migrated(&data().join("t.db"), chain, super::CHANGES)?;
     let capture = Capture::read()?;
     // Only one target has objects. Do not detach the other in the catalog.
     let [_, remote] = &capture.destinations;

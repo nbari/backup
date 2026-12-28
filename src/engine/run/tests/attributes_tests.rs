@@ -1,0 +1,555 @@
+use super::{FileBackup, fs, run};
+use crate::engine::run::packs::testing::{HOOKS, Hooks};
+use crate::{
+    db::sqlite::migrate::bring_forward,
+    engine::lock::CatalogLock,
+    utils::{attributes::encoding, stat::RACY_MARGIN},
+};
+use anyhow::Result;
+use rusqlite::Connection;
+use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
+use std::{
+    fs::File,
+    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+fn private_backup() -> Result<FileBackup> {
+    let backup = FileBackup::new()?;
+    fs::set_permissions(&backup.src, fs::Permissions::from_mode(0o775))?;
+    if let Some(parent) = backup.configured_file.parent() {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(backup)
+}
+
+#[tokio::test]
+async fn migration_looks_at_cached_attributes_without_reading_content() -> Result<()> {
+    let backup = private_backup()?;
+    let path = backup.src.join("a.txt");
+    let name = b"user.nonutf8-\xff";
+    let file = File::open(&path)?;
+    fsetxattr(&file, &name[..], b"first", XattrFlags::empty())?;
+    fsetxattr(
+        File::open(&backup.src)?,
+        "user.directory",
+        b"directory",
+        XattrFlags::empty(),
+    )?;
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    let initial = backup.run().await?;
+    let db_path = backup.cfg.join("t.db");
+    let db = Connection::open(&db_path)?;
+    forget_format_49(&db)?;
+    {
+        let lock = CatalogLock::try_acquire(&backup.cfg, "t")?;
+        bring_forward(&db_path, &lock)?;
+    }
+    let opens = Arc::new(AtomicUsize::new(0));
+    let hooks = Hooks {
+        attribute_open: Some(Arc::new({
+            let opens = opens.clone();
+            move |_| {
+                opens.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        })),
+        ..Hooks::default()
+    };
+    let migrated = HOOKS.scope(hooks.clone(), backup.run()).await?;
+    assert_eq!(opens.load(Ordering::Relaxed), 2);
+    assert_eq!((migrated.read_files, migrated.stored_packs), (0, 0));
+    let rows = db
+        .prepare(
+            "SELECT kind, attrs_state, first_version, attrs_seen
+         FROM Entries LEFT JOIN StatCache USING (entry_id) WHERE last_version IS NULL
+         ORDER BY kind, name",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("dir".to_owned(), 1, migrated.version, None),
+            ("file".to_owned(), 1, migrated.version, Some(true)),
+            ("file".to_owned(), 0, initial.version, Some(true)),
+        ]
+    );
+    let sets = || -> Result<i64> {
+        Ok(db.query_row("SELECT count(*) FROM AttributeSets", [], |row| row.get(0))?)
+    };
+    assert_eq!(sets()?, 2);
+    assert_eq!(HOOKS.scope(hooks, backup.run()).await?.read_files, 0);
+    assert_eq!(opens.load(Ordering::Relaxed), 2);
+    assert_eq!(sets()?, 2);
+
+    fsetxattr(&file, &name[..], b"second", XattrFlags::empty())?;
+    let changed = backup.run().await?;
+    assert_eq!(
+        (changed.read_files, changed.stored_packs, sets()?),
+        (1, 0, 3)
+    );
+    let history = db.prepare(
+        "SELECT first_version, last_version, data FROM Entries JOIN AttributeSets ON set_id = attrs_id
+         WHERE name = x'612e747874' ORDER BY first_version",
+    )?.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Vec<u8>>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let [first, second] = history.as_slice() else {
+        anyhow::bail!("expected two attribute histories");
+    };
+    assert_eq!(
+        (first.0, first.1, second.0, second.1),
+        (
+            migrated.version,
+            Some(changed.version - 1),
+            changed.version,
+            None
+        )
+    );
+    assert!(first.2.ends_with(b"first") && second.2.ends_with(b"second"));
+    assert_eq!(encoding::check(&second.2)?, (1, None, false));
+    backup.catalog()?.check()?;
+    Ok(())
+}
+
+fn forget_format_49(db: &Connection) -> Result<()> {
+    // Discard only metadata that format 48 did not have, keeping the cache.
+    db.execute_batch(
+        "DROP INDEX idx_entries_attrs_missing;
+         DROP INDEX idx_entries_attrs;
+         ALTER TABLE Entries DROP COLUMN attrs_id;
+         ALTER TABLE Entries DROP COLUMN attrs_state;
+         ALTER TABLE Entries DROP COLUMN access_acl;
+         ALTER TABLE Entries DROP COLUMN default_acl;
+         ALTER TABLE Entries DROP COLUMN attrs_missing;
+         ALTER TABLE Entries DROP COLUMN attrs_system;
+         ALTER TABLE StatCache DROP COLUMN attrs_seen;
+         DROP TABLE AttributeSets;
+         DELETE FROM Config WHERE name = 'minimum_release:49';
+         PRAGMA user_version = 48;",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignored_names_are_silent_and_missing_values_name_files_under_each_parent() -> Result<()> {
+    let backup = private_backup()?;
+    let left = backup.src.join("left");
+    let right = backup.src.join("right");
+    fs::create_dir(&left)?;
+    fs::create_dir(&right)?;
+    for i in 0..6 {
+        let parent = if i % 2 == 0 { &left } else { &right };
+        let mut filename = format!("file-{}-{i}-", "x".repeat(239)).into_bytes();
+        filename.push(255);
+        let path = parent.join(std::ffi::OsStr::from_bytes(&filename));
+        fs::write(&path, b"unchanged file content")?;
+        let file = File::open(path)?;
+        fsetxattr(
+            &file,
+            "user.overlay.test",
+            b"not-for-output",
+            XattrFlags::empty(),
+        )?;
+    }
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    let seed = backup.run().await?;
+    assert!(
+        !seed
+            .warnings
+            .iter()
+            .any(|line| line.contains("Extended attributes:"))
+    );
+    let db = Connection::open(backup.cfg.join("t.db"))?;
+    db.execute("UPDATE StatCache SET attrs_seen = 0", [])?;
+    let hooks = Hooks {
+        attribute_open: Some(Arc::new(|path| {
+            if path
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b"file-"))
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            }
+            Ok(())
+        })),
+        ..Hooks::default()
+    };
+    for dry_run in [true, false] {
+        let mut request = backup.request(None)?;
+        request.dry_run = dry_run;
+        let scan = HOOKS.scope(hooks.clone(), run(request)).await?;
+        assert_eq!(scan.skipped_entries, 0);
+        let warnings: Vec<_> = scan
+            .warnings
+            .iter()
+            .filter(|message| message.contains("attribute or ACL unread"))
+            .collect();
+        let [warning] = warnings.as_slice() else {
+            anyhow::bail!("expected one aggregate warning");
+        };
+        assert!(warning.contains("(6)"));
+        assert_eq!(warning.matches(r"\xFF").count(), 4);
+        assert!(warning.contains("/left/") && warning.contains("/right/"));
+        let (_, samples) = warning
+            .split_once("; ")
+            .ok_or_else(|| anyhow::anyhow!("missing samples"))?;
+        assert_eq!(
+            samples
+                .split(", ")
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            4
+        );
+        assert!(
+            !scan
+                .warnings
+                .iter()
+                .any(|message| message.contains("overlay"))
+        );
+        assert!(!warning.contains("not-for-output"));
+    }
+    Ok(())
+}
+
+fn named_acl() -> Vec<u8> {
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, permissions, id) in [
+        (1_u16, 6_u16, u32::MAX),
+        (2, 4, 12_345),
+        (4, 4, u32::MAX),
+        (16, 4, u32::MAX),
+        (32, 4, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(permissions.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    acl
+}
+
+#[tokio::test]
+async fn a_weak_content_hit_cannot_assert_a_new_acl() -> Result<()> {
+    use crate::utils::stat::Unchecked;
+
+    let backup = private_backup()?;
+    let path = backup.src.join("a.txt");
+    let original = File::open(&path)?;
+    let acl = named_acl();
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    backup.run().await?;
+    let replacement = backup.src.join("replacement");
+    fs::write(&replacement, vec![b'x'; fs::read(&path)?.len()])?;
+    let file = File::options().read(true).write(true).open(&replacement)?;
+    fsetxattr(&file, "system.posix_acl_access", &acl, XattrFlags::empty())?;
+    file.set_modified(original.metadata()?.modified()?)?;
+    fs::rename(replacement, path)?;
+    fsetxattr(
+        File::open(&backup.src)?,
+        "system.posix_acl_default",
+        &acl,
+        XattrFlags::empty(),
+    )?;
+
+    let db = Connection::open(backup.cfg.join("t.db"))?;
+    let file_state = || -> Result<(i64, bool, bool)> {
+        Ok(db.query_row(
+            "SELECT access_acl, attrs_id IS NOT NULL, attrs_seen
+             FROM Entries JOIN StatCache USING (entry_id)
+             WHERE name = x'612e747874' AND last_version IS NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?)
+    };
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    let history_len = || -> Result<i64> {
+        Ok(db.query_row(
+            "SELECT count(*) FROM Entries WHERE name = x'612e747874'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let original_entries = history_len()?;
+    for _ in 0..2 {
+        let mut request = backup.request(None)?;
+        request.unchecked = Unchecked::CTIME.with(Unchecked::INO);
+        assert_eq!(run(request).await?.read_files, 0);
+        assert_eq!(file_state()?, (3, false, false));
+        assert_eq!(history_len()?, original_entries + 1);
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT default_acl FROM Entries WHERE kind='dir' AND last_version IS NULL",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        2
+    );
+
+    assert_eq!(backup.run().await?.read_files, 1);
+    assert_eq!(file_state()?.0, 2);
+    assert!(file_state()?.1);
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    backup.run().await?;
+    for unchecked in [Unchecked::CTIME, Unchecked::INO] {
+        let mut request = backup.request(None)?;
+        request.unchecked = unchecked;
+        let hooks = Hooks {
+            attribute_open: Some(Arc::new(|_| Err(std::io::Error::other("unexpected open")))),
+            ..Hooks::default()
+        };
+        let scan = HOOKS.scope(hooks, run(request)).await?;
+        assert_eq!(scan.read_files, 0);
+        assert_eq!(file_state()?, (2, true, true));
+        assert!(
+            !scan
+                .warnings
+                .iter()
+                .any(|message| message.contains("ACL unread"))
+        );
+    }
+    fremovexattr(&file, "system.posix_acl_access")?;
+    backup.run().await?;
+    assert_eq!(file_state()?.0, 1);
+    assert!(!file_state()?.1);
+    backup.catalog()?.check()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn torn_content_retains_a_stable_attribute_look_without_cache_credit() -> Result<()> {
+    use std::{io::Write as _, time::SystemTime};
+
+    let backup = private_backup()?;
+    let cases = [("growing", 1, false), ("growing-with-acl", 2, true)];
+    for (name, _, has_acl) in cases {
+        let path = backup.src.join(name);
+        fs::write(&path, b"before")?;
+        if has_acl {
+            let file = File::open(path)?;
+            fsetxattr(
+                &file,
+                "system.posix_acl_access",
+                &named_acl(),
+                XattrFlags::empty(),
+            )?;
+            fsetxattr(&file, "user.extra", b"kept", XattrFlags::empty())?;
+        }
+    }
+    let stamp = SystemTime::now() - Duration::from_secs(60);
+    let db = Connection::open(backup.cfg.join("t.db"))?;
+    let hooks = Hooks {
+        source_opened: Some(Arc::new(|path| {
+            if path
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b"growing"))
+            {
+                File::options()
+                    .append(true)
+                    .open(path)?
+                    .write_all(b"more")?;
+            }
+            Ok(())
+        })),
+        ..Hooks::default()
+    };
+    for _ in 0..2 {
+        for (name, _, _) in cases {
+            let file = File::options().write(true).open(backup.src.join(name))?;
+            file.set_len(6)?;
+            file.set_modified(stamp)?;
+        }
+        HOOKS.scope(hooks.clone(), backup.run()).await?;
+        for (name, access, has_acl) in cases {
+            let current = db.query_row(
+                "SELECT torn, attrs_state, access_acl, attrs_seen, data
+                 FROM Entries JOIN StatCache USING (entry_id)
+                 LEFT JOIN AttributeSets ON set_id = attrs_id WHERE name = ?1",
+                [name.as_bytes()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, Option<Vec<u8>>>(4)?,
+                    ))
+                },
+            )?;
+            assert_eq!(
+                (current.0, current.1, current.2, current.3),
+                (true, 1, access, false),
+                "{name}"
+            );
+            assert_eq!(
+                current.4.is_some_and(|data| data.ends_with(b"kept")),
+                has_acl
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM Entries WHERE name = ?1",
+                    [name.as_bytes()],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1,
+                "{name}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_attributes_do_not_carry_an_access_acl_across_mode_or_owner_changes() -> Result<()> {
+    use crate::utils::stat::Observed;
+
+    let backup = private_backup()?;
+    let path = backup.src.join("a.txt");
+    let file = File::open(&path)?;
+    let flags = XattrFlags::empty();
+    fsetxattr(&file, "system.posix_acl_access", &named_acl(), flags)?;
+    fsetxattr(&file, "user.extra", b"kept", flags)?;
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    let initial = backup.run().await?;
+    let db = Connection::open(backup.cfg.join("t.db"))?;
+    let row = || -> Result<(i64, i64, bool, Vec<u8>)> {
+        Ok(db.query_row(
+            "SELECT access_acl, attrs_missing, attrs_seen, data
+             FROM Entries JOIN StatCache USING (entry_id) JOIN AttributeSets ON set_id = attrs_id
+             WHERE name = x'612e747874'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
+    };
+    assert_eq!((row()?.0, row()?.1, row()?.2), (2, 0, true));
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // Model a same-signature hit, such as a change not visible to the cache.
+    let ctime = Observed::of(&file.metadata()?).signature.ctime_ns;
+    db.execute(
+        "UPDATE StatCache SET ctime_ns = ?1 WHERE entry_id IN (
+             SELECT entry_id FROM Entries WHERE name = x'612e747874' AND first_version = ?2)",
+        (ctime, initial.version),
+    )?;
+    let hooks = Hooks {
+        attribute_open: Some(Arc::new(|_| {
+            Err(std::io::Error::other("unexpected attribute open"))
+        })),
+        ..Hooks::default()
+    };
+    let hit = HOOKS.scope(hooks, backup.run()).await?;
+    assert_eq!(hit.read_files, 0);
+    let (access, missing, seen, data) = row()?;
+    assert_eq!((access, missing, seen), (3, 4, false));
+    assert_eq!(encoding::check(&data)?, (1, None, false));
+    assert!(data.ends_with(b"kept"));
+    backup.catalog()?.check()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_attribute_entries_are_reported_even_when_the_look_is_cached() -> Result<()> {
+    let backup = private_backup()?;
+    let file = File::open(backup.src.join("a.txt"))?;
+    // A tiny value with too many eligible names is a stable omission.
+    for i in 0..=encoding::NAMES {
+        fsetxattr(
+            &file,
+            format!("user.{i:03}").as_str(),
+            b"x",
+            XattrFlags::empty(),
+        )?;
+    }
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    let missing = |run: &crate::engine::run::RunBackupResult| {
+        run.warnings
+            .iter()
+            .filter(|line| line.contains("Entries with missing extended attributes or ACLs: 1"))
+            .count()
+    };
+    let first = backup.run().await?;
+    assert_eq!(missing(&first), 1);
+    assert!(
+        first
+            .warnings
+            .iter()
+            .any(|line| line.contains("attribute limit exceeded"))
+    );
+    let cached = backup.run().await?;
+    assert_eq!(cached.read_files, 0);
+    assert_eq!(missing(&cached), 1);
+    assert!(
+        !cached
+            .warnings
+            .iter()
+            .any(|line| line.contains("attribute limit exceeded"))
+    );
+    fremovexattr(&file, "user.000")?;
+    assert_eq!(
+        missing(&backup.run().await?),
+        0,
+        "ended entries are not counted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_attribute_open_keeps_content_and_only_current_metadata() -> Result<()> {
+    use crate::utils::stat::Unchecked;
+    let backup = private_backup()?;
+    let file = File::open(backup.src.join("a.txt"))?;
+    fsetxattr(&file, "user.keep", b"first", XattrFlags::empty())?;
+    tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
+    let initial = backup.run().await?;
+    let db = Connection::open(backup.cfg.join("t.db"))?;
+    db.execute_batch(
+        "UPDATE StatCache SET attrs_seen = 0;
+         UPDATE Entries SET attrs_state = 0, attrs_system = NULL, access_acl = 0
+         WHERE kind = 'file' AND name != x'612e747874' AND last_version IS NULL;",
+    )?;
+    let hooks = Hooks {
+        attribute_open: Some(Arc::new(|_| {
+            Err(std::io::Error::from_raw_os_error(libc::EACCES))
+        })),
+        ..Hooks::default()
+    };
+    let current = || -> Result<(i64, i64, i64, i64, bool)> {
+        Ok(db.query_row(
+            "SELECT first_version, attrs_state, attrs_missing, access_acl, attrs_seen
+             FROM Entries JOIN StatCache USING (entry_id)
+             WHERE name = x'612e747874' AND last_version IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?)
+    };
+    assert_eq!(
+        HOOKS.scope(hooks.clone(), backup.run()).await?.read_files,
+        0
+    );
+    assert_eq!(current()?, (initial.version, 1, 0, 1, false));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM Entries WHERE attrs_state = 0 AND last_version IS NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?,
+        1
+    );
+    fsetxattr(&file, "user.keep", b"second", XattrFlags::empty())?;
+    let mut request = backup.request(None)?;
+    request.unchecked = Unchecked::CTIME;
+    let changed = HOOKS.scope(hooks, run(request)).await?;
+    assert_eq!((changed.read_files, changed.stored_packs), (0, 0));
+    assert_eq!(current()?, (changed.version, 2, 2, 3, false));
+    backup.catalog()?.check()?;
+    Ok(())
+}

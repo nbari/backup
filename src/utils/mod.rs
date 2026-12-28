@@ -1,3 +1,4 @@
+pub(crate) mod attributes;
 pub mod chunk;
 pub mod crypto;
 pub mod cutter;

@@ -45,7 +45,7 @@ const fn to(to: &'static str) -> Disposition {
     }
 }
 
-/// The tables of catalog format 48, each with every one of its columns.
+/// The tables of catalog format 49, each with every one of its columns.
 pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     // Marker identities and head digests of removed destinations.
     (
@@ -56,6 +56,11 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("gen", Left(E)),
             ("head_digest", Left(E)),
         ],
+    ),
+    // Attribute names and values, and evidence of equality between entries.
+    (
+        "AttributeSets",
+        &[("set_id", Left(S)), ("hash", Left(S)), ("data", Left(S))],
     ),
     // Keyed chunk ids: partial equality between files.
     (
@@ -160,6 +165,12 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         "Entries",
         &[
             ("entry_id", to("Entries.id")),
+            ("attrs_id", Left(S)),
+            ("attrs_state", Left(S)),
+            ("attrs_missing", Left(S)),
+            ("attrs_system", Left(S)),
+            ("access_acl", Left(S)),
+            ("default_acl", Left(S)),
             ("path_id", to("Entries.dir")),
             ("name", to("Entries.name")),
             ("kind", to("Entries.kind")),
@@ -325,6 +336,7 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("nlink", Left(S)),
             ("racy", Left(S)),
             ("weak", Left(S)),
+            ("attrs_seen", Left(E)),
         ],
     ),
     // What a version carried without reading it; the reason is free text

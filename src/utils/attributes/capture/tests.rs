@@ -1,0 +1,324 @@
+use super::*;
+use anyhow::{Context, Result};
+use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
+use std::{cell::Cell, fs::File, os::fd::AsFd};
+
+fn acl() -> Vec<u8> {
+    let mut raw = 2_u32.to_le_bytes().to_vec();
+    for (tag, mode, id) in [
+        (1_u16, 6_u16, u32::MAX),
+        (2, 4, 12_345),
+        (4, 0, u32::MAX),
+        (16, 4, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        raw.extend(tag.to_le_bytes());
+        raw.extend(mode.to_le_bytes());
+        raw.extend(id.to_le_bytes());
+    }
+    raw
+}
+
+#[test]
+fn revoked_acl_is_not_kept_even_when_every_stat_field_matches() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    fsetxattr(&file, posix::ACCESS, &acl(), XattrFlags::empty())?;
+    let observed = Observed::of(&file.metadata()?);
+    let reads = Cell::new(0);
+    let removed = Cell::new(None);
+    let look = stable(
+        || Ok(observed),
+        Plain::default,
+        || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 2 {
+                removed.set(Some(fremovexattr(&file, posix::ACCESS)));
+            }
+            acls(file.as_fd(), false)
+        },
+        || Acl::Absent,
+        observed,
+        false,
+        true,
+    );
+    removed.take().context("second ACL probe was not made")??;
+    assert_eq!(look.access, ABSENT);
+    assert!(look.data.is_none());
+    assert_eq!(reads.get(), 4);
+    Ok(())
+}
+
+#[test]
+fn directory_activity_does_not_invalidate_the_default_acl() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fd = File::open(dir.path())?;
+    fsetxattr(&fd, posix::DEFAULT, &acl(), XattrFlags::empty())?;
+    assert_eq!(
+        value(fd.as_fd(), posix::DEFAULT, VALUE, true),
+        Ok(Some(acl()))
+    );
+    let observed = Observed::of(&fd.metadata()?);
+    let mut changed = observed;
+    changed.signature.nlink += 1;
+    changed.attributes.mtime_nsec ^= 1;
+    changed.signature.ctime_ns += 1;
+    let reads = Cell::new(0);
+    let look = stable(
+        || {
+            reads.set(reads.get() + 1);
+            Ok(if reads.get() == 1 { observed } else { changed })
+        },
+        || plain(fd.as_fd()),
+        || acls(fd.as_fd(), true),
+        || Acl::Absent,
+        observed,
+        true,
+        true,
+    );
+    assert_eq!(look.default, RECORDED);
+    assert_eq!(
+        reads.get(),
+        2,
+        "directory activity does not break the bracket"
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_access_absence_cannot_describe_a_different_owner_group_or_mode() {
+    let recorded = Observed::default();
+    for attributes in [
+        crate::utils::stat::Attributes {
+            mode: 0o700,
+            ..recorded.attributes
+        },
+        crate::utils::stat::Attributes {
+            uid: 42,
+            ..recorded.attributes
+        },
+        crate::utils::stat::Attributes {
+            gid: 42,
+            ..recorded.attributes
+        },
+    ] {
+        let actual = Observed {
+            attributes,
+            ..recorded
+        };
+        let look = stable(
+            || Ok(actual),
+            Plain::default,
+            || (Acl::Absent, Acl::Absent),
+            || Acl::Absent,
+            recorded,
+            true,
+            true,
+        );
+        assert_eq!(
+            (look.access, look.default, look.missing),
+            (UNKNOWN, ABSENT, UNSTABLE)
+        );
+    }
+}
+
+#[test]
+fn continuous_appends_with_unchanged_attributes_do_not_make_acl_absence_unknown() {
+    let recorded = Observed::default();
+    let stat = Cell::new(recorded);
+    let values = Cell::new(0);
+    let look = |changing| {
+        stable(
+            || {
+                let mut now = stat.get();
+                now.signature.size += 1;
+                now.signature.ctime_ns += 1;
+                stat.set(now);
+                Ok(now)
+            },
+            || {
+                values.set(values.get() + 1);
+                read_plain(Ok(vec![b"user.x"]), |_, _| {
+                    Ok(Some(vec![if changing { values.get() } else { 42 }]))
+                })
+            },
+            || (Acl::Absent, Acl::Absent),
+            || Acl::Absent,
+            recorded,
+            false,
+            true,
+        )
+    };
+    let stable = look(false);
+    assert_eq!(
+        (stable.access, stable.state, stable.missing),
+        (ABSENT, COMPLETE, 0)
+    );
+    let unstable = look(true);
+    assert_eq!((unstable.access, unstable.missing), (UNKNOWN, UNSTABLE));
+    assert!(unstable.data.is_none());
+}
+
+#[test]
+fn oversized_name_list_does_not_hide_an_independent_acl() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    fsetxattr(&file, posix::ACCESS, &acl(), XattrFlags::empty())?;
+    assert_eq!(
+        value(file.as_fd(), posix::ACCESS, VALUE, true),
+        Ok(Some(acl()))
+    );
+    let observed = Observed::of(&file.metadata()?);
+    let look = stable(
+        || Ok(observed),
+        || {
+            read_plain(
+                Err(reason(&io::Error::from_raw_os_error(libc::E2BIG))),
+                |_, _| Err(REFUSED),
+            )
+        },
+        || acls(file.as_fd(), false),
+        || Acl::Absent,
+        observed,
+        false,
+        true,
+    );
+    assert_eq!((look.missing, look.access), (LIMIT, RECORDED));
+    assert!(look.reusable());
+    Ok(())
+}
+
+#[test]
+fn capture_sorts_named_acl_ids_without_accepting_duplicates() -> Result<()> {
+    let raw = |user, group| {
+        let mut raw = 2_u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1_u16, 6_u16, u32::MAX),
+            (2, 0, 85),
+            (2, 4, user),
+            (4, 0, u32::MAX),
+            (8, 0, 87),
+            (8, 4, group),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            raw.extend(tag.to_le_bytes());
+            raw.extend(perm.to_le_bytes());
+            raw.extend(id.to_le_bytes());
+        }
+        raw
+    };
+    let mut recorded = Observed::default();
+    recorded.attributes.mode = 0o640;
+    let capture = |bytes| {
+        assemble(
+            Plain::default(),
+            (Acl::Found(bytes), Acl::Absent),
+            recorded,
+            false,
+            true,
+        )
+    };
+    let unsorted = raw(80_u32, 82_u32);
+    assert!(
+        posix::mode(&unsorted).is_none(),
+        "stored order remains strict"
+    );
+    let look = capture(unsorted);
+    assert_eq!((look.access, look.missing), (RECORDED, 0));
+    let data = look.data.context("no canonical ACL")?;
+    assert_eq!(encoding::check(&data)?, (1, Some(0o640), false));
+    for duplicate in [raw(85, 82), raw(80, 87)] {
+        let look = capture(duplicate);
+        assert_eq!((look.access, look.missing), (UNKNOWN, REFUSED));
+        assert!(look.data.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn plain_budget_limits_value_calls_even_on_refusals() {
+    let names: Vec<_> = (0..NAMES + 10).map(|i| format!("user.{i:03}")).collect();
+    let names = || Ok(names.iter().map(String::as_bytes).collect());
+    let mut queries = 0;
+    let look = read_plain(names(), |_, _| {
+        queries += 1;
+        Err(REFUSED)
+    });
+    assert_eq!(queries, NAMES);
+    assert_eq!(look.missing, REFUSED | LIMIT);
+    queries = 0;
+    let look = read_plain(names(), |_, limit| {
+        queries += 1;
+        Ok(Some(vec![0; limit]))
+    });
+    assert_eq!(queries, 4);
+    assert_eq!(look.missing, LIMIT);
+    assert_eq!(look.kept.len(), 4);
+}
+
+#[test]
+fn visible_foreign_acl_and_capability_are_missing_but_labels_are_not() {
+    let names = vec![
+        &b"security.capability"[..],
+        b"security.selinux",
+        b"security.ima",
+        b"security.evm",
+        b"security.SMACK64",
+        b"trusted.name",
+        b"user.overlay.test",
+        b"system.nfs4_acl",
+        b"system.richacl",
+        b"system.cifs_acl",
+        b"system.smb3_acl",
+        b"user.plain",
+    ];
+    let mut queried = Vec::new();
+    let plain = read_plain(Ok(names), |name, _| {
+        queried.push(name.to_vec());
+        Ok(Some(vec![0]))
+    });
+    assert_eq!(queried, [nfs4::NAME.to_vec(), b"user.plain".to_vec()]);
+    let look = assemble(
+        plain,
+        (Acl::Absent, Acl::Absent),
+        Observed::default(),
+        false,
+        true,
+    );
+    assert_eq!(look.missing, ACL_KIND | super::super::CAPABILITY);
+    assert_eq!(look.access, UNKNOWN);
+    assert!(look.data.is_some() && look.reusable());
+}
+
+#[test]
+fn listed_nfs4_acl_compares_raw_bytes_and_omits_only_mode_only_values() {
+    let owner = b"\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x06OWNER@\0\0";
+    let observed = Observed::default();
+    let look = |first: &[u8], second: &[u8]| {
+        stable(
+            || Ok(observed),
+            || {
+                read_plain(Ok(vec![nfs4::NAME]), |_, limit| {
+                    assert_eq!(limit, VALUE);
+                    Ok(Some(first.to_vec()))
+                })
+            },
+            || (Acl::Absent, Acl::Absent),
+            || Acl::Found(second.to_vec()),
+            observed,
+            false,
+            true,
+        )
+    };
+    assert_eq!(
+        (look(owner, owner).access, look(owner, owner).missing),
+        (ABSENT, 0)
+    );
+    assert_eq!(
+        (look(b"bad", b"bad").access, look(b"bad", b"bad").missing),
+        (UNKNOWN, ACL_KIND)
+    );
+    assert_eq!(
+        (look(owner, b"bad").access, look(owner, b"bad").missing),
+        (UNKNOWN, ACL_KIND | UNSTABLE)
+    );
+}

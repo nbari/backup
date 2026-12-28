@@ -30,7 +30,8 @@ const FIXTURE: &str = "
        (3, 1, x'61', 'file', 1, 5, 6,    420, 1, 1, 0, 0, 0, NULL),
        (4, 1, x'62', 'file', 3, 6, NULL, 420, 1, 1, 0, 0, 0, NULL),
        (5, 1, x'63', 'file', 1, 1, NULL, 420, 1, 1, 0, 0, 0, 1);
-    INSERT INTO StatCache VALUES (4, 0, 0, 0, 1, 1, 1, 0, 0), (5, 1, 0, 0, 2, 1, 1, 0, 0);
+    INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
+    VALUES (4, 0, 0, 0, 1, 1, 1, 0, 0), (5, 1, 0, 0, 2, 1, 1, 0, 0);
 
     INSERT INTO Chunks SELECT value, randomblob(32), 1 FROM json_each('[1,2,3,4,5]');
     INSERT INTO ContentChunks VALUES (1, 0, 1, 0), (2, 0, 2, 0), (4, 0, 4, 0);
@@ -186,6 +187,33 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
             []
         )
         .is_err()
+    );
+    catalog.check()
+}
+
+#[test]
+fn retention_sweeps_only_unreferenced_attribute_sets() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    for (id, data) in [
+        (1, b"\x01\x01\x06\x01\0\0\0user.xa"),
+        (2, b"\x01\x01\x06\x01\0\0\0user.xb"),
+    ] {
+        db.execute(
+            "INSERT INTO AttributeSets VALUES (?1, ?2, ?3)",
+            params![id, blake3::hash(data).as_bytes(), data],
+        )?;
+        db.execute(
+            "UPDATE Entries SET attrs_id = ?1, attrs_state = 1, access_acl = 1, attrs_system = 1
+             WHERE entry_id = ?2",
+            params![id, if id == 1 { 2 } else { 5 }],
+        )?;
+    }
+    let (_scratch, mark) = plan(dir.path(), &catalog)?;
+    mark.check_witnesses(|_, _, _| Ok(true))?.commit()?;
+    assert_eq!(
+        integers(&db, "SELECT set_id FROM AttributeSets ORDER BY 1")?,
+        [2]
     );
     catalog.check()
 }

@@ -1,0 +1,147 @@
+//! Descriptor-only extended attribute calls. No name is resolved as a path.
+
+use std::{io, os::fd::BorrowedFd};
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+mod acl;
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub(super) fn excluded_acls(
+    fd: BorrowedFd<'_>,
+    directory: bool,
+) -> (io::Result<bool>, io::Result<bool>) {
+    acl::excluded(fd, directory)
+}
+
+pub(super) fn no_data(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    const NO_DATA: i32 = libc::ENODATA;
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    const NO_DATA: i32 = libc::ENOATTR;
+    err.raw_os_error() == Some(NO_DATA)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) const SYSTEM: u8 = super::policy::LINUX;
+#[cfg(target_os = "macos")]
+pub(super) const SYSTEM: u8 = super::policy::MACOS;
+#[cfg(target_os = "freebsd")]
+pub(super) const SYSTEM: u8 = super::policy::FREEBSD;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn list(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
+    Ok(rustix::fs::flistxattr(fd, buf)?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn get(fd: BorrowedFd<'_>, name: &[u8], buf: &mut [u8]) -> io::Result<usize> {
+    Ok(if buf.is_empty() {
+        rustix::fs::fgetxattr_query(fd, name)?
+    } else {
+        rustix::fs::fgetxattr(fd, name, buf)?
+    })
+}
+
+#[cfg(target_os = "freebsd")]
+use std::{ffi::CString, os::fd::AsRawFd, ptr};
+
+#[cfg(target_os = "freebsd")]
+pub(super) fn list(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: a borrowed descriptor and null output with length zero ask
+    // for the length without writing to userspace.
+    let size = unsafe {
+        libc::extattr_list_fd(
+            fd.as_raw_fd(),
+            libc::EXTATTR_NAMESPACE_USER,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    let size = filled(size, buf.len())?;
+    if size == 0 {
+        return Ok(0);
+    }
+    // SAFETY: the borrowed descriptor stays open; the kernel writes at most
+    // buf.len() bytes to the initialized, exclusively borrowed slice.
+    let got = unsafe {
+        libc::extattr_list_fd(
+            fd.as_raw_fd(),
+            libc::EXTATTR_NAMESPACE_USER,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let got = filled(got, buf.len())?;
+    if size != got {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    Ok(got)
+}
+
+#[cfg(target_os = "freebsd")]
+pub(super) fn get(fd: BorrowedFd<'_>, name: &[u8], buf: &mut [u8]) -> io::Result<usize> {
+    let name = CString::new(name)?;
+    // SAFETY: the descriptor and terminated name live through both calls;
+    // a null output with length zero requests only the size.
+    let size = unsafe {
+        libc::extattr_get_fd(
+            fd.as_raw_fd(),
+            libc::EXTATTR_NAMESPACE_USER,
+            name.as_ptr(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if buf.is_empty() {
+        return usize::try_from(size).map_err(|_| io::Error::last_os_error());
+    }
+    let size = filled(size, buf.len())?;
+    // SAFETY: the same inputs remain live; the initialized output slice
+    // remains exclusively borrowed and its full length is passed.
+    let got = unsafe {
+        libc::extattr_get_fd(
+            fd.as_raw_fd(),
+            libc::EXTATTR_NAMESPACE_USER,
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let got = filled(got, buf.len())?;
+    if size != got {
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    Ok(got)
+}
+
+#[cfg(target_os = "freebsd")]
+fn filled(got: isize, capacity: usize) -> io::Result<usize> {
+    let got = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
+    if got >= capacity {
+        return Err(io::Error::from_raw_os_error(libc::ERANGE));
+    }
+    Ok(got)
+}
+
+pub(super) fn names(mut buf: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut names = Vec::new();
+    while !buf.is_empty() {
+        let (name, rest) = if SYSTEM == super::policy::FREEBSD {
+            let (&len, rest) = buf.split_first()?;
+            rest.split_at_checked(usize::from(len))?
+        } else {
+            let end = buf.iter().position(|byte| *byte == 0)?;
+            (buf.get(..end)?, buf.get(end + 1..)?)
+        };
+        names.push(name);
+        buf = rest;
+    }
+    names.sort_unstable();
+    if names
+        .windows(2)
+        .any(|pair| matches!(pair, [left, right] if left == right))
+    {
+        return None;
+    }
+    Some(names)
+}

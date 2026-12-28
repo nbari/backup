@@ -98,6 +98,15 @@ const SWEEP: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "AttributeSets",
+        "set_id",
+        &[
+            "DELETE FROM AttributeSets WHERE set_id BETWEEN ?1 AND ?2 AND NOT EXISTS (
+                 SELECT 1 FROM Entries WHERE attrs_id = AttributeSets.set_id
+             )",
+        ],
+    ),
+    (
         "Paths",
         "path_id",
         &[

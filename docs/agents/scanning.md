@@ -95,6 +95,11 @@ place like a file), and writes it apart where it cannot.
 
 ## Ignore Rules and Progress
 
+Format 49 records descriptor-only attribute looks and validated Linux ACLs;
+a cached content hit survives a failed attribute look, and only a full match
+on a trusted volume can reuse `attrs_seen`. Sets are interned in private scan
+scratch before completed file rows enter the writer queue.
+
 Default scan ignores come from `.backupignore`. `.gitignore` is only used with
 `--gitignore`; `--no-ignore` disables ignore files. Progress is shown by
 default, while `-q` suppresses user-facing output.
