@@ -271,6 +271,7 @@ async fn missing_local_state_requires_a_checked_remote_manifest() -> Result<()> 
             policy: &Retention::default(),
             limits: RepackLimits::default(),
             deep: false,
+            allow_large: None,
         },
         Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
         || Ok(Zeroizing::new(fx.phrase.clone())),

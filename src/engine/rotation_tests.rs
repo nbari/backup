@@ -769,7 +769,7 @@ async fn one_chunk_under_two_encodings_restores_from_each_disk() -> Result<()> {
 /// Probe: a prune while a rotated disk is away. Prune admits every
 /// configured destination, so it refuses while a disk is away; with both
 /// attached it refuses again until each disk holds the kept versions
-/// ("Run verify --repair"). After the repair it prunes, and the rotation
+/// ("Run verify --deep --repair"). After the repair it prunes, and the rotation
 /// goes on.
 #[tokio::test]
 async fn a_prune_while_a_rotated_disk_is_away() -> Result<()> {
@@ -800,6 +800,7 @@ async fn a_prune_while_a_rotated_disk_is_away() -> Result<()> {
                 },
                 limits: crate::engine::prune::RepackLimits::default(),
                 deep: false,
+                allow_large: None,
             },
             std::sync::Arc::new(CatalogLock::try_acquire(&rig.cfg, "t")?),
             || Err(anyhow!("no phrase")),

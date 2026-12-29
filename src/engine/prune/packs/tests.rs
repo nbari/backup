@@ -179,7 +179,7 @@ impl Backup {
             },
             &pass.publisher()?,
             &pass.outlets()?,
-            false,
+            None,
             |_| Ok(()),
             &mut OrphanSummary::default(),
         )
@@ -1048,6 +1048,7 @@ async fn live(backup: &Backup, last: u64, limits: RepackLimits) -> Result<()> {
             max_repack: limits.max_repack,
             s3_admin_config: None,
             deep: true,
+            allow_large: None,
             dry_run: false,
             wait: false,
         },
@@ -1188,9 +1189,10 @@ async fn deferred_prepared_cleanup_counts_stopped_intents_without_retiring_rows(
         &publisher,
         &pass.catalog,
         outlet,
-        heads.first(),
-        None,
-        false,
+        Preconditions {
+            head: heads.first(),
+            ..Default::default()
+        },
         &mut report,
     )
     .await?

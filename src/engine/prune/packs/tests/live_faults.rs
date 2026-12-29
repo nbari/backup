@@ -5,6 +5,7 @@ use crate::{
         fault::{HOOK, Point},
         live::{Event, Request, Summary},
     },
+    engine::testing::tree,
 };
 use std::{io::Write, os::unix::fs::OpenOptionsExt};
 
@@ -41,6 +42,7 @@ impl Backup {
                 name: "t",
                 admin,
                 deep: false,
+                allow_large: None,
                 limits: LIMITS,
                 policy: &Retention {
                     last,
@@ -1767,7 +1769,7 @@ async fn live_prune_rebuilds_a_prepared_mark_after_a_catalog_commit() -> Result<
         let commit = move || -> Result<()> {
             Connection::open(&db)?.execute(
                 "INSERT INTO Versions (version_id, completed_at, needs_gen)
-                 SELECT 4, completed_at + 1, needs_gen FROM Versions WHERE version_id = 3",
+                 SELECT 4, completed_at, needs_gen FROM Versions WHERE version_id = 3",
                 [],
             )?;
             Ok(())
@@ -1898,3 +1900,33 @@ async fn prune_head_report_keeps_the_blocked_reason_if_retained_evidence_fails()
 mod orphans;
 
 mod migration_fixture;
+
+#[tokio::test]
+async fn live_prune_rechecks_all_kept_content_before_resuming_pack_deletes() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let stopped = backup.stopped(None, 2, Point::AfterMark).await?;
+    assert_eq!(stopped.versions, 1);
+    // This pack holds only version 3's changed file. No chunk in the old
+    // mixed pack depends on it, so the existing per-delete check won't see it.
+    let changed = counted_survivor_at(&backup, original, 0, b"three")?;
+    let path = backup.path(changed)?;
+    let healthy = fs::read(&path)?;
+    damage(&backup, false, changed, false)?;
+    let db = backup.cfg.join("t.db");
+    let before = (fs::read(&db)?, tree(backup.disk()?)?);
+    let error = live(&backup, 0, LIMITS)
+        .await
+        .err()
+        .context("resumed with damaged kept data")?;
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("Version 3:") && message.contains("verify --deep --repair"),
+        "{message}"
+    );
+    assert_eq!((fs::read(db)?, tree(backup.disk()?)?), before);
+    fs::write(path, healthy)?;
+    live(&backup, 0, LIMITS).await?;
+    assert!(!backup.path(original)?.exists());
+    backup.assert_kept(&backup.cfg).await
+}

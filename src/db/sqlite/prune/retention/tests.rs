@@ -227,7 +227,7 @@ fn retention_uses_only_checked_counted_witnesses_at_each_marker() -> Result<()> 
         .commit()
         .err()
         .context("unproved coverage was accepted")?;
-    assert!(err.to_string().contains("/two. Run verify --repair"));
+    assert!(err.to_string().contains("/two. Run verify --deep --repair"));
     let db = catalog.pool.get()?;
     assert_eq!(integers(&db, "SELECT count(*) FROM HeldVersions")?, [0]);
     assert_eq!(

@@ -228,7 +228,7 @@ def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, sources: 
         with disk.store.client() as client:
             client.profile()
     with disk.guest("B", write=True, fresh=False) as guest:
-        result = guest.command((*BACKUP, "prune", NAME, "--keep-last", "4", "--json"))
+        result = guest.command((*BACKUP, "prune", NAME, "--keep-last", "4", "--allow-large", "3", "--json"))
         summary = prune_report(result, 3, sweep=False, address=disk.address)
         after = disk.inventory()
         remaining = heads(after)

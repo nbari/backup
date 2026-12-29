@@ -239,6 +239,14 @@ impl Fixture {
     }
 
     async fn live(&self, admin: Option<&Path>) -> Result<()> {
+        self.live_with_approval(admin, None).await
+    }
+
+    async fn live_with_approval(
+        &self,
+        admin: Option<&Path>,
+        allow_large: Option<u64>,
+    ) -> Result<()> {
         actions::prune::handle(
             Action::Prune {
                 abandon: None,
@@ -252,6 +260,7 @@ impl Fixture {
                 max_repack: 0,
                 s3_admin_config: admin.map(Path::to_path_buf),
                 deep: false,
+                allow_large,
                 wait: false,
                 dry_run: false,
             },
@@ -462,7 +471,7 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
     let temp_admin = config(&fx.config, &temp_key, &mock.endpoint())?;
     assert!(!fx.staging().exists());
     let err = fx
-        .live(None)
+        .live_with_approval(None, Some(5))
         .await
         .err()
         .context("routine key without archival delete passed")?;
@@ -500,7 +509,7 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
     assert_eq!(objects(mock, &prefix), remote_before);
 
     let err = fx
-        .live(Some(&temp_admin))
+        .live_with_approval(Some(&temp_admin), Some(5))
         .await
         .err()
         .context("override without archival delete passed")?;
@@ -520,7 +529,7 @@ async fn prune_temp_only_grant_fails_at_delete_and_admin_passes_with_catalog_unc
     assert_eq!(disk_tree(&fx.disk)?, disk_before);
     assert_eq!(objects(mock, &prefix), remote_before);
     assert!(matching_uploads(mock, &prefix).is_empty());
-    fx.live(Some(&admin)).await?;
+    fx.live_with_approval(Some(&admin), Some(5)).await?;
     Ok(())
 }
 
@@ -1492,6 +1501,7 @@ impl Fixture {
                 },
                 limits: RepackLimits::default(),
                 deep: false,
+                allow_large: None,
             },
             lock,
             || anyhow::bail!("missing cached key"),
@@ -1641,6 +1651,7 @@ async fn live_prune_with_routine_key_reclaims_both_destinations_and_restores_kep
             max_repack: 0,
             s3_admin_config: None,
             deep: false,
+            allow_large: None,
             wait: false,
             dry_run: true,
         },
@@ -1816,6 +1827,7 @@ async fn live_prune_refuses_aws_overrides_with_either_config_before_s3_requests(
                 max_repack: 0,
                 s3_admin_config: std::env::var_os("BACKUP_PRUNE_REFUSAL_ADMIN").map(PathBuf::from),
                 deep: false,
+                allow_large: None,
                 dry_run: false,
                 wait: false,
             },
@@ -1963,6 +1975,7 @@ async fn live_prune_at_a_disk_that_refuses_writes_changes_nothing() -> Result<()
                 max_repack: 0,
                 s3_admin_config: None,
                 deep: false,
+                allow_large: None,
                 wait: false,
                 dry_run: false,
             },
@@ -2055,6 +2068,7 @@ async fn live_prune_refuses_a_recorded_retention_at_an_unlocked_bucket() -> Resu
                 },
                 limits: crate::engine::prune::RepackLimits::default(),
                 deep: false,
+                allow_large: None,
             },
             Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
             || anyhow::bail!("missing key"),
@@ -2135,6 +2149,7 @@ async fn live_prune_clean_s3_path_checks_object_lock_without_a_version_canary() 
             policy: &crate::engine::prune::Retention::default(),
             limits: crate::engine::prune::RepackLimits::default(),
             deep: false,
+            allow_large: None,
         },
         Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
         || anyhow::bail!("missing key"),
@@ -2144,5 +2159,105 @@ async fn live_prune_clean_s3_path_checks_object_lock_without_a_version_canary() 
     assert!(refusal.is_err());
     assert_eq!(checks.load(Ordering::Relaxed), 2);
     assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_prune_overlaps_pack_reads_and_stops_at_the_first_s3_denial() -> Result<()> {
+    use crate::engine::run::pack_testing::{HOOKS, Hooks};
+
+    let fx = Fixture::new()?;
+    let (mock, _) = shared();
+    for len in 1..=4 {
+        fs::write(&fx.file, vec![b'x'; len])?;
+        fx.run().await?;
+    }
+    let prefix = format!("{}/", fx.prefix);
+    let remote = objects(mock, &prefix);
+    let disk = disk_tree(&fx.disk)?;
+    // Opening a catalog can leave an empty log. It holds no change.
+    let changed = || -> Result<_> {
+        let mut files = catalog_files(&fx.config)?;
+        files.retain(|(name, bytes)| {
+            *name != "t.db-wal" || bytes.as_ref().is_some_and(|log| !log.is_empty())
+        });
+        Ok(files)
+    };
+    let catalog = changed()?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let mut hold = Some(hold);
+    mock.add_hook({
+        let reads = reads.clone();
+        let writes = writes.clone();
+        let prefix = prefix.clone();
+        move |req, _| {
+            if !req.key.starts_with(&prefix) {
+                return None;
+            }
+            if ["PUT", "POST", "DELETE"].contains(&req.method.as_str()) {
+                writes.fetch_add(1, Ordering::Relaxed);
+            }
+            if req.method != "GET" || !req.key.contains("/packs/") {
+                return None;
+            }
+            reads.fetch_add(1, Ordering::Relaxed);
+            Some(if let Some(wait) = hold.take() {
+                Answer::Await(wait)
+            } else {
+                Reply::error(403, "AccessDenied").into()
+            })
+        }
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        HOOKS.scope(
+            Hooks {
+                scan_workers: Some(2),
+                ..Default::default()
+            },
+            actions::prune::handle(
+                Action::Prune {
+                    abandon: None,
+                    json: false,
+                    name: "t".into(),
+                    policy: crate::engine::prune::Retention {
+                        last: 3,
+                        ..Default::default()
+                    },
+                    min_dead_percent: 50,
+                    max_repack: 0,
+                    s3_admin_config: None,
+                    deep: true,
+                    allow_large: None,
+                    wait: false,
+                    dry_run: false,
+                },
+                &GlobalArgs::new(&fx.config, true),
+            ),
+        ),
+    )
+    .await;
+    drop(release);
+    let error = result
+        .context("the first pack read blocked its peer or prune waited after denial")?
+        .err()
+        .context("S3 read denial let prune continue")?;
+    let shown = format!("{error:#}");
+    assert!(
+        shown.contains("the first unreadable pack") && shown.contains(&fx.target),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("access denied") && !shown.contains("--repair"),
+        "{shown}"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert!(!fx.staging().exists());
+    assert_eq!(objects(mock, &prefix), remote);
+    assert_eq!(disk_tree(&fx.disk)?, disk);
+    assert!(changed()? == catalog, "prune changed the catalog");
     Ok(())
 }

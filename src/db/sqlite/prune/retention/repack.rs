@@ -108,12 +108,7 @@ impl RetentionMark {
     }
 
     pub(crate) fn inventory(&self) -> Result<Connection> {
-        self.conn.execute("DELETE FROM mark.Inventory", [])?;
-        let conn = Connection::open(&self.scratch)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA cache_size = -2048; BEGIN",
-        )?;
-        Ok(conn)
+        start_inventory(&self.conn, &self.scratch)
     }
 
     pub(crate) fn inventory_size(conn: &Connection, hash: PackHash, len: u64) -> Result<()> {
@@ -165,7 +160,7 @@ impl RetentionMark {
         Ok(())
     }
 
-    pub(crate) fn prepare_needed(&self, dest: i64, label: &str) -> Result<()> {
+    pub(crate) fn prepare_needed(&self, dest: i64, label: &str, whole: bool) -> Result<()> {
         self.conn.execute_batch("DELETE FROM mark.Needed")?;
         self.conn.execute(
             &format!(
@@ -175,6 +170,9 @@ impl RetentionMark {
             ),
             [dest],
         )?;
+        if whole {
+            return Ok(());
+        }
         let outside: bool = self.conn.query_row(
             "SELECT EXISTS (
                 SELECT 1 FROM mark.Needed AS n WHERE NOT EXISTS (
@@ -189,7 +187,7 @@ impl RetentionMark {
         )?;
         ensure!(
             !outside,
-            "The kept versions lack checked pack coverage at {label}. Run verify --repair."
+            "The kept versions lack checked pack coverage at {label}. Run verify --deep --repair."
         );
         Ok(())
     }
@@ -215,17 +213,25 @@ impl RetentionMark {
         Ok(())
     }
 
-    pub(crate) fn local_sources(&self, dest: i64, after: i64) -> Result<Vec<PackToCheck>> {
+    pub(crate) fn local_sources(
+        &self,
+        dest: i64,
+        after: i64,
+        whole: bool,
+    ) -> Result<Vec<PackToCheck>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT r.pack_id, m.hash, m.len FROM mark.Retire AS r
              CROSS JOIN mark.Mixed AS m USING (dest_id, pack_id)
-             WHERE r.dest_id = ?1 AND r.pack_id > ?2 ORDER BY r.pack_id LIMIT ?3",
+             WHERE r.dest_id = ?1 AND r.pack_id > ?2 AND (NOT ?4 OR EXISTS (
+                 SELECT 1 FROM mark.CheckedCopies AS checked
+                 WHERE checked.dest_id = r.dest_id AND checked.pack_id = r.pack_id
+             )) ORDER BY r.pack_id LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![dest, after, PAGE], |row| pack(row, 0))?;
+        let rows = stmt.query_map(params![dest, after, PAGE, whole], |row| pack(row, 0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn prepare_alternatives(&self, dest: i64) -> Result<()> {
+    pub(crate) fn prepare_alternatives(&self, dest: i64, whole: bool) -> Result<()> {
         self.conn.execute("DELETE FROM mark.Alternatives", [])?;
         self.conn.execute(
             "INSERT OR IGNORE INTO mark.Alternatives
@@ -233,11 +239,14 @@ impl RetentionMark {
              CROSS JOIN Encodings AS e USING (chunk_id)
              CROSS JOIN PackEntries AS pe USING (enc_id)
              CROSS JOIN PackCopies AS pc USING (pack_id)
-             WHERE pc.state IN ('uploaded', 'verified') AND NOT EXISTS (
+             WHERE pc.state IN ('uploaded', 'verified') AND (NOT ?2 OR EXISTS (
+                 SELECT 1 FROM mark.CheckedCopies AS checked
+                 WHERE checked.dest_id = pc.dest_id AND checked.pack_id = pc.pack_id
+             )) AND NOT EXISTS (
                  SELECT 1 FROM mark.Retire AS r WHERE r.dest_id = ?1
                    AND r.dest_id = pc.dest_id AND r.pack_id = pc.pack_id
              )",
-            [dest],
+            params![dest, whole],
         )?;
         Ok(())
     }
@@ -281,6 +290,18 @@ impl RetentionMark {
         )?;
         Ok(Some(ack < needs.max(copies).unwrap_or(0)))
     }
+}
+
+pub(in crate::db::sqlite::prune) fn start_inventory(
+    conn: &Connection,
+    file: &std::path::Path,
+) -> Result<Connection> {
+    conn.execute("DELETE FROM mark.Inventory", [])?;
+    let conn = Connection::open(file)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA cache_size = -2048; BEGIN",
+    )?;
+    Ok(conn)
 }
 
 pub(in crate::db::sqlite::prune) fn plan_repack(

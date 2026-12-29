@@ -215,6 +215,7 @@ async fn pass(
                 name: "t",
                 admin: None,
                 deep: false,
+                allow_large: None,
                 policy: &Retention {
                     last: 1,
                     ..Default::default()

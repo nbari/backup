@@ -135,7 +135,8 @@ class Terminal:
             pass
         _, status = os.waitpid(self.pid, 0)
         self.waited = True
-        assert os.waitstatus_to_exitcode(status) == expected, bytes(self.seen[-1000:])
+        actual = os.waitstatus_to_exitcode(status)
+        assert actual == expected, (actual, expected, bytes(self.seen[-1000:]), self.err.read_bytes()[-1000:])
         return bytes(self.seen)
 
 

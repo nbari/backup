@@ -4,18 +4,25 @@ use crate::utils::hash::BlobDigest;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction, params};
 
+mod content;
 mod retention;
+pub(crate) use content::{PackChecks, PackRead};
 mod retire_packs;
 mod waiting;
 pub(crate) use retention::{OrphanSummary, RepackLimits, RetentionMark};
 pub(crate) use retire_packs::PackRetirements;
 
 pub(crate) struct PlannedPrune {
-    conn: Connection,
+    pub(super) conn: Connection,
+    work: bool,
     data_version: i64,
 }
 
 impl PlannedPrune {
+    pub(crate) fn has_work(&self) -> bool {
+        self.work
+    }
+
     pub(crate) fn unchanged(&self) -> Result<bool> {
         Ok(plan_data_version(&self.conn)? == self.data_version)
     }
@@ -83,6 +90,10 @@ const NO_HISTORY_OR_HEADS: &str = "SELECT
     AND NOT EXISTS (SELECT 1 FROM PublicationHeads)";
 
 pub(crate) enum PruneRecord {
+    RetentionWindow {
+        total: i64,
+        newest: Option<i64>,
+    },
     Version {
         id: i64,
         completed_at: i64,
@@ -97,6 +108,7 @@ pub(crate) enum PruneRecord {
     },
     Unreferenced,
     OrphanCandidates(u64),
+    PackRead(PackRead),
     Pack {
         label: String,
         hash: PackHash,
@@ -154,21 +166,13 @@ impl SqliteCatalog {
             .query_row(PENDING_PRUNE_INPUT, [dest], |r| r.get(0))?)
     }
 
-    pub(crate) fn would_expire(
+    pub(crate) fn prune_versions(
         &self,
-        mut keep: impl FnMut(i64, bool) -> Result<bool>,
-    ) -> Result<bool> {
-        let conn = self.pool.get()?;
-        let latest = conn.query_row(LATEST_COMPLETED, [], |row| row.get::<_, Option<i64>>(0))?;
-        let mut stmt = conn.prepare(VERSIONS_BY_COMPLETION)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let is_latest = Some(row.get(0)?) == latest;
-            if !keep(row.get(1)?, is_latest)? && !is_latest {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        mut visit: impl FnMut(PruneRecord) -> Result<()>,
+    ) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        visit_versions(&tx, &mut visit)
     }
 
     pub(crate) fn never_published(&self) -> Result<bool> {
@@ -184,7 +188,7 @@ impl SqliteCatalog {
         file: &std::path::Path,
         limits: &RepackLimits,
         mut keep: impl FnMut(i64, bool) -> Result<bool>,
-    ) -> Result<Option<PlannedPrune>> {
+    ) -> Result<PlannedPrune> {
         let mut conn = Connection::open_in_memory()?;
         conn.execute(
             "ATTACH DATABASE ?1 AS catalog",
@@ -198,7 +202,11 @@ impl SqliteCatalog {
         let work = tx.query_row(MARK_WORK, [], |r| r.get::<_, bool>(0))?
             || tx.query_row(UNREFERENCED, [], |r| r.get::<_, bool>(0))?;
         tx.commit()?;
-        Ok(work.then_some(PlannedPrune { conn, data_version }))
+        Ok(PlannedPrune {
+            conn,
+            work,
+            data_version,
+        })
     }
 
     /// The mark goes in a file of the caller's private scratch directory,
@@ -215,6 +223,16 @@ impl SqliteCatalog {
         self.attach_work(&mut db)?;
         retention::prepare_mark(&db, file.path())?;
         let tx = db.transaction()?;
+        visit(tx.query_row(
+            "SELECT count(*), max(completed_at) FROM Versions WHERE completed_at IS NOT NULL",
+            [],
+            |r| {
+                Ok(PruneRecord::RetentionWindow {
+                    total: r.get(0)?,
+                    newest: r.get(1)?,
+                })
+            },
+        )?)?;
         if let Some(limits) = limits {
             retention::fill_mark(&tx, &mut keep)?;
             retention::plan_repack(&tx, limits)?;
@@ -236,12 +254,24 @@ impl SqliteCatalog {
             })?;
         }
         visit_destinations(&tx, &mut visit)?;
-        visit_details(&tx, limits.is_some(), &mut visit)
+        visit_details(&tx, limits.is_some(), &mut visit)?;
+        let planned = limits.is_some()
+            && (tx.query_row(MARK_WORK, [], |r| r.get::<_, bool>(0))?
+                || tx.query_row(UNREFERENCED, [], |r| r.get::<_, bool>(0))?);
+        let resuming = content::retiring_packs(&tx)?;
+        if resuming {
+            // Earlier cleanup must protect all versions still present.
+            retention::mark_all(&tx)?;
+        }
+        for reads in content::read_costs(&tx, planned || resuming)? {
+            visit(PruneRecord::PackRead(reads))?;
+        }
+        Ok(())
     }
 }
 
 fn visit_versions(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     visit: &mut impl FnMut(PruneRecord) -> Result<()>,
 ) -> Result<()> {
     let latest = tx.query_row(LATEST_COMPLETED, [], |row| row.get::<_, Option<i64>>(0))?;

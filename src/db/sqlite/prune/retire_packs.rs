@@ -1,6 +1,7 @@
 //! Index retiring copies and their counted survivors for one delete pass.
 
 use super::super::{DeleteIntent, PackEntry, PackToCheck, SqliteCatalog, catalog_uri, pack_supply};
+use super::PackChecks;
 use crate::storage::{ObjectKey, PackHash};
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, params};
@@ -21,7 +22,9 @@ const SCHEMA: &str = "
         pack_id INTEGER NOT NULL, offset INTEGER NOT NULL,
         PRIMARY KEY (pack_id, offset)
     ) WITHOUT ROWID;
-    CREATE TABLE Survivors (pack_id INTEGER PRIMARY KEY);";
+    CREATE TABLE Survivors (pack_id INTEGER PRIMARY KEY);
+    CREATE TABLE Rejected (pack_id INTEGER PRIMARY KEY);
+    CREATE TABLE Inventory (hash BLOB PRIMARY KEY, len INTEGER) WITHOUT ROWID;";
 
 const RETIRING: &str = "INSERT INTO Retiring (hash, pack_id, len, gen)
     SELECT p.hash, p.pack_id, p.len, pc.retired_gen
@@ -71,6 +74,7 @@ const COVERAGE: &str = "INSERT INTO Coverage
         CROSS JOIN catalog.PackEntries AS pe USING (enc_id)
         CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
         WHERE e.chunk_id = live.chunk_id AND pc.dest_id = ?1
+          AND NOT EXISTS (SELECT 1 FROM Rejected AS bad WHERE bad.pack_id = pc.pack_id)
           AND pc.state IN ('uploaded', 'verified')
     ) FROM Live AS live";
 
@@ -90,6 +94,7 @@ const CHOOSE: &str = "INSERT INTO Chosen
         CROSS JOIN catalog.PackEntries AS pe USING (enc_id)
         CROSS JOIN catalog.PackCopies AS pc USING (pack_id)
         WHERE e.chunk_id = n.chunk_id AND pc.dest_id = ?1
+          AND NOT EXISTS (SELECT 1 FROM Rejected AS bad WHERE bad.pack_id = pc.pack_id)
           AND pc.state IN ('uploaded', 'verified') AND pc.recorded_gen <= ?2 LIMIT 1
     ) FROM Needed AS n";
 
@@ -148,6 +153,21 @@ impl SqliteCatalog {
 }
 
 impl PackRetirements {
+    pub(crate) fn exclude_failed_reads(&self, checks: &PackChecks, dest: i64) -> Result<()> {
+        checks.attach(&self.0)?;
+        self.0.execute(
+            "INSERT INTO Rejected
+             SELECT pc.pack_id FROM catalog.PackCopies AS pc
+             CROSS JOIN catalog.Packs AS p USING (pack_id)
+             LEFT JOIN pack_checks.Reads AS r ON r.dest_id = pc.dest_id AND r.hash = p.hash AND r.len = p.len
+             LEFT JOIN Inventory AS i ON i.hash = p.hash AND i.len = p.len
+             WHERE pc.dest_id = ?1 AND pc.state IN ('uploaded', 'verified')
+               AND (r.healthy IS NOT 1 OR i.hash IS NULL)",
+            [dest],
+        )?;
+        Ok(self.0.execute_batch("DETACH DATABASE pack_checks")?)
+    }
+
     /// There is no version to journal and no request to send. Match the
     /// exact retirement from this pass, not a new copy at the same name.
     pub(crate) fn settle_absent(

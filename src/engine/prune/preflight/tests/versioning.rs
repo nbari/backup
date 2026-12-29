@@ -224,6 +224,7 @@ async fn clean_prune_reports_the_bucket_without_testing_deletion() -> Result<()>
             policy: &Retention::default(),
             limits: RepackLimits::default(),
             deep: false,
+            allow_large: None,
         },
         Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
         || anyhow::bail!("missing cached key"),

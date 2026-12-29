@@ -5,9 +5,11 @@ use anyhow::{Result, ensure};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{path::Path, time::Duration};
 
+mod content;
 mod delete;
 #[cfg(test)]
 pub(super) mod fault;
+pub(crate) mod guard;
 mod heads;
 mod live;
 mod packs;
@@ -134,6 +136,7 @@ pub(crate) fn preview_with_limits(
     )
 }
 
+#[cfg(test)]
 fn mark(
     catalog: &SqliteCatalog,
     scratch: &Path,

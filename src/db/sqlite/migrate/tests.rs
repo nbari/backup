@@ -1086,6 +1086,7 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
             max_repack: limits.max_repack,
             s3_admin_config: None,
             deep: false,
+            allow_large: None,
             wait: false,
             dry_run: false,
         },

@@ -99,6 +99,7 @@ async fn stop_second_pack_delete(backup: &Backup) -> Result<()> {
                     name: "t",
                     admin: None,
                     deep: false,
+                    allow_large: None,
                     limits: LIMITS,
                     policy: &Retention {
                         daily: 4,

@@ -132,6 +132,7 @@ pub enum Action {
         max_repack: u64,
         s3_admin_config: Option<PathBuf>,
         deep: bool,
+        allow_large: Option<u64>,
         wait: bool,
         dry_run: bool,
     },

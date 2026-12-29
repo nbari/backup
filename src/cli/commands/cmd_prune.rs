@@ -66,7 +66,7 @@ fn options(command: Command) -> Command {
                 .value_names(["DESTINATION", "ATTEMPT"])
                 .value_parser(value_parser!(i64).range(1..))
                 .conflicts_with_all(["keep-last", "keep-hourly", "keep-daily", "keep-weekly",
-                    "keep-monthly", "keep-yearly", "keep-within", "max-repack", "min-dead-percent", "deep", "dry-run"])
+                    "keep-monthly", "keep-yearly", "keep-within", "max-repack", "min-dead-percent", "deep", "sizes-only", "allow-large", "dry-run"])
                 .help("Cancel a parked attempt by destination and attempt number after inspection. Sends no delete; retiring packs still need a fresh prune."),
         )
         .arg(
@@ -108,8 +108,22 @@ fn options(command: Command) -> Command {
         .arg(
             Arg::new("deep")
                 .long("deep")
-                .help("Check the digest of every pack used to prove retention")
+                .help("Check the full contents of kept packs (default)")
+                .conflicts_with("sizes-only")
                 .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("sizes-only")
+                .long("sizes-only")
+                .help("Accept matching pack sizes for the retention proof")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("allow-large")
+                .long("allow-large")
+                .value_name("N")
+                .help("Authorize a retention warning for exactly N removed versions")
+                .value_parser(value_parser!(u64)),
         )
         .arg(
             Arg::new("wait")
@@ -173,7 +187,7 @@ mod tests {
 
         assert!(s3_admin_config.is_none());
         assert!(!wait);
-        assert!(!deep);
+        assert!(deep);
 
         let mut args = vec![
             "prune",

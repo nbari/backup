@@ -12,13 +12,14 @@ backup prune mybackup --keep-last 3 --keep-daily 7 --dry-run
 backup prune mybackup --keep-last 3 --keep-daily 7
 ```
 
-Live prune locks the backup, checks every destination's marker and latest
-head, and proves deletion rights before making changes. It uses the key
+Live prune locks the backup, reviews the retention selection, and checks
+every destination's marker and latest head. It proves kept pack content
+and deletion rights before making changes. It uses the key
 cache, or asks for the recovery mnemonic (the founding one, or that of an
-active recipient) if the cache is missing. It
-settles stopped pack writes, publications and earlier prune work first. It checks that
-each destination has enough data for the versions to keep. If retiring a
-pack would leave it short, prune copies the needed chunks into new packs
+active recipient) if the cache is missing. It settles stopped pack writes,
+publications and earlier prune work before applying a new policy. Each
+destination must have enough checked data for the versions to keep. If
+retiring a pack would leave it short, prune copies the needed chunks into new packs
 and confirms the replacements. It publishes a current catalog if needed,
 then removes expired versions from the history and marks the selected pack
 copies for retirement. A prune with a retention rule also reclaims orphaned
@@ -77,16 +78,36 @@ keeps versions completed from Monday 12:00 UTC onward, including one
 completed at exactly Monday 12:00. It also keeps the highest completed ID
 even if that version falls outside the window.
 
+### Retention warnings
+
+Prune stops with status `1` before making changes if any of these conditions
+holds.
+
+- At least five completed versions would go, and that is more than half
+  of the completed versions.
+- The clock is earlier than the newest recorded completion.
+- `--keep-within` is the only active rule and the newest completion is
+  already outside the window.
+
+The warning gives the removal count, total, oldest and newest removal dates
+when applicable, and the clock's UTC time. Check the clock and inspect the
+selection with `--dry-run`. To approve that exact selection by count, pass
+`--allow-large N`. A count that differs from the selection stops prune too.
+Use `--allow-large 0` only to approve a warning when no version would go.
+Dry run shows the same warning and exits `0`. Scheduled jobs should surface a
+stopped prune for review.
+
 `--dry-run` reads one catalog snapshot. It lists the IDs and completion times
 of versions that would expire, pack keys and byte counts by destination,
-repack input costs, packs pinned by the repack limits, pending writes,
-publications, retirements and deletes. It also shows recorded catalog
+estimated whole-pack reads and bytes per destination, repack input costs,
+packs pinned by the repack limits, pending writes, publications, retirements
+and deletes. It also shows recorded catalog
 credit, publication barriers, unreferenced metadata the policy would
 clear, the number of known orphan packs to look for, and the objects
 pinned by available local catalog evidence. The
 policy estimate is for the work after settlement. Reconciling a stopped
-write can change the estimate. The preview takes no
-writer lock and opens no destination.
+write can change the estimate. Actual reads can also change if orphan packs
+are absent. The preview takes no writer lock and opens no destination.
 
 ## Repacking and resuming
 
@@ -100,10 +121,19 @@ writer lock and opens no destination.
   fit by its full pack length. The allowance is shared across destinations
   for this invocation and goes to packs with the highest dead fraction
   first. Packs above the threshold do not use it.
-- `--deep` reads and checks the whole digest of each existing pack used to
-  prove retention. By default a matching inventory size suffices for that
-  check. Use it to check for damage that leaves the size unchanged. The
-  survivor check before deletion reads and checks bytes either way.
+- Whole-pack content verification is the default. `--deep` explicitly selects
+  it. Prune reads counted copies with chunks referenced by kept versions,
+  including mixed packs that can supply a replacement. If a needed chunk
+  has no healthy copy, prune shows the affected versions and paths and
+  stops before removing history or sending deletes. A new retention mark
+  can replace confirmed missing or damaged data from a healthy sibling.
+  Checked copies must still appear at their exact sizes in a fresh inventory.
+  An unreadable pack stops the check before canaries and reports the
+  destination and cause. Restore read access and retry prune.
+- `--sizes-only` accepts a matching inventory size for the retention proof.
+  It reports the skipped full content check in text and JSON. Suspect sizes,
+  repacking, and the separate survivor proof before deletion can still read
+  pack bytes.
 - `--wait` waits for the backup's writer lock. By default prune exits when
   another writer holds it. Use `--wait` when prune should run after the
   current writer finishes.
@@ -111,9 +141,30 @@ writer lock and opens no destination.
 `backup prune mybackup` with no positive rule only settles work. It can
 finish retirements and clean up old catalog objects without expiring any more
 versions. If a prune stops or leaves work pending, run it again to resume.
-It checks the evidence again before deleting. An invocation that starts with
-recorded prune work settles it first. Pass the retention rules in a later
-invocation to apply them.
+A resumed pack deletion first checks full counted packs for the versions
+still in the catalog, unless you use `--sizes-only`. It requires healthy
+coverage at every destination before retrying cleanup and repeats the existing
+catalog and survivor proof. An invocation that starts with recorded prune
+work settles it first, even if the new policy would drop a version needed
+for that proof. If coverage is missing, use the version and path in the
+refusal to locate a healthy copy.
+
+1. Check the affected paths and destinations and restore access where needed.
+2. Run `backup verify mybackup --deep --repair`. `--deep` reads every pack:
+   without it, damage that keeps the size is not found. Repair can help only
+   while a destination or the source still has the content.
+3. Once coverage is restored, run `backup prune mybackup` without retention
+   options to settle the earlier deletes. Then preview and apply the new rule.
+
+If no healthy content is available, preserve the catalog and remaining
+objects for recovery.
+
+Live prune announces the planned full-pack reads and bytes per destination
+before reading pack bodies. Reads use bounded concurrency at one destination
+at a time and stop on the first unreadable pack. S3 may bill these reads.
+Repacking, delete proof, catalog checks, and retrying failed requests can add
+I/O. A clean prune
+reads no pack content. Its marker, head, and catalog checks still run.
 
 The live summary counts versions removed from history and, for each
 destination, pack copies confirmed gone (with their bytes), heads removed,
@@ -122,7 +173,9 @@ catalogs used as evidence. Other heads are left in place, and pinned catalog
 objects still have a catalog that needs them. Young objects wait for the
 24-hour staging window. Kept or deferred retiring packs still await a
 deletion check or completion. `Retention pending` and `Pending` give the
-reasons work remains.
+reasons work remains. When missing or damaged copies have healthy alternatives,
+prune warns on stderr even with `-q`. The JSON content report includes up to
+100 issues and a count of the rest. These warnings alone leave exit status 0.
 
 - Status `0` includes waits, not just finished cleanup. Young catalog objects,
   timed canaries, and archival deletes deferred by dated retention or
@@ -131,9 +184,11 @@ reasons work remains.
   hold (even alongside a dated wait) and deletes that will be rechecked.
   Prune lists holds and dated waits separately, naming the first held
   object and counting any others. Read the reason, correct the problem
-  and retry. If prune reports missing or damaged data
-  needed by the kept versions, use `backup verify mybackup --repair` before
-  trying again. The first prune can already have removed versions or objects.
+  and retry. If prune reports missing or damaged data needed by the kept
+  versions, use `backup verify mybackup --deep --repair` while a healthy copy or
+  the original content is available. A content refusal before retention
+  preserves the history and existing objects. Errors in later cleanup can
+  leave completed removals and work to resume.
 - Status `75` means another writer holds the lock and prune changed nothing.
   Retry later or use `--wait`.
 

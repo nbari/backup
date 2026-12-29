@@ -148,7 +148,7 @@ backup status mybackup --max-age 36h --allow-behind 8d
 destination. With a disk away it refuses and asks you to check the path and
 mount the original disk if applicable. With both attached it says
 "Prune has work pending." until every disk holds the
-kept versions ("Run verify --repair."). So: attach both, `verify --repair`,
+kept versions ("Run verify --deep --repair."). So: attach both, `verify --repair`,
 then `prune`.
 
 **Never remove a disk from the backup just because it is away.** `edit

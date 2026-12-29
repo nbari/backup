@@ -62,7 +62,7 @@ pub(super) fn build(tx: &Transaction<'_>) -> Result<()> {
             let label = crate::utils::format::escaped_text(&label);
             ensure!(
                 covered,
-                "The kept versions lack checked pack coverage at {label}. Run verify --repair."
+                "The kept versions lack checked pack coverage at {label}. Run verify --deep --repair."
             );
             anyhow::bail!("Retention needs a catalog publication at {label} first.");
         }

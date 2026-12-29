@@ -2,7 +2,7 @@
 
 use super::{delete, heads::HeadCleanupReport};
 use crate::{
-    db::sqlite::{DeleteIntent, Destination, PackRetirements, SqliteCatalog},
+    db::sqlite::{DeleteIntent, Destination, PackChecks, PackRetirements, SqliteCatalog},
     engine::{
         pack::repack::prune::prove_survivor,
         publish::{Outlet, Publisher},
@@ -38,13 +38,19 @@ enum Gate {
     Publish(u64),
 }
 
+#[derive(Default)]
+pub(super) struct Preconditions<'a> {
+    pub head: Option<&'a HeadCleanupReport>,
+    pub blocked: Option<&'a str>,
+    pub headless: bool,
+    pub checks: Option<&'a PackChecks>,
+}
+
 pub(super) async fn prepare_at<'a>(
     publisher: &'a Publisher<'a>,
     catalog: &'a SqliteCatalog,
     outlet: &'a Outlet<'a>,
-    head: Option<&HeadCleanupReport>,
-    blocked: Option<&str>,
-    headless: bool,
+    gate: Preconditions<'_>,
     report: &mut PackDeleteReport,
 ) -> Result<Option<Prepared<'a>>> {
     if !catalog.pack_cleanup_pending(outlet.dest_id, outlet.ident)? {
@@ -61,6 +67,15 @@ pub(super) async fn prepare_at<'a>(
         .tempdir_in(publisher.scratch.directory())?;
     let file = tempfile::NamedTempFile::new_in(directory.path())?;
     let work = catalog.pack_retirements(file.path(), dest.id)?;
+    if let Some(checks) = gate.checks {
+        let inventory = rusqlite::Connection::open(file.path())?;
+        inventory.execute_batch(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
+                                 PRAGMA cache_size = -2048; BEGIN",
+        )?;
+        super::repack::inventory(inventory, outlet).await?;
+        work.exclude_failed_reads(checks, dest.id)?;
+    }
     let cleanup = Cleanup {
         publisher,
         outlet,
@@ -71,7 +86,7 @@ pub(super) async fn prepare_at<'a>(
         _directory: directory,
     };
     Ok(cleanup
-        .prove(head, blocked, headless, report)
+        .prove(gate.head, gate.blocked, gate.headless, report)
         .await?
         .map(|barrier| Prepared { cleanup, barrier }))
 }
@@ -115,8 +130,17 @@ pub(crate) async fn remove_retiring_packs(
         let head = heads.iter().find(|head| head.dest_id == outlet.dest_id);
         let catalog =
             SqliteCatalog::open(&publisher.config_dir.join(format!("{}.db", publisher.name)))?;
-        if let Some(prepared) =
-            prepare_at(publisher, &catalog, outlet, head, None, false, &mut report).await?
+        if let Some(prepared) = prepare_at(
+            publisher,
+            &catalog,
+            outlet,
+            Preconditions {
+                head,
+                ..Default::default()
+            },
+            &mut report,
+        )
+        .await?
         {
             prepared.dispatch(&mut report, None).await?;
         }

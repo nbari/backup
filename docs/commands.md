@@ -295,8 +295,15 @@ backup prune mybackup --keep-last 3 --keep-daily 7
 
 A version stays when **any** rule keeps it, and the one with the highest number
 always stays. Without a rule no version is removed: prune only finishes earlier
-work. It can leave work waiting, for a lock to end for example, and says so. One
-that fails may have removed versions or packs before that.
+work. Before removing versions or packs, prune checks the full contents needed
+by the kept versions and reports the planned pack reads per destination.
+A checked copy must still appear at its exact size in a fresh inventory.
+An unreadable pack stops prune before canaries. Confirmed missing or damaged
+copies with healthy alternatives produce a stderr warning even with `-q` and
+appear in the JSON content report.
+A retention warning stops live prune before changes. Check the clock and
+inspect the selection with `--dry-run` before approving its removal count.
+A later failure during cleanup can leave work to resume.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -307,12 +314,14 @@ that fails may have removed versions or packs before that.
 | `--keep-monthly N` | `0` | The same for months. |
 | `--keep-yearly N` | `0` | The same for years. |
 | `--keep-within DURATION` | none | Keeps every version completed within this time. |
-| `--dry-run` | off | Estimates from the catalog what would go, and changes nothing. It opens no destination, so `--deep`, `--wait` and `--s3-admin-config` do nothing with it. |
-| `--deep` | off | Reads and checks every pack that is used as proof before a delete. |
+| `--dry-run` | off | Shows what would go, estimated pack reads by destination, and any retention warning. Opens no destination and exits 0 for a warning. |
+| `--deep` | on | Checks kept pack copies in full before changing retention or reclaiming packs. |
+| `--sizes-only` | off | Accepts matching sizes for retention and reports that full content verification was skipped. Repacking and delete proof can still read data. |
+| `--allow-large N` | none | Approves a retention warning for exactly N removals. Prune warns if at least five and more than half would go, the clock predates the newest completion, or the newest completion is outside a lone `--keep-within` rule. |
 | `--min-dead-percent PERCENT` | `50` | A pack that also holds data still needed is replaced when more than this share of its stored chunk bytes is unused. |
 | `--max-repack BYTES` | `0` | Also repacks such packs at or below that share, until the packs read for it add up to this many bytes. Each copy counts in full. |
 | `--s3-admin-config FILE` | the destination's key | A separate s3m configuration with the key that may delete, for buckets where the everyday key may not. |
-| `--abandon-delete DESTINATION ATTEMPT` | | Cancels a parked delete at a versioned destination, by the two numbers prune printed, after you looked at it. It sends no delete. Not with `--dry-run`, `--deep`, retention or repacking options. |
+| `--abandon-delete DESTINATION ATTEMPT` | | Cancels a parked delete at a versioned destination, by the two numbers prune printed, after you looked at it. It sends no delete. Not with `--dry-run`, `--deep`, `--sizes-only`, `--allow-large`, retention or repacking options. |
 | `--json` | off | Prints the result as JSON. Not with `--dry-run`. |
 | `--wait` | off | Waits for another command that is changing this backup, instead of exiting with status 75. |
 

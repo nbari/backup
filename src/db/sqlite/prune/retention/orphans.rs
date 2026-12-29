@@ -54,7 +54,7 @@ const LEFT_ORPHANS: &str = "SELECT
         SELECT 1 FROM mark.OrphanObjects AS found WHERE found.pack_id = o.pack_id
     ))";
 
-pub(super) const HAS_RETIREMENTS: &str = "SELECT EXISTS (
+pub(in crate::db::sqlite::prune) const HAS_RETIREMENTS: &str = "SELECT EXISTS (
     SELECT 1 FROM mark.OrphanObjects AS o WHERE NOT EXISTS (
         SELECT 1 FROM mark.OrphansWithoutSurvivors AS missing WHERE missing.pack_id = o.pack_id
     )
@@ -91,15 +91,7 @@ pub(super) fn candidates(tx: &Transaction<'_>) -> Result<()> {
 
 impl RetentionMark {
     pub(crate) fn identify_orphan_objects(&self, dest: i64) -> Result<()> {
-        // A retiring row grants no holding or seal. The complete inventory
-        // identifies the name to delete, and the deletion gate reads the
-        // counted survivors of every affected live chunk.
-        orphan_pages(&self.conn, |first, last| {
-            self.conn
-                .prepare_cached(FIND_OBJECTS)?
-                .execute(params![first, last, dest])?;
-            Ok(())
-        })
+        identify_objects(&self.conn, dest)
     }
 
     pub(crate) fn check_orphan_survivors(&self) -> Result<OrphanSummary> {
@@ -108,20 +100,41 @@ impl RetentionMark {
         // The mark's own proof already refuses to commit while a live chunk
         // lacks a counted copy at a destination: this is a second guard, and
         // it gives the summary its count.
-        orphan_pages(&self.conn, |first, last| {
-            self.conn
-                .prepare_cached(FIND_MISSING_SURVIVORS)?
-                .execute(params![first, last])?;
-            Ok(())
-        })?;
-        let (without_survivors, unidentified): (i64, i64) =
-            self.conn
-                .query_row(LEFT_ORPHANS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(OrphanSummary {
-            without_survivors: u64::try_from(without_survivors)?,
-            unidentified: u64::try_from(unidentified)?,
-        })
+        orphan_summary(&self.conn)
     }
+}
+
+pub(in crate::db::sqlite::prune) fn candidate_count(conn: &Connection) -> Result<u64> {
+    Ok(u64::try_from(conn.query_row(
+        CANDIDATE_COUNT,
+        [],
+        |r| r.get::<_, i64>(0),
+    )?)?)
+}
+
+pub(in crate::db::sqlite::prune) fn identify_objects(conn: &Connection, dest: i64) -> Result<()> {
+    // Only the inventory identifies orphan names. This records no holding.
+    conn.execute("DELETE FROM mark.OrphanObjects WHERE dest_id = ?1", [dest])?;
+    orphan_pages(conn, |first, last| {
+        conn.prepare_cached(FIND_OBJECTS)?
+            .execute(params![first, last, dest])?;
+        Ok(())
+    })
+}
+
+pub(in crate::db::sqlite::prune) fn orphan_summary(conn: &Connection) -> Result<OrphanSummary> {
+    conn.execute("DELETE FROM mark.OrphansWithoutSurvivors", [])?;
+    orphan_pages(conn, |first, last| {
+        conn.prepare_cached(FIND_MISSING_SURVIVORS)?
+            .execute(params![first, last])?;
+        Ok(())
+    })?;
+    let (without_survivors, unidentified): (i64, i64) =
+        conn.query_row(LEFT_ORPHANS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(OrphanSummary {
+        without_survivors: u64::try_from(without_survivors)?,
+        unidentified: u64::try_from(unidentified)?,
+    })
 }
 
 pub(super) fn retire(tx: &Transaction<'_>, generation: i64) -> Result<()> {

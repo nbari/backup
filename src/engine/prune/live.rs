@@ -1,12 +1,14 @@
 //! Settle and prune under the command's writer lock.
 
 use super::{
-    Retention, Selection, heads, mark, packs,
+    Retention, Selection, content,
+    guard::Window,
+    heads, packs,
     preflight::{self, qualified},
     repack, sweep,
 };
 use crate::{
-    db::sqlite::{OrphanSummary, PlannedPrune, RepackLimits, SqliteCatalog},
+    db::sqlite::{OrphanSummary, PackChecks, PackRead, PlannedPrune, RepackLimits, SqliteCatalog},
     engine::{
         lock::CatalogLock,
         publish::{self, Evidence, Outlet, Published, Publisher, Troubles},
@@ -31,17 +33,23 @@ pub(crate) struct Request<'a> {
     pub policy: &'a Retention,
     pub limits: RepackLimits,
     pub deep: bool,
+    pub allow_large: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event<'a> {
     Phase(&'a str),
+    ContentWarning(&'a str),
+    PackReads(&'a [PackRead]),
     Summary(&'a Summary),
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct Summary {
     pub versions: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<content::Report>,
+    pub retention_warning: Option<String>,
     pub orphans: OrphanSummary,
     pub destinations: Vec<DestinationSummary>,
     pub retention_pending: Option<String>,
@@ -221,7 +229,14 @@ pub(crate) async fn run(
     // A wait reported at one marker must not hide a failed attempt at
     // another. Inspect the final journal while still holding the lock.
     let mut waiting = Vec::new();
-    let result = run_locked(request, lock.clone(), ask, &mut emit, &mut waiting).await;
+    let result = Box::pin(run_locked(
+        request,
+        lock.clone(),
+        ask,
+        &mut emit,
+        &mut waiting,
+    ))
+    .await;
     let staging = preflight::staging(request.config, request.name);
     if !matches!(
         preflight::qualified::only_receipts_or_waits(&staging, &waiting),
@@ -236,6 +251,25 @@ pub(crate) async fn run(
     result
 }
 
+fn authorize(
+    request: &Request<'_>,
+    catalog: &SqliteCatalog,
+    now: Timestamp,
+    summary: &mut Summary,
+    emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<Window> {
+    let window = Window::capture(catalog, request.policy, now)?;
+    if let Some((warning, approved)) = window.warning(request.policy, now, request.allow_large) {
+        emit(Event::Phase(&warning))?;
+        summary.retention_warning = Some(warning.clone());
+        if !approved {
+            emit(Event::Summary(summary))?;
+            anyhow::bail!("{warning}");
+        }
+    }
+    Ok(window)
+}
+
 async fn run_locked(
     request: &Request<'_>,
     lock: Arc<CatalogLock>,
@@ -247,6 +281,11 @@ async fn run_locked(
     #[cfg(test)]
     let clock = CLOCK.try_with(Clone::clone).unwrap_or(clock);
     let now = Timestamp::try_from(clock())?;
+    let mut summary = Summary {
+        content: Some(content::Report::new(request.deep)),
+        ..Default::default()
+    };
+    let window = authorize(request, &lock.read_catalog()?, now, &mut summary, &mut emit)?;
     let mut recipient = sweep::Recipient::new(ask);
     emit(Event::Phase("Checking prune destinations"))?;
     let mut admitted = preflight::open(
@@ -271,50 +310,51 @@ async fn run_locked(
         scratch: &scratch,
     };
     let mut prepared_mark = None;
-    let clean = already_clean(request, &admitted, &publisher, now, &mut prepared_mark).await?;
+    let clean = already_clean(
+        request,
+        &admitted,
+        &publisher,
+        now,
+        window.expired,
+        &mut prepared_mark,
+    )
+    .await?;
     describe_buckets(&admitted, inspected.as_ref(), clean.is_some(), &mut emit)?;
-    if let Some(summary) = clean {
+    if let Some(clean) = clean {
+        summary.destinations = clean.destinations;
+        report_zero_reads(&admitted, &mut summary, &mut emit)?;
         return emit(Event::Summary(&summary));
     }
-    admitted.prove_legacy(request.config, request.name).await?;
-    let history = if let Some(initial) = inspected {
-        let staging = preflight::staging(request.config, request.name);
-        let (gate, results) =
-            qualified::prove(&admitted, &staging, directory.path(), &clock).await?;
-        let outlets = admitted.outlets()?;
-        let mut summary = Summary::default();
-        for at in &outlets {
-            ensure!(
-                gate.binding(at.dest_id) == initial.binding(at.dest_id),
-                "Bucket settings changed at {}",
-                at.name
-            );
-            let report = DestinationSummary::canary(at, &gate, &staging, &results)?;
-            if report.canary.is_some() {
-                waiting.push(at.ident);
-            }
-            summary.destinations.push(report);
-        }
-        if summary.pending() || summary.destinations.iter().any(|d| d.canary.is_some()) {
-            for (at, report) in outlets.iter().zip(&mut summary.destinations) {
-                if let crate::storage::Store::S3(s3) = at.store
-                    && let Some(reason) = s3.canary_lock()
-                {
-                    report.reasons.push(reason.to_owned());
-                }
-            }
-            let counted = count_all(&admitted.catalog, &outlets, Some(&gate), &mut summary);
-            summary.selection_deferred = Selection::new(request.policy, now).active();
-            emit(Event::Summary(&summary))?;
-            ensure!(!summary.pending(), "Cannot prove deletion.");
-            return counted;
-        }
-        for at in &outlets {
-            gate.recheck(at, directory.path()).await?;
-        }
-        Some(gate)
-    } else {
-        None
+    let check_file = tempfile::NamedTempFile::new_in(directory.path())?;
+    let checks = request
+        .deep
+        .then(|| PackChecks::open(check_file.path()))
+        .transpose()?;
+    prove_content(
+        ContentPreflight {
+            request,
+            admitted: &admitted,
+            directory: directory.path(),
+            now,
+            checks: checks.as_ref(),
+        },
+        &mut prepared_mark,
+        &mut summary,
+        &mut emit,
+    )
+    .await?;
+    let Deletion::Ready(history) = check_canaries(
+        &admitted,
+        (inspected, &clock),
+        (request, directory.path()),
+        now,
+        &mut summary,
+        waiting,
+        &mut emit,
+    )
+    .await?
+    else {
+        return Ok(());
     };
     admitted.recheck().await?;
     let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
@@ -327,21 +367,169 @@ async fn run_locked(
     };
     let outlets = admitted.outlets()?;
     let mut prune = Prune::new(&publisher, &outlets, &catalog, recipient);
+    summary.destinations = std::mem::take(&mut prune.summary.destinations);
+    prune.summary = summary;
+    prune.checks = checks.as_ref();
     // What was removed before a later step failed is still told.
     let done = prune
         .execute(request, now, &mut emit, prepared_mark, history.as_ref())
         .await;
-    for (at, report) in outlets.iter().zip(&mut prune.summary.destinations) {
-        if let crate::storage::Store::S3(s3) = at.store {
-            report.locked = s3.locked_summary();
-            report.locked_count = s3.locked_count();
+    prune.finish(history.as_ref(), done, &mut emit)
+}
+
+enum Deletion {
+    Ready(Option<preflight::history::Gate>),
+    Waiting,
+}
+
+async fn check_canaries(
+    admitted: &preflight::Admitted,
+    history: (
+        Option<preflight::history::Gate>,
+        &crate::storage::retention::Clock,
+    ),
+    place: (&Request<'_>, &Path),
+    now: Timestamp,
+    summary: &mut Summary,
+    waiting: &mut Vec<[u8; 16]>,
+    emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<Deletion> {
+    let (request, directory) = place;
+    admitted.prove_legacy(request.config, request.name).await?;
+    let (Some(initial), clock) = history else {
+        return Ok(Deletion::Ready(None));
+    };
+    let staging = preflight::staging(request.config, request.name);
+    let (gate, results) = qualified::prove(admitted, &staging, directory, clock).await?;
+    let outlets = admitted.outlets()?;
+    for at in &outlets {
+        ensure!(
+            gate.binding(at.dest_id) == initial.binding(at.dest_id),
+            "Bucket settings changed at {}",
+            at.name
+        );
+        let report = DestinationSummary::canary(at, &gate, &staging, &results)?;
+        if report.canary.is_some() {
+            waiting.push(at.ident);
+        }
+        summary.destinations.push(report);
+    }
+    if summary.pending() || summary.destinations.iter().any(|d| d.canary.is_some()) {
+        for (at, report) in outlets.iter().zip(&mut summary.destinations) {
+            if let crate::storage::Store::S3(s3) = at.store
+                && let Some(reason) = s3.canary_lock()
+            {
+                report.reasons.push(reason.to_owned());
+            }
+        }
+        let counted = count_all(&admitted.catalog, &outlets, Some(&gate), summary);
+        summary.selection_deferred = Selection::new(request.policy, now).active();
+        emit(Event::Summary(summary))?;
+        ensure!(!summary.pending(), "Cannot prove deletion.");
+        return counted.map(|()| Deletion::Waiting);
+    }
+    for at in &outlets {
+        gate.recheck(at, directory).await?;
+    }
+    Ok(Deletion::Ready(Some(gate)))
+}
+
+struct ContentPreflight<'a> {
+    request: &'a Request<'a>,
+    admitted: &'a preflight::Admitted,
+    directory: &'a Path,
+    now: Timestamp,
+    checks: Option<&'a PackChecks>,
+}
+
+async fn prove_content(
+    work: ContentPreflight<'_>,
+    prepared_mark: &mut Option<PreparedMark>,
+    summary: &mut Summary,
+    emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
+    let ContentPreflight {
+        request,
+        admitted,
+        directory,
+        now,
+        checks,
+    } = work;
+    let resuming = admitted.catalog.retiring_packs()?;
+    let content = summary
+        .content
+        .as_mut()
+        .context("Missing prune content report")?;
+    content.resumed_pack_work = resuming;
+    if let Some(checks) = checks {
+        if prepared_mark.is_none() && Selection::new(request.policy, now).active() {
+            *prepared_mark = Some(PreparedMark::new(
+                &admitted.catalog,
+                directory,
+                request.policy,
+                &request.limits,
+                now,
+            )?);
+        }
+        let mut resumed = if resuming {
+            Some(PreparedMark::new(
+                &admitted.catalog,
+                directory,
+                &Retention::default(),
+                &RepackLimits::default(),
+                now,
+            )?)
+        } else {
+            None
+        };
+        let proof = resumed.as_mut().or(prepared_mark.as_mut());
+        if let Some(proof) = proof {
+            let outlets = admitted.outlets()?;
+            let result = async {
+                if resuming
+                    || proof
+                        .needs_pack_proof(&outlets, &mut summary.orphans)
+                        .await?
+                {
+                    content::prove(&proof.plan, checks, &outlets, resuming, content, emit).await?;
+                    proof.verified = true;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = result {
+                summary.retention_pending = Some(format!("{error:#}"));
+                emit(Event::Summary(summary))?;
+                return Err(error);
+            }
         }
     }
-    let counted = count_all(&catalog, &outlets, history.as_ref(), &mut prune.summary);
-    emit(Event::Summary(&prune.summary))?;
-    done?;
-    anyhow::ensure!(!prune.summary.pending(), "Prune has work pending.");
-    counted
+    if content.planned_reads.is_empty() {
+        report_zero_reads(admitted, summary, emit)?;
+    }
+    Ok(())
+}
+
+fn report_zero_reads(
+    admitted: &preflight::Admitted,
+    summary: &mut Summary,
+    emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
+    let content = summary
+        .content
+        .as_mut()
+        .context("Missing prune content report")?;
+    content.planned_reads = admitted
+        .outlets()?
+        .iter()
+        .map(|at| PackRead {
+            id: at.dest_id,
+            label: at.name.into(),
+            packs: 0,
+            bytes: 0,
+        })
+        .collect();
+    emit(Event::PackReads(&content.planned_reads))
 }
 
 /// Count from the final journal, also when cleanup stopped before reporting.
@@ -388,6 +576,59 @@ fn describe_buckets(
 pub(super) struct PreparedMark {
     file: tempfile::NamedTempFile,
     plan: PlannedPrune,
+    verified: bool,
+}
+
+impl PreparedMark {
+    fn new(
+        catalog: &SqliteCatalog,
+        directory: &Path,
+        policy: &Retention,
+        limits: &RepackLimits,
+        now: Timestamp,
+    ) -> Result<Self> {
+        let mut selection = Selection::new(policy, now);
+        let active = selection.active();
+        let file = tempfile::NamedTempFile::new_in(directory)?;
+        let plan = catalog.plan_prune(file.path(), limits, |time, latest| {
+            if active {
+                selection.keep(time, latest)
+            } else {
+                Ok(true)
+            }
+        })?;
+        Ok(Self {
+            file,
+            plan,
+            verified: false,
+        })
+    }
+
+    async fn needs_pack_proof(
+        &self,
+        outlets: &[Outlet<'_>],
+        orphans: &mut OrphanSummary,
+    ) -> Result<bool> {
+        if self.plan.changes_history()? {
+            return Ok(true);
+        }
+        if self.plan.orphan_candidates()? == 0 {
+            return Ok(false);
+        }
+        for at in outlets {
+            repack::inventory(self.plan.inventory(self.file.path())?, at)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Checking packs at {}",
+                        crate::utils::format::escaped_text(at.name)
+                    )
+                })?;
+            self.plan.identify_orphan_objects(at.dest_id)?;
+        }
+        *orphans = self.plan.orphan_summary()?;
+        self.plan.retires_orphans()
+    }
 }
 
 async fn already_clean(
@@ -395,6 +636,7 @@ async fn already_clean(
     admitted: &preflight::Admitted,
     publisher: &Publisher<'_>,
     now: Timestamp,
+    expired: u64,
     prepared_mark: &mut Option<PreparedMark>,
 ) -> Result<Option<Summary>> {
     if admitted.raised_tip()
@@ -408,15 +650,10 @@ async fn already_clean(
             return Ok(None);
         }
     }
-    let mut selection = Selection::new(request.policy, now);
-    let active = selection.active();
-    if active
-        && admitted
-            .catalog
-            .would_expire(|time, latest| selection.keep(time, latest))?
-    {
+    if expired > 0 {
         return Ok(None);
     }
+    let active = Selection::new(request.policy, now).active();
     let mut summary = Summary::default();
     for outlet in &outlets {
         let mut report = sweep::CatalogSweepReport::default();
@@ -433,18 +670,17 @@ async fn already_clean(
     if active {
         #[cfg(test)]
         super::fault::check(super::fault::Point::Preview)?;
-        let mut selection = Selection::new(request.policy, now);
-        let file = tempfile::NamedTempFile::new_in(publisher.scratch.directory())?;
-        if let Some(plan) =
-            admitted
-                .catalog
-                .plan_prune(file.path(), &request.limits, |time, latest| {
-                    selection.keep(time, latest)
-                })?
-        {
+        let prepared = PreparedMark::new(
+            &admitted.catalog,
+            publisher.scratch.directory(),
+            request.policy,
+            &request.limits,
+            now,
+        )?;
+        if prepared.plan.has_work() {
             #[cfg(test)]
             super::fault::check(super::fault::Point::AfterPlan)?;
-            *prepared_mark = Some(PreparedMark { file, plan });
+            *prepared_mark = Some(prepared);
             return Ok(None);
         }
     }
@@ -458,6 +694,7 @@ pub(super) struct Prune<'a> {
     catalog: &'a SqliteCatalog,
     pub(super) summary: Summary,
     recipient: sweep::Recipient<'a>,
+    checks: Option<&'a PackChecks>,
 }
 
 impl<'a> Prune<'a> {
@@ -477,11 +714,31 @@ impl<'a> Prune<'a> {
                 .collect(),
             catalog,
             recipient,
+            checks: None,
             summary: Summary {
                 destinations: outlets.iter().map(DestinationSummary::at).collect(),
                 ..Default::default()
             },
         }
+    }
+
+    fn finish(
+        &mut self,
+        history: Option<&preflight::history::Gate>,
+        done: Result<()>,
+        emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+    ) -> Result<()> {
+        for (at, report) in self.outlets.iter().zip(&mut self.summary.destinations) {
+            if let crate::storage::Store::S3(s3) = at.store {
+                report.locked = s3.locked_summary();
+                report.locked_count = s3.locked_count();
+            }
+        }
+        let counted = count_all(self.catalog, self.outlets, history, &mut self.summary);
+        emit(Event::Summary(&self.summary))?;
+        done?;
+        anyhow::ensure!(!self.summary.pending(), "Prune has work pending.");
+        counted
     }
 
     pub(super) async fn execute(
@@ -492,6 +749,9 @@ impl<'a> Prune<'a> {
         prepared_mark: Option<PreparedMark>,
         history: Option<&preflight::history::Gate>,
     ) -> Result<()> {
+        self.summary
+            .content
+            .get_or_insert_with(|| content::Report::new(request.deep));
         emit(Event::Phase("Settling stopped writes and publications"))?;
         let mut stopped = Troubles::new();
         let mut proved = Vec::new();
@@ -531,6 +791,11 @@ impl<'a> Prune<'a> {
         }
         if old_work {
             emit(Event::Phase("Settling earlier prune work"))?;
+            if let Some(checks) = self.checks
+                && self.catalog.retiring_packs()?
+            {
+                self.recheck_resumed_content(checks, now).await?;
+            }
             self.cleanup(&stopped, history).await?;
             if !active || !stopped.is_empty() {
                 return Ok(());
@@ -557,15 +822,46 @@ impl<'a> Prune<'a> {
             }
             if let Err(error) = self.retire(request, now, prepared_mark).await {
                 self.summary.retention_pending = Some(format!("{error:#}"));
-            } else {
-                #[cfg(test)]
-                super::fault::check(super::fault::Point::AfterMark)?;
+                return Ok(());
             }
+            #[cfg(test)]
+            super::fault::check(super::fault::Point::AfterMark)?;
         }
         emit(Event::Phase(
             "Publishing retention barriers and reclaiming objects",
         ))?;
         self.cleanup(&stopped, history).await?;
+        Ok(())
+    }
+
+    async fn recheck_resumed_content(&mut self, checks: &PackChecks, now: Timestamp) -> Result<()> {
+        let report = self
+            .summary
+            .content
+            .as_mut()
+            .context("Missing prune content report")?;
+        report.kept_content_verified = false;
+        let plan = PreparedMark::new(
+            self.catalog,
+            self.publisher.scratch.directory(),
+            &Retention::default(),
+            &RepackLimits::default(),
+            now,
+        )?;
+        checks.use_for_resume(&plan.plan)?;
+        for at in self.outlets {
+            repack::inventory(plan.plan.inventory(plan.file.path())?, at)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Checking packs at {}",
+                        crate::utils::format::escaped_text(at.name)
+                    )
+                })?;
+            plan.plan.retain_listed_checks(at.dest_id)?;
+            content::missing(&plan.plan, Some(at), "")?;
+        }
+        report.kept_content_verified = true;
         Ok(())
     }
 
@@ -612,30 +908,68 @@ impl<'a> Prune<'a> {
         now: Timestamp,
         prepared_mark: Option<PreparedMark>,
     ) -> Result<()> {
-        let file = tempfile::NamedTempFile::new_in(self.publisher.scratch.directory())?;
-        self.summary.versions = repack::retire(
-            || {
-                if let Some(prepared) = &prepared_mark {
-                    if let Some(mark) = self
-                        .catalog
-                        .resume_retention_mark(prepared.file.path(), &prepared.plan)?
-                    {
-                        return Ok(mark);
-                    }
-                    #[cfg(test)]
+        let content = self
+            .summary
+            .content
+            .as_mut()
+            .context("Missing prune content report")?;
+        let prepared = match prepared_mark {
+            Some(prepared) if prepared.plan.unchanged()? => prepared,
+            stale => {
+                #[cfg(test)]
+                if stale.is_some() {
                     super::fault::check(super::fault::Point::MarkRebuilt)?;
                 }
-                mark(self.catalog, file.path(), request.policy, now)?
-                    .ok_or_else(|| anyhow::anyhow!("retention policy is empty"))
+                drop(stale);
+                let window = Window::capture(self.catalog, request.policy, now)?;
+                if let Some((warning, false)) =
+                    window.warning(request.policy, now, request.allow_large)
+                {
+                    anyhow::bail!("{warning}");
+                }
+                PreparedMark::new(
+                    self.catalog,
+                    self.publisher.scratch.directory(),
+                    request.policy,
+                    &request.limits,
+                    now,
+                )?
+            }
+        };
+        if !prepared.plan.has_work() {
+            return Ok(());
+        }
+        if let Some(checks) = self.checks
+            && !prepared.verified
+        {
+            if !prepared
+                .needs_pack_proof(self.outlets, &mut self.summary.orphans)
+                .await?
+            {
+                return Ok(());
+            }
+            // The canaries have already run. A new counted candidate needs
+            // another invocation's read-only preflight before it can count.
+            content.kept_content_verified = false;
+            checks.use_for_selection(&prepared.plan)?;
+            content::missing(&prepared.plan, None, "")?;
+        }
+        content.kept_content_verified = false;
+        self.summary.versions = repack::retire(
+            || {
+                self.catalog
+                    .resume_retention_mark(prepared.file.path(), &prepared.plan)?
+                    .context("Catalog changed before retention")
             },
             &request.limits,
             self.publisher,
             self.outlets,
-            request.deep,
+            self.checks,
             |_| Ok(()),
             &mut self.summary.orphans,
         )
         .await?;
+        content.kept_content_verified = self.checks.is_some();
         Ok(())
     }
 
@@ -807,9 +1141,12 @@ impl<'a> Prune<'a> {
                 self.publisher,
                 self.catalog,
                 at,
-                Some(head),
-                initial_block.as_deref(),
-                headless,
+                packs::Preconditions {
+                    head: Some(head),
+                    blocked: initial_block.as_deref(),
+                    headless,
+                    checks: self.checks,
+                },
                 &mut report,
             )
             .await

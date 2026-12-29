@@ -202,7 +202,8 @@ async fn abandon_cancels_a_parked_batch_without_any_remote_mutation() -> Result<
         json!({
             "schema": 2, "ok": true, "error": null,
             "summary": {
-                "versions": 0, "retention_pending": null, "selection_deferred": false,
+                "versions": 0, "retention_pending": null, "retention_warning": null,
+                "selection_deferred": false,
                 "orphans": {"without_survivors": 0, "unidentified": 0},
                 "destinations": [{
                     "id": dest.id, "label": fx.target,

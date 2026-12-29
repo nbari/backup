@@ -69,6 +69,7 @@ async fn clean_checks_both_reads_but_does_not_test_deletion() -> Result<()> {
             policy: &Retention::default(),
             limits: RepackLimits::default(),
             deep: false,
+            allow_large: None,
         },
         Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
         || anyhow::bail!("missing cached key"),

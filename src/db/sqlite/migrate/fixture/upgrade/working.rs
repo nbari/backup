@@ -69,6 +69,7 @@ impl Working {
                 },
                 limits: prune::RepackLimits::default(),
                 deep: false,
+                allow_large: None,
             },
             Arc::new(CatalogLock::try_acquire(cfg, "t")?),
             ask,

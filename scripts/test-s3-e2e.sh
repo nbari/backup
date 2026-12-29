@@ -23,7 +23,8 @@
 # `restore` and `recover` through a terminal that `script` (util-linux 2.35 or
 # later) makes, without echo, and so is the `yes` that confirms a recovery,
 # once the question is on that terminal (what is typed before it is let go).
-# What it stores stays in the bucket, under a prefix of its own.
+# What it stores stays in the bucket, under prefixes of its own. The
+# same-size damage case uses Python 3 and curl with SigV4 support.
 set -euo pipefail
 
 for name in ENDPOINT KEY SECRET BUCKET; do
@@ -262,3 +263,65 @@ diff -r "$src" "$second/out$src" ||
   fail "the files of the backup that was given the bucket differ"
 
 echo "test-s3-e2e: ok ($target)"
+
+# A same-length mutation at both copies is visible only to the full proof.
+# This uses a separate never-versioned RustFS prefix and its disposable key.
+third="$work/prune-content"
+cfg="$third/cfg"
+src="$third/src"
+mkdir -p "$cfg" "$src" "$third/disk"
+damage_prefix="e2e-prune-content-$(date +%s)-$RANDOM"
+target="s3://e2e/$BACKUP_TEST_S3_BUCKET/$damage_prefix"
+printf 'old payload\n' >"$src/file"
+"$bin" -c "$cfg" -q new proof -d "$src" -t "$third/disk" -t "$target" >/dev/null
+"$bin" -c "$cfg" -q run proof
+find "$third/disk" -path '*/packs/*' -type f | sort >"$third/old-packs"
+printf 'kept payload\n' >"$src/file"
+"$bin" -c "$cfg" -q run proof
+find "$third/disk" -path '*/packs/*' -type f | sort >"$third/all-packs"
+pack="$(comm -13 "$third/old-packs" "$third/all-packs")"
+[[ -f "$pack" ]] || fail "expected one pack with kept content"
+
+python3 - "$pack" <<'PY'
+from pathlib import Path
+import sys
+
+pack = Path(sys.argv[1])
+data = bytearray(pack.read_bytes())
+data[-1] ^= 1
+pack.write_bytes(data)
+PY
+bucket="${BACKUP_TEST_S3_ENDPOINT%/}/$BACKUP_TEST_S3_BUCKET"
+s3_request() {
+  curl --silent --show-error --fail --aws-sigv4 aws:amz:us-east-1:s3 \
+    --user "$BACKUP_TEST_S3_KEY:$BACKUP_TEST_S3_SECRET" "$@"
+}
+s3_request --upload-file "$pack" "$bucket/$damage_prefix/${pack#"$third/disk/"}"
+disk_checksums() {
+  find "$third/disk" -type f -print0 | sort -z | xargs -0 sha256sum
+}
+cp "$cfg/proof.db" "$third/before.db"
+disk_checksums >"$third/before.disk"
+s3_request "$bucket?list-type=2&prefix=$damage_prefix/" >"$third/before.xml"
+status=0
+timeout 60 "$bin" -c "$cfg" prune proof --keep-last 1 --json >"$third/prune.json" || status=$?
+[[ "$status" == 1 ]] || fail "same-size damage gave prune status $status"
+grep -q 'verify --deep --repair' "$third/prune.json" ||
+  fail "prune did not report repair"
+grep -q 'Version 2: ' "$third/prune.json" || fail "prune did not report the affected version"
+cmp "$cfg/proof.db" "$third/before.db" || fail "refused prune changed the catalog"
+s3_request "$bucket?list-type=2&prefix=$damage_prefix/" >"$third/after.xml"
+cmp "$third/before.xml" "$third/after.xml" || fail "refused prune changed the bucket"
+disk_checksums | cmp - "$third/before.disk" || fail "refused prune changed disk objects"
+timeout 60 "$bin" -c "$cfg" prune proof --keep-last 1 --sizes-only --json >"$third/sizes.json"
+python3 - "$third/sizes.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as file:
+    result = json.load(file)
+assert result["ok"] and result["summary"]["versions"] == 1
+checks = result["summary"]["content"]
+assert checks["mode"] == "sizes-only" and checks["kept_content_verified"] is False
+PY
+echo "test-s3-e2e: same-size damage and sizes-only ok"

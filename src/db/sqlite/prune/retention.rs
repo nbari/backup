@@ -16,7 +16,7 @@ pub(crate) use orphans::OrphanSummary;
 mod proof;
 mod repack;
 pub(crate) use repack::RepackLimits;
-pub(super) use repack::plan_repack;
+pub(super) use repack::{plan_repack, start_inventory};
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -37,8 +37,8 @@ const SCHEMA: &str = "
 
 // Find the first retained ID in each interval with a single seek. Endpoints
 // may name pruned or incomplete versions and are kept as recorded.
-const MARK: &str = "
-    INSERT INTO mark.LiveEntries
+const LIVE: &str = "
+    INSERT OR IGNORE INTO mark.LiveEntries
     SELECT e.entry_id FROM Entries AS e
     WHERE (
         SELECT k.version_id FROM mark.Kept AS k
@@ -49,8 +49,16 @@ const MARK: &str = "
     CROSS JOIN Entries AS e USING (entry_id) WHERE e.kind = 'file';
     INSERT OR IGNORE INTO mark.LiveChunks
     SELECT cc.chunk_id FROM mark.LiveContents AS live
-    CROSS JOIN ContentChunks AS cc USING (content_id);
+    CROSS JOIN ContentChunks AS cc USING (content_id);";
 
+pub(super) fn mark_all(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO mark.Kept SELECT version_id FROM Versions WHERE completed_at IS NOT NULL;",
+    )?;
+    Ok(conn.execute_batch(LIVE)?)
+}
+
+const MARK: &str = "
     INSERT INTO mark.Retire
     SELECT pc.dest_id, pc.pack_id
     FROM Packs AS p
@@ -67,13 +75,14 @@ const MARK: &str = "
 /// The scratch file is private to the caller. The backup lock covers marking,
 /// checking witnesses and committing. Only the catalog has to survive a crash.
 pub(crate) struct RetentionMark {
-    conn: Connection,
+    pub(super) conn: Connection,
     data_version: i64,
     scratch: PathBuf,
     planned: bool,
 }
 
 impl SqliteCatalog {
+    #[cfg(test)]
     pub(crate) fn mark_retention(
         &self,
         scratch: &Path,
@@ -175,6 +184,7 @@ pub(super) fn fill_mark(
         }
         Ok(())
     })?;
+    tx.execute_batch(LIVE)?;
     tx.execute_batch(MARK)?;
     orphans::candidates(tx)
 }

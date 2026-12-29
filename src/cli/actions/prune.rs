@@ -6,8 +6,9 @@ use crate::{
     db::sqlite::PruneRecord,
     engine::{
         prune::{
-            self, Event, RepackLimits, Request, Retention, open_catalog, preview_scratch,
-            preview_with_limits,
+            self, Event, RepackLimits, Request,
+            guard::{Window, date},
+            open_catalog, preview_scratch, preview_with_limits,
         },
         publish::preview_closure,
     },
@@ -33,6 +34,15 @@ pub(crate) async fn live_to(
     globals: &GlobalArgs,
     output: &mut impl Write,
 ) -> Result<()> {
+    live_with_warnings(action, globals, output, &mut io::stderr()).await
+}
+
+async fn live_with_warnings(
+    action: Action,
+    globals: &GlobalArgs,
+    output: &mut impl Write,
+    warnings: &mut impl Write,
+) -> Result<()> {
     if let Action::Prune {
         name,
         abandon,
@@ -42,6 +52,7 @@ pub(crate) async fn live_to(
         max_repack,
         s3_admin_config,
         deep,
+        allow_large,
         wait,
         dry_run: false,
     } = action
@@ -56,6 +67,7 @@ pub(crate) async fn live_to(
                 admin: s3_admin_config.as_deref(),
                 policy: &policy,
                 deep,
+                allow_large,
                 limits: RepackLimits {
                     min_dead_percent,
                     max_repack,
@@ -74,6 +86,10 @@ pub(crate) async fn live_to(
                 })
             };
             let emit = |event: Event<'_>| {
+                if let Event::ContentWarning(warning) = event {
+                    writeln!(warnings, "{warning}")?;
+                    return Ok(());
+                }
                 if json {
                     if let Event::Summary(summary) = event {
                         document = Some(summary.clone());
@@ -130,9 +146,26 @@ pub(crate) async fn live_to(
 
 fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
     match event {
-        Event::Phase(phase) => writeln!(output, "{phase}")?,
+        Event::Phase(phase) | Event::ContentWarning(phase) => writeln!(output, "{phase}")?,
+        Event::PackReads(reads) => print_reads(reads, true, output)?,
         Event::Summary(summary) => {
             writeln!(output, "Removed {} version(s).", summary.versions)?;
+            if let Some(content) = &summary.content {
+                if content.mode == "sizes-only" {
+                    writeln!(output, "{SIZES_ONLY}")?;
+                } else if content.kept_content_verified {
+                    writeln!(
+                        output,
+                        "Checked the full contents of the packs needed to keep the selected versions."
+                    )?;
+                }
+                if content.resumed_pack_work {
+                    writeln!(
+                        output,
+                        "Earlier pack deletions required fresh survivor proof in this run."
+                    )?;
+                }
+            }
             if summary.selection_deferred {
                 writeln!(
                     output,
@@ -250,12 +283,38 @@ fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) ->
     Ok(())
 }
 
+const SIZES_ONLY: &str = "Kept pack content was not read for full verification (--sizes-only). Repacking, deletion proof and suspect sizes can still require reads.";
+
+fn print_reads(
+    reads: &[crate::db::sqlite::PackRead],
+    deep: bool,
+    output: &mut impl Write,
+) -> Result<()> {
+    for at in reads {
+        let label = crate::utils::format::escaped_text(&at.label);
+        let (packs, bytes) = if deep { (at.packs, at.bytes) } else { (0, 0) };
+        writeln!(
+            output,
+            "{label}: {packs} pack(s), {bytes} bytes planned for full content checks."
+        )?;
+    }
+    if reads.iter().any(|at| at.label.starts_with("s3://")) {
+        writeln!(
+            output,
+            "S3 may bill reads. Repacking, deletion proof and retries can add reads."
+        )?;
+    }
+    Ok(())
+}
+
 fn handle_to(action: Action, globals: &GlobalArgs, mut output: impl Write) -> Result<()> {
     let Action::Prune {
         name,
         policy,
         min_dead_percent,
         max_repack,
+        deep,
+        allow_large,
         dry_run: true,
         ..
     } = action
@@ -266,38 +325,48 @@ fn handle_to(action: Action, globals: &GlobalArgs, mut output: impl Write) -> Re
         min_dead_percent,
         max_repack,
     };
-    print_preview(&name, &policy, &limits, globals, &mut output)
-}
-
-fn print_preview(
-    name: &str,
-    policy: &Retention,
-    limits: &RepackLimits,
-    globals: &GlobalArgs,
-    output: &mut impl Write,
-) -> Result<()> {
-    let catalog = open_catalog(&globals.home, name)?;
+    let catalog = open_catalog(&globals.home, &name)?;
     let directory = preview_scratch(catalog.db_path())?;
     let scratch = Scratch::new(directory.path());
-    let mut any_expired = false;
+    let mut window = Window::default();
+    let now = Timestamp::now();
     writeln!(output, "Prune dry run for \"{name}\"")?;
     writeln!(
         output,
         "Policy candidates after settlement, based on the catalog (reconciled writes may change these estimates)."
     )?;
+    let mut reads = Vec::new();
     preview_with_limits(
         &catalog,
         directory.path(),
-        policy,
-        limits,
-        Timestamp::now(),
+        &policy,
+        &limits,
+        now,
         |record| {
-            any_expired |= matches!(record, PruneRecord::Version { .. });
-            preview_record(record, (&globals.home, name), &scratch, output)
+            match record {
+                PruneRecord::Version { completed_at, .. } => window.expire(completed_at),
+                PruneRecord::RetentionWindow { total, newest } => {
+                    window.total = u64::try_from(total)?;
+                    window.newest = newest;
+                }
+                PruneRecord::PackRead(read) => {
+                    reads.push(read);
+                    return Ok(());
+                }
+                _ => {}
+            }
+            preview_record(record, (&globals.home, &name), &scratch, &mut output)
         },
     )?;
-    if !any_expired {
+    if window.expired == 0 {
         writeln!(output, "No versions would be removed.")?;
+    }
+    if let Some((warning, _)) = window.warning(&policy, now, allow_large) {
+        writeln!(output, "{warning}")?;
+    }
+    print_reads(&reads, deep, &mut output)?;
+    if !deep {
+        writeln!(output, "{SIZES_ONLY}")?;
     }
     Ok(())
 }
@@ -309,13 +378,11 @@ fn preview_record(
     output: &mut impl Write,
 ) -> Result<()> {
     match record {
+        PruneRecord::RetentionWindow { .. } | PruneRecord::PackRead(_) => {}
         PruneRecord::Version {
             id, completed_at, ..
         } => {
-            let time = Timestamp::from_second(completed_at).map_or_else(
-                |_| format!("{completed_at} Unix seconds"),
-                |time| time.to_string(),
-            );
+            let time = date(completed_at);
             writeln!(output, "Would remove version {id} (completed {time})")?;
         }
         PruneRecord::Destination {
@@ -455,7 +522,7 @@ mod tests {
         dispatch::handler(&commands::new(config.to_path_buf()).try_get_matches_from(args)?)
     }
 
-    async fn run_backup(globals: &GlobalArgs) -> Result<()> {
+    pub(super) async fn run_backup(globals: &GlobalArgs) -> Result<()> {
         run::handle(
             Action::Run {
                 json: false,
@@ -732,3 +799,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "prune/safety_tests.rs"]
+mod safety_tests;

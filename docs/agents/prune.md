@@ -67,6 +67,36 @@ confirmed, even on resume. Retiring work can block new retention. Repair is unch
 
 ## Retention and Settlement
 
+Under the writer lock, use a single time and the same version ordering as
+the mark to count removals. Before testing deletion, refuse a missing or
+mismatched `--allow-large` for any warning, and refuse any explicitly
+mismatched count. The guard warns for five or more removals over half the
+completed history, a clock earlier than the newest completion, or a lone
+`--keep-within` that excludes even the newest completion. The warning asks
+the user to check the clock and inspect `--dry-run` before naming the approval
+option.
+A dry run reports the warning and returns success.
+
+Before canaries or archival cleanup, the default whole-pack proof checks
+counted copies intersecting the prospective kept chunks. Mixed packs that
+could supply replacements are included. A resumed pack cleanup first checks
+all currently retained versions at each destination, excluding retiring
+copies as witnesses. Pack reads at each destination run with the same bounded
+concurrency as verify. The first unreadable pack stops the check before
+canaries and reports the destination and cause. The scratch checks are local
+to the invocation. Before replacements, before the mark, and during resumed
+cleanup, an earlier check counts only if a fresh inventory lists the copy at
+its exact size. If settlement adds a counted pack that a rebuilt mark would
+need to check, retry for a new read-only preflight. Confirmed replacement
+writes join the checked set. The retention transaction uses checked surviving
+copies to build coverage and seals before sweeping version history.
+An unavailable chunk stops with the affected kept versions and escaped paths.
+A healthy sibling can replace confirmed missing or damaged data for a new
+mark. Earlier cleanup requires checked local coverage at every destination
+and must settle before the new retention rule can drop a version it needs.
+`--sizes-only` uses the inventory size fast path. Uncertain reads leave copy
+state intact.
+
 Prune reconciles pack writes and resumes pending publications, then settles
 earlier retirements and delete intents. With a positive rule it marks the
 union of kept versions using one time, always keeps the latest completed
@@ -182,10 +212,15 @@ pack intent are settled. Run and repair do not send archival deletes.
 for root, foreign readers or an unwritable configuration; the mark of a
 preview is a file there, as is the one a live prune makes before it decides
 that nothing is to do).
-It streams expired versions, pack candidates and repack input costs, recorded
+It streams expired versions, planned full-pack counts and bytes per destination,
+pack candidates and repack input costs, recorded
 work, the number of known orphan packs to look for, and the pins in available
 local closure evidence. It opens no destination
-and takes no writer lock. Live prune reports expired versions, deleted packs
+and takes no writer lock. Live prune announces the whole-pack read plan
+before checks start. Clean prunes read no pack content. Repack input, the
+existing post-publication survivor proof and retries can add reads. Live
+prune reports the content mode, whether the full proof completed, whether
+earlier pack work was present, expired versions, deleted packs
 and bytes, heads removed, catalog objects swept, and why work remains. Age
 and R2 locks on archival deletes, dated version retention and expected
 canary waits are successful deferrals. A legal hold takes precedence over
@@ -195,4 +230,7 @@ report them separately as due for recheck. Live `--json` reports the
 summary even with `-q`. Without `-q`,
 report the locked count and an example even on success. A locked canary,
 a denied delete or a failed proof still fails. Unsettled work that needs
-attention returns status 1, and a busy lock returns 75.
+attention returns status 1, and a busy lock returns 75. Content reports
+include up to 100 pack issues and the count of the rest. Issues with healthy
+alternatives are also warned on stderr, including with `-q`. Cancellation
+reports omit the content field.

@@ -2,8 +2,8 @@
 
 use crate::{
     db::sqlite::{
-        CreditedPublication, Destination, OrphanSummary, PackToCheck, RepackLimits, RetentionMark,
-        SqliteCatalog,
+        CreditedPublication, Destination, OrphanSummary, PackChecks, PackToCheck, RepackLimits,
+        RetentionMark, SqliteCatalog,
     },
     engine::{
         destination::{Tip, pin_for_prune},
@@ -25,19 +25,24 @@ pub(super) async fn retire(
     limits: &RepackLimits,
     publisher: &Publisher<'_>,
     outlets: &[Outlet<'_>],
-    deep: bool,
+    checks: Option<&PackChecks>,
     before_write: impl Fn(PackHash) -> Result<()>,
     orphans: &mut OrphanSummary,
 ) -> Result<u64> {
     let mut mark = build_mark()?;
     mark.select_repack(limits)?;
+    if let Some(checks) = checks {
+        checks.use_for_retention(&mark)?;
+    }
     for outlet in outlets {
-        check_copies(&mark, outlet, deep).await.with_context(|| {
-            format!(
-                "Checking packs at {}",
-                crate::utils::format::escaped_text(outlet.name)
-            )
-        })?;
+        check_copies(&mark, outlet, checks.is_some())
+            .await
+            .with_context(|| {
+                format!(
+                    "Checking packs at {}",
+                    crate::utils::format::escaped_text(outlet.name)
+                )
+            })?;
     }
     mark.check_current()?;
     *orphans = mark.check_orphan_survivors()?;
@@ -45,6 +50,7 @@ pub(super) async fn retire(
         publisher,
         outlets,
         before_write,
+        checks,
     };
     for outlet in outlets {
         replacing.at(&mut mark, outlet).await?;
@@ -52,6 +58,11 @@ pub(super) async fn retire(
     baseline(&mut mark, publisher, outlets).await?;
     #[cfg(test)]
     super::fault::check(super::fault::Point::BeforeMark)?;
+    if checks.is_some() {
+        for outlet in outlets {
+            recheck_inventory(&mark, outlet).await?;
+        }
+    }
     let expired = mark.expired()?;
     mark.commit()?;
     Ok(expired)
@@ -80,8 +91,8 @@ pub(super) async fn settle(
     Ok(troubles)
 }
 
-async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, deep: bool) -> Result<()> {
-    let inventory = Arc::new(Mutex::new(mark.inventory()?));
+pub(super) async fn inventory(inventory: rusqlite::Connection, outlet: &Outlet<'_>) -> Result<()> {
+    let inventory = Arc::new(Mutex::new(inventory));
     let writer = inventory.clone();
     outlet
         .store
@@ -99,7 +110,15 @@ async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, deep: bool) -> 
         .lock()
         .map_err(|_| anyhow::anyhow!("Pack inventory stopped"))?
         .execute_batch("COMMIT")?;
+    Ok(())
+}
+
+async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, whole: bool) -> Result<()> {
+    inventory(mark.inventory()?, outlet).await?;
     mark.identify_orphan_objects(outlet.dest_id)?;
+    if whole {
+        return mark.require_listed_checks(outlet.dest_id);
+    }
     let mut after = i64::MIN;
     loop {
         let page = mark.witness_page(outlet.dest_id, after)?;
@@ -109,7 +128,7 @@ async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, deep: bool) -> 
         let mut checked = Vec::with_capacity(page.len());
         for (pack, size_matches) in page {
             after = pack.id;
-            if (!deep && size_matches)
+            if size_matches
                 || matches!(
                     check_pack(outlet.store, pack.hash, pack.len).await?,
                     BlobCopy::Blob(())
@@ -122,16 +141,31 @@ async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, deep: bool) -> 
     }
 }
 
+async fn recheck_inventory(mark: &RetentionMark, outlet: &Outlet<'_>) -> Result<()> {
+    async {
+        inventory(mark.inventory()?, outlet).await?;
+        mark.require_listed_checks(outlet.dest_id)
+    }
+    .await
+    .with_context(|| {
+        format!(
+            "Checking packs at {}",
+            crate::utils::format::escaped_text(outlet.name)
+        )
+    })
+}
+
 struct Replacing<'a, F> {
     publisher: &'a Publisher<'a>,
     outlets: &'a [Outlet<'a>],
     before_write: F,
+    checks: Option<&'a PackChecks>,
 }
 
 impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
     async fn at(&self, mark: &mut RetentionMark, outlet: &Outlet<'_>) -> Result<()> {
         let label = crate::utils::format::escaped_text(outlet.name);
-        mark.prepare_needed(outlet.dest_id, &label)?;
+        mark.prepare_needed(outlet.dest_id, &label, self.checks.is_some())?;
         if !mark.needs_repack()? {
             return Ok(());
         }
@@ -139,7 +173,7 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
         let mut builder = None;
         let mut after = i64::MIN;
         while mark.needs_repack()? {
-            let page = mark.local_sources(outlet.dest_id, after)?;
+            let page = mark.local_sources(outlet.dest_id, after, self.checks.is_some())?;
             if page.is_empty() {
                 break;
             }
@@ -154,7 +188,7 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
         }
         ensure!(
             !mark.needs_repack()?,
-            "The kept versions lack checked pack coverage at {label}. Run verify --repair."
+            "The kept versions lack checked pack coverage at {label}. Run verify --deep --repair."
         );
         if let Some(pack) = builder.and_then(Repack::finish) {
             self.write(mark, outlet, pack).await?;
@@ -168,7 +202,7 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
         outlet: &Outlet<'_>,
         builder: &mut Option<Repack>,
     ) -> Result<()> {
-        mark.prepare_alternatives(outlet.dest_id)?;
+        mark.prepare_alternatives(outlet.dest_id, self.checks.is_some())?;
         let mut after = (i64::MIN, i64::MIN);
         while mark.needs_repack()? {
             let page = mark.alternatives(after)?;
@@ -253,7 +287,11 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
             }
         }
         mark.after_repack_writes()?;
-        mark.checked_copies(outlet.dest_id, [written])
+        mark.checked_copies(outlet.dest_id, [written])?;
+        if let Some(checks) = self.checks {
+            checks.record(outlet.dest_id, written, spool.digest().len, true)?;
+        }
+        Ok(())
     }
 }
 

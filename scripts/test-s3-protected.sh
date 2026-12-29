@@ -330,7 +330,7 @@ unchanged_on_refusal() {
   versions "" | sort >"$work/before-prune"
   uploads "$work/uploads-before"
   catalog_before="$(catalog_digest)"
-  timeout 60 "$bin" -c "$cfg" prune prot --keep-last 1 "$@" >"$work/prune.log" 2>&1 || status=$?
+  timeout 60 "$bin" -c "$cfg" prune prot --keep-last 1 --deep "$@" >"$work/prune.log" 2>&1 || status=$?
   check_prune prot "$work/prune.log"
   [[ "$status" == 1 ]] || fail "prune exited ${status}: $(cat "$work/prune.log")"
   versions "" | sort >"$work/after-prune"

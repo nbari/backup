@@ -5,7 +5,7 @@ use crate::{
         destination::admit,
         lock::CatalogLock,
         pack::PackBuilder,
-        prune::{Retention, mark},
+        prune::Retention,
         recover::Recovery,
         restore::{RestoreOptions, restore, select},
         run::{RunBackupRequest, run},
@@ -188,12 +188,32 @@ impl Backup {
         if let Some((_, reason)) = super::settle(&publisher, &outlets).await?.first() {
             anyhow::bail!("{reason}");
         }
+        let checks_file = tempfile::NamedTempFile::new_in(scratch.directory())?;
+        let checks = crate::db::sqlite::PackChecks::open(checks_file.path())?;
+        let plan = catalog.plan_prune(path.path(), limits, {
+            let mut selection =
+                crate::engine::prune::Selection::new(&policy, Timestamp::UNIX_EPOCH);
+            move |time, latest| selection.keep(time, latest)
+        })?;
+        crate::engine::prune::content::prove(
+            &plan,
+            &checks,
+            &outlets,
+            false,
+            &mut crate::engine::prune::content::Report::new(true),
+            &mut |_| Ok(()),
+        )
+        .await?;
         super::retire(
-            || mark(&catalog, path.path(), &policy, Timestamp::UNIX_EPOCH)?.context("Missing mark"),
+            || {
+                catalog
+                    .resume_retention_mark(path.path(), &plan)?
+                    .context("Missing mark")
+            },
             limits,
             &publisher,
             &outlets,
-            true,
+            Some(&checks),
             before_write,
             &mut OrphanSummary::default(),
         )
@@ -1497,7 +1517,7 @@ async fn prune_repack_refuses_without_a_checked_alternative() -> Result<()> {
         .await
         .err()
         .context("Accepted missing coverage")?;
-    assert!(err.to_string().contains("Run verify --repair"));
+    assert!(err.to_string().contains("Run verify --deep --repair"));
     assert!(select(&backup.cfg, "t", None, Some(1))?.is_some());
     Ok(())
 }
