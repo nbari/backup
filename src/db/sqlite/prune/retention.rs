@@ -24,7 +24,8 @@ mod tests;
 const SCHEMA: &str = "
     CREATE TABLE mark.Kept (version_id INTEGER PRIMARY KEY);
     CREATE TABLE mark.Expired (version_id INTEGER PRIMARY KEY);
-    CREATE TABLE mark.LiveEntries (entry_id INTEGER PRIMARY KEY);
+    CREATE TABLE mark.LiveEntries (entry_id INTEGER PRIMARY KEY, torn INTEGER NOT NULL);
+    CREATE INDEX mark.live_torn ON LiveEntries(torn) WHERE torn = 1;
     CREATE TABLE mark.LiveContents (content_id INTEGER PRIMARY KEY);
     CREATE TABLE mark.LiveChunks (chunk_id INTEGER PRIMARY KEY);
     CREATE TABLE mark.Retire (
@@ -39,7 +40,7 @@ const SCHEMA: &str = "
 // may name pruned or incomplete versions and are kept as recorded.
 const LIVE: &str = "
     INSERT OR IGNORE INTO mark.LiveEntries
-    SELECT e.entry_id FROM Entries AS e
+    SELECT e.entry_id, e.torn FROM Entries AS e
     WHERE (
         SELECT k.version_id FROM mark.Kept AS k
         WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1
@@ -147,6 +148,7 @@ impl RetentionMark {
 }
 
 pub(super) fn prepare_mark(conn: &Connection, scratch: &Path) -> Result<()> {
+    conn.execute_batch("PRAGMA temp_store = FILE; PRAGMA temp.cache_size = -2048;")?;
     attach_mark(conn, scratch)?;
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(proof::SCHEMA)?;

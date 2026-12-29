@@ -194,6 +194,8 @@ Within one schema number, fields are only added.
 | `id` | integer | Destination ID, as in `status --json`. |
 | `label` | string | Destination label, as in `status --json`. |
 | `kind` | string | `filesystem`, `s3` or `detached`, as in `status --json`. |
+| `state` | string or null | As in `run --json`, `stored` when verification at the requested depth supports the latest recorded seal, `behind` when coverage or a publication is owed without a destination error, `absent` for a disk found away, `detached` for a destination with no path, or `failed` when the command found a destination error. Null when the command could not assess the state, for example when it could not authenticate the head without the key cache. |
+| `latest_sealed_version` | integer or null | Newest version recorded as sealed there, as in `run --json` and `status --json`. This is a local catalog record, so it can appear for an absent disk or alongside a failed check. Null when there is no known seal. |
 | `refused` | boolean | Whether the command could not open the destination or a repair refused to write there. |
 | `reason` | string or null | Brief explanation for a refusal, a remaining problem, or a detached destination. Null where no explanation applies. Detailed errors appear on stderr. |
 | `packs` | object or null | Pack check results, described below. Null when pack checks did not run there. |

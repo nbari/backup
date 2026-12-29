@@ -121,6 +121,13 @@ def exercise(binary, root):
     assert (into / path.relative_to("/")).read_bytes() == data
     unchanged(saved)
 
+    subtree_out = root / "subtree-out"
+    summary, _ = read(("restore", "t", str(protected), "--into", str(subtree_out),
+                       *offline, "--exactly", code))
+    assert b"Restored 7 of 7 file(s)" in summary, summary
+    assert tree(subtree_out / protected.relative_to("/")) == tree(protected)
+    unchanged(saved)
+
     links = root / "linked-config"
     links.mkdir()
     guarded = into / protected.relative_to("/")
@@ -287,6 +294,33 @@ def exercise(binary, root):
     summary, _ = read(("recover", "t", "--from", str(disk), "--exactly", latest),
                       cfg=recovery_config)
     assert b"catalog generation 3" in summary and (recovery_config / "t.db").is_file(), summary
+
+    path.write_bytes(b"saved bytes of the torn reading")
+    subprocess.run(cmd("run", "t"), capture_output=True, check=True)
+    with sqlite3.connect(config / "t.db") as catalog:
+        assert catalog.execute(
+            "UPDATE Entries SET torn = 1 WHERE name = ? AND first_version = 4",
+            (os.fsencode(path.name),),
+        ).rowcount == 1
+    stdout, err = read(("-q", *stream), cfg=config)
+    assert stdout == path.read_bytes()
+    escaped = b"raw-\\xFF" if name != "portable-name" else b"portable-name"
+    assert b"1 selected file(s) in version 4 changed while being read" in err, err
+    assert escaped in err, err
+
+    for flags in ((), ("-q",)):
+        with Terminal(root, cmd(*flags, "prune", "t", "--keep-last", "1"),
+                      split=True, redirect=True) as tty:
+            tty.until(b"Type yes to continue:")
+            warning = bytes(tty.seen).split(b"Type yes to continue:", 1)[0]
+            assert b"last whole reading of 1 file(s)" in warning, warning
+            assert escaped in warning and b"--keep-version 3" in warning, warning
+            tty.send(b"no\n")
+            tty.finish(1)
+    with sqlite3.connect(config / "t.db") as catalog:
+        assert catalog.execute(
+            "SELECT count(*) FROM Versions WHERE completed_at IS NOT NULL",
+        ).fetchone() == (4,)
 
 
 if __name__ == "__main__":

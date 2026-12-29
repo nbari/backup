@@ -318,6 +318,12 @@ copies with healthy alternatives produce a stderr warning even with `-q` and
 appear in the JSON content report.
 A retention warning stops live prune before changes. Check the clock and
 inspect the selection with `--dry-run` before approving its removal count.
+A separate warning appears in the preview and before live confirmation
+when a file has a torn reading in a kept version and the policy would
+remove every whole reading of that path. The warning gives example paths
+and a version to save with `--keep-version N`. With `-q` or `--yes` it
+goes to stderr. The policy still decides which versions go. Live `--json`
+includes the count and examples.
 A later failure during cleanup can leave work to resume.
 
 | Option | Default | What it does |

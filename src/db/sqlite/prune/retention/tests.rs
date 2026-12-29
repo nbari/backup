@@ -76,6 +76,32 @@ fn integers(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
 }
 
 #[test]
+fn last_whole_reading_uses_completed_ids_inside_the_entry_interval() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    catalog.pool.get()?.execute_batch(
+        "UPDATE Entries SET torn = 1 WHERE entry_id = 4;
+         INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version,
+                              mode, uid, gid, mtime_sec, mtime_nsec, torn) VALUES
+           (1, x'62', 'file', 3, 1, 2,    420, 1, 1, 0, 0, 1),
+           (1, x'62', 'file', 3, 3, 4,    420, 1, 1, 0, 0, 0),
+           (1, x'64', 'file', 3, 4, 4,    420, 1, 1, 0, 0, 0),
+           (1, x'64', 'file', 3, 6, NULL, 420, 1, 1, 0, 0, 1);",
+    )?;
+    let (_scratch, mark) = plan(dir.path(), &catalog)?;
+    let readings = super::super::last_whole_readings(&mark.conn)?;
+    assert_eq!(readings.count, 1);
+    let path = Path::new(std::ffi::OsStr::from_bytes(b"/a\xff/b"));
+    assert_eq!(
+        readings.examples,
+        [super::super::WholeReading {
+            path: crate::utils::format::escaped_path(path),
+            version: 3,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
 fn retention_writer_refuses_non_wal_before_attaching_scratch() -> Result<()> {
     let scratch = NamedTempFile::new()?;
     let result = RetentionMark::new(Connection::open_in_memory()?, scratch.path());

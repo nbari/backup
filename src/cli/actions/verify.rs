@@ -157,7 +157,15 @@ fn json_report<'a>(
     let destinations: Vec<_> = report
         .sites
         .iter()
-        .map(|site| json_destination(site, &report.heads, repair))
+        .map(|site| {
+            json_destination(
+                site,
+                &report.heads,
+                repair,
+                report.latest_version,
+                finished && report.check_reasons.is_empty(),
+            )
+        })
         .collect();
     let reasons = if ok {
         Vec::new()
@@ -245,6 +253,8 @@ struct JsonDestination<'a> {
     id: i64,
     label: &'a str,
     kind: &'static str,
+    state: Option<&'static str>,
+    latest_sealed_version: Option<i64>,
     refused: bool,
     reason: Option<&'static str>,
     packs: Option<JsonPacks>,
@@ -282,6 +292,8 @@ fn json_destination<'a>(
     site: &'a crate::engine::verify::DestinationCheck,
     heads: &[crate::engine::verify::HeadReport],
     repair: bool,
+    latest: Option<i64>,
+    finished: bool,
 ) -> JsonDestination<'a> {
     let observed = heads.iter().find(|head| head.id == site.id);
     let state = observed.map(|head| &head.state);
@@ -356,10 +368,13 @@ fn json_destination<'a>(
                 None
             }
         });
+    let catalog_code = observed.and_then(|head| head.catalog_code);
     JsonDestination {
         id: site.id,
         label: &site.label,
         kind: site.kind.tag(),
+        state: destination_state(site, observed, repair, latest, finished),
+        latest_sealed_version: site.latest_sealed_version,
         refused: site.refused,
         reason,
         packs: site.packs.map(|packs| JsonPacks {
@@ -370,10 +385,62 @@ fn json_destination<'a>(
             repaired: site.repaired,
         }),
         owed_chunks: site.owed_chunks,
-        catalog_code: observed
-            .and_then(|head| head.catalog_code)
-            .map(|code| code.to_string()),
+        catalog_code: catalog_code.map(|code| code.to_string()),
         catalog,
+    }
+}
+
+fn destination_state(
+    site: &crate::engine::verify::DestinationCheck,
+    observed: Option<&crate::engine::verify::HeadReport>,
+    repair: bool,
+    latest: Option<i64>,
+    finished: bool,
+) -> Option<&'static str> {
+    let catalog = &site.catalog;
+    let head = observed.map(|head| &head.state);
+    if site.kind == crate::storage::DestinationKind::Detached {
+        Some("detached")
+    } else if site.reason == Some(crate::engine::verify::DISK_ABSENT) {
+        Some("absent")
+    } else if site.refused
+        || site.reason.is_some()
+        || matches!(
+            head,
+            Some(
+                HeadState::NotThisDestination(_)
+                    | HeadState::Refused { .. }
+                    | HeadState::Unknown(_)
+            )
+        )
+        || catalog.reason.is_some()
+        || catalog.gap == Some("lost")
+        || (!repair && site.packs.is_some_and(|packs| packs.missing > 0))
+        || (catalog.republished != Some(true) && !catalog.issues.unreadable.is_empty())
+    {
+        Some("failed")
+    } else if site.owed_chunks.is_some_and(|owed| owed > 0)
+        || matches!(
+            catalog.gap,
+            Some("unsealed" | "unpublished_since_recovery" | "retention_pending")
+        )
+        || (finished
+            && site.owed_chunks.is_some()
+            && matches!(head, Some(HeadState::Current { .. } | HeadState::Empty))
+            && latest.is_some()
+            && site.latest_sealed_version != latest)
+    {
+        Some("behind")
+    } else if finished
+        && site.owed_chunks == Some(0)
+        && observed.is_some_and(|head| head.catalog_code.is_some())
+        && (repair || catalog.checked.is_some())
+        && latest.is_some()
+        && site.latest_sealed_version == latest
+    {
+        Some("stored")
+    } else {
+        None
     }
 }
 
@@ -1203,6 +1270,7 @@ mod tests {
             unreadable_sources: None,
             stop_reason: "Verification could not finish",
             check_reasons: Vec::new(),
+            latest_version: None,
         }
     }
 

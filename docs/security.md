@@ -11,8 +11,9 @@ Backups are designed around an untrusted remote store: the backup host holds
 the public key and the cached naming and catalog keys. It never stores the
 content-decryption (private) key, and with a usable key cache a run does not
 need it. A command that makes or takes a recovery phrase has the private key
-in memory while it works. `new` and `recipient --new` make a phrase and print
-it; `recipient`, `restore`, `recover` and `edit --add-recipient` ask for one.
+in memory while it works. `new` and `recipient --new` make and print a
+phrase. `recipient`, `restore`, `recover`, `view --from` and
+`edit --add-recipient` ask for one.
 A command that needs the key cache asks when the cache is missing, and
 `prune` can also ask when it has to open the manifest of a locked head. A
 host that somebody else controls at that moment can read the phrase.

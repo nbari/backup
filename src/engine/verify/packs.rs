@@ -285,7 +285,7 @@ impl Outcome {
                 site.refused = true;
             }
             let reason = match self.marker_state {
-                MarkerState::Absent => Some("Disk destination is absent"),
+                MarkerState::Absent => Some(super::DISK_ABSENT),
                 MarkerState::Missing => Some("Destination marker is missing"),
                 MarkerState::Unreadable => Some("Destination marker could not be read"),
                 MarkerState::Present if !self.conflicts.is_empty() || !self.troubles.is_empty() => {

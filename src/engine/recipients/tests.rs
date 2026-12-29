@@ -610,9 +610,18 @@ async fn a_recipient_whose_phrase_could_not_open_the_backup_is_not_added() -> Re
             &keys.catalog_key,
             &Namespace::of(&catalog.public_key()?),
         )?;
-        catalog.begin_adding(&other_spelling, &slot.0)?;
+        let begun = catalog.begin_adding(&other_spelling, &slot.0)?;
+        let unlocked = unlock(&catalog, &mnemonic(&backup.phrase)?, "t")?;
+        assert!(rewrap(&catalog, &unlocked, begun.id(), &|_| {})? > 0);
+        catalog.activate(begun.id())?;
     }
-    assert!(backup.catalog()?.recipient(&other_spelling)?.is_some());
+    assert_eq!(
+        backup
+            .catalog()?
+            .recipient(&other_spelling)?
+            .map(|row| row.state),
+        Some(RecipientState::Active)
+    );
     assert_eq!(remove((&backup.cfg, "t"), &string)?.string, string);
     assert!(backup.catalog()?.recipient(&other_spelling)?.is_none());
     // The right string of the same phrase is added.

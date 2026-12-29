@@ -90,7 +90,14 @@ async fn live_with_warnings(
                     confirm,
                 } = event
                 {
-                    selection = Some(plan.clone());
+                    // A settled earlier write can bring a second plan with the
+                    // same readings.
+                    let warned = selection
+                        .replace(plan.clone())
+                        .is_some_and(|last| last.last_whole_readings == plan.last_whole_readings);
+                    if !warned && (yes || (globals.quiet && !confirm)) {
+                        let _ = warn_last_whole_readings(warnings, plan);
+                    }
                     if confirm && !yes {
                         let terminal = terminal
                             .as_mut()
@@ -105,22 +112,16 @@ async fn live_with_warnings(
                     writeln!(warnings, "{warning}")?;
                     return Ok(());
                 }
-                if json {
-                    if let Event::Summary(summary) = event {
-                        document = Some(summary.clone());
-                    }
-                    return Ok(());
-                }
-                if globals.quiet {
-                    // The summary is hidden, but the error printed on stderr
-                    // still needs the reasons why cleanup could not finish.
-                    if let Event::Summary(summary) = event {
+                match event {
+                    Event::Summary(summary) if json => document = Some(summary.clone()),
+                    // Keep the cleanup failure reasons when text is hidden.
+                    Event::Summary(summary) if globals.quiet => {
                         collect_failures(summary, &mut failures);
                     }
-                    Ok(())
-                } else {
-                    print_live(event, output)
+                    _ if !json && !globals.quiet => print_live(event, output)?,
+                    _ => {}
                 }
+                Ok(())
             };
             let result = match abandon {
                 Some(ids) => prune::abandon(&request, Arc::new(lock), ids, ask, emit).await,
@@ -142,7 +143,7 @@ async fn live_with_warnings(
     }
     let mut sink = io::sink();
     let output: &mut dyn Write = if globals.quiet { &mut sink } else { output };
-    handle_to(action, globals, output)
+    handle_to(action, globals, output, warnings)
 }
 
 fn write_live_json(
@@ -214,6 +215,28 @@ fn open_confirmation_terminal() -> Result<std::fs::File> {
         .map_err(|err| anyhow!("Cannot ask for prune confirmation ({err}). Use a terminal or pass --yes after reviewing --dry-run"))
 }
 
+fn warn_last_whole_readings(
+    output: &mut impl Write,
+    plan: &crate::db::sqlite::SelectionSummary,
+) -> Result<()> {
+    let readings = &plan.last_whole_readings;
+    if readings.count > 0 {
+        writeln!(
+            output,
+            "Warning: this selection would remove the last whole reading of {} file(s) with torn readings in kept versions.",
+            readings.count
+        )?;
+        for example in &readings.examples {
+            writeln!(
+                output,
+                "  {}: keep version {} with --keep-version {}.",
+                example.path, example.version, example.version
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn ask_for_mnemonic(name: &str) -> Result<zeroize::Zeroizing<String>> {
     rpassword::prompt_password(format!(
         "Enter the recovery mnemonic for \"{name}\" to unlock: "
@@ -230,6 +253,7 @@ fn confirm_prune(
 ) -> Result<()> {
     use std::io::{BufRead, Read};
     print_selection(terminal, plan)?;
+    warn_last_whole_readings(terminal, plan)?;
     rustix::termios::tcflush(&*terminal, rustix::termios::QueueSelector::IFlush)?;
     write!(
         terminal,
@@ -412,7 +436,12 @@ fn print_reads(
     Ok(())
 }
 
-fn handle_to(action: Action, globals: &GlobalArgs, mut output: impl Write) -> Result<()> {
+fn handle_to(
+    action: Action,
+    globals: &GlobalArgs,
+    mut output: impl Write,
+    warnings: &mut impl Write,
+) -> Result<()> {
     let Action::Prune {
         name,
         policy,
@@ -458,6 +487,15 @@ fn handle_to(action: Action, globals: &GlobalArgs, mut output: impl Write) -> Re
                     reads.push(read);
                     return Ok(());
                 }
+                PruneRecord::Selection(plan) => {
+                    print_selection(&mut output, &plan)?;
+                    if globals.quiet {
+                        let _ = warn_last_whole_readings(warnings, &plan);
+                    } else {
+                        warn_last_whole_readings(&mut output, &plan)?;
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
             preview_record(record, (&globals.home, &name), &scratch, &mut output)
@@ -483,8 +521,9 @@ fn preview_record(
     output: &mut impl Write,
 ) -> Result<()> {
     match record {
-        PruneRecord::Selection(plan) => print_selection(output, &plan)?,
-        PruneRecord::RetentionWindow { .. } | PruneRecord::PackRead(_) => {}
+        PruneRecord::Selection(_)
+        | PruneRecord::RetentionWindow { .. }
+        | PruneRecord::PackRead(_) => {}
         PruneRecord::Version {
             id, completed_at, ..
         } => {
@@ -680,7 +719,12 @@ mod tests {
 
         let globals = GlobalArgs::new(cfg.path(), true);
         let mut output = Vec::new();
-        handle_to(action(cfg.path(), true)?, &globals, &mut output)?;
+        handle_to(
+            action(cfg.path(), true)?,
+            &globals,
+            &mut output,
+            &mut io::sink(),
+        )?;
         assert!(String::from_utf8(output)?.contains("Would remove version 1"));
         assert_eq!(before, read()?);
         for entry in fs::read_dir(cfg.path())? {
@@ -696,16 +740,29 @@ mod tests {
         let cfg = tempfile::tempdir()?;
         let globals = GlobalArgs::new(cfg.path(), true);
         let mut output = Vec::new();
-        let err = handle_to(action(cfg.path(), true)?, &globals, &mut output)
-            .err()
-            .context("preview opened a missing catalog")?;
+        let err = handle_to(
+            action(cfg.path(), true)?,
+            &globals,
+            &mut output,
+            &mut io::sink(),
+        )
+        .err()
+        .context("preview opened a missing catalog")?;
         assert_eq!(
             err.to_string(),
             "No backup named \"t\" found. Create a new backup first."
         );
         assert_eq!(output, Vec::<u8>::new());
         fs::write(cfg.path().join("t.db"), "invalid catalog")?;
-        assert!(handle_to(action(cfg.path(), true)?, &globals, &mut output).is_err());
+        assert!(
+            handle_to(
+                action(cfg.path(), true)?,
+                &globals,
+                &mut output,
+                &mut io::sink()
+            )
+            .is_err()
+        );
         assert_eq!(output, Vec::<u8>::new());
         Ok(())
     }
@@ -849,7 +906,7 @@ mod tests {
         let catalog_before = fs::read(&backup.db_path)?;
         let dest_before = tree(&dest)?;
         let mut output = Vec::new();
-        handle_to(action(&cfg, true)?, &globals, &mut output)?;
+        handle_to(action(&cfg, true)?, &globals, &mut output, &mut io::sink())?;
         let output = String::from_utf8(output)?;
         assert!(
             output.contains("Would remove version 2 (completed "),
@@ -872,7 +929,7 @@ mod tests {
         let absent = tmp.path().join("offline");
         fs::rename(&dest, &absent)?;
         let mut offline = Vec::new();
-        handle_to(action(&cfg, true)?, &globals, &mut offline)?;
+        handle_to(action(&cfg, true)?, &globals, &mut offline, &mut io::sink())?;
         assert_eq!(offline, output.as_bytes());
         let err = handle(action(&cfg, false)?, &globals)
             .await

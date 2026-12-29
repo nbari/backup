@@ -321,6 +321,9 @@ unsupported (`EINVAL`, `ENOTSUP` or `EOPNOTSUPP`) are accepted.
 After applying final directory metadata, the restore syncs the changed
 directories again using the descriptors it already opened. It flushes these
 in batches, so restrictive final modes and ACLs still allow the sync.
+Three runs of a 20,000-file local restore took 23.58–24.81 seconds with the
+durability changes and 22.56–26.52 seconds before them
+([measurements](measurements/scale-0.5.5.md#many-small-files)).
 A restore, including `--stdout`, warns if the selected version marks any
 selected file as torn.
 

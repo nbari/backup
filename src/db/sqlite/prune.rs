@@ -24,6 +24,19 @@ pub(crate) struct SelectionSummary {
     pub oldest_kept_version: Option<i64>,
     pub estimated_pack_bytes_freed_sum: u64,
     pub destinations: Vec<SelectionDestination>,
+    pub last_whole_readings: LastWholeReadings,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct LastWholeReadings {
+    pub count: u64,
+    pub examples: Vec<WholeReading>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct WholeReading {
+    pub path: String,
+    pub version: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -73,6 +86,59 @@ const SELECTION_PACK_BYTES: &str = "SELECT coalesce(sum(coalesce(m.dead, p.len))
     LEFT JOIN mark.Mixed AS m ON m.dest_id = r.dest_id AND m.pack_id = r.pack_id
     WHERE r.dest_id = ?1";
 
+// The sparse scratch index gives the no-torn case without a second entry scan.
+// Group by catalog path key, then seek within each candidate's history.
+// An interval needs just one seek into the relevant set of completed versions.
+const LAST_WHOLE_READINGS: &str = "
+    WITH torn_paths AS (
+        SELECT e.path_id, e.name
+        FROM mark.LiveEntries AS live INDEXED BY live_torn
+        CROSS JOIN Entries AS e USING (entry_id)
+        WHERE live.torn = 1
+        GROUP BY e.path_id, e.name
+    ), whole AS MATERIALIZED (
+        SELECT t.path_id, t.name, (
+            SELECT max((
+                SELECT x.version_id FROM mark.Expired AS x
+                WHERE x.version_id BETWEEN e.first_version
+                      AND coalesce(e.last_version, 9223372036854775807)
+                ORDER BY x.version_id DESC LIMIT 1
+            ))
+            FROM Entries AS e INDEXED BY idx_entries_path_history
+            WHERE e.path_id = t.path_id AND e.name = t.name AND e.kind = 'file' AND e.torn = 0
+        ) AS version
+        FROM torn_paths AS t
+        WHERE NOT EXISTS (
+            SELECT 1 FROM Entries AS e INDEXED BY idx_entries_path_history
+            WHERE e.path_id = t.path_id AND e.name = t.name AND e.kind = 'file' AND e.torn = 0
+              AND (SELECT k.version_id FROM mark.Kept AS k
+                   WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1)
+                  <= coalesce(e.last_version, 9223372036854775807)
+        )
+    )
+    SELECT p.path, w.name, w.version FROM whole AS w
+    CROSS JOIN Paths AS p USING (path_id)
+    WHERE w.version IS NOT NULL
+    ORDER BY w.path_id, w.name";
+
+fn last_whole_readings(conn: &Connection) -> Result<LastWholeReadings> {
+    const EXAMPLES: usize = 5;
+    let mut readings = LastWholeReadings::default();
+    let mut stmt = conn.prepare(LAST_WHOLE_READINGS)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        readings.count += 1;
+        if readings.examples.len() < EXAMPLES {
+            let path = super::joined_path(row.get(0)?, row.get(1)?);
+            readings.examples.push(WholeReading {
+                path: crate::utils::format::escaped_path(&path),
+                version: row.get(2)?,
+            });
+        }
+    }
+    Ok(readings)
+}
+
 fn selection_summary(conn: &Connection, planned: bool) -> Result<SelectionSummary> {
     let (removed, oldest) = if planned {
         conn.query_row(
@@ -93,6 +159,11 @@ fn selection_summary(conn: &Connection, planned: bool) -> Result<SelectionSummar
     let mut selection = SelectionSummary {
         removed_versions: u64::try_from(removed)?,
         oldest_kept_version: oldest,
+        last_whole_readings: if removed > 0 {
+            last_whole_readings(conn)?
+        } else {
+            LastWholeReadings::default()
+        },
         ..SelectionSummary::default()
     };
     let mut stmt = conn.prepare(SELECTION_DESTINATIONS)?;

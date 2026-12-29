@@ -6,7 +6,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/nbari/backup)](https://github.com/nbari/backup/releases)
 [![License](https://img.shields.io/crates/l/backup.svg)](LICENSE)
 
-Encrypted, deduplicated backups of your files to a disk, an S3 bucket, or both.
+Encrypted, deduplicated backups of your files to an S3 bucket, a disk, or both.
 
 - **You need 12 words to get your files back.** What is stored cannot be opened
   without them. The catalog on your machine does show file names and history.
@@ -14,8 +14,8 @@ Encrypted, deduplicated backups of your files to a disk, an S3 bucket, or both.
   versions share the chunks they have in common.
 - **Each run records a version.** Restore a file, a directory or everything,
   from any version you kept.
-- **Any one destination is enough.** Recover on another machine from a disk or
-  a bucket that holds a whole version.
+- **Any one destination is enough.** Recover on another machine from a bucket or
+  a disk that holds a whole version.
 
 It runs on Linux, macOS and FreeBSD. It is young software: keep another backup
 until you have restored from this one.
@@ -32,19 +32,42 @@ cargo install backup --locked
 
 ## Make your first backup
 
-**1. Create it.** `-d` is what to back up. `-t` is where to: **another disk** than
-the one with your files, or an S3 bucket. Check that the disk is mounted first.
+**1. Set up a bucket** at Cloudflare R2, AWS S3 or another S3-compatible service:
+one that nothing else uses, and a key for that bucket alone. At R2 the key needs
+"Object Read & Write"; for AWS there is a [policy to copy](docs/protected-bucket.md).
+For AWS, `region` is the one your bucket is in.
+Put the key into `~/.config/s3m/config.yml`, a file only you should be able to
+read (`chmod 600`). Keep the entry you need:
+
+```yaml
+hosts:
+  r2:
+    endpoint: https://ACCOUNT_ID.r2.cloudflarestorage.com
+    region: auto
+    access_key: YOUR_ACCESS_KEY
+    secret_key: YOUR_SECRET_KEY
+  aws:
+    region: eu-central-1
+    access_key: YOUR_ACCESS_KEY
+    secret_key: YOUR_SECRET_KEY
+```
+
+**2. Create the backup.** `-d` is what to back up. `-t` is where to: the name of
+the entry and the bucket, here `s3://r2/my-bucket`, or `s3://aws/my-bucket`.
 
 ```sh
-backup new mybackup -d ~/documents -t /mnt/disk/mybackup
+backup new mybackup -d ~/documents -t s3://r2/my-bucket
 ```
+
+To back up to a disk instead, mount **another disk** than the one with your files
+and use `-t /mnt/disk/mybackup`.
 
 This prints **12 words, once**. Run it where nobody else sees or records the
 screen, write the words down, and keep them away from this machine. Without
 them nobody can restore your files, not even you. Type them only when `backup`
 asks for them.
 
-**2. Run it.** Do this as often as you want a new version. Read what it says: a
+**3. Run it.** Do this as often as you want a new version. Read what it says: a
 file it could not read is missing from the version, or is there as an earlier
 run saw it.
 
@@ -52,13 +75,14 @@ run saw it.
 backup run mybackup
 ```
 
-**3. Check it.** This reads every stored copy and compares it.
+**4. Check it.** This reads every stored copy and compares it. From a bucket it
+downloads everything.
 
 ```sh
 backup verify mybackup --deep
 ```
 
-**4. Restore something**, to know that it works. It asks for the 12 words.
+**5. Restore something**, to know that it works. It asks for the 12 words.
 
 ```sh
 backup restore mybackup --into ~/restored
@@ -76,36 +100,31 @@ place to move files to. The rest of this page is for when you want more.
 | See the files of the latest version | `backup view mybackup` |
 | Know if the last backup is recent and at every destination, as recorded | `backup status mybackup --max-age 36h` |
 | Add a directory | `backup edit mybackup -d ~/photos` |
-| Add a second destination (the next run stores the current version there; [older ones need a repair](docs/backing-up.md#usage)) | `backup edit mybackup -t s3://aws/my-bucket/backups` |
+| Add a second destination (the next run stores the current version there; [older ones need a repair](docs/backing-up.md#usage)) | `backup edit mybackup -t s3://aws/my-bucket` |
 | Get one file back from version 12 | `backup restore mybackup /home/me/documents/a.txt --version 12 --into ~/restored` |
 | See which old versions would go (check the list) | `backup prune mybackup --keep-daily 7 --keep-weekly 4 --dry-run` |
-| Remove what that rule does not keep | `backup prune mybackup --keep-daily 7 --keep-weekly 4` |
+| Remove what that rule does not keep (type `yes`, or pass `--yes` in a script; the AWS policy above refuses it: use a [second key](docs/pruning.md#deletion-access) with `--s3-admin-config FILE`) | `backup prune mybackup --keep-daily 7 --keep-weekly 4` |
 
 **Leave files out:** put a `.backupignore` in a directory, written like a
 `.gitignore` ([details](docs/backing-up.md#ignore-rules)).
 
-**Use S3:** a target is `s3://HOST/BUCKET`, with `/PREFIX` or without. `HOST` is a name you choose in
-`~/.config/s3m/config.yml`, a file only you should be able to read:
-
-```yaml
-hosts:
-  aws:
-    region: eu-central-1
-    access_key: YOUR_ACCESS_KEY
-    secret_key: YOUR_SECRET_KEY
-```
-
-For another provider give its `endpoint` too ([details](docs/s3.md)).
+**With one bucket only:** you are covered when this machine breaks or is lost. You
+are not when the bucket is emptied or its account is closed. If the machine is
+stolen, revoke its key at the provider at once. Run
+`backup verify mybackup --deep` now and then: damage can be mended (`--repair --deep`)
+only while this machine still has the same data. More on [S3](docs/s3.md) and on
+[buckets nobody can empty](docs/protected-bucket.md).
 
 **Run it every night:** copy an example for
 [systemd, launchd or FreeBSD](docs/schedules.md).
 
 ## Recover on another machine
 
-If the machine is gone, you need the 12 words and one destination:
+If the machine is gone, you need the 12 words and one destination. For a bucket,
+make its entry in `~/.config/s3m/config.yml` first:
 
 ```sh
-backup recover mybackup --from /mnt/disk/mybackup
+backup recover mybackup --from s3://r2/my-bucket
 ```
 
 Read the date and version it shows before you type `yes`. When it has succeeded,
@@ -122,7 +141,7 @@ have one writer ([details](docs/recovery.md)).
 
 ```sh
 mkdir -m 700 ~/rehearsal
-backup -c ~/rehearsal recover mybackup --from /mnt/disk/mybackup
+backup -c ~/rehearsal recover mybackup --from s3://r2/my-bucket
 ```
 
 Then, as above, and only if that succeeded:

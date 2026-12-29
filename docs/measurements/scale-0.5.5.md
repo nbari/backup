@@ -52,6 +52,13 @@ before the prune.
 
 Files of 0 to 8 KiB, 1,000 per directory, all different.
 
+On 2026-12-29 we timed a directory restore of 20,000 files of 2 KiB in 200
+directories from one local destination on a 16-core Linux machine with XFS
+on a virtual disk and other work running alongside it. From entering the
+phrase to completion, three alternating runs per build took 23.34, 22.56
+and 26.52 seconds before the durability changes and 24.81, 23.58 and 23.64
+seconds with them.
+
 | Operation | 10,000, disk | 10,000, S3 | 100,000, disk | 100,000, S3 | 1,000,000, disk | 1,000,000, S3 |
 |---|---:|---:|---:|---:|---:|---:|
 | first run | 8.14 s / 67 | 8.18 s / 73 | 79.3 s / 106 | 79.8 s / 100 | 802 s / 169 | 805 s / 135 |

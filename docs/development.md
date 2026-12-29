@@ -68,7 +68,8 @@ loopback endpoint (`127.0.0.1`, `localhost` or `[::1]`) unless you set
 ### AWS S3 release checklist
 
 Some things about a protected bucket cannot be checked against RustFS.
-Check them by hand at AWS S3 for each release that changes the S3 code:
+Check them by hand at AWS S3 for each release that changes the S3 code and
+as part of releasing the next catalog format.
 
 1. Make a bucket with Object Lock, a COMPLIANCE default retention of one
    day, and the routine policy of [A protected S3 bucket](protected-bucket.md).
@@ -81,8 +82,8 @@ Check them by hand at AWS S3 for each release that changes the S3 code:
    one new name under .tmp/ was refused`.
 4. An unconditional `aws s3api put-object` with the routine key is refused
    (403).
-5. The lifecycle rules expire the probes, noncurrent versions and expired
-   delete markers (allow a few days).
+5. Watch the lifecycle rules over several days and confirm that they expire
+   the probes, noncurrent versions and expired delete markers.
 6. The policy's `BUCKET/PREFIX/*` scoping holds: the routine key is
    refused outside its prefix.
 7. Qualify the explicit policy separately: exercise COMPLIANCE and a
@@ -97,8 +98,11 @@ Check them by hand at AWS S3 for each release that changes the S3 code:
 8. In a disposable versioned AWS bucket, repeat
    [versioned prune](pruning.md#pruning-a-versioned-s3-bucket) under the actual IAM
    policies, first with one authorized key, then with a separate prune
-   key. With a default, test the 60-second canary exception on PUT and
-   multipart initiation and verify that it cannot weaken archive locks.
+   key. Read back retention by version ID for objects with
+   `--s3-retention` and for objects that inherit the bucket default.
+   With a default, test the 60-second canary exception on PUT and
+   multipart initiation, including its scoped IAM grants, and verify
+   that it cannot weaken archive locks.
    Without a default, record the exact status and error body for an unset
    retention and an unset legal hold by version ID. Check that MFA Delete
    enabled refuses prune before a canary or catalog change.
@@ -110,10 +114,10 @@ Check them by hand at AWS S3 for each release that changes the S3 code:
    legal hold on another. Repeat `--keep-last 1` every time. Check the
    named hold and exit 1. Release it before expiry and check the dated
    wait and retry time. After expiry the settling pass must apply the
-   policy and exit 0 without `Retention pending`. Compare all version IDs
-   and delete markers before and after, verify deeply, recover and restore
-   from S3 alone. Check lifecycle separately over days, not by the clock
-   on a single retained version.
+   policy and exit 0 without `Retention pending`. Repeat with a hold that
+   outlasts its date and check the settling pass after release. Compare all
+   version IDs and delete markers before and after the scheduled runs,
+   verify deeply, then recover and restore from S3 alone.
 
 ### Diagnostics
 

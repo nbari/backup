@@ -436,6 +436,7 @@ backup run mybackup --wait
 | `0` | The command succeeded. |
 | `1` | The command failed. |
 | `2` | The command line was not understood. |
+| `3` | An otherwise successful `run --strict` found unreadable paths or files still torn after retries. |
 | `75` | Another command is at work on this backup; nothing was changed. |
 
 75 is `EX_TEMPFAIL` ("try again later"), so a `cron` job can tell a run that

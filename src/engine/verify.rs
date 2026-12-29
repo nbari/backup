@@ -127,10 +127,12 @@ pub struct VerifyReport {
     pub(crate) unreadable_sources: Option<Sample<PathBuf>>,
     pub(crate) stop_reason: &'static str,
     pub(crate) check_reasons: Vec<&'static str>,
+    pub(crate) latest_version: Option<i64>,
 }
 
 pub(crate) struct DestinationCheck {
     pub id: i64,
+    ident: Option<[u8; 16]>,
     pub label: String,
     pub kind: DestinationKind,
     pub unavailable: bool,
@@ -141,7 +143,10 @@ pub(crate) struct DestinationCheck {
     pub repaired: Option<usize>,
     pub owed_chunks: Option<usize>,
     pub catalog: CatalogCheck,
+    pub latest_sealed_version: Option<i64>,
 }
+
+pub(crate) const DISK_ABSENT: &str = "Disk destination is absent";
 
 #[derive(Default)]
 pub(crate) struct ObjectIssues {
@@ -334,6 +339,7 @@ impl VerifyReport {
             unreadable_sources: None,
             stop_reason: "Verification could not finish checking the backup",
             check_reasons: Vec::new(),
+            latest_version: None,
         }
     }
 
@@ -344,6 +350,7 @@ impl VerifyReport {
                 .iter()
                 .map(|dest| DestinationCheck {
                     id: dest.id,
+                    ident: dest.ident,
                     label: dest.label(),
                     kind: dest.kind,
                     unavailable: false,
@@ -354,6 +361,7 @@ impl VerifyReport {
                     pack_issues: ObjectIssues::default(),
                     owed_chunks: None,
                     catalog: CatalogCheck::default(),
+                    latest_sealed_version: None,
                 })
                 .collect();
         }
@@ -461,9 +469,9 @@ pub(crate) async fn verify_reporting(
     // Absolute, as the lock is: a repair works on the backup the lock was taken
     // for, wherever the working directory goes meanwhile.
     let config_dir = std::path::absolute(config_dir)?;
-    let catalog = open_catalog(&config_dir, name, repair)
+    let (catalog, lock) = open_catalog(&config_dir, name, repair)
         .map_err(|err| crate::db::space::configuration(err, &config_dir))?;
-    check_catalog(&catalog.0).await?;
+    check_catalog(&catalog).await?;
     let mut plain = VerifyReport::of(0);
     let details = reporting.report.is_some();
     let report = reporting.report.unwrap_or(&mut plain);
@@ -472,22 +480,41 @@ pub(crate) async fn verify_reporting(
         progress: reporting.progress.filter(|_| depth != Depth::Size),
         details,
     };
-    verify_catalog(
+    let result = verify_catalog(
         (&config_dir, name),
-        catalog,
+        (&catalog, lock.clone()),
         keys,
         pack_checks,
         temp_dir,
         reporting.outage_warning,
         report,
     )
-    .await?;
+    .await;
+    if details && report.started {
+        match catalog.latest_seals(report.sites.iter().map(|site| (site.id, site.ident))) {
+            Ok((latest, seals)) => {
+                // A read-only check may have seen an older latest version.
+                // Keep the seal records but only assess the version we checked.
+                report.latest_version =
+                    latest.filter(|_| lock.is_some() || report.latest_version == latest);
+                for (site, seal) in report.sites.iter_mut().zip(seals) {
+                    site.latest_sealed_version = seal;
+                }
+            }
+            Err(err) if result.is_ok() => {
+                report.stop_reason = "Recorded version seals could not be read";
+                return Err(err);
+            }
+            Err(_) => {}
+        }
+    }
+    result?;
     Ok(std::mem::replace(report, VerifyReport::of(0)))
 }
 
 async fn verify_catalog(
     (config_dir, name): (&Path, &str),
-    (catalog, lock): (SqliteCatalog, Option<Arc<CatalogLock>>),
+    (catalog, lock): (&SqliteCatalog, Option<Arc<CatalogLock>>),
     keys: Option<Keys>,
     pack_checks: packs::Checks<'_>,
     temp_dir: Option<&Path>,
@@ -504,7 +531,7 @@ async fn verify_catalog(
     let local = ((config_dir, name), &scratch);
     report.begin(&configured, pack_checks.details);
     let (stores, refused) = stores_for(
-        &catalog,
+        catalog,
         &configured,
         lock.as_ref(),
         keys.as_ref(),
@@ -550,7 +577,7 @@ async fn verify_catalog(
             scratch: &scratch,
         });
     report.destinations = stores.len() + refused.len();
-    heads::check(repair, &catalog, &stores, (config_dir, name), report).await?;
+    heads::check(repair, catalog, &stores, (config_dir, name), report).await?;
     let outlets = outlets(&stores, &publications.blocked);
     let (reconciled, resumed) = match &publisher {
         Some(publisher) => ready_stores(publisher, &stores, &outlets, report).await?,
@@ -566,7 +593,7 @@ async fn verify_catalog(
         .as_ref()
         .zip(recorder.as_ref())
         .map(|(keys, recorder)| Repair {
-            catalog: &catalog,
+            catalog,
             recorder,
             naming_key: &keys.naming_key,
             scratch: &scratch,
@@ -585,7 +612,7 @@ async fn verify_catalog(
         .await?;
     } else {
         check_destinations(
-            &catalog,
+            catalog,
             &configured,
             &stores,
             &identified,
@@ -603,7 +630,7 @@ async fn verify_catalog(
         pack_checks
             .publish(publisher, &outlets, resumed, publications.lost, report)
             .await?;
-        report.heads = heads::admitted(&catalog, &configured, &stores)?;
+        report.heads = heads::admitted(catalog, &configured, &stores)?;
     }
 
     Ok(())
@@ -619,6 +646,7 @@ async fn check_destinations(
     local: ((&Path, &str), &Scratch),
 ) -> Result<()> {
     let began = Began::of(catalog, configured)?;
+    report.latest_version = began.latest;
     packs::check(catalog, checks, stores, report).await?;
     // Compare publication credit and the catalog's latest version after the pack checks.
     published_last(
@@ -1670,7 +1698,7 @@ fn usable_stores(
                     identified: None,
                     unavailable: true,
                     reason: if crate::storage::not_mounted(&err) {
-                        "Disk destination is absent"
+                        DISK_ABSENT
                     } else {
                         "Destination could not be opened"
                     },

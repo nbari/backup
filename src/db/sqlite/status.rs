@@ -270,6 +270,30 @@ impl SqliteCatalog {
         latest_sealed_in(&conn, dest_id)
     }
 
+    pub(crate) fn latest_seals(
+        &self,
+        destinations: impl Iterator<Item = (i64, Option<[u8; 16]>)>,
+    ) -> Result<(Option<i64>, Vec<Option<i64>>)> {
+        let conn = self.pool.get()?;
+        let tx = conn.unchecked_transaction()?;
+        let latest = tx.query_row(LATEST, [], |row| row.get(0)).optional()?;
+        let mut matches = tx.prepare(
+            "SELECT EXISTS (
+                SELECT 1 FROM Destinations WHERE dest_id = ?1 AND ident = ?2 AND kind != 'detached'
+            )",
+        )?;
+        let seals = destinations
+            .map(|(id, ident)| {
+                if matches.query_row(params![id, ident], |row| row.get(0))? {
+                    Ok(latest_sealed_in(&tx, id)?.map(|seal| seal.version))
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok((latest, seals))
+    }
+
     /// The generation this catalog was recovered from, when the destination
     /// `dest_id` has had no publication of it since: no credit and no
     /// retained head, in a catalog that was recovered. It is the rule `status`

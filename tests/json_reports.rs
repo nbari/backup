@@ -623,6 +623,79 @@ fn first_fill_of_an_added_disk_is_not_growth() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn new_explains_space_growth_and_run_and_status_warn_on_stderr() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let disk = fx.disks.first().context("disk")?;
+    let output = fx
+        .command()
+        .args(["new", "space", "-f"])
+        .arg(&fx.source)
+        .arg("--to")
+        .arg(disk)
+        .output()?;
+    status(&output, 0)?;
+    assert!(
+        String::from_utf8(output.stdout)?
+            .lines()
+            .any(|line| line == "Every version is kept and storage grows with each run.")
+    );
+    status(&fx.run(&["run", "space"])?, 0)?;
+
+    // Record a disk shortage without filling the test filesystem.
+    let db = rusqlite::Connection::open(fx.config.join("space.db"))?;
+    let marker: String = db.query_row("SELECT lower(hex(ident)) FROM Destinations", [], |row| {
+        row.get(0)
+    })?;
+    fs::write(
+        fx.config.join(".space.shortage"),
+        serde_json::to_vec(&json!({
+            marker: {"quota": false, "object_bytes": u64::MAX, "missing_bytes": null},
+        }))?,
+    )?;
+    let warning = format!("Warning: {} is running low on space", escaped_path(disk));
+    for command in ["run", "status"] {
+        for quiet in [false, true] {
+            let mut cli = fx.command();
+            if quiet {
+                cli.arg("-q");
+            }
+            let output = cli.args([command, "space"]).output()?;
+            status(&output, 0)?;
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                stderr.contains(&warning) && stderr.contains("object did not fit"),
+                "{stderr}"
+            );
+            assert!(!String::from_utf8(output.stdout)?.contains(&warning));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn run_names_its_destination_directory_exclusion() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let source = fx.source.parent().context("source directory")?;
+    status(
+        &fx.command()
+            .args(["new", "nested", "--dir"])
+            .arg(source)
+            .arg("--to")
+            .arg(source.join("disk"))
+            .output()?,
+        0,
+    )?;
+    let output = fx.run(&["run", "nested"])?;
+    status(&output, 0)?;
+    assert!(
+        String::from_utf8(output.stdout)?
+            .lines()
+            .any(|line| line == "Backup destination directories excluded: 1.")
+    );
+    Ok(())
+}
+
 fn without_terminal(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: setsid is async-signal-safe and leaves the child without a
@@ -691,6 +764,87 @@ fn prune_with_no_work_needs_no_terminal() -> Result<()> {
         0
     );
     assert!(!String::from_utf8(output.stderr)?.contains("confirmation"));
+    Ok(())
+}
+
+#[test]
+fn prune_warns_once_per_path_when_every_whole_reading_would_go() -> Result<()> {
+    let fx = Backup::new("a\n".into(), 1)?;
+    let source = fx.source.parent().context("source directory")?;
+    status(
+        &fx.command()
+            .args(["edit", "t", "--rm-file"])
+            .arg(&fx.source)
+            .arg("--dir")
+            .arg(source)
+            .output()?,
+        0,
+    )?;
+    let names = ["a\n", "b", "c", "d", "e", "f", "kept-whole"];
+    for name in names.into_iter().chain(["removed"]) {
+        fs::write(source.join(name), b"whole bytes")?;
+    }
+    status(&fx.run(&["run", "t"])?, 0)?;
+    fs::remove_file(source.join("removed"))?;
+    for bytes in [b"second".as_slice(), b"third reading"] {
+        for name in names.into_iter().chain(["never-whole"]) {
+            fs::write(source.join(name), bytes)?;
+        }
+        status(&fx.run(&["run", "t"])?, 0)?;
+    }
+    let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
+    db.execute(
+        "UPDATE Entries SET torn = 1 WHERE kind = 'file' AND
+           (first_version = 2 OR (first_version = 3 AND name != ?1))",
+        [b"kept-whole".as_slice()],
+    )?;
+    drop(db);
+
+    let path = escaped_path(&fx.source);
+    let warning = "last whole reading of 6 file(s)";
+    let args = ["prune", "t", "--keep-last", "2"];
+    let preview = fx.command().args(args).arg("--dry-run").output()?;
+    status(&preview, 0)?;
+    let preview = String::from_utf8(preview.stdout)?;
+    assert!(preview.contains(warning), "{preview}");
+    assert!(preview.contains(&format!("{path}: keep version 1 with --keep-version 1")));
+    assert!(!preview.contains("kept-whole: keep"));
+    assert!(!preview.contains("never-whole: keep"));
+    let quiet = fx.command().args(args).args(["-q", "--dry-run"]).output()?;
+    status(&quiet, 0)?;
+    assert_eq!(quiet.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8(quiet.stderr)?.contains(warning));
+    let pinned = fx
+        .command()
+        .args([
+            "prune",
+            "t",
+            "--keep-last",
+            "1",
+            "--keep-version",
+            "1",
+            "--dry-run",
+        ])
+        .output()?;
+    status(&pinned, 0)?;
+    let pinned = String::from_utf8(pinned.stdout)?;
+    assert!(pinned.contains("Would remove version 2"));
+    assert!(!pinned.contains("last whole reading"));
+
+    let output = fx.command().args(args).args(["--yes", "--json"]).output()?;
+    status(&output, 0)?;
+    assert!(String::from_utf8(output.stderr)?.contains(warning));
+    let report = serde_json::from_slice(&output.stdout)?;
+    let expected: Vec<_> = names
+        .iter()
+        .take(5)
+        .map(|name| json!({"path": escaped_path(&source.join(name)), "version": 1}))
+        .collect();
+    assert_eq!(
+        field(&report, "/selection/last_whole_readings")?,
+        &json!({"count": 6, "examples": expected})
+    );
+    assert_eq!(field(&report, "/summary/versions")?, 1);
     Ok(())
 }
 
@@ -1113,6 +1267,7 @@ fn verify_json_golden() -> Result<()> {
             "troubles": 0, "unrecoverable_contents": null, "unreadable_sources": null,
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "refused": false,
+                "state": "stored", "latest_sealed_version": 1,
                 "reason": null, "owed_chunks": 0, "catalog_code": code.to_string(),
                 "packs": {"checked": 1, "size_only": {"copies": 1, "bytes": bytes},
                     "read": {"copies": 0, "bytes": 0}, "issues": no_issues(), "repaired": null},
@@ -1140,6 +1295,9 @@ fn verify_deep_part_damage_and_repair_have_matching_exit_statuses() -> Result<()
     status(&fx.run(&["verify", "t", "--deep"])?, 1)?;
     let report = object(&fx.run(&["verify", "t", "--deep", "--json"])?, 1)?;
     assert_eq!(field(&report, "/ok")?, false);
+    assert_eq!(field(&report, "/destinations/0/state")?, "failed");
+    assert_eq!(field(&report, "/destinations/0/latest_sealed_version")?, 1);
+    assert_eq!(field(&report, "/destinations/1/state")?, "stored");
     assert_eq!(
         field(&report, "/destinations/0/packs/issues/damaged")?,
         &sample(&[json!({"path": escaped_path(&pack)})])
@@ -1163,6 +1321,10 @@ fn verify_deep_part_damage_and_repair_have_matching_exit_statuses() -> Result<()
         assert_eq!(field(&report, "/part")?, &json!({"part": part, "of": 2}));
         assert_eq!(field(&report, "/partial")?, true);
         assert_eq!(field(&report, "/destinations/0/packs/read/copies")?, code);
+        assert_eq!(
+            field(&report, "/destinations/0/state")?,
+            if code == 0 { "stored" } else { "failed" }
+        );
     }
     fs::write(&pack, &intact)?;
     fs::remove_file(&other)?;
@@ -1171,6 +1333,8 @@ fn verify_deep_part_damage_and_repair_have_matching_exit_statuses() -> Result<()
     fs::remove_file(&pack)?;
     let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 0)?;
     assert_eq!(field(&report, "/repair")?, true);
+    assert_eq!(field(&report, "/destinations/0/state")?, "stored");
+    assert_eq!(field(&report, "/destinations/0/latest_sealed_version")?, 1);
     assert_eq!(field(&report, "/destinations/0/packs/repaired")?, 1);
     assert_eq!(
         field(&report, "/destinations/0/packs/issues/missing/count")?,
@@ -1381,6 +1545,11 @@ fn detached_destination_has_no_observations() -> Result<()> {
     assert_unexamined(&verify, 0, "Destination is detached")?;
     assert_eq!(field(&verify, "/destinations/0/refused")?, false);
     assert_eq!(field(&verify, "/destinations/0/kind")?, "detached");
+    assert_eq!(field(&verify, "/destinations/0/state")?, "detached");
+    assert_eq!(
+        field(&verify, "/destinations/0/latest_sealed_version")?,
+        &Value::Null
+    );
     Ok(())
 }
 
@@ -1394,15 +1563,27 @@ fn verify_explains_publication_gaps_at_a_behind_destination() -> Result<()> {
     let away = fx.tmp.path().join("away");
     fs::rename(disk, &away)?;
     status(&fx.run(&["run", "t", "--allow-absent"])?, 0)?;
+    let away_report = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
+    assert_eq!(field(&away_report, "/destinations/0/state")?, "absent");
+    assert_eq!(
+        field(&away_report, "/destinations/0/latest_sealed_version")?,
+        1
+    );
     fs::rename(away, disk)?;
 
     let report = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
     assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "unsealed");
+    assert_eq!(field(&report, "/destinations/0/state")?, "behind");
+    assert_eq!(field(&report, "/destinations/0/latest_sealed_version")?, 1);
+    assert_eq!(field(&report, "/destinations/1/state")?, "stored");
+    assert_eq!(field(&report, "/destinations/1/latest_sealed_version")?, 2);
     let key = fx.config.join("t.wkey");
     let held_key = fx.config.join("saved.wkey");
     fs::rename(&key, &held_key)?;
     let report = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
     assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "unreached");
+    assert_eq!(field(&report, "/destinations/0/state")?, &Value::Null);
+    assert_eq!(field(&report, "/destinations/0/latest_sealed_version")?, 1);
     fs::rename(held_key, key)?;
 
     let marker = only_entry(disk)?.join("destination");

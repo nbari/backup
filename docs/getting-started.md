@@ -73,16 +73,19 @@ mkdir -p "$HOME/.local/bin" &&
 install -m 755 ./backup "$HOME/.local/bin/backup"
 ```
 
-Use your real source and a writable destination on **another disk** (or an
-S3 bucket); a failed disk can take both the source and a copy on that disk.
-Check that your backup disk is mounted first: `backup new` creates missing
-directories, so otherwise it could write to the disk underneath the mount point.
+Use your real source and an S3 bucket that nothing else uses. Set up its
+[host](s3.md#cloudflare-r2-and-aws-s3) first:
 
 ```sh
-backup new mybackup -d /path/to/your/files -t /mnt/backup-disk/mybackup &&
+backup new mybackup -d /path/to/your/files -t s3://r2/my-bucket &&
 backup run mybackup &&
 backup verify mybackup --deep
 ```
+
+For a disk, use `-t /mnt/backup-disk/mybackup` instead: **another disk** than the
+one with your files, since a failed disk can take both the source and a copy on
+it. Check that it is mounted first: `backup new` creates missing directories, so
+otherwise it could write to the disk underneath the mount point.
 
 These are different recovery words. Save them offline and test them the same
 way by recovering into a separate empty configuration directory, then

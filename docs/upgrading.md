@@ -8,6 +8,21 @@ Catalog format 48 (0.5.1) and later formats are carried forward by migration
 steps. Published heads of format 3, catalog pieces and manifests with
 envelope framing 2, and the destination marker of 0.5.1 stay readable.
 
+## From 0.5.5 to 0.5.6
+
+The catalog format stays at 49.
+
+- Live `prune` asks for a typed `yes` when there is work to do. Scripts
+  pass `--yes`.
+- Prune reads every pack needed for the kept versions in full unless you
+  pass `--sizes-only`. At S3 each full read downloads the pack again.
+- A run without any attached destination requires `--metadata-only`.
+- Once a source lies inside another source named in the same backup,
+  use 0.5.6 or later to run it. In 0.5.5 the run stops with
+  `UNIQUE constraint failed`. It loses no data.
+
+## From 0.5.1–0.5.4 to 0.5.5
+
 Release 0.5.5 writes format 49, which records extended attributes and access
 control lists. If you use a release from 0.5.1 up to 0.5.4:
 

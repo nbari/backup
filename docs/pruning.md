@@ -31,7 +31,9 @@ needs a matching `--allow-large N`.
 Live JSON includes `selection` once it has a preview, with
 `removed_versions`, `oldest_kept_version`, `estimated_pack_bytes_freed_sum`
 and `destinations`. Each destination gives `estimated_pack_bytes_freed`
-and `pending_cleanup_bytes` in bytes.
+and `pending_cleanup_bytes` in bytes. `selection.last_whole_readings` gives
+a path `count` and up to five `examples`, each with an escaped `path` and
+the newest whole-reading `version` the selection would remove.
 
 Live prune locks the backup, reviews the retention selection, and checks
 every destination's marker and latest head. It proves kept pack content
@@ -123,6 +125,14 @@ selection with `--dry-run`. To approve that exact selection by count, pass
 Use `--allow-large 0` only to approve a warning when no version would go.
 Dry run shows the same warning and exits `0`. Scheduled jobs should surface a
 stopped prune for review.
+
+If a file is marked torn in a kept version and all its whole readings would
+expire, the preview and live confirmation plan warn about that loss. The
+warning counts paths once and shows up to five examples. Use
+`--keep-version N` with the version shown to keep that reading. The
+confirmation prompt shows it even with `-q`. With `--yes`, or a dry run with
+`-q`, it goes to stderr. This warning is advisory, so `--yes`
+continues with the selected policy.
 
 `--dry-run` reads one catalog snapshot. It lists the IDs and completion times
 of versions that would expire, pack keys and byte counts by destination,
@@ -552,9 +562,9 @@ later build; a version-by-version comparison in the scheduled runs;
 `recover` followed by a restore; MFA Delete enabled (prune refuses it
 before any canary or change at a destination; covered by tests); and
 lifecycle rules over days, which no provider was watched long enough for.
-These cases stay unchecked because they were not run at AWS; check them in a
-bucket of your own before you rely on them. Items 5, 7, 8 and 9 of the
-[AWS checklist](development.md#aws-s3-release-checklist) are the related release checks.
+We set up no AWS bucket for these cases in this version. Items 5, 7, 8 and 9
+of the [AWS S3 release checklist](development.md#aws-s3-release-checklist)
+cover them for the next catalog format's release.
 
 ## Prune canary journal
 
