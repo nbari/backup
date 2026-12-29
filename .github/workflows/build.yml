@@ -62,9 +62,13 @@ jobs:
   # tests, then the release binary of each macOS target with the action the
   # release uses (the x86_64 one is cross-built on the arm64 runner, as there).
   # It starts with the other jobs, so its wait for a runner overlaps theirs.
+  # The repository variable MACOS_RUNNER, the label of a self-hosted runner, moves
+  # the job there for pushes. Without it, and for every other event, it runs on
+  # GitHub's runner. A pull request can edit this line, so the runner itself has
+  # to refuse any event but push. Releases never use the variable (release.yml).
   macos:
     name: macOS (test and build)
-    runs-on: macos-latest
+    runs-on: ${{ github.event_name == 'push' && vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - name: Checkout
