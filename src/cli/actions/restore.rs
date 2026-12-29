@@ -246,7 +246,9 @@ fn ask_for_mnemonic(
         "Enter the recovery mnemonic for \"{name}\" to restore: "
     ))
     .map_err(|err| {
-        anyhow!("Cannot ask for the recovery mnemonic, which needs a terminal: {err}")
+        super::unanswered(&err, || {
+            anyhow!("Cannot ask for the recovery mnemonic, which needs a terminal: {err}")
+        })
     })?;
     let phrase = Zeroizing::new(phrase);
     parse_phrase(&phrase)
@@ -489,6 +491,24 @@ mod tests {
                 }),
             "{shown}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_question_is_not_a_missing_terminal() -> Result<()> {
+        use std::io::ErrorKind;
+
+        for (kind, wanted) in [
+            (ErrorKind::Interrupted, "Interrupted"),
+            (ErrorKind::NotFound, "needs a terminal"),
+        ] {
+            let Err(err) = ask_for_mnemonic("t", |_| Err(kind.into())) else {
+                anyhow::bail!("an unanswered question was accepted");
+            };
+            let shown = err.to_string();
+            assert!(shown.contains(wanted), "{shown}");
+            assert_eq!(shown.contains("terminal"), kind != ErrorKind::Interrupted);
+        }
         Ok(())
     }
 

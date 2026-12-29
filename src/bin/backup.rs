@@ -26,19 +26,20 @@ async fn run() -> Result<()> {
             | Action::Restore { into: None, .. }
     ) {
         let streaming = matches!(action, Action::Restore { into: None, .. });
-        // Poll the command first: the phrase prompt itself has no scratch yet
-        // and keeps the terminal's usual interrupt behavior.
+        // Install the listener before the command can issue a confirmation
+        // prompt or hand verified bytes to the stdout writer thread.
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         return tokio::select! {
             biased;
-            result = execute(action, globals) => result,
-            interrupt = tokio::signal::ctrl_c() => {
-                interrupt?;
+            _ = interrupt.recv() => {
                 if streaming {
                     Err(anyhow::anyhow!("Interrupted. Standard output is incomplete."))
                 } else {
                     Err(anyhow::anyhow!("Interrupted"))
                 }
             }
+            result = execute(action, globals) => result,
         };
     }
     execute(action, globals).await

@@ -279,6 +279,15 @@ fn quiet_commands_do_not_install_an_outage_warning() {
     assert!(outage_warning(false).is_some());
 }
 
+/// Why a secret was not typed: Ctrl-C at the prompt is not a missing terminal.
+fn unanswered(err: &std::io::Error, no_terminal: impl FnOnce() -> anyhow::Error) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        anyhow::anyhow!("Interrupted")
+    } else {
+        no_terminal()
+    }
+}
+
 /// Tell what the selected version records, even when progress is quiet.
 pub(super) fn warn_torn_selection(
     version: i64,

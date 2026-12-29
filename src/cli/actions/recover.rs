@@ -166,9 +166,11 @@ fn ask(name: &str, recipient: bool) -> impl FnOnce() -> Result<Zeroizing<String>
         rpassword::prompt_password(what)
             .map(Zeroizing::new)
             .map_err(|err| {
-                anyhow!(
-                    "The recovery phrase could not be asked for ({err}): recover from a terminal"
-                )
+                super::unanswered(&err, || {
+                    anyhow!(
+                        "The recovery phrase could not be asked for ({err}): recover from a terminal"
+                    )
+                })
             })
     }
 }
