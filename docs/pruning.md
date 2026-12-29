@@ -523,6 +523,24 @@ no default retention):
   404 `NoSuchObjectLockConfiguration`, the answer prune takes as unset. A
   key-only delete wrote a delete marker.
 
+**What we checked at another S3-compatible provider** (0.5.5, in disposable
+buckets with versioning and Object Lock on):
+
+- With a bucket default of GOVERNANCE for one day, and in a second bucket
+  without a default and with `--s3-retention governance` for one day, packs,
+  heads, catalog objects and the destination marker were locked. Deleting a
+  locked version by its ID was refused (403). After the dates every version
+  in both buckets was deleted without a bypass.
+- In a list of the version IDs taken before and after a further `run`, every
+  version ID of the first list was still there.
+- `verify --deep` passed. Prune refused both buckets and deleted no archival
+  object: this provider completes a multipart upload at a name that is taken,
+  despite `If-None-Match: *`, and the first probe found that. The 60-second
+  canary did not start, so neither it nor a prune that waits for dates the
+  tool asked for is shown there.
+
+None of this shows what AWS does.
+
 Not checked at AWS: retention the tool requests on upload
 (`--s3-retention`) or that objects take from a bucket default, as
 opposed to dates an administrator adds; the 60-second canary under a
@@ -533,7 +551,9 @@ held object with its own date, released before or after that date
 later build; a version-by-version comparison in the scheduled runs;
 `recover` followed by a restore; MFA Delete enabled (prune refuses it
 before any canary or change at a destination; covered by tests); and
-lifecycle rules over days. Items 5, 7, 8 and 9 of the
+lifecycle rules over days, which no provider was watched long enough for.
+These cases stay unchecked because they were not run at AWS; check them in a
+bucket of your own before you rely on them. Items 5, 7, 8 and 9 of the
 [AWS checklist](development.md#aws-s3-release-checklist) are the related release checks.
 
 ## Prune canary journal
