@@ -8,7 +8,7 @@ use crate::{
     },
     engine::recover::{
         AfterAnswer, Contradicted, InstallFailed, ReadBackup, ReadFrom, Recovered, Recovery,
-        Selection, Trusted, Witness, Witnessed,
+        Trusted, Witness, Witnessed,
     },
     storage::DestinationKind,
     utils::format::escaped_path,
@@ -30,8 +30,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     let Action::Recover {
         name,
         from,
-        generation,
-        at_least,
+        selection,
         reference,
     } = action
     else {
@@ -42,10 +41,6 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     let recovery =
         recovery.with_progress(progress.as_ref().map(|display| display.counts().clone()));
     let (asked, shown, quiet) = (name.clone(), name.clone(), globals.quiet);
-    let selection = Selection {
-        generation,
-        at_least,
-    };
     let confirm = |trusted: &Trusted| without_line(|| confirm_shown(&shown, quiet)(trusted));
     let recovered = match &reference {
         Some(reference) => {
@@ -509,7 +504,12 @@ fn told(
         out,
         "Nothing here proves this is the newest catalog: a destination can show an older one."
     )?;
-    if trusted.ask {
+    if let Some(code) = trusted.exactly {
+        writeln!(
+            out,
+            "It matches the catalog code {code} given with --exactly and is {past} without asking."
+        )?;
+    } else if trusted.ask {
         writeln!(
             out,
             "If you noted a generation while the backup was healthy, {command} with --at-least \
@@ -759,6 +759,7 @@ mod tests {
     /// What a recovery that has just been staged trusts, with `witnesses`.
     fn trusted(ask: bool, witnesses: Vec<Witness>) -> Trusted {
         Trusted {
+            exactly: None,
             at: "/mnt/a".to_string(),
             generation: 4,
             version: 3,
@@ -974,6 +975,7 @@ mod tests {
                     seen: Witnessed::Replaced(2),
                 }],
                 generation: 2,
+                install: true,
             })
         };
         let Err(mut refused) = crate::engine::recover::uncontradicted(
@@ -1089,7 +1091,7 @@ mod tests {
         Recovery::begin(&fresh, "t")?
             .recover(
                 &dest.to_string_lossy(),
-                Selection::default(),
+                crate::engine::recover::Selection::default(),
                 move || Ok(Zeroizing::new(phrase)),
                 |trusted| {
                     told(&mut printed, "t", trusted, Purpose::Install)?;

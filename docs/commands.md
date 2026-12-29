@@ -164,6 +164,7 @@ listing (`7` or `'#7'`, in quotes).
 | `--from DESTINATION` | local catalog | Fetch and check a published catalog as in `recover`, then use it from private scratch. |
 | `--generation N` | the latest at the destination | Select a particular publication. Requires `--from`. |
 | `--at-least GENERATION` | none | Refuse older catalogs. A catalog that reaches this generation needs no typed confirmation. Requires `--from`. |
+| `--exactly CODE` | none | Use only the catalog named by a code from `run` or `verify`, with no typed confirmation. Requires `--from`. Conflicts with `--generation` and `--at-least`. |
 | `--reference REFERENCE` | founding phrase | Use an added recipient's reference and phrase. Requires `--from`. |
 | `--temp-dir DIR` | system temp | Where the published catalog is staged. Requires `--from`. |
 
@@ -230,6 +231,7 @@ pipes on macOS), which are reported as left out.
 | `--from DESTINATION` | local catalog | Fetch and check a published catalog as in `recover`, then use it from private scratch. |
 | `--generation N` | the latest at the destination | Select a particular publication. Requires `--from`. |
 | `--at-least GENERATION` | none | Refuse older catalogs. A catalog that reaches this generation needs no typed confirmation. Requires `--from`. |
+| `--exactly CODE` | none | Use only the catalog named by a code from `run` or `verify`, with no typed confirmation. Requires `--from`. Conflicts with `--generation` and `--at-least`. |
 | `--reference REFERENCE` | founding phrase | Use an added recipient's reference and phrase. Requires `--from`. |
 | `--version VERSION` | the latest | The version to restore from. |
 | `--overwrite` | off | Replaces files, links and pipes that exist, and gives directories that exist their recorded attributes. A directory is never replaced by a file. Without it nothing is replaced, but a directory that exists and is part of the restore can get its recorded attributes, or narrower permissions. |
@@ -270,6 +272,7 @@ catalog. From a rehearsal, only recover and restore.
 | `--reference REFERENCE` | | Recovers as an added recipient, with your own words and the `backup-ref-…` line the owner gave you. |
 | `--generation N` | the latest there | Recovers from exactly this publication, even if another destination shows a newer or a conflicting catalog. Without it, the recovery stops when it finds such a catalog, but it cannot know of every one: compare the version and date it shows. Not below `--at-least`. |
 | `--at-least GENERATION` | | Refuses a catalog older than this generation, and installs one that reaches it without asking for `yes`. It still asks for the words. `run` and `verify` print the generation. |
+| `--exactly CODE` | none | Install only the catalog named by a code from `run` or `verify`. Asks for the words and skips typed confirmation. Conflicts with `--generation` and `--at-least`. |
 
 More: [Recovering a backup](recovery.md).
 

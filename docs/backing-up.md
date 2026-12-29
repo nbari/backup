@@ -229,7 +229,12 @@ the pack maps and keys needed to restore it. The version is then sealed there. `
 Stored 1 pack(s).
   /mnt/disk-a: 1 pack(s) stored, version 1 can be recovered from here alone, catalog generation 1
   /mnt/disk-b: 1 pack(s) stored, version 1 can be recovered from here alone, catalog generation 1
+Catalog code backup-catalog-1-ed6ec6e49afdde5a7dc031b8201a114abf8fdf3b (/mnt/disk-a, /mnt/disk-b)
 ```
+
+Note the code from a healthy run for [exact recovery](recovery.md).
+Destinations with the same confirmed catalog share one line. If they
+hold different confirmed catalogs, each line names the destinations it covers.
 
 Every run publishes the catalog at each destination it could use, once the
 version is recorded. It uploads the SQLite pages that changed since that
@@ -701,6 +706,7 @@ is zero when `--exclude-caches` is off.
 | `holds_latest` | boolean or null | The run's committed version is recorded as held in full there. Null when holding and sealing could not be assessed. |
 | `sealed_latest` | boolean or null | The run's committed version is recorded as recoverable from that destination alone, as in `status --json`. Null when holding and sealing could not be assessed. |
 | `floor_generation` | integer or null | Newest head generation on record there, as in `status --json`. Null when there is no floor. This local record can still be reported for an absent disk. |
+| `catalog_code` | string or null | Code for `recover --exactly`. Null when no current head there was authenticated and confirmed by the catalog. |
 | `latest_sealed_version` | integer or null | Newest version recorded as sealed there, as in `status --json`. Null when there is no known seal. |
 | `reason` | string or null | Brief explanation for `failed`, `absent`, `behind` or `detached`. Null otherwise. Detailed errors appear on stderr. |
 

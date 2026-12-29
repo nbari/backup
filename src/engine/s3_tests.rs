@@ -21,13 +21,186 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 /// A prefix no other test writes under.
 fn prefix() -> String {
     format!("t{:016x}", rand::random::<u64>())
+}
+
+#[tokio::test]
+async fn disk_and_s3_report_the_same_confirmed_catalog_code() -> Result<()> {
+    use crate::engine::{
+        publish::paged_testing::{Event, with_hook},
+        run::run_reported,
+    };
+
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let disk = tmp.path().join("disk");
+    let prefix = prefix();
+    crate::engine::create::make_config_dir(&cfg)?;
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join("data"), b"one catalog at both destinations")?;
+    created(CreateBackupRequest {
+        retention: Vec::new(),
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        directories: vec![src],
+        files: Vec::new(),
+        destinations: vec![
+            disk.to_string_lossy().into_owned(),
+            format!("s3://mock/bucket/{prefix}"),
+        ],
+    })?;
+    let request = run_request(&cfg)?;
+    let remote_id = request
+        .lock
+        .read_catalog()?
+        .destinations()?
+        .into_iter()
+        .find(|site| site.kind == crate::storage::DestinationKind::S3)
+        .ok_or_else(|| anyhow!("missing S3 destination"))?
+        .id;
+    let report = run_without_s3_reads_after_ack(request, &prefix, remote_id).await?;
+    let [local, remote] = report.destinations.as_slice() else {
+        anyhow::bail!("expected a disk and an S3 destination");
+    };
+    let code = local
+        .catalog_code
+        .ok_or_else(|| anyhow!("disk has no code"))?;
+    assert_eq!(remote.catalog_code, Some(code));
+    let checked = verify(&cfg, "t", None, None).await?;
+    assert_eq!(
+        checked
+            .heads
+            .iter()
+            .map(|head| head.catalog_code)
+            .collect::<Vec<_>>(),
+        [Some(code); 2]
+    );
+
+    check_repair_code(&cfg, &prefix, remote_id, code).await?;
+
+    // Both heads reach storage before the run stops short of acknowledging them.
+    let mut partial = None;
+    let error = with_hook(
+        |event| {
+            anyhow::ensure!(
+                !matches!(event, Event::Head(_)),
+                "stopped before acknowledgment"
+            );
+            Ok(())
+        },
+        run_reported(
+            run_request(&cfg)?,
+            &mut Vec::new(),
+            None,
+            None,
+            true,
+            &mut partial,
+        ),
+    )
+    .await
+    .err()
+    .ok_or_else(|| anyhow!("publication did not stop"))?;
+    assert!(format!("{error:#}").contains("stopped before acknowledgment"));
+    let partial = partial.ok_or_else(|| anyhow!("missing run report"))?;
+    assert_eq!(
+        partial
+            .destinations
+            .iter()
+            .map(|site| site.catalog_code)
+            .collect::<Vec<_>>(),
+        [None; 2]
+    );
+    let checked = verify(&cfg, "t", None, None).await?;
+    assert_eq!(
+        checked
+            .heads
+            .iter()
+            .map(|head| head.catalog_code)
+            .collect::<Vec<_>>(),
+        [None; 2]
+    );
+    Ok(())
+}
+
+async fn check_repair_code(
+    cfg: &std::path::Path,
+    prefix: &str,
+    remote_id: i64,
+    code: crate::utils::catalog_code::CatalogCode,
+) -> Result<()> {
+    // With nothing new to publish, repair uses the head matched at admission.
+    let before = mock::shared().0.state().log.len();
+    let lock = CatalogLock::try_acquire(cfg, "t")?;
+    let keys = wkey::cached_keys(cfg, "t")?;
+    let repaired = verify(cfg, "t", Some(lock), Some(keys)).await?;
+    assert_eq!(
+        requests_under(prefix, before)
+            .iter()
+            .filter(|request| request.starts_with("GET ") && request.ends_with("/destination?"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        repaired
+            .heads
+            .iter()
+            .find(|head| head.id == remote_id)
+            .and_then(|head| head.catalog_code),
+        Some(code)
+    );
+    Ok(())
+}
+
+/// The S3 report uses the acknowledgment even if there is no further read.
+async fn run_without_s3_reads_after_ack(
+    request: RunBackupRequest,
+    prefix: &str,
+    remote_id: i64,
+) -> Result<crate::engine::run::RunBackupResult> {
+    use crate::engine::publish::paged_testing::{Event, with_hook};
+
+    let acknowledged = Arc::new(AtomicBool::new(false));
+    let after_ack = Arc::new(AtomicUsize::new(0));
+    mock::shared().0.add_hook({
+        let acknowledged = acknowledged.clone();
+        let after_ack = after_ack.clone();
+        let prefix = format!("{prefix}/");
+        move |request, _| {
+            if acknowledged.load(Ordering::Relaxed)
+                && (request.key.starts_with(&prefix)
+                    || request
+                        .query
+                        .get("prefix")
+                        .is_some_and(|key| key.starts_with(&prefix)))
+            {
+                after_ack.fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        }
+    });
+    let report = with_hook(
+        {
+            let acknowledged = acknowledged.clone();
+            move |event| {
+                if event == Event::Acknowledged(remote_id) {
+                    acknowledged.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        },
+        run(request),
+    )
+    .await?;
+    assert!(acknowledged.swap(false, Ordering::Relaxed));
+    assert_eq!(after_ack.load(Ordering::Relaxed), 0);
+    Ok(report)
 }
 
 #[tokio::test]

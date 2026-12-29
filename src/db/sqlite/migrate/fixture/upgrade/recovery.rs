@@ -173,6 +173,7 @@ async fn release_051_restores_from_either_published_destination_without_installi
                 selection: Selection {
                     generation: Some(9),
                     at_least: Some(9),
+                    exactly: None,
                 },
                 reference,
             };

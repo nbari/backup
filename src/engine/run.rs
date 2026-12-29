@@ -27,6 +27,7 @@ use crate::{
     },
     storage::{Namespace, Store, spool::Scratch},
     utils::{
+        catalog_code::CatalogCode,
         format::escaped_path,
         hash::{ContentId, open_plain},
         stat::{Observed, Special, Unchecked},
@@ -194,6 +195,8 @@ pub struct DestinationReport {
     /// done: the one this run published there, or the one it found there.
     /// The number `backup recover --at-least` takes.
     pub generation: Option<u64>,
+    /// The code of the newest authenticated and confirmed catalog there.
+    pub catalog_code: Option<CatalogCode>,
     pub outcome: DestinationOutcome,
     pub(crate) latest_sealed: Option<i64>,
     pub(crate) reason: Option<&'static str>,
@@ -237,6 +240,7 @@ struct Target {
     ident: Option<[u8; 16]>,
     /// The highest generation found there when it was admitted.
     seen: u64,
+    admitted_tip: Option<destination::Tip>,
 }
 
 /// What went wrong at the targets (by index).
@@ -1544,6 +1548,7 @@ fn usable_targets(
                     .holding(lock.clone()),
                 ident: destination.ident,
                 seen: 0,
+                admitted_tip: None,
             }),
             Ok(None) => warn!("{}", crate::storage::skipped(&destination.label())),
             Err(err) => unopened.push((destination.id, format!("{err:#}"))),
@@ -1566,6 +1571,18 @@ impl PreparedTargets {
         let now = catalog.destinations()?;
         let seals = catalog.version_seals(version)?;
         self.snapshot(catalog, &now, copies, Some(&seals), report);
+        for site in &mut report.destinations {
+            if self.admitted.contains(&site.id)
+                && let Some(destination) = now.iter().find(|dest| dest.id == site.id)
+                && let Some(target) = self.targets.iter().find(|target| target.id == site.id)
+            {
+                site.catalog_code = destination::catalog_code_after_writes(
+                    catalog,
+                    destination,
+                    target.admitted_tip,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1651,6 +1668,7 @@ impl PreparedTargets {
                         .find(|known| known.id == destination.id)
                         .and_then(|known| known.heads.floor)
                         .map(|(generation, _)| generation),
+                    catalog_code: None,
                     latest_sealed,
                     reason: match &outcome {
                         DestinationOutcome::Absent { .. } => Some("Disk destination is absent"),
@@ -1717,6 +1735,7 @@ async fn admit_targets(
             Ok(admitted) => {
                 target.store = admitted.store;
                 target.seen = admitted.seen;
+                target.admitted_tip = admitted.tip;
             }
             Err(err) => {
                 let newer_head = destination::newer_head(&err).is_some();
@@ -5799,9 +5818,16 @@ mod tests {
         assert!(second.stored_packs > 0);
         assert_eq!(second.stored_packs, backup.recorded_packs()?.len());
         assert_eq!(second.destination_count, 1);
+        let code = second
+            .destinations
+            .first()
+            .and_then(|site| site.catalog_code)
+            .context("no confirmed code")?;
+        assert_eq!(code.generation().get(), 1);
         assert_eq!(
             second.destinations,
             vec![DestinationReport {
+                catalog_code: Some(code),
                 id: 1,
                 kind: crate::storage::DestinationKind::Filesystem,
                 work: DestinationWork::CoverageKnown,

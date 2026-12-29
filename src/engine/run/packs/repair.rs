@@ -75,6 +75,7 @@ pub(in crate::engine) async fn repair(
             store: target.store,
             ident: None,
             seen: 0,
+            admitted_tip: None,
         })
         .collect();
     let mut run = PackRun::new(

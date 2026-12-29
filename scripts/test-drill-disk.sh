@@ -196,11 +196,16 @@ report = (b'Checked 5 recorded pack copy(ies) across 1 destination(s) for "rehea
           b"  /drill-disk: retention publication is pending; recovering the latest version "
           b"from there alone is not confirmed until it is published.\n"
           b"Catalog heads:\n  /drill-disk: generation 9 (version 7), as on record\n")
+code_line = b"Catalog code backup-catalog-9-" + b"ab" * 20 + b" (/drill-disk)\n"
 for deep in (False, True):
     repair = b" --deep" if deep else b""
     reason = (b"Error: Retention publication is pending at 1 destination(s).\n"
               b"Run `backup verify rehearsal --repair" + repair + b"` to repair the destination(s).\n")
     verify_report(Result(1, report, reason, 0), tip, 5, reason=RETENTION, deep=deep)
+    verify_report(Result(1, report + code_line, reason, 0), tip, 5, reason=RETENTION, deep=deep)
+    rejects("catalog code names a different generation", DrillFailure, lambda: verify_report(
+        Result(1, report + code_line.replace(b"-9-", b"-8-"), reason, 0),
+        tip, 5, reason=RETENTION, deep=deep))
     rejects("extra verify error", DrillFailure, lambda: verify_report(
         Result(1, report, reason + b"Found damaged copy.\n", 0), tip, 5, reason=RETENTION, deep=deep))
     rejects("C/D given the credit reason", DrillFailure, lambda: verify_report(

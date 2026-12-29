@@ -11,6 +11,16 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub(super) fn derived<const N: usize>(context: &str, parts: &[&[u8]]) -> [u8; N] {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut out = [0; N];
+    hasher.finalize_xof().fill(&mut out);
+    out
+}
+
 /// Get the plain BLAKE3 hash of a file.
 ///
 /// Use this for non-identity integrity checks. Content identifiers stored in the

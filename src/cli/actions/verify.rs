@@ -97,6 +97,13 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
                 eprintln!("Warning: {warning}");
             }
+            for head in &report.heads {
+                if head.catalog_code.is_none()
+                    && matches!(head.state, HeadState::Current { .. } | HeadState::Empty)
+                {
+                    super::warn_missing_catalog_code(&head.name);
+                }
+            }
             if !json {
                 print_report(&name, repair, depth, &report);
             }
@@ -242,6 +249,7 @@ struct JsonDestination<'a> {
     reason: Option<&'static str>,
     packs: Option<JsonPacks>,
     owed_chunks: Option<usize>,
+    catalog_code: Option<String>,
     catalog: Option<JsonCatalog>,
 }
 
@@ -275,10 +283,8 @@ fn json_destination<'a>(
     heads: &[crate::engine::verify::HeadReport],
     repair: bool,
 ) -> JsonDestination<'a> {
-    let state = heads
-        .iter()
-        .find(|head| head.id == site.id)
-        .map(|head| &head.state);
+    let observed = heads.iter().find(|head| head.id == site.id);
+    let state = observed.map(|head| &head.state);
     let head = match state {
         Some(HeadState::Current { ahead, .. }) => Some(if *ahead { "ahead" } else { "current" }),
         Some(HeadState::Empty) => Some("empty"),
@@ -364,6 +370,9 @@ fn json_destination<'a>(
             repaired: site.repaired,
         }),
         owed_chunks: site.owed_chunks,
+        catalog_code: observed
+            .and_then(|head| head.catalog_code)
+            .map(|code| code.to_string()),
         catalog,
     }
 }
@@ -569,6 +578,12 @@ fn print_heads(report: &VerifyReport) {
             head_line(&head.state)
         );
     }
+    super::print_catalog_codes(
+        report
+            .heads
+            .iter()
+            .filter_map(|head| head.catalog_code.map(|code| (head.name.as_str(), code))),
+    );
 }
 
 /// What the backup lacks when the command is done, if anything.
@@ -1089,6 +1104,7 @@ mod tests {
         let unsettled = VerifyReport {
             unsettled_catalogs: vec!["/mnt/d: not what this catalog knows".into()],
             heads: vec![crate::engine::verify::HeadReport {
+                catalog_code: None,
                 id: 0,
                 name: "/mnt/d".to_string(),
                 state: HeadState::Refused {
@@ -1228,6 +1244,7 @@ mod tests {
             "EMPTY: it holds no catalog head, and none is on record there"
         );
         let head = |state| HeadReport {
+            catalog_code: None,
             id: 0,
             name: "/mnt/a".to_string(),
             state,
@@ -1301,6 +1318,7 @@ mod tests {
         );
         let lost = VerifyReport {
             heads: vec![HeadReport {
+                catalog_code: None,
                 id: 0,
                 name: "/mnt/a".to_string(),
                 state: swapped,
@@ -1329,6 +1347,7 @@ mod tests {
     fn a_missing_key_cache_is_told_once() -> Result<()> {
         use crate::engine::verify::HeadReport;
         let head = |name: &str, why: Option<&str>| HeadReport {
+            catalog_code: None,
             id: 0,
             name: name.to_string(),
             state: HeadState::NoKeyCache(why.map(str::to_string)),

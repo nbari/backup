@@ -57,6 +57,146 @@ fn completed_at(cfg: &Path) -> Result<Option<i64>> {
     )?)
 }
 
+#[tokio::test]
+async fn exactly_rejects_a_different_authenticated_head_before_fetching_the_manifest() -> Result<()>
+{
+    let fx = fixture_of(1).await?;
+    let from = fx.dest(0)?;
+    let namespace = namespace_dir(from)?;
+    let keys = crate::engine::catalog_pages::testing::keys(&fx.phrase)?;
+    let ident = read_marker(&keys.catalog_key, &fs::read(namespace.join("destination"))?)?;
+    let head_path = namespace.join("heads/1");
+    let generation = Generation::new(1)?;
+    let head = Head::decode(&keys.catalog_key, &fs::read(&head_path)?, generation, ident)?;
+    let selection = Selection {
+        exactly: Some(CatalogCode::of(generation, &head.image_commitment)),
+        ..Selection::default()
+    };
+    let other = Head {
+        image_commitment: Head::commit_image(&keys.catalog_key, generation, &[0; 32]),
+        ..head
+    };
+    overwrite(&head_path, &other.encode(&keys.catalog_key, &[])?)?;
+    fs::rename(
+        namespace.join("catalog-manifests"),
+        fx.tmp.path().join("manifests-away"),
+    )?;
+
+    let cfg = fx.other_host("exact-before-manifest")?;
+    let err = fx
+        .recover_with(&cfg, from, selection, |_| anyhow::bail!("asked"))
+        .await
+        .err()
+        .context("recovery accepted another catalog")?;
+    let told = format!("{err:#}");
+    assert!(told.contains("different from the one you noted"), "{told}");
+    nothing_in(&cfg)
+}
+
+#[tokio::test]
+async fn exactly_pins_the_noted_catalog_before_and_after_staging() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let snapshot = fx.tmp.path().join("other-image");
+    crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &snapshot)?;
+    fs::write(fx.src.join("a.txt"), b"another version")?;
+    run_in(&fx.cfg).await?;
+    let checked = verify(&fx.cfg, "t", None, None).await?;
+    let code = checked
+        .heads
+        .first()
+        .and_then(|head| head.catalog_code)
+        .context("no confirmed code")?;
+    let exact = Selection {
+        exactly: Some(code),
+        ..Selection::default()
+    };
+    let minimum = Selection {
+        at_least: Some(code.generation().get()),
+        ..Selection::default()
+    };
+
+    // Both alternatives are complete publications authenticated by the same key.
+    run_in(&fx.cfg).await?;
+    let from = fx.dest(0)?;
+    let heads = namespace_dir(from)?.join("heads");
+    let noted = fx.tmp.path().join("noted-head");
+    let higher = fx.tmp.path().join("higher-head");
+    let other = fx.tmp.path().join("other-head");
+
+    let cfg = fx.other_host("older-exact")?;
+    let result = fx
+        .recover_with(&cfg, from, exact, |trusted| {
+            assert!(!trusted.ask);
+            Ok(true)
+        })
+        .await?;
+    assert_eq!(
+        (result.generation, result.version, result.newer),
+        (2, 2, Some(3))
+    );
+    fs::rename(heads.join("2"), &noted)?;
+    let cfg = fx.other_host("higher-exact")?;
+    let error = fx
+        .recover_with(&cfg, from, exact, |_| anyhow::bail!("asked"))
+        .await
+        .err()
+        .context("a newer catalog was used in place of the missing one")?;
+    let told = format!("{error:#}");
+    assert!(
+        told.contains("Catalog generation 2 is not at this destination: it was pruned, or never published there"),
+        "{told}"
+    );
+    assert!(told.contains("Nothing was installed"), "{told}");
+    nothing_in(&cfg)?;
+    assert_eq!(
+        fx.recover_with(&cfg, from, minimum, CONFIRMED)
+            .await?
+            .generation,
+        3
+    );
+    fs::rename(heads.join("3"), &higher)?;
+
+    super::paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
+    let cfg = fx.other_host("same-generation")?;
+    let (seen, confirm) = kept(true);
+    let error = fx
+        .recover_with(&cfg, from, exact, confirm)
+        .await
+        .err()
+        .context("the other catalog at the same generation was used")?;
+    let told = format!("{error:#}");
+    assert!(told.contains("different from the one you noted"), "{told}");
+    assert!(
+        told.contains("Nothing was installed") && told.contains("Try another destination"),
+        "{told}"
+    );
+    assert!(seen.lock().map_err(|_| anyhow!("poisoned"))?.is_none());
+    nothing_in(&cfg)?;
+    assert_eq!(
+        fx.recover_with(&cfg, from, minimum, CONFIRMED)
+            .await?
+            .version,
+        1
+    );
+
+    fs::rename(heads.join("2"), &other)?;
+    fs::rename(&noted, heads.join("2"))?;
+    let cfg = fx.other_host("changed-after-staging")?;
+    let error = fx
+        .recover_with(&cfg, from, exact, |_| {
+            fs::rename(&other, heads.join("2"))?;
+            Ok(true)
+        })
+        .await
+        .err()
+        .context("recovery installed after the exact catalog was replaced")?;
+    let told = format!("{error:#}");
+    assert!(told.contains("different from the one you noted"), "{told}");
+    assert!(told.contains("Nothing was installed"), "{told}");
+    nothing_in(&cfg)?;
+    Ok(())
+}
+
 /// A fresh recovery tells what it is about to trust (the generation, the
 /// latest version, when that version was completed, how many versions are
 /// kept, and what the other destination shows) and asks; an answer that is
@@ -138,6 +278,7 @@ async fn an_older_genuine_head_is_found_by_verify_and_refused_by_recovery_at_lea
     let at_least = Selection {
         generation: None,
         at_least: Some(2),
+        exactly: None,
     };
     let (seen, confirm) = kept(true);
     let Err(err) = fx.recover_with(&cfg, fx.dest(0)?, at_least, confirm).await else {
@@ -155,6 +296,7 @@ async fn an_older_genuine_head_is_found_by_verify_and_refused_by_recovery_at_lea
     let explicit = Selection {
         generation: Some(1),
         at_least: Some(2),
+        exactly: None,
     };
     let Err(err) = fx
         .recover_with(&cfg, fx.dest(1)?, explicit, CONFIRMED)
@@ -337,6 +479,7 @@ async fn a_fork_at_the_same_generation_refuses_a_recovery() -> Result<()> {
         let selection = Selection {
             generation: None,
             at_least,
+            exactly: None,
         };
         let (seen, confirm) = kept(true);
         let Err(err) = fx.recover_with(&cfg, fx.dest(0)?, selection, confirm).await else {
@@ -461,6 +604,7 @@ async fn a_newer_witness_refuses_also_when_at_least_is_met() -> Result<()> {
     let at_least = Selection {
         generation: None,
         at_least: Some(1),
+        exactly: None,
     };
     let Err(err) = fx
         .recover_with(&cfg, fx.dest(0)?, at_least, CONFIRMED)

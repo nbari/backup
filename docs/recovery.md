@@ -66,16 +66,33 @@ it is installed without asking (what it trusts is printed, unless `-q`). A
 backup recover mybackup --from /mnt/disk-a --at-least 42
 ```
 
+Keep the catalog code from a healthy `run` or `verify` with the 12 recovery
+words and the destination address. Give the whole `backup-catalog-…` code
+as `--exactly CODE` to recover that specific catalog. The phrase is still
+required, and the report is printed as usual, with no typed confirmation.
+`restore --from` and `view --from` take the same option. An added recipient
+also gives `--reference`. `--exactly` conflicts with `--generation` and
+`--at-least`.
+
+Record the newest code after each successful publication. A monitor keeps
+the last non-null `destinations[].catalog_code` from `run --json` for each
+destination.
+As runs publish newer catalogs, prune can remove the head an older code
+names. If the head is gone, try another destination or use a newer code
+you recorded while the backup was healthy.
+
 Recovery also reads, without writing anything, the newest head of the other
 destinations, its **witnesses**: the destinations on record in the recovered
 catalog that were enrolled and are attached (not detached), each at its
 recorded place (an S3 destination by its target, a disk at its path on record
 when that path holds the backup's directory), with the marker on record
-there, whose newest head authenticates. They are read before the question and
-again after the answer (not with `--generation`). One that holds a **newer**
+there, whose newest head authenticates. With automatic generation selection,
+recovery checks those heads again before installing. A witness that holds a **newer**
 catalog, or **another catalog of the same generation** (two catalogs of this
-backup were published at that generation), refuses a recovery without `--generation`, also when
-`--at-least` is reached. First find out which host writes this backup now;
+backup were published at that generation), refuses a recovery unless
+`--generation` or `--exactly` was given, even when `--at-least` is reached.
+With `--exactly`, the report still shows newer heads. First find out which
+host writes this backup now,
 then take one of the catalogs: recover from that destination (`--from`), or
 take this one with `--generation`, which takes that side knowingly. One that
 cannot be reached, holds nothing of the backup, does not authenticate or gives
@@ -88,9 +105,10 @@ the answer is told there too, whether the catalog is then installed or not
 (also when installing it then fails);
 one told before the answer, and found as it was, is not told twice. A
 recorded path that now holds another destination of this backup is shown as
-not checked (its marker is another one's): its heads are not compared. A store that controls every destination
-you can reach can still serve one consistent older catalog: only
-`--at-least`, or a time you know is too old, tells.
+not checked (its marker is another one's): its heads are not compared. A store
+that controls every destination you can reach can still serve one consistent
+older catalog. Use a recorded code with `--exactly` to select the catalog
+you expect, or use `--at-least` to require a minimum generation.
 
 The 30 seconds bound the wait for a witness, not the process: a read stuck
 on a hung mount keeps its thread, and the command may not end after it has
@@ -104,11 +122,10 @@ opened afresh from where the recovered catalog records it (its path, or its
 S3 target), not through anything the recovery held open: on a disk the
 backup's directory found there must be the very directory that was read, and
 its marker, read whole (one read, no other request), must be the one read.
-Then, without `--generation`, the witnesses' newest heads, without asking
-again; and last the selected head, read through that fresh opening, right
-before the catalog is installed, with nothing that waits on a destination in
-between. Nothing is installed, and the error says why and that the recovery
-is to be run again, when:
+Without `--generation` or `--exactly`, recovery checks the witnesses' newest
+heads again. It reads the selected head last, through that fresh opening,
+right before installation. Recovery installs nothing and explains why in
+these cases.
 
 - the destination recovered from cannot be opened afresh or its marker cannot
   be read, or it is another directory or holds another marker (the error
@@ -116,13 +133,13 @@ is to be run again, when:
   its marker can be read);
 - another destination on record now leads to the disk read, or no longer
   does, or another S3 destination's marker answers otherwise than it did;
-- without `--generation`, a witness now holds a newer catalog, or another one
+- without `--generation` or `--exactly`, a witness now holds a newer catalog, or another one
   of the same generation;
-- the selected head is gone or is another one, or (without `--generation`) a
+- the selected head is gone or is another one, or (without `--generation` or `--exactly`) a
   newer head is there;
 - the selected head is there but cannot be read or confirmed (the error of
-  the read says why), with `--generation` too;
-- without `--generation`, the final listing of the heads cannot be read, or
+  the read says why), with `--generation` or `--exactly` too;
+- without `--generation` or `--exactly`, the final listing of the heads cannot be read, or
   shows no head or a newest one below the selected head, or lists a newer
   head that does not authenticate (and no newer one after it), or the
   catalog went on to a newer head more than three times during the recovery.
@@ -161,8 +178,8 @@ removed. A destination that cannot be checked is reported and kept. A
 detached destination is taken back only at a place of its own kind: a disk
 at a path, an S3 destination at a target.
 
-A backup recovered from an older publication (`--generation`) restores what
-that publication has. Runs and repairs leave the destination it came from
+A backup recovered from an older publication restores what that publication
+has. Runs and repairs leave the destination it came from
 alone while it holds a newer head, and so every destination that holds one:
 each stays refused until those heads are removed by hand, and a backup whose
 every destination holds one stops its runs (see
@@ -181,7 +198,7 @@ recovered from `as on record` when it still shows the head that was
 recovered and its marker and head could be read (the digest of that head is
 the floor the recovery adopted), yet the check fails: the catalog has no
 credit there until it is published there again. After a recovery of an older
-generation chosen with `--generation`, the newer head still there is not
+generation chosen with `--generation` or `--exactly`, the newer head still there is not
 this catalog's: the check refuses it, and so does a run. Another destination can show `of this catalog,
 newer than the head on record` (the catalog it was recovered from published
 there after the generation the recovered one knows of), or `as on record`.
@@ -190,8 +207,8 @@ backup has admitted and published to every destination that owes it.
 
 ## Recovering on a new machine
 
-Keep the recovery phrase offline, the destination address and a catalog
-generation printed while the backup was healthy. An added recipient also
+Keep the recovery phrase offline, along with the destination address and a
+catalog code printed while the backup was healthy. An added recipient also
 needs the backup reference. Keep a record of the source paths **and where
 their volumes were mounted**, including mounts within a source. For S3,
 keep the host settings and access to credentials separately. Start with an
@@ -271,8 +288,8 @@ recipient's command, not both:
 
 Enter your phrase on the terminal. Compare the name, destination, generation,
 latest version, completed count and the other destinations with what you
-expect before typing `yes`. Stop on a mismatch. If you noted a generation
-while the backup was healthy, use `--at-least` as described above.
+expect before typing `yes`. Stop on a mismatch. If you recorded a catalog
+code while the backup was healthy, use `--exactly` as described above.
 
 <!-- drill:verify -->
 ```bash

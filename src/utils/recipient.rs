@@ -20,6 +20,7 @@
 //! [`backup_keys`]: crate::utils::crypto::backup_keys
 
 use super::crypto::{Identity, encrypt};
+use super::hash::derived;
 use anyhow::{Result, anyhow, bail};
 use std::fmt;
 use x25519_dalek::PublicKey;
@@ -37,16 +38,6 @@ const COMMITMENT_LEN: usize = 16;
 const RECIPIENT_LEN: usize = RECIPIENT_PREFIX.len() + 2 * (32 + CHECK_LEN);
 /// The length of a backup reference.
 const REFERENCE_LEN: usize = REFERENCE_PREFIX.len() + 2 * (32 + COMMITMENT_LEN + CHECK_LEN);
-
-fn derived<const N: usize>(context: &str, parts: &[&[u8]]) -> [u8; N] {
-    let mut hasher = blake3::Hasher::new_derive_key(context);
-    for part in parts {
-        hasher.update(part);
-    }
-    let mut out = [0; N];
-    hasher.finalize_xof().fill(&mut out);
-    out
-}
 
 /// The recipient string of `public_key`.
 #[must_use]

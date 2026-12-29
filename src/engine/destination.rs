@@ -31,7 +31,7 @@ use crate::{
         retention::Retention,
         spool::{Scratch, Spooled},
     },
-    utils::tag::CatalogKey,
+    utils::{catalog_code::CatalogCode, tag::CatalogKey},
 };
 use anyhow::{Context, Result, anyhow};
 use rand::Rng;
@@ -402,6 +402,7 @@ pub(crate) struct Admitted {
     /// The generation of the head that was taken there (0: none): a
     /// publication there takes one above it.
     pub seen: u64,
+    pub(super) tip: Option<Tip>,
 }
 
 /// The highest head at a destination.
@@ -411,6 +412,66 @@ pub(crate) struct Tip {
     image_commitment: [u8; 32],
     /// The BLAKE3 of the head's bytes.
     pub digest: [u8; 32],
+}
+
+impl Tip {
+    /// The code of an authenticated head accepted by the destination fence,
+    /// once the catalog confirms that this exact head was acknowledged or
+    /// that it holds the image the catalog was recovered from.
+    pub(super) fn catalog_code(
+        self,
+        catalog: &SqliteCatalog,
+        dest_id: i64,
+    ) -> Result<Option<CatalogCode>> {
+        let generation = self.generation.get();
+        let known = catalog.head_evidence(dest_id, generation)?;
+        let confirmed = if known.ours.is_none_or(|digest| digest == self.digest)
+            && known.image_commitment == Some(self.image_commitment)
+        {
+            true
+        } else {
+            catalog.acknowledged_image(dest_id, generation, &self.digest)?
+                == Some(self.image_commitment)
+        };
+        Ok(confirmed.then(|| CatalogCode::of(self.generation, &self.image_commitment)))
+    }
+
+    pub(super) fn from_head(head: &Head, digest: [u8; 32]) -> Self {
+        Self {
+            generation: head.generation,
+            image_commitment: head.image_commitment,
+            digest,
+        }
+    }
+}
+
+/// Under the writer lock, report the head matched by admission or the newer
+/// head acknowledged by this command (including a resumed publication).
+/// Admission sets the floor to its authenticated tip. After that, only an
+/// acknowledgment can raise it during a run or repair.
+pub(super) fn catalog_code_after_writes(
+    catalog: &SqliteCatalog,
+    destination: &Destination,
+    admitted_tip: Option<Tip>,
+) -> Result<Option<CatalogCode>> {
+    let Some((generation, digest)) = destination.heads.floor else {
+        return Ok(None);
+    };
+    if let Some(tip) = admitted_tip
+        && generation <= tip.generation.get()
+    {
+        if generation == tip.generation.get()
+            && digest == tip.digest
+            && !catalog.pending_head_after(destination.id, generation)?
+        {
+            return tip.catalog_code(catalog, destination.id);
+        }
+        return Ok(None);
+    }
+    let generation_key = Generation::new(generation)?;
+    Ok(catalog
+        .acknowledged_image(destination.id, generation, &digest)?
+        .map(|image| CatalogCode::of(generation_key, &image)))
 }
 
 /// How long a temporary file in the staging place of a destination is to be
@@ -486,7 +547,7 @@ pub(crate) async fn admit(
 
     // The authenticated tip determines the generation fence.
     let seen = tip.as_ref().map_or(0, |tip| tip.generation.get());
-    Ok(Admitted { store, seen })
+    Ok(Admitted { store, seen, tip })
 }
 
 /// Pin the store, authenticate its marker and fence its tip without writing.
@@ -822,11 +883,7 @@ async fn read_tip(
         .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
     let head = Head::decode(key, &bytes, generation, ident)
         .map_err(|err| anyhow!("{target}: head {generation}: {err:#}"))?;
-    Ok(Tip {
-        generation,
-        image_commitment: head.image_commitment,
-        digest: *blake3::hash(&bytes).as_bytes(),
-    })
+    Ok(Tip::from_head(&head, *blake3::hash(&bytes).as_bytes()))
 }
 
 /// The newest head at a destination, as the fence compares it with what the

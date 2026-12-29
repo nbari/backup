@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use backup::{
-    db::sqlite::SqliteCatalog, engine::lock::CatalogLock, storage::DestinationKind,
-    utils::format::escaped_path,
+    db::sqlite::SqliteCatalog,
+    engine::lock::CatalogLock,
+    storage::DestinationKind,
+    utils::{catalog_code::CatalogCode, format::escaped_path},
 };
 use serde_json::{Value, json};
 use std::{
@@ -99,6 +101,14 @@ fn field<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value> {
         .with_context(|| format!("{pointer} missing in {value}"))
 }
 
+fn catalog_code(report: &Value, destination: usize) -> Result<CatalogCode> {
+    CatalogCode::parse(
+        field(report, &format!("/destinations/{destination}/catalog_code"))?
+            .as_str()
+            .context("expected a catalog code")?,
+    )
+}
+
 fn only_entry(directory: &Path) -> Result<PathBuf> {
     let mut entries = fs::read_dir(directory)?;
     let entry = entries.next().context("expected one entry")??;
@@ -155,6 +165,8 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
         assert_eq!(parsed.to_string(), iso);
         *time = json!("timestamp");
     }
+    let code = catalog_code(&report, 0)?;
+    assert_eq!(code.generation().get(), 1);
     assert_eq!(
         report,
         json!({
@@ -168,7 +180,7 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "state": "stored", "packs_stored": 1,
                 "holds_latest": true, "sealed_latest": true, "floor_generation": 1,
-                "latest_sealed_version": 1, "reason": null,
+                "latest_sealed_version": 1, "reason": null, "catalog_code": code.to_string(),
             }],
         })
     );
@@ -474,7 +486,7 @@ fn a_failed_destination_and_an_absent_disk_have_different_results() -> Result<()
         &json!({
             "id": 1, "label": away, "kind": "filesystem",
             "state": "failed", "packs_stored": null, "holds_latest": null, "sealed_latest": null, "floor_generation": 1, "latest_sealed_version": 1,
-            "reason": "Disk destination is absent",
+            "reason": "Disk destination is absent", "catalog_code": null,
         })
     );
     status(&fx.run(&["run", "t", "--allow-absent"])?, 0)?;
@@ -545,7 +557,8 @@ fn unreadable_paths_keep_their_bytes_and_their_files_are_carried() -> Result<()>
 #[test]
 fn verify_json_golden() -> Result<()> {
     let fx = Backup::new("file".into(), 1)?;
-    status(&fx.run(&["run", "t"])?, 0)?;
+    let run = object(&fx.run(&["run", "t", "--json"])?, 0)?;
+    let code = catalog_code(&run, 0)?;
     status(&fx.run(&["verify", "t"])?, 0)?;
     let [disk] = fx.disks.as_slice() else {
         anyhow::bail!("one disk expected")
@@ -570,7 +583,7 @@ fn verify_json_golden() -> Result<()> {
             "troubles": 0, "unrecoverable_contents": null, "unreadable_sources": null,
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "refused": false,
-                "reason": null, "owed_chunks": 0,
+                "reason": null, "owed_chunks": 0, "catalog_code": code.to_string(),
                 "packs": {"checked": 1, "size_only": {"copies": 1, "bytes": bytes},
                     "read": {"copies": 0, "bytes": 0}, "issues": no_issues(), "repaired": null},
                 "catalog": {"head": "current", "generation": 1, "checked": checked,
@@ -751,7 +764,7 @@ fn json_preflight_failures_match_text_and_produce_no_document() -> Result<()> {
 fn assert_unexamined(document: &Value, id: usize, reason: &str) -> Result<()> {
     let site = field(document, &format!("/destinations/{id}"))?;
     assert_eq!(field(site, "/reason")?, reason);
-    for pointer in ["/packs", "/owed_chunks", "/catalog"] {
+    for pointer in ["/packs", "/owed_chunks", "/catalog", "/catalog_code"] {
         assert_eq!(field(site, pointer)?, &Value::Null, "{site}");
     }
     Ok(())
@@ -916,6 +929,10 @@ fn stale_catalog_refuses_a_known_destination_with_a_newer_head() -> Result<()> {
         "unknown_head"
     );
     assert_eq!(
+        field(&report, "/destinations/0/catalog_code")?,
+        &Value::Null
+    );
+    assert_eq!(
         field(&report, "/destinations/0/reason")?,
         "Destination holds a newer catalog"
     );
@@ -925,6 +942,97 @@ fn stale_catalog_refuses_a_known_destination_with_a_newer_head() -> Result<()> {
     assert_eq!(
         field(&report, "/destinations/0/reason")?,
         "Destination holds a newer catalog"
+    );
+    Ok(())
+}
+
+#[test]
+fn catalog_codes_are_grouped_by_publication_in_text() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    let [one, two] = fx.disks.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let run = fx.run(&["run", "t"])?;
+    status(&run, 0)?;
+    let verify = fx.run(&["verify", "t"])?;
+    status(&verify, 0)?;
+    let json = object(&fx.run(&["verify", "t", "--json"])?, 0)?;
+    let first = catalog_code(&json, 0)?;
+    assert_eq!(catalog_code(&json, 1)?, first);
+    let line = format!(
+        "Catalog code {first} ({}, {})",
+        escaped_path(one),
+        escaped_path(two)
+    );
+    for output in [run, verify] {
+        let stdout = String::from_utf8(output.stdout)?;
+        assert_eq!(
+            stdout
+                .lines()
+                .filter(|line| line.starts_with("Catalog code "))
+                .collect::<Vec<_>>(),
+            [line.as_str()]
+        );
+    }
+    let quiet = fx.run(&["-q", "verify", "t"])?;
+    status(&quiet, 0)?;
+    assert_eq!(quiet.stdout, [] as [u8; 0]);
+
+    let away = fx.tmp.path().join("away");
+    fs::rename(two, &away)?;
+    status(&fx.run(&["run", "t", "--allow-absent"])?, 0)?;
+    fs::rename(away, two)?;
+    let json = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
+    let second = catalog_code(&json, 0)?;
+    assert_eq!(second.generation().get(), 2);
+    assert_eq!(catalog_code(&json, 1)?, first);
+    let text = fx.run(&["verify", "t"])?;
+    status(&text, 1)?;
+    let text = String::from_utf8(text.stdout)?;
+    assert!(text.contains(&format!("Catalog code {second} ({})", escaped_path(one))));
+    assert!(text.contains(&format!("Catalog code {first} ({})", escaped_path(two))));
+    Ok(())
+}
+
+#[test]
+fn verify_omits_the_code_of_an_unconfirmed_head() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let run = object(&fx.run(&["run", "t", "--json"])?, 0)?;
+    let code = catalog_code(&run, 0)?.to_string();
+    // Simulate admission having recorded the tip, before the pending
+    // publication was acknowledged and granted credit.
+    let catalog = rusqlite::Connection::open(fx.config.join("t.db"))?;
+    catalog.execute_batch(
+        "UPDATE Destinations SET acked_gen = 0, acked_state_digest = NULL;
+         UPDATE PublicationHeads SET state = 'pending', retained = 0;
+         UPDATE Publications SET state = 'pending';",
+    )?;
+    drop(catalog);
+    let report = fx.run(&["verify", "t", "--json"])?;
+    let warning =
+        "no confirmed catalog code. Keep the last code you recorded and run the backup again.";
+    assert_eq!(
+        String::from_utf8_lossy(&report.stderr)
+            .lines()
+            .filter(|line| line.contains(warning))
+            .count(),
+        1
+    );
+    let report = object(&report, 1)?;
+    assert_eq!(field(&report, "/destinations/0/catalog/head")?, "current");
+    assert_eq!(
+        field(&report, "/destinations/0/catalog_code")?,
+        &Value::Null
+    );
+    let text = fx.run(&["verify", "t"])?;
+    status(&text, 1)?;
+    assert!(!String::from_utf8(text.stdout)?.contains(&code));
+    assert!(String::from_utf8(text.stderr)?.contains(warning));
+    let quiet = fx.run(&["-q", "verify", "t", "--json"])?;
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains(warning));
+    assert_eq!(
+        field(&object(&quiet, 1)?, "/destinations/0/catalog_code")?,
+        &Value::Null
     );
     Ok(())
 }

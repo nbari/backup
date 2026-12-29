@@ -24,11 +24,11 @@ use crate::{
     db::sqlite::{Destination, GENERATION_MAX, SqliteCatalog},
     engine::{
         catalog_pages::head::{Head, stored_len},
-        destination::{self, Fenced, Refused, Seen},
+        destination::{self, Fenced, Refused, Seen, Tip},
         wkey,
     },
-    storage::{BlobStore, ObjectKey, OtherLength},
-    utils::tag::CatalogKey,
+    storage::{BlobStore, Generation, ObjectKey, OtherLength},
+    utils::{catalog_code::CatalogCode, tag::CatalogKey},
 };
 use anyhow::Result;
 use std::path::Path;
@@ -40,6 +40,8 @@ pub struct HeadReport {
     /// The destination, by its label.
     pub name: String,
     pub state: HeadState,
+    /// The code of the authenticated head confirmed by the catalog.
+    pub catalog_code: Option<CatalogCode>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -120,7 +122,7 @@ async fn looked_at(
         let Some(ident) = dest.ident else {
             continue;
         };
-        let mut state = None;
+        let mut observation = None;
         for _ in 0..PUBLISHED_TRIES {
             let floor = floor_of(catalog, dest.id)?;
             let looked = look(catalog, dest, ident, floor, key).await?;
@@ -129,20 +131,25 @@ async fn looked_at(
                 crate::engine::publish::paged_testing::Event::CheckedHead(dest.id),
             )?;
             if floor_of(catalog, dest.id)? == floor {
-                state = Some(looked);
+                observation = Some(looked);
                 break;
             }
         }
-        reports.push(HeadReport {
-            id: dest.id,
-            name: dest.name.clone(),
-            state: state.unwrap_or_else(|| {
+        let (state, catalog_code) = observation.unwrap_or_else(|| {
+            (
                 HeadState::Unknown(format!(
                     "{}: the head on record changed while the heads there were looked at: \
                      check again once no run is publishing",
                     dest.display_name()
-                ))
-            }),
+                )),
+                None,
+            )
+        });
+        reports.push(HeadReport {
+            id: dest.id,
+            name: dest.name.clone(),
+            state,
+            catalog_code,
         });
     }
     Ok(reports)
@@ -165,26 +172,30 @@ pub(super) fn admitted(
         if destination.kind == crate::storage::DestinationKind::Detached {
             continue;
         }
-        let state = if stores.iter().any(|dest| dest.id == destination.id) {
-            match now
-                .iter()
-                .find(|known| known.id == destination.id)
-                .and_then(|known| known.heads.floor)
-            {
-                Some((generation, _)) => HeadState::Current {
-                    generation,
-                    version: catalog.publication_version(generation)?,
-                    ahead: false,
-                },
-                None => HeadState::Empty,
+        let (state, catalog_code) = match (
+            stores.iter().find(|dest| dest.id == destination.id),
+            now.iter().find(|known| known.id == destination.id),
+        ) {
+            (Some(dest), Some(known)) => {
+                let state = match known.heads.floor {
+                    Some((generation, _)) => HeadState::Current {
+                        generation,
+                        version: catalog.publication_version(generation)?,
+                        ahead: false,
+                    },
+                    None => HeadState::Empty,
+                };
+                let code =
+                    destination::catalog_code_after_writes(catalog, known, dest.admitted_tip)?;
+                (state, code)
             }
-        } else {
-            HeadState::NotAdmitted
+            _ => (HeadState::NotAdmitted, None),
         };
         reports.push(HeadReport {
             id: destination.id,
             name: destination.label(),
             state,
+            catalog_code,
         });
     }
     Ok(reports)
@@ -207,28 +218,34 @@ async fn look(
     ident: [u8; 16],
     floor: Option<(u64, [u8; 32])>,
     key: &Result<Option<CatalogKey>>,
-) -> Result<HeadState> {
+) -> Result<(HeadState, Option<CatalogCode>)> {
     let shown = dest.display_name();
     let unread = |err: anyhow::Error| {
-        HeadState::Unknown(format!(
-            "{shown}: the heads there cannot be looked at: {err:#}"
-        ))
+        (
+            HeadState::Unknown(format!(
+                "{shown}: the heads there cannot be looked at: {err:#}"
+            )),
+            None,
+        )
     };
     let key = match key {
         Ok(Some(key)) => key,
-        Ok(None) => return Ok(HeadState::NoKeyCache(None)),
+        Ok(None) => return Ok((HeadState::NoKeyCache(None), None)),
         Err(err) => {
             let private = match err.downcast_ref::<wkey::CacheRefusal>() {
                 Some(wkey::CacheRefusal::Invalid(why)) => {
-                    return Ok(HeadState::NoKeyCache(Some(why.clone())));
+                    return Ok((HeadState::NoKeyCache(Some(why.clone())), None));
                 }
                 Some(wkey::CacheRefusal::Private(_)) => true,
                 None => false,
             };
-            return Ok(HeadState::UnreadableKeyCache {
-                why: format!("{err:#}"),
-                private,
-            });
+            return Ok((
+                HeadState::UnreadableKeyCache {
+                    why: format!("{err:#}"),
+                    private,
+                },
+                None,
+            ));
         }
     };
     // Held to one namespace, once its marker is the one on record, while the
@@ -236,7 +253,7 @@ async fn look(
     let store = match destination::marked_as_on_record(&shown, ident, &dest.store, key).await {
         Ok(store) => store,
         Err(err) if err.is::<destination::NotOnRecord>() => {
-            return Ok(HeadState::NotThisDestination(format!("{err:#}")));
+            return Ok((HeadState::NotThisDestination(format!("{err:#}")), None));
         }
         Err(err) => return Ok(unread(err)),
     };
@@ -274,40 +291,24 @@ async fn look(
         }
     };
     let evidence = |generation| catalog.head_evidence(dest.id, generation);
-    let fenced = match (destination::judge(floor, seen, evidence)?, seen, bytes) {
-        (Fenced::Unauthenticated, Some(seen), Some(bytes)) => {
-            authenticated(catalog, dest.id, ident, floor, seen, &bytes, key)?
+    let tip = seen.zip(bytes).and_then(|(seen, bytes)| {
+        let generation = Generation::new(seen.generation).ok()?;
+        let head = Head::decode(key, &bytes, generation, ident).ok()?;
+        Some(Tip::from_head(&head, seen.digest?))
+    });
+    let fenced = match (destination::judge(floor, seen, evidence)?, tip.as_ref()) {
+        (Fenced::Unauthenticated, Some(tip)) => {
+            destination::judge(floor, Some(Seen::from(tip)), evidence)?
         }
-        (fenced, ..) => fenced,
+        (fenced, _) => fenced,
     };
-    state(catalog, &shown, floor, seen, fenced)
-}
-
-/// What the fence makes of `seen`, whose bytes are `bytes`, once its tag is
-/// checked with `key`: what does not authenticate as a head of this
-/// destination is not one.
-fn authenticated(
-    catalog: &SqliteCatalog,
-    dest_id: i64,
-    ident: [u8; 16],
-    floor: Option<(u64, [u8; 32])>,
-    seen: Seen,
-    bytes: &[u8],
-    key: &CatalogKey,
-) -> Result<Fenced> {
-    let named = crate::storage::Generation::new(seen.generation)?;
-    let Ok(head) = Head::decode(key, bytes, named, ident) else {
-        return Ok(Fenced::Refused(Refused::NotAHead {
-            generation: seen.generation,
-        }));
+    let catalog_code = match (fenced, tip) {
+        (Fenced::OnRecord | Fenced::Ours | Fenced::Sibling, Some(tip)) => {
+            tip.catalog_code(catalog, dest.id)?
+        }
+        _ => None,
     };
-    let seen = Seen {
-        image_commitment: Some(head.image_commitment),
-        ..seen
-    };
-    destination::judge(floor, Some(seen), |generation| {
-        catalog.head_evidence(dest_id, generation)
-    })
+    Ok((state(catalog, &shown, floor, seen, fenced)?, catalog_code))
 }
 
 /// What a check tells of what the fence made of the newest head at `name`.

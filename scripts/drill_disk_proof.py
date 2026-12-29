@@ -69,7 +69,12 @@ def verify_report(result: Result, tip: Tip, packs: int, *, reason: str, deep: bo
            f"(version {tip.version}), as on record\n")
     error = (f"Error: {reason}\nRun `backup verify {NAME} --repair"
              f"{' --deep' if deep else ''}` to repair the destination(s).\n") if reason else ""
-    require(packs > 0 and result == Result(int(bool(reason)), out.encode(), error.encode(), result.seconds),
+    # Rehearsals can use a release from before catalog codes were printed.
+    code_line = rb"Catalog code backup-catalog-%d-[0-9a-f]{40} \(%s\)\n" % (
+        tip.generation, re.escape(address.encode()))
+    expected_out = re.escape(out.encode()) + b"(?:" + code_line + b")?"
+    require(packs > 0 and re.fullmatch(expected_out, result.out) is not None
+            and result.status == int(bool(reason)) and result.err == error.encode(),
             "verify output differs from its sole expected deficiency and exact head/pack counts"
             if reason else "published verify did not pass with the exact head and pack counts")
 

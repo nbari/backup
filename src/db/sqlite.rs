@@ -1273,6 +1273,39 @@ impl SqliteCatalog {
         })
     }
 
+    /// The image commitment of this head, if it was acknowledged here.
+    /// A floor can advance on admission before a pending head is confirmed.
+    /// Archived digests also include pending heads, without their state.
+    pub(crate) fn acknowledged_image(
+        &self,
+        dest_id: i64,
+        generation: u64,
+        digest: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        let conn = self.pool.get()?;
+        conn.query_row(
+            "SELECT p.image_commitment FROM PublicationHeads h JOIN Publications p ON p.gen = h.gen
+             WHERE h.dest_id = ?1 AND h.gen = ?2 AND h.head_digest = ?3
+               AND h.state = 'acknowledged'",
+            params![dest_id, i64::try_from(generation)?, digest.as_slice()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .map(digest_of)
+        .transpose()
+    }
+
+    /// Whether a newer head could have reached the destination without an acknowledgment.
+    pub(crate) fn pending_head_after(&self, dest_id: i64, generation: u64) -> Result<bool> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM PublicationHeads
+             WHERE dest_id = ?1 AND gen > ?2 AND state = 'pending')",
+            params![dest_id, i64::try_from(generation)?],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Finish the private staging file, after dropping every catalog handle.
     /// Folding waits for the pool to let go. Switch back here, not on the
     /// first live write: the switch itself uses a rollback journal.

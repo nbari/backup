@@ -48,9 +48,10 @@ use crate::{
     },
     storage::{
         Absent, BlobStore, DestinationKind, Generation, Namespace, NoNamespace, NotMounted,
-        ObjectKey, OtherLength, Store, local::LocalStore, spool::Scratch,
+        ObjectKey, OtherLength, Store, Undecided, local::LocalStore, spool::Scratch,
     },
     utils::{
+        catalog_code::CatalogCode,
         crypto::{BackupKeys, Identity, backup_keys, content_keypair},
         format::escaped_path,
         recipient::Reference,
@@ -59,6 +60,7 @@ use crate::{
 use anyhow::{Context as _, Result, anyhow};
 use bip39::Mnemonic;
 use std::{
+    fmt,
     fs::File,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -118,13 +120,17 @@ pub struct AfterAnswer {
     /// The generation that was about to be installed, which what they show
     /// is told against.
     pub generation: u64,
+    pub(crate) install: bool,
 }
 
 impl std::fmt::Display for AfterAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "Nothing was installed: what was confirmed was looked at again after the answer, \
-             and did not hold. Run the recovery again",
+        let command = if self.install { "recovery" } else { "command" };
+        write!(
+            f,
+            "{}: what was confirmed was looked at again after the answer, \
+             and did not hold. Run the {command} again",
+            nothing_done(self.install)
         )
     }
 }
@@ -138,17 +144,27 @@ impl std::fmt::Display for AfterAnswer {
 struct Unconfirmed {
     /// The destination recovered from (its label).
     shown: String,
+    install: bool,
 }
 
 impl std::fmt::Display for Unconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let command = if self.install { "recovery" } else { "command" };
         write!(
             f,
-            "Nothing was installed: {} could not be confirmed as the destination the recovery \
-             read. Check that it is that destination and that its marker can be read. Run the \
-             recovery again",
+            "{}: {} could not be confirmed as the destination the {command} read. \
+             Check that it is that destination and that its marker can be read. Run the {command} again",
+            nothing_done(self.install),
             self.shown
         )
+    }
+}
+
+fn nothing_done(install: bool) -> &'static str {
+    if install {
+        "Nothing was installed"
+    } else {
+        "Nothing was used"
     }
 }
 
@@ -224,8 +240,8 @@ impl Recovery {
     /// generation `selection` names there or, without one, by the latest;
     /// `phrase` gives the recovery phrase. What is about to be trusted is
     /// given to `confirm` before the catalog is put in place, which it is
-    /// only if `confirm` says so; it is asked (`Trusted::ask`) unless the
-    /// generation `selection` must reach was given and is reached. Once it
+    /// only if `confirm` says so. It is asked (`Trusted::ask`) unless the
+    /// minimum generation is reached or the exact catalog code matches. Once it
     /// said so, the destinations are looked at once more, each at its own
     /// time: the destination recovered from, opened afresh, and the bindings
     /// first, then (without a generation asked for) the other destinations'
@@ -238,9 +254,10 @@ impl Recovery {
     /// Returns an error if the phrase cannot be had or is not one, `from` is
     /// not a destination of the backup of that phrase, what is there is not
     /// what a publication of it put there, it is below the generation
-    /// `selection` must reach, another destination on record holds a newer
-    /// catalog or another one of the same generation (unless a generation
-    /// was asked for, [`Contradicted`]), `confirm` does not confirm it, the
+    /// `selection` must reach, it differs from the exact catalog code, another
+    /// destination on record holds a newer catalog or another one of the same
+    /// generation (unless a generation was asked for, [`Contradicted`]),
+    /// `confirm` does not confirm it, the
     /// head or the destinations changed meanwhile or another destination
     /// contradicts it once it was confirmed (said to be nothing installed,
     /// with the reason), a catalog of the backup is in the
@@ -290,7 +307,7 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
-        let read = PublicationRead::begin(from, reference, selection.into(), phrase).await?;
+        let read = PublicationRead::begin(from, reference, selection.into(), true, phrase).await?;
         // Held until the catalog is in place: no other recovery here looks
         // for the catalogs of the backup, under any name, meanwhile.
         let _recovering = lock_directory(&self.config_dir)?;
@@ -350,6 +367,7 @@ struct PublicationRead {
     selection: Selection,
     keys: BackupKeys,
     expect: Option<PublicKey>,
+    install: bool,
 }
 
 impl PublicationRead {
@@ -357,6 +375,7 @@ impl PublicationRead {
         from: &str,
         reference: Option<&str>,
         selection: Selection,
+        install: bool,
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
     ) -> Result<Self> {
         selection.asked_within()?;
@@ -371,19 +390,15 @@ impl PublicationRead {
             }
         })?;
         drop(phrase);
-        let (keys, expect) = keys_for(
-            place.0,
-            &place.1,
-            selection.generation,
-            &mnemonic,
-            reference.as_ref(),
-        )
-        .await?;
+        let (keys, expect) = keys_for(place.0, &place.1, selection, &mnemonic, reference.as_ref())
+            .await
+            .map_err(|err| exact_refusal_context(err, install))?;
         Ok(Self {
             place,
             selection,
             keys,
             expect,
+            install,
         })
     }
 
@@ -398,8 +413,15 @@ impl PublicationRead {
         let keys = &self.keys;
         let selection = self.selection;
         let (staging, staged) = stage_at
-            .stage(&mut found, from, selection.generation, keys, progress)
-            .await?;
+            .stage(
+                &mut found,
+                from,
+                selection.selected_generation(),
+                keys,
+                progress,
+            )
+            .await
+            .map_err(|err| exact_refusal_context(err, self.install))?;
         let trusted = Trusted {
             at: staged.shown.clone(),
             generation: found.head.generation.get(),
@@ -408,9 +430,10 @@ impl PublicationRead {
             completed_versions: staged.completed_versions,
             witnesses: checking_witnesses(progress, found.witnesses(&staged.destinations, keys))
                 .await,
-            ask: selection.at_least.is_none(),
+            ask: selection.at_least.is_none() && selection.exactly.is_none(),
+            exactly: selection.exactly,
         };
-        let install = matches!(stage_at, StageAt::Install { .. });
+        let install = self.install;
         if let Err(err) = accepted(&trusted, selection, install, confirm).await {
             return Err(given_up(staging, err));
         }
@@ -421,20 +444,21 @@ impl PublicationRead {
             found.still_as_staged(
                 &staged,
                 keys,
-                selection.generation.is_some(),
+                selection.selected_generation().is_some(),
                 &trusted.witnesses,
             ),
         )
         .await;
         if let Err(err) = checked {
-            // An unconfirmed source says what to do itself, and is looked
-            // at before any witness: nothing is damaged to carry.
-            let err = if err.is::<Unconfirmed>() {
-                err
+            // An unconfirmed source or a refused code gives its own
+            // advice. Neither has new witness damage to report.
+            let err = if err.is::<Unconfirmed>() || err.is::<ExactRefusal>() {
+                exact_refusal_context(err, install)
             } else {
                 err.context(AfterAnswer {
                     damaged,
                     generation: trusted.generation,
+                    install,
                 })
             };
             return Err(given_up(staging, err));
@@ -446,14 +470,15 @@ impl PublicationRead {
         let found = Found::at(
             self.place.0,
             &self.place.1,
-            self.selection.generation,
+            self.selection,
             &self.keys,
             self.expect,
         )
-        .await?;
+        .await
+        .map_err(|err| exact_refusal_context(err, self.install))?;
         // Refuse a catalog below the known floor before staging anything.
         self.selection
-            .reached(&self.place.1, found.head.generation.get())?;
+            .reached(&self.place.1, found.head.generation.get(), self.install)?;
         Ok(found)
     }
 }
@@ -631,6 +656,7 @@ impl ReadFrom {
             &self.destination,
             self.reference.as_deref(),
             self.selection,
+            false,
             phrase,
         )
         .await?;
@@ -736,13 +762,15 @@ pub struct Selection {
     /// refused before anything is staged, and once it is reached the
     /// operator is not asked.
     pub at_least: Option<u64>,
+    /// The recorded code a publication must match before it can be used.
+    pub exactly: Option<CatalogCode>,
 }
 
 impl From<Option<u64>> for Selection {
     fn from(generation: Option<u64>) -> Self {
         Self {
             generation,
-            at_least: None,
+            ..Self::default()
         }
     }
 }
@@ -751,27 +779,39 @@ impl Selection {
     /// Whether the generation asked for is one the selection may reach.
     ///
     /// # Errors
-    /// Returns an error if it is below the generation to reach.
+    /// Returns an error if it is below the generation to reach or the
+    /// exact catalog code conflicts with another selection.
     pub fn asked_within(self) -> Result<()> {
+        anyhow::ensure!(
+            self.exactly.is_none() || (self.generation.is_none() && self.at_least.is_none()),
+            "--exactly conflicts with --generation and --at-least"
+        );
         match (self.generation, self.at_least) {
             (Some(asked), Some(least)) if asked < least => Err(anyhow!(
                 "generation {asked} was asked for, below generation {least} given with \
-                 --at-least. Nothing was installed"
+                 --at-least"
             )),
             _ => Ok(()),
         }
     }
 
+    fn selected_generation(self) -> Option<u64> {
+        self.exactly
+            .map(|code| code.generation().get())
+            .or(self.generation)
+    }
+
     /// Whether `generation`, the one selected at `from`, reaches the
     /// generation to reach.
-    fn reached(self, from: &str, generation: u64) -> Result<()> {
+    fn reached(self, from: &str, generation: u64, install: bool) -> Result<()> {
         self.asked_within()?;
         match self.at_least {
             Some(least) if generation < least => Err(anyhow!(
                 "{}: the newest authenticated catalog there is generation {generation}, \
                  below generation {least} given with --at-least: the destination was rolled \
-                  back, or that catalog was never published there. Nothing was installed",
-                escaped_path(Path::new(from))
+                 back, or that catalog was never published there. {}",
+                escaped_path(Path::new(from)),
+                nothing_done(install)
             )),
             _ => Ok(()),
         }
@@ -797,8 +837,10 @@ pub struct Trusted {
     pub completed_versions: u64,
     /// What each other destination on record shows.
     pub witnesses: Vec<Witness>,
-    /// Whether the operator is asked: no generation to reach was given.
+    /// Whether the operator is asked for confirmation.
     pub ask: bool,
+    /// The catalog code it matched, if the operator gave one.
+    pub exactly: Option<CatalogCode>,
 }
 
 /// What another destination on record shows of the catalog.
@@ -842,11 +884,12 @@ async fn accepted(
     install: bool,
     confirm: impl AsyncFnOnce(&Trusted) -> Result<bool>,
 ) -> Result<()> {
-    if selection.generation.is_none()
+    if selection.selected_generation().is_none()
         && let Err(mut refused) =
             uncontradicted(&trusted.witnesses, trusted.generation, &trusted.at)
     {
-        refused.why.push_str(". Nothing was installed");
+        refused.why.push_str(". ");
+        refused.why.push_str(nothing_done(install));
         return Err(refused.into());
     }
     if confirm(trusted).await? {
@@ -857,7 +900,7 @@ async fn accepted(
         ))
     } else {
         Err(anyhow!(
-            "The catalog was not confirmed (type yes to use it)"
+            "Nothing was used: the catalog was not confirmed (type yes to use it)"
         ))
     }
 }
@@ -1158,7 +1201,7 @@ fn ensure_recipient_is_active(
 async fn keys_for(
     kind: DestinationKind,
     from: &str,
-    generation: Option<u64>,
+    selection: Selection,
     mnemonic: &Mnemonic,
     reference: Option<&Reference>,
 ) -> Result<(BackupKeys, Option<PublicKey>)> {
@@ -1167,7 +1210,7 @@ async fn keys_for(
     };
     let (_, own) = content_keypair(mnemonic)?;
     if own.as_bytes() != reference.public_key().as_bytes() {
-        let keys = recipient_keys(kind, from, generation, mnemonic, reference).await?;
+        let keys = recipient_keys(kind, from, selection, mnemonic, reference).await?;
         return Ok((keys, Some(own)));
     }
     let keys = backup_keys(mnemonic)?;
@@ -1192,7 +1235,7 @@ async fn keys_for(
 async fn recipient_keys(
     kind: DestinationKind,
     from: &str,
-    generation: Option<u64>,
+    selection: Selection,
     mnemonic: &Mnemonic,
     reference: &Reference,
 ) -> Result<BackupKeys> {
@@ -1208,17 +1251,24 @@ async fn recipient_keys(
                  not mounted): {err:#}"
         )
     })?;
-    let generation = match generation {
+    let generation = match selection.selected_generation() {
         Some(asked) => Generation::new(asked)?,
         None => store
             .highest()
             .await?
             .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?,
     };
-    let bytes = store
+    let bytes = match store
         .get_small(&ObjectKey::Head(generation), &HEAD_LENGTHS)
         .await
-        .map_err(|err| anyhow!("{from}: head {generation}: {err:#}"))?;
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Err(head_read_error(&store, generation, selection.exactly, err)
+                .await
+                .context(format!("{from}: head {generation}")));
+        }
+    };
     let slots = unauthenticated_slots(&bytes)?;
     let (private_key, _) = content_keypair(mnemonic)?;
     let opened = slots
@@ -1474,6 +1524,63 @@ pub(in crate::engine) async fn read_head(
     Ok((head, *blake3::hash(&bytes).as_bytes()))
 }
 
+#[derive(Debug)]
+enum ExactRefusal {
+    Missing(Generation),
+    Different(Generation),
+}
+
+impl fmt::Display for ExactRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(generation) => write!(
+                f,
+                "Catalog generation {generation} is not at this destination: it was pruned, or \
+                 never published there. Try another destination or note the code of a newer run"
+            ),
+            Self::Different(generation) => write!(
+                f,
+                "The catalog at generation {generation} is different from the one you noted. \
+                 Try another destination"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ExactRefusal {}
+
+fn exact_refusal_context(err: anyhow::Error, install: bool) -> anyhow::Error {
+    if err.is::<ExactRefusal>() {
+        err.context(nothing_done(install))
+    } else {
+        err
+    }
+}
+
+async fn head_read_error(
+    store: &Store,
+    generation: Generation,
+    exactly: Option<CatalogCode>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if exactly.is_some()
+        && (err.is::<Absent>()
+            || (!err.is::<Undecided>()
+                && matches!(store.head(&ObjectKey::Head(generation)).await, Ok(None))))
+    {
+        return ExactRefusal::Missing(generation).into();
+    }
+    err
+}
+
+fn check_catalog_code(exactly: Option<CatalogCode>, head: &Head) -> Result<()> {
+    anyhow::ensure!(
+        exactly.is_none_or(|code| code == CatalogCode::of(head.generation, &head.image_commitment)),
+        ExactRefusal::Different(head.generation)
+    );
+    Ok(())
+}
+
 const READER_IMAGE_FILE: &str = "reader-catalog.sqlite";
 pub(in crate::engine) const MAX_READER_ADVANCES: u8 = 3;
 
@@ -1601,6 +1708,7 @@ struct Staged {
     at: String,
     /// What the destination recovered from is called (its label).
     shown: String,
+    install: bool,
     rebound: Rebound,
     destinations: Vec<Destination>,
     /// The other local destinations on record, as they were, and those of
@@ -1650,6 +1758,7 @@ struct Found {
     newer: Option<u64>,
     head: Head,
     head_digest: [u8; 32],
+    exactly: Option<CatalogCode>,
     advances: u8,
 }
 
@@ -1683,7 +1792,7 @@ impl Found {
     async fn at(
         kind: DestinationKind,
         from: &str,
-        generation: Option<u64>,
+        selection: Selection,
         keys: &Identity,
         expect: Option<PublicKey>,
     ) -> Result<Self> {
@@ -1711,24 +1820,19 @@ impl Found {
             }
         };
 
-        let explicit = generation.is_some();
-        let (mut generation, newer) = match generation {
-            None => {
-                let newest = store.highest().await?.ok_or_else(|| {
-                    anyhow!("{from}: no catalog of the backup was published there")
-                })?;
-                (newest, None)
-            }
-            Some(asked) => {
-                let asked = Generation::new(asked)?;
-                (asked, newer_head(&store, keys, ident, asked).await)
-            }
+        let explicit = selection.selected_generation();
+        let mut generation = match explicit {
+            None => store
+                .highest()
+                .await?
+                .ok_or_else(|| anyhow!("{from}: no catalog of the backup was published there"))?,
+            Some(asked) => Generation::new(asked)?,
         };
         let mut advances = 0;
         let (head, head_digest) = loop {
             match read_head(&store, keys, ident, generation).await {
                 Ok(found) => break found,
-                Err(err) if !explicit && advances < MAX_READER_ADVANCES => {
+                Err(err) if explicit.is_none() && advances < MAX_READER_ADVANCES => {
                     let next = store.highest().await?;
                     let Some(next) = next.filter(|next| *next > generation) else {
                         return Err(err).with_context(|| format!("{from}: head {generation}"));
@@ -1736,8 +1840,19 @@ impl Found {
                     generation = next;
                     advances += 1;
                 }
-                Err(err) => return Err(err).with_context(|| format!("{from}: head {generation}")),
+                Err(err) => {
+                    return Err(head_read_error(&store, generation, selection.exactly, err)
+                        .await
+                        .context(format!("{from}: head {generation}")));
+                }
             }
+        };
+        check_catalog_code(selection.exactly, &head)
+            .with_context(|| format!("{from}: head {generation}"))?;
+        let newer = if explicit.is_some() {
+            newer_head(&store, keys, ident, generation).await
+        } else {
+            None
         };
         Ok(Self {
             ident,
@@ -1747,6 +1862,7 @@ impl Found {
             newer,
             head,
             head_digest,
+            exactly: selection.exactly,
             advances,
         })
     }
@@ -1783,7 +1899,17 @@ impl Found {
 
     async fn head_still_there(&self, keys: &Identity) -> Result<bool> {
         match read_head(&self.store, keys, self.ident, self.head.generation).await {
-            Ok((_, digest)) => Ok(digest == self.head_digest),
+            Ok((head, digest)) => {
+                check_catalog_code(self.exactly, &head)?;
+                Ok(digest == self.head_digest)
+            }
+            Err(err) if self.exactly.is_some() => {
+                Err(
+                    head_read_error(&self.store, self.head.generation, self.exactly, err)
+                        .await
+                        .context("the selected head could not be confirmed"),
+                )
+            }
             Err(err) => match self
                 .store
                 .head(&ObjectKey::Head(self.head.generation))
@@ -2017,6 +2143,7 @@ impl Found {
         Ok(Staged {
             at,
             shown,
+            install,
             rebound,
             destinations,
             others,
@@ -2131,6 +2258,7 @@ impl Found {
     ) -> Result<()> {
         self.store = self.afresh(staged, keys).await.context(Unconfirmed {
             shown: staged.shown.clone(),
+            install: staged.install,
         })?;
         let same = match self.binding {
             Binding::Local { directory, .. } => {
@@ -3663,7 +3791,14 @@ mod tests {
             .dest(0)?
             .to_str()
             .ok_or_else(|| anyhow!("destination path"))?;
-        let mut found = Found::at(DestinationKind::Filesystem, from, Some(1), &keys, None).await?;
+        let mut found = Found::at(
+            DestinationKind::Filesystem,
+            from,
+            Some(1).into(),
+            &keys,
+            None,
+        )
+        .await?;
         assert!(found.advance(&keys).await?);
         assert_eq!(found.head.generation.get(), 2);
         assert!(!found.advance(&keys).await?);

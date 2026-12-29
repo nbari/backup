@@ -24,9 +24,10 @@ pub fn command() -> Command {
              can show an older one. It is installed only when `yes` is typed on the \
              terminal, or without asking when the generation given with --at-least \
              (one that `run` or `verify` printed while the backup was healthy) is \
-             reached; below it nothing is installed. Another destination on record \
-             that holds a newer catalog refuses the recovery, unless --generation is \
-             given.\n\n\
+             reached; below it nothing is installed. --exactly uses the catalog named \
+             by a code printed by a healthy run or verify, without asking for confirmation. \
+             Another destination on record that holds a newer catalog refuses the recovery \
+             unless --generation or --exactly is given.\n\n\
              Stop the former host's scheduled runs before the recovered backup is run \
              or repaired: a backup has one writer. Then run `backup verify <name>` \
              (with --deep to read every pack) before relying on the other \
@@ -78,6 +79,16 @@ pub fn command() -> Command {
                      the founding phrase is used",
                 ),
         )
+        .arg(exactly())
+}
+
+fn exactly() -> Arg {
+    Arg::new("exactly")
+        .long("exactly")
+        .value_name("CODE")
+        .help("Use only the catalog named by this code (backup-catalog-...), without asking for confirmation")
+        .conflicts_with_all(["generation", "at-least"])
+        .requires("from")
 }
 
 pub(super) fn read_from(command: Command) -> Command {
@@ -93,6 +104,7 @@ pub(super) fn read_from(command: Command) -> Command {
             .help("Refuse a catalog below this generation. Use one that reaches it without asking for confirmation")
             .value_parser(clap::value_parser!(u64).range(1..))
             .requires("from"))
+        .arg(exactly())
         .arg(Arg::new("reference").long("reference").value_name("REFERENCE")
             .help("Use a recipient's phrase and backup reference (backup-ref-...) instead of the founding phrase")
             .requires("from"))
@@ -194,6 +206,39 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("a generation below --at-least was taken"))?;
         assert_eq!(err.exit_code(), 2);
         assert!(parsed(&["--at-least", "0"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exactly_requires_from_and_conflicts_with_other_selections() -> anyhow::Result<()> {
+        for command in [
+            command(),
+            super::super::cmd_restore::command(),
+            super::super::cmd_view::command(),
+        ] {
+            let name = command.get_name();
+            let exact = ["--exactly", "backup-catalog-1-00"];
+            let mut base = vec![name, "t"];
+            if name == "restore" {
+                base.extend(["--into", "/out"]);
+            }
+            let from = || base.iter().copied().chain(["--from", "/a"]);
+            command.clone().try_get_matches_from(from().chain(exact))?;
+            for conflict in ["--generation", "--at-least"] {
+                let error = command
+                    .clone()
+                    .try_get_matches_from(from().chain(exact).chain([conflict, "1"]))
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("{name} allowed --exactly with {conflict}"))?;
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+            }
+            let error = command
+                .clone()
+                .try_get_matches_from(base.iter().copied().chain(exact))
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("{name} allowed --exactly without --from"))?;
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{error}");
+        }
         Ok(())
     }
 }

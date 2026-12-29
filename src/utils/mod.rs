@@ -1,4 +1,5 @@
 pub(crate) mod attributes;
+pub mod catalog_code;
 pub mod chunk;
 pub mod crypto;
 pub mod cutter;

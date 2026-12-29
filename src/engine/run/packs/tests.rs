@@ -31,6 +31,7 @@ async fn a_pack_finalization_error_fails_the_store_phase() -> Result<()> {
                 store: Store::Local(LocalStore::new(root.join(id.to_string()))),
                 ident: None,
                 seen: 0,
+                admitted_tip: None,
             })
             .collect(),
     );

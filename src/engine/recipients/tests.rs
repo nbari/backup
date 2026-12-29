@@ -377,6 +377,42 @@ async fn each_recipient_restores_with_its_own_phrase_alone() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_recipient_recovers_the_exact_catalog_with_a_reference() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let added = fx.add(PHRASE_B, &fx.phrase)?;
+    fx.run().await?;
+    let report = crate::engine::verify::verify(&fx.cfg, "t", None, None).await?;
+    let code = report
+        .heads
+        .first()
+        .and_then(|head| head.catalog_code)
+        .context("no confirmed code")?;
+    fx.run().await?;
+
+    let cfg = fx.tmp.path().join("recipient-exact");
+    crate::engine::create::make_config_dir(&cfg)?;
+    let recovered = Recovery::begin(&cfg, "t")?
+        .recover_recipient(
+            &fx.dest(0)?.to_string_lossy(),
+            &added.reference,
+            crate::engine::recover::Selection {
+                exactly: Some(code),
+                ..Default::default()
+            },
+            || Ok(Zeroizing::new(PHRASE_B.to_string())),
+            |trusted| {
+                assert!(!trusted.ask);
+                assert!(matches!(trusted.witnesses.as_slice(), [witness]
+                if matches!(witness.seen, crate::engine::recover::Witnessed::Newer(3))));
+                Ok(true)
+            },
+        )
+        .await?;
+    assert_eq!((recovered.generation, recovered.newer), (2, Some(3)));
+    Ok(())
+}
+
 /// A recipient recovers from one destination alone, with their phrase and
 /// the reference: the source, the other destination and the configuration
 /// are gone.

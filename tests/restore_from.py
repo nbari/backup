@@ -1,6 +1,7 @@
 """Exercise published reads and the binary stdout contract through a PTY."""
 
 import errno
+import json
 import os
 from pathlib import Path
 import random
@@ -60,10 +61,18 @@ def exercise(binary, root):
                                  "--to", str(witness)),
                              capture_output=True, check=True)
     phrase = re.search(rb"\[ ([a-z ]+) \]", created.stdout).group(1)
-    subprocess.run(cmd("run", "t"), capture_output=True, check=True)
+    report = subprocess.run(cmd("run", "t", "--json"), capture_output=True, check=True)
+    disk_result, witness_result = json.loads(report.stdout)["destinations"]
+    code = disk_result["catalog_code"]
+    assert code and code == witness_result["catalog_code"], report.stdout
     offline = ("--from", str(disk), "--temp-dir", str(scratch))
     saved = tree(disk)
     saved_witness = tree(witness)
+
+    mistyped = subprocess.run(cmd("view", "t", *offline, "--exactly", "backup-catalog-1-00",
+                                  cfg=missing), capture_output=True)
+    assert mistyped.returncode == 1 and b"catalog code" in mistyped.stderr.lower(), mistyped
+    assert b"typing error" in mistyped.stderr and b"backup-catalog-1-00" not in mistyped.stderr
 
     def unchanged(dest):
         assert not missing.exists()
@@ -90,6 +99,10 @@ def exercise(binary, root):
 
     listing, err = read(("view", "t", "--depth", "0", *offline), confirm=True)
     assert (b"raw-\\xFF" if name != "portable-name" else b"portable-name") in listing, listing
+    unchanged(saved)
+    exact_listing, err = read(("view", "t", "--depth", "0", *offline, "--exactly", code))
+    assert exact_listing == listing, exact_listing
+    assert b"given with --exactly" in err and b"--at-least" not in err, err
     unchanged(saved)
     with Terminal(root, cmd("view", "t", *offline, cfg=missing), split=True) as tty:
         tty.until(b"mnemonic")
@@ -147,6 +160,9 @@ def exercise(binary, root):
     stdout, err = read((*stream, *offline), confirm=True, extra={"RUST_LOG": "backup=debug"})
     assert stdout == data
     assert b"catalog generation 1" in err, err
+    unchanged(saved)
+    stdout, err = read((*stream, *offline, "--exactly", code))
+    assert stdout == data and b"catalog generation 1" in err, err
     unchanged(saved)
     stdout, err = read(stream, cfg=config)
     assert stdout == data
@@ -231,6 +247,32 @@ def exercise(binary, root):
     assert stdout == data[:first[2]], len(stdout)
     assert b"standard output is incomplete" in err and b"cannot read chunk 1" in err, err
     unchanged(damaged_tree)
+
+    with packed.open("r+b") as repaired:
+        repaired.seek(offset)
+        repaired.write(original_byte)
+    for _ in range(2):
+        report = subprocess.run(cmd("run", "t", "--json"), capture_output=True, check=True)
+    latest = json.loads(report.stdout)["destinations"][0]["catalog_code"]
+    assert latest and latest != code
+    old_head, = disk.glob("*/heads/1")
+    subprocess.run(cmd("prune", "t", "--keep-last", "3"), capture_output=True, check=True)
+    assert not old_head.exists()
+    for args in (("view", "t", *offline), (*stream, *offline)):
+        stdout, err = read((*args, "--exactly", code), status=1)
+        assert not stdout and b"Catalog generation 1 is not at this destination: it was pruned, or never published there" in err, err
+        assert b"Nothing was used" in err and b"Nothing was installed" not in err, err
+        assert b"code of a newer run" in err, err
+        assert not list(scratch.iterdir()) and not missing.exists()
+    recovery_config = root / "recovery"
+    recovery_config.mkdir(mode=0o700)
+    _, err = read(("recover", "t", "--from", str(disk), "--exactly", code),
+                  cfg=recovery_config, status=1)
+    assert b"Nothing was installed" in err and b"pruned" in err, err
+    assert {path.name for path in recovery_config.iterdir()} == {"t.lock"}
+    summary, _ = read(("recover", "t", "--from", str(disk), "--exactly", latest),
+                      cfg=recovery_config)
+    assert b"catalog generation 3" in summary and (recovery_config / "t.db").is_file(), summary
 
 
 if __name__ == "__main__":

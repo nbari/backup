@@ -359,6 +359,11 @@ fn print_result(name: &str, result: &RunBackupResult, dry_run: bool) {
             for line in destination_lines(result.version, &result.destinations, now) {
                 println!("{line}");
             }
+            super::print_catalog_codes(result.destinations.iter().filter_map(|destination| {
+                destination
+                    .catalog_code
+                    .map(|code| (destination.target.as_str(), code))
+            }));
         }
     }
     println!(
@@ -441,11 +446,10 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             return work;
         };
 
-        if !globals.quiet && (json || work.is_ok()) {
-            report_scan(&result, json, exclude_caches, dry_run);
-        }
-
         let work_completed = work.is_ok();
+        if !globals.quiet && (json || work_completed) {
+            report_scan(&result, json, exclude_caches, (dry_run, work_completed));
+        }
         let failures = work.and_then(|()| {
             destination_failures(
                 &backup_name,
@@ -484,7 +488,12 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
     Ok(())
 }
 
-fn report_scan(result: &RunBackupResult, json: bool, exclude_caches: bool, dry_run: bool) {
+fn report_scan(
+    result: &RunBackupResult,
+    json: bool,
+    exclude_caches: bool,
+    (dry_run, finished): (bool, bool),
+) {
     if !json {
         print_scan(result, exclude_caches, dry_run);
     }
@@ -493,6 +502,13 @@ fn report_scan(result: &RunBackupResult, json: bool, exclude_caches: bool, dry_r
     }
     if result.warnings.more() != 0 {
         eprintln!("{} more warnings", result.warnings.more());
+    }
+    if finished && !dry_run {
+        for site in &result.destinations {
+            if site.catalog_code.is_none() && matches!(site.outcome, DestinationOutcome::Supplied) {
+                super::warn_missing_catalog_code(&site.target);
+            }
+        }
     }
 }
 
@@ -559,6 +575,7 @@ fn json_report<'a>(
                 "holds_latest": coverage.then_some(dest.held),
                 "sealed_latest": coverage.then_some(dest.sealed),
                 "floor_generation": dest.generation,
+                "catalog_code": dest.catalog_code.map(|code| code.to_string()),
                 "latest_sealed_version": dest.latest_sealed,
                 "reason": reason,
             })
@@ -1272,6 +1289,7 @@ mod tests {
     #[test]
     fn each_destination_gets_a_line() {
         let report = |target: &str, stored, (held, sealed), outcome| DestinationReport {
+            catalog_code: None,
             id: 1,
             kind: crate::storage::DestinationKind::Filesystem,
             work: DestinationWork::CoverageKnown,
@@ -1342,6 +1360,7 @@ mod tests {
     #[test]
     fn allow_absent_needs_a_seal_whatever_the_destinations_are() {
         let report = |target: &str, held, outcome| DestinationReport {
+            catalog_code: None,
             id: 1,
             kind: crate::storage::DestinationKind::Filesystem,
             work: DestinationWork::CoverageKnown,
@@ -1388,6 +1407,7 @@ mod tests {
     #[test]
     fn an_absent_disk_fails_the_run_only_when_nothing_seals_the_version() {
         let report = |target: &str, sealed, outcome| DestinationReport {
+            catalog_code: None,
             id: 1,
             kind: crate::storage::DestinationKind::Filesystem,
             work: DestinationWork::CoverageKnown,

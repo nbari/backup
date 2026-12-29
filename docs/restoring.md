@@ -68,7 +68,10 @@ to use an added recipient's phrase. It fetches and checks the catalog as
 witnesses. The generation, latest version and completion time are shown before
 you type `yes`. Use `--generation` to select a retained publication or
 `--at-least` to require a minimum generation and skip typed confirmation
-when it is met. `--version` selects a file snapshot within that publication.
+when it is met. Use `--exactly CODE` to select the publication named by a
+catalog code you recorded and skip typed confirmation when it matches.
+`--exactly` conflicts with `--generation` and `--at-least`. `--version`
+selects a file snapshot within the chosen publication.
 
 Only the chosen destination supplies file content. If the selected version
 is incomplete on record there, the command reports the newest version it

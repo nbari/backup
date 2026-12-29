@@ -191,6 +191,11 @@ host that somebody else controls at that moment can read the phrase.
   give `--generation` a publication that you checked in another way and that is
   still whole: naming a generation skips the refusal for other publications at
   the other destinations.
+  `--at-least` checks only the generation. With a code recorded while the
+  backup was healthy, `--exactly` also checks which catalog was published at
+  that generation, even if someone has the catalog key. A code recorded
+  from an attacker's publication names that catalog. A code cannot keep a
+  head from being pruned or prove anything about newer versions.
   Recipients who received the backup's catalog key keep it when they are
   removed.
   Content still needs the mnemonic to decrypt. Keyring/TPM-backed key storage is future work.

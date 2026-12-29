@@ -89,8 +89,10 @@ troubles. A check takes no writer lock and asks for no mnemonic: it checks
 each destination's marker, and a newer head, with the key cache. `verify
 --repair` refuses such a destination as a run does, and prints the generation
 on record at each destination it admitted. `run` prints the catalog generation of each destination it
-supplied (`catalog generation 42`). Keep these numbers, in the log of a
-scheduled run for example: `recover --at-least` takes one.
+supplied (`catalog generation 42`). Both commands also print one catalog
+code per distinct confirmed catalog and name the destinations that hold it.
+Keep a code from a healthy check or run for `recover --exactly`.
+`recover --at-least` takes a generation number.
 
 ## Repair
 
@@ -196,6 +198,7 @@ Within one schema number, fields are only added.
 | `reason` | string or null | Brief explanation for a refusal, a remaining problem, or a detached destination. Null where no explanation applies. Detailed errors appear on stderr. |
 | `packs` | object or null | Pack check results, described below. Null when pack checks did not run there. |
 | `owed_chunks` | integer or null | Chunks owed by the catalog at this destination, after repair if requested. Null when coverage could not be checked. A read-only check reports physical pack loss separately and leaves the catalog's counts as recorded. |
+| `catalog_code` | string or null | Code for `recover --exactly`. Null when no current head there was authenticated and confirmed by the catalog. |
 | `catalog` | object or null | Catalog and marker results, described below. Null when those checks could not run, for example when a disk is away. |
 
 | Pack field | Type | Meaning |

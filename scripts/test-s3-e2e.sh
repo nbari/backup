@@ -3,8 +3,9 @@
 # with a disk and a bucket, `run`, `verify --deep`, `restore`, then, with the
 # configuration directory gone, `recover` from the bucket alone (confirmed
 # with `yes`), `restore` again, a `run` that publishes there again, and a
-# `recover` with `--at-least` the generation that run printed, which asks
-# nothing. Then a second backup, kept on a disk alone for two runs, is given
+# `recover` with `--at-least` the generation that run printed and with
+# `--exactly` the catalog code both run and verify printed. Neither asks
+# for confirmation. Then a second backup, kept on a disk alone for two runs, is given
 # a destination in the bucket under a prefix of its own: the next run fills
 # it from the disk, `verify --deep` finds it whole, and `prune` keeps only
 # the latest version. With the disk and the configuration gone it is
@@ -168,12 +169,24 @@ if "$bin" -c "$cfg" run e2e >"$work/run.log" 2>&1; then
 fi
 grep -q "^  ${target}: .*version 2 can be recovered from here alone" "$work/run.log" ||
   fail "the run said: $(cat "$work/run.log")"
+reached="$(generation_of "$work/run.log")"
+[[ "$reached" == 2 ]] || fail "the run printed no catalog generation: $(cat "$work/run.log")"
+code_line="$(grep '^Catalog code ' "$work/run.log" | grep -F " ($target)" || true)"
+if [[ ! "$code_line" =~ ^Catalog\ code\ (backup-catalog-${reached}-[0-9a-f]{40})\  ]]; then
+  fail "the run printed no catalog code for generation $reached: $(shown "$work/run.log")"
+fi
+code="${BASH_REMATCH[1]}"
+[[ "$code_line" == "Catalog code $code ($target)" ]] ||
+  fail "the run printed an unexpected catalog code line: $(shown "$work/run.log")"
 "$bin" -c "$cfg" verify e2e --deep >"$work/verify.log" 2>&1 || true
-# The bucket is named only by its catalog head, which is the one on record.
-grep -qFx "  ${target}: generation 2 (version 2), as on record" "$work/verify.log" ||
+# The bucket is named only by its catalog head and the same code as in the run.
+head_line="  ${target}: generation 2 (version 2), as on record"
+grep -qFx "$head_line" "$work/verify.log" ||
   fail "verify told no catalog head of the bucket: $(cat "$work/verify.log")"
+[[ "$(grep -Fxc "$code_line" "$work/verify.log")" == 1 ]] ||
+  fail "verify did not print the run's catalog code once: $(shown "$work/verify.log")"
 if grep -F "$target" "$work/verify.log" |
-  grep -vFx "  ${target}: generation 2 (version 2), as on record" >/dev/null ||
+  grep -vFx -e "$head_line" -e "$code_line" >/dev/null ||
   grep -Eq '^(Gone or damaged pack copies|Missing chunk copies)' "$work/verify.log"; then
   fail "verify said: $(cat "$work/verify.log")"
 fi
@@ -182,8 +195,6 @@ grep -q "across 2 destination(s)" "$work/verify.log" ||
 
 # Another host recovers with the generation the run printed: it is reached,
 # so nothing is asked, and only the mnemonic is typed.
-reached="$(generation_of "$work/run.log")"
-[[ "$reached" == 2 ]] || fail "the run printed no catalog generation: $(cat "$work/run.log")"
 cfg="$work/at-least"
 mkdir -p "$cfg"
 typed "$bin" -c "$cfg" recover e2e --from "$target" --at-least "$reached" >"$work/at-least.log"
@@ -191,6 +202,16 @@ grep -q "Recovered \"e2e\" from ${target}: version 2 is its latest" "$work/at-le
   fail "recover --at-least said: $(shown "$work/at-least.log")"
 if grep -q "Type yes" "$work/at-least.log"; then
   fail "recover --at-least asked: $(shown "$work/at-least.log")"
+fi
+
+# The same bucket can be recovered by the code both commands agreed on.
+cfg="$work/exactly"
+mkdir -p "$cfg"
+typed "$bin" -c "$cfg" recover e2e --from "$target" --exactly "$code" >"$work/exactly.log"
+grep -q "Recovered \"e2e\" from ${target}: version 2 is its latest" "$work/exactly.log" ||
+  fail "recover --exactly said: $(shown "$work/exactly.log")"
+if grep -q "Type yes" "$work/exactly.log"; then
+  fail "recover --exactly asked: $(shown "$work/exactly.log")"
 fi
 
 # A backup on a disk alone, for two runs; its third adds the bucket.

@@ -967,6 +967,7 @@ pub(super) async fn checked_retention_credit(
         store: outlet.store.clone(),
         ident: Some(outlet.ident),
         seen: outlet.seen,
+        admitted_tip: None,
     };
     // The caller already authenticated the tip and matched its digest to
     // this credit. Check the rest of the closure once, by digest.
@@ -1684,6 +1685,7 @@ fn usable_stores(
             },
             ident: destination.ident,
             seen: 0,
+            admitted_tip: None,
         });
     }
     Ok((stores, unopened))
@@ -1710,6 +1712,7 @@ async fn admit_stores(
             Ok(admission) => admitted.push(Dest {
                 store: admission.store,
                 seen: admission.seen,
+                admitted_tip: admission.tip,
                 ..dest
             }),
             Err(err) => {
@@ -1750,6 +1753,7 @@ struct Dest {
     ident: Option<[u8; 16]>,
     /// The highest generation found there when it was admitted.
     seen: u64,
+    admitted_tip: Option<destination::Tip>,
 }
 
 impl Dest {

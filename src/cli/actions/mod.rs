@@ -17,6 +17,28 @@ use crate::{cli::globals::GlobalArgs, engine::lock::CatalogLock, storage::retent
 use anyhow::Result;
 use std::{ffi::OsString, io::Write, path::PathBuf};
 
+fn print_catalog_codes<'a>(
+    destinations: impl Iterator<Item = (&'a str, crate::utils::catalog_code::CatalogCode)>,
+) {
+    let mut by_code = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (label, code) in destinations {
+        by_code
+            .entry(code)
+            .or_default()
+            .push(crate::utils::format::escaped_text(label));
+    }
+    for (code, labels) in by_code {
+        println!("Catalog code {code} ({})", labels.join(", "));
+    }
+}
+
+fn warn_missing_catalog_code(label: &str) {
+    let label = crate::utils::format::escaped_text(label);
+    eprintln!(
+        "Warning: {label}: no confirmed catalog code. Keep the last code you recorded and run the backup again."
+    );
+}
+
 /// Take the lock of backup `name` for a command that writes to it.
 ///
 /// Called before the command does anything else, so one that finds another
@@ -191,12 +213,7 @@ pub enum Action {
         name: String,
         /// The destination to recover from.
         from: String,
-        /// The generation of the publication to recover from: the latest
-        /// when there is none.
-        generation: Option<u64>,
-        /// The generation the catalog recovered must reach: below it nothing
-        /// is installed, and once it is reached nothing is asked.
-        at_least: Option<u64>,
+        selection: crate::engine::recover::Selection,
         /// The backup reference a recipient is given with their phrase.
         reference: Option<String>,
     },

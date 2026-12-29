@@ -1,4 +1,8 @@
 use crate::cli::actions::Action;
+use crate::{
+    engine::recover::{ReadFrom, Selection},
+    utils::catalog_code::CatalogCode,
+};
 use anyhow::{Result, anyhow};
 use clap::ArgMatches;
 
@@ -12,19 +16,29 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .get_one("from")
             .cloned()
             .ok_or_else(|| anyhow!("A destination is required"))?,
-        generation: matches.get_one("generation").copied(),
-        at_least: matches.get_one("at-least").copied(),
+        selection: selection(matches)?,
         reference: matches.get_one("reference").cloned(),
     })
 }
 
-pub(super) fn read_from(matches: &ArgMatches) -> Option<crate::engine::recover::ReadFrom> {
-    Some(crate::engine::recover::ReadFrom {
-        destination: matches.get_one::<String>("from")?.clone(),
+pub(super) fn read_from(matches: &ArgMatches) -> Result<Option<ReadFrom>> {
+    let Some(destination) = matches.get_one::<String>("from") else {
+        return Ok(None);
+    };
+    Ok(Some(ReadFrom {
+        destination: destination.clone(),
         reference: matches.get_one("reference").cloned(),
-        selection: crate::engine::recover::Selection {
-            generation: matches.get_one("generation").copied(),
-            at_least: matches.get_one("at-least").copied(),
-        },
+        selection: selection(matches)?,
+    }))
+}
+
+fn selection(matches: &ArgMatches) -> Result<Selection> {
+    Ok(Selection {
+        generation: matches.get_one("generation").copied(),
+        at_least: matches.get_one("at-least").copied(),
+        exactly: matches
+            .get_one::<String>("exactly")
+            .map(|text| CatalogCode::parse(text))
+            .transpose()?,
     })
 }
