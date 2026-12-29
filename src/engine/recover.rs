@@ -1429,15 +1429,15 @@ async fn witness(
     }
 }
 
-/// Lock `config_dir` for a recovery: the lock holds as long as the file that
-/// is given does. Only recoveries take it.
+/// Lock `config_dir` for a recovery: the lock holds as long as what is given
+/// does. Only recoveries take it.
 ///
 /// # Errors
 /// Returns an error if another recovery holds it, or it cannot be taken.
-fn lock_directory(config_dir: &Path) -> Result<std::fs::File> {
+fn lock_directory(config_dir: &Path) -> Result<super::lock::HeldLock> {
     let directory = std::fs::File::open(config_dir)?;
     match directory.try_lock() {
-        Ok(()) => Ok(directory),
+        Ok(()) => Ok(super::lock::HeldLock::of(directory)),
         Err(std::fs::TryLockError::WouldBlock) => Err(anyhow!(
             "Another recovery is at work in this configuration directory; nothing was changed. \
              Try again when it has finished"

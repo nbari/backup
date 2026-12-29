@@ -20,7 +20,7 @@ use std::{
 };
 
 pub(crate) const SHORTAGE_SUFFIX: &str = ".shortage";
-const PROBE_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const PROBE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_PERCENT_THRESHOLD: u64 = 50 * 1024 * 1024 * 1024;
 pub(crate) const S3_SCOPE: &str = "Counts recorded pack copies, acknowledged manifests, minimum head sizes and the marker. Catalog pieces, extra head bytes, unconfirmed and untracked objects, other backups, older S3 object versions and uploads in progress are excluded.";
 

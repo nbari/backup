@@ -339,7 +339,7 @@ fn migration_reader_lock_lives_with_borrowed_pool_and_attached_connection() -> R
     };
     // An r2d2 worker can still be opening an idle connection after the
     // catalog is dropped. Wait until the holders left are the ones kept here.
-    let settled = |held: &Weak<crate::engine::lock::ReaderLock>, holders: usize| -> Result<()> {
+    let settled = |held: &Weak<crate::engine::lock::HeldLock>, holders: usize| -> Result<()> {
         // Long enough for a loaded machine; the wait ends as soon as it can.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         // The last holder is no longer counted a moment before it unlocks.

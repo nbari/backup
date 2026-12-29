@@ -89,7 +89,7 @@ pub struct CatalogLock {
     path: PathBuf,
     file: File,
     /// Only the exceptional rollback path keeps the reader gate for the command.
-    pub(crate) rollback_gate: std::sync::OnceLock<std::sync::Arc<ReaderLock>>,
+    pub(crate) rollback_gate: std::sync::OnceLock<std::sync::Arc<HeldLock>>,
     /// The process that took the lock.
     owner: u32,
 }
@@ -296,24 +296,34 @@ fn check_lock_identity(directory: &OwnedFd, lock: &Path, catalog: &Path) -> std:
     Ok(())
 }
 
-/// The independent lock held by readers, and exclusively by a migration, until
-/// it is dropped. It is unlocked then, not only closed, and by the process that
-/// took it alone, as a [`CatalogLock`] is and for the same reasons.
+/// A locked file, until it is dropped. It is unlocked then, not only closed,
+/// and by the process that took the lock alone, as a [`CatalogLock`] is and for
+/// the same reasons.
 #[derive(Debug)]
-pub(crate) struct ReaderLock {
+pub(crate) struct HeldLock {
     file: File,
     /// The process that took the lock.
     owner: u32,
 }
 
+impl HeldLock {
+    /// Of a file that this process has just locked.
+    pub(crate) fn of(file: File) -> Self {
+        Self {
+            file,
+            owner: std::process::id(),
+        }
+    }
+}
+
 #[cfg(test)]
-impl rustix::fd::AsFd for ReaderLock {
+impl rustix::fd::AsFd for HeldLock {
     fn as_fd(&self) -> rustix::fd::BorrowedFd<'_> {
         self.file.as_fd()
     }
 }
 
-impl Drop for ReaderLock {
+impl Drop for HeldLock {
     fn drop(&mut self) {
         if std::process::id() == self.owner {
             let _ = self.file.unlock();
@@ -321,7 +331,8 @@ impl Drop for ReaderLock {
     }
 }
 
-pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<ReaderLock> {
+/// The independent lock held by readers, and exclusively by a migration.
+pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<HeldLock> {
     if exclusive {
         let parent = db
             .parent()
@@ -336,7 +347,7 @@ pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<ReaderLock> {
     lock_reader_file(db, &path, file, false)
 }
 
-pub(crate) fn exclusive_reader_lock(directory: &OwnedFd, db: &Path) -> Result<ReaderLock> {
+pub(crate) fn exclusive_reader_lock(directory: &OwnedFd, db: &Path) -> Result<HeldLock> {
     let path = db.with_extension("read");
     let file = open_reader_lock(db, &path, Some(directory))?;
     lock_reader_file(db, &path, file, true)
@@ -344,7 +355,7 @@ pub(crate) fn exclusive_reader_lock(directory: &OwnedFd, db: &Path) -> Result<Re
 
 /// When a catalog is already being read as immutable, its directory may
 /// prevent opening the lock file. An opened file must still be locked.
-pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<ReaderLock>> {
+pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<HeldLock>> {
     let path = db.with_extension("read");
     let Ok(file) = open_reader_lock(db, &path, None) else {
         return Ok(None);
@@ -352,7 +363,7 @@ pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<ReaderLock>> {
     lock_reader_file(db, &path, file, false).map(Some)
 }
 
-fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Result<ReaderLock> {
+fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Result<HeldLock> {
     use rustix::fs::{FlockOperation, flock};
     let operation = if exclusive {
         FlockOperation::NonBlockingLockExclusive
@@ -360,10 +371,7 @@ fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Resu
         FlockOperation::NonBlockingLockShared
     };
     match flock(&file, operation) {
-        Ok(()) => Ok(ReaderLock {
-            file,
-            owner: std::process::id(),
-        }),
+        Ok(()) => Ok(HeldLock::of(file)),
         Err(rustix::io::Errno::WOULDBLOCK) => Err(CatalogBusy {
             name: db
                 .file_stem()

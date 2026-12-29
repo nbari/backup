@@ -98,30 +98,48 @@ fn text(report: &Report) -> Result<String> {
     Ok(String::from_utf8(out)?)
 }
 
+/// A probe is given up after [`capacity::PROBE_LIMIT`], and status then ends and
+/// frees what it holds. So a gate found free later than that proves nothing (the
+/// machine was too busy), and the probe is looked at again.
 #[tokio::test]
 async fn status_releases_the_reader_gate_before_probing_a_disk() -> Result<()> {
-    use std::sync::{Arc, mpsc};
+    use std::{
+        sync::{Arc, mpsc},
+        time::Instant,
+    };
 
     let backup = Backup::new(1)?;
-    let catalog = backup.cfg.join("t.db");
-    let (send, receive) = mpsc::channel();
-    let report = capacity::TEST_PROBE
-        .scope(
-            Arc::new(move |_| {
-                let acquired = crate::engine::lock::reader_lock(&catalog, true).is_ok();
-                let _ = send.send(acquired);
-                None
-            }),
-            async { backup.status(0, None) },
-        )
-        .await?;
-    assert!(
-        receive.try_recv().context("no disk probe")?,
-        "reader gate was held during disk probe"
-    );
-    let (_, measurement) = report.capacity.first_key_value().context("capacity")?;
-    assert_eq!(measurement.pressure, capacity::Pressure::Unknown);
-    Ok(())
+    for _ in 0..10 {
+        let catalog = backup.cfg.join("t.db");
+        let (send, receive) = mpsc::channel();
+        let started = Instant::now();
+        let report = capacity::TEST_PROBE
+            .scope(
+                Arc::new(move |_| {
+                    // A thread of the pool can still be closing a connection
+                    // after the catalog is dropped. A gate that status itself
+                    // holds stays held for all of this wait.
+                    let until = Instant::now() + capacity::PROBE_LIMIT / 2;
+                    let mut free = crate::engine::lock::reader_lock(&catalog, true).is_ok();
+                    while !free && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(5));
+                        free = crate::engine::lock::reader_lock(&catalog, true).is_ok();
+                    }
+                    let _ = send.send((free, started.elapsed()));
+                    None
+                }),
+                async { backup.status(0, None) },
+            )
+            .await?;
+        let (_, measurement) = report.capacity.first_key_value().context("capacity")?;
+        assert_eq!(measurement.pressure, capacity::Pressure::Unknown);
+        match receive.try_recv() {
+            Ok((false, _)) => anyhow::bail!("reader gate was held during disk probe"),
+            Ok((true, after)) if after < capacity::PROBE_LIMIT => return Ok(()),
+            _ => {}
+        }
+    }
+    anyhow::bail!("no disk probe in time")
 }
 
 #[tokio::test]
