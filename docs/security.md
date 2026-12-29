@@ -3,6 +3,10 @@
 What each key can do, and what a stolen one gives away.
 See the [overview](../README.md) and the [command reference](commands.md).
 
+We know of no independent audit of the program or of the way it uses encryption.
+To report a security problem in private, follow the
+[security policy](../.github/SECURITY.md).
+
 Backups are designed around an untrusted remote store: the backup host holds
 the public key and the cached naming and catalog keys. It never stores the
 content-decryption (private) key, and with a usable key cache a run does not
