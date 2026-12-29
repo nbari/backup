@@ -981,6 +981,21 @@ fn run_with_unreadable_directory_writes_json_when_stderr_is_full() -> Result<()>
             &sample(&[json!({"path": escaped_path(&locked)})])
         );
     }
+    let mut command = fx.command();
+    command
+        .args(["run", "t", "--strict"])
+        .stdout(closed_stream()?);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    let output = command.output();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+    let output = output?;
+    status(&output, 3)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("the strict run found unreadable paths"),
+        "{stderr}"
+    );
+    assert!(SqliteCatalog::open_to_read(&fx.config.join("t.db"))?.is_completed_version(3)?);
     Ok(())
 }
 
@@ -1847,6 +1862,112 @@ fn closed_stdout_returns_an_error_without_a_panic() -> Result<()> {
         assert!(!stderr.contains("panicked"), "{stderr}");
     }
     status(&fx.run(&["verify", "t"])?, 0)?;
+    Ok(())
+}
+
+fn closed_stream() -> Result<Stdio> {
+    let (writer, reader) = UnixStream::pair()?;
+    drop(reader);
+    Ok(Stdio::from(OwnedFd::from(writer)))
+}
+
+#[test]
+fn unwritable_text_output_fails_after_the_command_finishes() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let catalog = || SqliteCatalog::open_to_read(&fx.config.join("t.db"));
+    let failed_report = |output: Output| -> Result<String> {
+        status(&output, 1)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            stderr.contains("The output could not be written"),
+            "{stderr}"
+        );
+        Ok(stderr)
+    };
+    let run = fx
+        .command()
+        .args(["run", "t"])
+        .stdout(closed_stream()?)
+        .output()?;
+    assert!(failed_report(run)?.contains("Version 1 is stored"));
+    assert!(catalog()?.is_completed_version(1)?);
+    assert!(catalog()?.version_seals(1)?.iter().all(|site| site.sealed));
+
+    for args in [["verify", "t"], ["show", "t"], ["status", "t"]] {
+        let output = fx.command().args(args).stdout(closed_stream()?).output()?;
+        assert!(failed_report(output)?.contains("Broken pipe"));
+    }
+
+    fs::write(&fx.source, b"different version")?;
+    #[cfg(target_os = "linux")]
+    {
+        let run = fx
+            .command()
+            .args(["run", "t"])
+            .stdout(fs::OpenOptions::new().write(true).open("/dev/full")?)
+            .output()?;
+        let stderr = failed_report(run)?;
+        assert!(stderr.contains("No space left on device"), "{stderr}");
+        assert!(stderr.contains("Version 2 is stored"), "{stderr}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    status(&fx.run(&["run", "t"])?, 0)?;
+
+    let prune = fx
+        .command()
+        .args(["prune", "t", "--keep-last", "1", "--yes"])
+        .stdout(closed_stream()?)
+        .output()?;
+    failed_report(prune)?;
+    assert!(!catalog()?.is_completed_version(1)?);
+    assert!(catalog()?.is_completed_version(2)?);
+    Ok(())
+}
+
+#[test]
+fn closed_stderr_keeps_the_usage_error_status() -> Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_backup"))
+        .args(["show", "--config", "s3://host/bucket"])
+        .stderr(closed_stream()?)
+        .output()?;
+    status(&output, 2)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wal_shared_memory_resize_failure_names_the_configuration_directory() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    for action in ["run", "status"] {
+        // A small file size limit makes SQLite's attempt to grow a new
+        // -shm file fail with EFBIG, another cause of SQLITE_IOERR_SHMSIZE.
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 1 || exit 99; exec \"$@\"",
+                "sh",
+            ])
+            .arg(env!("CARGO_BIN_EXE_backup"))
+            .arg("-c")
+            .arg(&fx.config)
+            .args([action, "t"])
+            .env_remove("RUST_LOG")
+            .output()?;
+        status(&output, 1)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("4874"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "SQLite could not extend its shared memory file in the configuration directory {}. \
+                 The disk or quota on this machine may be out of space",
+                escaped_path(&fx.config)
+            )),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("once there is space"), "{stderr}");
+    }
+    assert!(SqliteCatalog::open_to_read(&fx.config.join("t.db"))?.is_completed_version(1)?);
     Ok(())
 }
 

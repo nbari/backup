@@ -1,3 +1,4 @@
+use super::output::Output;
 use crate::{
     cli::{actions::Action, globals::GlobalArgs},
     engine::status,
@@ -14,7 +15,9 @@ use std::io::{self, Write};
 /// scheduler what the report says.
 pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     let now = jiff::Timestamp::now().as_second();
-    handle_to(action, globals, now, io::stdout().lock())
+    let mut out = Output::stdout();
+    let result = handle_to(action, globals, now, &mut out);
+    out.finish(result)
 }
 
 /// Report the status of the backup at `now` (Unix seconds) to `output`.

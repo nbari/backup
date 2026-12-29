@@ -1,6 +1,7 @@
 pub mod edit;
 pub mod export;
 pub mod new;
+mod output;
 pub(crate) mod progress;
 pub mod prune;
 pub mod recipient;
@@ -9,6 +10,7 @@ pub mod restore;
 pub mod run;
 pub mod show;
 pub mod status;
+mod terminal;
 pub mod unseal;
 pub mod verify;
 pub mod view;
@@ -18,6 +20,7 @@ use anyhow::Result;
 use std::{ffi::OsString, io::Write, path::PathBuf};
 
 fn print_catalog_codes<'a>(
+    out: &mut output::Output,
     destinations: impl Iterator<Item = (&'a str, crate::utils::catalog_code::CatalogCode)>,
 ) {
     let mut by_code = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -28,7 +31,7 @@ fn print_catalog_codes<'a>(
             .push(crate::utils::format::escaped_text(label));
     }
     for (code, labels) in by_code {
-        println!("Catalog code {code} ({})", labels.join(", "));
+        out.line(format_args!("Catalog code {code} ({})", labels.join(", ")));
     }
 }
 

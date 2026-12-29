@@ -508,14 +508,7 @@ impl PackRun {
                     }
                     Wrote::Refused(reason) => reason,
                     Wrote::Foreign => format!("another object is at the name of pack {hash}"),
-                    Wrote::Failed(err) => {
-                        let message = format!("{err:#}");
-                        if let Some((first, detail)) = message.split_once('\n') {
-                            format!("{first}; cannot store pack {hash}\n{detail}")
-                        } else {
-                            format!("{message}; cannot store pack {hash}")
-                        }
-                    }
+                    Wrote::Failed(err) => pack_write_failure(hash, &err),
                 };
                 fail(&self.failures, index, &why);
             }
@@ -1066,5 +1059,25 @@ pub(in crate::engine) mod testing {
 
     tokio::task_local! {
         pub(in crate::engine) static HOOKS: Hooks;
+    }
+}
+
+fn pack_write_failure(hash: PackHash, err: &anyhow::Error) -> String {
+    format!("cannot store pack {hash}: {err:#}")
+}
+
+#[cfg(test)]
+#[test]
+fn pack_write_failure_keeps_the_cause_and_its_details_together() {
+    let hash = PackHash::from_bytes([1; 32]);
+    for cause in [
+        "access denied",
+        "cannot create directory: Permission denied. Check access:\n/disk/packs\nCheck its owner.",
+    ] {
+        let err = anyhow!("{cause}");
+        assert_eq!(
+            pack_write_failure(hash, &err),
+            format!("cannot store pack {hash}: {cause}")
+        );
     }
 }

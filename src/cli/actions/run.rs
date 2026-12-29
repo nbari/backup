@@ -1,3 +1,4 @@
+use super::output::{self, Output};
 use crate::{
     cli::{
         actions::{Action, lock_backup, migrate_backup, progress::Display},
@@ -318,6 +319,7 @@ async fn prepare_run(
 }
 
 async fn run_reporting(
+    out: &mut Output,
     request: RunBackupRequest,
     quiet: bool,
     progress: Option<Display>,
@@ -349,6 +351,7 @@ async fn run_reporting(
     if let Some(result) = &mut report {
         warn_capacity(&name, &mut result.destinations, s3_limits);
         report_scan(
+            out,
             &name,
             result,
             (json, exclude_caches),
@@ -359,34 +362,40 @@ async fn run_reporting(
     (work, report)
 }
 
-fn print_scan(result: &RunBackupResult, exclude_caches: bool, dry_run: bool) {
-    println!(
+fn print_scan(out: &mut Output, result: &RunBackupResult, exclude_caches: bool, dry_run: bool) {
+    out.line(format_args!(
         "Scanned {} files ({} read, the others unchanged).",
         result.scanned_files, result.read_files
-    );
+    ));
     if exclude_caches {
-        println!("Cache directories excluded: {}.", result.excluded_caches);
+        out.line(format_args!(
+            "Cache directories excluded: {}.",
+            result.excluded_caches
+        ));
         if dry_run {
             for path in &result.excluded_cache_paths {
-                println!("  {}", escaped_path(path));
+                out.line(format_args!("  {}", escaped_path(path)));
             }
             let more = result.excluded_cache_paths.more();
             if more > 0 {
-                println!("  and {more} more");
+                out.line(format_args!("  and {more} more"));
             }
         }
     }
     if result.excluded_destination_dirs > 0 {
-        println!(
+        out.line(format_args!(
             "Backup destination directories excluded: {}.",
             result.excluded_destination_dirs
-        );
+        ));
     }
     if result.skipped_entries > 0 {
-        println!("Skipped {} entries.", result.skipped_entries);
+        out.line(format_args!("Skipped {} entries.", result.skipped_entries));
     }
     if !dry_run && result.skipped_entries > 0 {
-        println!("See log: {}", escaped_path(&result.skipped_files_log));
+        out.line(format_args!(
+            "See log: {}",
+            escaped_path(&result.skipped_files_log)
+        ));
     }
 }
 
@@ -466,41 +475,50 @@ fn warn_unread(
     let _ = writeln!(stderr, "{warning}");
 }
 
-fn print_result(
+fn report_result(
+    mut out: Output,
     result: &RunBackupResult,
-    dry_run: bool,
-    metadata_only: bool,
-    succeeded: bool,
+    (dry_run, metadata_only): (bool, bool),
+    outcome: Result<()>,
     elapsed: Duration,
-) {
+) -> Result<()> {
     if !dry_run {
         if metadata_only {
-            println!("Recorded metadata only (no data stored).");
+            out.line(format_args!("Recorded metadata only (no data stored)."));
         } else {
-            println!("Stored {} pack(s).", result.stored_packs);
+            out.line(format_args!("Stored {} pack(s).", result.stored_packs));
             let now = jiff::Timestamp::now().as_second();
             for line in destination_lines(result.version, &result.destinations, now) {
-                println!("{line}");
+                out.line(format_args!("{line}"));
             }
-            super::print_catalog_codes(result.destinations.iter().filter_map(|destination| {
-                destination
-                    .catalog_code
-                    .map(|code| (destination.target.as_str(), code))
-            }));
+            super::print_catalog_codes(
+                &mut out,
+                result.destinations.iter().filter_map(|destination| {
+                    destination
+                        .catalog_code
+                        .map(|code| (destination.target.as_str(), code))
+                }),
+            );
         }
     }
-    println!(
+    out.line(format_args!(
         "Backup{} version: {}\n",
         if dry_run { " (dry-run)" } else { "" },
         result.version
-    );
-    if succeeded {
-        println!(
+    ));
+    if outcome.is_ok() {
+        out.line(format_args!(
             "Backup{} completed successfully in: {}.",
             if dry_run { " (dry-run)" } else { "" },
             format_duration(elapsed)
-        );
+        ));
     }
+    let stored = if dry_run {
+        String::new()
+    } else {
+        format!(" Version {} is stored in the catalog.", result.version)
+    };
+    output::finish(out.written(), outcome, &stored)
 }
 
 /// Handle the run action.
@@ -577,7 +595,9 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             catalog_key: keys.catalog_key,
             lock,
         };
+        let mut out = Output::stdout();
         let (work, report) = run_reporting(
+            &mut out,
             request,
             globals.quiet,
             progress,
@@ -601,13 +621,8 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                 limit_warnings,
             )?;
         } else if !globals.quiet && finished {
-            print_result(
-                &result,
-                dry_run,
-                metadata_only,
-                failures.is_ok(),
-                timer.elapsed(),
-            );
+            let flags = (dry_run, metadata_only);
+            return report_result(out, &result, flags, failures, timer.elapsed());
         }
         return failures;
     }
@@ -703,6 +718,7 @@ fn preparation_failed(
 }
 
 fn report_scan(
+    out: &mut Output,
     name: &str,
     result: &RunBackupResult,
     (json, exclude_caches): (bool, bool),
@@ -715,7 +731,7 @@ fn report_scan(
         return;
     }
     if !json {
-        print_scan(result, exclude_caches, dry_run);
+        print_scan(out, result, exclude_caches, dry_run);
     }
     for warning in result.scratch_warnings.iter().chain(&result.warnings) {
         let _ = writeln!(std::io::stderr(), "Warning: {warning}");

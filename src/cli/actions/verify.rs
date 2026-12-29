@@ -1,3 +1,4 @@
+use super::output::Output;
 use crate::{
     cli::{
         actions::{Action, lock_backup, migrate_backup, progress::Display, run::resolve_keys},
@@ -93,6 +94,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             Err(error) => return Err(error),
         };
 
+        let mut out = Output::stdout();
         if !globals.quiet {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
                 let _ = writeln!(std::io::stderr(), "Warning: {warning}");
@@ -105,7 +107,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                 }
             }
             if !json {
-                print_report(&name, repair, depth, &report);
+                print_report(&mut out, &name, repair, depth, &report);
             }
         }
         // A check that found damage fails after reporting what it checked.
@@ -117,7 +119,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             let document = json_report(&name, depth, repair, &report, complete, outcome.is_ok());
             super::write_json(&document, &outcome)?;
         }
-        return outcome;
+        return out.finish(outcome);
     }
 
     Ok(())
@@ -633,19 +635,20 @@ fn head_line(state: &HeadState) -> String {
 
 /// The catalog generation of each destination, as the command found it:
 /// the number to keep for `backup recover --at-least`.
-fn print_heads(report: &VerifyReport) {
+fn print_heads(out: &mut Output, report: &VerifyReport) {
     if report.heads.is_empty() {
         return;
     }
-    println!("Catalog heads:");
+    out.line(format_args!("Catalog heads:"));
     for head in &report.heads {
-        println!(
+        out.line(format_args!(
             "  {}: {}",
             crate::utils::format::escaped_text(&head.name),
             head_line(&head.state)
-        );
+        ));
     }
     super::print_catalog_codes(
+        out,
         report
             .heads
             .iter()
@@ -785,25 +788,31 @@ fn trouble_summary(troubles: &Sample, repair: bool) -> Option<String> {
 
 /// The destinations where the published catalog that seals the versions is
 /// gone, damaged or out of date, and what a repair did about it.
-fn print_lost_catalogs(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
+fn print_lost_catalogs(
+    out: &mut Output,
+    name: &str,
+    repair: bool,
+    deep: bool,
+    report: &VerifyReport,
+) {
     for request in &report.republish_requested {
-        println!("  {request}");
+        out.line(format_args!("  {request}"));
     }
     if !report.republished.is_empty() {
-        println!(
+        out.line(format_args!(
             "The published catalog was gone or damaged at {} destination(s); it was published \
              there again:",
             report.republished.len()
-        );
+        ));
         for republished in &report.republished {
-            println!("  {republished}");
+            out.line(format_args!("  {republished}"));
         }
     }
     for pending in &report.retention_pending {
-        println!("  {pending}.");
+        out.line(format_args!("  {pending}."));
     }
     for line in catalog_gaps(name, repair, deep, report) {
-        println!("{line}");
+        out.line(format_args!("{line}"));
     }
 }
 
@@ -875,51 +884,52 @@ fn catalog_gaps(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
 }
 
 fn print_packs(
+    out: &mut Output,
     name: &str,
     repair: bool,
     deep: bool,
     report: &VerifyReport,
     packs: &crate::engine::verify::PackCopiesChecked,
 ) {
-    println!(
+    out.line(format_args!(
         "Checked {} recorded pack copy(ies) across {} destination(s) for \"{name}\".",
         packs.checked, report.destinations
-    );
+    ));
     if packs.missing > 0 {
-        println!(
+        out.line(format_args!(
             "Gone or damaged pack copies: {}.{}",
             packs.missing,
             damaged_note(report)
-        );
+        ));
         for line in lost_copy_lines(report) {
-            println!("{line}");
+            out.line(format_args!("{line}"));
         }
     }
     if repair {
         if report.repaired_by_copy > 0 {
-            println!(
+            out.line(format_args!(
                 "Counted {} pack copy(ies) from existing packs, including {} copy(ies) from packs found without a record.",
                 report.repaired_by_copy, report.from_unrecorded
-            );
+            ));
         }
         if report.repaired_by_reseal > 0 {
-            println!(
+            out.line(format_args!(
                 "Counted {} pack copy(ies) resealed from source files.",
                 report.repaired_by_reseal
-            );
+            ));
         }
     }
     if report.missing > 0 {
-        println!("Missing chunk copies: {}.", report.missing);
+        out.line(format_args!("Missing chunk copies: {}.", report.missing));
     }
     if !report.unrecoverable.is_empty() {
-        println!(
+        out.line(format_args!(
             "Content objects with chunks still missing after repair: {}.",
             report.unrecoverable.len()
-        );
-        print_unrecoverable_ids(report);
+        ));
+        print_unrecoverable_ids(out, report);
     }
-    print_lost_catalogs(name, repair, deep, report);
+    print_lost_catalogs(out, name, repair, deep, report);
 }
 
 /// The gone or damaged copies a report names, each with its object as the
@@ -938,21 +948,21 @@ fn lost_copy_lines(report: &VerifyReport) -> Vec<String> {
     lines
 }
 
-fn print_report(name: &str, repair: bool, depth: Depth, report: &VerifyReport) {
+fn print_report(out: &mut Output, name: &str, repair: bool, depth: Depth, report: &VerifyReport) {
     let packs = &report.pack_copies;
     if let Depth::Part(part) = depth
         && !part.is_whole()
     {
-        println!(
+        out.line(format_args!(
             "Deep check part {part} of \"{name}\".\n\
              Read {} of the recorded pack copies in full ({} bytes).\n\
              Checked {} of the recorded pack copies by size alone ({} bytes).\n\
              It did not read all packs of the other parts in full.",
             packs.read.copies, packs.read.bytes, packs.size_only.copies, packs.size_only.bytes,
-        );
+        ));
     }
-    print_packs(name, repair, depth != Depth::Size, report, packs);
-    print_heads(report);
+    print_packs(out, name, repair, depth != Depth::Size, report, packs);
+    print_heads(out, report);
 }
 
 /// The sentences every report of protection ends with: what the probes
@@ -975,8 +985,9 @@ const PROBES_WRITE: &str = "This command writes to the destination: it is not a 
 /// not on record, a probe that could not be made, a store not opened).
 async fn report_protection(name: &str, globals: &GlobalArgs) -> Result<()> {
     let report = protection(&globals.home, name).await?;
+    let mut out = Output::stdout();
     if !globals.quiet {
-        print!("{}", protection_text(name, &report));
+        write!(out, "{}", protection_text(name, &report))?;
     }
     let failed = report
         .destinations
@@ -989,7 +1000,7 @@ async fn report_protection(name: &str, globals: &GlobalArgs) -> Result<()> {
              not the one on record, or a probe could not be made"
         ));
     }
-    Ok(())
+    out.finish(Ok(()))
 }
 
 fn protection_text(name: &str, report: &ProtectionReport) -> String {
@@ -1083,12 +1094,12 @@ fn protection_lines(
     lines
 }
 
-fn print_unrecoverable_ids(report: &VerifyReport) {
+fn print_unrecoverable_ids(out: &mut Output, report: &VerifyReport) {
     for id in &report.unrecoverable {
-        println!("  {id}");
+        out.line(format_args!("  {id}"));
     }
     if report.unrecoverable.more() > 0 {
-        println!("  (and {} more)", report.unrecoverable.more());
+        out.line(format_args!("  (and {} more)", report.unrecoverable.more()));
     }
 }
 

@@ -22,7 +22,7 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         |warnings| {
             if !globals.quiet {
                 for warning in warnings {
-                    eprintln!("Warning: {warning}");
+                    let _ = writeln!(std::io::stderr(), "Warning: {warning}");
                 }
             }
         },
@@ -31,7 +31,7 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         && let Some((name, config)) = made
         && let Some(exposed) = exposed_catalog(&config, &name)
     {
-        eprintln!("{exposed}");
+        let _ = writeln!(std::io::stderr(), "{exposed}");
     }
     Ok(())
 }

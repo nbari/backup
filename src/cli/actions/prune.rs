@@ -1,6 +1,10 @@
+use super::output::Output;
 use crate::{
     cli::{
-        actions::{Action, lock_backup, migrate_backup},
+        actions::{
+            Action, lock_backup, migrate_backup,
+            terminal::{PromptInterrupt, require_foreground},
+        },
         globals::GlobalArgs,
     },
     db::sqlite::PruneRecord,
@@ -34,7 +38,9 @@ pub(crate) async fn live_to(
     globals: &GlobalArgs,
     output: &mut impl Write,
 ) -> Result<()> {
-    live_with_warnings(action, globals, output, &mut io::stderr()).await
+    let mut output = Output::new(output);
+    let result = live_with_warnings(action, globals, &mut output, &mut io::stderr()).await;
+    output.finish(result)
 }
 
 async fn live_with_warnings(
@@ -60,6 +66,7 @@ async fn live_with_warnings(
     {
         let mut document = None;
         let mut selection = None;
+        let mut interrupt = PromptInterrupt::default();
         let result = async {
             let lock = lock_backup(globals, &name, wait).await?;
             migrate_backup(globals, &name, wait, &lock).await?;
@@ -80,9 +87,7 @@ async fn live_with_warnings(
             let mut terminal = None;
             let emit = |event: Event<'_>| {
                 if let Event::BeforePackChecks = event {
-                    if !yes {
-                        terminal = Some(open_confirmation_terminal()?);
-                    }
+                    terminal = (!yes).then(open_confirmation_terminal).transpose()?;
                     return Ok(());
                 }
                 if let Event::Plan {
@@ -102,14 +107,14 @@ async fn live_with_warnings(
                         let terminal = terminal
                             .as_mut()
                             .ok_or_else(|| anyhow!("Missing prune confirmation terminal"))?;
-                        confirm_prune(terminal, plan)?;
+                        confirm_prune(terminal, plan, &mut interrupt)?;
                     } else if !globals.quiet && !json {
                         print_selection(output, plan)?;
                     }
                     return Ok(());
                 }
                 if let Event::ContentWarning(warning) = event {
-                    writeln!(warnings, "{warning}")?;
+                    let _ = writeln!(warnings, "{warning}");
                     return Ok(());
                 }
                 match event {
@@ -137,7 +142,8 @@ async fn live_with_warnings(
         }
         .await;
         if json {
-            write_live_json(output, &result, document.as_ref(), selection.as_ref())?;
+            let report = write_live_json(output, &result, document.as_ref(), selection.as_ref());
+            return result.and(report);
         }
         return result;
     }
@@ -211,8 +217,10 @@ fn print_selection(
 }
 
 fn open_confirmation_terminal() -> Result<std::fs::File> {
-    std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")
-        .map_err(|err| anyhow!("Cannot ask for prune confirmation ({err}). Use a terminal or pass --yes after reviewing --dry-run"))
+    let terminal = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")
+        .map_err(|err| anyhow!("Cannot ask for prune confirmation ({err}). Use a terminal or pass --yes after reviewing --dry-run"))?;
+    require_foreground(&terminal)?;
+    Ok(terminal)
 }
 
 fn warn_last_whole_readings(
@@ -250,18 +258,15 @@ fn ask_for_mnemonic(name: &str) -> Result<zeroize::Zeroizing<String>> {
 fn confirm_prune(
     terminal: &mut std::fs::File,
     plan: &crate::db::sqlite::SelectionSummary,
+    interrupt: &mut PromptInterrupt,
 ) -> Result<()> {
-    use std::io::{BufRead, Read};
     print_selection(terminal, plan)?;
     warn_last_whole_readings(terminal, plan)?;
-    rustix::termios::tcflush(&*terminal, rustix::termios::QueueSelector::IFlush)?;
-    write!(
+    let answer = interrupt.ask(
         terminal,
-        "Apply this prune and finish any pending cleanup? Type yes to continue: "
+        b"Apply this prune and finish any pending cleanup? Type yes to continue: ",
+        64,
     )?;
-    terminal.flush()?;
-    let mut answer = String::new();
-    io::BufReader::new(terminal.take(64)).read_line(&mut answer)?;
     anyhow::ensure!(
         answer
             .strip_suffix('\n')

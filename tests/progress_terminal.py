@@ -25,7 +25,7 @@ SCAN = CLEAR + b"Scan"
 class Terminal:
     def __init__(self, directory, argv, *, split=False, redirect=False,
                  term="xterm", background=False, ignore=False, extra=None,
-                 closed_pipe=False, blocked_pipe=False):
+                 closed_pipe=False, blocked_pipe=False, no_stdin=False):
         self.out = directory / "stdout"
         self.err = directory / "stderr"
         self.slave = directory / "pty-name"
@@ -62,6 +62,12 @@ class Terminal:
                 if redirect:
                     with self.err.open("wb") as err:
                         os.dup2(err.fileno(), 2)
+                if no_stdin:
+                    # Keep the slave open while all three standard streams
+                    # are redirected and backup has yet to open /dev/tty.
+                    os.set_inheritable(os.dup(0), True)
+                    with open(os.devnull, "rb") as stdin:
+                        os.dup2(stdin.fileno(), 0)
                 os.environ.update({"TERM": term, **(extra or {})})
                 os.execv(argv[0], argv)
             finally:
@@ -233,8 +239,9 @@ def real_cli(binary, root, only=None):
                 if CLEAR in tty.seen:
                     cleared_before(bytes(tty.seen), b"Install it?")
             tty.send(b"\x03")
-            tty.deadline = time.monotonic() + 2
-            tty.finish(-signal.SIGINT)
+            # The question gives up its staging before the command ends.
+            tty.deadline = time.monotonic() + (PATIENCE if at_question else 2)
+            tty.finish(1 if at_question else -signal.SIGINT)
             assert not (recovered / "t.db").exists()
 
 

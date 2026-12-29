@@ -1,3 +1,4 @@
+use super::output::Output;
 use crate::{
     cli::globals::GlobalArgs,
     engine::show::{RecordedMounts, list, named},
@@ -18,53 +19,66 @@ pub fn handle(globals: &GlobalArgs, name: Option<&str>) -> Result<()> {
         (list(&globals.home)?, None)
     };
 
+    let mut out = Output::stdout();
     if backups.is_empty() {
-        println!("No Backup files found.");
-        return Ok(());
+        out.line(format_args!("No Backup files found."));
+        return out.finish(Ok(()));
     }
 
     let mut backup_iter = backups.iter().peekable();
 
     while let Some(backup) = backup_iter.next() {
-        println!("Backup: {}", backup.name);
+        out.line(format_args!("Backup: {}", backup.name));
         if let Some(message) = &backup.note {
-            println!("  {message}");
+            out.line(format_args!("  {message}"));
         }
 
         if !backup.directories.is_empty() {
-            print_tree("Directories", &backup.directories, mounts.as_ref(), true);
-        }
-
-        if !backup.files.is_empty() {
-            println!();
-            print_tree("Files", &backup.files, mounts.as_ref(), false);
-        }
-
-        if !backup.destinations.is_empty() {
-            println!();
-            print_targets("Destinations", &backup.destinations, 2);
-        }
-
-        if backup.note.is_none() {
-            println!();
-            println!("  Recipients: {}", backup.recipients);
-        }
-        if mounts.is_some() {
-            println!(
-                "\n  Mounted means a volume or the recorded directory is there, not that it is the same volume."
+            print_tree(
+                &mut out,
+                "Directories",
+                &backup.directories,
+                mounts.as_ref(),
+                true,
             );
         }
 
+        if !backup.files.is_empty() {
+            out.line(format_args!(""));
+            print_tree(&mut out, "Files", &backup.files, mounts.as_ref(), false);
+        }
+
+        if !backup.destinations.is_empty() {
+            out.line(format_args!(""));
+            print_targets(&mut out, "Destinations", &backup.destinations, 2);
+        }
+
+        if backup.note.is_none() {
+            out.line(format_args!(""));
+            out.line(format_args!("  Recipients: {}", backup.recipients));
+        }
+        if mounts.is_some() {
+            out.line(format_args!(
+                "\n  Mounted means a volume or the recorded directory is there, not that it is the same volume."
+            ));
+        }
+
         if backup_iter.peek().is_some() {
-            println!();
+            out.line(format_args!(""));
         }
     }
 
-    Ok(())
+    out.finish(Ok(()))
 }
 
-fn print_tree(label: &str, entries: &[PathBuf], mounts: Option<&RecordedMounts>, directory: bool) {
-    println!("  {label}:");
+fn print_tree(
+    out: &mut Output,
+    label: &str,
+    entries: &[PathBuf],
+    mounts: Option<&RecordedMounts>,
+    directory: bool,
+) {
+    out.line(format_args!("  {label}:"));
 
     let mut iter = entries.iter().peekable();
 
@@ -72,20 +86,20 @@ fn print_tree(label: &str, entries: &[PathBuf], mounts: Option<&RecordedMounts>,
         let is_last = iter.peek().is_none();
         let prefix = if is_last { "└──" } else { "├──" };
 
-        println!("  {prefix} {}", escaped_path(entry));
+        out.line(format_args!("  {prefix} {}", escaped_path(entry)));
         if let Some(mounts) = mounts {
             let branch = if is_last { "   " } else { "│  " };
             let source = mounts.of(entry, directory);
             if let Some(((path, state), farther)) = source.above.split_first() {
-                println!(
+                out.line(format_args!(
                     "  {branch} Nearest recorded mount: {} ({state})",
                     escaped_path(path)
-                );
+                ));
                 for (path, state) in farther {
-                    println!(
+                    out.line(format_args!(
                         "  {branch} Recorded mount above: {} ({state})",
                         escaped_path(path)
-                    );
+                    ));
                 }
             } else {
                 let on = if directory {
@@ -93,20 +107,22 @@ fn print_tree(label: &str, entries: &[PathBuf], mounts: Option<&RecordedMounts>,
                 } else {
                     "the directory of this file"
                 };
-                println!("  {branch} No mount point on record at or above {on}.");
+                out.line(format_args!(
+                    "  {branch} No mount point on record at or above {on}."
+                ));
             }
             for (path, state) in source.below {
-                println!(
+                out.line(format_args!(
                     "  {branch} Recorded mount below: {} ({state})",
                     escaped_path(path)
-                );
+                ));
             }
         }
     }
 }
 
-fn print_targets(label: &str, entries: &[String], indent: usize) {
-    println!("{:indent$}{}:", "", label, indent = indent);
+fn print_targets(out: &mut Output, label: &str, entries: &[String], indent: usize) {
+    out.line(format_args!("{:indent$}{}:", "", label, indent = indent));
 
     let mut iter = entries.iter().peekable();
 
@@ -114,6 +130,12 @@ fn print_targets(label: &str, entries: &[String], indent: usize) {
         let is_last = iter.peek().is_none();
         let prefix = if is_last { "└──" } else { "├──" };
 
-        println!("{:indent$}{} {}", "", prefix, entry, indent = indent);
+        out.line(format_args!(
+            "{:indent$}{} {}",
+            "",
+            prefix,
+            entry,
+            indent = indent
+        ));
     }
 }

@@ -1,3 +1,4 @@
+use super::output::{self, Output};
 use crate::{
     cli::{
         actions::{Action, progress::Display, recover::read_from, view::seal_lines},
@@ -53,6 +54,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             "--stdout requires redirected or piped output. Standard output is a terminal."
         ));
     }
+    let mut out = Output::stdout();
     let counts = progress.as_ref().map(|display| display.counts().as_ref());
     let reading = Reading::from_literal(literal);
     if let Some(from) = from {
@@ -74,7 +76,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             }
             warn_torn(&selection);
             if let Some(into) = into {
-                announce(&selection, &name, &into, globals.quiet, false)?;
+                announce(&mut out, &selection, &name, &into, globals.quiet, false)?;
                 let options = RestoreOptions {
                     temp_dir: None,
                     into,
@@ -91,10 +93,10 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         .await;
         drop(progress);
         let result = result.and_then(|report| match report {
-            Some(report) => report_result(&report, globals.quiet),
+            Some(report) => write_result(&report, globals.quiet, &mut out, &mut io::stderr()),
             None => Ok(()),
         });
-        return backup.finish(result);
+        return output::finish(out.written(), backup.finish(result), RESTORED);
     }
 
     // Before the mnemonic is asked for: a restore that cannot begin asks for nothing.
@@ -112,7 +114,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             .await
             .map(drop);
     };
-    announce(&selection, &name, &into, globals.quiet, true)?;
+    announce(&mut out, &selection, &name, &into, globals.quiet, true)?;
 
     let mnemonic = ask_for_mnemonic(&name, rpassword::prompt_password)?;
     let options = RestoreOptions {
@@ -122,15 +124,19 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         wider_modes,
     };
     if let Some(told) = selection.scratch_left_behind(options.temp_dir.as_deref(), |warning| {
-        eprintln!("{warning}");
+        let _ = writeln!(io::stderr(), "{warning}");
     }) {
-        eprintln!("{told}");
+        let _ = writeln!(io::stderr(), "{told}");
     }
     let result = restore_reporting(selection, &mnemonic, &options, counts).await;
     drop(progress);
     drop(mnemonic);
-    report_result(&result?, globals.quiet)
+    let result = write_result(&result?, globals.quiet, &mut out, &mut io::stderr());
+    output::finish(out.written(), result, RESTORED)
 }
+
+/// Said after a report that could not be written.
+const RESTORED: &str = " The restore is complete.";
 
 fn warn_torn(selection: &Selection) {
     let _ = super::warn_torn_selection(
@@ -141,6 +147,7 @@ fn warn_torn(selection: &Selection) {
 }
 
 fn announce(
+    out: &mut Output,
     selection: &Selection,
     name: &str,
     into: &Path,
@@ -148,7 +155,6 @@ fn announce(
     show_seals: bool,
 ) -> Result<()> {
     if !quiet {
-        let mut out = io::stdout().lock();
         writeln!(
             out,
             "Restoring {} entries of version {} of \"{name}\" into {}.",
@@ -164,10 +170,6 @@ fn announce(
         out.flush()?;
     }
     Ok(())
-}
-
-fn report_result(report: &RestoreReport, quiet: bool) -> Result<()> {
-    write_result(report, quiet, &mut io::stdout(), &mut io::stderr())
 }
 
 /// Write the report without a panic when its reader is gone: a restore from

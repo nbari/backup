@@ -1,3 +1,4 @@
+use super::output::{self, Output};
 use crate::{
     cli::{
         actions::{Action, run::ask_phrase},
@@ -36,14 +37,22 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         if let Some(string) = add_recipient {
             let added = add(&globals.home, &name, &string, globals.quiet)?;
             if !globals.quiet {
-                print_added(&mut std::io::stdout().lock(), &added)?;
+                return output::finish(
+                    print_added(&mut std::io::stdout().lock(), &added),
+                    Ok(()),
+                    "",
+                );
             }
             return Ok(());
         }
         if let Some(string) = remove_recipient {
             let removed = recipients::remove((&globals.home, &name), &string)?;
             if !globals.quiet {
-                print_removed(&mut std::io::stdout().lock(), &removed)?;
+                return output::finish(
+                    print_removed(&mut std::io::stdout().lock(), &removed),
+                    Ok(()),
+                    "",
+                );
             }
             return Ok(());
         }
@@ -63,12 +72,17 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
         if !globals.quiet {
             for warning in &result.warnings {
-                eprintln!("Warning: {warning}");
+                let _ = writeln!(std::io::stderr(), "Warning: {warning}");
             }
             for removal in &result.unmatched_removals {
-                eprintln!("Not in the backup, nothing removed: {removal}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Not in the backup, nothing removed: {removal}"
+                );
             }
-            print_config(&name, &result);
+            let mut out = Output::stdout();
+            print_config(&mut out, &name, &result);
+            return out.finish(Ok(()));
         }
     }
 
@@ -141,24 +155,26 @@ fn print_removed(out: &mut impl Write, removed: &Removed) -> std::io::Result<()>
     out.flush()
 }
 
-fn print_config(name: &str, result: &EditBackupResult) {
-    println!("Backup: {name}");
+fn print_config(out: &mut Output, name: &str, result: &EditBackupResult) {
+    out.line(format_args!("Backup: {name}"));
     let dirs: Vec<String> = result.directories.iter().map(|p| escaped_path(p)).collect();
     let files: Vec<String> = result.files.iter().map(|p| escaped_path(p)).collect();
-    print_section("Directories", &dirs);
-    print_section("Files", &files);
+    print_section(out, "Directories", &dirs);
+    print_section(out, "Files", &files);
     let destinations: Vec<String> = result
         .destinations
         .iter()
         .map(|at| escaped_path(std::path::Path::new(at)))
         .collect();
-    print_section("Destinations", &destinations);
+    print_section(out, "Destinations", &destinations);
     let recipients: Vec<String> = result.recipients.iter().map(recipient_line).collect();
-    print_section("Recipients", &recipients);
+    print_section(out, "Recipients", &recipients);
     match &result.reference {
-        Ok(Some(reference)) => println!("  Reference: {reference}"),
-        Ok(None) => println!("  Reference: needs the key cache (run the backup once)"),
-        Err(reason) => println!("  Reference: unavailable ({reason:#})"),
+        Ok(Some(reference)) => out.line(format_args!("  Reference: {reference}")),
+        Ok(None) => out.line(format_args!(
+            "  Reference: needs the key cache (run the backup once)"
+        )),
+        Err(reason) => out.line(format_args!("  Reference: unavailable ({reason:#})")),
     }
 }
 
@@ -173,12 +189,12 @@ fn recipient_line(recipient: &Listed) -> String {
     format!("{} ({state})", recipient.string)
 }
 
-fn print_section(label: &str, entries: &[String]) {
+fn print_section(out: &mut Output, label: &str, entries: &[String]) {
     if entries.is_empty() {
         return;
     }
 
-    println!("  {label}:");
+    out.line(format_args!("  {label}:"));
 
     let mut iter = entries.iter().peekable();
     while let Some(entry) = iter.next() {
@@ -187,7 +203,7 @@ fn print_section(label: &str, entries: &[String]) {
         } else {
             "├──"
         };
-        println!("  {prefix} {entry}");
+        out.line(format_args!("  {prefix} {entry}"));
     }
 }
 

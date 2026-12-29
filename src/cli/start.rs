@@ -4,7 +4,7 @@ use crate::{
     utils::format::escaped_path,
 };
 use anyhow::{Context, Result};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::PathBuf};
+use std::{ffi::OsString, io::Write as _, os::unix::ffi::OsStrExt, path::PathBuf};
 
 /// Default configuration directory: `~/.backup` (or `/tmp/.backup` if the home
 /// directory cannot be determined).
@@ -59,14 +59,14 @@ pub fn start() -> Result<(Action, GlobalArgs)> {
         Ok(matches) => matches,
         Err(err) => match hidden(&err, &args) {
             Some(message) => {
-                eprintln!("{message}");
+                let _ = writeln!(std::io::stderr(), "{message}");
                 std::process::exit(err.exit_code());
             }
             None => err.exit(),
         },
     };
     if let Some(message) = s3_in_a_path(&matches) {
-        eprintln!("{message}");
+        let _ = writeln!(std::io::stderr(), "{message}");
         std::process::exit(2);
     }
     if let Some(err) = commands::cmd_recover::conflict(&matches) {

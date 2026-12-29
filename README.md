@@ -110,8 +110,9 @@ place to move files to. The rest of this page is for when you want more.
 
 **With one bucket only:** you are covered when this machine breaks or is lost. You
 are not when the bucket is emptied or its account is closed. If the machine is
-stolen, revoke its key at the provider at once. Run
-`backup verify mybackup --deep` now and then: damage can be mended (`--repair --deep`)
+stolen, revoke its key at the provider at once and read
+[After an attack](docs/protected-bucket.md#after-an-attack) before you recover. Run
+`backup verify mybackup --deep` now and then: a damaged pack can be mended (`--repair --deep`)
 only while this machine still has the same data. More on [S3](docs/s3.md) and on
 [buckets nobody can empty](docs/protected-bucket.md).
 

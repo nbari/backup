@@ -1,3 +1,4 @@
+use super::output::Output;
 use crate::{
     cli::{
         actions::{Action, progress::Display, recover::read_from},
@@ -21,6 +22,7 @@ use std::{
 /// # Errors
 /// Returns an error if the backup database is missing or cannot be read.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    let mut out = Output::stdout();
     let progress = Display::start(&action, globals.quiet);
     if let Action::View {
         name,
@@ -53,7 +55,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                 match target {
                     Some(ViewTarget::Id(id)) => {
                         let entry = backup.catalog.view_entry_at_version(id, version)?;
-                        print_file(id, version, entry.as_ref())?;
+                        print_file(&mut out, id, version, entry.as_ref())?;
                     }
                     path => {
                         let root = match &path {
@@ -61,26 +63,34 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                             _ => None,
                         };
                         let snapshot = snapshot_in(&backup.catalog, version, root)?;
-                        print_tree(&name, depth, &snapshot, globals.quiet, false)?;
+                        print_tree(&mut out, &name, depth, &snapshot, globals.quiet, false)?;
                     }
                 }
                 Ok(())
             })();
-            return backup.finish(result);
+            return out.finish(backup.finish(result));
         }
         match target {
-            Some(ViewTarget::Id(id)) => show_file(globals, &name, version, id)?,
+            Some(ViewTarget::Id(id)) => show_file(&mut out, globals, &name, version, id)?,
             Some(ViewTarget::Path(root)) => {
-                list_tree(globals, &name, version, depth, Some((&root, reading)))?;
+                list_tree(
+                    &mut out,
+                    globals,
+                    &name,
+                    version,
+                    depth,
+                    Some((&root, reading)),
+                )?;
             }
-            None => list_tree(globals, &name, version, depth, None)?,
+            None => list_tree(&mut out, globals, &name, version, depth, None)?,
         }
     }
 
-    Ok(())
+    out.finish(Ok(()))
 }
 
 fn list_tree(
+    out: &mut Output,
     globals: &GlobalArgs,
     name: &str,
     version: Option<i64>,
@@ -88,24 +98,24 @@ fn list_tree(
     root: Option<(&Path, Reading)>,
 ) -> Result<()> {
     let Some(snapshot) = load_snapshot(&globals.home, name, version, root)? else {
-        println!(
+        out.line(format_args!(
             "No completed snapshot for \"{name}\" yet — run `backup run {name}` (a previous run may have been interrupted)."
-        );
+        ));
         return Ok(());
     };
 
-    print_tree(name, depth, &snapshot, globals.quiet, true)?;
+    print_tree(out, name, depth, &snapshot, globals.quiet, true)?;
     Ok(())
 }
 
 fn print_tree(
+    out: &mut Output,
     name: &str,
     depth: usize,
     snapshot: &Snapshot,
     quiet: bool,
     show_seals: bool,
 ) -> io::Result<()> {
-    let mut out = io::stdout().lock();
     if !quiet {
         writeln!(out, "Backup: {name}")?;
         writeln!(
@@ -154,25 +164,37 @@ fn print_tree(
     out.flush()
 }
 
-fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) -> Result<()> {
+fn show_file(
+    out: &mut Output,
+    globals: &GlobalArgs,
+    name: &str,
+    version: Option<i64>,
+    id: i64,
+) -> Result<()> {
     let Some((resolved_version, entry)) = resolve_entry(&globals.home, name, version, id)? else {
-        println!("No snapshots recorded for \"{name}\". Run `backup run {name}` first.");
+        out.line(format_args!(
+            "No snapshots recorded for \"{name}\". Run `backup run {name}` first."
+        ));
         return Ok(());
     };
 
-    print_file(id, resolved_version, entry.as_ref())?;
+    print_file(out, id, resolved_version, entry.as_ref())?;
     if entry.is_some()
         && let Some((_, seals)) = version_seals(&globals.home, name, Some(resolved_version))?
     {
         for line in seal_lines(&seals) {
-            println!("{line}");
+            out.line(format_args!("{line}"));
         }
     }
     Ok(())
 }
 
-fn print_file(id: i64, version: i64, entry: Option<&ViewEntry>) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn print_file(
+    out: &mut Output,
+    id: i64,
+    version: i64,
+    entry: Option<&ViewEntry>,
+) -> io::Result<()> {
     if let Some(entry) = entry {
         let path = &entry.path;
         writeln!(out, "File #{id} (version {version}):")?;

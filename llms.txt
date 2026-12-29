@@ -26,7 +26,7 @@ Other tasks:
 - List backups: `backup show`
 - Browse files: `backup view NAME [PATH]`
 - Is the last backup recent and recorded at every destination? `backup status NAME --max-age 36h` (exit status 0 is yes; add `--json` for a program). It reads the catalog only: `backup verify NAME` checks the copies.
-- Remove old versions: `backup prune NAME --keep-daily 7 --keep-weekly 4 --dry-run`, then without `--dry-run`, and type `yes`
+- Remove old versions: `backup prune NAME --keep-daily 7 --keep-weekly 4 --dry-run`, then without `--dry-run`, and type `yes`. A key that may not delete (the AWS policy) needs `--s3-admin-config FILE` with a second key
 - Recover on another machine: for a bucket, first make its HOST entry there. Then `backup recover NAME --from DESTINATION`, and only if that succeeds `backup restore NAME --into DIRECTORY`. If `recover` said that the destination holds only an older version whole, add `--version N` with that number. For a rehearsal give both the same new, empty `-c DIRECTORY`.
 - Leave files out: a `.backupignore` file with `.gitignore` patterns
 

@@ -78,8 +78,9 @@ pub(crate) fn status_with_limits(
     allow_behind: Option<Duration>,
     requested: &[(i64, u64)],
 ) -> Result<Report> {
-    let catalog = open_catalog(config, name)?;
-    let snapshot = catalog.status_at(now)?;
+    let configuration = |err| crate::db::space::configuration(err, config);
+    let catalog = open_catalog(config, name).map_err(configuration)?;
+    let snapshot = catalog.status_at(now).map_err(configuration)?;
     let (limits, warnings) = capacity::limits(
         requested,
         snapshot
