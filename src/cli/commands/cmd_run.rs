@@ -17,8 +17,8 @@ const ALLOW_ABSENT_HELP: &str = "A disk destination that is away is reported as 
      whether something is mounted there, the destination fails.\n\n\
      The run exits with status 0 when one destination at least holds and \
      seals the version and no other one failed; when none seals it (every \
-     disk away, none configured, all detached), the version is recorded and \
-     the run fails. Everything else still fails the run: a disk with another \
+     disk away, for example), the version is recorded and the run fails. With no attached \
+     destination, the run fails before recording a version. Everything else still fails the run: a disk with another \
      marker, a catalog head rolled back or newer than this catalog, a head or \
      marker that cannot be read, a write error, and any refusal or error of \
      an S3 destination. A run that admits no destination and finds a newer \
@@ -43,6 +43,9 @@ pub fn command() -> Command {
              edit is still at work, this run changes nothing and exits with status \
              75, so a scheduled run that overlaps the previous one can be told from \
              a failed run (status 1). Use --wait to wait for the other one instead.\n\n\
+             A run needs a destination. Use --metadata-only to record a version \
+             without storing data when no destination is attached. With a destination, \
+             run without --metadata-only. --dry-run works without a destination.\n\n\
              A destination that cannot be supplied fails the run (status 1), after the \
              version is recorded and the other destinations are supplied. With \
              --allow-absent, a disk destination with nothing at its path, or whose \
@@ -69,6 +72,12 @@ pub fn command() -> Command {
             Arg::new("dry-run")
                 .long("dry-run")
                 .help("Do not create the backup, only show what would be done")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("metadata-only")
+                .long("metadata-only")
+                .help("Record a version without storing data. Requires no attached destination")
                 .action(ArgAction::SetTrue),
         )
         .args(cache_args())

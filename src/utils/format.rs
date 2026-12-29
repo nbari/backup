@@ -60,6 +60,38 @@ pub fn escaped_path(path: &Path) -> String {
     out
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct JsonPaths {
+    pub(crate) count: usize,
+    pub(crate) paths: Vec<JsonPath>,
+    pub(crate) truncated: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct JsonPath {
+    pub(crate) path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bytes: Option<String>,
+}
+
+pub(crate) fn json_paths(paths: &crate::engine::verify::Sample<std::path::PathBuf>) -> JsonPaths {
+    JsonPaths {
+        count: paths.len(),
+        paths: paths
+            .iter()
+            .map(|path| {
+                let escaped = escaped_path(path);
+                let raw = path.as_os_str().as_encoded_bytes();
+                JsonPath {
+                    bytes: (escaped.as_bytes() != raw).then(|| hex::encode(raw)),
+                    path: escaped,
+                }
+            })
+            .collect(),
+        truncated: paths.more() != 0,
+    }
+}
+
 /// Spell text kept from elsewhere (an error a destination gave, a
 /// destination's target) on one line: every byte of a control character is
 /// written as `\xNN`, as [`escaped_path`] writes it. Everything else is kept as

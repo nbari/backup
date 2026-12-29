@@ -8,7 +8,7 @@ See the [overview](../README.md) and the [command reference](commands.md).
 Create a backup definition:
 
 ```bash
-backup new mybackup -d /home/user1 -d /home/user2
+backup new mybackup -d /home/user1 -d /home/user2 --to /mnt/backup/mybackup
 ```
 
 Creating a backup prints a **12-word recovery mnemonic once**. Write it down and
@@ -54,7 +54,12 @@ backup run mybackup
 `run` scans the configured paths and records each new file content as an
 ordered list of chunks. It deduplicates chunks across files and versions and
 compresses and encrypts new chunks into packs. A pack can hold chunks from
-several files. With no destination set, a run records metadata only.
+several files. If no destination is configured or every destination is detached,
+`run` exits with status 1 before recording a version. Add a destination with
+`backup edit mybackup --to /path/to/destination`. To record a version in the
+local catalog without storing file contents, use `backup run mybackup --metadata-only`.
+The option requires a backup with no attached destination. If a destination
+is attached, run without `--metadata-only`.
 
 The scan reads a file when it may have changed. The catalog keeps, for each file
 of the latest version, its size, modification and change times, inode and
@@ -177,9 +182,9 @@ version to each destination that lacks them:
   run with everything that is backed up now, copied from a destination that
   already holds it. A whole-pack transfer gets a fresh name and keeps the
   encodings and their keys.
-- Content that was recorded while the backup had no destination is stored once
-  it has one. Backfill can read an unchanged file when existing packs cannot
-  supply its chunks.
+- Content recorded with `--metadata-only` is stored once the backup has a
+  destination. Backfill can read an unchanged file when existing packs
+  cannot supply its chunks.
 - A destination that cannot be written to (a disk that is full, a mount that is
   gone) does not stop the run. The other destinations are supplied, the version
   is recorded, and the run then **exits with status 1** and names the destination
@@ -188,7 +193,18 @@ version to each destination that lacks them:
   not be read and the missing chunks could not be obtained from the source.
 - A file that could not be read stays in the version as it was backed up last,
   and so does a directory that could not be listed, or whose ignore rules could
-  not be read, with everything below it.
+  not be read, with everything below it. New files there are missing from the
+  version. The run warns on stderr, including with `-q` and `--json`, and gives
+  a count, a few examples and the path to the full skipped-files log.
+  `status` reports the latest version as not ok while it records unreadable
+  paths. The warning alone leaves the run's exit status unchanged.
+  Fix the permissions or add an exclusion pattern to `.backupignore` in a
+  readable parent directory. To exclude a separately configured file added
+  with `-f`, use `backup edit NAME --rm-file PATH`. When you exclude a path,
+  its previously saved files are recorded as deleted in the next version.
+  Older versions still include them.
+  An entry that vanishes between listing and lookup is carried and logged
+  as skipped. Such entries do not count as unreadable.
   An entry is recorded as deleted only when the listing of its directory ran to
   its end without it, whatever else could not be read in that run. The chunks
   of a carried file can reach a new destination in packs copied from another
@@ -197,8 +213,8 @@ version to each destination that lacks them:
 - A directory that a volume is mounted on is remembered as a mount point, and
   so is the mount point of the volume each source and each configured file is
   on. When the volume is not mounted in a later run, what was on it stays in the
-  version. The run warns once per missing mount point (also in a dry run,
-  unless `-q`), and the skipped-files log says what was left unread.
+  version. The run's warning includes guidance for each missing mount point
+  unless `-q` is used. The skipped-files log says what was left unread.
   `status` reports it from the latest version, even if it is sealed. That
   holds if the mount point or a directory on the way to it is missing or
   replaced, or if the mount point is left as an empty directory.
@@ -448,6 +464,10 @@ Preview a run without updating metadata:
 backup run mybackup --dry-run
 ```
 
+The preview works without a destination and leaves the last run's
+skipped-files log in place. Its unreadable-path warning lists up to 100
+paths and counts any others.
+
 ## Consistency — what to back up
 
 `backup run` takes a **fast, point-in-time snapshot of the filesystem state**,
@@ -654,11 +674,14 @@ are outside that count.
 ## Run JSON report
 
 `backup run NAME --json` writes one object to stdout, including with `-q`.
-Progress, warnings, prompts and errors go to stderr. An error before work begins
-leaves stdout empty, for example if the catalog cannot be opened, the backup is
-locked, the recovery phrase is wrong, or scratch cannot be prepared. Once
-destination admission starts, a failure produces a report with the results
-available at that point. `--json` conflicts with `--dry-run`.
+Progress, warnings, prompts and errors go to stderr. A refusal because no
+destination is attached or because `--metadata-only` was used with an attached
+destination produces a report with `ok: false` and the reason. In either case
+the `destinations` array is empty because the run stopped before destination
+admission. Other errors before work begins leave stdout empty, such as a
+locked catalog or a wrong recovery phrase. Once destination admission starts,
+a failure produces a report with the results available at that point.
+`--json` conflicts with `--dry-run`.
 
 Within one schema number, fields are only added.
 
@@ -691,8 +714,9 @@ counts regular files kept from the preceding version under an unreadable
 path. These four committed counts are null if no version was committed.
 Integer `skipped` counts entries reported as skipped, and integer
 `unreadable` counts the paths whose state could not be established, including
-paths left out when supplying packs. A skipped directory counts as one
-unreadable path even if it covers many carried files. Integer
+paths left out when supplying packs. Listed entries that vanish before lookup
+count as skipped only. An unreadable directory counts as one path even if it
+covers many carried files. Integer
 `excluded_caches` counts tagged directories whose contents were excluded and
 is zero when `--exclude-caches` is off.
 

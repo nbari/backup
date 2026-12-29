@@ -73,8 +73,11 @@ asks it), no destination has `publication_fresh` (stricter than `view`:
 credit stays on a distrusted catalog until `verify --repair`, and every call
 says so until a fresh publication is acknowledged), the version is not dated
 more than `CLOCK_TOLERANCE` ahead of the clock, and it is not older than
-`--max-age`, and no missing-mount unread roots are recorded for it (bounded
-sample and count; not waived by `--allow-behind`): exit 0, else 1 after the reasons. A floor
+`--max-age`, and it has no unread roots other than entries that vanished
+between listing and lookup. Status counts and samples the other unread
+roots, retaining a separate reason for missing mounts.
+`--allow-behind` leaves these reasons in place. An ok backup exits 0.
+Otherwise status reports the reasons and exits 1. A floor
 with no credit and no retained head, in a catalog with a recovered
 publication, is told as not published since the recovery, not as a
 withdrawn credit. Text output escapes control characters

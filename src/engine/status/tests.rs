@@ -638,7 +638,7 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
 
 /// The object `the_json_object_is_the_documented_one` expects of
 /// [`fixed_catalog`] an hour after its latest version.
-fn expected_json() -> Value {
+fn expected_json() -> Result<Value> {
     let tally = |count: u64, bytes: u64| json!({ "count": count, "bytes": bytes });
     let catalog = |credited: Option<u64>, floor: Option<u64>, pending: Option<u64>, owed: bool| {
         json!({
@@ -651,7 +651,7 @@ fn expected_json() -> Value {
             "recovered_generation": null,
         })
     };
-    json!({
+    let mut report = json!({
         "schema": 3,
         "name": "t",
         "ok": false,
@@ -731,7 +731,13 @@ fn expected_json() -> Value {
                 },
             },
         ],
-    })
+    });
+    let object = report.as_object_mut().context("expected status object")?;
+    object.insert(
+        "unreadable_paths".into(),
+        json!({"count": 0, "paths": [], "truncated": false}),
+    );
+    Ok(report)
 }
 
 /// The JSON object of a catalog whose every row is known, compared whole.
@@ -747,7 +753,7 @@ fn the_json_object_is_the_documented_one() -> Result<()> {
         None,
     )?;
     let json: Value = serde_json::from_str(&report.json()?)?;
-    assert_eq!(json, expected_json());
+    assert_eq!(json, expected_json()?);
 
     // The text tells the same, one block per destination in their order, and
     // the reasons last.
@@ -1250,7 +1256,7 @@ fn allow_behind_changes_only_ok_and_the_reasons_of_the_json_object() -> Result<(
             Some(Duration::from_hours(24 * days)),
         )?;
         let json: Value = serde_json::from_str(&report.json()?)?;
-        let mut expected = expected_json();
+        let mut expected = expected_json()?;
         *expected.pointer_mut("/reasons").context("reasons")? = json!(reasons);
         assert_eq!(json, expected, "{days}d");
     }

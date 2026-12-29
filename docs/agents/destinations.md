@@ -32,8 +32,9 @@ nothing mounted on it and no entry of the namespace; never a file, a link or a
 mounted volume without the namespace) is reported as `DestinationOutcome::Absent`
 with its newest sealed version (`SqliteCatalog::latest_sealed`), still left out and
 marked `pack_hold_dirty`; with the flag the command line fails a run when no
-destination seals its version (none configured or all detached too) and, as
-without it, when another destination failed. `status --allow-behind` waives one
+destination seals its version and, as without it, when another destination
+failed. If no destination is attached, a live run fails before the scan
+unless `--metadata-only` is set. `status --allow-behind` waives one
 reason only, that a destination (enrolled, not detached) does not seal the latest
 version, while the newest version it seals is recent enough and not dated more than
 `CLOCK_TOLERANCE` ahead of the clock and another one seals the latest; every other

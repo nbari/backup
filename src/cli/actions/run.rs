@@ -7,8 +7,9 @@ use crate::{
     engine::{
         recipients::ENTER_COMPLETE_PHRASE,
         run::{
-            CarryUnmounted, DestinationOutcome, DestinationReport, DestinationWork, IgnoreRules,
-            RunBackupRequest, RunBackupResult, check_before_keys, run_reported,
+            CarryUnmounted, DestinationModeError, DestinationOutcome, DestinationReport,
+            DestinationWork, IgnoreRules, RunBackupRequest, RunBackupResult, check_before_keys,
+            check_destination_mode, run_reported, unread_hint,
         },
         wkey::{self, Keys},
     },
@@ -18,7 +19,7 @@ use crate::{
     },
 };
 use anyhow::{Result, anyhow};
-use std::{path::Path, time::Duration};
+use std::{fmt::Write as _, io::Write as _, path::Path, time::Duration};
 use tracing::instrument;
 use zeroize::Zeroizing;
 
@@ -210,13 +211,6 @@ fn destination_failures(
     // A disk is absent only with `--allow-absent` in a run that is not a
     // dry run: `needs_seal` then.
     if needs_seal && !destinations.iter().any(|d| d.sealed) {
-        if destinations.is_empty() {
-            return Some(format!(
-                "Version {version} was recorded, but no destination is configured: \
-                 `--allow-absent` needs a destination that seals the version. Add one with \
-                 `backup edit {name} --to <path>`."
-            ));
-        }
         let away = destinations.iter().all(|destination| {
             !matches!(
                 destination.outcome,
@@ -261,7 +255,7 @@ fn destination_failures(
 async fn prepare_run(
     globals: &GlobalArgs,
     name: &str,
-    (dry_run, json): (bool, bool),
+    (dry_run, json, metadata_only): (bool, bool, bool),
     wait: bool,
     accept_unmounted: &[std::path::PathBuf],
     carry_unmounted: bool,
@@ -272,17 +266,22 @@ async fn prepare_run(
         crate::db::sqlite::SqliteCatalog::open_to_read(&globals.home.join(format!("{name}.db")))?;
     }
     let lock = lock_backup(globals, name, wait).await?;
+    if !dry_run {
+        migrate_backup(globals, name, wait, &lock).await?;
+    }
+    if !dry_run || metadata_only {
+        check_destination_mode(&lock.read_catalog()?, name, dry_run, metadata_only)?;
+    }
     let keys = if dry_run {
         wkey::preview_keys(&globals.home, name, ask_phrase(&globals.home, name))?
     } else {
-        migrate_backup(globals, name, wait, &lock).await?;
         check_before_keys(&lock, accept_unmounted, carry_unmounted)?;
         resolve_keys(&globals.home, name, &lock, json)?
     };
     if !globals.quiet
         && let Some(exposed) = crate::engine::create::exposed_catalog(&globals.home, name)
     {
-        eprintln!("{exposed}");
+        let _ = writeln!(std::io::stderr(), "{exposed}");
     }
     Ok((lock, keys))
 }
@@ -291,7 +290,7 @@ async fn run_reporting(
     request: RunBackupRequest,
     quiet: bool,
     progress: Option<Display>,
-    json: bool,
+    options: (bool, bool),
     report: &mut Option<RunBackupResult>,
 ) -> Result<()> {
     let mut probes = Vec::new();
@@ -300,14 +299,14 @@ async fn run_reporting(
         &mut probes,
         super::outage_warning(quiet),
         progress.as_ref().map(Display::counts),
-        json,
+        options,
         report,
     )
     .await;
     drop(progress);
     if !quiet {
         for warning in probes {
-            eprintln!("Warning: {warning}");
+            let _ = writeln!(std::io::stderr(), "Warning: {warning}");
         }
     }
     result
@@ -333,26 +332,78 @@ fn print_scan(result: &RunBackupResult, exclude_caches: bool, dry_run: bool) {
     if result.torn_files > 0 {
         println!(
             "{} files changed while they were read: each is recorded as it was read, and \
-             the next run reads it again. See log: {}",
-            result.torn_files,
-            escaped_path(&result.skipped_files_log)
+             the next run reads it again.",
+            result.torn_files
         );
     }
     if result.skipped_entries > 0 {
-        println!(
-            "Skipped {} entries. See log: {}",
-            result.skipped_entries,
-            escaped_path(&result.skipped_files_log)
-        );
+        println!("Skipped {} entries.", result.skipped_entries);
+    }
+    if !dry_run && (result.torn_files > 0 || result.skipped_entries > 0) {
+        println!("See log: {}", escaped_path(&result.skipped_files_log));
     }
 }
 
-fn print_result(name: &str, result: &RunBackupResult, dry_run: bool) {
+fn warn_unread(
+    name: &str,
+    result: &RunBackupResult,
+    dry_run: bool,
+    quiet: bool,
+    stderr: &mut impl std::io::Write,
+) {
+    if result.unread.is_empty() {
+        return;
+    }
+    let mut warning = format!("Warning: Could not read {} path(s)", result.unread.len());
+    if dry_run {
+        warning.push(':');
+        for path in &result.unread {
+            let _ = write!(warning, "\n  {}", escaped_path(path));
+        }
+        if result.unread.more() != 0 {
+            let _ = write!(warning, "\n  and {} more", result.unread.more());
+        }
+        warning.push_str(
+            "\nA live run would keep what was backed up before and miss new files there.",
+        );
+    } else {
+        let paths: Vec<_> = result
+            .unread
+            .iter()
+            .take(3)
+            .map(|path| escaped_path(path))
+            .collect();
+        let detail = if result.completed_at.is_some() {
+            "What was backed up before is kept and new files there are missing."
+        } else {
+            "No version was recorded."
+        };
+        let _ = write!(
+            warning,
+            ", including {}. {detail} See the full list in {}.",
+            paths.join(", "),
+            escaped_path(&result.skipped_files_log)
+        );
+    }
+    let _ = write!(warning, " {}", unread_hint(name));
+    if !quiet {
+        for mount in &result.mount_warnings {
+            let _ = write!(warning, "\n  {mount}");
+        }
+    }
+    let _ = writeln!(stderr, "{warning}");
+}
+
+fn print_result(
+    result: &RunBackupResult,
+    dry_run: bool,
+    metadata_only: bool,
+    succeeded: bool,
+    elapsed: Duration,
+) {
     if !dry_run {
-        if result.destinations.is_empty() {
-            println!(
-                "No destinations configured — recorded metadata only (no data stored). Add one with `backup edit {name} --to <path>`."
-            );
+        if metadata_only {
+            println!("Recorded metadata only (no data stored).");
         } else {
             println!("Stored {} pack(s).", result.stored_packs);
             let now = jiff::Timestamp::now().as_second();
@@ -371,6 +422,13 @@ fn print_result(name: &str, result: &RunBackupResult, dry_run: bool) {
         if dry_run { " (dry-run)" } else { "" },
         result.version
     );
+    if succeeded {
+        println!(
+            "Backup{} completed successfully in: {}.",
+            if dry_run { " (dry-run)" } else { "" },
+            format_duration(elapsed)
+        );
+    }
 }
 
 /// Handle the run action.
@@ -392,6 +450,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         no_ignore,
         exclude_caches,
         dry_run,
+        metadata_only,
         rehash,
         ignore_inode,
         ignore_ctime,
@@ -402,18 +461,12 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         wait,
     } = action
     {
-        let ignore_rules = IgnoreRules {
-            backupignore: !no_ignore,
-            gitignore: gitignore && !no_ignore,
-            exclude_caches,
-        };
-
         // Before anything else, the mnemonic prompt included: a run that finds
         // another one at work says so and changes nothing.
-        let (lock, keys) = prepare_run(
+        let (lock, keys) = match prepare_run(
             &globals,
             &name,
-            (dry_run, json),
+            (dry_run, json, metadata_only),
             wait,
             &accept_unmounted,
             carry_unmounted,
@@ -421,13 +474,19 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         .await
         .map_err(|err| {
             crate::db::space::unrecorded(crate::db::space::configuration(err, &globals.home))
-        })?;
-        let backup_name = name.clone();
+        }) {
+            Ok(prepared) => prepared,
+            Err(err) => return preparation_failed(&name, started, json, err),
+        };
 
         let request = RunBackupRequest {
-            name,
+            name: name.clone(),
             config_dir: globals.home,
-            ignore_rules,
+            ignore_rules: IgnoreRules {
+                backupignore: !no_ignore,
+                gitignore: gitignore && !no_ignore,
+                exclude_caches,
+            },
             dry_run,
             rehash,
             unchecked: unchecked(ignore_inode, ignore_ctime),
@@ -441,45 +500,45 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             lock,
         };
         let mut report = None;
-        let work = run_reporting(request, globals.quiet, progress, json, &mut report).await;
+        let options = (json, metadata_only);
+        let work = run_reporting(request, globals.quiet, progress, options, &mut report).await;
         let Some(result) = report else {
             return work;
         };
 
         let work_completed = work.is_ok();
-        if !globals.quiet && (json || work_completed) {
-            report_scan(&result, json, exclude_caches, (dry_run, work_completed));
-        }
+        report_scan(
+            &name,
+            &result,
+            (json, exclude_caches),
+            (dry_run, work_completed),
+            globals.quiet,
+        );
+        let needs_seal = allow_absent && !dry_run && !metadata_only;
         let failures = work.and_then(|()| {
-            destination_failures(
-                &backup_name,
-                result.version,
-                &result.destinations,
-                allow_absent && !dry_run,
-            )
-            .map_or(Ok(()), |why| Err(anyhow!(why)))
+            destination_failures(&name, result.version, &result.destinations, needs_seal)
+                .map_or(Ok(()), |why| Err(anyhow!(why)))
         });
 
         if json {
             let document = json_report(
-                &backup_name,
+                &name,
                 &result,
                 started,
                 jiff::Timestamp::now().as_second(),
                 work_completed,
                 failures.is_ok(),
-                allow_absent,
+                needs_seal,
             )?;
             super::write_json(&document, &failures)?;
         } else if !globals.quiet && work_completed {
-            print_result(&backup_name, &result, dry_run);
-            if failures.is_ok() {
-                println!(
-                    "Backup{} completed successfully in: {}.",
-                    if dry_run { " (dry-run)" } else { "" },
-                    format_duration(timer.elapsed())
-                );
-            }
+            print_result(
+                &result,
+                dry_run,
+                metadata_only,
+                failures.is_ok(),
+                timer.elapsed(),
+            );
         }
 
         return failures;
@@ -488,20 +547,51 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
     Ok(())
 }
 
+fn preparation_failed(name: &str, started: i64, json: bool, err: anyhow::Error) -> Result<()> {
+    let reason = err
+        .downcast_ref::<DestinationModeError>()
+        .map(DestinationModeError::reason);
+    let failure = Err(err);
+    if json && let Some(reason) = reason {
+        let mut report = RunBackupResult::default();
+        report.stop_reason = reason;
+        let document = json_report(
+            name,
+            &report,
+            started,
+            jiff::Timestamp::now().as_second(),
+            false,
+            false,
+            false,
+        )?;
+        super::write_json(&document, &failure)?;
+    }
+    failure
+}
+
 fn report_scan(
+    name: &str,
     result: &RunBackupResult,
-    json: bool,
-    exclude_caches: bool,
+    (json, exclude_caches): (bool, bool),
     (dry_run, finished): (bool, bool),
+    quiet: bool,
 ) {
+    warn_unread(name, result, dry_run, quiet, &mut std::io::stderr());
+    if quiet || !(json || finished) {
+        return;
+    }
     if !json {
         print_scan(result, exclude_caches, dry_run);
     }
     for warning in result.scratch_warnings.iter().chain(&result.warnings) {
-        eprintln!("Warning: {warning}");
+        let _ = writeln!(std::io::stderr(), "Warning: {warning}");
     }
     if result.warnings.more() != 0 {
-        eprintln!("{} more warnings", result.warnings.more());
+        let _ = writeln!(
+            std::io::stderr(),
+            "{} more warnings",
+            result.warnings.more()
+        );
     }
     if finished && !dry_run {
         for site in &result.destinations {
@@ -644,11 +734,29 @@ mod tests {
     fn an_unreadable_path_sample_counts_more_than_it_shows() -> Result<()> {
         let mut report = RunBackupResult::default();
         report.scanned = true;
+        let mut warning = Vec::new();
+        warn_unread("t", &report, false, true, &mut warning);
+        assert_eq!(warning, [] as [u8; 0]);
         report.unread.extend(
             (0..101)
                 .rev()
                 .map(|n| std::path::PathBuf::from(format!("/f{n:03}"))),
         );
+        warn_unread("t", &report, true, true, &mut warning);
+        let preview = String::from_utf8(std::mem::take(&mut warning))?;
+        assert_eq!(
+            preview
+                .lines()
+                .filter(|line| line.starts_with("  /f"))
+                .count(),
+            100
+        );
+        assert!(preview.contains("  /f099\n  and 1 more\n"));
+        assert!(!preview.contains("/f100"));
+        warn_unread("t", &report, false, true, &mut warning);
+        let stopped = String::from_utf8(warning)?;
+        assert!(stopped.contains("No version was recorded."));
+        assert!(!stopped.contains("is kept"));
         let document = json_report("t", &report, 0, 1, true, true, false)?;
         let paths = document
             .unreadable_paths
@@ -790,6 +898,7 @@ mod tests {
             no_ignore: false,
             exclude_caches: false,
             dry_run: false,
+            metadata_only: false,
             rehash: false,
             ignore_inode: false,
             ignore_ctime: false,
@@ -829,66 +938,6 @@ mod tests {
         );
         assert_eq!(told.matches("mount the original disk").count(), 2, "{told}");
         assert_eq!(versions(&fx.cfg)?, 4);
-        Ok(())
-    }
-
-    /// With `--allow-absent`, a run whose version no destination seals fails
-    /// also when no disk was absent: a backup with no destination, and one
-    /// whose destinations are all detached. Its version is recorded. Without
-    /// the flag, and in a dry run with it, both succeed as before.
-    #[tokio::test]
-    async fn allow_absent_fails_a_run_that_seals_nowhere() -> Result<()> {
-        let tmp = TempRoot::new()?;
-        let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
-        crate::engine::create::make_config_dir(&cfg)?;
-        fs::create_dir_all(&src)?;
-        fs::write(src.join("a.txt"), b"first")?;
-        create(CreateBackupRequest {
-            retention: Vec::new(),
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            directories: vec![src.clone()],
-            files: Vec::new(),
-            destinations: Vec::new(),
-        })?;
-        let globals = GlobalArgs::new(&cfg, true);
-        handle(run_action(false), globals.clone()).await?;
-        assert_eq!(versions(&cfg)?, 1);
-        let mut dry = run_action_with(false, true);
-        if let Action::Run { dry_run, .. } = &mut dry {
-            *dry_run = true;
-        }
-        handle(dry, globals.clone()).await?;
-        let Err(err) = handle(run_action_with(false, true), globals).await else {
-            return Err(anyhow!("a run with no destination succeeded"));
-        };
-        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
-        assert!(
-            format!("{err:#}").contains(
-                "no destination is configured: `--allow-absent` needs a destination that \
-                 seals the version"
-            ),
-            "{err:#}"
-        );
-        assert_eq!(versions(&cfg)?, 2);
-
-        let fx = forked([true, true]).await?;
-        rusqlite::Connection::open(fx.cfg.join("t.db"))?.execute(
-            "UPDATE Destinations SET kind = 'detached', target = 'detached:' || dest_id",
-            [],
-        )?;
-        let globals = GlobalArgs::new(&fx.cfg, true);
-        handle(run_action(false), globals.clone()).await?;
-        let Err(err) = handle(run_action_with(false, true), globals).await else {
-            return Err(anyhow!("a run with every destination detached succeeded"));
-        };
-        assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
-        let told = format!("{err:#}");
-        assert!(
-            told.contains("no destination holds and seals it: none was supplied in full"),
-            "{told}"
-        );
-        assert_eq!(told.matches("detached, at no path").count(), 2, "{told}");
         Ok(())
     }
 
@@ -1355,8 +1404,7 @@ mod tests {
 
     /// With `--allow-absent` a run fails whenever no destination seals its
     /// version, also when none was absent: detached ones and ones supplied
-    /// but unsealed are named with why; a backup with no destination is told
-    /// that the flag needs one.
+    /// but unsealed are named with why.
     #[test]
     fn allow_absent_needs_a_seal_whatever_the_destinations_are() {
         let report = |target: &str, held, outcome| DestinationReport {
@@ -1388,14 +1436,6 @@ mod tests {
                  none was supplied in full and sealed.\n"
             )),
             "{told:?}"
-        );
-        assert_eq!(
-            destination_failures("t", 7, &[], true).as_deref(),
-            Some(
-                "Version 7 was recorded, but no destination is configured: `--allow-absent` \
-                 needs a destination that seals the version. Add one with `backup edit t --to \
-                 <path>`."
-            )
         );
     }
 
@@ -1498,7 +1538,11 @@ mod tests {
         })?;
 
         let held = CatalogLock::try_acquire(&cfg, "t")?;
-        let waiting = tokio::spawn(handle(run_action(true), GlobalArgs::new(&cfg, true)));
+        let mut action = run_action(true);
+        if let Action::Run { metadata_only, .. } = &mut action {
+            *metadata_only = true;
+        }
+        let waiting = tokio::spawn(handle(action, GlobalArgs::new(&cfg, true)));
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!waiting.is_finished());
         let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;

@@ -70,10 +70,10 @@ The run exits with status 0 when one destination at least holds and seals
 the version and no destination failed: a failed destination fails the run
 beside an absent one, as without the flag (one disk sealed, one absent, a
 third failed: status 1). When no destination seals the version (every disk
-away, the one attached failed, every destination detached, or no destination
-configured), the version is still recorded and the run exits with status 1
-and says so. Everything else still fails the run, with the flag too: a disk
-with another marker (two disks swapped, another disk in its place), a head
+away or the one attached failed), the version is still recorded and the run
+exits with status 1 and says so. If there is no attached destination, the run
+fails before recording a version. Other failures include a disk with another
+marker (two disks swapped, another disk in its place), a head
 rolled back or newer than this catalog, a head or marker that cannot be
 read, a write error, and any refusal or error of an S3 destination (a bucket
 is never absent). A run that admits no destination and finds one with a

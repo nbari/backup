@@ -294,7 +294,7 @@ fn run_excludes_caches_and_preserves_earlier_versions() -> Result<()> {
 
 #[test]
 fn run_excludes_an_overlapping_file_source_and_keeps_its_outside_hard_link() -> Result<()> {
-    let fx = Backup::new("outside-link".into(), 0)?;
+    let fx = Backup::new("outside-link".into(), 1)?;
     let root = fx.config.with_file_name("tree");
     let cache = root.join("cache");
     let inside_link = cache.join("inside-link");
@@ -345,7 +345,7 @@ fn run_excludes_an_overlapping_file_source_and_keeps_its_outside_hard_link() -> 
 
 #[test]
 fn run_excludes_a_tagged_source_root_with_no_ignore() -> Result<()> {
-    let fx = Backup::new("explicit".into(), 0)?;
+    let fx = Backup::new("explicit".into(), 1)?;
     let root = fx.config.with_file_name("tagged-source");
     let plain = fx.config.with_file_name("plain-source");
     fs::create_dir(&root)?;
@@ -393,7 +393,7 @@ fn run_excludes_a_tagged_source_root_with_no_ignore() -> Result<()> {
 
 #[test]
 fn run_limits_the_excluded_cache_path_sample() -> Result<()> {
-    let fx = Backup::new("explicit".into(), 0)?;
+    let fx = Backup::new("explicit".into(), 1)?;
     let root = fx.config.with_file_name("tree");
     let paths: Vec<_> = (0..102)
         .map(|n| root.join(format!("cache-{n:03}")))
@@ -442,7 +442,7 @@ fn run_warns_once_and_scans_a_directory_with_an_unreadable_cache_tag() -> Result
         eprintln!("Cache tag permission test requires an unprivileged user");
         return Ok(());
     }
-    let fx = Backup::new("explicit".into(), 0)?;
+    let fx = Backup::new("explicit".into(), 1)?;
     let root = fx.config.with_file_name("unreadable-tag");
     fs::create_dir(&root)?;
     fs::write(root.join("payload"), b"keep")?;
@@ -551,6 +551,302 @@ fn unreadable_paths_keep_their_bytes_and_their_files_are_carried() -> Result<()>
             "bytes": hex::encode(fx.source.as_os_str().as_encoded_bytes()),
         })])
     );
+    Ok(())
+}
+
+#[test]
+fn unreadable_directory_warns_and_keeps_status_unhealthy_until_read_again() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    for missing_mount in [false, true] {
+        check_unreadable_directory(missing_mount)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_with_unreadable_directory_writes_json_when_stderr_is_full() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let fx = Backup::new("file".into(), 1)?;
+    let tree = fx.source.parent().context("source parent")?;
+    let locked = tree.join("locked");
+    fs::create_dir(&locked)?;
+    status(
+        &fx.command().args(["edit", "t", "-d"]).arg(tree).output()?,
+        0,
+    )?;
+    let mut command = fx.command();
+    command
+        .args(["run", "t", "--json"])
+        .stderr(fs::OpenOptions::new().write(true).open("/dev/full")?);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    let output = command.output();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+    let report = object(&output?, 0)?;
+    assert_eq!(field(&report, "/finished")?, true);
+    assert_eq!(field(&report, "/version")?, 1);
+    assert_eq!(
+        field(&report, "/unreadable_paths")?,
+        &sample(&[json!({"path": escaped_path(&locked)})])
+    );
+    Ok(())
+}
+
+fn check_unreadable_directory(missing_mount: bool) -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let tree = fx.tmp.path().canonicalize()?.join("tree");
+    fs::create_dir(&tree)?;
+    let raw = tree.join(OsString::from_vec(b"locked\xff".to_vec()));
+    let locked = match fs::create_dir(&raw) {
+        Ok(()) => raw,
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => {
+            eprintln!("This filesystem refuses non-UTF-8 names");
+            let escaped = tree.join("locked\\name");
+            fs::create_dir(&escaped)?;
+            escaped
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let old = locked.join("old");
+    let new = locked.join("new");
+    let mount = tree.join("mount");
+    fs::create_dir(&mount)?;
+    fs::write(&old, b"previous")?;
+    fs::write(mount.join("data"), b"mounted data")?;
+    status(
+        &fx.command().args(["edit", "t", "-d"]).arg(&tree).output()?,
+        0,
+    )?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let db = fx.config.join("t.db");
+    if missing_mount {
+        rusqlite::Connection::open(&db)?.execute(
+            "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (1, ?1, 7, 2)",
+            [mount.as_os_str().as_encoded_bytes()],
+        )?;
+    }
+    fs::write(&old, b"changed while inaccessible")?;
+    fs::write(&new, b"added while inaccessible")?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    let run = || -> Result<_> {
+        let quiet = fx.run(&["-q", "run", "t"])?;
+        let json = fx.run(&["-q", "run", "t", "--json"])?;
+        let log = fx.config.join("t-skipped_files.log");
+        let real_log = fs::read(&log)?;
+        let dry = fx.run(&["run", "t", "--dry-run"])?;
+        status(&dry, 0)?;
+        assert_eq!(fs::read(&log)?, real_log);
+        Ok((quiet, json, log, real_log))
+    };
+    let outputs = run();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+    let (quiet, json_run, log, real_log) = outputs?;
+    status(&quiet, 0)?;
+    assert_eq!(quiet.stdout, [] as [u8; 0]);
+    assert_unreadable_report(
+        &fx,
+        &quiet,
+        &json_run,
+        &locked,
+        missing_mount.then_some(&mount),
+    )?;
+
+    let catalog = SqliteCatalog::open_to_read(&db)?;
+    let old_hash = |version| -> Result<_> {
+        Ok(catalog
+            .restore_entries(version)?
+            .into_iter()
+            .find(|entry| entry.path == old)
+            .context("old file missing from version")?
+            .hash)
+    };
+    assert_eq!(old_hash(1)?, old_hash(3)?);
+    assert!(
+        !catalog
+            .restore_entries(3)?
+            .iter()
+            .any(|entry| entry.path == new)
+    );
+    // A clean preview also leaves the previous log and status in place.
+    let mut preview = fx.command();
+    preview.args(["run", "t", "--dry-run"]);
+    if missing_mount {
+        preview.arg("--accept-unmounted").arg(&mount);
+    }
+    status(&preview.output()?, 0)?;
+    assert_eq!(fs::read(&log)?, real_log);
+    status(&fx.run(&["-q", "status", "t"])?, 1)?;
+    drop(catalog);
+
+    let mut recovered = fx.command();
+    recovered.args(["run", "t"]);
+    if missing_mount {
+        recovered.arg("--accept-unmounted").arg(&mount);
+    }
+    status(&recovered.output()?, 0)?;
+    let report = object(&fx.run(&["status", "t", "--json", "--max-age", "1h"])?, 0)?;
+    assert_eq!(field(&report, "/unreadable_paths")?, &sample(&[]));
+    assert_eq!(field(&report, "/latest/version")?, 4);
+    assert!(
+        SqliteCatalog::open_to_read(&db)?
+            .restore_entries(4)?
+            .iter()
+            .any(|entry| entry.path == new)
+    );
+
+    assert_known_skip_is_quiet(&fx, &log)
+}
+
+fn assert_known_skip_is_quiet(fx: &Backup, log: &Path) -> Result<()> {
+    fs::remove_file(&fx.source)?;
+    let skipped = fx.run(&["-q", "run", "t"])?;
+    status(&skipped, 0)?;
+    assert!(
+        skipped.stdout.is_empty() && skipped.stderr.is_empty(),
+        "{skipped:?}"
+    );
+    assert!(log.is_file());
+    Ok(())
+}
+
+fn assert_unreadable_report(
+    fx: &Backup,
+    quiet: &Output,
+    json_run: &Output,
+    locked: &Path,
+    mount: Option<&Path>,
+) -> Result<()> {
+    let mut paths = vec![json!({
+        "path": escaped_path(locked),
+        "bytes": hex::encode(locked.as_os_str().as_encoded_bytes()),
+    })];
+    if let Some(mount) = mount {
+        paths.push(json!({"path": escaped_path(mount)}));
+    }
+    for output in [quiet, json_run] {
+        let warning = std::str::from_utf8(&output.stderr)?;
+        assert_eq!(warning.matches("Warning:").count(), 1, "{warning}");
+        assert!(
+            warning.contains(&format!("Could not read {}", paths.len())),
+            "{warning}"
+        );
+        assert!(warning.contains(&escaped_path(locked)), "{warning}");
+        assert!(warning.contains("backed up before is kept"), "{warning}");
+        assert!(warning.contains("new files there are missing"), "{warning}");
+        assert!(
+            warning.contains(".backupignore") && warning.contains("--rm-file"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(&escaped_path(&fx.config.join("t-skipped_files.log"))),
+            "{warning}"
+        );
+    }
+    let paths = sample(&paths);
+    assert_eq!(field(&object(json_run, 0)?, "/unreadable_paths")?, &paths);
+    let report = object(&fx.run(&["status", "t", "--json", "--max-age", "1h"])?, 1)?;
+    assert_eq!(field(&report, "/schema")?, 3);
+    assert_eq!(field(&report, "/unreadable_paths")?, &paths);
+    let reasons = field(&report, "/reasons")?.as_array().context("reasons")?;
+    assert_eq!(reasons.len(), 1 + usize::from(mount.is_some()));
+    assert!(reasons.iter().any(|reason| {
+        reason.as_str().is_some_and(|reason| {
+            reason.contains("could not read 1 path")
+                && reason.contains(&escaped_path(locked))
+                && reason.contains(".backupignore")
+                && reason.contains("--rm-file")
+        })
+    }));
+    let text = fx.run(&["status", "t", "--max-age", "1h"])?;
+    status(&text, 1)?;
+    let text = String::from_utf8(text.stdout)?;
+    assert_eq!(text.matches(&escaped_path(locked)).count(), 1, "{text}");
+    if let Some(mount) = mount {
+        assert_eq!(text.matches(&escaped_path(mount)).count(), 1, "{text}");
+        assert!(reasons.contains(&json!(format!(
+            "Latest version carried entries for missing mounts at or around: {}",
+            escaped_path(mount)
+        ))));
+    }
+    assert_eq!(text.contains("missing mounts"), mount.is_some(), "{text}");
+
+    Ok(())
+}
+
+#[test]
+fn only_an_explicit_metadata_run_records_a_version_without_a_destination() -> Result<()> {
+    for disks in [0, 1] {
+        let fx = Backup::new("file".into(), disks)?;
+        let db = fx.config.join("t.db");
+        if disks == 1 {
+            status(&fx.run(&["run", "t"])?, 0)?;
+            let connection = rusqlite::Connection::open(&db)?;
+            let ident: [u8; 16] = connection.query_row(
+                "SELECT ident FROM Destinations WHERE dest_id = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            connection.execute(
+                "UPDATE Destinations SET kind = 'detached', target = ?1 WHERE dest_id = 1",
+                [DestinationKind::detached_target_of(
+                    DestinationKind::Filesystem,
+                    &ident,
+                )],
+            )?;
+        }
+        let version = || SqliteCatalog::open_to_read(&db)?.latest_version();
+        let before = version()?;
+        let log = fx.config.join("t-skipped_files.log");
+        fs::write(&log, b"previous log")?;
+        let declined = fx.run(&["-q", "run", "t"])?;
+        status(&declined, 1)?;
+        assert_eq!(declined.stdout, [] as [u8; 0]);
+        assert!(String::from_utf8(declined.stderr)?.contains("backup edit t --to PATH"));
+        let report = object(&fx.run(&["run", "t", "--json", "--allow-absent"])?, 1)?;
+        assert_eq!(field(&report, "/version")?, &Value::Null);
+        assert_eq!(field(&report, "/files")?, &Value::Null);
+        assert_eq!(field(&report, "/finished")?, false);
+        assert!(
+            field(&report, "/reasons/0")?
+                .as_str()
+                .context("reason")?
+                .contains("No destination")
+        );
+        status(&fx.run(&["run", "t", "--dry-run"])?, 0)?;
+        assert_eq!(version()?, before);
+        assert_eq!(fs::read(&log)?, b"previous log");
+
+        let kept = object(&fx.run(&["run", "t", "--metadata-only", "--json"])?, 0)?;
+        assert_eq!(field(&kept, "/packs_stored")?, 0);
+        let latest = before.unwrap_or(0) + 1;
+        assert_eq!(version()?, Some(latest));
+
+        status(
+            &fx.command()
+                .args(["edit", "t", "--to"])
+                .arg(fx.tmp.path().canonicalize()?.join("added"))
+                .output()?,
+            0,
+        )?;
+        let output = fx.run(&["run", "t", "--metadata-only", "--json"])?;
+        let refused = object(&output, 1)?;
+        assert_eq!(field(&refused, "/version")?, &Value::Null);
+        assert_eq!(field(&refused, "/destinations")?, &json!([]));
+        assert!(
+            field(&refused, "/reasons/0")?
+                .as_str()
+                .context("reason")?
+                .contains("Run without --metadata-only")
+        );
+        assert!(String::from_utf8(output.stderr)?.contains("Run without --metadata-only"));
+        assert_eq!(version()?, Some(latest));
+        status(&fx.run(&["run", "t"])?, 0)?;
+        assert_eq!(version()?, Some(latest + 1));
+    }
     Ok(())
 }
 

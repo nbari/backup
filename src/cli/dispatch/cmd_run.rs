@@ -13,6 +13,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         no_ignore: matches.get_one("no-ignore").copied().unwrap_or(false),
         exclude_caches: matches.get_flag("exclude-caches"),
         dry_run: matches.get_one("dry-run").copied().unwrap_or(false),
+        metadata_only: matches.get_flag("metadata-only"),
         rehash: matches.get_flag("rehash"),
         ignore_inode: matches.get_flag("ignore-inode"),
         ignore_ctime: matches.get_flag("ignore-ctime"),

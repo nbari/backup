@@ -34,7 +34,8 @@ fn print_catalog_codes<'a>(
 
 fn warn_missing_catalog_code(label: &str) {
     let label = crate::utils::format::escaped_text(label);
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "Warning: {label}: no confirmed catalog code. Keep the last code you recorded and run the backup again."
     );
 }
@@ -141,6 +142,7 @@ pub enum Action {
         no_ignore: bool,
         exclude_caches: bool,
         dry_run: bool,
+        metadata_only: bool,
         /// Read every file, also one that is as the last scan saw it.
         rehash: bool,
         /// Do not compare the inode number with the stat cache.
@@ -243,37 +245,7 @@ pub enum Action {
     },
 }
 
-#[derive(serde::Serialize)]
-struct JsonPaths {
-    count: usize,
-    paths: Vec<JsonPath>,
-    truncated: bool,
-}
-
-#[derive(serde::Serialize)]
-struct JsonPath {
-    path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bytes: Option<String>,
-}
-
-fn json_paths(paths: &crate::engine::verify::Sample<std::path::PathBuf>) -> JsonPaths {
-    JsonPaths {
-        count: paths.len(),
-        paths: paths
-            .iter()
-            .map(|path| {
-                let escaped = crate::utils::format::escaped_path(path);
-                let raw = path.as_os_str().as_encoded_bytes();
-                JsonPath {
-                    bytes: (escaped.as_bytes() != raw).then(|| hex::encode(raw)),
-                    path: escaped,
-                }
-            })
-            .collect(),
-        truncated: paths.more() != 0,
-    }
-}
+use crate::utils::format::{JsonPaths, json_paths};
 
 fn write_json(document: &impl serde::Serialize, result: &anyhow::Result<()>) -> anyhow::Result<()> {
     use std::io::Write as _;

@@ -223,6 +223,7 @@ impl Fixture {
                 no_ignore: false,
                 exclude_caches: false,
                 dry_run: false,
+                metadata_only: false,
                 rehash: false,
                 ignore_inode: false,
                 ignore_ctime: false,

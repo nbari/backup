@@ -136,8 +136,36 @@ pub(crate) enum Walked {
     Unread {
         path: PathBuf,
         subtree: bool,
-        reason: String,
+        reason: UnreadReason,
     },
+}
+
+/// The spelling of a vanished entry in `UnreadRoots`, including earlier rows.
+pub(crate) const VANISHED_REASON: &str = "it was gone when it was looked at";
+
+#[cfg(test)]
+type BeforeEntry = Box<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BEFORE_ENTRY: BeforeEntry;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum UnreadReason {
+    Vanished,
+    MissingMount(MissingMount),
+    Other(String),
+}
+
+impl UnreadReason {
+    pub(crate) fn recorded(&self, path: &Path) -> String {
+        match self {
+            Self::Vanished => VANISHED_REASON.to_owned(),
+            Self::MissingMount(kind) => kind.reason(path),
+            Self::Other(reason) => reason.clone(),
+        }
+    }
 }
 
 /// What a scan has to know of the filesystem of a mount point, looked at
@@ -419,7 +447,7 @@ pub(crate) enum MissingMount {
     AboveSource,
 }
 
-pub(crate) fn missing_mount(reason: &str) -> Option<MissingMount> {
+pub(crate) fn recorded_missing_mount(reason: &str) -> Option<MissingMount> {
     if reason.starts_with(MISSING_HERE) {
         Some(MissingMount::Here)
     } else if reason.starts_with(MISSING_BELOW) {
@@ -431,30 +459,17 @@ pub(crate) fn missing_mount(reason: &str) -> Option<MissingMount> {
     }
 }
 
-/// Why what was below the mount point `path` is carried.
-fn unmounted(path: &Path) -> String {
-    format!(
-        "{MISSING_HERE} if it is gone for good, run with --accept-unmounted {}",
-        escaped_path(path)
-    )
-}
-
-/// Why what is on the volume mounted at `mount`, which is not mounted now,
-/// is carried.
-pub(crate) fn unmounted_at(mount: &Path) -> String {
-    format!(
-        "{MISSING_AT}{mount}{NOT_MOUNTED_NOW} if it is gone for \
-         good, run with --accept-unmounted {mount}",
-        mount = escaped_path(mount)
-    )
-}
-
-/// Why what was below `path`, on the way to a mount point, is carried.
-fn unmounted_below(path: &Path) -> String {
-    format!(
-        "{MISSING_BELOW} if it is gone for good, run with --accept-unmounted {}",
-        escaped_path(path)
-    )
+impl MissingMount {
+    /// Keep the spelling of catalog reasons readable by earlier releases.
+    pub(crate) fn reason(self, path: &Path) -> String {
+        let path = escaped_path(path);
+        let why = match self {
+            Self::Here => MISSING_HERE.to_owned(),
+            Self::Below => MISSING_BELOW.to_owned(),
+            Self::AboveSource => format!("{MISSING_AT}{path}{NOT_MOUNTED_NOW}"),
+        };
+        format!("{why} if it is gone for good, run with --accept-unmounted {path}")
+    }
 }
 
 /// The mount points held at or above `path` that are gone now, with what
@@ -799,11 +814,7 @@ impl Walk<'_> {
                 Err(reason) => {
                     // The rules above cannot be told: what they leave out
                     // of the whole source is carried.
-                    self.out.push_back(Walked::Unread {
-                        path: root.to_path_buf(),
-                        subtree: true,
-                        reason,
-                    });
+                    self.unread(root, true, reason);
                     break;
                 }
             }
@@ -841,7 +852,7 @@ impl Walk<'_> {
             let reason = "the volume it is on changed as it was walked".to_string();
             return self.unread(root, true, reason);
         }
-        self.enter(Ok((fd, stat)), root, above, chain);
+        self.enter((fd, stat), root, above, chain);
     }
 
     /// Tell `path` as unread.
@@ -849,6 +860,14 @@ impl Walk<'_> {
         self.out.push_back(Walked::Unread {
             path: path.to_path_buf(),
             subtree,
+            reason: UnreadReason::Other(reason),
+        });
+    }
+
+    fn unread_directory(&mut self, path: &Path, reason: UnreadReason) {
+        self.out.push_back(Walked::Unread {
+            path: path.to_path_buf(),
+            subtree: true,
             reason,
         });
     }
@@ -859,15 +878,11 @@ impl Walk<'_> {
     /// Whatever fails leaves it, and all below it, unread.
     fn enter(
         &mut self,
-        opened: Result<(OwnedFd, Stat), String>,
+        (fd, stat): (OwnedFd, Stat),
         path: &Path,
         parent: Option<u64>,
         above: Arc<Chain>,
     ) {
-        let (fd, stat) = match opened {
-            Ok(opened) => opened,
-            Err(reason) => return self.unread(path, true, reason),
-        };
         let (dev, ino) = directory_identity(&stat);
         if self.live_scratch == Some((dev, ino)) {
             return;
@@ -877,7 +892,7 @@ impl Walk<'_> {
             // What is there is the directory it was mounted on (not the
             // directory itself, mounted on itself): neither it nor what was
             // below it is told by it, and the entry on record is carried.
-            return self.unread(path, true, unmounted(path));
+            return self.unread_directory(path, UnreadReason::MissingMount(MissingMount::Here));
         }
         // What was opened is the directory listed: it is told as it is.
         let fd = Arc::new(fd);
@@ -952,7 +967,7 @@ impl Walk<'_> {
                 .filter(|gone| (self.skip)(gone).is_none() && !rules.excludes(gone, true))
                 .collect();
             for gone in gone {
-                self.unread(&gone, true, unmounted_below(&gone));
+                self.unread_directory(&gone, UnreadReason::MissingMount(MissingMount::Below));
             }
         }
         self.stack.push(Frame {
@@ -989,6 +1004,8 @@ impl Walk<'_> {
             return;
         };
         let path = frame.path.join(name);
+        #[cfg(test)]
+        let _ = BEFORE_ENTRY.try_with(|before| before(&path));
         if let Some(reason) = (self.skip)(&path) {
             // A reserved name is usually reported without looking at what it
             // names. With live scratch, check directories before reporting them.
@@ -1011,12 +1028,16 @@ impl Walk<'_> {
                 Ok(stat) => Some(stat),
                 Err(err) => {
                     let reason = if err == Errno::NOENT {
-                        "it was gone when it was looked at".to_string()
+                        if self.guarded.contains(&path) && !frame.rules.excludes(&path, true) {
+                            UnreadReason::MissingMount(MissingMount::Below)
+                        } else {
+                            UnreadReason::Vanished
+                        }
                     } else {
-                        err.to_string()
+                        UnreadReason::Other(err.to_string())
                     };
                     // It may be a directory: what is below it too.
-                    return self.unread(&path, true, reason);
+                    return self.unread_directory(&path, reason);
                 }
             }
         } else {
@@ -1027,7 +1048,7 @@ impl Walk<'_> {
         // On the way to a mount point, and no directory any more: what
         // took its name tells nothing of what was below.
         if !is_dir && self.guarded.contains(&path) && !frame.rules.excludes(&path, true) {
-            return self.unread(&path, true, unmounted_below(&path));
+            return self.unread_directory(&path, UnreadReason::MissingMount(MissingMount::Below));
         }
         if frame.rules.excludes(&path, is_dir) {
             return;
@@ -1047,9 +1068,19 @@ impl Walk<'_> {
                 }));
             }
             (FileType::Directory, Some(stat)) => {
-                let opened = open_checked(frame.fd.as_fd(), Path::new(name), &path, &stat);
-                let (rules, parent) = (frame.rules.clone(), frame.dev);
-                self.enter(opened, &path, Some(parent), rules);
+                match open_checked(frame.fd.as_fd(), Path::new(name), &path, &stat) {
+                    Ok(opened) => {
+                        let (rules, parent) = (frame.rules.clone(), frame.dev);
+                        self.enter(opened, &path, Some(parent), rules);
+                    }
+                    Err(UnreadReason::Vanished) if self.guarded.contains(&path) => {
+                        self.unread_directory(
+                            &path,
+                            UnreadReason::MissingMount(MissingMount::Below),
+                        );
+                    }
+                    Err(reason) => self.unread_directory(&path, reason),
+                }
             }
             _ => {
                 let directory = frame.fd.clone();
@@ -1211,15 +1242,16 @@ fn open_checked(
     name: &Path,
     path: &Path,
     seen: &Stat,
-) -> Result<(OwnedFd, Stat), String> {
+) -> Result<(OwnedFd, Stat), UnreadReason> {
     const REPLACED: &str = "it was replaced as it was listed";
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = openat(parent, name, flags, Mode::empty()).map_err(|err| match err {
         // FreeBSD tells a link that is not followed by EMLINK.
-        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => REPLACED.to_string(),
-        err => err.to_string(),
+        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => UnreadReason::Other(REPLACED.to_owned()),
+        Errno::NOENT => UnreadReason::Vanished,
+        err => UnreadReason::Other(err.to_string()),
     })?;
-    let opened = fstat(&fd).map_err(|err| err.to_string())?;
+    let opened = fstat(&fd).map_err(|err| UnreadReason::Other(err.to_string()))?;
     let same = |stat: &Stat| stat.st_dev == opened.st_dev && stat.st_ino == opened.st_ino;
     let mounted = || {
         opened.st_dev != seen.st_dev
@@ -1229,7 +1261,7 @@ fn open_checked(
     if same(seen) || mounted() {
         Ok((fd, opened))
     } else {
-        Err(REPLACED.to_string())
+        Err(UnreadReason::Other(REPLACED.to_owned()))
     }
 }
 
@@ -1359,9 +1391,12 @@ mod tests {
     fn recorded_mount_loss_reasons_are_recognized() {
         let path = Path::new("/vol");
         for (reason, kind) in [
-            (unmounted(path), MissingMount::Here),
-            (unmounted_below(path), MissingMount::Below),
-            (unmounted_at(path), MissingMount::AboveSource),
+            (MissingMount::Here.reason(path), MissingMount::Here),
+            (MissingMount::Below.reason(path), MissingMount::Below),
+            (
+                MissingMount::AboveSource.reason(path),
+                MissingMount::AboveSource,
+            ),
             (
                 "a volume was mounted here and is not now; if it is gone for good, run with \
                  --accept-unmounted /old/mount"
@@ -1369,11 +1404,14 @@ mod tests {
                 MissingMount::Here,
             ),
         ] {
-            assert_eq!(missing_mount(&reason), Some(kind));
+            assert_eq!(recorded_missing_mount(&reason), Some(kind));
         }
-        assert_eq!(missing_mount("Cannot read --accept-unmounted"), None);
         assert_eq!(
-            missing_mount("the volume it is on changed as it was walked"),
+            recorded_missing_mount("Cannot read --accept-unmounted"),
+            None
+        );
+        assert_eq!(
+            recorded_missing_mount("the volume it is on changed as it was walked"),
             None
         );
     }

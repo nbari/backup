@@ -55,7 +55,7 @@ backup new mybackup -d /home/alice -t /mnt/disk/mybackup -t s3://aws/my-bucket/b
 |---|---|---|
 | `-d`, `--dir DIRECTORY` | | Adds a directory. Repeatable. |
 | `-f`, `--file FILE` | | Adds a single file. Repeatable. |
-| `-t`, `--to DESTINATION` | | Adds a destination. Repeatable. **Mount a backup disk first**: a missing directory is made, also on the disk underneath an empty mount point. Without a destination, runs record metadata only and no contents are stored. |
+| `-t`, `--to DESTINATION` | | Adds a destination. Repeatable. **Mount a backup disk first**: a missing directory is made, also on the disk underneath an empty mount point. You can add a destination later with `backup edit NAME --to PATH`. |
 | `--s3-retention TARGET MODE DAYS` | the bucket's own | Locks new backup objects at that S3 destination with Object Lock. `MODE` is `compliance` or `governance`, `DAYS` is 1 to 365. The bucket needs Object Lock, and [a default retention, if it has one, has to fit](protected-bucket.md#retention-at-an-s3-destination). Repeatable, once per destination. |
 
 More: [Usage](backing-up.md#usage),
@@ -97,8 +97,11 @@ More: [Rotating disks](rotating-disks.md),
 Scans the sources, records a new version, and stores the new contents and the
 catalog at every destination it can use. A destination that could not be
 supplied makes it exit with status 1. The version is usually recorded all the
-same, but some troubles stop the run before its scan. Files that could not be
-read are counted, and listed in the skipped-files log it names.
+same, but some troubles stop the run before its scan. A run with no attached
+destination exits with status 1 before recording a version unless
+`--metadata-only` is used. Unreadable paths produce a warning even with `-q`.
+A live run's warning names the skipped-files log. A dry run lists up to 100
+unreadable paths and counts any others.
 
 A run says what a destination holds by its records, while
 [`verify`](#backup-verify) checks the copies there. Use `verify --deep` before
@@ -112,7 +115,8 @@ backup run mybackup --dry-run
 | Option | Default | What it does |
 |---|---|---|
 | `--json` | off | Prints one [JSON report](backing-up.md#run-json-report) on stdout. Conflicts with `--dry-run`. |
-| `--dry-run` | off | Previews the scan and records no version. It does not check the destinations, and it writes the skipped-files log anew. |
+| `--dry-run` | off | Previews the scan without requiring a destination or changing the skipped-files log. Records no version. |
+| `--metadata-only` | off | Records a version in the local catalog without storing file contents. Requires a backup with no attached destination. |
 | `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Ignore files count for directories only: they never leave out a file added with `-f` outside them. |
 | `--no-ignore` | off | Applies no ignore files. Not with `--gitignore`. |
 | `--exclude-caches` | off | Keeps each directory marked by a valid `CACHEDIR.TAG` and its tag, and excludes its other contents. Works with `--gitignore` or `--no-ignore`. |

@@ -10,7 +10,7 @@ use crate::{
     storage::{retention::Retention, s3::protection::Protection},
 };
 use anyhow::{Result, anyhow};
-use std::fmt::Write as _;
+use std::{fmt::Write as _, io::Write as _};
 
 /// How many troubles are spelled out; the rest is counted.
 const TROUBLES_SHOWN: usize = 20;
@@ -95,7 +95,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
         if !globals.quiet {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
-                eprintln!("Warning: {warning}");
+                let _ = writeln!(std::io::stderr(), "Warning: {warning}");
             }
             for head in &report.heads {
                 if head.catalog_code.is_none()
@@ -1494,6 +1494,7 @@ mod tests {
             no_ignore: false,
             exclude_caches: false,
             dry_run: false,
+            metadata_only: false,
             rehash: false,
             ignore_inode: false,
             ignore_ctime: false,
@@ -1553,6 +1554,7 @@ mod tests {
                 no_ignore: false,
                 exclude_caches: false,
                 dry_run: false,
+                metadata_only: false,
                 rehash: false,
                 ignore_inode: false,
                 ignore_ctime: false,

@@ -5,7 +5,7 @@ use super::{
     Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking,
 };
 use crate::engine::progress::{Progress, ScanRead};
-use crate::engine::walk::{CacheTag, Listed};
+use crate::engine::walk::{CacheTag, Listed, UnreadReason};
 use crate::utils::{
     attributes::{self, Notices, Snapshot},
     format::escaped_path,
@@ -83,6 +83,7 @@ enum CacheLook {
 enum ReadFile {
     Found(Scanned),
     KeyCache,
+    Vanished(io::Error),
     Unread(io::Error),
 }
 
@@ -128,8 +129,8 @@ impl SourceScan {
     pub(super) async fn read(
         self: &Arc<Self>,
         listed: Listed,
-        log: &Path,
-    ) -> Result<Option<Scanned>> {
+        log: Option<&Path>,
+    ) -> Result<Result<Scanned, UnreadReason>> {
         let Listed {
             path,
             directory,
@@ -152,6 +153,7 @@ impl SourceScan {
                 }
             }
         };
+        let vanished = matches!(result, ReadFile::Vanished(_));
         match result {
             ReadFile::Found(scanned) => {
                 if scanned.file.torn {
@@ -164,19 +166,23 @@ impl SourceScan {
                     )
                     .await?;
                 }
-                Ok(Some(scanned))
+                Ok(Ok(scanned))
             }
             ReadFile::KeyCache => {
                 log_key_cache(log, &path).await?;
-                Ok(None)
+                Ok(Err(UnreadReason::Other("it could not be read".to_owned())))
             }
-            ReadFile::Unread(err) => {
+            ReadFile::Unread(err) | ReadFile::Vanished(err) => {
                 log_skipped_entry(
                     log,
                     &format!("Read error for {}: {err}", escaped_path(&path)),
                 )
                 .await?;
-                Ok(None)
+                Ok(Err(if vanished {
+                    UnreadReason::Vanished
+                } else {
+                    UnreadReason::Other("it could not be read".to_owned())
+                }))
             }
         }
     }
@@ -362,18 +368,26 @@ impl SourceScan {
         tag: Option<Box<CacheTag>>,
     ) -> Result<ReadFile> {
         let name = path.file_name().context("Missing listed file name")?;
-        let open = || {
-            if let Some(tag) = tag {
-                return Ok((tag.file, tag.observation, tag.prefix));
-            }
-            let file = open_plain_at(directory.as_fd(), name)?;
-            let file = file.ok_or_else(|| io::Error::other("not a regular file any more"))?;
-            let observation = ReadObservation::before(&file)?;
-            Ok((file, observation, Vec::new()))
-        };
-        let (file, observation, prefix) = match open() {
-            Ok(opened) => opened,
-            Err(err) => return Ok(ReadFile::Unread(err)),
+        let (file, observation, prefix) = if let Some(tag) = tag {
+            (tag.file, tag.observation, tag.prefix)
+        } else {
+            let file = match open_plain_at(directory.as_fd(), name) {
+                Ok(Some(file)) => file,
+                Ok(None) => {
+                    return Ok(ReadFile::Unread(io::Error::other(
+                        "not a regular file any more",
+                    )));
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+                    return Ok(ReadFile::Vanished(err));
+                }
+                Err(err) => return Ok(ReadFile::Unread(err)),
+            };
+            let observation = match ReadObservation::before(&file) {
+                Ok(observation) => observation,
+                Err(err) => return Ok(ReadFile::Unread(err)),
+            };
+            (file, observation, Vec::new())
         };
         if self.is_key_cache(&observation.observed) {
             return Ok(ReadFile::KeyCache);

@@ -708,7 +708,7 @@ impl PackRun {
                         format!("Read error for {}: {err}", escaped_path(&path))
                     }
                 };
-                log_skipped_entry(skipped_log, &why).await?;
+                log_skipped_entry(Some(skipped_log), &why).await?;
                 // Keep a completed scan observation even if the source changes
                 // again before the recorded cuts can be supplied.
                 if !read {

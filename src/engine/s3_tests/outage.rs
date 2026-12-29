@@ -122,7 +122,7 @@ async fn exercise(fault: Fault, cli: Option<bool>) -> Result<()> {
     let mut probes = Vec::new();
     let result = RETRY_TIME
         .scope(time.clone(), async {
-            run_with_probes(run_request(&cfg)?, &mut probes, Some(warn), None).await
+            run_with_probes(run_request(&cfg)?, &mut probes, Some(warn), None, false).await
         })
         .await?;
     let remote = result
@@ -265,6 +265,7 @@ async fn quiet_repeat(cfg: &Path, src: &Path, prefix: &str, previous: i64) -> Re
             no_ignore: false,
             exclude_caches: false,
             dry_run: false,
+            metadata_only: false,
             rehash: false,
             ignore_inode: false,
             ignore_ctime: false,

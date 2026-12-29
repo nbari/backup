@@ -4,20 +4,24 @@
 
 use crate::{
     db::sqlite::{CatalogStatus, DestinationStatus, LatestVersion, Publication, Tally},
-    engine::prune::open_catalog,
+    engine::{prune::open_catalog, run::unread_hint, verify::Sample},
     storage::{DestinationKind, s3::S3Store},
-    utils::format::{escaped_path, escaped_text, format_duration, utc},
+    utils::format::{JsonPaths, escaped_path, escaped_text, format_duration, json_paths, utc},
 };
 use anyhow::Result;
 use indicatif::BinaryBytes;
 use serde::Serialize;
-use std::{io::Write, path::Path, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[cfg(test)]
 mod tests;
 
 /// The version of the JSON object `status --json` prints. Its fields are a
-/// public interface: a change to them gets a new number.
+/// public interface. A breaking change gets a new number.
 pub const JSON_SCHEMA: u32 = 3;
 
 /// How far ahead of the clock the latest version may be dated before the
@@ -88,7 +92,7 @@ impl Report {
     /// alone, none has credit without its evidence on record, no
     /// destination's published catalog is to be replaced by a fresh one, it
     /// is not dated ahead of the clock, and it is not older than the limit
-    /// given. It did not carry entries for a missing mount.
+    /// given. Its scan recorded no unreadable paths.
     #[must_use]
     pub fn ok(&self) -> bool {
         self.reasons.is_empty()
@@ -120,6 +124,11 @@ impl Report {
                 pruned: self.catalog.pruned,
             },
             latest,
+            unreadable_paths: has_latest.then(|| {
+                let mut paths = self.catalog.unreadable.other.clone();
+                paths.merge(self.catalog.unreadable.missing_mounts.clone());
+                json_paths(&paths)
+            }),
             destinations: self
                 .catalog
                 .destinations
@@ -457,21 +466,19 @@ fn reasons(
     if catalog.destinations.is_empty() {
         reasons.push("No destination configured".to_owned());
     }
-    let missing = &catalog.missing_mounts;
-    if !missing.paths.is_empty() {
-        let paths: Vec<_> = missing
-            .paths
-            .iter()
-            .map(|path| escaped_path(path))
-            .collect();
-        let more = if missing.more == 0 {
-            String::new()
-        } else {
-            format!(" ({} more)", missing.more)
-        };
+    let unread = &catalog.unreadable;
+    if !unread.other.is_empty() {
         reasons.push(format!(
-            "Latest version carried entries for missing mounts at or around: {}{more}",
-            paths.join(", ")
+            "Latest version could not read {} path(s): {}. {}",
+            unread.other.len(),
+            path_sample(&unread.other),
+            unread_hint(name)
+        ));
+    }
+    if !unread.missing_mounts.is_empty() {
+        reasons.push(format!(
+            "Latest version carried entries for missing mounts at or around: {}",
+            path_sample(&unread.missing_mounts)
         ));
     }
     if let Some(latest) = catalog.latest {
@@ -497,6 +504,21 @@ fn reasons(
         }
     }
     reasons
+}
+
+fn path_sample(sample: &Sample<PathBuf>) -> String {
+    let paths: Vec<_> = sample
+        .iter()
+        .take(3)
+        .map(|path| escaped_path(path))
+        .collect();
+    let more = sample.len() - paths.len();
+    let paths = paths.join(", ");
+    if more == 0 {
+        paths
+    } else {
+        format!("{paths} ({more} more)")
+    }
 }
 
 /// One reason a destination gives why the backup is not ok.
@@ -606,6 +628,7 @@ struct JsonReport<'a> {
     catalog_format: i64,
     versions: JsonVersions,
     latest: Option<JsonLatest>,
+    unreadable_paths: Option<JsonPaths>,
     destinations: Vec<JsonDestination<'a>>,
 }
 

@@ -593,7 +593,7 @@ fn check_about(conn: &Connection) -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn names_are_bytes_with_their_spelling() -> Result<()> {
-    let backup = Backup::new(None, &[])?;
+    let backup = Backup::new(Some("dest"), &[])?;
     let names: [&[u8]; 4] = [b"caf\xE9", b"a\nb", b"back\\slash", b"notes.txt"];
     for name in names {
         fs::write(backup.src.join(OsStr::from_bytes(name)), name)?;
@@ -790,7 +790,7 @@ async fn the_output_is_new_private_and_gone_on_failure() -> Result<()> {
 /// error says so.
 #[tokio::test]
 async fn a_failed_export_leaves_what_took_its_name() -> Result<()> {
-    let backup = Backup::new(None, &[])?;
+    let backup = Backup::new(Some("dest"), &[])?;
     fs::write(backup.src.join("notes.txt"), b"notes")?;
     run(&backup.cfg).await?;
     let err = backup

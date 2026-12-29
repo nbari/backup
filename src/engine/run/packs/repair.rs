@@ -617,7 +617,7 @@ impl PackRun {
                         format!("Read error for {}: {err}", escaped_path(&file.path))
                     }
                 };
-                log_skipped_entry(skipped_log, &why).await?;
+                log_skipped_entry(Some(skipped_log), &why).await?;
             }
         }
     }

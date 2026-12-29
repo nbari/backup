@@ -447,7 +447,14 @@ async fn store_progress_counts_unchanged_content_groups_across_pages() -> Result
     fs::write(source.join("0"), b"changed again")?;
     let meter = Arc::new(crate::engine::progress::Progress::with_scan_workers(1));
     let mut probes = Vec::new();
-    super::super::run_with_probes(backup.request(None)?, &mut probes, None, Some(&meter)).await?;
+    super::super::run_with_probes(
+        backup.request(None)?,
+        &mut probes,
+        None,
+        Some(&meter),
+        false,
+    )
+    .await?;
     let starts = meter.starts.lock().unwrap_or_else(PoisonError::into_inner);
     assert!(
         starts.contains(&(super::super::Phase::Contents, Some(257))),
@@ -1305,7 +1312,7 @@ async fn a_new_content_backfills_its_shared_chunk_before_sealing_its_new_chunk()
 async fn a_pack_catalog_without_destinations_records_manifests_for_later_backfill() -> Result<()> {
     let backup = PackBackup::new(0)?;
     fs::write(backup.source()?.join("file"), b"source bytes")?;
-    let first = backup.run().await?;
+    let first = run_metadata_only(backup.request(None)?).await?;
     assert_eq!(first.stored_packs, 0);
     assert_eq!(count(&backup.raw()?, "ContentChunks")?, 1);
     assert_eq!(count(&backup.raw()?, "Encodings")?, 0);
@@ -1345,7 +1352,9 @@ async fn a_file_that_grows_after_partial_eof_is_read_again_when_a_destination_is
         })),
         ..Hooks::default()
     };
-    let first = HOOKS.scope(hook, backup.run()).await?;
+    let first = HOOKS
+        .scope(hook, run_metadata_only(backup.request(None)?))
+        .await?;
     assert_eq!(
         (first.read_files, first.torn_files, first.stored_packs),
         (1, 1, 0)
@@ -1425,7 +1434,12 @@ async fn rehash_refuses_different_recorded_cuts_with_or_without_a_destination() 
         }
         let mut request = backup.request(None)?;
         request.rehash = true;
-        assert_manifest_mismatch(&backup, id, run(request).await)?;
+        let result = if destinations == 0 {
+            run_metadata_only(request).await
+        } else {
+            run(request).await
+        };
+        assert_manifest_mismatch(&backup, id, result)?;
     }
     Ok(())
 }
@@ -1455,7 +1469,7 @@ async fn rehash_supplies_a_recorded_manifest_without_copies() -> Result<()> {
     fs::write(&path, &bytes)?;
     let id = blake3_keyed_bytes(&bytes, &backup.naming);
     let catalog = backup.catalog()?;
-    let first = backup.run().await?;
+    let first = run_metadata_only(backup.request(None)?).await?;
     assert_eq!(first.stored_packs, 0);
     assert_eq!(count(&backup.raw()?, "Encodings")?, 0);
     assert_eq!(catalog.content_manifest(&id)?.chunks, 2);

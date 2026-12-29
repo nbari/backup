@@ -47,7 +47,7 @@ async fn run_and_repair_report_their_own_locked_probe_as_a_warning() -> Result<(
 
     fs::create_dir(&result.skipped_files_log)?;
     let mut warnings = Vec::new();
-    run_with_probes(request()?, &mut warnings, None, None)
+    run_with_probes(request()?, &mut warnings, None, None, false)
         .await
         .err()
         .context("run accepted a directory as a log")?;

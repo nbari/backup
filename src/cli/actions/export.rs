@@ -174,7 +174,12 @@ mod tests {
             config_dir: cfg.clone(),
             directories: vec![src],
             files: Vec::new(),
-            destinations: Vec::new(),
+            destinations: vec![
+                dir.path()
+                    .join("destination")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
         })?;
         crate::engine::export::tests::run(&cfg).await?;
         Ok((dir, GlobalArgs::new(&cfg, false)))

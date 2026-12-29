@@ -22,8 +22,8 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 ## Build, Test, and Development Commands
 
 - `cargo build`: compile in debug mode.
-- `cargo run -- new mybackup -d /path/to/source`: create a backup definition.
-- `cargo run -- run mybackup`: scan and update SQLite metadata.
+- `cargo run -- new mybackup -d /path/to/source -t /path/to/destination`: create a backup definition.
+- `cargo run -- run mybackup`: scan, record a version and store it at the destination.
 - `cargo test`: run unit and doc tests.
 - `cargo clippy --all-targets --all-features`: run required lint checks.
 - `cargo fmt --all -- --check`: verify formatting.

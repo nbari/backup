@@ -3,7 +3,10 @@
 
 use super::{BARRIER_PENDING, SqliteCatalog, format_number, owed_publication_in, version_seals_in};
 use crate::{
-    engine::walk::missing_mount,
+    engine::{
+        verify::Sample,
+        walk::{VANISHED_REASON, recorded_missing_mount},
+    },
     storage::{DestinationKind, retention::Retention},
 };
 use anyhow::{Result, anyhow};
@@ -168,34 +171,36 @@ pub struct CatalogStatus {
     pub completed: u64,
     pub pruned: u64,
     pub latest: Option<LatestVersion>,
-    pub(crate) missing_mounts: MissingMounts,
+    pub(crate) unreadable: UnreadPaths,
     /// In destination order.
     pub destinations: Vec<DestinationStatus>,
 }
 
-/// Unread roots where a recorded mount was missing, not a live mount check.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct MissingMounts {
-    pub(crate) paths: Vec<PathBuf>,
-    pub(crate) more: u64,
+pub(crate) struct UnreadPaths {
+    pub(crate) other: Sample<PathBuf>,
+    pub(crate) missing_mounts: Sample<PathBuf>,
 }
 
-fn missing_mounts(conn: &Connection, version: i64) -> Result<MissingMounts> {
-    const SHOWN: usize = 3;
+fn unreadable(conn: &Connection, version: i64) -> Result<UnreadPaths> {
     let mut stmt =
         conn.prepare("SELECT reason, path FROM UnreadRoots WHERE version_id = ?1 ORDER BY path")?;
     let mut rows = stmt.query([version])?;
-    let mut sample = MissingMounts::default();
+    let mut unread = UnreadPaths::default();
     while let Some(row) = rows.next()? {
-        if missing_mount(row.get_ref(0)?.as_str()?).is_some() {
-            if sample.paths.len() < SHOWN {
-                sample.paths.push(OsString::from_vec(row.get(1)?).into());
-            } else {
-                sample.more += 1;
-            }
+        let reason = row.get_ref(0)?.as_str()?;
+        if reason == VANISHED_REASON {
+            continue;
+        }
+        let path = OsString::from_vec(row.get(1)?).into();
+        // The catalog stores the reason as text, with the same spelling across releases.
+        if recorded_missing_mount(reason).is_some() {
+            unread.missing_mounts.push(path);
+        } else {
+            unread.other.push(path);
         }
     }
-    Ok(sample)
+    Ok(unread)
 }
 
 impl SqliteCatalog {
@@ -466,9 +471,9 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
         completed: u64::try_from(completed)?,
         pruned: u64::try_from(pruned)?,
         latest,
-        missing_mounts: latest.map_or_else(
-            || Ok(MissingMounts::default()),
-            |latest| missing_mounts(conn, latest.version),
+        unreadable: latest.map_or_else(
+            || Ok(UnreadPaths::default()),
+            |latest| unreadable(conn, latest.version),
         )?,
         destinations,
     })

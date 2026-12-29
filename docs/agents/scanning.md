@@ -55,7 +55,11 @@ One of the version before that nothing is mounted on now (`unmounted_above`;
 not the directory that was mounted on itself) is not gone into, nor is the
 way to it trusted when it is missing or no directory: an unread root (and
 still a mount point) until `run --accept-unmounted` lets go what is at or
-below the path. Live and dry runs warn once per missing mount unless `-q`.
+below the path. Live and dry runs warn once about unread roots, including
+with `-q`. Entries that vanish between listing and lookup are carried and
+logged, and excluded from the unreadable-path count. The warning includes
+guidance for each missing mount unless `-q` is used. A dry run leaves the last
+run's skipped-files log in place.
 Until a version newer than the latest recovered publication's `latest_version`
 is completed, run refuses a source with missing recorded mounts at or above it
 (for a configured file, at or above its directory: `gone_above`) before
@@ -117,4 +121,4 @@ the cache. Excluded paths end in the new version as with a new ignore rule.
 Each excluded cache directory counts once in the report, with a bounded path
 sample in dry runs and JSON. A tagged source root also gives a warning. The
 option is per run and has no catalog setting.
-Progress is shown by default, while `-q` suppresses user-facing output.
+Progress is shown by default. `-q` suppresses progress and scan summaries.

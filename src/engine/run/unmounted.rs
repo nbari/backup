@@ -1,6 +1,6 @@
 use super::{CatalogLock, Mounts, SqliteCatalog, let_go, unmounted_above};
 use crate::{
-    engine::walk::{MissingMount, missing_mount, volume_gone},
+    engine::walk::{MissingMount, UnreadReason, volume_gone},
     utils::format::escaped_path,
 };
 use anyhow::Result;
@@ -79,23 +79,23 @@ pub(super) fn walk_unread(
     points: &mut BTreeSet<PathBuf>,
     mounts: &Mounts,
     path: &Path,
-    reason: &str,
+    reason: &UnreadReason,
 ) {
-    match missing_mount(reason) {
-        Some(MissingMount::Here) => {
+    match reason {
+        UnreadReason::MissingMount(MissingMount::Here) => {
             points.insert(path.to_path_buf());
             points.extend(missing_below(mounts, path).cloned());
         }
         // The walk found no directory at this path. It cannot reach any
         // of the held mount points here or below it.
-        Some(MissingMount::Below) => points.extend(
+        UnreadReason::MissingMount(MissingMount::Below) => points.extend(
             mounts
                 .before
                 .keys()
                 .filter(|mount| mount.starts_with(path) && mounts.held(mount))
                 .cloned(),
         ),
-        Some(MissingMount::AboveSource) | None => {}
+        _ => {}
     }
 }
 

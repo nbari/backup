@@ -166,10 +166,7 @@ fn identity(path: &Path) -> Result<(i64, i64)> {
 }
 
 fn warning_for(path: &Path) -> String {
-    format!(
-        "Warning: Carrying entries on record for {}:",
-        escaped_path(path)
-    )
+    format!("  Carrying entries on record for {}:", escaped_path(path))
 }
 
 fn command(cfg: &Path) -> Command {
@@ -266,7 +263,9 @@ async fn recovery_refuses_whole_sources_above_and_at_but_not_partial_sources_bel
         };
         assert_eq!(backup.restored(2, &changed).await?, original);
         let second = backup.cli(&["-q", "run", NAME])?;
-        assert!(second.stderr.is_empty(), "{second:?}");
+        let warning = std::str::from_utf8(&second.stderr)?;
+        assert_eq!(warning.matches("Warning: Could not read").count(), 1);
+        assert!(warning.contains(&escaped_path(unread)) && second.stdout.is_empty());
         success(second)?;
         assert_eq!(backup.restored(3, &changed).await?, original);
     }
@@ -287,10 +286,7 @@ async fn file_and_directory_are_reported_and_both_overrides_can_be_used() -> Res
     assert!(refusal.contains(&escaped_path(&backup.extra)));
     let preview = backup.cli(&["run", NAME, "--dry-run"])?;
     assert!(preview.status.success(), "{preview:?}");
-    let warning = format!(
-        "Warning: Carrying entries on record for {}",
-        escaped_path(shared)
-    );
+    let warning = warning_for(shared);
     assert_eq!(
         String::from_utf8(preview.stderr)?.matches(&warning).count(),
         1

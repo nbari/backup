@@ -342,7 +342,8 @@ the record for `/mnt`. Recreate any mounts within the source too, and put
 their restored data on those volumes, not under unmounted placeholders.
 
 If you do not know the old layout, do not start with a live run. Preview
-with `backup run NAME --dry-run` and read its warnings and skipped-files log.
+with `backup run NAME --dry-run` and read its warnings. The preview leaves
+the last run's skipped-files log in place.
 Until a run records a version after recovery, it refuses before admitting
 destinations if a recorded mount at or above a source directory, or at or
 above the directory a configured file is in, is missing. It checks

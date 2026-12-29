@@ -3259,12 +3259,17 @@ mod tests {
         crate::engine::create::make_config_dir(&cfg)?;
         let src = tmp.path().join("src");
         fs::create_dir(&src)?;
+        let dest = tmp.path().join("dest");
         create(CreateBackupRequest {
             name: "t".to_owned(),
             config_dir: cfg.clone(),
             directories: vec![src],
             files: Vec::new(),
-            destinations: Vec::new(),
+            destinations: vec![
+                dest.to_str()
+                    .context("Destination path is not UTF-8")?
+                    .to_owned(),
+            ],
             retention: Vec::new(),
         })?;
         first_access(&cfg).await

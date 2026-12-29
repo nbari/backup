@@ -100,7 +100,7 @@ async fn disk_and_s3_report_the_same_confirmed_catalog_code() -> Result<()> {
             &mut Vec::new(),
             None,
             None,
-            true,
+            (true, false),
             &mut partial,
         ),
     )

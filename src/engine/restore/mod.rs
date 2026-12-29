@@ -1688,7 +1688,7 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, created},
             lock::CatalogLock,
-            run::{IgnoreRules, NamingKey, RunBackupRequest, run},
+            run::{IgnoreRules, NamingKey, RunBackupRequest, run, run_metadata_only},
             testing::TempRoot,
             wkey,
         },
@@ -1812,7 +1812,7 @@ mod tests {
         /// A run that leaves `unchecked` out of the comparison with the
         /// stat cache.
         async fn run_leaving_out(&self, unchecked: Unchecked) -> Result<()> {
-            run(RunBackupRequest {
+            let request = RunBackupRequest {
                 name: "t".to_string(),
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
@@ -1827,8 +1827,12 @@ mod tests {
                 naming_key: self.naming_key.clone(),
                 catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
-            })
-            .await?;
+            };
+            if self.dests.is_empty() {
+                run_metadata_only(request).await?;
+            } else {
+                run(request).await?;
+            }
             Ok(())
         }
 
