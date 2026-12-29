@@ -147,6 +147,7 @@ fn hash_opened(
 
 /// Keep the descriptor's observation from before a read and check for changes
 /// when the reader has reached EOF.
+#[derive(Debug)]
 pub(crate) struct ReadObservation {
     pub observed: Observed,
     clock: SystemTime,

@@ -313,11 +313,23 @@ async fn run_reporting(
     result
 }
 
-fn print_scan(result: &RunBackupResult) {
+fn print_scan(result: &RunBackupResult, exclude_caches: bool, dry_run: bool) {
     println!(
         "Scanned {} files ({} read, the others unchanged).",
         result.scanned_files, result.read_files
     );
+    if exclude_caches {
+        println!("Cache directories excluded: {}.", result.excluded_caches);
+        if dry_run {
+            for path in &result.excluded_cache_paths {
+                println!("  {}", escaped_path(path));
+            }
+            let more = result.excluded_cache_paths.more();
+            if more > 0 {
+                println!("  and {more} more");
+            }
+        }
+    }
     if result.torn_files > 0 {
         println!(
             "{} files changed while they were read: each is recorded as it was read, and \
@@ -373,6 +385,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         json,
         gitignore,
         no_ignore,
+        exclude_caches,
         dry_run,
         rehash,
         ignore_inode,
@@ -384,13 +397,10 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         wait,
     } = action
     {
-        let ignore_rules = if no_ignore {
-            IgnoreRules::none()
-        } else {
-            IgnoreRules {
-                backupignore: true,
-                gitignore,
-            }
+        let ignore_rules = IgnoreRules {
+            backupignore: !no_ignore,
+            gitignore: gitignore && !no_ignore,
+            exclude_caches,
         };
 
         // Before anything else, the mnemonic prompt included: a run that finds
@@ -432,7 +442,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         };
 
         if !globals.quiet && (json || work.is_ok()) {
-            report_scan(&result, json);
+            report_scan(&result, json, exclude_caches, dry_run);
         }
 
         let work_completed = work.is_ok();
@@ -474,9 +484,9 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
     Ok(())
 }
 
-fn report_scan(result: &RunBackupResult, json: bool) {
+fn report_scan(result: &RunBackupResult, json: bool, exclude_caches: bool, dry_run: bool) {
     if !json {
-        print_scan(result);
+        print_scan(result, exclude_caches, dry_run);
     }
     for warning in result.scratch_warnings.iter().chain(&result.warnings) {
         eprintln!("Warning: {warning}");
@@ -501,6 +511,7 @@ struct JsonRun<'a> {
     files: Option<serde_json::Value>,
     bytes: Option<JsonBytes>,
     unreadable_paths: Option<super::JsonPaths>,
+    excluded_cache_paths: Option<super::JsonPaths>,
     packs_stored: Option<usize>,
     destinations: Vec<serde_json::Value>,
 }
@@ -589,6 +600,7 @@ fn json_report<'a>(
                 "changed": recorded.then_some(report.changes.changed),
                 "deleted": recorded.then_some(report.changes.deleted),
                 "skipped": report.skipped_entries,
+                "excluded_caches": report.excluded_caches,
                 "unreadable": report.unread.len(),
                 "carried": recorded.then_some(report.changes.carried),
                 "torn": report.torn_files,
@@ -599,6 +611,9 @@ fn json_report<'a>(
             read: report.read_bytes,
         }),
         unreadable_paths: report.scanned.then(|| super::json_paths(&report.unread)),
+        excluded_cache_paths: report
+            .scanned
+            .then(|| super::json_paths(&report.excluded_cache_paths)),
         packs_stored: report.supplied.then_some(report.stored_packs),
         destinations,
     })
@@ -756,6 +771,7 @@ mod tests {
             name: "t".to_string(),
             gitignore: false,
             no_ignore: false,
+            exclude_caches: false,
             dry_run: false,
             rehash: false,
             ignore_inode: false,

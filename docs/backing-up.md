@@ -611,11 +611,40 @@ Also apply `.gitignore` rules on top of `.backupignore`:
 backup run mybackup --gitignore
 ```
 
-Disable all ignore files (back up everything):
+Disable all ignore files:
 
 ```bash
 backup run mybackup --no-ignore
 ```
+
+### Cache directories
+
+`backup run mybackup --exclude-caches` keeps a tagged directory and its
+`CACHEDIR.TAG`, and leaves out everything else below it. The tag must be a
+regular file starting with the exact 43 bytes
+`Signature: 8a477f597d28d172789f06886806bc55`. More bytes may follow.
+Symlinks and other special entries do not count as tags. If the tag cannot
+be checked, the run warns and scans the directory as usual. Checking a tag
+can update its access time, like other file reads.
+
+Cache exclusion works with either `--no-ignore` or `--gitignore`. A valid tag
+is kept even if an ignore pattern matches its filename, provided the walk
+reaches its directory. Tags on mounted volumes count. **Check each source
+root before enabling the option. A tag there excludes the whole tree below
+it except for the tag, and the run warns on stderr.** Cache exclusion applies
+to the directory walk. A file added with `-f/--file` outside every configured
+directory is still scanned. A file inside a configured directory is part of
+that directory's scan and is left out with the rest of the cache, even if
+named with `-f`. A tag in a directory above a source is ignored, so the
+source is backed up as usual.
+
+Use this option on every run of a backup or leave it off every time. It applies
+only to the current run. Files it leaves out appear removed in the new version
+and can reappear on a run without the option. Earlier versions still include
+them, and a run deletes nothing from storage. The scan summary counts the
+tagged directories whose contents were excluded. A dry run also lists up to
+100 of their paths, in path order. Tags inside an already excluded directory
+are outside that count.
 
 ## Run JSON report
 
@@ -642,6 +671,7 @@ Within one schema number, fields are only added.
 | `files` | object or null | Scan and recording counters, described below. Null if the scan did not finish. |
 | `bytes` | object or null | Integer `seen` and `read`, using the observed sizes of the corresponding regular files. These counts exclude rereads to supply a destination. Null if the scan did not finish. |
 | `unreadable_paths` | object or null | Path sample described below. Null if the scan did not finish. |
+| `excluded_cache_paths` | object or null | Path sample of the tagged directories whose contents were excluded, in the same format as `unreadable_paths`. Null if the scan did not finish. |
 | `packs_stored` | integer or null | Distinct packs stored at one or more destinations in the run. Null if pack supply did not finish. |
 | `destinations` | array of objects | Destinations in configuration order. |
 
@@ -649,13 +679,17 @@ In `files`, the integers `seen` and `read` count the regular files successfully
 scanned and those read for content, respectively. Integer `torn` counts files
 that changed during the read. The integers `new`, `changed` and `deleted`
 count regular files added, revised (contents or metadata), or confirmed absent
-or replaced by another entry type in the committed version. Integer `carried`
+or replaced by another entry type in the committed version. Exclusions such as
+ignore rules and cache tags count as deletions for previously recorded files.
+Integer `carried`
 counts regular files kept from the preceding version under an unreadable
 path. These four committed counts are null if no version was committed.
 Integer `skipped` counts entries reported as skipped, and integer
 `unreadable` counts the paths whose state could not be established, including
 paths left out when supplying packs. A skipped directory counts as one
-unreadable path even if it covers many carried files.
+unreadable path even if it covers many carried files. Integer
+`excluded_caches` counts tagged directories whose contents were excluded and
+is zero when `--exclude-caches` is off.
 
 | Destination field | Type | Meaning |
 |---|---|---|

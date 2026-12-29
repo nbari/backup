@@ -101,5 +101,20 @@ on a trusted volume can reuse `attrs_seen`. Sets are interned in private scan
 scratch before completed file rows enter the writer queue.
 
 Default scan ignores come from `.backupignore`. `.gitignore` is only used with
-`--gitignore`; `--no-ignore` disables ignore files. Progress is shown by
-default, while `-q` suppresses user-facing output.
+`--gitignore`; `--no-ignore` disables ignore files. The independent
+`--exclude-caches` check runs only on directories the walk enters, including
+source roots and mounted directories after mount checks. The walker probes
+`CACHEDIR.TAG` under its exact listed name, relative to the open directory,
+reading at most the 43-byte
+signature of a regular file. It passes the bytes and open file to the scan
+if the tag is backed up. A valid tag takes precedence over a rule matching
+its name, and the walk emits the directory and tag without walking its
+other entries. A probe error gives one warning and the walk continues normally.
+Tags above sources are ignored. A file added with `-f/--file` outside every
+configured directory is scanned separately. A file inside a configured
+directory belongs to its walk, even if named with `-f`, and is left out with
+the cache. Excluded paths end in the new version as with a new ignore rule.
+Each excluded cache directory counts once in the report, with a bounded path
+sample in dry runs and JSON. A tagged source root also gives a warning. The
+option is per run and has no catalog setting.
+Progress is shown by default, while `-q` suppresses user-facing output.

@@ -5,6 +5,7 @@ use super::{
     Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking,
 };
 use crate::engine::progress::{Progress, ScanRead};
+use crate::engine::walk::{CacheTag, Listed};
 use crate::utils::{
     attributes::{self, Notices, Snapshot},
     format::escaped_path,
@@ -126,10 +127,14 @@ impl SourceScan {
 
     pub(super) async fn read(
         self: &Arc<Self>,
-        path: PathBuf,
-        directory: Arc<OwnedFd>,
+        listed: Listed,
         log: &Path,
     ) -> Result<Option<Scanned>> {
+        let Listed {
+            path,
+            directory,
+            tag,
+        } = listed;
         let cached = self.cached(&path, directory.clone()).await?;
         let result = match cached {
             CacheLook::Hit(scanned) if self.is_key_cache(&scanned.file.observed) => {
@@ -139,7 +144,7 @@ impl SourceScan {
             look => {
                 let (scan, opened_path) = (self.clone(), path.clone());
                 let job = move |packing: Option<&ScanPacking>| {
-                    scan.read_or_link(opened_path, &directory, &look, packing)
+                    scan.read_or_link(opened_path, &directory, &look, packing, tag)
                 };
                 match &self.packing {
                     Some(packing) => packing.read(move |packing| job(Some(packing))).await?,
@@ -307,9 +312,10 @@ impl SourceScan {
         directory: &OwnedFd,
         look: &CacheLook,
         packing: Option<&ScanPacking>,
+        tag: Option<Box<CacheTag>>,
     ) -> Result<ReadFile> {
         let CacheLook::Link(listed) = look else {
-            return self.read_opened(path, directory, packing);
+            return self.read_opened(path, directory, packing, tag);
         };
         let _link = self
             .linked_reads
@@ -345,7 +351,7 @@ impl SourceScan {
                 attrs: AttributeLook::Read(attrs, attrs_seen),
             }));
         }
-        self.read_opened(path, directory, packing)
+        self.read_opened(path, directory, packing, tag)
     }
 
     fn read_opened(
@@ -353,14 +359,19 @@ impl SourceScan {
         path: PathBuf,
         directory: &OwnedFd,
         packing: Option<&ScanPacking>,
+        tag: Option<Box<CacheTag>>,
     ) -> Result<ReadFile> {
         let name = path.file_name().context("Missing listed file name")?;
-        let file = open_plain_at(directory.as_fd(), name);
-        let (file, observation) = match file.and_then(|file| {
+        let open = || {
+            if let Some(tag) = tag {
+                return Ok((tag.file, tag.observation, tag.prefix));
+            }
+            let file = open_plain_at(directory.as_fd(), name)?;
             let file = file.ok_or_else(|| io::Error::other("not a regular file any more"))?;
             let observation = ReadObservation::before(&file)?;
-            Ok((file, observation))
-        }) {
+            Ok((file, observation, Vec::new()))
+        };
+        let (file, observation, prefix) = match open() {
             Ok(opened) => opened,
             Err(err) => return Ok(ReadFile::Unread(err)),
         };
@@ -373,7 +384,7 @@ impl SourceScan {
             packing.opened(&path)?;
         }
         let reader = SourceReader {
-            input: &file,
+            input: prefix.as_slice().chain(&file),
             credit: self.meter.as_ref().map(|meter| {
                 meter.scan_read(
                     &path,

@@ -17,6 +17,7 @@ use crate::{
         lock::CatalogLock,
         publish::{Outlet, Publisher, Troubles, publish, resume},
         reserved_work_name, scratch as work_scratch,
+        verify::Sample,
         walk::{
             Listed, MountIdentity, Mounts, Volume, Walked, listing, mount_identity, open_plainly,
             unmounted_above, unmounted_at, volume_gone, volume_of, walk,
@@ -149,6 +150,7 @@ pub struct RunBackupResult {
     pub(crate) scanned_bytes: u128,
     pub(crate) read_bytes: u128,
     pub(crate) unread: crate::engine::verify::Sample<PathBuf>,
+    pub(crate) excluded_cache_paths: Sample<PathBuf>,
     pub version: i64,
     pub scanned_files: usize,
     /// How many of them the scan read for their content: the others were
@@ -158,6 +160,7 @@ pub struct RunBackupResult {
     /// How many of them changed while they were read: each is recorded as it
     /// was read, named in the skipped-files log, and read again next run.
     pub torn_files: usize,
+    pub excluded_caches: usize,
     pub skipped_entries: usize,
     pub skipped_files_log: PathBuf,
     /// Number of distinct packs created or copied at one or more destinations.
@@ -308,6 +311,8 @@ async fn settle<T>(stop: &Stop, tasks: &mut Tasks<T>) {
 #[derive(Default)]
 struct QueuedScan {
     queued_files: usize,
+    excluded_cache_paths: Sample<PathBuf>,
+    warnings: Vec<String>,
     /// The entries that are not regular files, recorded as they were found.
     others: Vec<ScannedEntry>,
     /// Entries that could not be read. Their state is unknown: what the
@@ -325,6 +330,17 @@ struct QueuedScan {
 }
 
 impl QueuedScan {
+    fn exclude_cache(&mut self, path: PathBuf, source: &Path) {
+        if path == source {
+            self.warnings.push(format!(
+                "Source directory {} has a valid CACHEDIR.TAG. This version includes only \
+                 the tag from inside that directory.",
+                escaped_path(&path)
+            ));
+        }
+        self.excluded_cache_paths.push(path);
+    }
+
     /// Count `path` as skipped, and what it had as carried.
     fn unread(&mut self, path: PathBuf, subtree: bool, reason: String) {
         self.skipped_entries += 1;
@@ -366,6 +382,7 @@ struct ScanResults {
     #[cfg(test)]
     files: Vec<Scanned>,
     file_count: usize,
+    excluded_cache_paths: Sample<PathBuf>,
     others: Vec<ScannedEntry>,
     skipped_entries: usize,
     /// What could not be read, nor told absent.
@@ -382,7 +399,7 @@ struct ScanResults {
     /// How many of `files` changed while they were read.
     torn_files: usize,
     attribute_bytes: usize,
-    attribute_warnings: Vec<String>,
+    warnings: Vec<String>,
 }
 
 /// A file as the scan has it, and whether it was read for that.
@@ -634,8 +651,8 @@ async fn scan_and_store(
         }
         unrecorded(err)
     })?;
-    report.scan(&scan, reported);
-    probes.append(&mut scan.attribute_warnings);
+    report.scan(&mut scan, reported);
+    probes.append(&mut scan.warnings);
     probes.extend(scan.unmounted.warnings());
     if let Some(check) = check {
         report.stop_reason = "A source mount is missing";
@@ -694,15 +711,15 @@ async fn preview_scan(
         nothing_to_let_go,
     )
     .await?;
-    let (scan, reported) = scan(ctx, None).await?;
-    probes.extend(scan.attributes_warning());
+    let (mut scan, reported) = scan(ctx, None).await?;
+    probes.extend(scan.warnings_with_attributes());
     probes.extend(scan.unmounted.warnings());
     if let Some(check) = check
         && let Err(refusal) = check.refuse(scan.unmounted.whole.clone())
     {
         probes.push(format!("A live run would refuse: {refusal}"));
     }
-    report.scan(&scan, reported);
+    report.scan(&mut scan, reported);
     Ok(())
 }
 
@@ -931,7 +948,7 @@ async fn scan(ctx: ScanCtx<'_>, files: Option<&Arc<ScanWork>>) -> Result<(ScanRe
         writer.await??;
     }
     scanned.map(|(mut scan, count)| {
-        scan.attribute_warnings = notices.warnings();
+        scan.warnings.extend(notices.warnings());
         (scan, count)
     })
 }
@@ -956,6 +973,8 @@ async fn scan_sources(
         .take()
         .ok_or_else(|| anyhow!("No scan results"))?;
     scan.skipped_entries += queued.skipped_entries;
+    scan.excluded_cache_paths = queued.excluded_cache_paths;
+    scan.warnings = queued.warnings;
     scan.unread.extend(queued.unread);
     scan.unmounted = queued.unmounted;
     scan.others = queued.others;
@@ -1808,7 +1827,7 @@ impl ScanSpawner {
     /// the walk found it. A place among the workers is taken first: what is
     /// waiting to be scanned, and the directories it holds open, stay as few
     /// as the workers.
-    async fn spawn(&self, file_path: PathBuf, directory: Arc<OwnedFd>) -> Result<ScanTask> {
+    async fn spawn(&self, listed: Listed) -> Result<ScanTask> {
         let permit = self.semaphore.clone().acquire_owned().await?;
         let log_file = self.skipped_files_log.clone();
         let progress = self.progress.clone();
@@ -1824,11 +1843,12 @@ impl ScanSpawner {
 
         Ok(tokio::spawn(async move {
             let _permit = permit;
+            let file_path = listed.path.clone();
             if stop.load(Ordering::Relaxed) {
                 return Ok(Err((file_path, false)));
             }
-            let listed = directory.clone();
-            let scanned = sources.read(file_path.clone(), directory, &log_file).await;
+            let directory = listed.directory.clone();
+            let scanned = sources.read(listed, &log_file).await;
             if scanned.is_err() {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -1857,11 +1877,15 @@ impl ScanSpawner {
             }
             let unread = tokio::task::spawn_blocking(move || {
                 let directory_now = file_path.file_name().is_some_and(|name| {
-                    rustix::fs::statat(listed.as_fd(), name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                        .is_ok_and(|stat| {
-                            rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                                == rustix::fs::FileType::Directory
-                        })
+                    rustix::fs::statat(
+                        directory.as_fd(),
+                        name,
+                        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                    )
+                    .is_ok_and(|stat| {
+                        rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                            == rustix::fs::FileType::Directory
+                    })
                 });
                 (file_path, directory_now)
             })
@@ -1978,7 +2002,15 @@ async fn queue_scan_tasks(
                 }
                 queued.queued_files += 1;
                 tasks
-                    .push(spawner.spawn(file.clone(), parent).await?)
+                    .push(
+                        spawner
+                            .spawn(Listed {
+                                path: file.clone(),
+                                directory: parent,
+                                tag: None,
+                            })
+                            .await?,
+                    )
                     .await?;
             }
             ConfiguredFile::Deleted => {
@@ -2077,30 +2109,30 @@ async fn walk_source(
                     attributes: observed.attributes,
                 });
             }
-            Walked::Other(Listed { path, directory }) => {
+            Walked::Other(Listed {
+                path, directory, ..
+            }) => {
                 pending_files.remove(path.as_path());
                 record_other(&path, Some(directory), skipped_files_log, queued).await?;
             }
-            Walked::File(Listed {
-                path: file_path,
-                directory,
-            }) => {
+            Walked::File(listed) => {
+                let file_path = &listed.path;
                 // Reached by the walk: whatever happens to it is reported here.
                 pending_files.remove(file_path.as_path());
                 // Looked at where the walk listed it, as it is read.
-                let looked = look_listed(&directory, &file_path);
-                if key_caches.holds(&file_path, looked.unwrap_or_default()) {
-                    log_key_cache(skipped_files_log, &file_path).await?;
+                let looked = look_listed(&listed.directory, file_path);
+                if key_caches.holds(file_path, looked.unwrap_or_default()) {
+                    log_key_cache(skipped_files_log, file_path).await?;
                     queued.reported_entries += 1;
                 } else if let Err(err) = looked {
-                    not_looked_at(file_path, err, skipped_files_log, queued).await?;
+                    not_looked_at(listed.path, err, skipped_files_log, queued).await?;
                 } else {
                     queued.queued_files += 1;
-                    tasks
-                        .push(spawner.spawn(file_path, directory).await?)
-                        .await?;
+                    tasks.push(spawner.spawn(listed).await?).await?;
                 }
             }
+            Walked::CacheExcluded(path) => queued.exclude_cache(path, directory),
+            Walked::CacheTagWarning(warning) => queued.warnings.push(warning),
             Walked::Skipped { path, reason } => {
                 pending_files.remove(path.as_path());
                 log_reserved(skipped_files_log, &path, reason, queued).await?;
@@ -2701,11 +2733,13 @@ fn found_configured_file(
 }
 
 impl RunBackupResult {
-    fn scan(&mut self, scan: &ScanResults, reported: usize) {
+    fn scan(&mut self, scan: &mut ScanResults, reported: usize) {
         self.scanned = true;
         self.scanned_files = scan.file_count;
         self.read_files = scan.read_files;
         self.torn_files = scan.torn_files;
+        self.excluded_caches = scan.excluded_cache_paths.len();
+        self.excluded_cache_paths = std::mem::take(&mut scan.excluded_cache_paths);
         self.scanned_bytes = scan.scanned_bytes;
         self.read_bytes = scan.read_bytes;
         self.skipped_entries += scan.skipped_entries + reported;
@@ -2727,8 +2761,8 @@ impl ScanResults {
         self.attribute_bytes = self.attribute_bytes.saturating_add(bytes);
     }
 
-    fn attributes_warning(&self) -> Vec<String> {
-        let mut warnings = self.attribute_warnings.clone();
+    fn warnings_with_attributes(&self) -> Vec<String> {
+        let mut warnings = self.warnings.clone();
         if self.attribute_bytes > 256 * 1024 * 1024 {
             warnings.push(format!(
                 "Scan observed {} bytes of extended attribute sets (over 256 MiB)",
@@ -4039,6 +4073,7 @@ mod tests {
                 IgnoreRules {
                     backupignore: true,
                     gitignore: true,
+                    exclude_caches: false,
                 },
             )?,
             vec![
@@ -7283,7 +7318,11 @@ mod tests {
                 } => {
                     others.push(path);
                 }
-                Walked::Mount { .. } | Walked::Within { .. } | Walked::Skipped { .. } => {}
+                Walked::Mount { .. }
+                | Walked::Within { .. }
+                | Walked::Skipped { .. }
+                | Walked::CacheExcluded(_)
+                | Walked::CacheTagWarning(_) => {}
                 Walked::Unread { path, reason, .. } => {
                     return Err(anyhow!("{} was not read: {reason}", path.display()));
                 }
@@ -7694,9 +7733,14 @@ mod tests {
         )?;
         drop(db);
         fs::remove_file(mount.join("on-the-volume"))?;
+        let tag = mount.join("CACHEDIR.TAG");
+        fs::write(&tag, b"Signature: 8a477f597d28d172789f06886806bc55")?;
         let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
 
-        let second = backup.run().await?;
+        let mut request = backup.request(None)?;
+        request.ignore_rules.exclude_caches = true;
+        let second = run(request).await?;
+        assert_eq!(second.excluded_caches, 0);
         assert_eq!(
             backup.restored_paths(second.version)?,
             backup.restored_paths(first.version)?
@@ -7718,13 +7762,16 @@ mod tests {
 
         let mut request = backup.request(None)?;
         request.accept_unmounted = vec![mount.clone()];
+        request.ignore_rules.exclude_caches = true;
         let third = run(request).await?;
         assert_eq!(third.skipped_entries, 0);
-        assert!(
-            !backup
-                .restored_paths(third.version)?
-                .contains(&mount.join("on-the-volume"))
+        assert_eq!(
+            third.excluded_cache_paths.as_slice(),
+            std::slice::from_ref(&mount)
         );
+        let restored = backup.restored_paths(third.version)?;
+        assert!(restored.contains(&tag));
+        assert!(!restored.contains(&mount.join("on-the-volume")));
         assert_eq!(catalog.mount_points()?.get(&mount), None);
 
         Ok(())

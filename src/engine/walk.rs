@@ -12,6 +12,7 @@
 
 use crate::utils::{
     format::escaped_path,
+    hash::{ReadObservation, open_plain_at},
     stat::{Observed, is_mount_root},
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -23,7 +24,8 @@ use rustix::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
-    io::Read,
+    fs::File,
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -31,12 +33,15 @@ use std::{
 
 /// The name of the backup's own files of rules.
 pub(crate) const BACKUP_IGNORE_FILE: &str = ".backupignore";
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+const CACHE_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
-/// Which files of rules a walk reads.
+/// Which exclusion rules a walk applies.
 #[derive(Clone, Copy, Debug)]
 pub struct IgnoreRules {
     pub backupignore: bool,
     pub gitignore: bool,
+    pub exclude_caches: bool,
 }
 
 impl IgnoreRules {
@@ -45,6 +50,7 @@ impl IgnoreRules {
         Self {
             backupignore: true,
             gitignore: false,
+            exclude_caches: false,
         }
     }
 
@@ -53,6 +59,7 @@ impl IgnoreRules {
         Self {
             backupignore: false,
             gitignore: false,
+            exclude_caches: false,
         }
     }
 }
@@ -60,10 +67,26 @@ impl IgnoreRules {
 /// A regular file the walk found, with the directory it was listed in, as
 /// the walk opened it: whoever reads the file opens it from there, never
 /// through its path again (a directory on the way may be replaced by then).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Listed {
     pub path: PathBuf,
     pub directory: Arc<OwnedFd>,
+    pub tag: Option<Box<CacheTag>>,
+}
+
+/// A tag already opened and read up to the signature. The file scan can
+/// continue from this offset, starting with the saved bytes.
+#[derive(Debug)]
+pub(crate) struct CacheTag {
+    pub file: File,
+    pub observation: ReadObservation,
+    pub prefix: Vec<u8>,
+}
+
+impl CacheTag {
+    fn is_valid(&self) -> bool {
+        self.prefix == CACHE_SIGNATURE
+    }
 }
 
 /// Two files listed are the same entry when they are at the same path.
@@ -104,6 +127,10 @@ pub(crate) enum Walked {
     Within { dev: u64, parent: u64 },
     /// A name reserved by the caller, left out before looking at it.
     Skipped { path: PathBuf, reason: &'static str },
+    /// The directory and its tag were kept, and its other entries left out.
+    CacheExcluded(PathBuf),
+    /// The tag could not be checked. The directory is walked as usual.
+    CacheTagWarning(String),
     /// What could not be read, nor told absent: the entry at `path`, and
     /// everything below it when `subtree`; `reason` is why.
     Unread {
@@ -697,6 +724,7 @@ struct Frame {
     path: PathBuf,
     rules: Arc<Chain>,
     entries: std::vec::IntoIter<(OsString, FileType)>,
+    tag: Option<Box<CacheTag>>,
 }
 
 /// The rules that apply in a directory: its own, then those of the
@@ -857,6 +885,7 @@ impl Walk<'_> {
             held: Listed {
                 path: path.to_path_buf(),
                 directory: fd.clone(),
+                tag: None,
             },
             observed: Observed::of_stat(&stat),
         });
@@ -870,6 +899,34 @@ impl Walk<'_> {
         } else if let Some(parent) = parent.filter(|parent| *parent != dev) {
             self.out.push_back(Walked::Within { dev, parent });
         }
+        let mut tag = None;
+        let listed = self.rules.exclude_caches.then(|| {
+            let mut checked = false;
+            listing_before(&fd, |name, kind| {
+                if checked
+                    || name != CACHE_TAG
+                    || !matches!(kind, FileType::RegularFile | FileType::Unknown)
+                {
+                    return false;
+                }
+                checked = true;
+                tag = self.probe_cache_tag(path, &fd);
+                tag.as_ref().is_some_and(CacheTag::is_valid)
+            })
+        });
+        let tag = match tag {
+            Some(tag) if tag.is_valid() => {
+                self.out
+                    .push_back(Walked::CacheExcluded(path.to_path_buf()));
+                self.out.push_back(Walked::File(Listed {
+                    path: path.join(CACHE_TAG),
+                    directory: fd,
+                    tag: Some(Box::new(tag)),
+                }));
+                return;
+            }
+            tag => tag.map(Box::new),
+        };
         let rules = match self.chain_of(fd.as_fd(), path, false, above) {
             Ok(rules) => rules,
             Err(reason) => {
@@ -878,7 +935,7 @@ impl Walk<'_> {
                 return self.unread(path, true, format!("its ignore rules: {reason}"));
             }
         };
-        let (entries, incomplete) = listing(&fd);
+        let (entries, incomplete) = listed.unwrap_or_else(|| listing(&fd));
         if let Some(reason) = incomplete {
             self.unread(path, true, reason);
         } else {
@@ -904,13 +961,31 @@ impl Walk<'_> {
             path: path.to_path_buf(),
             rules,
             entries: entries.into_iter(),
+            tag,
         });
+    }
+
+    fn probe_cache_tag(&mut self, directory: &Path, fd: &OwnedFd) -> Option<CacheTag> {
+        let path = directory.join(CACHE_TAG);
+        if (self.skip)(&path).is_some() || self.guarded.contains(&path) {
+            return None;
+        }
+        match read_cache_tag(fd.as_fd(), || Ok(())) {
+            Ok(tag) => tag,
+            Err(err) => {
+                self.out.push_back(Walked::CacheTagWarning(format!(
+                    "Cannot check cache tag {} ({err}). Walking the directory as usual.",
+                    escaped_path(&path)
+                )));
+                None
+            }
+        }
     }
 
     /// The entry `name` of the directory on top of the stack, listed as
     /// `listed`.
     fn step(&mut self, name: &OsStr, listed: FileType) {
-        let Some(frame) = self.stack.last() else {
+        let Some(frame) = self.stack.last_mut() else {
             return;
         };
         let path = frame.path.join(name);
@@ -960,7 +1035,16 @@ impl Walk<'_> {
         match (kind, stat) {
             (FileType::RegularFile, _) => {
                 let directory = frame.fd.clone();
-                self.out.push_back(Walked::File(Listed { path, directory }));
+                let tag = if frame.tag.is_some() && name == CACHE_TAG {
+                    frame.tag.take()
+                } else {
+                    None
+                };
+                self.out.push_back(Walked::File(Listed {
+                    path,
+                    directory,
+                    tag,
+                }));
             }
             (FileType::Directory, Some(stat)) => {
                 let opened = open_checked(frame.fd.as_fd(), Path::new(name), &path, &stat);
@@ -969,8 +1053,11 @@ impl Walk<'_> {
             }
             _ => {
                 let directory = frame.fd.clone();
-                self.out
-                    .push_back(Walked::Other(Listed { path, directory }));
+                self.out.push_back(Walked::Other(Listed {
+                    path,
+                    directory,
+                    tag: None,
+                }));
             }
         }
     }
@@ -1012,6 +1099,44 @@ impl Walk<'_> {
             git,
         }))
     }
+}
+
+/// Only a regular file can be a tag. Check the name before opening a file
+/// for reading, and use the scanner's nonblocking, no-follow open.
+fn read_cache_tag(
+    directory: BorrowedFd<'_>,
+    before_recheck: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<CacheTag>> {
+    let name = OsStr::new(CACHE_TAG);
+    let seen = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+            Observed::of_stat(&stat)
+        }
+        Ok(_) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let replaced = || io::Error::other("it changed as it was checked");
+    let mut file = open_plain_at(directory, name)?.ok_or_else(replaced)?;
+    let observation = ReadObservation::before(&file)?;
+    if observation.observed != seen {
+        return Err(replaced());
+    }
+    let mut prefix = Vec::with_capacity(CACHE_SIGNATURE.len());
+    (&mut file)
+        .take(CACHE_SIGNATURE.len() as u64)
+        .read_to_end(&mut prefix)?;
+    // Only a confirmed signature can leave out other files.
+    if prefix == CACHE_SIGNATURE {
+        before_recheck()?;
+        if Observed::of_stat(&statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?) != seen {
+            return Err(replaced());
+        }
+    }
+    Ok(Some(CacheTag {
+        file,
+        observation,
+        prefix,
+    }))
 }
 
 pub(super) fn directory_identity(stat: &Stat) -> (u64, u64) {
@@ -1193,6 +1318,13 @@ fn rules_in(
 /// (`Unknown` where it gives none), and why the listing did not run to its
 /// end, if it did not.
 pub(crate) fn listing(fd: &OwnedFd) -> (Vec<(OsString, FileType)>, Option<String>) {
+    listing_before(fd, |_, _| false)
+}
+
+fn listing_before(
+    fd: &OwnedFd,
+    mut stop_at: impl FnMut(&OsStr, FileType) -> bool,
+) -> (Vec<(OsString, FileType)>, Option<String>) {
     let mut entries = Vec::new();
     let dir = match Dir::read_from(fd) {
         Ok(dir) => dir,
@@ -1205,7 +1337,11 @@ pub(crate) fn listing(fd: &OwnedFd) -> (Vec<(OsString, FileType)>, Option<String
                 if name == b"." || name == b".." {
                     continue;
                 }
-                entries.push((OsStr::from_bytes(name).to_os_string(), entry.file_type()));
+                let (name, kind) = (OsStr::from_bytes(name), entry.file_type());
+                if stop_at(name, kind) {
+                    break;
+                }
+                entries.push((name.to_os_string(), kind));
             }
             Err(err) => return (entries, Some(err.to_string())),
         }
@@ -1248,6 +1384,107 @@ mod tests {
             .collect();
         found.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         found
+    }
+
+    #[test]
+    fn only_a_regular_file_with_the_full_cache_signature_excludes_contents() -> Result<()> {
+        use std::{os::unix::fs::symlink, process::Command};
+
+        let root = crate::engine::testing::TempRoot::new()?;
+        let root = root.path();
+        for name in [
+            "valid",
+            "short",
+            "wrong",
+            "link",
+            "fifo",
+            "dir",
+            "lowercase",
+        ] {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("payload"), b"payload")?;
+        }
+        let valid = root.join("valid").join(CACHE_TAG);
+        fs::write(&valid, CACHE_SIGNATURE)?;
+        let (_, short) = CACHE_SIGNATURE
+            .split_last()
+            .ok_or_else(|| anyhow::anyhow!("missing signature"))?;
+        fs::write(root.join("short").join(CACHE_TAG), short)?;
+        fs::write(root.join("wrong").join(CACHE_TAG), [short, b"x"].concat())?;
+        fs::write(root.join("lowercase/cachedir.tag"), CACHE_SIGNATURE)?;
+        symlink(&valid, root.join("link").join(CACHE_TAG))?;
+        assert!(
+            Command::new("mkfifo")
+                .arg(root.join("fifo").join(CACHE_TAG))
+                .status()?
+                .success()
+        );
+        let directory_tag = root.join("dir").join(CACHE_TAG);
+        fs::create_dir(&directory_tag)?;
+        fs::write(directory_tag.join("also-kept"), b"payload")?;
+
+        let rules = IgnoreRules {
+            exclude_caches: true,
+            ..IgnoreRules::none()
+        };
+        let walked = found(root, rules);
+        assert_eq!(
+            walked
+                .iter()
+                .filter_map(|event| match event {
+                    Walked::CacheExcluded(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [root.join("valid")]
+        );
+        assert!(
+            !walked
+                .iter()
+                .any(|event| matches!(event, Walked::CacheTagWarning(_)))
+        );
+        let mut files: Vec<_> = walked
+            .into_iter()
+            .filter_map(|event| match event {
+                Walked::File(file) => Some(file.path),
+                _ => None,
+            })
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                directory_tag.join("also-kept"),
+                root.join("dir/payload"),
+                root.join("fifo/payload"),
+                root.join("link/payload"),
+                root.join("lowercase/cachedir.tag"),
+                root.join("lowercase/payload"),
+                root.join("short").join(CACHE_TAG),
+                root.join("short/payload"),
+                valid,
+                root.join("wrong").join(CACHE_TAG),
+                root.join("wrong/payload"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cache_tag_replaced_after_reading_its_signature_is_refused() -> Result<()> {
+        let root = crate::engine::testing::TempRoot::new()?;
+        let tag = root.path().join(CACHE_TAG);
+        let replacement = root.path().join("replacement");
+        fs::write(&tag, CACHE_SIGNATURE)?;
+        fs::write(&replacement, CACHE_SIGNATURE)?;
+        let directory = open_plainly(root.path(), true)?;
+
+        let probe = read_cache_tag(directory.as_fd(), || fs::rename(&replacement, &tag));
+        let Err(error) = probe else {
+            anyhow::bail!("expected a replaced tag to fail the probe");
+        };
+        assert_eq!(error.to_string(), "it changed as it was checked");
+        Ok(())
     }
 
     #[test]
@@ -1323,6 +1560,7 @@ mod tests {
         let both = IgnoreRules {
             backupignore: true,
             gitignore: true,
+            exclude_caches: false,
         };
         assert_eq!(files(both), vec![PathBuf::from("sub/keep.log")]);
         assert_eq!(
@@ -1554,6 +1792,8 @@ mod tests {
                 Walked::Within { .. } => ("within", PathBuf::new()),
                 Walked::Unread { path, .. } => ("unread", path),
                 Walked::Skipped { path, .. } => ("skipped", path),
+                Walked::CacheExcluded(path) => ("cache", path),
+                Walked::CacheTagWarning(_) => ("tag warning", PathBuf::new()),
             })
             .collect();
         assert_eq!(

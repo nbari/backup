@@ -117,6 +117,7 @@ pub enum Action {
         json: bool,
         gitignore: bool,
         no_ignore: bool,
+        exclude_caches: bool,
         dry_run: bool,
         /// Read every file, also one that is as the last scan saw it.
         rehash: bool,

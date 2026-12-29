@@ -526,6 +526,7 @@ mod tests {
                 name: "t".into(),
                 gitignore: false,
                 no_ignore: false,
+                exclude_caches: false,
                 dry_run: false,
                 rehash: false,
                 ignore_inode: false,

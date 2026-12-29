@@ -115,6 +115,7 @@ backup run mybackup --dry-run
 | `--dry-run` | off | Previews the scan and records no version. It does not check the destinations, and it writes the skipped-files log anew. |
 | `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Ignore files count for directories only: they never leave out a file added with `-f` outside them. |
 | `--no-ignore` | off | Applies no ignore files. Not with `--gitignore`. |
+| `--exclude-caches` | off | Keeps each directory marked by a valid `CACHEDIR.TAG` and its tag, and excludes its other contents. Works with `--gitignore` or `--no-ignore`. |
 | `--rehash` | off | Reads every file, also those that look unchanged. For sources whose times cannot be trusted, such as FAT, some network volumes, or after the clock was set back. |
 | `--ignore-inode` | off | Takes a file as unchanged without comparing its inode number, for a filesystem that makes them up. A weaker check. |
 | `--ignore-ctime` | off | Takes a file as unchanged without comparing its change time, for example after a `chown -R`. A weaker check. |
@@ -125,6 +126,7 @@ backup run mybackup --dry-run
 | `--wait` | off | Waits for another command that is changing this backup, instead of exiting with status 75. |
 
 More: [Ignore rules](backing-up.md#ignore-rules),
+[Cache directories](backing-up.md#cache-directories),
 [Runs, interruption and locking](backing-up.md#runs-interruption-and-locking),
 [schedules](schedules.md).
 

@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use backup::{engine::lock::CatalogLock, storage::DestinationKind, utils::format::escaped_path};
+use backup::{
+    db::sqlite::SqliteCatalog, engine::lock::CatalogLock, storage::DestinationKind,
+    utils::format::escaped_path,
+};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -13,6 +16,8 @@ use std::{
 };
 
 const FILE: &[u8] = b"one file in the backup";
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+const CACHE_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 
 struct Backup {
     tmp: tempfile::TempDir,
@@ -157,9 +162,9 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
             "changed": true, "started_at": "timestamp", "finished_at": "timestamp",
             "completed_at": "timestamp",
             "files": {"seen": 1, "read": 1, "new": 1, "changed": 0, "deleted": 0,
-                "skipped": 0, "unreadable": 0, "carried": 0, "torn": 0},
+                "skipped": 0, "unreadable": 0, "carried": 0, "torn": 0, "excluded_caches": 0},
             "bytes": {"seen": FILE.len(), "read": FILE.len()},
-            "unreadable_paths": sample(&[]), "packs_stored": 1,
+            "unreadable_paths": sample(&[]), "excluded_cache_paths": sample(&[]), "packs_stored": 1,
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "state": "stored", "packs_stored": 1,
                 "holds_latest": true, "sealed_latest": true, "floor_generation": 1,
@@ -177,6 +182,277 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
     fs::remove_file(&fx.source)?;
     let deleted = object(&fx.run(&["run", "t", "--json"])?, 0)?;
     assert_eq!(field(&deleted, "/files/deleted")?, 1);
+    Ok(())
+}
+
+#[test]
+fn run_excludes_caches_and_preserves_earlier_versions() -> Result<()> {
+    let fx = Backup::new("explicit".into(), 1)?;
+    fs::write(fx.source.with_file_name(CACHE_TAG), CACHE_SIGNATURE)?;
+    let root = fx.config.with_file_name("tree");
+    let cache = root.join("cache\\one");
+    let nested = cache.join("nested");
+    fs::create_dir_all(&nested)?;
+    let tag = cache.join(CACHE_TAG);
+    fs::write(&tag, format!("{CACHE_SIGNATURE}\ntrailing text\n"))?;
+    fs::write(nested.join(CACHE_TAG), CACHE_SIGNATURE)?;
+    fs::write(nested.join("nested-payload"), b"nested payload")?;
+    let payload = cache.join("payload");
+    fs::write(&payload, b"cached payload")?;
+    fs::write(root.join(".gitignore"), "git-only\n")?;
+    fs::write(root.join("git-only"), b"ignored by git")?;
+    status(
+        &fx.command().args(["edit", "t", "-d"]).arg(&root).output()?,
+        0,
+    )?;
+    let catalog = || SqliteCatalog::open_to_read(&fx.config.join("t.db"));
+
+    let original = object(&fx.run(&["run", "t", "--json", "--gitignore"])?, 0)?;
+    assert_eq!(field(&original, "/files/seen")?, 6);
+    assert_eq!(field(&original, "/files/excluded_caches")?, 0);
+    let [disk] = fx.disks.as_slice() else {
+        anyhow::bail!("one disk expected")
+    };
+    let packs = only_entry(disk)?.join("packs");
+    let original_packs = file_count(&packs)?;
+    fs::write(root.join(".gitignore"), "git-only\nCACHEDIR.TAG\n")?;
+
+    let dry = fx.run(&["run", "t", "--dry-run", "--gitignore", "--exclude-caches"])?;
+    status(&dry, 0)?;
+    let text = String::from_utf8(dry.stdout)?;
+    assert!(text.contains("Cache directories excluded: 1."), "{text}");
+    assert!(text.contains(&escaped_path(&cache)), "{text}");
+    assert!(text.contains("Scanned 3 files"), "{text}");
+    assert_eq!(catalog()?.latest_version()?, Some(1));
+
+    let cut = object(
+        &fx.run(&[
+            "run",
+            "t",
+            "--json",
+            "--gitignore",
+            "--exclude-caches",
+            "--rehash",
+        ])?,
+        0,
+    )?;
+    assert_eq!(field(&cut, "/files/excluded_caches")?, 1);
+    assert_eq!(
+        field(&cut, "/excluded_cache_paths")?,
+        &sample(&[json!({
+            "path": escaped_path(&cache),
+            "bytes": hex::encode(cache.as_os_str().as_encoded_bytes()),
+        })])
+    );
+    assert_eq!(field(&cut, "/files/deleted")?, 3);
+    assert_eq!(field(&cut, "/files/torn")?, 0);
+    let before = catalog()?.restore_entries(1)?;
+    let after = catalog()?.restore_entries(2)?;
+    assert_eq!(after.len(), 3);
+    assert!(after.iter().any(|entry| entry.path == fx.source));
+    assert!(before.iter().any(|entry| entry.path == payload));
+    assert!(!after.iter().any(|entry| entry.path == payload));
+    let retained_tag = after
+        .iter()
+        .find(|entry| entry.path == tag)
+        .context("retained tag")?;
+    assert!(before.iter().any(|entry| entry == retained_tag));
+    let other = catalog()?.other_entries(2)?;
+    assert!(other.iter().any(|entry| entry.path == cache));
+    assert!(!other.iter().any(|entry| entry.path == nested));
+    assert!(file_count(&packs)? >= original_packs);
+
+    let live = fx.run(&["run", "t", "--gitignore", "--exclude-caches"])?;
+    status(&live, 0)?;
+    let text = String::from_utf8(live.stdout)?;
+    assert!(text.contains("Cache directories excluded: 1."), "{text}");
+    assert!(!text.contains(&escaped_path(&cache)), "{text}");
+    let stderr = String::from_utf8(live.stderr)?;
+    assert!(!stderr.contains("has a valid CACHEDIR.TAG"), "{stderr}");
+    let back = object(&fx.run(&["run", "t", "--json", "--gitignore"])?, 0)?;
+    assert_eq!(field(&back, "/files/excluded_caches")?, 0);
+    assert!(
+        catalog()?
+            .restore_entries(4)?
+            .iter()
+            .any(|entry| entry.path == payload)
+    );
+    Ok(())
+}
+
+#[test]
+fn run_excludes_an_overlapping_file_source_and_keeps_its_outside_hard_link() -> Result<()> {
+    let fx = Backup::new("outside-link".into(), 0)?;
+    let root = fx.config.with_file_name("tree");
+    let cache = root.join("cache");
+    let inside_link = cache.join("inside-link");
+    let tag = cache.join(CACHE_TAG);
+    fs::create_dir_all(&cache)?;
+    fs::hard_link(&fx.source, &inside_link)?;
+    fs::write(&tag, CACHE_SIGNATURE)?;
+    status(
+        &fx.command()
+            .args(["edit", "t", "-d"])
+            .arg(&root)
+            .arg("-f")
+            .arg(&inside_link)
+            .output()?,
+        0,
+    )?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    status(&fx.run(&["run", "t", "--exclude-caches"])?, 0)?;
+
+    let catalog = SqliteCatalog::open_to_read(&fx.config.join("t.db"))?;
+    assert_eq!(
+        catalog.configured_files()?,
+        std::slice::from_ref(&fx.source)
+    );
+    let before = catalog.restore_entries(1)?;
+    let inside = before
+        .iter()
+        .find(|entry| entry.path == inside_link)
+        .context("inside name")?;
+    let outside = before
+        .iter()
+        .find(|entry| entry.path == fx.source)
+        .context("outside name")?;
+    assert!(inside.link_group.is_some());
+    assert_eq!(outside.link_group, inside.link_group);
+
+    let after = catalog.restore_entries(2)?;
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().any(|entry| entry.path == tag));
+    let surviving = after
+        .iter()
+        .find(|entry| entry.path == fx.source)
+        .context("surviving outside name")?;
+    assert_eq!(surviving.hash, inside.hash);
+    assert_eq!(surviving.link_group, None);
+    Ok(())
+}
+
+#[test]
+fn run_excludes_a_tagged_source_root_with_no_ignore() -> Result<()> {
+    let fx = Backup::new("explicit".into(), 0)?;
+    let root = fx.config.with_file_name("tagged-source");
+    let plain = fx.config.with_file_name("plain-source");
+    fs::create_dir(&root)?;
+    fs::create_dir(&plain)?;
+    fs::write(fx.config.with_file_name(CACHE_TAG), CACHE_SIGNATURE)?;
+    fs::write(root.join(CACHE_TAG), CACHE_SIGNATURE)?;
+    fs::write(root.join("left-out"), b"left out")?;
+    fs::write(plain.join(".backupignore"), "kept\n")?;
+    fs::write(plain.join("kept"), b"kept")?;
+    status(
+        &fx.command()
+            .args(["edit", "t", "-d"])
+            .arg(&root)
+            .arg("-d")
+            .arg(&plain)
+            .output()?,
+        0,
+    )?;
+    let warning = format!(
+        "Warning: Source directory {} has a valid CACHEDIR.TAG. This version includes only the tag from inside that directory.",
+        escaped_path(&root)
+    );
+    let dry = fx.run(&["run", "t", "--dry-run", "--no-ignore", "--exclude-caches"])?;
+    status(&dry, 0)?;
+    let stderr = String::from_utf8(dry.stderr)?;
+    assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+    let live = fx.run(&["run", "t", "--json", "--no-ignore", "--exclude-caches"])?;
+    let report = object(&live, 0)?;
+    let stderr = String::from_utf8(live.stderr)?;
+    assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+    assert_eq!(field(&report, "/files/excluded_caches")?, 1);
+    let catalog = SqliteCatalog::open_to_read(&fx.config.join("t.db"))?;
+    let files = catalog.restore_entries(1)?;
+    assert_eq!(files.len(), 4);
+    assert!(files.iter().any(|entry| entry.path == root.join(CACHE_TAG)));
+    assert!(files.iter().any(|entry| entry.path == plain.join("kept")));
+    assert!(
+        catalog
+            .other_entries(1)?
+            .iter()
+            .any(|entry| entry.path == root)
+    );
+    Ok(())
+}
+
+#[test]
+fn run_limits_the_excluded_cache_path_sample() -> Result<()> {
+    let fx = Backup::new("explicit".into(), 0)?;
+    let root = fx.config.with_file_name("tree");
+    let paths: Vec<_> = (0..102)
+        .map(|n| root.join(format!("cache-{n:03}")))
+        .collect();
+    for path in paths.iter().rev() {
+        fs::create_dir_all(path)?;
+        fs::write(path.join(CACHE_TAG), CACHE_SIGNATURE)?;
+    }
+    status(
+        &fx.command().args(["edit", "t", "-d"]).arg(&root).output()?,
+        0,
+    )?;
+    let (kept, _) = paths.split_at(100);
+    let dry = fx.run(&["run", "t", "--dry-run", "--exclude-caches"])?;
+    status(&dry, 0)?;
+    let text = String::from_utf8(dry.stdout)?;
+    let lines: Vec<_> = text
+        .lines()
+        .skip_while(|line| *line != "Cache directories excluded: 102.")
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .collect();
+    let expected: Vec<_> = kept
+        .iter()
+        .map(|path| format!("  {}", escaped_path(path)))
+        .chain(["  and 2 more".to_owned()])
+        .collect();
+    assert_eq!(lines, expected);
+
+    let report = object(&fx.run(&["run", "t", "--json", "--exclude-caches"])?, 0)?;
+    let paths: Vec<_> = kept
+        .iter()
+        .map(|path| json!({"path": escaped_path(path)}))
+        .collect();
+    assert_eq!(field(&report, "/files/excluded_caches")?, 102);
+    assert_eq!(
+        field(&report, "/excluded_cache_paths")?,
+        &json!({"count": 102, "paths": paths, "truncated": true})
+    );
+    Ok(())
+}
+
+#[test]
+fn run_warns_once_and_scans_a_directory_with_an_unreadable_cache_tag() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("Cache tag permission test requires an unprivileged user");
+        return Ok(());
+    }
+    let fx = Backup::new("explicit".into(), 0)?;
+    let root = fx.config.with_file_name("unreadable-tag");
+    fs::create_dir(&root)?;
+    fs::write(root.join("payload"), b"keep")?;
+    let tag = root.join(CACHE_TAG);
+    fs::write(&tag, CACHE_SIGNATURE)?;
+    fs::set_permissions(&tag, fs::Permissions::from_mode(0o000))?;
+    status(
+        &fx.command().args(["edit", "t", "-d"]).arg(&root).output()?,
+        0,
+    )?;
+    let output = fx.run(&["run", "t", "--json", "--exclude-caches"])?;
+    let report = object(&output, 0)?;
+    assert_eq!(field(&report, "/files/excluded_caches")?, 0);
+    assert_eq!(field(&report, "/files/seen")?, 2);
+    assert_eq!(field(&report, "/files/unreadable")?, 1);
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(
+        stderr.matches("Cannot check cache tag").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(&escaped_path(&tag)), "{stderr}");
     Ok(())
 }
 
@@ -428,6 +704,7 @@ fn a_run_stopped_after_admission_reports_no_version() -> Result<()> {
         &Value::Null
     );
     assert_eq!(field(&report, "/files")?, &Value::Null);
+    assert_eq!(field(&report, "/excluded_cache_paths")?, &Value::Null);
     assert_eq!(
         field(&report, "/reasons")?,
         &json!(["Scan could not be prepared"])

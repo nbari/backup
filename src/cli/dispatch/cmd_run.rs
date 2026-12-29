@@ -11,6 +11,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .ok_or_else(|| anyhow::anyhow!("Name required"))?,
         gitignore: matches.get_one("gitignore").copied().unwrap_or(false),
         no_ignore: matches.get_one("no-ignore").copied().unwrap_or(false),
+        exclude_caches: matches.get_flag("exclude-caches"),
         dry_run: matches.get_one("dry-run").copied().unwrap_or(false),
         rehash: matches.get_flag("rehash"),
         ignore_inode: matches.get_flag("ignore-inode"),

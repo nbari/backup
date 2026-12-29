@@ -64,20 +64,7 @@ pub fn command() -> Command {
                 .value_parser(validators::is_alphanumeric())
                 .required(true),
         )
-        .arg(
-            Arg::new("gitignore")
-                .long("gitignore")
-                .help("Also apply .gitignore rules while scanning")
-                .conflicts_with("no-ignore")
-                .action(ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("no-ignore")
-                .long("no-ignore")
-                .help("Do not apply .backupignore or .gitignore rules")
-                .conflicts_with("gitignore")
-                .action(ArgAction::SetTrue),
-        )
+        .args(ignore_args())
         .arg(
             Arg::new("dry-run")
                 .long("dry-run")
@@ -134,6 +121,35 @@ pub fn command() -> Command {
                 .help("Wait for another command that is changing this backup, instead of failing")
                 .action(ArgAction::SetTrue),
         )
+}
+
+fn ignore_args() -> [Arg; 3] {
+    [
+        Arg::new("gitignore")
+            .long("gitignore")
+            .help("Also apply .gitignore rules while scanning")
+            .conflicts_with("no-ignore")
+            .action(ArgAction::SetTrue),
+        Arg::new("no-ignore")
+            .long("no-ignore")
+            .help("Do not apply .backupignore or .gitignore rules")
+            .conflicts_with("gitignore")
+            .action(ArgAction::SetTrue),
+        Arg::new("exclude-caches")
+            .long("exclude-caches")
+            .help("Exclude the contents of directories marked by CACHEDIR.TAG")
+            .long_help(
+                "Exclude the contents of directories with a valid CACHEDIR.TAG, keeping each \
+                 directory and its tag even if an ignore rule matches the tag. Also applies at \
+                 mounted directories and source roots. A tag at a source root excludes the \
+                 whole tree below it except the tag. A file inside a configured directory is \
+                 part of that directory's scan and is left out with the cache, even if named \
+                 with -f. A file configured with -f outside every configured directory is \
+                 still scanned. Tags above sources are ignored. Works with either --gitignore \
+                 or --no-ignore.",
+            )
+            .action(ArgAction::SetTrue),
+    ]
 }
 
 /// The options that say how a file is compared with what the last run saw
