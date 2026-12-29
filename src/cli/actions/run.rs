@@ -329,6 +329,12 @@ fn print_scan(result: &RunBackupResult, exclude_caches: bool, dry_run: bool) {
             }
         }
     }
+    if result.excluded_destination_dirs > 0 {
+        println!(
+            "Backup destination directories excluded: {}.",
+            result.excluded_destination_dirs
+        );
+    }
     if result.torn_files > 0 {
         println!(
             "{} files changed while they were read: each is recorded as it was read, and \
@@ -708,6 +714,7 @@ fn json_report<'a>(
                 "deleted": recorded.then_some(report.changes.deleted),
                 "skipped": report.skipped_entries,
                 "excluded_caches": report.excluded_caches,
+                "excluded_destination_dirs": report.excluded_destination_dirs,
                 "unreadable": report.unread.len(),
                 "carried": recorded.then_some(report.changes.carried),
                 "torn": report.torn_files,
@@ -729,6 +736,22 @@ fn json_report<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn run_json_counts_excluded_destination_directories_separately() -> Result<()> {
+        let mut report = RunBackupResult::default();
+        report.scanned = true;
+        report.excluded_destination_dirs = 2;
+        let document = json_report("t", &report, 0, 1, true, true, false)?;
+        let files = document
+            .files
+            .ok_or_else(|| anyhow!("missing scan counts"))?;
+        assert_eq!(files.get("excluded_destination_dirs"), Some(&json!(2)));
+        assert_eq!(files.get("unreadable"), Some(&json!(0)));
+        assert_eq!(files.get("skipped"), Some(&json!(0)));
+        Ok(())
+    }
 
     #[test]
     fn an_unreadable_path_sample_counts_more_than_it_shows() -> Result<()> {

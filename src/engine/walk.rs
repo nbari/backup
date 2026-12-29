@@ -10,10 +10,14 @@
 //! [`Walked::Unread`], so that what the version before had there is carried
 //! and never taken for deleted.
 
-use crate::utils::{
-    format::escaped_path,
-    hash::{ReadObservation, open_plain_at},
-    stat::{Observed, is_mount_root},
+use crate::{
+    db::sqlite::SqliteCatalog,
+    storage::{DestinationKind, Namespace},
+    utils::{
+        format::escaped_path,
+        hash::{ReadObservation, open_plain_at},
+        stat::{Observed, is_mount_root},
+    },
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustix::{
@@ -129,6 +133,8 @@ pub(crate) enum Walked {
     Skipped { path: PathBuf, reason: &'static str },
     /// The directory and its tag were kept, and its other entries left out.
     CacheExcluded(PathBuf),
+    /// The directory of this backup at an attached disk destination.
+    DestinationExcluded(PathBuf),
     /// The tag could not be checked. The directory is walked as usual.
     CacheTagWarning(String),
     /// What could not be read, nor told absent: the entry at `path`, and
@@ -668,24 +674,119 @@ pub(crate) fn volume_of(path: &Path, mounts: &Mounts) -> Option<(PathBuf, u64, u
     None
 }
 
+/// Names and directory identities of this backup's attached disk namespaces.
+/// The paths are known even when a disk is absent. The identities also tell
+/// a namespace reached by another mount or by a name changed during the run.
+#[derive(Default)]
+pub(super) struct DiskNamespaces {
+    paths: HashSet<PathBuf>,
+    identities: HashSet<(u64, u64)>,
+}
+
+impl DiskNamespaces {
+    pub(super) fn configured(catalog: &SqliteCatalog) -> anyhow::Result<Self> {
+        let namespace = Namespace::of(&catalog.public_key()?);
+        let mut excluded = Self::default();
+        for dest in catalog.destinations()? {
+            let base = Path::new(&dest.target);
+            if dest.kind != DestinationKind::Filesystem
+                || !base.is_absolute()
+                || crate::storage::refused_by_record(dest.kind, &dest.target).is_some()
+            {
+                continue;
+            }
+            let path = base.join(namespace.as_str());
+            if let Some(identity) = Self::identity(&path) {
+                excluded.add_identity(identity);
+            }
+            excluded.paths.insert(path);
+            if let Ok(real) = std::fs::canonicalize(base) {
+                excluded.paths.insert(real.join(namespace.as_str()));
+            }
+        }
+        Ok(excluded)
+    }
+
+    pub(super) fn add_identity(&mut self, identity: (u64, u64)) {
+        self.identities.insert(identity);
+    }
+
+    fn has_identity(&self, identity: (u64, u64)) -> bool {
+        self.identities.contains(&identity)
+    }
+
+    fn identity(path: &Path) -> Option<(u64, u64)> {
+        let stat = rustix::fs::lstat(path).ok()?;
+        (FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+            .then(|| directory_identity(&stat))
+    }
+
+    /// For a path looked up independently of a walk, check its ancestors too.
+    pub(super) fn containing<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        if !path.is_absolute() || (self.paths.is_empty() && self.identities.is_empty()) {
+            return None;
+        }
+        path.ancestors().find(|at| {
+            self.paths.contains(*at)
+                || (!self.identities.is_empty()
+                    && Self::identity(at).is_some_and(|id| self.identities.contains(&id)))
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WalkExclusions<'a> {
+    /// Other source roots get their own walk and ignore rules.
+    pub(super) sources: Option<&'a HashSet<&'a Path>>,
+    pub(super) destinations: Option<&'a DiskNamespaces>,
+    pub(super) live_scratch: Option<(u64, u64)>,
+}
+
+impl WalkExclusions<'_> {
+    fn separate_source(&self, path: &Path) -> bool {
+        self.sources.is_some_and(|sources| sources.contains(path))
+    }
+
+    fn destination_path(&self, path: &Path) -> bool {
+        self.destinations
+            .is_some_and(|destinations| destinations.paths.contains(path))
+    }
+
+    fn destination_identity(&self, identity: (u64, u64)) -> bool {
+        self.destinations
+            .is_some_and(|destinations| destinations.has_identity(identity))
+    }
+}
+
 /// Walk the directory `root`, which is the canonical path of a directory,
-/// with `rules` (and those of the directories above it). Every entry comes
+/// with the ignore rules in its tree. Every entry comes
 /// after the directory it is in, the directory walked first. A mount point
 /// of the version before that nothing is mounted on now is not gone into,
 /// unless it is `accepted`: what was below it is carried. The live scan
 /// scratch directory is left out silently wherever it is reached.
-pub(crate) fn walk<'a>(
+pub(super) fn walk<'a>(
     root: &Path,
     rules: IgnoreRules,
     mounts: Mounts,
     skip: &'a (dyn Fn(&Path) -> Option<&'static str> + Sync),
-    live_scratch: Option<(u64, u64)>,
+    excluded: WalkExclusions<'a>,
 ) -> Walk<'a> {
     // The way to each mount point held below the root: the names on it
     // under each directory, and every path on it, the mount point included.
     let mut on_the_way: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
     let mut guarded = HashSet::new();
-    for mount in mounts.before.keys().filter(|mount| mounts.held(mount)) {
+    for mount in mounts
+        .before
+        .keys()
+        .filter(|mount| mount.starts_with(root) && mounts.held(mount))
+    {
+        if mount
+            .ancestors()
+            .take_while(|at| *at != root)
+            .any(|at| excluded.separate_source(at))
+        {
+            continue;
+        }
         let mut at = mount.as_path();
         while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
             if !parent.starts_with(root) {
@@ -703,7 +804,7 @@ pub(crate) fn walk<'a>(
         rules,
         mounts,
         skip,
-        live_scratch,
+        excluded,
         on_the_way,
         guarded,
         stack: Vec::new(),
@@ -716,7 +817,7 @@ pub(crate) fn walk<'a>(
 /// A walk in progress (see [`walk`]).
 pub(crate) struct Walk<'a> {
     skip: &'a (dyn Fn(&Path) -> Option<&'static str> + Sync),
-    live_scratch: Option<(u64, u64)>,
+    excluded: WalkExclusions<'a>,
     rules: IgnoreRules,
     mounts: Mounts,
     /// Below each directory, the names on the way to a mount point held.
@@ -800,24 +901,10 @@ impl Iterator for Walk<'_> {
 }
 
 impl Walk<'_> {
-    /// Begin with `root`: the rules above it, then the directory itself.
+    /// A nested source starts fresh. Outermost sources inherit rules above them.
     fn start(&mut self, root: &Path) {
-        let mut chain = Arc::new(Chain::default());
-        let mut above: Vec<&Path> = root.ancestors().skip(1).collect();
-        above.reverse();
-        // Read by path: a directory above may be one that can be gone
-        // through and not listed.
-        let reads_rules = self.rules.backupignore || self.rules.gitignore;
-        for directory in above.into_iter().filter(|_| reads_rules) {
-            match self.chain_of(CWD, directory, true, chain.clone()) {
-                Ok(next) => chain = next,
-                Err(reason) => {
-                    // The rules above cannot be told: what they leave out
-                    // of the whole source is carried.
-                    self.unread(root, true, reason);
-                    break;
-                }
-            }
+        if self.excluded.destination_path(root) {
+            return self.exclude_destination(root);
         }
         // Reached the way its path reads, never through a link put on the
         // way since it was added.
@@ -838,6 +925,12 @@ impl Walk<'_> {
                 return self.unread(root, true, reason);
             }
         };
+        if self
+            .excluded
+            .destination_identity(directory_identity(&stat))
+        {
+            return self.exclude_destination(root);
+        }
         // The root of a filesystem is a mount point whatever it is on; a
         // directory above that cannot be looked at tells nothing.
         let above = root.parent().map(|parent| {
@@ -852,7 +945,36 @@ impl Walk<'_> {
             let reason = "the volume it is on changed as it was walked".to_string();
             return self.unread(root, true, reason);
         }
+        let chain = self.parent_rules(root);
         self.enter((fd, stat), root, above, chain);
+    }
+
+    fn parent_rules(&mut self, root: &Path) -> Arc<Chain> {
+        let mut chain: Arc<Chain> = Arc::default();
+        let parents = root.ancestors().skip(1);
+        if !(self.rules.backupignore || self.rules.gitignore)
+            || parents.clone().any(|at| self.excluded.separate_source(at))
+        {
+            return chain;
+        }
+        // A directory above the source might allow traversal without listing.
+        let parents: Vec<_> = parents.collect();
+        for directory in parents.into_iter().rev() {
+            match self.chain_of(CWD, directory, true, chain.clone()) {
+                Ok(next) => chain = next,
+                Err(reason) => {
+                    // Carry anything these unreadable rules may have left out.
+                    self.unread(root, true, reason);
+                    break;
+                }
+            }
+        }
+        chain
+    }
+
+    fn exclude_destination(&mut self, path: &Path) {
+        self.out
+            .push_back(Walked::DestinationExcluded(path.to_path_buf()));
     }
 
     /// Tell `path` as unread.
@@ -884,7 +1006,10 @@ impl Walk<'_> {
         above: Arc<Chain>,
     ) {
         let (dev, ino) = directory_identity(&stat);
-        if self.live_scratch == Some((dev, ino)) {
+        if self.excluded.destination_identity((dev, ino)) {
+            return self.exclude_destination(path);
+        }
+        if self.excluded.live_scratch == Some((dev, ino)) {
             return;
         }
         let mounted = is_mount_root(&fd, path).unwrap_or(parent != Some(dev));
@@ -1006,10 +1131,16 @@ impl Walk<'_> {
         let path = frame.path.join(name);
         #[cfg(test)]
         let _ = BEFORE_ENTRY.try_with(|before| before(&path));
+        if self.excluded.destination_path(&path) {
+            return self.exclude_destination(&path);
+        }
+        if self.excluded.separate_source(&path) {
+            return;
+        }
         if let Some(reason) = (self.skip)(&path) {
             // A reserved name is usually reported without looking at what it
             // names. With live scratch, check directories before reporting them.
-            if let Some(identity) = self.live_scratch
+            if let Some(identity) = self.excluded.live_scratch
                 && matches!(listed, FileType::Directory | FileType::Unknown)
                 && statat(frame.fd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
                     FileType::from_raw_mode(stat.st_mode) == FileType::Directory
@@ -1045,6 +1176,14 @@ impl Walk<'_> {
         };
         let kind = stat.map_or(listed, |stat| FileType::from_raw_mode(stat.st_mode));
         let is_dir = kind == FileType::Directory;
+        if is_dir
+            && stat.is_some_and(|stat| {
+                self.excluded
+                    .destination_identity(directory_identity(&stat))
+            })
+        {
+            return self.exclude_destination(&path);
+        }
         // On the way to a mount point, and no directory any more: what
         // took its name tells nothing of what was below.
         if !is_dir && self.guarded.contains(&path) && !frame.rules.excludes(&path, true) {
@@ -1094,8 +1233,7 @@ impl Walk<'_> {
     }
 
     /// The rules of the directory at `path`, over those `above`: its files
-    /// of rules are opened from `at`, the directory itself, or by their
-    /// whole paths (`by_path`).
+    /// of rules are opened from `at`, the directory itself.
     fn chain_of(
         &self,
         at: BorrowedFd<'_>,
@@ -1104,12 +1242,11 @@ impl Walk<'_> {
         above: Arc<Chain>,
     ) -> Result<Arc<Chain>, String> {
         let read = |name: &str| {
-            let named = if by_path {
-                path.join(name)
+            if by_path {
+                rules_in(at, &path.join(name), path, name)
             } else {
-                PathBuf::from(name)
-            };
-            rules_in(at, &named, path, name)
+                rules_in(at, Path::new(name), path, name)
+            }
         };
         let backup = if self.rules.backupignore {
             read(BACKUP_IGNORE_FILE)?
@@ -1417,11 +1554,70 @@ mod tests {
     }
 
     fn found(root: &Path, rules: IgnoreRules) -> Vec<Walked> {
-        let mut found: Vec<Walked> = walk(root, rules, Mounts::default(), &|_| None, None)
-            .filter(|walked| !matches!(walked, Walked::Mount { .. }))
-            .collect();
+        let mut found: Vec<Walked> = walk(
+            root,
+            rules,
+            Mounts::default(),
+            &|_| None,
+            WalkExclusions::default(),
+        )
+        .filter(|walked| !matches!(walked, Walked::Mount { .. }))
+        .collect();
         found.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         found
+    }
+
+    #[test]
+    fn walking_slash_leaves_out_destination_paths_and_directory_identities() -> Result<()> {
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let fixture = tmp.path();
+        let named = fixture.join("named");
+        let original = fixture.join("original");
+        let alias = fixture.join("alias");
+        for path in [&named, &original] {
+            fs::create_dir(path)?;
+            fs::write(path.join("pack"), b"excluded")?;
+        }
+        let mut destinations = DiskNamespaces::default();
+        destinations.paths.extend([named.clone(), original.clone()]);
+        destinations.add_identity(directory_identity(&rustix::fs::stat(&original)?));
+        fs::rename(&original, &alias)?;
+        fs::write(fixture.join("ordinary"), b"included")?;
+        let symlink = fixture.join("link");
+        std::os::unix::fs::symlink(&alias, &symlink)?;
+
+        // Walk from the filesystem root, restricting visits to the fixture.
+        let skip = |path: &Path| {
+            (!fixture.starts_with(path) && !path.starts_with(fixture)).then_some("outside fixture")
+        };
+        let mut excluded = Vec::new();
+        let mut files = Vec::new();
+        let mut links = Vec::new();
+        for event in walk(
+            Path::new("/"),
+            IgnoreRules::none(),
+            Mounts::default(),
+            &skip,
+            WalkExclusions {
+                destinations: Some(&destinations),
+                ..WalkExclusions::default()
+            },
+        ) {
+            match event {
+                Walked::DestinationExcluded(path) => excluded.push(path),
+                Walked::File(file) => files.push(file.path),
+                Walked::Other(other) => links.push(other.path),
+                Walked::Unread { path, reason, .. } => {
+                    anyhow::bail!("{}: {}", escaped_path(&path), reason.recorded(&path));
+                }
+                _ => {}
+            }
+        }
+        excluded.sort();
+        assert_eq!(excluded, [alias, named]);
+        assert_eq!(files, [fixture.join("ordinary")]);
+        assert_eq!(links, [symlink]);
+        Ok(())
     }
 
     #[test]
@@ -1543,7 +1739,10 @@ mod tests {
             IgnoreRules::none(),
             Mounts::default(),
             &|_| None,
-            Some(identity),
+            WalkExclusions {
+                live_scratch: Some(identity),
+                ..WalkExclusions::default()
+            },
         )
         .filter_map(|entry| match entry {
             Walked::File(file) => Some(file.path),
@@ -1557,7 +1756,10 @@ mod tests {
                 IgnoreRules::none(),
                 Mounts::default(),
                 &|_| None,
-                Some(identity),
+                WalkExclusions {
+                    live_scratch: Some(identity),
+                    ..WalkExclusions::default()
+                },
             )
             .next()
             .is_none()
@@ -1711,7 +1913,7 @@ mod tests {
             IgnoreRules::none(),
             Mounts::default(),
             &|_| None,
-            None,
+            WalkExclusions::default(),
         )
         .filter_map(|walked| match walked {
             Walked::File(file) => Some(file),
@@ -1763,7 +1965,7 @@ mod tests {
             IgnoreRules::none(),
             Mounts::default(),
             &|_| None,
-            None,
+            WalkExclusions::default(),
         )
         .collect();
         assert!(
@@ -1798,7 +2000,7 @@ mod tests {
             IgnoreRules::none(),
             elsewhere,
             &|_| None,
-            None,
+            WalkExclusions::default(),
         )
         .collect();
         assert!(
@@ -1831,6 +2033,7 @@ mod tests {
                 Walked::Unread { path, .. } => ("unread", path),
                 Walked::Skipped { path, .. } => ("skipped", path),
                 Walked::CacheExcluded(path) => ("cache", path),
+                Walked::DestinationExcluded(path) => ("destination", path),
                 Walked::CacheTagWarning(_) => ("tag warning", PathBuf::new()),
             })
             .collect();

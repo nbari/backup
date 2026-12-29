@@ -39,9 +39,10 @@ pointed somewhere else, add the new target with `edit`.
 Removed paths are matched against the stored form that `show` prints, so you can
 drop entries that no longer exist on disk. A path that still exists also matches
 through its canonical form (`--rm-dir ./src`, or the symlink you added). A
-removal that matches nothing is reported and changes nothing. After editing,
-directories are collapsed to non-overlapping parents and any file now covered by
-a directory is dropped — the same rules `new` applies. Running `edit mybackup`
+removal that matches nothing is reported and changes nothing. Each named file
+and directory is kept as a separate source, including those inside another
+source. Removing a parent directory leaves any separately named sources in
+place. `show` lists all of them. Running `edit mybackup`
 with no flags prints the current configuration, with the recipients and the
 backup reference (see [Recipients](recipients.md)).
 
@@ -60,6 +61,18 @@ several files. If no destination is configured or every destination is detached,
 local catalog without storing file contents, use `backup run mybackup --metadata-only`.
 The option requires a backup with no attached destination. If a destination
 is attached, run without `--metadata-only`.
+
+If a local destination is inside a source directory, `new` and `edit` warn
+about it. A copy on the same disk cannot survive the loss of that disk.
+`run` excludes this backup's own namespace at each attached disk destination,
+including when a mount exposes that directory under another path. Other
+files at the destination, including other backups' namespaces, follow the
+normal scan rules. The scan summary reports the number of destination
+directories excluded. Entries from those directories end in the new version
+as they would with an ignore rule, and remain available in earlier versions.
+If you detach a destination or rename its directory so the configured path
+no longer reaches it, its namespace follows the normal scan rules until you
+attach the destination at that location again.
 
 The scan reads a file when it may have changed. The catalog keeps, for each file
 of the latest version, its size, modification and change times, inode and
@@ -210,6 +223,9 @@ version to each destination that lacks them:
   of a carried file can reach a new destination in packs copied from another
   one. If neither a destination nor a readable source can supply those chunks,
   the run reports the destination as incomplete and exits with status 1.
+- If a configured source directory is missing or is no longer a directory,
+  the run stops without recording a version. This also applies to a source
+  named inside another source. The recorded-mount rules below still apply.
 - A directory that a volume is mounted on is remembered as a mount point, and
   so is the mount point of the volume each source and each configured file is
   on. When the volume is not mounted in a later run, what was on it stays in the
@@ -225,8 +241,9 @@ version to each destination that lacks them:
 - Until a run records a version after recovery, it refuses a source with a
   missing recorded mount at or above it (for a configured file, at or above
   the directory it is in). It also refuses a source directory
-  with a missing mount below it if its walk finds no file to scan; if it
-  finds a file, the run only warns. A dry run warns of the same refusals.
+  with a missing mount below it if its walk and the walks of its nested
+  sources find no file to scan. If one of those walks finds a file, the run
+  only warns. A dry run warns of the same refusals.
   Use `backup show NAME` to check the recorded mount points. Mount the
   volume, let go of a mount that is gone for good, or use `--carry-unmounted`
   to keep the old content on purpose.
@@ -580,14 +597,16 @@ backup.
 By default, `backup run` reads `.backupignore` files using **gitignore-style
 patterns** to exclude paths from the scan. Put a `.backupignore` in a backed-up
 directory; like `.gitignore`, it applies to that directory and everything below
-it (nested `.backupignore` files in subdirectories also apply). One in a
-directory above a backed-up directory applies to it too (and, with
-`--gitignore`, a `.gitignore` there). Ignore rules
-apply to directory scans only: a file added with `-f/--file` that lies outside
-every configured directory is always backed up. A file inside a configured
-directory is not kept as a separate entry (see `edit` above), so that
-directory's ignore rules decide. An ignore file that is itself a symlink is still
-read as an ignore file. `.ignore` files, which other tools use, are not read.
+it (nested `.backupignore` files in subdirectories also apply). An outermost
+source directory also inherits rules from directories above it. A source
+named with `-d/--dir` inside another source starts with the rules in its own
+directory. If you remove the covering source with `edit --rm-dir` and the
+nested source becomes outermost, it inherits the rules above it on the next
+run, including any rules in the directory you removed from the source list.
+A file named with `-f/--file` is included regardless of ignore rules. These
+rules also apply to `.gitignore` when `--gitignore` is enabled. An ignore file
+that is itself a symlink is still read as an ignore file. The scan uses only
+`.backupignore` and, when enabled, `.gitignore` as files of rules.
 
 Syntax (same as `.gitignore`):
 
@@ -645,8 +664,8 @@ backup run mybackup --no-ignore
 ### Cache directories
 
 `backup run mybackup --exclude-caches` keeps a tagged directory and its
-`CACHEDIR.TAG`, and leaves out everything else below it. The tag must be a
-regular file starting with the exact 43 bytes
+`CACHEDIR.TAG`, and leaves out other contents unless selected separately.
+The tag must be a regular file starting with the exact 43 bytes
 `Signature: 8a477f597d28d172789f06886806bc55`. More bytes may follow.
 Symlinks and other special entries do not count as tags. If the tag cannot
 be checked, the run warns and scans the directory as usual. Checking a tag
@@ -655,13 +674,10 @@ can update its access time, like other file reads.
 Cache exclusion works with either `--no-ignore` or `--gitignore`. A valid tag
 is kept even if an ignore pattern matches its filename, provided the walk
 reaches its directory. Tags on mounted volumes count. **Check each source
-root before enabling the option. A tag there excludes the whole tree below
-it except for the tag, and the run warns on stderr.** Cache exclusion applies
-to the directory walk. A file added with `-f/--file` outside every configured
-directory is still scanned. A file inside a configured directory is part of
-that directory's scan and is left out with the rest of the cache, even if
-named with `-f`. A tag in a directory above a source is ignored, so the
-source is backed up as usual.
+root before enabling the option. A tag there excludes the tree below it
+except for the tag and separately named sources, and the run warns on
+stderr.** A file named with `-f/--file` is still scanned. A tag in a
+directory above a directory named with `-d/--dir` does not affect that source.
 
 Use this option on every run of a backup or leave it off every time. It applies
 only to the current run. Files it leaves out appear removed in the new version
@@ -669,7 +685,7 @@ and can reappear on a run without the option. Earlier versions still include
 them, and a run deletes nothing from storage. The scan summary counts the
 tagged directories whose contents were excluded. A dry run also lists up to
 100 of their paths, in path order. Tags inside an already excluded directory
-are outside that count.
+are outside that count unless a separately named source reaches them.
 
 ## Run JSON report
 
@@ -708,7 +724,8 @@ scanned and those read for content, respectively. Integer `torn` counts files
 that changed during the read. The integers `new`, `changed` and `deleted`
 count regular files added, revised (contents or metadata), or confirmed absent
 or replaced by another entry type in the committed version. Exclusions such as
-ignore rules and cache tags count as deletions for previously recorded files.
+ignore rules, cache tags and destination namespaces count as deletions for
+previously recorded files.
 Integer `carried`
 counts regular files kept from the preceding version under an unreadable
 path. These four committed counts are null if no version was committed.
@@ -718,7 +735,9 @@ paths left out when supplying packs. Listed entries that vanish before lookup
 count as skipped only. An unreadable directory counts as one path even if it
 covers many carried files. Integer
 `excluded_caches` counts tagged directories whose contents were excluded and
-is zero when `--exclude-caches` is off.
+is zero when `--exclude-caches` is off. Integer `excluded_destination_dirs`
+counts the directories excluded because they are this backup's namespace
+at an attached disk destination.
 
 | Destination field | Type | Meaning |
 |---|---|---|

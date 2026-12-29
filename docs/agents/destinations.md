@@ -58,7 +58,8 @@ admitted destination's reconciliation and resumed publication can complete
 before a local setup error stops the run (idempotent work the next run would
 do). An object in the place of a head that is not one is refused by
 admission with the error of the read or the tag; plain `verify` shows it as
-`NOT A HEAD` with advice. `--dry-run` reads no destination. `run`
+`NOT A HEAD` with advice. A dry run checks local destination directory
+identities for scan exclusions and reads no destination objects. `run`
 reports the generation on record at each destination it supplied. Below a destination's own directory nothing is opened through a
 link: a link there is not an object. Heads, catalog manifests, catalog pieces and
 the destination marker are written only with `create_spooled`, which never

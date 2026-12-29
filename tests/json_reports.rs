@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use backup::{
     db::sqlite::SqliteCatalog,
-    engine::lock::CatalogLock,
+    engine::{lock::CatalogLock, wkey},
     storage::DestinationKind,
-    utils::{catalog_code::CatalogCode, format::escaped_path},
+    utils::{catalog_code::CatalogCode, format::escaped_path, hash::blake3_keyed_bytes},
 };
 use serde_json::{Value, json};
 use std::{
@@ -174,7 +174,8 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
             "changed": true, "started_at": "timestamp", "finished_at": "timestamp",
             "completed_at": "timestamp",
             "files": {"seen": 1, "read": 1, "new": 1, "changed": 0, "deleted": 0,
-                "skipped": 0, "unreadable": 0, "carried": 0, "torn": 0, "excluded_caches": 0},
+                "skipped": 0, "unreadable": 0, "carried": 0, "torn": 0, "excluded_caches": 0,
+                "excluded_destination_dirs": 0},
             "bytes": {"seen": FILE.len(), "read": FILE.len()},
             "unreadable_paths": sample(&[]), "excluded_cache_paths": sample(&[]), "packs_stored": 1,
             "destinations": [{
@@ -293,15 +294,17 @@ fn run_excludes_caches_and_preserves_earlier_versions() -> Result<()> {
 }
 
 #[test]
-fn run_excludes_an_overlapping_file_source_and_keeps_its_outside_hard_link() -> Result<()> {
+fn run_keeps_a_named_file_in_a_tagged_cache_and_its_outside_hard_link() -> Result<()> {
     let fx = Backup::new("outside-link".into(), 1)?;
     let root = fx.config.with_file_name("tree");
     let cache = root.join("cache");
     let inside_link = cache.join("inside-link");
     let tag = cache.join(CACHE_TAG);
+    let payload = cache.join("payload");
     fs::create_dir_all(&cache)?;
     fs::hard_link(&fx.source, &inside_link)?;
     fs::write(&tag, CACHE_SIGNATURE)?;
+    fs::write(&payload, b"ordinary cache content")?;
     status(
         &fx.command()
             .args(["edit", "t", "-d"])
@@ -317,7 +320,7 @@ fn run_excludes_an_overlapping_file_source_and_keeps_its_outside_hard_link() -> 
     let catalog = SqliteCatalog::open_to_read(&fx.config.join("t.db"))?;
     assert_eq!(
         catalog.configured_files()?,
-        std::slice::from_ref(&fx.source)
+        [fx.source.clone(), inside_link.clone()]
     );
     let before = catalog.restore_entries(1)?;
     let inside = before
@@ -330,16 +333,17 @@ fn run_excludes_an_overlapping_file_source_and_keeps_its_outside_hard_link() -> 
         .context("outside name")?;
     assert!(inside.link_group.is_some());
     assert_eq!(outside.link_group, inside.link_group);
+    assert!(before.iter().any(|entry| entry.path == payload));
 
     let after = catalog.restore_entries(2)?;
-    assert_eq!(after.len(), 2);
+    assert_eq!(after.len(), 3);
     assert!(after.iter().any(|entry| entry.path == tag));
-    let surviving = after
-        .iter()
-        .find(|entry| entry.path == fx.source)
-        .context("surviving outside name")?;
-    assert_eq!(surviving.hash, inside.hash);
-    assert_eq!(surviving.link_group, None);
+    assert!(!after.iter().any(|entry| entry.path == payload));
+    assert!(after.contains(inside) && after.contains(outside));
+    let keys = wkey::load_keys(&fx.config, "t", &catalog.public_key()?)?.context("key cache")?;
+    assert_eq!(inside.hash, blake3_keyed_bytes(FILE, &keys.naming_key));
+    assert_eq!(inside.size, u64::try_from(FILE.len())?);
+    assert_eq!(outside.hash, inside.hash);
     Ok(())
 }
 
@@ -365,7 +369,8 @@ fn run_excludes_a_tagged_source_root_with_no_ignore() -> Result<()> {
         0,
     )?;
     let warning = format!(
-        "Warning: Source directory {} has a valid CACHEDIR.TAG. This version includes only the tag from inside that directory.",
+        "Warning: Source directory {} has a valid CACHEDIR.TAG. Its contents are excluded \
+         except for the tag and any separately named sources.",
         escaped_path(&root)
     );
     let dry = fx.run(&["run", "t", "--dry-run", "--no-ignore", "--exclude-caches"])?;

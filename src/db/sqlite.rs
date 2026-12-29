@@ -3964,14 +3964,11 @@ fn save_directories_in(conn: &Connection, dirs: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Save the files that no configured directory has.
+/// Save every explicitly named file, including ones under configured directories.
 fn save_files_in(conn: &Connection, files: &[PathBuf]) -> Result<()> {
-    let directories = configured_directories(conn)?;
     let mut stmt = conn.prepare("INSERT OR IGNORE INTO config_files (path) VALUES (?1)")?;
     for file in files {
-        if !directories.iter().any(|dir| file.starts_with(dir)) {
-            stmt.execute(params![path_bytes(file)])?;
-        }
+        stmt.execute(params![path_bytes(file)])?;
     }
     Ok(())
 }
@@ -7400,16 +7397,12 @@ mod tests {
     fn configured_sources_are_kept_byte_for_byte() -> Result<()> {
         let (_dir, catalog) = catalog()?;
         let directories = [raw(b"/data/d\xFF"), raw(b"/data/plain")];
-        let files = [
-            raw(b"/etc/caf\xE9.conf"),
-            // Below a configured directory: covered by it, not stored.
-            raw(b"/data/d\xFF/inside"),
-        ];
+        let files = [raw(b"/etc/caf\xE9.conf"), raw(b"/data/d\xFF/inside")];
 
         catalog.save_directories(&directories)?;
         catalog.save_files(&files)?;
         assert_eq!(catalog.configured_directories()?, directories);
-        assert_eq!(catalog.configured_files()?, [raw(b"/etc/caf\xE9.conf")]);
+        assert_eq!(catalog.configured_files()?, files);
 
         catalog.set_directories(&[raw(b"/other\xFE")])?;
         catalog.set_files(&[raw(b"/f\xFE"), raw(b"/f\xFF")])?;

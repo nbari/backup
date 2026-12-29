@@ -19,8 +19,9 @@ use crate::{
         reserved_work_name, scratch as work_scratch,
         verify::Sample,
         walk::{
-            Listed, MissingMount, MountIdentity, Mounts, UnreadReason, Volume, Walked, listing,
-            mount_identity, open_plainly, unmounted_above, volume_gone, volume_of, walk,
+            DiskNamespaces, Listed, MissingMount, MountIdentity, Mounts, UnreadReason, Volume,
+            WalkExclusions, Walked, listing, mount_identity, open_plainly, unmounted_above,
+            volume_gone, volume_of, walk,
         },
         wkey,
         write::{Place, Recorder, Wrote, reconcile},
@@ -218,6 +219,7 @@ pub struct RunBackupResult {
     /// was read, named in the skipped-files log, and read again next run.
     pub torn_files: usize,
     pub excluded_caches: usize,
+    pub excluded_destination_dirs: usize,
     pub skipped_entries: usize,
     pub skipped_files_log: PathBuf,
     /// Number of distinct packs created or copied at one or more destinations.
@@ -391,6 +393,7 @@ async fn settle<T>(stop: &Stop, tasks: &mut Tasks<T>) {
 struct QueuedScan {
     queued_files: usize,
     excluded_cache_paths: Sample<PathBuf>,
+    excluded_destination_dirs: HashSet<PathBuf>,
     warnings: Vec<String>,
     /// The entries that are not regular files, recorded as they were found.
     others: Vec<ScannedEntry>,
@@ -412,8 +415,8 @@ impl QueuedScan {
     fn exclude_cache(&mut self, path: PathBuf, source: &Path) {
         if path == source {
             self.warnings.push(format!(
-                "Source directory {} has a valid CACHEDIR.TAG. This version includes only \
-                 the tag from inside that directory.",
+                "Source directory {} has a valid CACHEDIR.TAG. Its contents are excluded \
+                 except for the tag and any separately named sources.",
                 escaped_path(&path)
             ));
         }
@@ -483,6 +486,7 @@ struct ScanResults {
     files: Vec<Scanned>,
     file_count: usize,
     excluded_cache_paths: Sample<PathBuf>,
+    excluded_destination_dirs: usize,
     others: Vec<ScannedEntry>,
     skipped_entries: usize,
     /// What could not be read, nor told absent.
@@ -596,6 +600,11 @@ struct RunWarnings<'a> {
     outage_warning: Option<crate::storage::s3::OutageWarning>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_TARGET_ADMISSION: Box<dyn Fn() -> Result<()>>;
+}
+
 async fn run_inner(
     request: RunBackupRequest,
     warnings: RunWarnings<'_>,
@@ -624,14 +633,14 @@ async fn run_inner(
     let (accepted, nothing_to_let_go) = let_go(&preview, &request.accept_unmounted)?;
     let directories = preview.configured_directories()?;
     let files = preview.configured_files()?;
-    let check = (request.carry_unmounted.is_none() && preview.before_first_recovered_version()?)
-        .then(|| unmounted::Check::new(&preview, &accepted, &directories, &files))
-        .transpose()?;
-    if !request.dry_run
-        && let Some(check) = &check
-    {
-        check.refuse(std::collections::BTreeSet::new())?;
-    }
+    let excluded_destinations = DiskNamespaces::configured(&preview)?;
+    let check = unmounted::Check::at_start(
+        &preview,
+        &accepted,
+        (&directories, &files),
+        &excluded_destinations,
+        (request.carry_unmounted.is_some(), request.dry_run),
+    )?;
     let catalog = if request.dry_run {
         preview
     } else {
@@ -667,6 +676,7 @@ async fn run_inner(
         skipped_files_log: (!request.dry_run).then_some(skipped_files_log.as_path()),
         key_caches: &key_caches,
         live_scratch: None,
+        excluded_destinations,
         naming_key: &request.naming_key,
         packing: None,
         stop: &stop,
@@ -716,13 +726,9 @@ async fn scan_and_store(
     report: &mut RunBackupResult,
 ) -> Result<()> {
     use crate::db::space::unrecorded;
-    let RunWarnings {
-        probes,
-        outage_warning,
-    } = warnings;
     let check = ctx.check_mounts;
     if dry_run {
-        return preview_scan(ctx, nothing_to_let_go, probes, report).await;
+        return preview_scan(ctx, nothing_to_let_go, warnings.probes, report).await;
     }
 
     let ScanCtx {
@@ -744,21 +750,20 @@ async fn scan_and_store(
     // local setup error below (the log or the scan database cannot be
     // opened) stops the run: both are work the next run would do, and
     // doing it again changes nothing.
-    report.stop_reason = "Destinations could not be prepared";
     let ready = ready_targets(
         catalog,
         lock,
         publisher,
         allow_absent,
         RunWarnings {
-            probes,
-            outage_warning,
+            probes: &mut *warnings.probes,
+            outage_warning: warnings.outage_warning,
         },
         report,
+        &mut ctx.excluded_destinations,
     )
     .await
     .map_err(unrecorded)?;
-    report.stop_reason = "Scan could not be prepared";
     let skipped_files_log = skipped_files_log.context("Missing live skipped-files log path")?;
     start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go)
         .await
@@ -778,7 +783,7 @@ async fn scan_and_store(
         unrecorded(err)
     })?;
     report.scan(&mut scan, reported);
-    probes.append(&mut scan.warnings);
+    warnings.probes.append(&mut scan.warnings);
     if let Some(check) = check {
         report.stop_reason = "A source mount is missing";
         check.refuse(std::mem::take(&mut scan.unmounted.whole))?;
@@ -810,10 +815,10 @@ async fn scan_and_store(
     .await?;
     match catalog.current_missing_attributes() {
         Ok(0) => (),
-        Ok(count) => probes.push(format!(
+        Ok(count) => warnings.probes.push(format!(
             "Entries with missing extended attributes or ACLs: {count}"
         )),
-        Err(err) => probes.push(format!(
+        Err(err) => warnings.probes.push(format!(
             "Could not count entries with missing extended attributes: {err}"
         )),
     }
@@ -1033,6 +1038,7 @@ struct ScanCtx<'a> {
     /// The key caches, which are never scanned.
     key_caches: &'a KeyCaches,
     live_scratch: Option<(u64, u64)>,
+    excluded_destinations: DiskNamespaces,
     naming_key: &'a NamingKey,
     packing: Option<Arc<packs::ScanPacking>>,
     stop: &'a Stop,
@@ -1101,6 +1107,7 @@ async fn scan_sources(
         .ok_or_else(|| anyhow!("No scan results"))?;
     scan.skipped_entries += queued.skipped_entries;
     scan.excluded_cache_paths = queued.excluded_cache_paths;
+    scan.excluded_destination_dirs = queued.excluded_destination_dirs.len();
     scan.warnings = queued.warnings;
     scan.unread.extend(queued.unread);
     scan.unmounted = queued.unmounted;
@@ -1447,7 +1454,8 @@ struct PreparedTargets {
 }
 
 /// Admit destinations, reconcile stopped writes, and resume pending
-/// publications before the scan reads any source.
+/// publications before the scan reads any source. Exclude the namespaces held
+/// open during admission, which may differ from the ones seen during preflight.
 async fn ready_targets(
     catalog: &SqliteCatalog,
     lock: &LockShare,
@@ -1455,7 +1463,13 @@ async fn ready_targets(
     allow_absent: bool,
     warnings: RunWarnings<'_>,
     report: &mut RunBackupResult,
+    excluded: &mut DiskNamespaces,
 ) -> Result<PreparedTargets> {
+    report.stop_reason = "Destinations could not be prepared";
+    #[cfg(test)]
+    BEFORE_TARGET_ADMISSION
+        .try_with(|before| before())
+        .unwrap_or(Ok(()))?;
     let destinations = catalog.destinations()?;
     let failures = Failures::default();
     let (mut targets, unopened) =
@@ -1515,6 +1529,8 @@ async fn ready_targets(
     )
     .await?;
     ready.resumed = resume(publisher, &outlets(targets, admitted)).await?;
+    report.stop_reason = "Scan could not be prepared";
+    ready.exclude_held_namespaces(excluded)?;
     Ok(ready)
 }
 
@@ -1684,6 +1700,16 @@ fn usable_targets(
 /// What each configured destination got from the run, and whether it now holds
 /// the whole version; with the generation on record there `now`.
 impl PreparedTargets {
+    /// A store still writes to its admitted directory if its path changes.
+    fn exclude_held_namespaces(&self, excluded: &mut DiskNamespaces) -> Result<()> {
+        for target in self.targets.iter() {
+            if let Some(identity) = target.store.held_namespace()? {
+                excluded.add_identity(identity);
+            }
+        }
+        Ok(())
+    }
+
     fn report(
         &self,
         catalog: &SqliteCatalog,
@@ -2062,13 +2088,21 @@ fn mounts_on_record(ctx: &ScanCtx<'_>) -> Result<(Mounts, Arc<Volumes>)> {
     // A mount point of the version before that nothing is mounted on now is
     // not taken for an empty directory, unless it was let go.
     let mounts = Mounts {
-        before: ctx.catalog.mount_points()?,
+        before: unmounted::source_mounts(ctx.catalog, &ctx.excluded_destinations)?,
         accepted: ctx.accept_unmounted.iter().cloned().collect(),
         root_mount: None,
         disks: Arc::default(),
     };
     let volumes = Volumes::new(ctx.unchecked, ctx.catalog.volume_ids()?);
     Ok((mounts, Arc::new(volumes)))
+}
+
+struct SourceWalks<'a> {
+    mounts: Mounts,
+    roots: HashSet<&'a Path>,
+    /// A nested walk can find files below a parent source with a missing
+    /// mount. Those files count when deciding if that parent is empty.
+    populated: HashSet<&'a Path>,
 }
 
 /// Queue a hashing task for every file under the configured directories and for
@@ -2113,14 +2147,30 @@ async fn queue_scan_tasks(
         .filter(|file| file.is_absolute())
         .collect();
 
-    for directory in directories {
+    let roots: HashSet<&Path> = directories.iter().map(PathBuf::as_path).collect();
+    let mut ordered: Vec<&Path> = roots.iter().copied().collect();
+    ordered.sort_unstable();
+    let mut walks = SourceWalks {
+        mounts,
+        roots,
+        populated: HashSet::new(),
+    };
+    // Walk children before parents so the parent knows about files they find.
+    for directory in ordered.into_iter().rev() {
+        if let Some(namespace) = ctx.excluded_destinations.containing(directory) {
+            queued
+                .excluded_destination_dirs
+                .insert(namespace.to_path_buf());
+            continue;
+        }
         if let Some(reason) = key_caches.reserved(directory) {
             log_reserved(skipped_files_log, directory, reason, &mut queued).await?;
             continue;
         }
+        let before = queued.queued_files;
         walk_source(
             directory,
-            &mounts,
+            &walks,
             ctx,
             &spawner,
             tasks,
@@ -2128,6 +2178,14 @@ async fn queue_scan_tasks(
             &mut pending_files,
         )
         .await?;
+        if queued.queued_files > before {
+            walks.populated.extend(
+                directory
+                    .ancestors()
+                    .skip(1)
+                    .filter(|path| walks.roots.contains(path)),
+            );
+        }
     }
 
     for file in files {
@@ -2136,67 +2194,89 @@ async fn queue_scan_tasks(
         if file.is_absolute() && !pending_files.remove(file.as_path()) {
             continue;
         }
+        if let Some(namespace) = ctx.excluded_destinations.containing(file) {
+            queued
+                .excluded_destination_dirs
+                .insert(namespace.to_path_buf());
+            continue;
+        }
         if let Some(reason) = key_caches.reserved(file) {
             log_reserved(skipped_files_log, file, reason, &mut queued).await?;
             continue;
         }
-        let mut parent_mount = None;
-        if let Some(directory) = file.parent().filter(|_| file.is_absolute()) {
-            // Taken first, as for a source (see `walk_source`).
-            queued
-                .mounts
-                .extend(volume_of(directory, &mounts).map(|found| spawner.volumes.found(found)));
-            parent_mount = mount_identity(directory);
-            if let Some(reason) = queued.carry_source(file, false, &mounts, &spawner.volumes) {
-                let message = format!("Configured file {}: {reason}", escaped_path(file));
-                log_skipped_entry(skipped_files_log, &message).await?;
-                continue;
-            }
-        }
-        match configured_file_state(file, parent_mount).await {
-            // Known to be a regular file now: whether it is a key cache is
-            // told from what is there now too.
-            ConfiguredFile::Regular(parent) => {
-                if leave_out_configured(key_caches, file, skipped_files_log, &mut queued).await? {
-                    continue;
-                }
-                queued.queued_files += 1;
-                let listed = Listed {
-                    path: file.clone(),
-                    directory: parent,
-                    tag: None,
-                };
-                tasks.push(spawner.spawn(listed, false).await?).await?;
-            }
-            ConfiguredFile::Deleted => {
-                let message = format!("Missing configured file: {}", escaped_path(file));
-                log_skipped_entry(skipped_files_log, &message).await?;
-                queued.reported_entries += 1;
-            }
-            ConfiguredFile::Special(parent) => {
-                record_other(file, Some(parent), false, skipped_files_log, &mut queued).await?;
-            }
-            ConfiguredFile::Unknown(message) => {
-                log_skipped_entry(skipped_files_log, &message).await?;
-                queued.unread(file.clone(), false, UnreadReason::Other(message));
-            }
-        }
+        queue_configured_file(file, &walks.mounts, ctx, &spawner, tasks, &mut queued).await?;
     }
 
     Ok(queued)
+}
+
+/// Queue an explicitly named file that the directory walks did not reach.
+async fn queue_configured_file(
+    file: &Path,
+    mounts: &Mounts,
+    ctx: &ScanCtx<'_>,
+    spawner: &ScanSpawner,
+    tasks: &mut ScanQueue<'_>,
+    queued: &mut QueuedScan,
+) -> Result<()> {
+    let skipped_files_log = ctx.skipped_files_log;
+    let key_caches = ctx.key_caches;
+    let mut parent_mount = None;
+    if let Some(directory) = file.parent().filter(|_| file.is_absolute()) {
+        // Taken first, as for a source (see `walk_source`).
+        queued
+            .mounts
+            .extend(volume_of(directory, mounts).map(|found| spawner.volumes.found(found)));
+        parent_mount = mount_identity(directory);
+        if let Some(reason) = queued.carry_source(file, false, mounts, &spawner.volumes) {
+            let message = format!("Configured file {}: {reason}", escaped_path(file));
+            log_skipped_entry(skipped_files_log, &message).await?;
+            return Ok(());
+        }
+    }
+    match configured_file_state(file, parent_mount).await {
+        // Known to be a regular file now: whether it is a key cache is
+        // told from what is there now too.
+        ConfiguredFile::Regular(parent) => {
+            if leave_out_configured(key_caches, file, skipped_files_log, queued).await? {
+                return Ok(());
+            }
+            queued.queued_files += 1;
+            let listed = Listed {
+                path: file.to_path_buf(),
+                directory: parent,
+                tag: None,
+            };
+            tasks.push(spawner.spawn(listed, false).await?).await?;
+        }
+        ConfiguredFile::Deleted => {
+            let message = format!("Missing configured file: {}", escaped_path(file));
+            log_skipped_entry(skipped_files_log, &message).await?;
+            queued.reported_entries += 1;
+        }
+        ConfiguredFile::Special(parent) => {
+            record_other(file, Some(parent), false, skipped_files_log, queued).await?;
+        }
+        ConfiguredFile::Unknown(message) => {
+            log_skipped_entry(skipped_files_log, &message).await?;
+            queued.unread(file.to_path_buf(), false, UnreadReason::Other(message));
+        }
+    }
+    Ok(())
 }
 
 /// Queue what the walk of the source `directory` finds (see
 /// [`queue_scan_tasks`]), and count what it could not read.
 async fn walk_source(
     directory: &Path,
-    mounts: &Mounts,
+    walks: &SourceWalks<'_>,
     ctx: &ScanCtx<'_>,
     spawner: &ScanSpawner,
     tasks: &mut ScanQueue<'_>,
     queued: &mut QueuedScan,
     pending_files: &mut HashSet<&Path>,
 ) -> Result<()> {
+    let mounts = &walks.mounts;
     let ignore_rules = ctx.ignore_rules;
     let skipped_files_log = ctx.skipped_files_log;
     let key_caches = ctx.key_caches;
@@ -2238,7 +2318,11 @@ async fn walk_source(
         ignore_rules,
         walk_mounts,
         &|path| key_caches.reserved(path),
-        ctx.live_scratch,
+        WalkExclusions {
+            sources: Some(&walks.roots),
+            destinations: Some(&ctx.excluded_destinations),
+            live_scratch: ctx.live_scratch,
+        },
     ) {
         match walked {
             // Told before anything on it is: its files are compared with
@@ -2273,19 +2357,13 @@ async fn walk_source(
                 let file_path = &listed.path;
                 // Reached by the walk: whatever happens to it is reported here.
                 pending_files.remove(file_path.as_path());
-                // Looked at where the walk listed it, as it is read.
-                let looked = look_listed(&listed.directory, file_path);
-                if key_caches.holds(file_path, looked.unwrap_or_default()) {
-                    log_key_cache(skipped_files_log, file_path).await?;
-                    queued.reported_entries += 1;
-                } else if let Err(err) = looked {
-                    not_looked_at(listed.path, err, skipped_files_log, queued).await?;
-                } else {
-                    queued.queued_files += 1;
-                    tasks.push(spawner.spawn(listed, true).await?).await?;
-                }
+                queue_listed_file(listed, ctx, spawner, tasks, queued).await?;
             }
             Walked::CacheExcluded(path) => queued.exclude_cache(path, directory),
+            Walked::DestinationExcluded(path) => {
+                pending_files.remove(path.as_path());
+                queued.excluded_destination_dirs.insert(path);
+            }
             Walked::CacheTagWarning(warning) => queued.warnings.push(warning),
             Walked::Skipped { path, reason } => {
                 pending_files.remove(path.as_path());
@@ -2306,9 +2384,33 @@ async fn walk_source(
             }
         }
     }
-    queued
-        .unmounted
-        .walked(directory, queued.queued_files != queued_before, missing);
+    let found_file = queued.queued_files != queued_before || walks.populated.contains(directory);
+    queued.unmounted.walked(directory, found_file, missing);
+    Ok(())
+}
+
+/// Check a listed file from the directory the walk opened, then queue it.
+async fn queue_listed_file(
+    listed: Listed,
+    ctx: &ScanCtx<'_>,
+    spawner: &ScanSpawner,
+    tasks: &mut ScanQueue<'_>,
+    queued: &mut QueuedScan,
+) -> Result<()> {
+    let file_path = &listed.path;
+    let skipped_files_log = ctx.skipped_files_log;
+    let key_caches = ctx.key_caches;
+    // Looked at where the walk listed it, as it is read.
+    let looked = look_listed(&listed.directory, file_path);
+    if key_caches.holds(file_path, looked.unwrap_or_default()) {
+        log_key_cache(skipped_files_log, file_path).await?;
+        queued.reported_entries += 1;
+    } else if let Err(err) = looked {
+        not_looked_at(listed.path, err, skipped_files_log, queued).await?;
+    } else {
+        queued.queued_files += 1;
+        tasks.push(spawner.spawn(listed, true).await?).await?;
+    }
     Ok(())
 }
 
@@ -2899,6 +3001,7 @@ impl RunBackupResult {
         self.read_files = scan.read_files;
         self.torn_files = scan.torn_files;
         self.excluded_caches = scan.excluded_cache_paths.len();
+        self.excluded_destination_dirs = scan.excluded_destination_dirs;
         self.excluded_cache_paths = std::mem::take(&mut scan.excluded_cache_paths);
         self.scanned_bytes = scan.scanned_bytes;
         self.read_bytes = scan.read_bytes;
@@ -3405,6 +3508,7 @@ mod tests {
             skipped_files_log: Some(log),
             key_caches: &KeyCaches::none(),
             live_scratch: None,
+            excluded_destinations: DiskNamespaces::default(),
             naming_key,
             packing: None,
             stop: &Stop::default(),
@@ -4172,17 +4276,23 @@ mod tests {
     }
 
     fn relative_walked_files(root: &Path, ignore_rules: IgnoreRules) -> Result<Vec<PathBuf>> {
-        let mut files = walk(root, ignore_rules, Mounts::default(), &|_| None, None)
-            .filter_map(|walked| match walked {
-                Walked::File(file) => Some(file.path),
-                _ => None,
-            })
-            .map(|path| {
-                path.strip_prefix(root)
-                    .map(Path::to_path_buf)
-                    .with_context(|| format!("{} is not under {}", path.display(), root.display()))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut files = walk(
+            root,
+            ignore_rules,
+            Mounts::default(),
+            &|_| None,
+            WalkExclusions::default(),
+        )
+        .filter_map(|walked| match walked {
+            Walked::File(file) => Some(file.path),
+            _ => None,
+        })
+        .map(|path| {
+            path.strip_prefix(root)
+                .map(Path::to_path_buf)
+                .with_context(|| format!("{} is not under {}", path.display(), root.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
         files.sort();
 
@@ -7473,7 +7583,7 @@ mod tests {
             IgnoreRules::backupignore_only(),
             Mounts::default(),
             &|_| None,
-            None,
+            WalkExclusions::default(),
         ) {
             match walked {
                 Walked::File(file) => files.push(file.path),
@@ -7488,6 +7598,7 @@ mod tests {
                 | Walked::Within { .. }
                 | Walked::Skipped { .. }
                 | Walked::CacheExcluded(_)
+                | Walked::DestinationExcluded(_)
                 | Walked::CacheTagWarning(_) => {}
                 Walked::Unread { path, reason, .. } => {
                     return Err(anyhow!(
@@ -8106,6 +8217,105 @@ mod tests {
         Ok(())
     }
 
+    fn mark_publication_recovered(backup: &FileBackup, version: i64) -> Result<()> {
+        let changed = rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
+            "UPDATE Publications SET recovered = 1 WHERE latest_version = ?1",
+            [version],
+        )?;
+        assert_eq!(changed, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_nested_walk_with_files_keeps_the_parent_from_looking_empty_after_recovery()
+    -> Result<()> {
+        let backup = FileBackup::new()?;
+        let nested = backup.src.join("nested");
+        let mount = backup.src.join("mount");
+        let kept = nested.join("readable");
+        let carried = mount.join("on-the-volume");
+        fs::create_dir(&nested)?;
+        fs::create_dir(&mount)?;
+        fs::write(&kept, b"a file the nested source finds")?;
+        fs::write(&carried, b"a file on a missing volume")?;
+        let catalog = backup.catalog()?;
+        catalog.set_directories(&[backup.src.clone(), nested])?;
+        catalog.set_files(&[])?;
+        let before = backup.run().await?;
+        record_mount_point(&backup, before.version, &mount)?;
+        mark_publication_recovered(&backup, before.version)?;
+        fs::remove_dir_all(&mount)?;
+        fs::remove_file(backup.src.join("a.txt"))?;
+
+        let after = backup.run().await?;
+        assert_eq!(after.scanned_files, 1);
+        assert_eq!(backup.restored_paths(after.version)?, [carried, kept]);
+        let [warning] = after.warnings.as_slice() else {
+            anyhow::bail!(
+                "expected one missing-mount warning, got {:?}",
+                after.warnings
+            );
+        };
+        assert!(warning.contains(&escaped_path(&mount)));
+        assert!(!catalog.before_first_recovered_version()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_mount_at_a_nested_source_is_carried_by_its_own_walk() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let way = backup.src.join("way");
+        let nested = way.join("nested");
+        let carried = nested.join("on-the-volume");
+        fs::create_dir_all(&nested)?;
+        fs::write(&carried, b"a file on a missing volume")?;
+        let catalog = backup.catalog()?;
+        catalog.set_directories(&[backup.src.clone(), nested.clone()])?;
+        let before = backup.run().await?;
+        record_mount_point(&backup, before.version, &nested)?;
+        fs::remove_dir_all(&way)?;
+
+        let after = backup.run().await?;
+        let unread: Vec<_> = catalog
+            .unread_roots(after.version)?
+            .into_iter()
+            .map(|root| root.path)
+            .collect();
+        assert_eq!(unread, [nested]);
+        assert!(backup.restored_paths(after.version)?.contains(&carried));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_namespace_identity_does_not_excuse_a_missing_mount_at_another_path() -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let backup = FileBackup::new()?;
+        let before = backup.run().await?;
+        mark_publication_recovered(&backup, before.version)?;
+        let namespace = crate::engine::testing::namespace_dir(&backup.dest)?;
+        let stat = fs::metadata(namespace)?;
+        rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
+            "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                before.version,
+                backup.src.as_os_str().as_encoded_bytes(),
+                i64::from_ne_bytes(stat.dev().to_ne_bytes()),
+                i64::from_ne_bytes(stat.ino().to_ne_bytes()),
+            ],
+        )?;
+
+        let Err(error) = backup.run().await else {
+            anyhow::bail!("the run accepted a missing mount after recovery");
+        };
+        assert!(format!("{error:#}").contains(&format!(
+            "recorded mount {} is not mounted or cannot be checked",
+            escaped_path(&backup.src)
+        )));
+        assert_eq!(backup.catalog()?.latest_version()?, Some(before.version));
+        Ok(())
+    }
+
     /// The way to a mount point that is gone keeps what was below it from
     /// where the way ends, until a directory above it lets it go; a source
     /// and a configured file on a volume mounted above them that is gone are
@@ -8548,6 +8758,318 @@ mod tests {
         expected.retain(|path| *path != backup.configured_file);
         assert_eq!(backup.restored_paths(second.version)?, expected);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_outermost_sources_inherit_ignore_files_above_them() -> Result<()> {
+        use crate::engine::edit::edit;
+
+        let backup = FileBackup::new()?;
+        let home = backup.src.join("h");
+        let parent = home.join("p");
+        let nested = parent.join("n");
+        fs::create_dir_all(parent.join("target"))?;
+        fs::write(home.join(".backupignore"), "*.log\nsecret\n")?;
+        fs::write(home.join(".gitignore"), "target\n")?;
+        for name in ["keep", "private.log", "secret", "target/build"] {
+            fs::write(parent.join(name), b"source file")?;
+        }
+        let catalog = backup.catalog()?;
+        catalog.set_directories(std::slice::from_ref(&parent))?;
+        catalog.set_files(&[])?;
+
+        let normal = backup.run().await?;
+        assert_eq!(
+            backup.restored_paths(normal.version)?,
+            [parent.join("keep"), parent.join("target/build")]
+        );
+        let mut git = backup.request(None)?;
+        git.ignore_rules.gitignore = true;
+        let git = run(git).await?;
+        assert_eq!(backup.restored_paths(git.version)?, [parent.join("keep")]);
+
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("keep"), b"nested file")?;
+        fs::write(nested.join("secret"), b"retained only as a nested source")?;
+        let mut request = source_edit_request(&backup);
+        request.add_directories.push(nested.clone());
+        edit(request)?;
+        let overlap = backup.run().await?;
+        assert_eq!(
+            backup.restored_paths(overlap.version)?,
+            [
+                parent.join("keep"),
+                nested.join("keep"),
+                nested.join("secret"),
+                parent.join("target/build"),
+            ]
+        );
+
+        let mut request = source_edit_request(&backup);
+        request.remove_directories.push(parent);
+        edit(request)?;
+        let outermost = backup.run().await?;
+        assert_eq!(
+            backup.restored_paths(outermost.version)?,
+            [nested.join("keep")]
+        );
+        assert_eq!(outermost.changes.deleted, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_replaced_nested_source_stops_the_run() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let nested = backup.src.join("nested");
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("file"), b"nested file")?;
+        let catalog = backup.catalog()?;
+        catalog.set_directories(&[backup.src.clone(), nested.clone()])?;
+        let before = backup.run().await?;
+
+        fs::remove_dir_all(&nested)?;
+        for expected in ["Directory does not exist", "Source is not a directory"] {
+            let Err(error) = backup.run().await else {
+                anyhow::bail!("the run accepted an invalid source directory");
+            };
+            let reason = format!("{error:#}");
+            assert!(reason.contains(&format!("{expected}: {}", escaped_path(&nested))));
+            assert_eq!(catalog.latest_version()?, Some(before.version));
+            if !nested.try_exists()? {
+                fs::write(&nested, b"a file in place of the directory")?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_sources_keep_their_files_when_the_parent_is_added_or_removed() -> Result<()>
+    {
+        use crate::engine::{edit::edit, show};
+
+        let backup = FileBackup::new()?;
+        let parent = &backup.src;
+        let nested = parent.join("nested");
+        let file = parent.join("a.txt");
+        let kept_link = nested.join("keep.log");
+        let ignored = nested.join("discard.log");
+        let tag = parent.join("CACHEDIR.TAG");
+        fs::create_dir(&nested)?;
+        fs::hard_link(&file, &kept_link)?;
+        fs::write(&ignored, b"ignored inside the nested source")?;
+        fs::write(nested.join(".backupignore"), "*.log\n!keep.log\n")?;
+        fs::write(parent.join(".backupignore"), "/a.txt\n/nested/\n")?;
+        fs::write(&tag, b"Signature: 8a477f597d28d172789f06886806bc55")?;
+        let catalog = backup.catalog()?;
+        catalog.set_directories(std::slice::from_ref(&nested))?;
+        catalog.set_files(std::slice::from_ref(&file))?;
+        let first = backup.run().await?;
+        let entries = catalog.restore_entries(first.version)?;
+        assert_eq!(entries.len(), 3);
+        let link = entries
+            .iter()
+            .find(|entry| entry.path == file)
+            .context("missing file")?;
+        assert!(link.link_group.is_some());
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.path == kept_link)
+                .context("missing link")?
+                .link_group,
+            link.link_group
+        );
+
+        let mut request = source_edit_request(&backup);
+        request.add_directories.push(parent.clone());
+        edit(request)?;
+        let (shown, _) = show::named(&backup.cfg, "t")?;
+        assert_eq!(shown.directories, [parent.clone(), nested.clone()]);
+        assert_eq!(shown.files, [file]);
+
+        let second = backup.run().await?;
+        let mut cached = backup.request(None)?;
+        cached.ignore_rules.exclude_caches = true;
+        let cached = run(cached).await?;
+        assert_eq!(cached.excluded_caches, 1);
+        assert_eq!(cached.scanned_files, entries.len() + 1);
+
+        let mut unfiltered = backup.request(None)?;
+        unfiltered.ignore_rules = IgnoreRules::none();
+        let unfiltered = run(unfiltered).await?;
+        assert!(
+            backup
+                .restored_paths(unfiltered.version)?
+                .contains(&ignored)
+        );
+        for result in [&second, &cached, &unfiltered] {
+            let current = catalog.restore_entries(result.version)?;
+            assert_eq!(result.scanned_files, current.len());
+            assert!(entries.iter().all(|entry| current.contains(entry)));
+        }
+        assert_eq!(second.changes.deleted, 0);
+        assert!(!backup.restored_paths(second.version)?.contains(&ignored));
+
+        let mut request = source_edit_request(&backup);
+        request.remove_directories.push(parent.clone());
+        edit(request)?;
+        let last = backup.run().await?;
+        assert_eq!(last.changes.new, 0);
+        assert_eq!(catalog.restore_entries(last.version)?, entries);
+        Ok(())
+    }
+
+    fn source_edit_request(backup: &FileBackup) -> crate::engine::edit::EditBackupRequest {
+        crate::engine::edit::EditBackupRequest {
+            name: "t".into(),
+            config_dir: backup.cfg.clone(),
+            add_directories: Vec::new(),
+            add_files: Vec::new(),
+            add_destinations: Vec::new(),
+            remove_directories: Vec::new(),
+            remove_files: Vec::new(),
+            remove_destinations: Vec::new(),
+            remove_destination_ids: Vec::new(),
+            retention: Vec::new(),
+            ask_phrase: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_destination_excludes_only_this_backups_namespace() -> Result<()> {
+        use crate::engine::edit::edit;
+
+        let backup = FileBackup::new()?;
+        let catalog = backup.catalog()?;
+        let archive = backup.src.join("nested/archive");
+        let namespace = archive.join(Namespace::of(&catalog.public_key()?).as_str());
+        let old_pack = namespace.join("packs/old-pack");
+        let ordinary = archive.join("ordinary");
+        let other = archive
+            .join(Namespace::of(&x25519_dalek::PublicKey::from([7; 32])).as_str())
+            .join("ordinary");
+        fs::create_dir_all(old_pack.parent().context("missing pack directory")?)?;
+        fs::create_dir_all(other.parent().context("missing other directory")?)?;
+        fs::write(&old_pack, b"previously scanned pack")?;
+        fs::write(&ordinary, b"a file beside the backup")?;
+        fs::write(&other, b"a file of another backup")?;
+        let before = backup.run().await?;
+        assert!(backup.restored_paths(before.version)?.contains(&old_pack));
+        // A mount recorded inside the old archival tree must not carry it.
+        rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
+            "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, 7, 0)",
+            rusqlite::params![before.version, namespace.as_os_str().as_encoded_bytes()],
+        )?;
+
+        let alias = backup.tmp.path().join("archive-link");
+        std::os::unix::fs::symlink(&archive, &alias)?;
+        let mut editing = source_edit_request(&backup);
+        editing
+            .add_destinations
+            .push(alias.to_str().context("destination is not text")?.into());
+        editing.add_directories.push(backup.src.join("nested"));
+        editing.add_files.push(old_pack.clone());
+        let updated = edit(editing)?;
+        let [warning] = updated.warnings.as_slice() else {
+            anyhow::bail!("expected a destination warning, got {:?}", updated.warnings);
+        };
+        assert_eq!(
+            warning,
+            &format!(
+                "Destination {} is inside a source directory. Its directory for this backup \
+                 is excluded from the scan. A copy on the same disk cannot survive the \
+                 loss of that disk.",
+                escaped_path(&alias)
+            )
+        );
+
+        let mut preview = backup.request(None)?;
+        preview.dry_run = true;
+        let preview = run(preview).await?;
+        assert_eq!(preview.excluded_destination_dirs, 1);
+        assert_eq!(preview.skipped_entries, 0);
+
+        let after = backup.run().await?;
+        assert_eq!(after.excluded_destination_dirs, 1);
+        assert_eq!(after.skipped_entries, 0);
+        assert_eq!(after.mount_warnings, Vec::<String>::new());
+        assert_eq!(after.changes.deleted, 1);
+        assert_eq!(
+            catalog.unread_roots(after.version)?,
+            Vec::<UnreadRoot>::new()
+        );
+        let paths = backup.restored_paths(after.version)?;
+        assert!(paths.contains(&ordinary) && paths.contains(&other));
+        assert!(paths.iter().all(|path| !path.starts_with(&namespace)));
+        assert!(
+            catalog
+                .other_entries(after.version)?
+                .iter()
+                .all(|entry| !entry.path.starts_with(&namespace))
+        );
+        assert!(backup.restored_paths(before.version)?.contains(&old_pack));
+        let repeated = backup.run().await?;
+        assert_eq!(repeated.stored_packs, 0);
+        assert_eq!(backup.restored_paths(repeated.version)?, paths);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_absent_disk_does_not_hide_ordinary_files_on_its_mount_point() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let archive = backup.src.join("archive");
+        backup.set_destinations(&[&backup.dest, &archive])?;
+        let before = backup.run().await?;
+        let namespace = crate::engine::testing::namespace_dir(&archive)?;
+        fs::rename(&namespace, backup.tmp.path().join("absent-namespace"))?;
+        let ordinary = archive.join("ordinary");
+        fs::write(&ordinary, b"on the underlying directory")?;
+
+        let mut request = backup.request(None)?;
+        request.allow_absent = true;
+        let after = run(request).await?;
+        assert!(matches!(
+            after.destinations.get(1).map(|dest| &dest.outcome),
+            Some(DestinationOutcome::Absent { .. })
+        ));
+        assert_eq!(after.excluded_destination_dirs, 0);
+        assert_eq!(after.skipped_entries, 0);
+        assert_eq!(after.mount_warnings, Vec::<String>::new());
+        assert!(!backup.restored_paths(before.version)?.contains(&ordinary));
+        assert!(backup.restored_paths(after.version)?.contains(&ordinary));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_scan_excludes_the_namespace_admitted_after_its_configured_path_changes()
+    -> Result<()> {
+        let backup = FileBackup::new()?;
+        let old = crate::engine::testing::namespace_dir(&backup.dest)?;
+        let other_base = backup.src.join("other-disk");
+        let other = other_base.join(old.file_name().context("namespace name")?);
+        fs::create_dir_all(&other)?;
+        fs::copy(old.join("destination"), other.join("destination"))?;
+        fs::write(other_base.join("ordinary"), b"ordinary file")?;
+        fs::write(other.join("in-the-namespace"), b"archival data")?;
+
+        // The scan has looked up the configured path by the time the new disk appears.
+        let base = backup.dest.clone();
+        let unmounted = backup.tmp.path().join("old-disk");
+        let switch_disk = move || {
+            fs::rename(&base, &unmounted)?;
+            std::os::unix::fs::symlink(&other_base, &base)?;
+            Ok(())
+        };
+        let after = BEFORE_TARGET_ADMISSION
+            .scope(Box::new(switch_disk), backup.run())
+            .await?;
+        assert_eq!(after.excluded_destination_dirs, 1);
+        assert_eq!(after.skipped_entries, 0);
+        assert!(matches!(after.destinations.as_slice(), [site] if site.sealed));
+        let paths = backup.restored_paths(after.version)?;
+        assert!(paths.contains(&backup.src.join("other-disk/ordinary")));
+        assert!(paths.iter().all(|path| !path.starts_with(&other)));
         Ok(())
     }
 

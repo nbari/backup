@@ -150,12 +150,9 @@ fn ignore_args() -> [Arg; 3] {
             .long_help(
                 "Exclude the contents of directories with a valid CACHEDIR.TAG, keeping each \
                  directory and its tag even if an ignore rule matches the tag. Also applies at \
-                 mounted directories and source roots. A tag at a source root excludes the \
-                 whole tree below it except the tag. A file inside a configured directory is \
-                 part of that directory's scan and is left out with the cache, even if named \
-                 with -f. A file configured with -f outside every configured directory is \
-                 still scanned. Tags above sources are ignored. Works with either --gitignore \
-                 or --no-ignore.",
+                 mounted directories and source roots. Separately named files and nested \
+                 source directories are still scanned. Tags above a source directory are \
+                 ignored. Works with either --gitignore or --no-ignore.",
             )
             .action(ArgAction::SetTrue),
     ]

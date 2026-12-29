@@ -485,6 +485,51 @@ pub(crate) fn directory_of(target: &str) -> Option<(u64, u64)> {
         .and_then(|(place, _)| place.identity)
 }
 
+/// Report a local destination inside a source, including a destination reached
+/// through a symlink or another mount of a source directory.
+pub(crate) fn source_destination_warnings<'a>(
+    sources: &[PathBuf],
+    destinations: impl IntoIterator<Item = (DestinationKind, &'a str)>,
+) -> Vec<String> {
+    use crate::engine::walk::directory_identity;
+
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let identities: std::collections::HashSet<_> = sources
+        .iter()
+        .filter_map(|source| rustix::fs::stat(source).ok())
+        .map(|stat| directory_identity(&stat))
+        .collect();
+    destinations
+        .into_iter()
+        .filter(|(kind, _)| *kind == DestinationKind::Filesystem)
+        .filter_map(|(_, target)| {
+            let path = Path::new(target);
+            if !path.is_absolute() || DestinationKind::may_name_s3(target.as_bytes()) {
+                return None;
+            }
+            let resolved = std::fs::canonicalize(path).ok();
+            let actual = resolved.as_deref().unwrap_or(path);
+            let inside = sources
+                .iter()
+                .any(|source| path.starts_with(source) || actual.starts_with(source))
+                || actual
+                    .ancestors()
+                    .filter_map(|ancestor| rustix::fs::stat(ancestor).ok())
+                    .any(|stat| identities.contains(&directory_identity(&stat)));
+            inside.then(|| {
+                format!(
+                    "Destination {} is inside a source directory. Its directory for this backup \
+                     is excluded from the scan. A copy on the same disk cannot survive the \
+                     loss of that disk.",
+                    escaped_path(path)
+                )
+            })
+        })
+        .collect()
+}
+
 /// Make the directories of the destinations in `destinations` that are paths,
 /// with what leads to them, and the backup's `namespace` in each: a destination
 /// is made when it is added, never by a run, which takes a missing one for a
@@ -704,7 +749,7 @@ pub(crate) fn create_with_probes(
 /// file, closed.
 fn initialize(
     staging: &Staging,
-    request: CreateBackupRequest,
+    mut request: CreateBackupRequest,
     final_path: PathBuf,
     probes: impl FnOnce(&[String]),
 ) -> Result<(
@@ -734,13 +779,20 @@ fn initialize(
             .collect(),
         ..Default::default()
     };
-    let (enrolled, written) = destination::enroll_written(
+    let (mut enrolled, written) = destination::enroll_written(
         made,
         &keys.catalog_key,
         &[],
         &retention,
         destination::OnFailure::Remove,
     )?;
+    enrolled.warnings.extend(source_destination_warnings(
+        &request.directories,
+        request
+            .destinations
+            .iter()
+            .map(|target| (DestinationKind::of_target(target), target.as_str())),
+    ));
     probes(&enrolled.warnings);
     let requests: Vec<(String, Option<Retention>)> = request
         .retention
@@ -748,11 +800,11 @@ fn initialize(
         .map(|(target, wanted)| (target.clone(), Some(*wanted)))
         .collect();
 
-    let backup_dirs = get_unique_dir_parents(request.directories);
+    request.directories.sort();
     let recorded = catalog
         .save_definition(
             &keys.public_key,
-            &backup_dirs,
+            &request.directories,
             &request.files,
             &request.destinations,
             &enrolled.idents,
@@ -1094,21 +1146,6 @@ fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
         journal("-shm"),
         wkey_path.to_path_buf(),
     ]
-}
-
-/// Collapse a set of directories to non-overlapping parents (drops any directory
-/// that is nested under another in the set).
-pub(crate) fn get_unique_dir_parents(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-    dirs.sort();
-
-    let mut result = Vec::new();
-    for dir in dirs {
-        if !result.iter().any(|parent| dir.starts_with(parent)) {
-            result.push(dir);
-        }
-    }
-
-    result
 }
 
 #[cfg(test)]
@@ -1620,67 +1657,43 @@ mod tests {
     }
 
     #[test]
-    fn test_get_unique_dir_parents() {
-        let dirs = vec![
-            PathBuf::from("/a/b/c"),
-            PathBuf::from("/a/b/d"),
-            PathBuf::from("/a/b/c/d"),
-            PathBuf::from("/a/b"),
-            PathBuf::from("/b"),
-            PathBuf::from("/b/c"),
-            PathBuf::from("/b/cc"),
-            PathBuf::from("/b/d"),
-        ];
-
-        let result = get_unique_dir_parents(dirs);
-
-        assert_eq!(result.len(), 2);
-        assert!(result.contains(&PathBuf::from("/a/b")));
-        assert!(result.contains(&PathBuf::from("/b")));
-    }
-
-    // test the create_config_directories_table function
-    #[test]
-    fn test_create_db_config_directoris_and_files_table() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
-
-        let db_path = temp_dir.path().join("test.db");
-
-        let dirs = vec![
-            PathBuf::from("/a/b/c"),
-            PathBuf::from("/a/b/d"),
-            PathBuf::from("/a/b/c/d"),
-            PathBuf::from("/a/b"),
-            PathBuf::from("/b"),
-            PathBuf::from("/b/c"),
-            PathBuf::from("/b/cc"),
-            PathBuf::from("/b/d"),
-        ];
-
-        let catalog = SqliteCatalog::initialize(&db_path)?;
-
-        let backup_dirs = get_unique_dir_parents(dirs);
-
-        catalog.save_directories(&backup_dirs)?;
-
-        let result = catalog.configured_directories()?;
-        assert_eq!(result.len(), 2);
-        assert!(result.contains(&PathBuf::from("/a/b")));
-        assert!(result.contains(&PathBuf::from("/b")));
-
-        let files = vec![
-            PathBuf::from("/a/b/c/file1.txt"),
-            PathBuf::from("/a/b/c/d/file2.txt"),
-            PathBuf::from("/a/file3.txt"),
-            PathBuf::from("/z/file4.txt"),
-        ];
-
-        catalog.save_files(&files)?;
-
-        let result = catalog.configured_files()?;
-        assert_eq!(result.len(), 2);
-        assert!(result.contains(&PathBuf::from("/a/file3.txt")));
-        assert!(result.contains(&PathBuf::from("/z/file4.txt")));
+    fn new_keeps_nested_sources_and_warns_about_a_destination_inside_them() -> Result<()> {
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let source = tmp.path().join("source");
+        let nested = source.join("nested");
+        let file = nested.join("file");
+        let dest = source.join("archive");
+        make_config_dir(&cfg)?;
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(&file, b"explicitly named")?;
+        let result = created(CreateBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![nested.clone(), source.clone(), nested.clone()],
+            files: vec![file.clone(), file.clone()],
+            destinations: vec![
+                dest.to_str()
+                    .ok_or_else(|| anyhow!("destination is not text"))?
+                    .into(),
+            ],
+            retention: Vec::new(),
+        })?;
+        let (shown, _) = crate::engine::show::named(&cfg, "t")?;
+        assert_eq!(shown.directories, [source, nested]);
+        assert_eq!(shown.files, [file]);
+        let [warning] = result.warnings.as_slice() else {
+            bail!("expected a destination warning, got {:?}", result.warnings);
+        };
+        assert_eq!(
+            warning,
+            &format!(
+                "Destination {} is inside a source directory. Its directory for this backup \
+                 is excluded from the scan. A copy on the same disk cannot survive the \
+                 loss of that disk.",
+                escaped_path(&dest)
+            )
+        );
 
         Ok(())
     }

@@ -114,11 +114,18 @@ signature of a regular file. It passes the bytes and open file to the scan
 if the tag is backed up. A valid tag takes precedence over a rule matching
 its name, and the walk emits the directory and tag without walking its
 other entries. A probe error gives one warning and the walk continues normally.
-Tags above sources are ignored. A file added with `-f/--file` outside every
-configured directory is scanned separately. A file inside a configured
-directory belongs to its walk, even if named with `-f`, and is left out with
-the cache. Excluded paths end in the new version as with a new ignore rule.
+Outermost sources inherit ignore rules from their ancestors. Each configured
+directory inside another source takes over its own subtree and starts its
+chain of rules at its root. When it becomes outermost after a source edit,
+it inherits the rules above it. A file added with
+`-f/--file` is scanned separately if the walks did not reach it, including
+when a directory's ignore rules or cache tag left it out. Excluded paths end
+in the new version as with a new ignore rule.
 Each excluded cache directory counts once in the report, with a bounded path
 sample in dry runs and JSON. A tagged source root also gives a warning. The
 option is per run and has no catalog setting.
+This backup's namespace at each attached disk destination is excluded by path
+and directory identity. A live run also excludes the identities of the open
+namespaces it admitted. These exclusions count in the scan summary separately
+from cache exclusions and skipped or unreadable entries.
 Progress is shown by default. `-q` suppresses progress and scan summaries.

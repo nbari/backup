@@ -1,8 +1,6 @@
 //! Edit an existing backup's configured directories and files.
 //!
-//! Applies additions and removals, then re-establishes the same invariant
-//! `create` does: directories are collapsed to non-overlapping parents, and any
-//! configured file that falls under a configured directory is dropped.
+//! Applies additions and removals to the requested sources.
 //!
 //! An edit that changes something works under the backup's lock: a run at work
 //! reads the sources when it starts and the destinations when it stores, and an
@@ -13,8 +11,8 @@ use crate::{
     db::sqlite::SqliteCatalog,
     engine::{
         create::{
-            ensure_absolute_destinations, ensure_absolute_sources, get_unique_dir_parents,
-            make_destination_directories, open_s3_destinations, stored_retention, stored_targets,
+            ensure_absolute_destinations, ensure_absolute_sources, make_destination_directories,
+            open_s3_destinations, source_destination_warnings, stored_retention, stored_targets,
         },
         destination,
         lock::CatalogLock,
@@ -125,7 +123,6 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
 
     let mut unmatched_removals = Vec::new();
 
-    // Directories: (existing ∪ added) \ removed, then collapse to unique parents.
     let existing = catalog.configured_directories()?;
     let remove = removal_targets(
         &existing,
@@ -133,9 +130,8 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         request.remove_directories,
         &mut unmatched_removals,
     );
-    let directories = get_unique_dir_parents(merge(existing, request.add_directories, &remove));
+    let directories = merge(existing, request.add_directories, &remove);
 
-    // Files: (existing ∪ added) \ removed, then drop any now covered by a dir.
     let existing = catalog.configured_files()?;
     let remove = removal_targets(
         &existing,
@@ -143,10 +139,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         request.remove_files,
         &mut unmatched_removals,
     );
-    let files = merge(existing, request.add_files, &remove)
-        .into_iter()
-        .filter(|file| !directories.iter().any(|dir| file.starts_with(dir)))
-        .collect::<Vec<_>>();
+    let files = merge(existing, request.add_files, &remove);
 
     request.remove_destinations = destination_removals(
         &catalog,
@@ -209,6 +202,13 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             &request.retention,
         )?;
         warnings = enrolled.warnings;
+        warnings.extend(source_destination_warnings(
+            &directories,
+            catalog
+                .destinations()?
+                .iter()
+                .map(|dest| (dest.kind, dest.target.as_str())),
+        ));
         recorder = Recorder::new(catalog.clone(), Arc::new(lock));
         cleanup_after_edit(&request.config_dir, &request.name, &recorder)?;
     }
@@ -996,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn adding_parent_collapses_existing_child() -> Result<()> {
+    fn adding_and_removing_parent_keeps_existing_child() -> Result<()> {
         let (temp_dir, name) = setup(&["/home/user/docs"], &[])?;
 
         let result = edit(request(
@@ -1007,19 +1007,36 @@ mod tests {
             &[],
             &[],
         ))?;
-        assert_eq!(result.directories, vec![PathBuf::from("/home/user")]);
+        assert_eq!(
+            result.directories,
+            [
+                PathBuf::from("/home/user"),
+                PathBuf::from("/home/user/docs")
+            ]
+        );
+        let result = edit(request(
+            temp_dir.path(),
+            &name,
+            &[],
+            &[],
+            &["/home/user"],
+            &[],
+        ))?;
+        assert_eq!(result.directories, [PathBuf::from("/home/user/docs")]);
 
         Ok(())
     }
 
     #[test]
-    fn file_under_a_dir_is_dropped() -> Result<()> {
+    fn adding_and_removing_directory_keeps_existing_file() -> Result<()> {
         let (temp_dir, name) = setup(&[], &["/data/notes.txt"])?;
 
-        // Adding /data should subsume the standalone file.
         let result = edit(request(temp_dir.path(), &name, &["/data"], &[], &[], &[]))?;
         assert_eq!(result.directories, vec![PathBuf::from("/data")]);
-        assert_eq!(result.files, Vec::<PathBuf>::new());
+        assert_eq!(result.files, [PathBuf::from("/data/notes.txt")]);
+        let result = edit(request(temp_dir.path(), &name, &[], &[], &["/data"], &[]))?;
+        assert_eq!(result.directories, [] as [PathBuf; 0]);
+        assert_eq!(result.files, [PathBuf::from("/data/notes.txt")]);
 
         Ok(())
     }

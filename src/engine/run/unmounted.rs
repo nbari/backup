@@ -1,11 +1,11 @@
 use super::{CatalogLock, Mounts, SqliteCatalog, let_go, unmounted_above};
 use crate::{
-    engine::walk::{MissingMount, UnreadReason, volume_gone},
+    engine::walk::{DiskNamespaces, MissingMount, UnreadReason, volume_gone},
     utils::format::escaped_path,
 };
 use anyhow::Result;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fmt,
     path::{Path, PathBuf},
 };
@@ -107,40 +107,70 @@ pub(crate) fn check_before_keys(lock: &CatalogLock, accept: &[PathBuf], carry: b
             let (accepted, _) = let_go(&catalog, accept)?;
             let dirs = catalog.configured_directories()?;
             let files = catalog.configured_files()?;
-            Check::new(&catalog, &accepted, &dirs, &files)?.refuse(BTreeSet::new())?;
+            let excluded = DiskNamespaces::configured(&catalog)?;
+            Check::new(&catalog, &accepted, (&dirs, &files), &excluded)?.refuse(BTreeSet::new())?;
         }
     }
     Ok(())
 }
 
+/// A mount inside the backup's own archival tree is outside the scan. Check
+/// where the path leads now, since it may have lost its recorded directory.
+pub(super) fn source_mounts(
+    catalog: &SqliteCatalog,
+    excluded: &DiskNamespaces,
+) -> Result<HashMap<PathBuf, (u64, u64)>> {
+    let mut mounts = catalog.mount_points()?;
+    mounts.retain(|path, _| excluded.containing(path).is_none());
+    Ok(mounts)
+}
+
 /// The recorded mounts and configured sources for this run's two checks.
 pub(super) struct Check<'a> {
     mounts: Mounts,
-    dirs: &'a [PathBuf],
-    files: &'a [PathBuf],
+    dirs: Vec<&'a PathBuf>,
+    files: Vec<&'a PathBuf>,
 }
 
 impl<'a> Check<'a> {
-    pub(super) fn new(
+    pub(super) fn at_start(
         catalog: &SqliteCatalog,
         accepted: &[PathBuf],
-        dirs: &'a [PathBuf],
-        files: &'a [PathBuf],
+        sources: (&'a [PathBuf], &'a [PathBuf]),
+        excluded: &DiskNamespaces,
+        (carry, dry_run): (bool, bool),
+    ) -> Result<Option<Self>> {
+        if carry || !catalog.before_first_recovered_version()? {
+            return Ok(None);
+        }
+        let check = Self::new(catalog, accepted, sources, excluded)?;
+        if !dry_run {
+            check.refuse(BTreeSet::new())?;
+        }
+        Ok(Some(check))
+    }
+
+    fn new(
+        catalog: &SqliteCatalog,
+        accepted: &[PathBuf],
+        (dirs, files): (&'a [PathBuf], &'a [PathBuf]),
+        excluded: &DiskNamespaces,
     ) -> Result<Self> {
+        let included = |path: &&PathBuf| path.is_absolute() && excluded.containing(path).is_none();
         Ok(Self {
             mounts: Mounts {
-                before: catalog.mount_points()?,
+                before: source_mounts(catalog, excluded)?,
                 accepted: accepted.iter().cloned().collect(),
                 ..Mounts::default()
             },
-            dirs,
-            files,
+            dirs: dirs.iter().filter(included).collect(),
+            files: files.iter().filter(included).collect(),
         })
     }
 
     pub(super) fn refuse(&self, mut whole: BTreeSet<(PathBuf, PathBuf)>) -> Result<()> {
-        for (sources, directory) in [(self.dirs, true), (self.files, false)] {
-            for source in sources.iter().filter(|p| p.is_absolute()) {
+        for (sources, directory) in [(&self.dirs, true), (&self.files, false)] {
+            for &source in sources {
                 let gone = gone_above(&self.mounts, source, directory);
                 if directory && !gone.is_empty() {
                     whole.extend(

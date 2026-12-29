@@ -43,8 +43,9 @@ Implemented:
 - more than one recipient (at most 16): co-owners with phrases of their own,
   each of whom can recover and restore the backup alone (see
   [Recipients](recipients.md))
-- track configured files and directories
-- scan the filesystem
+- track every named file and directory, including overlapping sources
+- scan the filesystem, excluding this backup's own namespaces at its attached
+  disk destinations
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
 - a random key for each pack, wrapped (sealed) to the backup public key
 - detect new, changed, unchanged, and deleted files; a file whose size, times

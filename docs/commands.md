@@ -102,6 +102,8 @@ destination exits with status 1 before recording a version unless
 `--metadata-only` is used. Unreadable paths produce a warning even with `-q`.
 A live run's warning names the skipped-files log. A dry run lists up to 100
 unreadable paths and counts any others.
+The scan excludes this backup's namespace at each attached disk destination
+and reports the number of excluded directories in its summary.
 
 A run says what a destination holds by its records, while
 [`verify`](#backup-verify) checks the copies there. Use `verify --deep` before
@@ -117,9 +119,9 @@ backup run mybackup --dry-run
 | `--json` | off | Prints one [JSON report](backing-up.md#run-json-report) on stdout. Conflicts with `--dry-run`. |
 | `--dry-run` | off | Previews the scan without requiring a destination or changing the skipped-files log. Records no version. |
 | `--metadata-only` | off | Records a version in the local catalog without storing file contents. Requires a backup with no attached destination. |
-| `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Ignore files count for directories only: they never leave out a file added with `-f` outside them. |
+| `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Outermost sources inherit rules from above. Nested sources use the rules from their own root down. Files named with `-f` are included regardless of ignore rules. |
 | `--no-ignore` | off | Applies no ignore files. Not with `--gitignore`. |
-| `--exclude-caches` | off | Keeps each directory marked by a valid `CACHEDIR.TAG` and its tag, and excludes its other contents. Works with `--gitignore` or `--no-ignore`. |
+| `--exclude-caches` | off | Keeps each directory marked by a valid `CACHEDIR.TAG` and its tag, and excludes its other contents unless named separately as sources. Works with `--gitignore` or `--no-ignore`. |
 | `--rehash` | off | Reads every file, also those that look unchanged. For sources whose times cannot be trusted, such as FAT, some network volumes, or after the clock was set back. |
 | `--ignore-inode` | off | Takes a file as unchanged without comparing its inode number, for a filesystem that makes them up. A weaker check. |
 | `--ignore-ctime` | off | Takes a file as unchanged without comparing its change time, for example after a `chown -R`. A weaker check. |
