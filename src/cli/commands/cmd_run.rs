@@ -52,6 +52,13 @@ pub fn command() -> Command {
              holds and seals the version and no other one failed.",
         )
         .arg(
+            Arg::new("json")
+                .long("json")
+                .help("Print one JSON report to stdout")
+                .conflicts_with("dry-run")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("name")
                 .help("Name of the backup. Use \"show\" to see current configurations")
                 .value_parser(validators::is_alphanumeric())

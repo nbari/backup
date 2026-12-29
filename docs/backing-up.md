@@ -616,3 +616,71 @@ Disable all ignore files (back up everything):
 ```bash
 backup run mybackup --no-ignore
 ```
+
+## Run JSON report
+
+`backup run NAME --json` writes one object to stdout, including with `-q`.
+Progress, warnings, prompts and errors go to stderr. An error before work begins
+leaves stdout empty, for example if the catalog cannot be opened, the backup is
+locked, the recovery phrase is wrong, or scratch cannot be prepared. Once
+destination admission starts, a failure produces a report with the results
+available at that point. `--json` conflicts with `--dry-run`.
+
+Within one schema number, fields are only added.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | integer | Report schema, currently 1. |
+| `name` | string | Backup name. |
+| `ok` | boolean | True on exit 0, as in text mode. Unreadable and skipped files leave it true. Disks absent with `--allow-absent` also leave it true when at least one destination seals the version and the run otherwise succeeds. For these conditions, monitor `files.unreadable`, `files.skipped` and `destinations[].state` equal to `absent`. |
+| `reasons` | array of strings | Short explanations when `ok` is false. Empty on success. |
+| `finished` | boolean | Whether the workflow finished reporting its results. It can be true with `ok: false` when a destination failed. |
+| `version` | integer or null | Version whose file set was committed. Null if none was committed. |
+| `changed` | boolean or null | Whether the committed file set or its recorded metadata changed. Null if no version was committed. |
+| `started_at`, `finished_at` | string | Command start and finish, in UTC as in `status --json`, for example `2026-12-29T12:34:56Z`. |
+| `completed_at` | string or null | UTC time the file set was committed. Null if no version was committed. |
+| `files` | object or null | Scan and recording counters, described below. Null if the scan did not finish. |
+| `bytes` | object or null | Integer `seen` and `read`, using the observed sizes of the corresponding regular files. These counts exclude rereads to supply a destination. Null if the scan did not finish. |
+| `unreadable_paths` | object or null | Path sample described below. Null if the scan did not finish. |
+| `packs_stored` | integer or null | Distinct packs stored at one or more destinations in the run. Null if pack supply did not finish. |
+| `destinations` | array of objects | Destinations in configuration order. |
+
+In `files`, the integers `seen` and `read` count the regular files successfully
+scanned and those read for content, respectively. Integer `torn` counts files
+that changed during the read. The integers `new`, `changed` and `deleted`
+count regular files added, revised (contents or metadata), or confirmed absent
+or replaced by another entry type in the committed version. Integer `carried`
+counts regular files kept from the preceding version under an unreadable
+path. These four committed counts are null if no version was committed.
+Integer `skipped` counts entries reported as skipped, and integer
+`unreadable` counts the paths whose state could not be established, including
+paths left out when supplying packs. A skipped directory counts as one
+unreadable path even if it covers many carried files.
+
+| Destination field | Type | Meaning |
+|---|---|---|
+| `id` | integer | Destination ID, as in `status --json`. |
+| `label` | string | Destination label, as in `status --json`. |
+| `kind` | string | `filesystem`, `s3` or `detached`, as in `status --json`. |
+| `state` | string or null | `stored` when supplied and sealed, `behind` when unsealed without a destination error, `absent` for a disk away with `--allow-absent`, `detached` for a destination with no path, or `failed` when there was a destination error. Null for an admitted destination when holding and sealing could not be assessed and there was no destination failure. |
+| `packs_stored` | integer or null | Pack copies stored and counted there in this run. Null where admission or pack supply did not finish. |
+| `holds_latest` | boolean or null | The run's committed version is recorded as held in full there. Null when holding and sealing could not be assessed. |
+| `sealed_latest` | boolean or null | The run's committed version is recorded as recoverable from that destination alone, as in `status --json`. Null when holding and sealing could not be assessed. |
+| `floor_generation` | integer or null | Newest head generation on record there, as in `status --json`. Null when there is no floor. This local record can still be reported for an absent disk. |
+| `latest_sealed_version` | integer or null | Newest version recorded as sealed there, as in `status --json`. Null when there is no known seal. |
+| `reason` | string or null | Brief explanation for `failed`, `absent`, `behind` or `detached`. Null otherwise. Detailed errors appear on stderr. |
+
+A path sample contains an integer `count`, an array `paths` with up to
+100 examples ordered by path, and a boolean `truncated` which is true when
+there are more paths than examples. An example has a string `path` with the
+same escaping as text output, and a string `bytes` with the original bytes
+in lowercase hexadecimal when the path is invalid UTF-8 or escaping changed
+its spelling. Otherwise `bytes` is omitted.
+
+Given a saved report, this stricter check succeeds only when the run passed
+and it recorded no unreadable paths, skipped entries or absent disks.
+
+```sh
+jq -e '.ok and (.files.unreadable == 0) and (.files.skipped == 0)
+  and all(.destinations[]; .state != "absent")' run.json
+```

@@ -2451,6 +2451,7 @@ async fn deep_repair_of_intact_packs_needs_no_scratch_writes() -> Result<()> {
             scratch: &scratch,
         },
         Checks {
+            details: false,
             depth: Depth::Bytes,
             progress: None,
         },
@@ -2501,6 +2502,7 @@ async fn an_evidence_sink_failure_aborts_repair_and_keeps_the_copy() -> Result<(
             scratch: &scratch,
         },
         Checks {
+            details: false,
             depth: Depth::Size,
             progress: None,
         },

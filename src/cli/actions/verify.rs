@@ -26,6 +26,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     let progress = Display::start(&action, globals.quiet);
     if let Action::Verify {
         name,
+        json,
         repair,
         temp_dir,
         depth,
@@ -60,7 +61,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // key may prompt for the mnemonic. A check needs no secret.
         let keys = if let Some(lock) = &lock {
             Some(
-                resolve_keys(&globals.home, &name, lock)
+                resolve_keys(&globals.home, &name, lock, json)
                     .map_err(|err| crate::db::space::configuration(err, &globals.home))?,
             )
         } else {
@@ -70,6 +71,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         // Comparing the bytes of a copy with the catalog needs no secret either:
         // the hash on record is of the stored bytes.
         let deep = depth != Depth::Size;
+        let mut partial = VerifyReport::of(0);
         let result = verify_reporting(
             &globals.home,
             &name,
@@ -80,27 +82,298 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             Reporting {
                 outage_warning: super::outage_warning(globals.quiet),
                 progress: progress.as_ref().map(|display| display.counts().as_ref()),
+                report: json.then_some(&mut partial),
             },
         )
         .await;
         drop(progress);
-        let report = result?;
+        let (report, worked) = match result {
+            Ok(report) => (report, Ok(())),
+            Err(error) if json && partial.started => (partial, Err(error)),
+            Err(error) => return Err(error),
+        };
 
         if !globals.quiet {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
                 eprintln!("Warning: {warning}");
             }
-            print_report(&name, repair, depth, &report);
+            if !json {
+                print_report(&name, repair, depth, &report);
+            }
         }
-        // What could not be checked or repaired makes the command fail, after
-        // the report of what was; and so does a backup that is not whole, which
-        // is what a check is run to find out, also when nothing is printed.
-        if let Some(failure) = failure(&name, repair, deep, &report) {
-            return Err(anyhow!(failure));
+        // A check that found damage fails after reporting what it checked.
+        let complete = worked.is_ok();
+        let outcome = worked.and_then(|()| {
+            failure(&name, repair, deep, &report).map_or(Ok(()), |why| Err(anyhow!(why)))
+        });
+        if json {
+            let document = json_report(&name, depth, repair, &report, complete, outcome.is_ok());
+            super::write_json(&document, &outcome)?;
         }
+        return outcome;
     }
 
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[allow(clippy::struct_excessive_bools, reason = "independent report fields")]
+struct JsonVerify<'a> {
+    schema: u8,
+    name: &'a str,
+    ok: bool,
+    finished: bool,
+    reasons: Vec<&'static str>,
+    depth: &'static str,
+    part: Option<serde_json::Value>,
+    partial: bool,
+    repair: bool,
+    troubles: usize,
+    unrecoverable_contents: Option<usize>,
+    unreadable_sources: Option<super::JsonPaths>,
+    destinations: Vec<JsonDestination<'a>>,
+}
+
+fn json_report<'a>(
+    name: &'a str,
+    depth: Depth,
+    repair: bool,
+    report: &'a VerifyReport,
+    finished: bool,
+    ok: bool,
+) -> JsonVerify<'a> {
+    use serde_json::json;
+    let part = match depth {
+        Depth::Part(part) => Some(json!({"part": part.number, "of": part.total})),
+        _ => None,
+    };
+    let destinations: Vec<_> = report
+        .sites
+        .iter()
+        .map(|site| json_destination(site, &report.heads, repair))
+        .collect();
+    let reasons = if ok {
+        Vec::new()
+    } else {
+        json_reasons(report, &destinations, repair, finished)
+    };
+    JsonVerify {
+        schema: 1,
+        name,
+        ok,
+        finished,
+        reasons,
+        depth: if depth == Depth::Size { "size" } else { "deep" },
+        part,
+        partial: matches!(depth, Depth::Part(part) if !part.is_whole()),
+        repair,
+        troubles: report.troubles.len(),
+        unrecoverable_contents: report
+            .unreadable_sources
+            .as_ref()
+            .map(|_| report.unrecoverable.len()),
+        unreadable_sources: report.unreadable_sources.as_ref().map(super::json_paths),
+        destinations,
+    }
+}
+
+const DESTINATION_OWED_CHUNKS: &str = "Destination is owed chunks";
+
+fn json_reasons(
+    report: &VerifyReport,
+    destinations: &[JsonDestination<'_>],
+    repair: bool,
+    finished: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if !finished {
+        reasons.push(report.stop_reason);
+    }
+    reasons.extend(&report.check_reasons);
+    for site in destinations {
+        if site.kind != "detached"
+            && let Some(reason) = site.reason
+            && reason != DESTINATION_OWED_CHUNKS
+            && !reasons.contains(&reason)
+        {
+            reasons.push(reason);
+        }
+    }
+    for (applies, reason) in [
+        (
+            !report.troubles.is_empty(),
+            "Some checks or writes could not be completed",
+        ),
+        (
+            !repair && report.pack_copies.missing > 0,
+            "Recorded pack copies are missing or damaged",
+        ),
+        (report.missing > 0, "Destinations are owed chunks"),
+        (
+            !report.lost_catalogs.is_empty(),
+            "A destination has lost its publication or lacks a seal for the latest version",
+        ),
+        (
+            !report.unpublished_since_recovery.is_empty(),
+            "Publication credit is missing since recovery",
+        ),
+        (
+            !report.unsettled_catalogs.is_empty(),
+            "A destination marker or catalog head is unknown",
+        ),
+        (
+            !report.retention_pending.is_empty(),
+            "Retention publication is pending",
+        ),
+    ] {
+        if applies && !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    reasons
+}
+
+#[derive(serde::Serialize)]
+struct JsonDestination<'a> {
+    id: i64,
+    label: &'a str,
+    kind: &'static str,
+    refused: bool,
+    reason: Option<&'static str>,
+    packs: Option<JsonPacks>,
+    owed_chunks: Option<usize>,
+    catalog: Option<JsonCatalog>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonPacks {
+    checked: usize,
+    size_only: JsonCopyTotals,
+    read: JsonCopyTotals,
+    issues: serde_json::Value,
+    repaired: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonCopyTotals {
+    copies: usize,
+    bytes: u128,
+}
+
+#[derive(serde::Serialize)]
+struct JsonCatalog {
+    head: Option<&'static str>,
+    generation: Option<u64>,
+    checked: Option<usize>,
+    issues: Option<serde_json::Value>,
+    republished: Option<bool>,
+    gap: Option<&'static str>,
+}
+
+fn json_destination<'a>(
+    site: &'a crate::engine::verify::DestinationCheck,
+    heads: &[crate::engine::verify::HeadReport],
+    repair: bool,
+) -> JsonDestination<'a> {
+    let state = heads
+        .iter()
+        .find(|head| head.id == site.id)
+        .map(|head| &head.state);
+    let head = match state {
+        Some(HeadState::Current { ahead, .. }) => Some(if *ahead { "ahead" } else { "current" }),
+        Some(HeadState::Empty) => Some("empty"),
+        Some(HeadState::NotThisDestination(_)) => Some("not_this_destination"),
+        Some(HeadState::Refused { .. }) => Some("unknown_head"),
+        Some(HeadState::NoKeyCache(_) | HeadState::UnreadableKeyCache { .. }) => {
+            Some("no_usable_key_cache")
+        }
+        Some(HeadState::NotAdmitted) => Some("not_admitted"),
+        Some(HeadState::Unknown(_)) => Some("not_checked"),
+        None => None,
+    };
+    let generation = match state {
+        Some(HeadState::Current { generation, .. }) => Some(*generation),
+        _ => None,
+    };
+    let detail = &site.catalog;
+    let counts = |total: crate::engine::verify::CopyTotals| JsonCopyTotals {
+        copies: total.copies,
+        bytes: total.bytes,
+    };
+    let examined_catalog = head.is_some()
+        || detail.marker_checked
+        || detail.checked.is_some()
+        || detail.republished.is_some()
+        || detail.gap.is_some();
+    let catalog = (!site.unavailable && examined_catalog).then(|| JsonCatalog {
+        head,
+        generation,
+        checked: detail.checked,
+        issues: (detail.marker_checked || detail.checked.is_some())
+            .then(|| json_issues(&detail.issues)),
+        republished: detail.republished,
+        gap: detail.gap,
+    });
+    let head_reason = match state {
+        Some(HeadState::NotThisDestination(_)) => {
+            Some("Destination marker does not match the catalog")
+        }
+        Some(HeadState::Refused { reason, .. }) => Some(*reason),
+        Some(HeadState::Unknown(_)) => Some("Destination catalog head could not be checked"),
+        Some(HeadState::NoKeyCache(_) | HeadState::UnreadableKeyCache { .. }) => {
+            Some("Key cache is missing or unusable")
+        }
+        _ => None,
+    };
+    let gap_reason = match detail.gap {
+        Some("lost") => Some("Credited catalog publication is missing or damaged"),
+        Some("unsealed") => Some("Latest version is not sealed at the destination"),
+        Some("unpublished_since_recovery") => Some("Publication credit is missing since recovery"),
+        Some("retention_pending") => Some("Retention publication is pending"),
+        _ => None,
+    };
+    let reason = site
+        .reason
+        .or(head_reason)
+        .or(detail.reason)
+        .or(gap_reason)
+        .or_else(|| {
+            if !detail.issues.unreadable.is_empty() {
+                Some("Catalog objects could not be read")
+            } else if !repair && site.packs.is_some_and(|packs| packs.missing > 0) {
+                Some("Recorded pack copies are missing or damaged")
+            } else if site.owed_chunks.is_some_and(|owed| owed > 0) {
+                Some(DESTINATION_OWED_CHUNKS)
+            } else if site.kind == crate::storage::DestinationKind::Detached {
+                Some("Destination is detached")
+            } else {
+                None
+            }
+        });
+    JsonDestination {
+        id: site.id,
+        label: &site.label,
+        kind: site.kind.tag(),
+        refused: site.refused,
+        reason,
+        packs: site.packs.map(|packs| JsonPacks {
+            checked: packs.checked,
+            size_only: counts(packs.size_only),
+            read: counts(packs.read),
+            issues: json_issues(&site.pack_issues),
+            repaired: site.repaired,
+        }),
+        owed_chunks: site.owed_chunks,
+        catalog,
+    }
+}
+
+fn json_issues(issues: &crate::engine::verify::ObjectIssues) -> serde_json::Value {
+    serde_json::json!({
+        "missing": super::json_paths(&issues.missing),
+        "damaged": super::json_paths(&issues.damaged),
+        "unreadable": super::json_paths(&issues.unreadable),
+    })
 }
 
 /// Why the command has failed, if it has: what could not be checked or
@@ -816,8 +1089,10 @@ mod tests {
         let unsettled = VerifyReport {
             unsettled_catalogs: vec!["/mnt/d: not what this catalog knows".into()],
             heads: vec![crate::engine::verify::HeadReport {
+                id: 0,
                 name: "/mnt/d".to_string(),
                 state: HeadState::Refused {
+                    reason: "Destination holds a newer catalog",
                     summary: "ROLLED BACK".to_string(),
                     advice: "find out why".to_string(),
                 },
@@ -907,6 +1182,11 @@ mod tests {
             scratch_warnings: Vec::new(),
             probe_warnings: Vec::new(),
             heads: Vec::new(),
+            started: false,
+            sites: Vec::new(),
+            unreadable_sources: None,
+            stop_reason: "Verification could not finish",
+            check_reasons: Vec::new(),
         }
     }
 
@@ -948,6 +1228,7 @@ mod tests {
             "EMPTY: it holds no catalog head, and none is on record there"
         );
         let head = |state| HeadReport {
+            id: 0,
             name: "/mnt/a".to_string(),
             state,
         };
@@ -962,6 +1243,7 @@ mod tests {
         assert_eq!(failure("t", false, false, &current), None);
         let refused = VerifyReport {
             heads: vec![head(HeadState::Refused {
+                reason: "Destination holds a newer catalog",
                 summary: "ROLLED BACK".to_string(),
                 advice: "/mnt/a holds head 38: find out why".to_string(),
             })],
@@ -1019,6 +1301,7 @@ mod tests {
         );
         let lost = VerifyReport {
             heads: vec![HeadReport {
+                id: 0,
                 name: "/mnt/a".to_string(),
                 state: swapped,
             }],
@@ -1046,6 +1329,7 @@ mod tests {
     fn a_missing_key_cache_is_told_once() -> Result<()> {
         use crate::engine::verify::HeadReport;
         let head = |name: &str, why: Option<&str>| HeadReport {
+            id: 0,
             name: name.to_string(),
             state: HeadState::NoKeyCache(why.map(str::to_string)),
         };
@@ -1185,6 +1469,7 @@ mod tests {
         })?;
         let globals = GlobalArgs::new(&cfg, true);
         let run = Action::Run {
+            json: false,
             name: "t".to_string(),
             gitignore: false,
             no_ignore: false,
@@ -1242,6 +1527,7 @@ mod tests {
                 destinations: vec![dest.to_string_lossy().into_owned()],
             })?;
             let run = Action::Run {
+                json: false,
                 name: name.to_string(),
                 gitignore: false,
                 no_ignore: false,
@@ -1270,6 +1556,7 @@ mod tests {
             assert!(namespace.join("catalog-pieces").is_dir());
         }
         let check = |name: &str, repair| Action::Verify {
+            json: false,
             name: name.to_string(),
             repair,
             temp_dir: None,
@@ -1289,6 +1576,7 @@ mod tests {
 
     fn verify_action(repair: bool) -> Action {
         Action::Verify {
+            json: false,
             name: "t".to_string(),
             repair,
             temp_dir: None,
@@ -1506,6 +1794,7 @@ mod tests {
         }
         let globals = GlobalArgs::new(&cfg, true);
         let probe = |name: &str| Action::Verify {
+            json: false,
             name: name.to_string(),
             repair: false,
             temp_dir: None,
@@ -1574,6 +1863,7 @@ mod tests {
         let globals = GlobalArgs::new(&cfg, true);
         handle(
             Action::Verify {
+                json: false,
                 name: "h".to_string(),
                 repair: false,
                 temp_dir: None,
@@ -1670,6 +1960,7 @@ mod tests {
         let globals = GlobalArgs::new(&cfg, true);
         let failed = handle(
             Action::Verify {
+                json: false,
                 name: "w".to_string(),
                 repair: false,
                 temp_dir: None,

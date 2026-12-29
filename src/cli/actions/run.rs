@@ -7,8 +7,8 @@ use crate::{
     engine::{
         recipients::ENTER_COMPLETE_PHRASE,
         run::{
-            CarryUnmounted, DestinationOutcome, DestinationReport, IgnoreRules, RunBackupRequest,
-            RunBackupResult, check_before_keys, run_with_probes,
+            CarryUnmounted, DestinationOutcome, DestinationReport, DestinationWork, IgnoreRules,
+            RunBackupRequest, RunBackupResult, check_before_keys, run_reported,
         },
         wkey::{self, Keys},
     },
@@ -51,12 +51,13 @@ pub(crate) fn resolve_keys(
     config_dir: &Path,
     name: &str,
     lock: &crate::engine::lock::CatalogLock,
+    json: bool,
 ) -> Result<Keys> {
     wkey::unlock_catalog(
         config_dir,
         name,
         &lock.read_catalog()?,
-        ask_phrase(config_dir, name),
+        phrase_prompt(config_dir, name, json),
     )
 }
 
@@ -65,13 +66,30 @@ pub(crate) fn ask_phrase(
     config_dir: &Path,
     name: &str,
 ) -> impl FnOnce() -> Result<Zeroizing<String>> + 'static {
+    phrase_prompt(config_dir, name, false)
+}
+
+fn phrase_prompt(
+    config_dir: &Path,
+    name: &str,
+    stderr: bool,
+) -> impl FnOnce() -> Result<Zeroizing<String>> + 'static {
     let (cache, name) = (wkey::wkey_path(config_dir, name), name.to_string());
     move || {
-        rpassword::prompt_password(format!(
-            "Enter the recovery mnemonic for \"{name}\" to unlock: "
-        ))
-        .map(Zeroizing::new)
-        .map_err(|err| key_prompt_error(&cache, &err))
+        let prompt = format!("Enter the recovery mnemonic for \"{name}\" to unlock: ");
+        let phrase = if stderr {
+            rpassword::prompt_password_with_config(
+                prompt,
+                rpassword::ConfigBuilder::new()
+                    .output_writer(&mut std::io::stderr())
+                    .build(),
+            )
+        } else {
+            rpassword::prompt_password(prompt)
+        };
+        phrase
+            .map(Zeroizing::new)
+            .map_err(|err| key_prompt_error(&cache, &err))
     }
 }
 
@@ -99,6 +117,7 @@ fn destination_lines(version: i64, destinations: &[DestinationReport], now: i64)
                 sealed,
                 generation,
                 outcome,
+                ..
             } = destination;
             let target = escaped_text(target);
             let state = match outcome {
@@ -242,7 +261,7 @@ fn destination_failures(
 async fn prepare_run(
     globals: &GlobalArgs,
     name: &str,
-    dry_run: bool,
+    (dry_run, json): (bool, bool),
     wait: bool,
     accept_unmounted: &[std::path::PathBuf],
     carry_unmounted: bool,
@@ -258,7 +277,7 @@ async fn prepare_run(
     } else {
         migrate_backup(globals, name, wait, &lock).await?;
         check_before_keys(&lock, accept_unmounted, carry_unmounted)?;
-        resolve_keys(&globals.home, name, &lock)?
+        resolve_keys(&globals.home, name, &lock, json)?
     };
     if !globals.quiet
         && let Some(exposed) = crate::engine::create::exposed_catalog(&globals.home, name)
@@ -272,13 +291,17 @@ async fn run_reporting(
     request: RunBackupRequest,
     quiet: bool,
     progress: Option<Display>,
-) -> Result<RunBackupResult> {
+    json: bool,
+    report: &mut Option<RunBackupResult>,
+) -> Result<()> {
     let mut probes = Vec::new();
-    let result = run_with_probes(
+    let result = run_reported(
         request,
         &mut probes,
         super::outage_warning(quiet),
         progress.as_ref().map(Display::counts),
+        json,
+        report,
     )
     .await;
     drop(progress);
@@ -342,10 +365,12 @@ fn print_result(name: &str, result: &RunBackupResult, dry_run: bool) {
 #[instrument(skip(action, globals))]
 pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
     let timer = globals.timer.start();
+    let started = jiff::Timestamp::now().as_second();
     let progress = Display::start(&action, globals.quiet);
 
     if let Action::Run {
         name,
+        json,
         gitignore,
         no_ignore,
         dry_run,
@@ -373,7 +398,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         let (lock, keys) = prepare_run(
             &globals,
             &name,
-            dry_run,
+            (dry_run, json),
             wait,
             &accept_unmounted,
             carry_unmounted,
@@ -400,28 +425,41 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             catalog_key: keys.catalog_key,
             lock,
         };
-        let result = run_reporting(request, globals.quiet, progress).await?;
+        let mut report = None;
+        let work = run_reporting(request, globals.quiet, progress, json, &mut report).await;
+        let Some(result) = report else {
+            return work;
+        };
 
-        if !globals.quiet {
-            print_scan(&result);
-            for warning in result.scratch_warnings.iter().chain(&result.warnings) {
-                eprintln!("Warning: {warning}");
-            }
-            if result.warnings.more() != 0 {
-                eprintln!("{} more warnings", result.warnings.more());
-            }
+        if !globals.quiet && (json || work.is_ok()) {
+            report_scan(&result, json);
         }
 
-        let failures = destination_failures(
-            &backup_name,
-            result.version,
-            &result.destinations,
-            allow_absent && !dry_run,
-        );
+        let work_completed = work.is_ok();
+        let failures = work.and_then(|()| {
+            destination_failures(
+                &backup_name,
+                result.version,
+                &result.destinations,
+                allow_absent && !dry_run,
+            )
+            .map_or(Ok(()), |why| Err(anyhow!(why)))
+        });
 
-        if !globals.quiet {
+        if json {
+            let document = json_report(
+                &backup_name,
+                &result,
+                started,
+                jiff::Timestamp::now().as_second(),
+                work_completed,
+                failures.is_ok(),
+                allow_absent,
+            )?;
+            super::write_json(&document, &failures)?;
+        } else if !globals.quiet && work_completed {
             print_result(&backup_name, &result, dry_run);
-            if failures.is_none() {
+            if failures.is_ok() {
                 println!(
                     "Backup{} completed successfully in: {}.",
                     if dry_run { " (dry-run)" } else { "" },
@@ -430,17 +468,171 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             }
         }
 
-        if let Some(failures) = failures {
-            return Err(anyhow!(failures));
-        }
+        return failures;
     }
 
     Ok(())
 }
 
+fn report_scan(result: &RunBackupResult, json: bool) {
+    if !json {
+        print_scan(result);
+    }
+    for warning in result.scratch_warnings.iter().chain(&result.warnings) {
+        eprintln!("Warning: {warning}");
+    }
+    if result.warnings.more() != 0 {
+        eprintln!("{} more warnings", result.warnings.more());
+    }
+}
+
+#[derive(serde::Serialize)]
+struct JsonRun<'a> {
+    schema: u8,
+    name: &'a str,
+    ok: bool,
+    finished: bool,
+    reasons: Vec<&'static str>,
+    version: Option<i64>,
+    changed: Option<bool>,
+    started_at: String,
+    finished_at: String,
+    completed_at: Option<String>,
+    files: Option<serde_json::Value>,
+    bytes: Option<JsonBytes>,
+    unreadable_paths: Option<super::JsonPaths>,
+    packs_stored: Option<usize>,
+    destinations: Vec<serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonBytes {
+    seen: u128,
+    read: u128,
+}
+
+fn json_report<'a>(
+    name: &'a str,
+    report: &RunBackupResult,
+    started: i64,
+    ended: i64,
+    finished: bool,
+    ok: bool,
+    needs_seal: bool,
+) -> Result<JsonRun<'a>> {
+    use serde_json::json;
+    let time = |seconds| Ok::<_, jiff::Error>(jiff::Timestamp::from_second(seconds)?.to_string());
+    let recorded = report.completed_at.is_some();
+    let destinations = report
+        .destinations
+        .iter()
+        .map(|dest| {
+            let (state, reason) = match dest.outcome {
+                DestinationOutcome::Supplied if dest.work != DestinationWork::CoverageKnown => (None, None),
+                DestinationOutcome::Supplied if dest.sealed => (Some("stored"), None),
+                DestinationOutcome::Supplied => (
+                    Some("behind"),
+                    Some("Latest version is not sealed at the destination"),
+                ),
+                DestinationOutcome::Absent { .. } => (Some("absent"), dest.reason),
+                DestinationOutcome::Detached => (Some("detached"), Some("Destination is detached")),
+                DestinationOutcome::Failed(_) => (Some("failed"), dest.reason),
+            };
+            let coverage = dest.work == DestinationWork::CoverageKnown;
+            json!({
+                "id": dest.id,
+                "label": dest.target,
+                "kind": dest.kind.tag(),
+                "state": state,
+                "packs_stored": (report.supplied && dest.work != DestinationWork::Unadmitted).then_some(dest.stored),
+                "holds_latest": coverage.then_some(dest.held),
+                "sealed_latest": coverage.then_some(dest.sealed),
+                "floor_generation": dest.generation,
+                "latest_sealed_version": dest.latest_sealed,
+                "reason": reason,
+            })
+        })
+        .collect();
+    let mut reasons = Vec::new();
+    if !finished {
+        reasons.push(report.stop_reason);
+    }
+    if !ok {
+        for dest in &report.destinations {
+            if matches!(dest.outcome, DestinationOutcome::Failed(_))
+                && let Some(reason) = dest.reason
+                && !reasons.contains(&reason)
+            {
+                reasons.push(reason);
+            }
+        }
+        if finished && needs_seal && !report.destinations.iter().any(|dest| dest.sealed) {
+            reasons.push("No destination seals the recorded version");
+        }
+    }
+    Ok(JsonRun {
+        schema: 1,
+        name,
+        ok,
+        finished,
+        reasons,
+        version: report.completed_at.map(|_| report.version),
+        changed: report.completed_at.map(|_| report.changes.any),
+        started_at: time(started)?,
+        finished_at: time(ended)?,
+        completed_at: report.completed_at.map(time).transpose()?,
+        files: report.scanned.then(|| {
+            json!({
+                "seen": report.scanned_files,
+                "read": report.read_files,
+                "new": recorded.then_some(report.changes.new),
+                "changed": recorded.then_some(report.changes.changed),
+                "deleted": recorded.then_some(report.changes.deleted),
+                "skipped": report.skipped_entries,
+                "unreadable": report.unread.len(),
+                "carried": recorded.then_some(report.changes.carried),
+                "torn": report.torn_files,
+            })
+        }),
+        bytes: report.scanned.then_some(JsonBytes {
+            seen: report.scanned_bytes,
+            read: report.read_bytes,
+        }),
+        unreadable_paths: report.scanned.then(|| super::json_paths(&report.unread)),
+        packs_stored: report.supplied.then_some(report.stored_packs),
+        destinations,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_path_sample_counts_more_than_it_shows() -> Result<()> {
+        let mut report = RunBackupResult::default();
+        report.scanned = true;
+        report.unread.extend(
+            (0..101)
+                .rev()
+                .map(|n| std::path::PathBuf::from(format!("/f{n:03}"))),
+        );
+        let document = json_report("t", &report, 0, 1, true, true, false)?;
+        let paths = document
+            .unreadable_paths
+            .ok_or_else(|| anyhow!("Expected path sample"))?;
+        assert_eq!(paths.count, 101);
+        assert!(paths.truncated);
+        assert_eq!(paths.paths.len(), 100);
+        let first = paths
+            .paths
+            .first()
+            .ok_or_else(|| anyhow!("Expected a path"))?;
+        assert_eq!(first.path, "/f000");
+        assert!(first.bytes.is_none());
+        Ok(())
+    }
+
     use crate::{
         cli::exit,
         db::sqlite::SqliteCatalog,
@@ -560,6 +752,7 @@ mod tests {
     /// A run of `t`, with `--allow-absent` when `allow_absent`.
     fn run_action_with(wait: bool, allow_absent: bool) -> Action {
         Action::Run {
+            json: false,
             name: "t".to_string(),
             gitignore: false,
             no_ignore: false,
@@ -1063,12 +1256,17 @@ mod tests {
     #[test]
     fn each_destination_gets_a_line() {
         let report = |target: &str, stored, (held, sealed), outcome| DestinationReport {
+            id: 1,
+            kind: crate::storage::DestinationKind::Filesystem,
+            work: DestinationWork::CoverageKnown,
             target: target.to_string(),
             stored,
             held,
             sealed,
             generation: (target != "/mnt/d").then_some(9),
             outcome,
+            reason: None,
+            latest_sealed: None,
         };
         let destinations = [
             report("/mnt/a", 2, (true, true), DestinationOutcome::Supplied),
@@ -1128,12 +1326,17 @@ mod tests {
     #[test]
     fn allow_absent_needs_a_seal_whatever_the_destinations_are() {
         let report = |target: &str, held, outcome| DestinationReport {
+            id: 1,
+            kind: crate::storage::DestinationKind::Filesystem,
+            work: DestinationWork::CoverageKnown,
             target: target.to_string(),
             stored: 0,
             held,
             sealed: false,
             generation: None,
             outcome,
+            reason: None,
+            latest_sealed: None,
         };
         let detached = report("/mnt/c", false, DestinationOutcome::Detached);
         let supplied = report("/mnt/d", true, DestinationOutcome::Supplied);
@@ -1169,12 +1372,17 @@ mod tests {
     #[test]
     fn an_absent_disk_fails_the_run_only_when_nothing_seals_the_version() {
         let report = |target: &str, sealed, outcome| DestinationReport {
+            id: 1,
+            kind: crate::storage::DestinationKind::Filesystem,
+            work: DestinationWork::CoverageKnown,
             target: target.to_string(),
             stored: 0,
             held: sealed,
             sealed,
             generation: None,
             outcome,
+            reason: None,
+            latest_sealed: None,
         };
         let completed = 1_700_000_000;
         let away = |last_sealed| DestinationOutcome::Absent {

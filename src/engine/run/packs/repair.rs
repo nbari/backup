@@ -9,14 +9,18 @@ use crate::{
     engine::{
         scratch::PackPlan,
         seal::{Sealing, chunks::Resealed},
-        verify::Sample,
+        verify::{ObjectIssues, Sample},
         write::Recorder,
     },
     storage::{BlobStore, ObjectKey, PackEvidence, Store, read_pack_evidence},
     utils::format::escaped_path,
 };
 use anyhow::Result;
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(in crate::engine) struct RepairTarget {
     pub id: i64,
@@ -32,11 +36,14 @@ pub(in crate::engine) struct RepairPacks {
     pub taken: usize,
     pub resealed: usize,
     pub failed: Vec<(i64, String)>,
-    pub unreadable: std::collections::HashSet<i64>,
+    pub unreadable: HashSet<i64>,
     pub lost_copies: usize,
     pub damaged_copies: usize,
     pub conflicts: Sample,
     pub unrecoverable: Sample,
+    pub repaired: HashMap<i64, usize>,
+    pub issues: HashMap<i64, ObjectIssues>,
+    pub unreadable_sources: Option<Sample<PathBuf>>,
 }
 
 pub(in crate::engine) async fn repair(
@@ -46,8 +53,10 @@ pub(in crate::engine) async fn repair(
     targets: Vec<RepairTarget>,
     work: Arc<PackPlan>,
     skipped_log: &Path,
+    details: bool,
 ) -> Result<RepairPacks> {
     let admitted: Vec<_> = targets.iter().map(|target| target.id).collect();
+    let sample_sources = details && !admitted.is_empty();
     let blocked: Vec<_> = targets
         .iter()
         .filter(|target| !target.writable)
@@ -78,6 +87,7 @@ pub(in crate::engine) async fn repair(
         Some(work),
     );
     run.blocked = blocked;
+    run.repair_details = details;
     run.writer.get_mut().unreadable_holders = unreadable_holders;
     let run = Arc::new(run);
     let mut result = RepairPacks::default();
@@ -91,6 +101,10 @@ pub(in crate::engine) async fn repair(
     result.resealed = writes.copies.values().sum::<usize>() - result.copied;
     result.lost_copies = writes.lost_copies;
     result.damaged_copies = writes.damaged_copies;
+    result.repaired = std::mem::take(&mut writes.copies);
+    result.issues = std::mem::take(&mut writes.repair_issues);
+    result.unreadable_sources =
+        sample_sources.then(|| std::mem::take(&mut writes.unreadable_sources));
     result.conflicts = std::mem::take(&mut writes.conflicts);
     result.failed = run.repair_failures();
     result.unreadable = std::mem::take(&mut writes.unreadable_holders);
@@ -592,6 +606,13 @@ impl PackRun {
                         escaped_path(&file.path)
                     ),
                     Resealed::Unread(err) => {
+                        if self.repair_details {
+                            self.writer
+                                .lock()
+                                .await
+                                .unreadable_sources
+                                .push(file.path.clone());
+                        }
                         format!("Read error for {}: {err}", escaped_path(&file.path))
                     }
                 };

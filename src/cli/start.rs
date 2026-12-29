@@ -78,7 +78,12 @@ pub fn start() -> Result<(Action, GlobalArgs)> {
     let global_args = GlobalArgs::new(&config_dir, quiet);
 
     let action = handler(&matches)?;
-    telemetry::init_for_output(matches!(action, Action::Restore { into: None, .. }))?;
+    telemetry::init_for_output(matches!(
+        action,
+        Action::Restore { into: None, .. }
+            | Action::Run { json: true, .. }
+            | Action::Verify { json: true, .. }
+    ))?;
 
     Ok((action, global_args))
 }

@@ -1,7 +1,8 @@
 //! Check the recorded pack copies and count chunks with no copy on record.
 
 use super::{
-    CONTENTS_PAGE, Depth, Dest, PackCopiesChecked, Repair, Sample, VerifyReport, scan_worker_count,
+    CONTENTS_PAGE, Depth, Dest, ObjectIssues, PackCopiesChecked, Repair, Sample, VerifyReport,
+    scan_worker_count,
 };
 use crate::{
     db::sqlite::{PackToCheck, SqliteCatalog},
@@ -38,9 +39,19 @@ async fn as_repair<T>(progress: Option<&Progress>, work: impl Future<Output = T>
 pub(super) struct Checks<'a> {
     pub depth: Depth,
     pub progress: Option<&'a Progress>,
+    pub details: bool,
 }
 
 impl Checks<'_> {
+    #[cfg(test)]
+    pub(super) const fn plain() -> Self {
+        Self {
+            depth: Depth::Size,
+            progress: None,
+            details: false,
+        }
+    }
+
     async fn look(
         self,
         store: &impl BlobStore,
@@ -68,7 +79,9 @@ pub(super) async fn check(
 ) -> Result<()> {
     let mut outcomes = Vec::with_capacity(stores.len());
     for dest in stores {
-        outcomes.push(check_destination(catalog, checks, dest, None, false).await?);
+        let mut outcome = check_destination(catalog, checks, dest, None, false).await?;
+        outcome.report_site(report, dest.id, false);
+        outcomes.push(outcome);
     }
 
     // An edit can delete a destination and its copies while the check runs.
@@ -81,13 +94,14 @@ pub(super) async fn check(
             .any(|current| current.id == dest.id && current.ident == dest.ident)
         {
             report.destinations -= 1;
+            report.sites.retain(|site| site.id != dest.id);
             continue;
         }
         copies.checked += outcome.copies.checked;
         copies.missing += outcome.copies.missing;
         copies.read.merge(outcome.copies.read);
         copies.size_only.merge(outcome.copies.size_only);
-        report.missing += outcome.missing_chunks;
+        report.missing += outcome.missing_chunks.unwrap_or_default();
         report.damaged += outcome.damaged;
         report.lost_copies.merge(outcome.lost);
         report.troubles.merge(outcome.troubles);
@@ -122,7 +136,7 @@ pub(super) async fn repair(
         .chain(identified.iter().map(|dest| (dest, false)))
     {
         let writable = admitted && !unresolved.contains(&dest.id);
-        let outcome = check_destination(
+        let mut outcome = check_destination(
             repair.catalog,
             checks,
             dest,
@@ -130,6 +144,7 @@ pub(super) async fn repair(
             writable,
         )
         .await?;
+        outcome.report_site(report, dest.id, writable);
         report.repaired_by_copy += outcome.salvaged;
         report.troubles.merge(outcome.conflicts);
         copies.checked += outcome.copies.checked;
@@ -167,6 +182,7 @@ pub(super) async fn repair(
             targets,
             work.clone(),
             skipped_log,
+            checks.details,
         )
         .await?;
         cleanup_skipped_log(skipped_log).await?;
@@ -176,16 +192,20 @@ pub(super) async fn repair(
     if let Some(progress) = checks.progress {
         progress.show(Phase::Idle);
     }
-    let supplied = supplied?;
+    let mut supplied = supplied?;
     copies.missing += supplied.lost_copies;
     report.pack_copies = copies;
     report.damaged += supplied.damaged_copies;
     report.repaired_by_copy += supplied.copied;
     report.from_unrecorded = supplied.taken;
     report.repaired_by_reseal = supplied.resealed;
+    supplied.report_details(report);
     report.troubles.merge(supplied.conflicts);
     report.unrecoverable = supplied.unrecoverable;
     for (id, trouble) in supplied.failed {
+        if let Some(site) = report.site(id) {
+            site.reason.get_or_insert("Pack repair did not finish");
+        }
         unresolved.insert(id);
         report.troubles.push(trouble);
     }
@@ -194,11 +214,31 @@ pub(super) async fn repair(
     // could not be checked is reported by its trouble.
     for dest in checked {
         if !supplied.unreadable.contains(&dest) {
-            report.missing += missing_chunks(repair.catalog, dest)?;
+            let missing = missing_chunks(repair.catalog, dest)?;
+            report.missing += missing;
+            if let Some(site) = report.site(dest) {
+                site.owed_chunks = Some(missing);
+            }
         }
     }
     report.scratch_warnings.extend(work.finish());
     Ok(())
+}
+
+impl super::super::run::RepairPacks {
+    fn report_details(&mut self, report: &mut VerifyReport) {
+        report.unreadable_sources = self.unreadable_sources.take();
+        for (id, copies) in std::mem::take(&mut self.repaired) {
+            if let Some(site) = report.site(id) {
+                *site.repaired.get_or_insert(0) += copies;
+            }
+        }
+        for (id, issues) in std::mem::take(&mut self.issues) {
+            if let Some(site) = report.site(id) {
+                site.pack_issues.merge(issues);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -207,11 +247,81 @@ struct Outcome {
     damaged: usize,
     /// The copies found gone or damaged, by object name.
     lost: Sample,
-    missing_chunks: usize,
+    missing_chunks: Option<usize>,
+    issues: ObjectIssues,
+    marker: ObjectIssues,
+    marker_state: MarkerState,
     salvaged: usize,
     readable: bool,
     conflicts: Sample,
     troubles: Sample,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum MarkerState {
+    #[default]
+    Present,
+    Missing,
+    Unreadable,
+    Absent,
+}
+
+impl Outcome {
+    fn count_read(&mut self, found: &BlobCopy<bool>, read: Option<u64>, len: u64) {
+        if let Some(bytes) = read {
+            self.copies.read.count(bytes);
+        } else if matches!(found, BlobCopy::Blob(false)) {
+            self.copies.size_only.count(len);
+        }
+    }
+
+    fn report_site(&mut self, report: &mut VerifyReport, id: i64, writable: bool) {
+        if let Some(site) = report.site(id) {
+            site.packs = (self.marker_state == MarkerState::Present).then_some(self.copies);
+            site.repaired = (site.packs.is_some() && writable).then_some(self.salvaged);
+            site.owed_chunks = self.missing_chunks;
+            if self.marker_state == MarkerState::Absent {
+                site.unavailable = true;
+                site.refused = true;
+            }
+            let reason = match self.marker_state {
+                MarkerState::Absent => Some("Disk destination is absent"),
+                MarkerState::Missing => Some("Destination marker is missing"),
+                MarkerState::Unreadable => Some("Destination marker could not be read"),
+                MarkerState::Present if !self.conflicts.is_empty() || !self.troubles.is_empty() => {
+                    Some("Pack checks or repairs could not finish")
+                }
+                MarkerState::Present => None,
+            };
+            if let Some(reason) = reason {
+                site.reason.get_or_insert(reason);
+            }
+            site.catalog.marker_checked = self.marker_state != MarkerState::Absent;
+            site.pack_issues = std::mem::take(&mut self.issues);
+            site.catalog.issues.merge(std::mem::take(&mut self.marker));
+        }
+    }
+
+    fn issue(
+        &mut self,
+        checks: Checks<'_>,
+        dest: &Dest,
+        pack: &PackToCheck,
+        found: &BlobCopy<bool>,
+    ) {
+        let paths = match found {
+            BlobCopy::Blob(_) => return,
+            BlobCopy::Gone => &mut self.issues.missing,
+            BlobCopy::Damaged => &mut self.issues.damaged,
+            BlobCopy::Unread(_) => &mut self.issues.unreadable,
+        };
+        if checks.details {
+            paths.push(
+                dest.store
+                    .report_path(&ObjectKey::Pack(pack.hash, pack.len)),
+            );
+        }
+    }
 }
 
 async fn check_destination(
@@ -233,16 +343,38 @@ async fn check_destination(
             }
             outcome.readable = readable?;
             if outcome.readable && repair.is_none() {
-                outcome.missing_chunks = missing_chunks(catalog, dest.id)?;
+                outcome.missing_chunks = Some(missing_chunks(catalog, dest.id)?);
             }
         }
-        Ok(None) => outcome.troubles.push(format!(
-            "{}: the destination marker is missing",
-            dest.display_name()
-        )),
-        Err(err) => outcome
-            .troubles
-            .push(format!("cannot look at {}: {err:#}", dest.display_name())),
+        Ok(None) => {
+            outcome.marker_state = MarkerState::Missing;
+            if checks.details {
+                outcome
+                    .marker
+                    .missing
+                    .push(dest.store.report_path(&ObjectKey::Marker));
+            }
+            outcome.troubles.push(format!(
+                "{}: the destination marker is missing",
+                dest.display_name()
+            ));
+        }
+        Err(err) => {
+            outcome.marker_state = if crate::storage::not_mounted(&err) {
+                MarkerState::Absent
+            } else {
+                MarkerState::Unreadable
+            };
+            if checks.details && outcome.marker_state == MarkerState::Unreadable {
+                outcome
+                    .marker
+                    .unreadable
+                    .push(dest.store.report_path(&ObjectKey::Marker));
+            }
+            outcome
+                .troubles
+                .push(format!("cannot look at {}: {err:#}", dest.display_name()));
+        }
     }
     Ok(outcome)
 }
@@ -297,12 +429,8 @@ async fn check_copies(
             }
             let (hash, len) = (pack.hash, pack.len);
             let (mut found, read) = found?;
-            if repair.is_none() {
-                if let Some(bytes) = read {
-                    outcome.copies.read.count(bytes);
-                } else if matches!(found, BlobCopy::Blob(false)) {
-                    outcome.copies.size_only.count(len);
-                }
+            if repair.is_none() || checks.details {
+                outcome.count_read(&found, read, len);
             }
             if matches!(found, BlobCopy::Damaged)
                 && let Some((repair, work)) = repair
@@ -317,6 +445,7 @@ async fn check_copies(
                 ));
                 found = as_repair(checks.progress, repaired).await?;
             }
+            outcome.issue(checks, dest, &pack, &found);
             match found {
                 BlobCopy::Unread(err) => {
                     readable = false;

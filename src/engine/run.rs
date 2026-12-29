@@ -3,14 +3,14 @@ mod source;
 mod unmounted;
 #[cfg(test)]
 pub(super) use packs::testing as pack_testing;
-pub(super) use packs::{RepairTarget, repair as repair_packs};
+pub(super) use packs::{RepairPacks, RepairTarget, repair as repair_packs};
 pub(crate) use unmounted::check_before_keys;
 
 use crate::{
     db::sqlite::{
         AttributeLook, CachedFiles, Carried, Destination, DestinationSeal, LatestVersion,
-        MountPoint, SCAN_BATCH, ScanFile, ScanFiles, ScanRecord, ScannedEntry, ScannedFile,
-        SqliteCatalog, UnreadRoot,
+        MountPoint, SCAN_BATCH, ScanChanges, ScanFile, ScanFiles, ScanRecord, ScannedEntry,
+        ScannedFile, SqliteCatalog, UnreadRoot,
     },
     engine::{
         destination,
@@ -138,7 +138,17 @@ pub struct RunBackupRequest {
 /// still writes.
 type LockShare = Arc<CatalogLock>;
 
+#[derive(Default)]
 pub struct RunBackupResult {
+    details: bool,
+    pub(crate) scanned: bool,
+    pub(crate) supplied: bool,
+    pub(crate) stop_reason: &'static str,
+    pub(crate) completed_at: Option<i64>,
+    pub(crate) changes: ScanChanges,
+    pub(crate) scanned_bytes: u128,
+    pub(crate) read_bytes: u128,
+    pub(crate) unread: crate::engine::verify::Sample<PathBuf>,
     pub version: i64,
     pub scanned_files: usize,
     /// How many of them the scan read for their content: the others were
@@ -165,6 +175,9 @@ pub struct RunBackupResult {
 /// What a run did at one destination.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DestinationReport {
+    pub(crate) id: i64,
+    pub(crate) kind: crate::storage::DestinationKind,
+    pub(crate) work: DestinationWork,
     pub target: String,
     /// Objects written to it this run.
     pub stored: usize,
@@ -179,6 +192,15 @@ pub struct DestinationReport {
     /// The number `backup recover --at-least` takes.
     pub generation: Option<u64>,
     pub outcome: DestinationOutcome,
+    pub(crate) latest_sealed: Option<i64>,
+    pub(crate) reason: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DestinationWork {
+    Unadmitted,
+    Admitted,
+    CoverageKnown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -219,6 +241,8 @@ struct Target {
 struct Trouble {
     /// The first admission or write error of each failed target.
     failed: HashMap<usize, String>,
+    admission_reasons: HashMap<usize, &'static str>,
+    publication_failed: HashSet<usize>,
     /// The first confirmed pack loss at each target that has one. It takes
     /// precedence in the report so the repair command is visible.
     pack_reads: HashMap<usize, String>,
@@ -252,17 +276,6 @@ struct UploadOutcome {
     /// The scanned files left out because they changed or could not be read
     /// when their content was to be stored: the next run reads them.
     read_again: Vec<PathBuf>,
-}
-
-/// What [`store_and_record`] did.
-#[derive(Default)]
-struct Recorded {
-    version: i64,
-    stored_packs: usize,
-    destination_count: usize,
-    upload_skipped: usize,
-    destinations: Vec<DestinationReport>,
-    warnings: crate::engine::verify::Sample,
 }
 
 type ScanTask = tokio::task::JoinHandle<Result<Result<Scanned, Unscanned>>>;
@@ -362,6 +375,8 @@ struct ScanResults {
     mounts: Vec<MountPoint>,
     /// How many of `files` were read for their content.
     read_files: usize,
+    scanned_bytes: u128,
+    read_bytes: u128,
     cached_files: usize,
     has_links: bool,
     /// How many of `files` changed while they were read.
@@ -397,13 +412,26 @@ pub async fn run(request: RunBackupRequest) -> Result<RunBackupResult> {
     Ok(result)
 }
 
-#[instrument(name = "run", skip(request, probes, meter))]
 pub(crate) async fn run_with_probes(
-    mut request: RunBackupRequest,
+    request: RunBackupRequest,
     probes: &mut Vec<String>,
     outage_warning: Option<crate::storage::s3::OutageWarning>,
     meter: Option<&Arc<Progress>>,
 ) -> Result<RunBackupResult> {
+    let mut report = None;
+    run_reported(request, probes, outage_warning, meter, false, &mut report).await?;
+    report.ok_or_else(|| anyhow!("The run ended without a report"))
+}
+
+#[instrument(name = "run", skip(request, probes, meter, details, report))]
+pub(crate) async fn run_reported(
+    mut request: RunBackupRequest,
+    probes: &mut Vec<String>,
+    outage_warning: Option<crate::storage::s3::OutageWarning>,
+    meter: Option<&Arc<Progress>>,
+    details: bool,
+    report: &mut Option<RunBackupResult>,
+) -> Result<()> {
     // Absolute from here on, as the lock is: the run works on the backup the lock
     // was taken for, wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
@@ -415,6 +443,8 @@ pub(crate) async fn run_with_probes(
             outage_warning,
         },
         meter,
+        details,
+        report,
     )
     .await
     .map_err(|err| crate::db::space::configuration(err, &config))
@@ -429,7 +459,9 @@ async fn run_inner(
     request: RunBackupRequest,
     warnings: RunWarnings<'_>,
     meter: Option<&Arc<Progress>>,
-) -> Result<RunBackupResult> {
+    details: bool,
+    report: &mut Option<RunBackupResult>,
+) -> Result<()> {
     use crate::db::space;
     request
         .lock
@@ -507,48 +539,40 @@ async fn run_inner(
         public_key: catalog.public_key()?,
         scratch: &scratch,
     };
-    let (scan, reported_entries, stored) = scan_and_store(
+    let report = report.insert(RunBackupResult {
+        details,
+        scratch_warnings,
+        skipped_files_log: skipped_files_log.clone(),
+        skipped_entries: nothing_to_let_go.len(),
+        ..RunBackupResult::default()
+    });
+    scan_and_store(
         ctx,
         &publisher,
         &temp,
-        request.dry_run,
+        (request.dry_run, request.allow_absent),
         &nothing_to_let_go,
-        request.allow_absent,
         warnings,
+        report,
     )
     .await?;
-    // Counted after the decision to close deleted files, which they must not block.
-    let skipped_entries =
-        scan.skipped_entries + stored.upload_skipped + reported_entries + nothing_to_let_go.len();
 
-    if skipped_entries == 0 {
+    if report.skipped_entries == 0 {
+        report.stop_reason = "Skipped-file log could not be cleaned up";
         cleanup_skipped_log(&skipped_files_log).await?;
     }
-
-    Ok(RunBackupResult {
-        version: stored.version,
-        scanned_files: scan.file_count,
-        read_files: scan.read_files,
-        torn_files: scan.torn_files,
-        skipped_entries,
-        skipped_files_log,
-        stored_packs: stored.stored_packs,
-        destination_count: stored.destination_count,
-        destinations: stored.destinations,
-        warnings: stored.warnings,
-        scratch_warnings,
-    })
+    Ok(())
 }
 
 async fn scan_and_store(
     mut ctx: ScanCtx<'_>,
     publisher: &Publisher<'_>,
     temp: &Path,
-    dry_run: bool,
+    (dry_run, allow_absent): (bool, bool),
     nothing_to_let_go: &[PathBuf],
-    allow_absent: bool,
     warnings: RunWarnings<'_>,
-) -> Result<(ScanResults, usize, Recorded)> {
+    report: &mut RunBackupResult,
+) -> Result<()> {
     use crate::db::space::unrecorded;
     let RunWarnings {
         probes,
@@ -556,21 +580,7 @@ async fn scan_and_store(
     } = warnings;
     let check = ctx.check_mounts;
     if dry_run {
-        start_log(
-            ctx.skipped_files_log,
-            ctx.catalog.db_path(),
-            nothing_to_let_go,
-        )
-        .await?;
-        let (scan, reported) = scan(ctx, None).await?;
-        probes.extend(scan.attributes_warning());
-        probes.extend(scan.unmounted.warnings());
-        if let Some(check) = check
-            && let Err(refusal) = check.refuse(scan.unmounted.whole.clone())
-        {
-            probes.push(format!("A live run would refuse: {refusal}"));
-        }
-        return Ok((scan, reported, Recorded::default()));
+        return preview_scan(ctx, nothing_to_let_go, probes, report).await;
     }
 
     let ScanCtx {
@@ -592,16 +602,21 @@ async fn scan_and_store(
     // local setup error below (the log or the scan database cannot be
     // opened) stops the run: both are work the next run would do, and
     // doing it again changes nothing.
+    report.stop_reason = "Destinations could not be prepared";
     let ready = ready_targets(
         catalog,
         lock,
         publisher,
         allow_absent,
-        probes,
-        outage_warning,
+        RunWarnings {
+            probes,
+            outage_warning,
+        },
+        report,
     )
     .await
     .map_err(unrecorded)?;
+    report.stop_reason = "Scan could not be prepared";
     start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go)
         .await
         .map_err(unrecorded)?;
@@ -610,16 +625,24 @@ async fn scan_and_store(
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
     let writers = packs.start_scan(stop).map_err(unrecorded)?;
     ctx.packing = Some(writers.files());
+    report.stop_reason = "Source scan did not finish";
     let scanned = scan(ctx, Some(&files)).await;
     writers.finish().await.map_err(unrecorded)?;
-    let (mut scan, reported) = scanned.map_err(unrecorded)?;
+    let (mut scan, reported) = scanned.map_err(|err| {
+        if err.is::<MissingSource>() {
+            report.stop_reason = "Source directory is missing";
+        }
+        unrecorded(err)
+    })?;
+    report.scan(&scan, reported);
     probes.append(&mut scan.attribute_warnings);
     probes.extend(scan.unmounted.warnings());
     if let Some(check) = check {
+        report.stop_reason = "A source mount is missing";
         check.refuse(std::mem::take(&mut scan.unmounted.whole))?;
     }
     scan.others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    let mut stored = store_and_record(
+    store_and_record(
         UploadCtx {
             files,
             file_count: scan.file_count,
@@ -639,6 +662,7 @@ async fn scan_and_store(
         &packs,
         catalog,
         lock,
+        report,
     )
     .await?;
     match catalog.current_missing_attributes() {
@@ -651,10 +675,35 @@ async fn scan_and_store(
         )),
     }
     if scan.attribute_bytes != 0 {
-        stored.warnings.extend(attribute_size_warning(catalog));
+        report.warnings.extend(attribute_size_warning(catalog));
     }
-    stored.warnings.extend(packs.work.finish());
-    Ok((scan, reported, stored))
+    report.warnings.extend(packs.work.finish());
+    Ok(())
+}
+
+async fn preview_scan(
+    ctx: ScanCtx<'_>,
+    nothing_to_let_go: &[PathBuf],
+    probes: &mut Vec<String>,
+    report: &mut RunBackupResult,
+) -> Result<()> {
+    let check = ctx.check_mounts;
+    start_log(
+        ctx.skipped_files_log,
+        ctx.catalog.db_path(),
+        nothing_to_let_go,
+    )
+    .await?;
+    let (scan, reported) = scan(ctx, None).await?;
+    probes.extend(scan.attributes_warning());
+    probes.extend(scan.unmounted.warnings());
+    if let Some(check) = check
+        && let Err(refusal) = check.refuse(scan.unmounted.whole.clone())
+    {
+        probes.push(format!("A live run would refuse: {refusal}"));
+    }
+    report.scan(&scan, reported);
+    Ok(())
 }
 
 fn attribute_size_warning(catalog: &SqliteCatalog) -> Option<String> {
@@ -1155,22 +1204,24 @@ async fn store_and_record(
     packs: &Arc<packs::PackRun>,
     catalog: &SqliteCatalog,
     lock: &LockShare,
-) -> Result<Recorded> {
+    report: &mut RunBackupResult,
+) -> Result<()> {
     use crate::db::space::unrecorded;
+    report.stop_reason = "Pack supply did not finish";
     let upload = packs.store(&ctx).await.map_err(unrecorded)?;
-    let PreparedTargets {
-        destinations,
-        targets,
-        admitted,
-        unopened,
-        failures,
-        ..
-    } = ready;
+    report.supplied = true;
     // A failed pack read prevents new holding. Admitted destinations can
     // still receive the catalog they need to recover the packs they have.
-    let holding = active_target_ids(targets, failures);
-    let stored_packs = upload.stored_packs;
+    let holding = active_target_ids(&ready.targets, &ready.failures);
     let upload_skipped = upload.read_again.len();
+    report.stored_packs = upload.stored_packs;
+    report.destination_count = holding.len();
+    report.skipped_entries += upload_skipped;
+    report.warnings = upload.warnings;
+    if report.details {
+        report.unread.extend(upload.read_again.iter().cloned());
+        ready.snapshot(catalog, &ready.destinations, &upload.copies, None, report);
+    }
 
     let progress = ctx.progress.cloned();
     if let Some(meter) = ctx.meter {
@@ -1186,8 +1237,8 @@ async fn store_and_record(
         ));
     }
 
-    let copies = upload.copies;
-    let (version, scratch_warning) = record_version(
+    report.stop_reason = "The version could not be recorded";
+    let (version, (changes, completed_at), scratch_warning) = record_version(
         catalog,
         lock,
         progress,
@@ -1207,6 +1258,11 @@ async fn store_and_record(
     .await
     .map_err(unrecorded)?;
 
+    report.version = version;
+    report.completed_at = Some(completed_at);
+    report.changes = changes;
+    report.warnings.extend(scratch_warning);
+
     // The version is on record: the catalog that has it is published at the
     // destinations, and seals there what they hold of it.
     // What was left pending of an earlier one and could not be taken up is
@@ -1214,35 +1270,25 @@ async fn store_and_record(
     if let Some(meter) = ctx.meter {
         meter.start(Phase::Publish, None, None);
     }
-    let outcome = publish(publisher, &outlets(targets, admitted)).await?;
-    note_troubles(
-        targets,
-        failures,
-        outcome.outstanding(ready.resumed.clone()),
-    );
-    note_troubles(targets, failures, outcome.troubles);
-
-    let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
-    let reports = destination_reports(
-        destinations,
-        &catalog.destinations()?,
-        targets,
-        unopened,
-        &copies,
-        &failures,
-        &catalog.version_seals(version)?,
-    );
-
-    let mut warnings = upload.warnings;
-    warnings.extend(scratch_warning);
-    Ok(Recorded {
-        version,
-        stored_packs,
-        destination_count: holding.len(),
-        upload_skipped,
-        destinations: reports,
-        warnings,
-    })
+    report.stop_reason = "Catalog publication did not finish";
+    match publish(publisher, &outlets(&ready.targets, &ready.admitted)).await {
+        Ok(outcome) => {
+            note_troubles(
+                &ready.targets,
+                &ready.failures,
+                outcome.outstanding(ready.resumed.clone()),
+            );
+            note_troubles(&ready.targets, &ready.failures, outcome.troubles);
+            report.stop_reason = "Destination results could not be read from the catalog";
+            ready.report(catalog, version, &upload.copies, report)
+        }
+        Err(error) => {
+            if report.details {
+                let _ = ready.report(catalog, version, &upload.copies, report);
+            }
+            Err(error)
+        }
+    }
 }
 
 struct PreparedTargets {
@@ -1261,8 +1307,8 @@ async fn ready_targets(
     lock: &LockShare,
     publisher: &Publisher<'_>,
     allow_absent: bool,
-    probes: &mut Vec<String>,
-    outage_warning: Option<crate::storage::s3::OutageWarning>,
+    warnings: RunWarnings<'_>,
+    report: &mut RunBackupResult,
 ) -> Result<PreparedTargets> {
     let destinations = catalog.destinations()?;
     let failures = Failures::default();
@@ -1277,39 +1323,53 @@ async fn ready_targets(
         allow_absent,
     )
     .await;
-    probes.extend(
+    warnings.probes.extend(
         targets
             .iter()
             .filter_map(|at| destination::probe_warning(&at.store)),
     );
-    let newer = newer?;
     let admitted = active_target_ids(&targets, &failures);
-    if admitted.is_empty() && newer {
-        return Err(stopped(&targets, &unopened, &destinations, &failures));
-    }
-    for target in targets
-        .iter()
-        .filter(|target| admitted.contains(&target.id))
-    {
-        target.store.admitted_for_writes(outage_warning);
-    }
-    reconcile_targets(
-        publisher.recorder,
-        &targets,
-        &admitted,
-        publisher.scratch,
-        &failures,
-    )
-    .await?;
-    let resumed = resume(publisher, &outlets(&targets, &admitted)).await?;
-    Ok(PreparedTargets {
+    let mut ready = PreparedTargets {
         destinations,
         targets: Arc::new(targets),
         unopened,
         admitted,
         failures,
-        resumed,
-    })
+        resumed: Vec::new(),
+    };
+    if report.details {
+        ready.snapshot(catalog, &ready.destinations, &HashMap::new(), None, report);
+    }
+    let newer = newer?;
+    let PreparedTargets {
+        destinations,
+        targets,
+        unopened,
+        admitted,
+        failures,
+        ..
+    } = &ready;
+    if admitted.is_empty() && newer {
+        report.stop_reason =
+            "No destination could be written and a destination holds a newer catalog";
+        return Err(stopped(targets, unopened, destinations, failures));
+    }
+    for target in targets
+        .iter()
+        .filter(|target| admitted.contains(&target.id))
+    {
+        target.store.admitted_for_writes(warnings.outage_warning);
+    }
+    reconcile_targets(
+        publisher.recorder,
+        targets,
+        admitted,
+        publisher.scratch,
+        failures,
+    )
+    .await?;
+    ready.resumed = resume(publisher, &outlets(targets, admitted)).await?;
+    Ok(ready)
 }
 
 /// Why a run that could write at no destination, one at least of which holds
@@ -1370,6 +1430,11 @@ fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
     for (dest_id, trouble) in troubles {
         if let Some(index) = targets.iter().position(|target| target.id == dest_id) {
             note_incomplete(failures, index, &trouble);
+            failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .publication_failed
+                .insert(index);
         }
     }
 }
@@ -1396,7 +1461,7 @@ async fn record_version(
     progress: Option<ProgressCallback>,
     meter: Option<Arc<Progress>>,
     record: ScanRecordOwned,
-) -> Result<(i64, Option<String>)> {
+) -> Result<(i64, (ScanChanges, i64), Option<String>)> {
     let catalog = catalog.clone();
     let lock = lock.clone();
     tokio::task::spawn_blocking(move || {
@@ -1433,9 +1498,9 @@ async fn record_version(
             version,
             started.elapsed()
         );
-        recorded?;
+        let recorded = recorded?;
         let scratch_warning = Arc::into_inner(record.files).and_then(ScanWork::finish);
-        Ok((version, scratch_warning))
+        Ok((version, recorded, scratch_warning))
     })
     .await?
 }
@@ -1471,64 +1536,127 @@ fn usable_targets(
 
 /// What each configured destination got from the run, and whether it now holds
 /// the whole version; with the generation on record there `now`.
-fn destination_reports(
-    destinations: &[Destination],
-    now: &[Destination],
-    targets: &[Target],
-    unopened: &[(i64, String)],
-    copies: &HashMap<i64, usize>,
-    failures: &Trouble,
-    seals: &[DestinationSeal],
-) -> Vec<DestinationReport> {
-    destinations
-        .iter()
-        .map(|destination| {
-            let index = targets
-                .iter()
-                .position(|target| target.id == destination.id);
-            let outcome = match index {
-                None if destination.kind == crate::storage::DestinationKind::Detached => {
-                    DestinationOutcome::Detached
-                }
-                None => unopened
+impl PreparedTargets {
+    fn report(
+        &self,
+        catalog: &SqliteCatalog,
+        version: i64,
+        copies: &HashMap<i64, usize>,
+        report: &mut RunBackupResult,
+    ) -> Result<()> {
+        let now = catalog.destinations()?;
+        let seals = catalog.version_seals(version)?;
+        self.snapshot(catalog, &now, copies, Some(&seals), report);
+        Ok(())
+    }
+
+    fn snapshot(
+        &self,
+        catalog: &SqliteCatalog,
+        now: &[Destination],
+        copies: &HashMap<i64, usize>,
+        seals: Option<&[DestinationSeal]>,
+        report: &mut RunBackupResult,
+    ) {
+        let failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        report.destinations = self
+            .destinations
+            .iter()
+            .map(|destination| {
+                let index = self
+                    .targets
                     .iter()
-                    .find(|(id, _)| *id == destination.id)
-                    .map_or(DestinationOutcome::Detached, |(_, reason)| {
-                        DestinationOutcome::Failed(reason.clone())
-                    }),
-                Some(index) => match (failures.of(index), failures.absent.get(&index)) {
-                    (None, _) => DestinationOutcome::Supplied,
-                    // Refused at admission for not being mounted, and given
-                    // nothing after: its first error is that refusal.
-                    (Some(reason), Some(last_sealed))
-                        if !failures.pack_reads.contains_key(&index) =>
-                    {
-                        DestinationOutcome::Absent {
-                            reason: reason.clone(),
-                            last_sealed: *last_sealed,
-                        }
+                    .position(|target| target.id == destination.id);
+                let outcome = match index {
+                    None if destination.kind == crate::storage::DestinationKind::Detached => {
+                        DestinationOutcome::Detached
                     }
-                    (Some(error), _) => DestinationOutcome::Failed(error.clone()),
-                },
-            };
-            DestinationReport {
-                target: destination.label(),
-                stored: copies.get(&destination.id).copied().unwrap_or_default(),
-                held: seals
+                    None => self
+                        .unopened
+                        .iter()
+                        .find(|(id, _)| *id == destination.id)
+                        .map_or(DestinationOutcome::Detached, |(_, reason)| {
+                            DestinationOutcome::Failed(reason.clone())
+                        }),
+                    Some(index) => match (failures.of(index), failures.absent.get(&index)) {
+                        (None, _) => DestinationOutcome::Supplied,
+                        // Refused at admission for not being mounted, and given
+                        // nothing after: its first error is that refusal.
+                        (Some(reason), Some(last_sealed))
+                            if !failures.pack_reads.contains_key(&index) =>
+                        {
+                            DestinationOutcome::Absent {
+                                reason: reason.clone(),
+                                last_sealed: *last_sealed,
+                            }
+                        }
+                        (Some(error), _) => DestinationOutcome::Failed(error.clone()),
+                    },
+                };
+                let held = seals
+                    .unwrap_or_default()
                     .iter()
-                    .any(|seal| seal.dest_id == destination.id && seal.held_at.is_some()),
-                sealed: seals
+                    .any(|seal| seal.dest_id == destination.id && seal.held_at.is_some());
+                let sealed = seals
+                    .unwrap_or_default()
                     .iter()
-                    .any(|seal| seal.dest_id == destination.id && seal.sealed),
-                generation: now
-                    .iter()
-                    .find(|known| known.id == destination.id)
-                    .and_then(|known| known.heads.floor)
-                    .map(|(generation, _)| generation),
-                outcome,
-            }
-        })
-        .collect()
+                    .any(|seal| seal.dest_id == destination.id && seal.sealed);
+                let latest_sealed = match &outcome {
+                    DestinationOutcome::Absent { last_sealed, .. } => {
+                        last_sealed.map(|last| last.version)
+                    }
+                    _ if sealed => Some(report.version),
+                    _ if report.details => catalog
+                        .latest_sealed(destination.id)
+                        .ok()
+                        .flatten()
+                        .map(|last| last.version),
+                    _ => None,
+                };
+                DestinationReport {
+                    id: destination.id,
+                    kind: destination.kind,
+                    work: if !self.admitted.contains(&destination.id) {
+                        DestinationWork::Unadmitted
+                    } else if seals.is_some() {
+                        DestinationWork::CoverageKnown
+                    } else {
+                        DestinationWork::Admitted
+                    },
+                    target: destination.label(),
+                    stored: copies.get(&destination.id).copied().unwrap_or_default(),
+                    held,
+                    sealed,
+                    generation: now
+                        .iter()
+                        .find(|known| known.id == destination.id)
+                        .and_then(|known| known.heads.floor)
+                        .map(|(generation, _)| generation),
+                    latest_sealed,
+                    reason: match &outcome {
+                        DestinationOutcome::Absent { .. } => Some("Disk destination is absent"),
+                        DestinationOutcome::Failed(_) => Some(match index {
+                            None => "Destination could not be opened",
+                            Some(index) if failures.pack_reads.contains_key(&index) => {
+                                "A pack copy was found missing or damaged"
+                            }
+                            Some(index) if failures.failed.contains_key(&index) => failures
+                                .admission_reasons
+                                .get(&index)
+                                .copied()
+                                .unwrap_or("Destination could not be written"),
+                            Some(index) if failures.publication_failed.contains(&index) => {
+                                "Catalog publication did not finish"
+                            }
+                            Some(_) => "Destination could not be supplied in full",
+                        }),
+                        _ => None,
+                    },
+                    outcome,
+                }
+            })
+            .collect();
+    }
 }
 
 /// Admit each destination before anything recorded of it is trusted (see
@@ -1572,12 +1700,18 @@ async fn admit_targets(
                 target.seen = admitted.seen;
             }
             Err(err) => {
-                newer |= destination::newer_head(&err).is_some();
+                let newer_head = destination::newer_head(&err).is_some();
+                let not_mounted = destination.kind == crate::storage::DestinationKind::Filesystem
+                    && crate::storage::not_mounted(&err);
+                let reason = destination::admission_reason(&err);
+                newer |= newer_head;
                 fail(failures, index, &format!("{err:#}"));
-                if allow_absent
-                    && destination.kind == crate::storage::DestinationKind::Filesystem
-                    && crate::storage::not_mounted(&err)
-                {
+                failures
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .admission_reasons
+                    .insert(index, reason);
+                if allow_absent && not_mounted {
                     let last_sealed = catalog.latest_sealed(destination.id)?;
                     failures
                         .lock()
@@ -2385,6 +2519,17 @@ async fn log_key_cache(skipped_files_log: &Path, path: &Path) -> Result<()> {
     log_skipped_entry(skipped_files_log, &message).await
 }
 
+#[derive(Debug)]
+struct MissingSource(PathBuf);
+
+impl std::fmt::Display for MissingSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Directory does not exist: {}", escaped_path(&self.0))
+    }
+}
+
+impl std::error::Error for MissingSource {}
+
 /// A source directory is scanned only while it is a directory that is still its
 /// own canonical path. A relative path, or one that now leads through a symlink,
 /// names something else than what was configured, and scanning it would record
@@ -2396,10 +2541,7 @@ async fn check_source_directory(directory: &Path) -> Result<()> {
     let canonical = match tokio::fs::canonicalize(directory).await {
         Ok(canonical) => canonical,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(anyhow!(
-                "Directory does not exist: {}",
-                escaped_path(directory)
-            ));
+            return Err(MissingSource(directory.to_path_buf()).into());
         }
         Err(err) => {
             return Err(anyhow!(
@@ -2558,6 +2700,22 @@ fn found_configured_file(
     }
 }
 
+impl RunBackupResult {
+    fn scan(&mut self, scan: &ScanResults, reported: usize) {
+        self.scanned = true;
+        self.scanned_files = scan.file_count;
+        self.read_files = scan.read_files;
+        self.torn_files = scan.torn_files;
+        self.scanned_bytes = scan.scanned_bytes;
+        self.read_bytes = scan.read_bytes;
+        self.skipped_entries += scan.skipped_entries + reported;
+        if self.details {
+            self.unread
+                .extend(scan.unread.iter().map(|root| root.path.clone()));
+        }
+    }
+}
+
 impl ScanResults {
     fn count_attributes(&mut self, look: Option<&crate::utils::attributes::Snapshot>) {
         if let Some(data) = look.and_then(|look| look.data.as_ref()) {
@@ -2585,6 +2743,11 @@ impl ScanResults {
             Ok(scanned) => {
                 self.add_attribute_bytes(scanned.attrs.bytes());
                 self.file_count += 1;
+                let bytes = u128::from(scanned.file.observed.signature.size);
+                self.scanned_bytes += bytes;
+                if scanned.read {
+                    self.read_bytes += bytes;
+                }
                 self.read_files += usize::from(scanned.read);
                 self.cached_files += usize::from(scanned.cached);
                 self.has_links |= scanned.file.link_candidate();
@@ -5604,11 +5767,16 @@ mod tests {
         assert_eq!(
             second.destinations,
             vec![DestinationReport {
+                id: 1,
+                kind: crate::storage::DestinationKind::Filesystem,
+                work: DestinationWork::CoverageKnown,
                 target: backup.dest.to_string_lossy().into_owned(),
                 stored: second.stored_packs,
                 held: true,
                 sealed: true,
                 generation: Some(1),
+                reason: None,
+                latest_sealed: Some(second.version),
                 outcome: DestinationOutcome::Supplied,
             }]
         );

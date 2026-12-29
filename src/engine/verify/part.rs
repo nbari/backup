@@ -4,8 +4,8 @@ use std::{fmt, str::FromStr};
 /// A one-based part of a deep verification round.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifyPart {
-    number: u16,
-    total: u16,
+    pub(crate) number: u16,
+    pub(crate) total: u16,
 }
 
 impl VerifyPart {

@@ -545,11 +545,14 @@ pub(crate) async fn marked_as_on_record(
     let store = store.pinned().await?;
 
     if store.head(&ObjectKey::Marker).await?.is_none() {
-        return Err(NotOnRecord(format!(
-            "{target} holds no marker of this backup: it is not the destination on record (is \
+        return Err(NotOnRecord(
+            true,
+            format!(
+                "{target} holds no marker of this backup: it is not the destination on record (is \
              another disk mounted there?). For a new disk in its place, remove the destination \
              (`backup edit --rm-to`) and add it again (`--to`)"
-        ))
+            ),
+        )
         .into());
     }
     let bytes = match store
@@ -560,7 +563,7 @@ pub(crate) async fn marked_as_on_record(
         Err(err) => {
             let why = format!("{target}: its marker cannot be read as a marker: {err:#}");
             return Err(if err.is::<OtherLength>() {
-                NotOnRecord(why).into()
+                NotOnRecord(false, why).into()
             } else {
                 anyhow!(why)
             });
@@ -568,11 +571,16 @@ pub(crate) async fn marked_as_on_record(
     };
     match judge_marker(key, ident, &bytes) {
         MarkerVerdict::Same => Ok(store),
-        MarkerVerdict::NotThisBackup(err) => Err(NotOnRecord(format!("{target}: {err:#}")).into()),
-        MarkerVerdict::Another => Err(NotOnRecord(format!(
-            "{target} is not the destination on record: its marker is that of another \
+        MarkerVerdict::NotThisBackup(err) => {
+            Err(NotOnRecord(false, format!("{target}: {err:#}")).into())
+        }
+        MarkerVerdict::Another => Err(NotOnRecord(
+            false,
+            format!(
+                "{target} is not the destination on record: its marker is that of another \
              destination of this backup (are two disks swapped?)"
-        ))
+            ),
+        )
         .into()),
     }
 }
@@ -603,11 +611,21 @@ pub(crate) fn judge_marker(key: &CatalogKey, ident: [u8; 16], bytes: &[u8]) -> M
 /// [`marked_as_on_record`]): what was read there tells it, unlike a marker
 /// that could not be read.
 #[derive(Debug)]
-pub(crate) struct NotOnRecord(String);
+pub(crate) struct NotOnRecord(bool, String);
+
+impl NotOnRecord {
+    pub(crate) fn report_reason(&self) -> &'static str {
+        if self.0 {
+            "Destination marker is missing"
+        } else {
+            "Destination marker does not match the catalog"
+        }
+    }
+}
 
 impl std::fmt::Display for NotOnRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.1)
     }
 }
 
@@ -870,6 +888,15 @@ pub(crate) enum Refused {
 }
 
 impl Refused {
+    pub(crate) const fn report_reason(self) -> &'static str {
+        match self {
+            Self::RolledBack { .. } => "Destination catalog was rolled back",
+            Self::Replaced { .. } => "Destination catalog head was replaced",
+            Self::Newer { .. } => "Destination holds a newer catalog",
+            Self::NotAHead { .. } => "Destination holds an invalid catalog head",
+        }
+    }
+
     /// The refusal of `target`, in words, with what to do about it.
     pub(crate) fn told(self, target: &str) -> String {
         match self {
@@ -952,13 +979,31 @@ impl std::error::Error for HeadRefusal {}
 /// [`pin_and_fence`], found newer than this catalog knows of: another
 /// catalog of the backup published there. None for any other refusal.
 pub(crate) fn newer_head(err: &anyhow::Error) -> Option<u64> {
-    let refusal = err.downcast_ref::<HeadRefusal>().or_else(|| {
-        err.downcast_ref::<Identified>()
-            .and_then(|identified| identified.error.downcast_ref::<HeadRefusal>())
-    })?;
-    match refusal.refused {
+    match head_refusal(err)? {
         Refused::Newer { generation } => Some(generation),
         Refused::RolledBack { .. } | Refused::Replaced { .. } | Refused::NotAHead { .. } => None,
+    }
+}
+
+fn head_refusal(err: &anyhow::Error) -> Option<Refused> {
+    err.downcast_ref::<HeadRefusal>()
+        .or_else(|| {
+            err.downcast_ref::<Identified>()
+                .and_then(|identified| identified.error.downcast_ref::<HeadRefusal>())
+        })
+        .map(|refusal| refusal.refused)
+}
+
+/// A short admission failure suitable for a machine-readable report.
+pub(crate) fn admission_reason(err: &anyhow::Error) -> &'static str {
+    if crate::storage::not_mounted(err) {
+        "Disk destination is absent"
+    } else if let Some(marker) = err.downcast_ref::<NotOnRecord>() {
+        marker.report_reason()
+    } else if let Some(refusal) = head_refusal(err) {
+        refusal.report_reason()
+    } else {
+        "Destination could not be admitted"
     }
 }
 

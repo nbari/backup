@@ -660,6 +660,7 @@ async fn migration_show_and_dry_run_and_read_only_edit() -> Result<()> {
     let err = refusal(
         run::handle(
             Action::Run {
+                json: false,
                 name: "t".to_owned(),
                 gitignore: false,
                 no_ignore: false,
@@ -715,6 +716,7 @@ async fn migration_copy_and_read_lock_are_reserved_in_a_run() -> Result<()> {
     fs::write(&copy, b"copy contents")?;
     run::handle(
         Action::Run {
+            json: false,
             name: "t".to_owned(),
             gitignore: false,
             no_ignore: false,
@@ -979,6 +981,7 @@ const BEHIND: Formats = Formats {
 
 fn a_run() -> crate::cli::actions::Action {
     crate::cli::actions::Action::Run {
+        json: false,
         name: "t".to_owned(),
         gitignore: false,
         no_ignore: false,
@@ -1052,6 +1055,7 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
     behind()?;
     verify::handle(
         Action::Verify {
+            json: false,
             name: "t".to_owned(),
             repair: true,
             temp_dir: None,

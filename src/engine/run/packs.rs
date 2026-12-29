@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 
 mod backfill;
 mod repair;
-pub(in crate::engine) use repair::{RepairTarget, repair};
+pub(in crate::engine) use repair::{RepairPacks, RepairTarget, repair};
 
 const CONTENT_BATCH: usize = 256;
 const SEAL_WORKERS: usize = 8;
@@ -55,6 +55,7 @@ pub(super) struct PackRun {
     sealing: Sealing,
     failures: Failures,
     repair: bool,
+    repair_details: bool,
     pub(super) work: Arc<PackPlan>,
     blocked: Vec<i64>,
     catalog: SqliteCatalog,
@@ -77,6 +78,8 @@ struct PackWrites {
     bad_copies: HashSet<(i64, i64)>,
     unreadable_holders: HashSet<i64>,
     conflicts: crate::engine::verify::Sample,
+    repair_issues: HashMap<i64, crate::engine::verify::ObjectIssues>,
+    unreadable_sources: crate::engine::verify::Sample<PathBuf>,
 }
 
 pub(super) fn for_scan(
@@ -226,6 +229,7 @@ impl PackRun {
             writer: tokio::sync::Mutex::default(),
             backfills: tokio::sync::Mutex::default(),
             repair,
+            repair_details: false,
             work,
             blocked: Vec::new(),
             #[cfg(test)]

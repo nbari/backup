@@ -36,6 +36,7 @@ use std::path::Path;
 /// What a command found of the newest head at a destination.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeadReport {
+    pub(crate) id: i64,
     /// The destination, by its label.
     pub name: String,
     pub state: HeadState,
@@ -67,7 +68,11 @@ pub enum HeadState {
     UnreadableKeyCache { why: String, private: bool },
     /// What is there is not what the catalog knows of it: what was found
     /// (`summary`), and what to do about it (`advice`).
-    Refused { summary: String, advice: String },
+    Refused {
+        summary: String,
+        advice: String,
+        reason: &'static str,
+    },
     /// It could not be told, and why: a trouble.
     Unknown(String),
 }
@@ -129,6 +134,7 @@ async fn looked_at(
             }
         }
         reports.push(HeadReport {
+            id: dest.id,
             name: dest.name.clone(),
             state: state.unwrap_or_else(|| {
                 HeadState::Unknown(format!(
@@ -176,6 +182,7 @@ pub(super) fn admitted(
             HeadState::NotAdmitted
         };
         reports.push(HeadReport {
+            id: destination.id,
             name: destination.label(),
             state,
         });
@@ -354,5 +361,6 @@ fn state(
     Ok(HeadState::Refused {
         summary,
         advice: refused.told(name),
+        reason: refused.report_reason(),
     })
 }

@@ -2117,6 +2117,7 @@ impl SqliteCatalog {
             progress,
             None,
         )
+        .map(|_| ())
     }
 
     pub(crate) fn record_scan_files(
@@ -2127,7 +2128,7 @@ impl SqliteCatalog {
         has_links: bool,
         progress: Option<&dyn Fn(usize)>,
         meter: Option<&crate::engine::progress::Progress>,
-    ) -> Result<()> {
+    ) -> Result<(ScanChanges, i64)> {
         let ScanRecord {
             version,
             scanned_files: _,
@@ -2183,12 +2184,14 @@ impl SqliteCatalog {
             },
             visited: HashSet::new(),
             written: 0,
+            changes: ScanChanges::default(),
             files: scanned_file_count,
             progress,
             meter,
         };
         recording.scan_files(&found)?;
         recording.close_unvisited()?;
+        let changes = recording.changes;
         record_mounts(&tx, version, mounts, let_go, &carried, &files)?;
         record_unread(&tx, version, unread.iter().chain(&left_out))?;
         for path in read_again {
@@ -2210,16 +2213,18 @@ impl SqliteCatalog {
         // Mark the version complete in the same transaction as its metadata:
         // "complete" means the file set is committed. Holding and sealing
         // are tracked for each destination. Interrupted runs never reach here.
-        tx.execute(
-            "UPDATE Versions SET completed_at = unixepoch() WHERE version_id = ?1",
+        let completed_at = tx.query_row(
+            "UPDATE Versions SET completed_at = unixepoch() WHERE version_id = ?1
+             RETURNING completed_at",
             params![version],
+            |row| row.get(0),
         )?;
 
         holding::hold_version_by_chunks(&tx, version, admitted)?;
 
         tx.commit()?;
 
-        Ok(())
+        Ok((changes, completed_at))
     }
 
     /// The mount points of the latest completed version, with the device
@@ -4623,6 +4628,16 @@ fn found_others<'a>(
     Ok(found)
 }
 
+/// Changes to the file set made by the committed scan.
+#[derive(Default)]
+pub(crate) struct ScanChanges {
+    pub any: bool,
+    pub new: usize,
+    pub changed: usize,
+    pub deleted: usize,
+    pub carried: usize,
+}
+
 /// What one version's recording holds while it compares what a scan saw with
 /// the catalog one directory at a time: the active entries of a directory and
 /// their cache rows are read once, and only what differs is written.
@@ -4644,6 +4659,7 @@ struct Recording<'a> {
     visited: HashSet<i64>,
     /// How many files were recorded, and how many the scan had.
     written: usize,
+    changes: ScanChanges,
     files: usize,
     progress: Option<&'a dyn Fn(usize)>,
 }
@@ -4762,6 +4778,12 @@ impl Recording<'_> {
                         observe(self.conn, active.entry_id, cache)?;
                     }
                 } else {
+                    self.changes.any = true;
+                    if active.kind == "file" {
+                        self.changes.changed += 1;
+                    } else {
+                        self.changes.new += 1;
+                    }
                     self.close(active.entry_id)?;
                     self.start_file(path_id, entry, file, group, (cache, attrs))?;
                 }
@@ -4780,6 +4802,8 @@ impl Recording<'_> {
                     None => attributes::Metadata::default(),
                 };
                 if !active.same_other(other) || !active.attrs.same(attrs) {
+                    self.changes.any = true;
+                    self.changes.deleted += usize::from(active.kind == "file");
                     self.close(active.entry_id)?;
                     self.start_other(path_id, entry, other, attrs)?;
                 }
@@ -4790,8 +4814,10 @@ impl Recording<'_> {
 
     /// A name the scan saw that is not active starts an entry.
     fn unseen(&mut self, path_id: &mut Option<i64>, entry: &Found<'_>) -> Result<()> {
+        self.changes.any = true;
         match entry.entry {
             FoundEntry::File(file, attrs_seen, attrs) => {
+                self.changes.new += 1;
                 let group = self.groups.get(file.path.as_path()).copied();
                 self.start_file(
                     path_id,
@@ -4905,10 +4931,10 @@ impl Recording<'_> {
 
     /// End what the scan did not find in a directory: its name was confirmed
     /// absent, unless it is carried and was not seen under another key.
-    fn end(&mut self, directory: &[u8], name: &[u8], entry_id: i64) -> Result<()> {
+    fn end(&mut self, directory: &[u8], active: &Active) -> Result<()> {
         if !self.carried.is_empty() {
             // A source root's own entry is at its directory's path.
-            let path = joined_path(directory.to_vec(), name.to_vec());
+            let path = joined_path(directory.to_vec(), active.name.clone());
             if !self.others.contains(path.as_path())
                 && self.carried.carries_after_scan(
                     &path,
@@ -4916,10 +4942,13 @@ impl Recording<'_> {
                     &mut self.carried_parent,
                 )?
             {
+                self.changes.carried += usize::from(active.kind == "file");
                 return Ok(());
             }
         }
-        self.close(entry_id)
+        self.changes.any = true;
+        self.changes.deleted += usize::from(active.kind == "file");
+        self.close(active.entry_id)
     }
 
     /// End what is active in a directory the scan did not name: what is at or
@@ -4938,7 +4967,7 @@ impl Recording<'_> {
                 .prepare_cached("SELECT path FROM Paths WHERE path_id = ?1")?
                 .query_row(params![path_id], |row| row.get(0))?;
             for active in active_entries(self.conn, &path)? {
-                self.end(&path, &active.name, active.entry_id)?;
+                self.end(&path, &active)?;
             }
         }
         Ok(())
@@ -4976,7 +5005,7 @@ impl<'a> DirectoryRecording<'a> {
         while let Some((active, rest)) = self.active.split_first() {
             match active.name.as_slice().cmp(entry.name) {
                 cmp::Ordering::Less => {
-                    recording.end(entry.directory, &active.name, active.entry_id)?;
+                    recording.end(entry.directory, active)?;
                     self.active = rest;
                 }
                 cmp::Ordering::Equal => {
@@ -4992,7 +5021,7 @@ impl<'a> DirectoryRecording<'a> {
 
     fn finish(self, recording: &mut Recording<'_>, directory: &[u8]) -> Result<()> {
         for active in self.active {
-            recording.end(directory, &active.name, active.entry_id)?;
+            recording.end(directory, active)?;
         }
         if let Some(path_id) = self.path_id {
             recording.visited.insert(path_id);

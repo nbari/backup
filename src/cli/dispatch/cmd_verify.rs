@@ -4,6 +4,7 @@ use clap::ArgMatches;
 
 pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
     Ok(Action::Verify {
+        json: matches.get_flag("json"),
         name: matches
             .get_one("name")
             .cloned()

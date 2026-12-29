@@ -111,6 +111,7 @@ backup run mybackup --dry-run
 
 | Option | Default | What it does |
 |---|---|---|
+| `--json` | off | Prints one [JSON report](backing-up.md#run-json-report) on stdout. Conflicts with `--dry-run`. |
 | `--dry-run` | off | Previews the scan and records no version. It does not check the destinations, and it writes the skipped-files log anew. |
 | `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Ignore files count for directories only: they never leave out a file added with `-f` outside them. |
 | `--no-ignore` | off | Applies no ignore files. Not with `--gitignore`. |
@@ -196,6 +197,7 @@ backup verify mybackup --repair
 
 | Option | Default | What it does |
 |---|---|---|
+| `--json` | off | Prints one [JSON report](verifying.md#verify-json-report) on stdout. Conflicts with `--protection`. |
 | `--deep` | off | Reads the recorded copies in full and compares their bytes. It finds damage a size cannot show, and downloads all of those copies from an S3 destination. To mend such damage, give it together with `--repair`. |
 | `--part K/N` | all packs | With `--deep`, reads part K of N in full and checks the other packs by size. Each part checks the published catalogs in full. Use decimal numbers with 1 ≤ K ≤ N ≤ 1000. Conflicts with `--repair` and `--protection`. |
 | `--repair` | off | Supplies what is missing from another destination, or from the source files. It may ask for the recovery words. |

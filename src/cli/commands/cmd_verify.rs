@@ -46,6 +46,13 @@ pub fn command() -> Command {
              be checked.",
         )
         .arg(
+            Arg::new("json")
+                .long("json")
+                .help("Print one JSON report to stdout")
+                .conflicts_with("protection")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("name")
                 .help("Name of the backup. Use \"show\" to see current configurations")
                 .required(true)

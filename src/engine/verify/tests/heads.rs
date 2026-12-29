@@ -27,7 +27,9 @@ fn head_at(report: &VerifyReport, index: usize) -> Result<&HeadState> {
 /// The summary of a refused head, or an error naming what was told.
 fn refused(state: &HeadState) -> Result<(&str, &str)> {
     match state {
-        HeadState::Refused { summary, advice } => Ok((summary, advice)),
+        HeadState::Refused {
+            summary, advice, ..
+        } => Ok((summary, advice)),
         other => Err(anyhow!("not refused: {other:?}")),
     }
 }

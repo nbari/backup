@@ -114,6 +114,7 @@ pub enum Action {
     },
     Run {
         name: String,
+        json: bool,
         gitignore: bool,
         no_ignore: bool,
         dry_run: bool,
@@ -211,6 +212,7 @@ pub enum Action {
     },
     Verify {
         name: String,
+        json: bool,
         repair: bool,
         /// Where a repair keeps a pack that is too long for memory while it is
         /// stored: the configuration directory when there is none.
@@ -221,6 +223,54 @@ pub enum Action {
         /// Report what the keys of each S3 destination may do there instead.
         protection: bool,
     },
+}
+
+#[derive(serde::Serialize)]
+struct JsonPaths {
+    count: usize,
+    paths: Vec<JsonPath>,
+    truncated: bool,
+}
+
+#[derive(serde::Serialize)]
+struct JsonPath {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<String>,
+}
+
+fn json_paths(paths: &crate::engine::verify::Sample<std::path::PathBuf>) -> JsonPaths {
+    JsonPaths {
+        count: paths.len(),
+        paths: paths
+            .iter()
+            .map(|path| {
+                let escaped = crate::utils::format::escaped_path(path);
+                let raw = path.as_os_str().as_encoded_bytes();
+                JsonPath {
+                    bytes: (escaped.as_bytes() != raw).then(|| hex::encode(raw)),
+                    path: escaped,
+                }
+            })
+            .collect(),
+        truncated: paths.more() != 0,
+    }
+}
+
+fn write_json(document: &impl serde::Serialize, result: &anyhow::Result<()>) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut output = std::io::stdout().lock();
+    let written = serde_json::to_writer(&mut output, document)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            writeln!(output)?;
+            Ok(output.flush()?)
+        });
+    // Keep the exit status of the command itself if it already failed.
+    if result.is_ok() {
+        written?;
+    }
+    Ok(())
 }
 
 fn outage_warning(quiet: bool) -> Option<crate::storage::s3::OutageWarning> {

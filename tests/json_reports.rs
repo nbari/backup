@@ -1,0 +1,904 @@
+use anyhow::{Context, Result, ensure};
+use backup::{engine::lock::CatalogLock, storage::DestinationKind, utils::format::escaped_path};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString,
+    fs,
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStringExt as _, fs::PermissionsExt as _, net::UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+const FILE: &[u8] = b"one file in the backup";
+
+struct Backup {
+    tmp: tempfile::TempDir,
+    config: PathBuf,
+    source: PathBuf,
+    disks: Vec<PathBuf>,
+}
+
+impl Backup {
+    fn new(name: OsString, count: usize) -> Result<Self> {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base)?;
+        let tmp = tempfile::tempdir_in(base)?;
+        let root = tmp.path().canonicalize()?;
+        let config = root.join("config");
+        let source = root.join("source").join(name);
+        fs::create_dir(source.parent().context("parent directory")?)?;
+        fs::write(&source, FILE)?;
+        let disks: Vec<_> = (1..=count)
+            .map(|i| root.join(format!("disk-{i}")))
+            .collect();
+        let backup = Self {
+            tmp,
+            config,
+            source,
+            disks,
+        };
+        let mut new = backup.command();
+        new.args(["new", "t", "-f"]).arg(&backup.source);
+        for disk in &backup.disks {
+            new.arg("--to").arg(disk);
+        }
+        status(&new.output()?, 0)?;
+        Ok(backup)
+    }
+
+    fn command(&self) -> Command {
+        command(&self.config)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Output> {
+        Ok(self.command().args(args).output()?)
+    }
+}
+
+fn command(config: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_backup"));
+    command.arg("-c").arg(config).env_remove("RUST_LOG");
+    command
+}
+
+fn status(output: &Output, code: i32) -> Result<()> {
+    ensure!(output.status.code() == Some(code), "{output:?}");
+    Ok(())
+}
+
+fn object(output: &Output, code: i32) -> Result<Value> {
+    status(output, code)?;
+    let document: Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("expected one JSON object, got {output:?}"))?;
+    ensure!(document.is_object(), "{document}");
+    let reasons = field(&document, "/reasons")?
+        .as_array()
+        .context("reasons array")?;
+    assert_eq!(field(&document, "/ok")?, code == 0);
+    assert_eq!(reasons.is_empty(), code == 0, "{document}");
+    assert!(
+        reasons
+            .iter()
+            .all(|why| why.as_str().is_some_and(|why| !why.is_empty()))
+    );
+
+    Ok(document)
+}
+
+fn field<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value> {
+    value
+        .pointer(pointer)
+        .with_context(|| format!("{pointer} missing in {value}"))
+}
+
+fn only_entry(directory: &Path) -> Result<PathBuf> {
+    let mut entries = fs::read_dir(directory)?;
+    let entry = entries.next().context("expected one entry")??;
+    ensure!(
+        entries.next().is_none(),
+        "expected only one entry in {}",
+        escaped_path(directory)
+    );
+    Ok(entry.path())
+}
+
+fn only_pack(disk: &Path) -> Result<PathBuf> {
+    only_entry(&only_entry(&only_entry(disk)?.join("packs"))?)
+}
+
+fn file_count(directory: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        count += if entry.file_type()?.is_dir() {
+            file_count(&entry.path())?
+        } else {
+            1
+        };
+    }
+    Ok(count)
+}
+
+fn sample(paths: &[Value]) -> Value {
+    json!({"count": paths.len(), "paths": paths, "truncated": false})
+}
+
+fn no_issues() -> Value {
+    json!({"missing": sample(&[]), "damaged": sample(&[]), "unreadable": sample(&[])})
+}
+
+#[test]
+fn run_json_golden_and_exit_parity() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let [disk] = fx.disks.as_slice() else {
+        anyhow::bail!("one disk expected")
+    };
+    let mut report = object(
+        &fx.command()
+            .args(["-q", "run", "t", "--json"])
+            .env("RUST_LOG", "backup=debug")
+            .output()?,
+        0,
+    )?;
+    for key in ["started_at", "finished_at", "completed_at"] {
+        let time = report.get_mut(key).context("timestamp")?;
+        let iso = time.as_str().context("UTC timestamp string")?;
+        let parsed: jiff::Timestamp = iso.parse()?;
+        assert_eq!(parsed.to_string(), iso);
+        *time = json!("timestamp");
+    }
+    assert_eq!(
+        report,
+        json!({
+            "schema": 1, "name": "t", "ok": true, "finished": true, "reasons": [], "version": 1,
+            "changed": true, "started_at": "timestamp", "finished_at": "timestamp",
+            "completed_at": "timestamp",
+            "files": {"seen": 1, "read": 1, "new": 1, "changed": 0, "deleted": 0,
+                "skipped": 0, "unreadable": 0, "carried": 0, "torn": 0},
+            "bytes": {"seen": FILE.len(), "read": FILE.len()},
+            "unreadable_paths": sample(&[]), "packs_stored": 1,
+            "destinations": [{
+                "id": 1, "label": disk, "kind": "filesystem", "state": "stored", "packs_stored": 1,
+                "holds_latest": true, "sealed_latest": true, "floor_generation": 1,
+                "latest_sealed_version": 1, "reason": null,
+            }],
+        })
+    );
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let unchanged = object(&fx.run(&["run", "t", "--json"])?, 0)?;
+    assert_eq!(field(&unchanged, "/changed")?, false);
+    assert_eq!(field(&unchanged, "/files/changed")?, 0);
+    fs::write(&fx.source, b"new bytes")?;
+    let changed = object(&fx.run(&["run", "t", "--json"])?, 0)?;
+    assert_eq!(field(&changed, "/files/changed")?, 1);
+    fs::remove_file(&fx.source)?;
+    let deleted = object(&fx.run(&["run", "t", "--json"])?, 0)?;
+    assert_eq!(field(&deleted, "/files/deleted")?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_failed_destination_and_an_absent_disk_have_different_results() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [away, remaining] = fx.disks.as_slice() else {
+        anyhow::bail!("two disks expected")
+    };
+    fs::rename(away, fx.tmp.path().join("away"))?;
+    status(&fx.run(&["run", "t"])?, 1)?;
+    let failed = object(&fx.run(&["run", "t", "--json"])?, 1)?;
+    assert_eq!(field(&failed, "/ok")?, false);
+    assert_eq!(field(&failed, "/finished")?, true);
+    assert_eq!(field(&failed, "/version")?, 3);
+    assert_eq!(
+        field(&failed, "/destinations/0")?,
+        &json!({
+            "id": 1, "label": away, "kind": "filesystem",
+            "state": "failed", "packs_stored": null, "holds_latest": null, "sealed_latest": null, "floor_generation": 1, "latest_sealed_version": 1,
+            "reason": "Disk destination is absent",
+        })
+    );
+    status(&fx.run(&["run", "t", "--allow-absent"])?, 0)?;
+    let absent = object(&fx.run(&["run", "t", "--allow-absent", "--json"])?, 0)?;
+    assert_eq!(field(&absent, "/destinations/0/state")?, "absent");
+    assert_eq!(field(&absent, "/destinations/0/latest_sealed_version")?, 1);
+    assert_eq!(field(&absent, "/destinations/1/sealed_latest")?, true);
+    for args in [
+        &["verify", "t"][..],
+        &["verify", "t", "--deep"],
+        &["verify", "t", "--repair"],
+    ] {
+        status(&fx.run(args)?, 1)?;
+        let report = object(&fx.command().args(args).arg("--json").output()?, 1)?;
+        assert_unexamined(&report, 0, "Disk destination is absent")?;
+        assert_eq!(field(&report, "/destinations/1/packs/checked")?, 1);
+    }
+
+    fs::rename(remaining, fx.tmp.path().join("remaining-away"))?;
+    let report = object(&fx.run(&["verify", "t", "--deep", "--json"])?, 1)?;
+    assert_unexamined(&report, 0, "Disk destination is absent")?;
+    assert_unexamined(&report, 1, "Disk destination is absent")?;
+    let report = object(&fx.run(&["run", "t", "--allow-absent", "--json"])?, 1)?;
+    assert_eq!(
+        field(&report, "/reasons")?,
+        &json!(["No destination seals the recorded version"])
+    );
+    Ok(())
+}
+
+#[test]
+fn unreadable_paths_keep_their_bytes_and_their_files_are_carried() -> Result<()> {
+    let byte_name = OsString::from_vec(b"file\xff".to_vec());
+    let fx = match Backup::new(byte_name, 1) {
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|err| {
+                err.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error())
+            }) =>
+        {
+            eprintln!("This filesystem refuses non-UTF-8 names");
+            Backup::new("file\\escaped".into(), 1)?
+        }
+        other => other?,
+    };
+    status(&fx.run(&["run", "t"])?, 0)?;
+    if rustix::process::geteuid().is_root() {
+        fs::rename(
+            fx.source.parent().context("parent directory")?,
+            fx.tmp.path().join("away"),
+        )?;
+    } else {
+        fs::set_permissions(&fx.source, fs::Permissions::from_mode(0o000))?;
+    }
+    status(&fx.run(&["run", "t", "--rehash"])?, 0)?;
+    let report = object(&fx.run(&["run", "t", "--rehash", "--json"])?, 0)?;
+    assert_eq!(field(&report, "/files/unreadable")?, 1);
+    assert_eq!(field(&report, "/files/carried")?, 1);
+    assert_eq!(
+        field(&report, "/unreadable_paths")?,
+        &sample(&[json!({
+            "path": escaped_path(&fx.source),
+            "bytes": hex::encode(fx.source.as_os_str().as_encoded_bytes()),
+        })])
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_json_golden() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    status(&fx.run(&["verify", "t"])?, 0)?;
+    let [disk] = fx.disks.as_slice() else {
+        anyhow::bail!("one disk expected")
+    };
+    let bytes = fs::metadata(only_pack(disk)?)?.len();
+    let namespace = only_entry(disk)?;
+    let checked = 1
+        + file_count(&namespace.join("catalog-pieces"))?
+        + file_count(&namespace.join("catalog-manifests"))?;
+    let report = object(
+        &fx.command()
+            .args(["-q", "verify", "t", "--json"])
+            .env("RUST_LOG", "backup=debug")
+            .output()?,
+        0,
+    )?;
+    assert_eq!(
+        report,
+        json!({
+            "schema": 1, "name": "t", "ok": true, "finished": true, "reasons": [], "depth": "size",
+            "part": null, "partial": false, "repair": false,
+            "troubles": 0, "unrecoverable_contents": null, "unreadable_sources": null,
+            "destinations": [{
+                "id": 1, "label": disk, "kind": "filesystem", "refused": false,
+                "reason": null, "owed_chunks": 0,
+                "packs": {"checked": 1, "size_only": {"copies": 1, "bytes": bytes},
+                    "read": {"copies": 0, "bytes": 0}, "issues": no_issues(), "repaired": null},
+                "catalog": {"head": "current", "generation": 1, "checked": checked,
+                    "issues": no_issues(), "republished": null, "gap": null},
+            }],
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_deep_part_damage_and_repair_have_matching_exit_statuses() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [disk, other] = fx.disks.as_slice() else {
+        anyhow::bail!("two disks expected")
+    };
+    let pack = only_pack(disk)?;
+    let other = only_pack(other)?;
+    let intact = fs::read(&pack)?;
+    let mut damaged = intact.clone();
+    *damaged.last_mut().context("a nonempty pack")? ^= 1;
+    fs::write(&pack, &damaged)?;
+    status(&fx.run(&["verify", "t", "--deep"])?, 1)?;
+    let report = object(&fx.run(&["verify", "t", "--deep", "--json"])?, 1)?;
+    assert_eq!(field(&report, "/ok")?, false);
+    assert_eq!(
+        field(&report, "/destinations/0/packs/issues/damaged")?,
+        &sample(&[json!({"path": escaped_path(&pack)})])
+    );
+    let name = pack
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("pack name")?;
+    let hash = backup::storage::PackHash::from_name(name).context("pack hash")?;
+    let low = hash.as_bytes().get(7).context("eighth byte")? & 1;
+    for (part, code) in [(1 + low, 1), (2 - low, 0)] {
+        let fraction = format!("{part}/2");
+        status(
+            &fx.run(&["verify", "t", "--deep", "--part", &fraction])?,
+            code,
+        )?;
+        let report = object(
+            &fx.run(&["verify", "t", "--deep", "--part", &fraction, "--json"])?,
+            code,
+        )?;
+        assert_eq!(field(&report, "/part")?, &json!({"part": part, "of": 2}));
+        assert_eq!(field(&report, "/partial")?, true);
+        assert_eq!(field(&report, "/destinations/0/packs/read/copies")?, code);
+    }
+    fs::write(&pack, &intact)?;
+    fs::remove_file(&other)?;
+    // The text repair and JSON repair each encounter a missing recorded copy.
+    status(&fx.run(&["verify", "t", "--repair"])?, 0)?;
+    fs::remove_file(&pack)?;
+    let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 0)?;
+    assert_eq!(field(&report, "/repair")?, true);
+    assert_eq!(field(&report, "/destinations/0/packs/repaired")?, 1);
+    assert_eq!(
+        field(&report, "/destinations/0/packs/issues/missing/count")?,
+        1
+    );
+    assert_eq!(field(&report, "/destinations/0/owed_chunks")?, 0);
+    Ok(())
+}
+
+#[test]
+fn verify_reports_a_lost_publication_and_its_repair() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [disk] = fx.disks.as_slice() else {
+        anyhow::bail!("one disk expected")
+    };
+    let manifest = only_entry(&only_entry(&only_entry(disk)?.join("catalog-manifests"))?)?;
+    fs::remove_file(&manifest)?;
+    status(&fx.run(&["verify", "t", "--deep"])?, 1)?;
+    let report = object(&fx.run(&["verify", "t", "--deep", "--json"])?, 1)?;
+    assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "lost");
+    assert_eq!(
+        field(&report, "/destinations/0/catalog/issues/missing")?,
+        &sample(&[json!({"path": escaped_path(&manifest)})])
+    );
+    let repaired = object(
+        &fx.run(&["verify", "t", "--repair", "--deep", "--json"])?,
+        0,
+    )?;
+    assert_eq!(
+        field(&repaired, "/destinations/0/catalog/republished")?,
+        true
+    );
+    status(&fx.run(&["verify", "t", "--deep"])?, 0)?;
+    Ok(())
+}
+
+#[test]
+fn verify_counts_paths_it_cannot_read() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("Run unprivileged to test pack read denials");
+        return Ok(());
+    }
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [disk] = fx.disks.as_slice() else {
+        anyhow::bail!("one disk expected")
+    };
+    let pack = only_pack(disk)?;
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o000))?;
+    status(&fx.run(&["verify", "t", "--deep"])?, 1)?;
+    let report = object(&fx.run(&["verify", "t", "--deep", "--json"])?, 1)?;
+    assert_eq!(
+        field(&report, "/destinations/0/packs/issues/unreadable")?,
+        &sample(&[json!({"path": escaped_path(&pack)})])
+    );
+    assert_eq!(field(&report, "/destinations/0/owed_chunks")?, &Value::Null);
+    Ok(())
+}
+
+#[test]
+fn a_run_stopped_after_admission_reports_no_version() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    fs::create_dir(fx.config.join("t-skipped_files.log"))?;
+    status(&fx.run(&["run", "t"])?, 1)?;
+    let report = object(&fx.run(&["run", "t", "--json"])?, 1)?;
+    assert_eq!(field(&report, "/version")?, &Value::Null);
+    assert_eq!(field(&report, "/changed")?, &Value::Null);
+    assert_eq!(field(&report, "/completed_at")?, &Value::Null);
+    assert_eq!(field(&report, "/finished")?, false);
+    assert_eq!(field(&report, "/ok")?, false);
+    assert_eq!(
+        field(&report, "/destinations/0/packs_stored")?,
+        &Value::Null
+    );
+    assert_eq!(field(&report, "/files")?, &Value::Null);
+    assert_eq!(
+        field(&report, "/reasons")?,
+        &json!(["Scan could not be prepared"])
+    );
+    Ok(())
+}
+
+#[test]
+fn json_preflight_failures_match_text_and_produce_no_document() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    for args in [&["run", "missing"][..], &["verify", "missing"]] {
+        status(&fx.run(args)?, 1)?;
+        let output = fx.command().args(args).arg("--json").output()?;
+        status(&output, 1)?;
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+    let lock = CatalogLock::try_acquire(&fx.config, "t")?;
+    for args in [&["run", "t"][..], &["verify", "t", "--repair"]] {
+        status(&fx.run(args)?, 75)?;
+        let output = fx.command().args(args).arg("--json").output()?;
+        status(&output, 75)?;
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+    drop(lock);
+    fs::write(fx.config.join("t.wkey"), b"invalid key cache")?;
+    for args in [&["run", "t"][..], &["verify", "t", "--repair"]] {
+        status(&fx.run(args)?, 1)?;
+        let output = fx.command().args(args).arg("--json").output()?;
+        status(&output, 1)?;
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+    for args in [
+        &["run", "t", "--json", "--dry-run"][..],
+        &["verify", "t", "--json", "--protection"],
+        &["verify", "t", "--json", "--version", "1"],
+    ] {
+        let output = fx.run(args)?;
+        status(&output, 2)?;
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+    Ok(())
+}
+
+fn assert_unexamined(document: &Value, id: usize, reason: &str) -> Result<()> {
+    let site = field(document, &format!("/destinations/{id}"))?;
+    assert_eq!(field(site, "/reason")?, reason);
+    for pointer in ["/packs", "/owed_chunks", "/catalog"] {
+        assert_eq!(field(site, pointer)?, &Value::Null, "{site}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_source_directory_explains_why_the_run_stopped() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let source = fx.source.parent().context("source directory")?;
+    status(
+        &fx.command()
+            .args(["edit", "t", "-d"])
+            .arg(source)
+            .output()?,
+        0,
+    )?;
+    fs::rename(source, fx.tmp.path().join("source-away"))?;
+    status(&fx.run(&["run", "t"])?, 1)?;
+    let report = object(&fx.run(&["run", "t", "--json"])?, 1)?;
+    assert_eq!(
+        field(&report, "/reasons")?,
+        &json!(["Source directory is missing"])
+    );
+    assert_eq!(field(&report, "/version")?, &Value::Null);
+    assert_eq!(field(&report, "/finished")?, false);
+    Ok(())
+}
+
+#[test]
+fn publication_failure_reports_the_already_committed_version() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let connection = rusqlite::Connection::open(fx.config.join("t.db"))?;
+    connection.execute_batch(
+        "CREATE TRIGGER reject_publication BEFORE INSERT ON Publications
+         BEGIN SELECT RAISE(ABORT, 'injected publication error'); END;",
+    )?;
+    drop(connection);
+    status(&fx.run(&["run", "t"])?, 1)?;
+    let output = fx.run(&["run", "t", "--json"])?;
+    let report = object(&output, 1)?;
+    assert_eq!(
+        field(&report, "/reasons")?,
+        &json!(["Catalog publication did not finish"])
+    );
+    assert_eq!(field(&report, "/version")?, 2);
+    assert_eq!(field(&report, "/finished")?, false);
+    assert!(field(&report, "/completed_at")?.is_string());
+    assert_eq!(field(&report, "/destinations/0/holds_latest")?, true);
+    assert_eq!(field(&report, "/destinations/0/sealed_latest")?, false);
+    assert_eq!(field(&report, "/destinations/0/state")?, "behind");
+    assert!(!String::from_utf8(output.stdout)?.contains("injected publication error"));
+    let status_report: Value = serde_json::from_slice(&fx.run(&["status", "t", "--json"])?.stdout)?;
+    assert_eq!(field(&status_report, "/latest/version")?, 2);
+    Ok(())
+}
+
+#[test]
+fn detached_destination_has_no_observations() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let connection = rusqlite::Connection::open(fx.config.join("t.db"))?;
+    let ident: [u8; 16] = connection.query_row(
+        "SELECT ident FROM Destinations WHERE dest_id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let target = DestinationKind::detached_target_of(DestinationKind::Filesystem, &ident);
+    connection.execute(
+        "UPDATE Destinations SET kind = 'detached', target = ?1 WHERE dest_id = 1",
+        [target],
+    )?;
+    drop(connection);
+    let status_report: Value = serde_json::from_slice(&fx.run(&["status", "t", "--json"])?.stdout)?;
+    let run = object(&fx.run(&["run", "t", "--json"])?, 0)?;
+    assert_eq!(field(&run, "/destinations/0/state")?, "detached");
+    for pointer in ["/id", "/label", "/kind"] {
+        let pointer = format!("/destinations/0{pointer}");
+        assert_eq!(field(&run, &pointer)?, field(&status_report, &pointer)?);
+    }
+    assert_eq!(field(&run, "/destinations/0/packs_stored")?, &Value::Null);
+    assert_eq!(field(&run, "/destinations/0/holds_latest")?, &Value::Null);
+    assert_eq!(field(&run, "/destinations/0/sealed_latest")?, &Value::Null);
+    let verify = object(&fx.run(&["verify", "t", "--json"])?, 0)?;
+    assert_unexamined(&verify, 0, "Destination is detached")?;
+    assert_eq!(field(&verify, "/destinations/0/refused")?, false);
+    assert_eq!(field(&verify, "/destinations/0/kind")?, "detached");
+    Ok(())
+}
+
+#[test]
+fn verify_explains_publication_gaps_at_a_behind_destination() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [disk, other] = fx.disks.as_slice() else {
+        anyhow::bail!("two disks expected")
+    };
+    let away = fx.tmp.path().join("away");
+    fs::rename(disk, &away)?;
+    status(&fx.run(&["run", "t", "--allow-absent"])?, 0)?;
+    fs::rename(away, disk)?;
+
+    let report = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
+    assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "unsealed");
+    let key = fx.config.join("t.wkey");
+    let held_key = fx.config.join("saved.wkey");
+    fs::rename(&key, &held_key)?;
+    let report = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
+    assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "unreached");
+    fs::rename(held_key, key)?;
+
+    let marker = only_entry(disk)?.join("destination");
+    fs::copy(only_entry(other)?.join("destination"), &marker)?;
+    status(&fx.run(&["verify", "t"])?, 1)?;
+    let report = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
+    assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "unsettled");
+    assert_eq!(
+        field(&report, "/destinations/0/catalog/head")?,
+        "not_this_destination"
+    );
+    assert_eq!(
+        field(&report, "/destinations/0/reason")?,
+        "Destination marker does not match the catalog"
+    );
+    let repaired = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
+    assert_eq!(field(&repaired, "/destinations/0/refused")?, true);
+    assert_unexamined(
+        &repaired,
+        0,
+        "Destination marker does not match the catalog",
+    )?;
+    fs::remove_file(marker)?;
+    let repaired = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
+    assert_unexamined(&repaired, 0, "Destination marker is missing")?;
+    Ok(())
+}
+
+#[test]
+fn stale_catalog_refuses_a_known_destination_with_a_newer_head() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let stale = fx.tmp.path().join("stale");
+    fs::create_dir(&stale)?;
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o700))?;
+    let db = stale.join("t.db");
+    let catalog = rusqlite::Connection::open(fx.config.join("t.db"))?;
+    catalog.execute(
+        "VACUUM INTO ?1",
+        [db.to_str().context("fixture catalog path")?],
+    )?;
+    drop(catalog);
+    fs::set_permissions(db, fs::Permissions::from_mode(0o600))?;
+    fs::copy(fx.config.join("t.wkey"), stale.join("t.wkey"))?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+
+    status(&command(&stale).args(["verify", "t"]).output()?, 1)?;
+    let report = object(
+        &command(&stale).args(["verify", "t", "--json"]).output()?,
+        1,
+    )?;
+    assert_eq!(
+        field(&report, "/destinations/0/catalog/head")?,
+        "unknown_head"
+    );
+    assert_eq!(
+        field(&report, "/destinations/0/reason")?,
+        "Destination holds a newer catalog"
+    );
+    let report = object(&command(&stale).args(["run", "t", "--json"]).output()?, 1)?;
+    assert_eq!(field(&report, "/finished")?, false);
+    assert_eq!(field(&report, "/version")?, &Value::Null);
+    assert_eq!(
+        field(&report, "/destinations/0/reason")?,
+        "Destination holds a newer catalog"
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_local_publication_state_explains_an_inconclusive_check() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    fs::remove_file(fx.config.join(".t.publish/1.1.state"))?;
+    status(&fx.run(&["verify", "t"])?, 1)?;
+    let verify = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
+    assert_eq!(field(&verify, "/destinations/0/catalog/head")?, "current");
+    assert_eq!(field(&verify, "/destinations/0/catalog/gap")?, &Value::Null);
+    assert_eq!(
+        field(&verify, "/destinations/0/reason")?,
+        "Local publication state is missing or invalid"
+    );
+    assert!(
+        field(&verify, "/reasons")?
+            .as_array()
+            .context("reasons")?
+            .contains(&json!("Local publication state is missing or invalid"))
+    );
+    Ok(())
+}
+
+#[test]
+fn repair_clears_the_reason_where_publication_succeeds() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [disk, _] = fx.disks.as_slice() else {
+        anyhow::bail!("two disks expected")
+    };
+    let state = fx.config.join(".t.publish");
+    fs::rename(&state, fx.config.join("saved-state"))?;
+    let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 0)?;
+    for index in 0..2 {
+        let site = field(&report, &format!("/destinations/{index}"))?;
+        assert_eq!(field(site, "/catalog/generation")?, 2);
+        assert_eq!(field(site, "/reason")?, &Value::Null);
+    }
+
+    fs::rename(state, fx.config.join("saved-state-after-repair"))?;
+    fs::rename(disk, fx.tmp.path().join("away"))?;
+    let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
+    assert_unexamined(&report, 0, "Disk destination is absent")?;
+    assert_eq!(field(&report, "/destinations/1/catalog/generation")?, 3);
+    assert_eq!(field(&report, "/destinations/1/reason")?, &Value::Null);
+    assert_eq!(
+        field(&report, "/reasons")?,
+        &json!([
+            "Disk destination is absent",
+            "Some checks or writes could not be completed"
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn repair_without_an_admitted_destination_has_no_source_counts() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [first, second] = fx.disks.as_slice() else {
+        anyhow::bail!("two disks expected")
+    };
+    let away = fx.tmp.path().join("away");
+    fs::rename(first, &away)?;
+    fs::rename(second, first)?;
+    fs::rename(away, second)?;
+
+    status(&fx.run(&["verify", "t", "--repair"])?, 1)?;
+    let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
+    for index in 0..2 {
+        let site = field(&report, &format!("/destinations/{index}"))?;
+        assert_eq!(field(site, "/refused")?, true);
+        assert_unexamined(
+            &report,
+            index,
+            "Destination marker does not match the catalog",
+        )?;
+    }
+    assert_eq!(field(&report, "/unrecoverable_contents")?, &Value::Null);
+    assert_eq!(field(&report, "/unreadable_sources")?, &Value::Null);
+    Ok(())
+}
+
+#[test]
+fn closed_stdout_returns_an_error_without_a_panic() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    for args in [["run", "t", "--json"], ["verify", "t", "--json"]] {
+        let (output, reader) = UnixStream::pair()?;
+        drop(reader);
+        let output = fx
+            .command()
+            .args(args)
+            .stdout(Stdio::from(OwnedFd::from(output)))
+            .output()?;
+        status(&output, 1)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("Broken pipe"), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+    status(&fx.run(&["verify", "t"])?, 0)?;
+    Ok(())
+}
+
+#[test]
+fn repair_counts_each_failed_source_read_across_versions() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [disk] = fx.disks.as_slice() else {
+        anyhow::bail!("one disk expected")
+    };
+    let first_pack = only_pack(disk)?;
+    fs::write(&fx.source, b"different contents")?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let packs = only_entry(disk)?.join("packs");
+    assert_eq!(file_count(&packs)?, 2);
+    for shard in fs::read_dir(packs)? {
+        for pack in fs::read_dir(shard?.path())? {
+            fs::remove_file(pack?.path())?;
+        }
+    }
+    assert!(!first_pack.exists());
+    fs::remove_file(&fx.source)?;
+    let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
+    assert_eq!(field(&report, "/unrecoverable_contents")?, 2);
+    let path = json!({"path": escaped_path(&fx.source)});
+    assert_eq!(
+        field(&report, "/unreadable_sources")?,
+        &sample(&[path.clone(), path])
+    );
+    assert_eq!(
+        field(&report, "/destinations/0/reason")?,
+        "Destination is owed chunks"
+    );
+    assert_eq!(
+        field(&report, "/reasons")?,
+        &json!(["Destinations are owed chunks"])
+    );
+    Ok(())
+}
+
+#[test]
+fn repair_limits_the_unreadable_source_sample() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let [disk] = fx.disks.as_slice() else {
+        anyhow::bail!("one disk expected")
+    };
+    let source = fx.source.parent().context("source directory")?;
+    for index in (0..100).rev() {
+        fs::write(source.join(format!("{index:03}")), format!("file {index}"))?;
+    }
+    status(
+        &fx.command()
+            .args(["edit", "t", "--rm-file"])
+            .arg(&fx.source)
+            .arg("--dir")
+            .arg(source)
+            .output()?,
+        0,
+    )?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    fs::remove_dir_all(only_entry(disk)?.join("packs"))?;
+    fs::remove_dir_all(source)?;
+
+    let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
+    let paths: Vec<_> = (0..100)
+        .map(|index| json!({"path": escaped_path(&source.join(format!("{index:03}")))}))
+        .collect();
+    assert_eq!(field(&report, "/unrecoverable_contents")?, 101);
+    assert_eq!(
+        field(&report, "/unreadable_sources")?,
+        &json!({"count": 101, "paths": paths, "truncated": true})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn verify_distinguishes_recovery_and_retention_gaps() -> Result<()> {
+    use backup::engine::{
+        create::{CreateBackupRequest, create},
+        recover::{Recovery, Selection},
+    };
+
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let tmp = tempfile::tempdir_in(base)?;
+    let base = tmp.path().canonicalize()?;
+    let original = base.join("original");
+    let recovered = base.join("recovered");
+    let source = base.join("file");
+    let disk = base.join("disk");
+    let address = disk.to_str().context("disk path")?;
+    fs::write(&source, FILE)?;
+    for dir in [&original, &recovered] {
+        fs::create_dir(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let created = create(CreateBackupRequest {
+        name: "t".into(),
+        config_dir: original.clone(),
+        directories: Vec::new(),
+        files: vec![source],
+        destinations: vec![address.into()],
+        retention: Vec::new(),
+    })?
+    .finish()?;
+    status(&command(&original).args(["run", "t"]).output()?, 0)?;
+    Recovery::begin(&recovered, "t")?
+        .recover(
+            address,
+            Selection::default(),
+            || Ok(created.recovery_phrase.into()),
+            |_| Ok(true),
+        )
+        .await?;
+    let report = object(
+        &command(&recovered)
+            .args(["verify", "t", "--json"])
+            .output()?,
+        1,
+    )?;
+    assert_eq!(
+        field(&report, "/destinations/0/catalog/gap")?,
+        "unpublished_since_recovery"
+    );
+    assert_eq!(field(&report, "/destinations/0/catalog/head")?, "current");
+    assert_eq!(
+        field(&report, "/destinations/0/catalog/checked")?,
+        &Value::Null
+    );
+
+    let connection = rusqlite::Connection::open(original.join("t.db"))?;
+    connection.execute(
+        "UPDATE Destinations SET prune_barrier_gen = floor_gen + 1",
+        [],
+    )?;
+    drop(connection);
+    let report = object(
+        &command(&original)
+            .args(["verify", "t", "--json"])
+            .output()?,
+        1,
+    )?;
+    assert_eq!(
+        field(&report, "/destinations/0/catalog/gap")?,
+        "retention_pending"
+    );
+    assert_eq!(
+        field(&report, "/destinations/0/reason")?,
+        "Retention publication is pending"
+    );
+    Ok(())
+}

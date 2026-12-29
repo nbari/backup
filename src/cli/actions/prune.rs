@@ -458,6 +458,7 @@ mod tests {
     async fn run_backup(globals: &GlobalArgs) -> Result<()> {
         run::handle(
             Action::Run {
+                json: false,
                 name: "t".into(),
                 gitignore: false,
                 no_ignore: false,

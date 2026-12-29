@@ -522,6 +522,7 @@ mod tests {
         let globals = GlobalArgs::new(&cfg, true);
         run::handle(
             Action::Run {
+                json: false,
                 name: "t".into(),
                 gitignore: false,
                 no_ignore: false,

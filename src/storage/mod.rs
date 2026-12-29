@@ -1333,6 +1333,14 @@ impl Store {
         }
     }
 
+    /// The object path before escaping it for a report.
+    pub(crate) fn report_path(&self, key: &ObjectKey) -> std::path::PathBuf {
+        match self {
+            Self::Local(store) => store.object_path(key),
+            Self::S3(store) => store.name(key).into(),
+        }
+    }
+
     /// This store, held to the place it is now: what is admitted as the
     /// destination on record is what the command goes on working with (see
     /// [`LocalStore::pinned`]).

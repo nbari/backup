@@ -7,7 +7,9 @@ use crate::{
         pack::repack::{self, Fetched, Repack},
         write::propose_repack,
     },
-    storage::{BlobCopy, PackEvidence, PackHash, read_pack, read_pack_evidence, spool::Spooled},
+    storage::{
+        BlobCopy, ObjectKey, PackEvidence, PackHash, read_pack, read_pack_evidence, spool::Spooled,
+    },
     utils::chunk::ChunkHash,
 };
 use anyhow::Result;
@@ -679,6 +681,12 @@ impl PackRun {
             };
             fail(&self.failures, index, &reason);
             writes.unreadable_holders.insert(holder.id);
+            if self.repair_details {
+                let issues = writes.repair_issues.entry(holder.id).or_default();
+                issues
+                    .unreadable
+                    .push(holder.store.report_path(&ObjectKey::Pack(hash, source.len)));
+            }
         }
         Ok(None)
     }
@@ -705,6 +713,15 @@ impl PackRun {
         let mut writes = self.writer.lock().await;
         writes.lost_copies += 1;
         writes.damaged_copies += usize::from(damaged);
+        if self.repair_details {
+            let issues = writes.repair_issues.entry(dest).or_default();
+            let paths = if damaged {
+                &mut issues.damaged
+            } else {
+                &mut issues.missing
+            };
+            paths.push(holder.store.report_path(&ObjectKey::Pack(hash, source.len)));
+        }
         salvage?;
         Ok(())
     }

@@ -34,13 +34,19 @@ use crate::{
         write::{Place, Recorder, reconcile_writes},
     },
     storage::{
-        BlobCopy, BlobStore, Generation, Namespace, ObjectKey, Store, check_object,
+        BlobCopy, BlobStore, DestinationKind, Generation, Namespace, ObjectKey, Store,
+        check_object,
         spool::{Scratch, Spool},
     },
     utils::{hash::BlobDigest, tag::CatalogKey},
 };
 use anyhow::{Result, anyhow};
-use std::{collections::HashSet, io::Write as _, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 mod heads;
 mod packs;
@@ -116,16 +122,61 @@ pub struct VerifyReport {
     /// The newest head at each destination against what the catalog knows of
     /// it (a check), or the generation on record once a repair is done.
     pub heads: Vec<HeadReport>,
+    pub(crate) started: bool,
+    pub(crate) sites: Vec<DestinationCheck>,
+    pub(crate) unreadable_sources: Option<Sample<PathBuf>>,
+    pub(crate) stop_reason: &'static str,
+    pub(crate) check_reasons: Vec<&'static str>,
+}
+
+pub(crate) struct DestinationCheck {
+    pub id: i64,
+    pub label: String,
+    pub kind: DestinationKind,
+    pub unavailable: bool,
+    pub reason: Option<&'static str>,
+    pub refused: bool,
+    pub packs: Option<PackCopiesChecked>,
+    pub pack_issues: ObjectIssues,
+    pub repaired: Option<usize>,
+    pub owed_chunks: Option<usize>,
+    pub catalog: CatalogCheck,
+}
+
+#[derive(Default)]
+pub(crate) struct ObjectIssues {
+    pub missing: Sample<PathBuf>,
+    pub damaged: Sample<PathBuf>,
+    pub unreadable: Sample<PathBuf>,
+}
+
+impl ObjectIssues {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.missing.merge(other.missing);
+        self.damaged.merge(other.damaged);
+        self.unreadable.merge(other.unreadable);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CatalogCheck {
+    pub checked: Option<usize>,
+    credited_generation: Option<u64>,
+    pub issues: ObjectIssues,
+    pub marker_checked: bool,
+    pub republished: Option<bool>,
+    pub reason: Option<&'static str>,
+    pub gap: Option<&'static str>,
 }
 
 /// Copy counts for a pack catalog.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct PackCopiesChecked {
     pub checked: usize,
     pub missing: usize,
-    /// Complete reads of recorded copies in a read-only check.
+    /// Complete reads of recorded copies during the initial pack check.
     pub read: CopyTotals,
-    /// Recorded copies that matched by size alone in a read-only check.
+    /// Recorded copies that matched by size alone during that check.
     pub size_only: CopyTotals,
 }
 
@@ -152,18 +203,27 @@ impl CopyTotals {
 /// there are, and the first [`Sample::KEPT`] of them in order, so that what
 /// is held does not grow with the backup and what is told does not depend on
 /// the order the checks completed in.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Sample {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample<T = String> {
     total: usize,
-    kept: Vec<String>,
+    kept: Vec<T>,
 }
 
-impl Sample {
+impl<T> Default for Sample<T> {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            kept: Vec::new(),
+        }
+    }
+}
+
+impl<T: Ord> Sample<T> {
     /// How many are kept.
     pub const KEPT: usize = 100;
 
     /// Count `item`, and keep it if it is among the first.
-    pub fn push(&mut self, item: String) {
+    pub fn push(&mut self, item: T) {
         self.total += 1;
         let at = self.kept.partition_point(|kept| *kept <= item);
         if at < Self::KEPT {
@@ -172,7 +232,7 @@ impl Sample {
         }
     }
 
-    fn merge(&mut self, sample: Self) {
+    pub(crate) fn merge(&mut self, sample: Self) {
         self.total += sample.more();
         self.extend(sample.kept);
     }
@@ -190,7 +250,7 @@ impl Sample {
 
     /// The ones kept, in order.
     #[must_use]
-    pub fn as_slice(&self) -> &[String] {
+    pub fn as_slice(&self) -> &[T] {
         &self.kept
     }
 
@@ -201,30 +261,30 @@ impl Sample {
     }
 
     /// The ones kept, in order.
-    pub fn iter(&self) -> std::slice::Iter<'_, String> {
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
         self.kept.iter()
     }
 }
 
-impl Extend<String> for Sample {
-    fn extend<I: IntoIterator<Item = String>>(&mut self, items: I) {
+impl<T: Ord> Extend<T> for Sample<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for item in items {
             self.push(item);
         }
     }
 }
 
-impl From<Vec<String>> for Sample {
-    fn from(items: Vec<String>) -> Self {
+impl<T: Ord> From<Vec<T>> for Sample<T> {
+    fn from(items: Vec<T>) -> Self {
         let mut sample = Self::default();
         sample.extend(items);
         sample
     }
 }
 
-impl<'a> IntoIterator for &'a Sample {
-    type Item = &'a String;
-    type IntoIter = std::slice::Iter<'a, String>;
+impl<'a, T> IntoIterator for &'a Sample<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.kept.iter()
@@ -241,7 +301,7 @@ impl PartialEq<Vec<String>> for Sample {
 
 impl VerifyReport {
     /// The report of a check that has found nothing yet.
-    fn of(destinations: usize) -> Self {
+    pub(crate) fn of(destinations: usize) -> Self {
         Self {
             destinations,
             pack_copies: PackCopiesChecked::default(),
@@ -263,7 +323,49 @@ impl VerifyReport {
             scratch_warnings: Vec::new(),
             probe_warnings: Vec::new(),
             heads: Vec::new(),
+            started: false,
+            sites: Vec::new(),
+            unreadable_sources: None,
+            stop_reason: "Verification could not finish checking the backup",
+            check_reasons: Vec::new(),
         }
+    }
+
+    fn begin(&mut self, configured: &[Destination], details: bool) {
+        self.started = true;
+        if details {
+            self.sites = configured
+                .iter()
+                .map(|dest| DestinationCheck {
+                    id: dest.id,
+                    label: dest.label(),
+                    kind: dest.kind,
+                    unavailable: false,
+                    reason: None,
+                    refused: false,
+                    packs: None,
+                    repaired: None,
+                    pack_issues: ObjectIssues::default(),
+                    owed_chunks: None,
+                    catalog: CatalogCheck::default(),
+                })
+                .collect();
+        }
+    }
+
+    fn catalog_checks(&mut self, checks: HashMap<i64, CatalogCheck>) {
+        for (id, catalog) in checks {
+            if let Some(site) = self.site(id) {
+                site.catalog.checked = catalog.checked;
+                site.catalog.credited_generation = catalog.credited_generation;
+                site.catalog.reason = catalog.reason;
+                site.catalog.issues.merge(catalog.issues);
+            }
+        }
+    }
+
+    fn site(&mut self, id: i64) -> Option<&mut DestinationCheck> {
+        self.sites.iter_mut().find(|site| site.id == id)
     }
 }
 
@@ -333,6 +435,7 @@ pub async fn verify_to(
 pub(crate) struct Reporting<'a> {
     pub outage_warning: Option<crate::storage::s3::OutageWarning>,
     pub progress: Option<&'a Progress>,
+    pub report: Option<&'a mut VerifyReport>,
 }
 
 pub(crate) async fn verify_reporting(
@@ -355,9 +458,13 @@ pub(crate) async fn verify_reporting(
     let catalog = open_catalog(&config_dir, name, repair)
         .map_err(|err| crate::db::space::configuration(err, &config_dir))?;
     check_catalog(&catalog.0).await?;
+    let mut plain = VerifyReport::of(0);
+    let details = reporting.report.is_some();
+    let report = reporting.report.unwrap_or(&mut plain);
     let pack_checks = packs::Checks {
         depth,
         progress: reporting.progress.filter(|_| depth != Depth::Size),
+        details,
     };
     verify_catalog(
         (&config_dir, name),
@@ -366,8 +473,10 @@ pub(crate) async fn verify_reporting(
         pack_checks,
         temp_dir,
         reporting.outage_warning,
+        report,
     )
-    .await
+    .await?;
+    Ok(std::mem::replace(report, VerifyReport::of(0)))
 }
 
 async fn verify_catalog(
@@ -377,7 +486,8 @@ async fn verify_catalog(
     pack_checks: packs::Checks<'_>,
     temp_dir: Option<&Path>,
     outage_warning: Option<crate::storage::s3::OutageWarning>,
-) -> Result<VerifyReport> {
+    report: &mut VerifyReport,
+) -> Result<()> {
     let repair = lock.is_some();
     // Told before anything is recorded: a temporary directory that a repair
     // cannot use.
@@ -385,12 +495,15 @@ async fn verify_catalog(
     // Read once: the destinations a check looks at are those it compares
     // with the destinations at its end.
     let configured = catalog.destinations()?;
+    let local = ((config_dir, name), &scratch);
+    report.begin(&configured, pack_checks.details);
     let (stores, refused) = stores_for(
         &catalog,
         &configured,
         lock.as_ref(),
         keys.as_ref(),
         outage_warning,
+        report,
     )
     .await?;
     let recorder = lock
@@ -407,8 +520,8 @@ async fn verify_catalog(
             &catalog.publication_credits()?,
             Some(recorder),
             stores.iter().chain(&identified),
-            pack_checks.depth,
-            ((config_dir, name), &scratch),
+            pack_checks,
+            local,
         )
         .await?
     } else {
@@ -430,17 +543,18 @@ async fn verify_catalog(
             public_key,
             scratch: &scratch,
         });
-    let mut report = VerifyReport::of(stores.len() + refused.len());
-    heads::check(repair, &catalog, &stores, (config_dir, name), &mut report).await?;
+    report.destinations = stores.len() + refused.len();
+    heads::check(repair, &catalog, &stores, (config_dir, name), report).await?;
     let outlets = outlets(&stores, &publications.blocked);
     let (reconciled, resumed) = match &publisher {
-        Some(publisher) => ready_stores(publisher, &stores, &outlets, &mut report).await?,
+        Some(publisher) => ready_stores(publisher, &stores, &outlets, report).await?,
         None => (Vec::new(), Vec::new()),
     };
 
     report.troubles.extend(refused);
-    let mut unresolved = unreconciled(reconciled, &mut report.troubles);
+    let mut unresolved = unreconciled(reconciled, report);
     report.troubles.merge(publications.troubles);
+    report.catalog_checks(publications.checks);
     report.republish_requested = publications.republish_requested;
     let repairing = keys
         .as_ref()
@@ -451,10 +565,6 @@ async fn verify_catalog(
             naming_key: &keys.naming_key,
             scratch: &scratch,
         });
-    // What the catalog was when a check began to go through the contents.
-    let began = (!repair)
-        .then(|| Began::of(&catalog, &configured))
-        .transpose()?;
     if let Some(repairing) = repairing {
         let skipped_log = config_dir.join(format!("{name}-repair-skipped_files.log"));
         Box::pin(packs::repair(
@@ -462,25 +572,20 @@ async fn verify_catalog(
             pack_checks,
             &stores,
             &identified,
-            &mut report,
+            report,
             &mut unresolved,
             &skipped_log,
         ))
         .await?;
     } else {
-        packs::check(&catalog, pack_checks, &stores, &mut report).await?;
-    }
-    if let Some(began) = &began {
-        // What a check tells is lacking: the published catalogs as they are
-        // credited once it has gone through the contents, and the latest
-        // version by then. A repair tells what it could not put right.
-        published_last(
+        check_destinations(
             &catalog,
-            (&stores, stores.iter().chain(&identified)),
-            pack_checks.depth,
-            began,
-            &mut report,
-            ((config_dir, name), &scratch),
+            &configured,
+            &stores,
+            &identified,
+            pack_checks,
+            report,
+            local,
         )
         .await?;
     }
@@ -490,19 +595,46 @@ async fn verify_catalog(
     }
     if let Some(publisher) = &publisher {
         pack_checks
-            .publish(publisher, &outlets, resumed, publications.lost, &mut report)
+            .publish(publisher, &outlets, resumed, publications.lost, report)
             .await?;
         report.heads = heads::admitted(&catalog, &configured, &stores)?;
     }
 
-    Ok(report)
+    Ok(())
 }
 
-fn unreconciled(reconciled: Troubles, troubles: &mut Sample) -> HashSet<i64> {
+async fn check_destinations(
+    catalog: &SqliteCatalog,
+    configured: &[Destination],
+    stores: &[Dest],
+    identified: &[Dest],
+    checks: packs::Checks<'_>,
+    report: &mut VerifyReport,
+    local: ((&Path, &str), &Scratch),
+) -> Result<()> {
+    let began = Began::of(catalog, configured)?;
+    packs::check(catalog, checks, stores, report).await?;
+    // Compare publication credit and the catalog's latest version after the pack checks.
+    published_last(
+        catalog,
+        (stores, stores.iter().chain(identified)),
+        checks,
+        &began,
+        report,
+        local,
+    )
+    .await
+}
+
+fn unreconciled(reconciled: Troubles, report: &mut VerifyReport) -> HashSet<i64> {
     reconciled
         .into_iter()
         .map(|(id, trouble)| {
-            troubles.push(trouble);
+            if let Some(site) = report.site(id) {
+                site.reason
+                    .get_or_insert("Earlier pack writes could not be confirmed");
+            }
+            report.troubles.push(trouble);
             id
         })
         .collect()
@@ -601,13 +733,41 @@ async fn stores_for(
     lock: Option<&Arc<CatalogLock>>,
     keys: Option<&Keys>,
     outage_warning: Option<crate::storage::s3::OutageWarning>,
+    report: &mut VerifyReport,
 ) -> Result<(Vec<Dest>, Vec<Refusal>)> {
     let (stores, unopened) = usable_stores(catalog, configured, lock)?;
+    for refusal in &unopened {
+        if let Some(site) = report.site(refusal.id) {
+            site.note_refusal(refusal);
+        }
+    }
+    if stores.is_empty() {
+        let why: Vec<String> = unopened.into_iter().map(|refusal| refusal.why).collect();
+        report.troubles.extend(why.iter().cloned());
+        report.stop_reason = if why.is_empty() {
+            "No destination is configured at a place"
+        } else {
+            "No destination could be opened"
+        };
+        return Err(if why.is_empty() {
+            anyhow!("no destination of the backup is at a place")
+        } else {
+            anyhow!(
+                "no destination of the backup can be looked at: {}",
+                why.join("; ")
+            )
+        });
+    }
     if lock.is_some() {
         let keys = keys.ok_or_else(|| anyhow!("A repair needs the keys of the backup"))?;
         let (admitted, mut refused) = admit_stores(catalog, stores, &keys.catalog_key).await?;
         for dest in &admitted {
             dest.store.admitted_for_writes(outage_warning);
+        }
+        for refusal in &refused {
+            if let Some(site) = report.site(refusal.id) {
+                site.note_refusal(refusal);
+            }
         }
         refused.extend(unopened);
         Ok((admitted, refused))
@@ -623,6 +783,14 @@ struct Lost {
     generation: u64,
     /// What is lost, in words.
     what: String,
+}
+
+impl DestinationCheck {
+    fn note_refusal(&mut self, refusal: &Refusal) {
+        self.refused = true;
+        self.unavailable = refusal.unavailable;
+        self.reason = Some(refusal.reason);
+    }
 }
 
 impl Refusal {
@@ -643,6 +811,7 @@ impl Refusal {
 /// What [`check_published`] found.
 #[derive(Default)]
 struct Published {
+    checks: HashMap<i64, CatalogCheck>,
     /// The destinations whose published catalog or head is gone or damaged.
     lost: Vec<Lost>,
     /// What could not be looked at.
@@ -659,7 +828,7 @@ async fn check_published<'a>(
     credits: &PublicationCredits,
     recorder: Option<&Recorder>,
     stores: impl Iterator<Item = &'a Dest>,
-    depth: Depth,
+    checks: packs::Checks<'_>,
     local: ((&Path, &str), &Scratch),
 ) -> Result<Published> {
     let mut found = Published::default();
@@ -669,6 +838,10 @@ async fn check_published<'a>(
              {generation} (check inconclusive)"
         ));
         found.blocked.insert(id);
+        if checks.details {
+            found.checks.entry(id).or_default().reason =
+                Some("Local publication evidence is inconsistent");
+        }
     }
     for dest in stores {
         if let Some(credit) = credits
@@ -676,7 +849,7 @@ async fn check_published<'a>(
             .iter()
             .find(|credit| credit.dest_id == dest.id)
         {
-            check_credited(local, recorder, dest, *credit, depth, &mut found).await?;
+            check_credited(local, recorder, dest, *credit, checks, &mut found).await?;
         }
     }
     Ok(found)
@@ -687,14 +860,20 @@ async fn check_credited(
     recorder: Option<&Recorder>,
     dest: &Dest,
     credit: CreditedPublication,
-    depth: Depth,
+    checks: packs::Checks<'_>,
     found: &mut Published,
 ) -> Result<()> {
     let generation = Generation::new(credit.generation)?;
     let before = found.troubles.len();
     let mut checked = ClosureCheck {
         dest,
-        depth,
+        depth: checks.depth,
+        detail: checks.details.then(|| {
+            let detail = found.checks.entry(dest.id).or_default();
+            detail.checked = Some(0);
+            detail.credited_generation = Some(credit.generation);
+            detail
+        }),
         generation,
         lost: None,
         troubles: &mut found.troubles,
@@ -727,8 +906,16 @@ async fn check_credited(
             checked.pieces(&closure, &mut lost_pieces).await;
             false
         }
-        Evidence::Lost => true,
+        Evidence::Lost => {
+            if let Some(detail) = &mut checked.detail {
+                detail.reason = Some("Local publication state is missing or invalid");
+            }
+            true
+        }
         Evidence::Unread(err) => {
+            if let Some(detail) = &mut checked.detail {
+                detail.reason = Some("Local publication state could not be read");
+            }
             checked.troubles.push(format!(
                 "{}: cannot read the local publication state for generation {generation}: {err:#}",
                 dest.display_name()
@@ -791,6 +978,7 @@ pub(super) async fn checked_retention_credit(
     let mut check = ClosureCheck {
         dest: &dest,
         depth: Depth::Bytes,
+        detail: None,
         generation: Generation::new(credit.generation)?,
         lost: None,
         troubles: &mut troubles,
@@ -811,6 +999,7 @@ struct ClosureCheck<'a> {
     depth: Depth,
     generation: Generation,
     lost: Option<String>,
+    detail: Option<&'a mut CatalogCheck>,
     troubles: &'a mut Sample,
 }
 
@@ -832,7 +1021,22 @@ impl ClosureCheck<'_> {
         digest: BlobDigest,
         depth: Depth,
     ) -> bool {
-        let status = match look_at(&self.dest.store, key, digest, depth).await {
+        let found = look_at(&self.dest.store, key, digest, depth).await;
+        if let Some(detail) = &mut self.detail {
+            if !matches!(found, BlobCopy::Unread(_)) {
+                *detail.checked.get_or_insert(0) += 1;
+            }
+            let issues = match found {
+                BlobCopy::Blob(()) => None,
+                BlobCopy::Gone => Some(&mut detail.issues.missing),
+                BlobCopy::Damaged => Some(&mut detail.issues.damaged),
+                BlobCopy::Unread(_) => Some(&mut detail.issues.unreadable),
+            };
+            if let Some(issues) = issues {
+                issues.push(self.dest.store.report_path(key));
+            }
+        }
+        let status = match found {
             BlobCopy::Blob(()) => return false,
             BlobCopy::Gone => "gone",
             BlobCopy::Damaged => "damaged",
@@ -864,6 +1068,9 @@ impl ClosureCheck<'_> {
             let piece = match piece {
                 Ok(piece) => piece.sealed,
                 Err(err) => {
+                    if let Some(detail) = &mut self.detail {
+                        detail.reason = Some("Local publication piece list could not be read");
+                    }
                     self.troubles.push(format!(
                         "{}: cannot read the piece list for generation {}: {err:#}",
                         self.dest.display_name(),
@@ -920,6 +1127,7 @@ async fn check_pending_evidence(
     pending: &[PendingPagedPublication],
     began: &Began,
     found: &mut Published,
+    details: bool,
 ) {
     for publication in pending {
         let id = publication.publication.dest_id;
@@ -930,6 +1138,10 @@ async fn check_pending_evidence(
             Evidence::Lost => "missing or invalid".to_string(),
             Evidence::Unread(err) => format!("unreadable: {err:#}"),
         };
+        if details {
+            found.checks.entry(id).or_default().reason =
+                Some("Local state for a pending publication is missing or unreadable");
+        }
         let name = label.map_or_else(
             || format!("destination {id}"),
             |(_, name, _)| crate::utils::format::escaped_text(name),
@@ -961,7 +1173,7 @@ const PUBLISHED_TRIES: usize = 3;
 async fn published_last<'a>(
     catalog: &SqliteCatalog,
     (admitted, looked_at): (&[Dest], impl Iterator<Item = &'a Dest> + Clone),
-    depth: Depth,
+    checks: packs::Checks<'_>,
     began: &Began,
     report: &mut VerifyReport,
     local: ((&Path, &str), &Scratch),
@@ -972,11 +1184,18 @@ async fn published_last<'a>(
     let mut settled = false;
     for _ in 0..PUBLISHED_TRIES {
         let evidence = catalog.publication_evidence()?;
-        let mut found = check_published(&evidence.0, None, looked_at.clone(), depth, local).await?;
-        check_pending_evidence(local, &evidence.1, began, &mut found).await;
+        let mut found =
+            check_published(&evidence.0, None, looked_at.clone(), checks, local).await?;
+        check_pending_evidence(local, &evidence.1, began, &mut found, checks.details).await;
         let gaps = unpublished(catalog, admitted, &evidence.0, found.lost, &heads)?;
         if catalog.publication_evidence()? == evidence {
             report.troubles.merge(found.troubles);
+            report.catalog_checks(found.checks);
+            for (id, gap) in gaps.by_destination {
+                if let Some(site) = report.site(id) {
+                    site.catalog.gap = Some(gap);
+                }
+            }
             report.lost_catalogs = gaps.lacking;
             report.unpublished_since_recovery = gaps.since_recovery;
             report.unreached_catalogs = gaps.unreached;
@@ -987,6 +1206,9 @@ async fn published_last<'a>(
         }
     }
     if !settled {
+        report
+            .check_reasons
+            .push("Catalog publications changed during the check");
         report.troubles.push(
             "catalog publications changed while they were looked at: \
              check again once no run is publishing"
@@ -997,6 +1219,9 @@ async fn published_last<'a>(
     if let Some(latest) = now.latest
         && began.latest != Some(latest)
     {
+        report
+            .check_reasons
+            .push("A new version was recorded during the check");
         report.troubles.push(format!(
             "version {latest} was completed while the check went through the contents: check \
              again once no run is going on"
@@ -1004,10 +1229,16 @@ async fn published_last<'a>(
     }
     if now.destinations != began.destinations {
         report
+            .check_reasons
+            .push("Destinations changed during the check");
+        report
             .troubles
             .push("the destinations were changed while the check went on: check again".to_string());
     }
     if now.losses != began.losses {
+        report
+            .check_reasons
+            .push("A copy was recorded lost during the check");
         report.troubles.push(
             "a copy on record was recorded lost while the check went on: check again once no \
              repair is going on"
@@ -1044,6 +1275,7 @@ impl Began {
 
 /// What a check found lacking of the published catalogs, in words.
 struct Gaps {
+    by_destination: Vec<(i64, &'static str)>,
     /// The catalogs and heads that are lost, and the destinations where no
     /// catalog published there seals the latest version.
     lacking: Vec<String>,
@@ -1144,6 +1376,7 @@ fn unpublished(
         .map(|dest| dest.id)
         .filter(|id| !credits.inconsistent.iter().any(|(dest, _)| dest == id))
         .collect();
+    let mut by_destination = Vec::new();
     let mut lacking = Vec::new();
     let mut since_recovery = Vec::new();
     let mut not_looked_at = Vec::new();
@@ -1156,6 +1389,7 @@ fn unpublished(
                 // A pending retention raises the seal on purpose, so a seal
                 // gap there may be only that, or also a copy no published
                 // catalog maps: recovery from there is not confirmed.
+                by_destination.push((id, "retention_pending"));
                 pending.push(if behind && alone {
                     format!(
                         "{}: retention publication is pending; recovering the latest version \
@@ -1167,21 +1401,37 @@ fn unpublished(
                 });
             } else if behind && alone {
                 match behind_at(catalog, dest, heads)? {
-                    Behind::Lacking(told) => lacking.push(told),
-                    Behind::SinceRecovery(told) => since_recovery.push(told),
-                    Behind::Unreached(told) => not_looked_at.push(told),
-                    Behind::Unsettled(told) => unsettled.push(told),
+                    Behind::Lacking(told) => {
+                        by_destination.push((id, "unsealed"));
+                        lacking.push(told);
+                    }
+                    Behind::SinceRecovery(told) => {
+                        by_destination.push((id, "unpublished_since_recovery"));
+                        since_recovery.push(told);
+                    }
+                    Behind::Unreached(told) => {
+                        by_destination.push((id, "unreached"));
+                        not_looked_at.push(told);
+                    }
+                    Behind::Unsettled(told) => {
+                        by_destination.push((id, "unsettled"));
+                        unsettled.push(told);
+                    }
                 }
             }
         }
     }
-    lacking.extend(lost.into_iter().map(|lost| lost.what));
+    for lost in lost {
+        by_destination.push((lost.dest_id, "lost"));
+        lacking.push(lost.what);
+    }
     lacking.sort();
     since_recovery.sort();
     not_looked_at.sort();
     unsettled.sort();
     pending.sort();
     Ok(Gaps {
+        by_destination,
         lacking,
         since_recovery,
         unreached: not_looked_at,
@@ -1241,19 +1491,40 @@ impl packs::Checks<'_> {
         if let Some(progress) = self.progress {
             progress.show(crate::engine::progress::Phase::Publish);
         }
+        report.stop_reason = "Repair could not finish publishing the catalog";
         let outcome = publish(publisher, outlets).await;
         if let Some(progress) = self.progress {
             progress.show(crate::engine::progress::Phase::Idle);
         }
         let outcome = outcome?;
-        // A newer confirmed publication puts the lost generation right.
+        for outlet in outlets {
+            if let Some(site) = report.site(outlet.dest_id) {
+                site.catalog.republished = Some(false);
+            }
+        }
+        // Compare credits after both new and resumed publications.
         let credits = publisher.recorder.call(SqliteCatalog::destinations).await?;
+        for destination in &credits {
+            if let Some(site) = report.site(destination.id)
+                && let Some(before) = site.catalog.credited_generation
+                && u64::try_from(destination.heads.acked_gen).is_ok_and(|acked| acked > before)
+            {
+                site.catalog.reason = None;
+            }
+        }
+        // A newer confirmed publication puts the lost generation right.
         for lost in lost {
             let replaced = credits.iter().any(|destination| {
                 destination.id == lost.dest_id
                     && u64::try_from(destination.heads.acked_gen)
                         .is_ok_and(|acked| acked > lost.generation)
             });
+            if let Some(site) = report.site(lost.dest_id) {
+                site.catalog.republished = Some(replaced);
+                if !replaced {
+                    site.catalog.gap = Some("lost");
+                }
+            }
             if replaced {
                 report.republished.push(lost.what);
             } else {
@@ -1261,6 +1532,12 @@ impl packs::Checks<'_> {
             }
         }
         let outstanding = outcome.outstanding(resumed);
+        for (id, _) in outstanding.iter().chain(&outcome.troubles) {
+            if let Some(site) = report.site(*id) {
+                site.reason
+                    .get_or_insert("Catalog publication did not finish");
+            }
+        }
         report.troubles.extend(
             outstanding
                 .into_iter()
@@ -1362,7 +1639,10 @@ fn usable_stores(
         // to be the backup's: it is not looked at, not even by a check.
         if destination.kind == crate::storage::DestinationKind::S3 && destination.ident.is_none() {
             unopened.push(Refusal {
+                id: destination.id,
                 identified: None,
+                unavailable: true,
+                reason: "Destination was never enrolled",
                 why: format!(
                     "{} was never enrolled (`backup edit` removes it and adds it again); \
                      nothing there was checked or repaired",
@@ -1379,7 +1659,14 @@ fn usable_stores(
             }
             Err(err) => {
                 unopened.push(Refusal {
+                    id: destination.id,
                     identified: None,
+                    unavailable: true,
+                    reason: if crate::storage::not_mounted(&err) {
+                        "Disk destination is absent"
+                    } else {
+                        "Destination could not be opened"
+                    },
                     why: format!(
                         "{}: {err:#}; nothing there was checked or repaired",
                         destination.display_label()
@@ -1399,18 +1686,6 @@ fn usable_stores(
             seen: 0,
         });
     }
-    if stores.is_empty() {
-        let why: Vec<String> = unopened.into_iter().map(|refusal| refusal.why).collect();
-        return Err(if why.is_empty() {
-            anyhow!("no destination of the backup is at a place")
-        } else {
-            anyhow!(
-                "no destination of the backup can be looked at: {}",
-                why.join("; ")
-            )
-        });
-    }
-
     Ok((stores, unopened))
 }
 
@@ -1437,10 +1712,18 @@ async fn admit_stores(
                 seen: admission.seen,
                 ..dest
             }),
-            Err(err) => refused.push(Refusal {
-                identified: destination::identified_store(&err).map(|store| Dest { store, ..dest }),
-                why: format!("{err:#}; the destination cannot be written"),
-            }),
+            Err(err) => {
+                let id = dest.id;
+                let identified =
+                    destination::identified_store(&err).map(|store| Dest { store, ..dest });
+                refused.push(Refusal {
+                    id,
+                    unavailable: identified.is_none(),
+                    identified,
+                    reason: destination::admission_reason(&err),
+                    why: format!("{err:#}; the destination cannot be written"),
+                });
+            }
         }
     }
     Ok((admitted, refused))
@@ -1448,6 +1731,9 @@ async fn admit_stores(
 
 /// A destination that a repair refused.
 struct Refusal {
+    id: i64,
+    reason: &'static str,
+    unavailable: bool,
     /// When it holds its own marker: the destination, its store held
     /// to the namespace in which the marker was found.
     identified: Option<Dest>,
@@ -3067,7 +3353,15 @@ mod tests {
             let catalog = fx.catalog()?;
             let configured = catalog.destinations()?;
             let began = Began::of(&catalog, &configured)?;
-            let (stores, _) = stores_for(&catalog, &configured, None, None, None).await?;
+            let (stores, _) = stores_for(
+                &catalog,
+                &configured,
+                None,
+                None,
+                None,
+                &mut VerifyReport::of(0),
+            )
+            .await?;
             let scratch = Scratch::new(&fx.cfg);
             let mut report = VerifyReport::of(stores.len());
             let stepper = Stepper::hold().await?;
@@ -3076,7 +3370,7 @@ mod tests {
                 let check = published_last(
                     &catalog,
                     (&stores, std::iter::empty()),
-                    Depth::Size,
+                    packs::Checks::plain(),
                     &began,
                     &mut report,
                     ((&fx.cfg, "t"), &scratch),
@@ -3460,13 +3754,15 @@ mod tests {
     fn a_sample_keeps_the_first_and_counts_the_rest() {
         let mut sample = Sample::default();
         assert!(sample.is_empty());
-        let all = Sample::KEPT * 3;
+        let all = Sample::<String>::KEPT * 3;
         for n in (0..all).rev() {
             sample.push(format!("{n:04}"));
         }
         assert_eq!(sample.len(), all);
-        assert_eq!(sample.more(), all - Sample::KEPT);
-        let first: Vec<String> = (0..Sample::KEPT).map(|n| format!("{n:04}")).collect();
+        assert_eq!(sample.more(), all - Sample::<String>::KEPT);
+        let first: Vec<String> = (0..Sample::<String>::KEPT)
+            .map(|n| format!("{n:04}"))
+            .collect();
         assert_eq!(sample.as_slice(), first.as_slice());
         assert_ne!(sample, first);
         assert_eq!(Sample::from(first.clone()), first);
@@ -3808,7 +4104,7 @@ mod tests {
                 published_last(
                     catalog,
                     (stores, stores.iter()),
-                    Depth::Size,
+                    packs::Checks::plain(),
                     &began,
                     &mut report,
                     local,
@@ -3839,7 +4135,7 @@ mod tests {
         published_last(
             &catalog,
             (&stores, stores.iter()),
-            Depth::Size,
+            packs::Checks::plain(),
             &began,
             &mut report,
             local,
@@ -3866,7 +4162,7 @@ mod tests {
         published_last(
             &catalog,
             (&stores, stores.iter()),
-            Depth::Size,
+            packs::Checks::plain(),
             &began,
             &mut report,
             local,

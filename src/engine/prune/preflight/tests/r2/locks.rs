@@ -286,6 +286,7 @@ async fn an_unreadable_locked_closure_does_not_hold_back_a_released_pack() -> Re
 pub(super) async fn deep_verify_and_restore(fx: &Fixture, slot: &str) -> Result<()> {
     actions::verify::handle(
         Action::Verify {
+            json: false,
             name: "t".into(),
             repair: false,
             temp_dir: None,

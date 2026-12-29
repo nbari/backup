@@ -154,3 +154,71 @@ there off record:
   `<prefix>.tmp/<namespace>/probe-*` (`<namespace>.tmp/probe-*` without a
   prefix). Target `<prefix>.tmp/` with the R2 lifecycle rule for these
   leftovers. A bucket lock can delay both kinds of cleanup.
+
+## Verify JSON report
+
+`backup verify NAME --json` writes one object to stdout, including with
+`-q`. Progress, warnings, prompts and errors go to stderr. As with
+`status --json`, stdout is empty when verification cannot start, for example
+if the catalog cannot be opened, a repair cannot take the writer lock, or
+it cannot unlock the backup. Once it starts examining destinations, the
+command reports results even when it finds damage or has to stop.
+`--protection` conflicts with `--json`.
+
+With `--part K/N`, only the requested part gets a full pack read, the other
+packs get size checks, and credited publications still get full checks.
+A successful part check alone gives no full-read result for the other parts.
+
+Within one schema number, fields are only added.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | integer | Report schema, currently 1. |
+| `name` | string | Backup name. |
+| `ok` | boolean | True on exit 0 at the requested depth and scope, as in text mode. |
+| `reasons` | array of strings | Short explanations when `ok` is false. Empty on success. |
+| `finished` | boolean | Whether verification reached the end. It can be true with `ok: false` when the check found damage or other trouble. |
+| `depth` | string | `size` for the default check or `deep` for `--deep`, including a part check. |
+| `part` | object or null | The requested one-based integer `part` and integer `of`, or null without `--part`. |
+| `partial` | boolean | True when `--part` selects less than a full deep check. |
+| `repair` | boolean | Whether repair was requested. |
+| `troubles` | integer | Problems the command counted while trying to check, repair or publish. Damage and missing copies have their own counts. |
+| `unrecoverable_contents` | integer or null | Content objects still missing chunks after repair. Null for a read-only check, when no destination was admitted, or when pack repair did not finish. |
+| `unreadable_sources` | object or null | Path sample of source reads that failed while resealing, with up to 100 examples. The count is the number of failed read attempts. The same path can count more than once, for example when resealing different versions. Null for a read-only check, when no destination was admitted, or when pack repair did not finish. |
+| `destinations` | array of objects | Results per destination, in configuration order. |
+
+| Destination field | Type | Meaning |
+|---|---|---|
+| `id` | integer | Destination ID, as in `status --json`. |
+| `label` | string | Destination label, as in `status --json`. |
+| `kind` | string | `filesystem`, `s3` or `detached`, as in `status --json`. |
+| `refused` | boolean | Whether the command could not open the destination or a repair refused to write there. |
+| `reason` | string or null | Brief explanation for a refusal, a remaining problem, or a detached destination. Null where no explanation applies. Detailed errors appear on stderr. |
+| `packs` | object or null | Pack check results, described below. Null when pack checks did not run there. |
+| `owed_chunks` | integer or null | Chunks owed by the catalog at this destination, after repair if requested. Null when coverage could not be checked. A read-only check reports physical pack loss separately and leaves the catalog's counts as recorded. |
+| `catalog` | object or null | Catalog and marker results, described below. Null when those checks could not run, for example when a disk is away. |
+
+| Pack field | Type | Meaning |
+|---|---|---|
+| `checked` | integer | Recorded copies whose initial check reached a definite result. |
+| `read`, `size_only` | object | Integer `copies` and `bytes` for full reads at the recorded length and successful size-only comparisons, respectively. |
+| `issues` | object | Pack path samples described below. |
+| `repaired` | integer or null | Pack copies counted by salvage, copy or reseal. Null for a read-only check or when repair did not get to supply packs there. |
+
+| Catalog field | Type | Meaning |
+|---|---|---|
+| `head` | string or null | `current`, `ahead`, `empty`, `not_this_destination`, `unknown_head`, `no_usable_key_cache`, `not_admitted` or `not_checked`. `ahead` means this catalog recognizes a head newer than its record. Null when there is no head result. |
+| `generation` | integer or null | Generation of the current or recognized newer head observed by a check, or the floor on record after repair. A check can observe a recognized head above `status --json`'s `floor_generation`. Null when neither applies. |
+| `checked` | integer or null | Credited publication objects whose check reached a definite result. Null when there was no credited publication to check or that check did not run. |
+| `issues` | object or null | Publication and marker path samples. Null when no objects were examined. |
+| `republished` | boolean or null | Whether a repair confirmed a new publication after finding a credited publication lost. Null when this was not assessed, including during read-only checks. |
+| `gap` | string or null | `lost`, `unsealed`, `unpublished_since_recovery`, `unreached`, `unsettled` or `retention_pending` when the command found a publication gap. Null otherwise. |
+
+Each `issues` object contains `missing`, `damaged` and `unreadable` path
+samples. Paths in `issues.*.paths` name absolute filesystem paths for disk
+destinations and object keys for S3 destinations. Each sample has an integer
+`count`, an array `paths` with up to 100 examples ordered by path, and a
+boolean `truncated` when the count exceeds the number shown. Each example
+has a string `path` escaped as in text output. A string `bytes` gives the
+original bytes in lowercase hexadecimal when the path is invalid UTF-8 or
+its escaped spelling differs. Otherwise `bytes` is omitted.

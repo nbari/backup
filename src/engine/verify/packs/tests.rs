@@ -619,6 +619,7 @@ async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
     check(
         &catalog,
         Checks {
+            details: false,
             depth: Depth::Size,
             progress: None,
         },
@@ -631,7 +632,7 @@ async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
     published_last(
         &catalog,
         (&stores, stores.iter()),
-        Depth::Size,
+        Checks::plain(),
         &began,
         &mut report,
         ((backup.root(), "t"), &Scratch::new(backup.root())),

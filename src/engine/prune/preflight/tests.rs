@@ -217,6 +217,7 @@ impl Fixture {
     async fn run(&self) -> Result<()> {
         actions::run::handle(
             Action::Run {
+                json: false,
                 name: "t".into(),
                 gitignore: false,
                 no_ignore: false,
@@ -385,6 +386,7 @@ async fn run_and_verify(fx: &Fixture) -> Result<()> {
     for repair in [false, true] {
         actions::verify::handle(
             Action::Verify {
+                json: false,
                 name: "t".into(),
                 repair,
                 temp_dir: None,
@@ -1700,6 +1702,7 @@ async fn live_prune_with_routine_key_reclaims_both_destinations_and_restores_kep
 async fn run_verify(fx: &Fixture, deep: bool) -> Result<()> {
     actions::verify::handle(
         Action::Verify {
+            json: false,
             name: "t".into(),
             repair: false,
             temp_dir: None,
