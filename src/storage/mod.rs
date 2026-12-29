@@ -972,11 +972,20 @@ pub(crate) async fn read_pack_evidence<S: BlobStore>(
 /// # Errors
 /// Returns an error if the comparison cannot be run.
 pub async fn check_pack<S: BlobStore>(store: &S, hash: PackHash, len: u64) -> Result<BlobCopy<()>> {
+    Ok(check_pack_with_read(store, hash, len).await?.0)
+}
+
+/// Also return the bytes in a complete read of the object at the pack name.
+pub(crate) async fn check_pack_with_read<S: BlobStore>(
+    store: &S,
+    hash: PackHash,
+    len: u64,
+) -> Result<(BlobCopy<()>, Option<u64>)> {
     let digest = BlobDigest {
         hash: *hash.as_bytes(),
         len,
     };
-    check_object(store, &ObjectKey::Pack(hash, len), digest).await
+    check_object_with_read(store, &ObjectKey::Pack(hash, len), digest).await
 }
 
 /// Read an entire object, such as a sealed manifest or piece used in
@@ -990,7 +999,7 @@ pub async fn read_object<S: BlobStore>(
     digest: BlobDigest,
     scratch: &Scratch,
 ) -> Result<BlobCopy<Spooled>> {
-    let found = Box::pin(fetch(store, key, digest.len, scratch.spool())).await?;
+    let (found, _) = Box::pin(fetch(store, key, digest.len, scratch.spool())).await?;
     Ok(match found {
         BlobCopy::Blob((spool, tag)) => {
             let blob = spool.finish();
@@ -1016,15 +1025,31 @@ pub async fn check_object<S: BlobStore>(
     key: &ObjectKey,
     digest: BlobDigest,
 ) -> Result<BlobCopy<()>> {
-    Ok(
-        match Box::pin(fetch(store, key, digest.len, BlobDigester::default())).await? {
-            BlobCopy::Blob((digester, _)) if digester.digest() == digest => BlobCopy::Blob(()),
-            BlobCopy::Blob((_, tag)) => Box::pin(other_bytes(store, key, digest.len, tag)).await,
-            BlobCopy::Damaged => BlobCopy::Damaged,
-            BlobCopy::Gone => BlobCopy::Gone,
-            BlobCopy::Unread(err) => BlobCopy::Unread(err),
-        },
-    )
+    Ok(check_object_with_read(store, key, digest).await?.0)
+}
+
+async fn check_object_with_read<S: BlobStore>(
+    store: &S,
+    key: &ObjectKey,
+    digest: BlobDigest,
+) -> Result<(BlobCopy<()>, Option<u64>)> {
+    let (found, compared) =
+        Box::pin(fetch(store, key, digest.len, BlobDigester::default())).await?;
+    Ok(match found {
+        BlobCopy::Blob((digester, tag)) => {
+            let read = digester.digest();
+            let found = if read == digest {
+                BlobCopy::Blob(())
+            } else {
+                Box::pin(other_bytes(store, key, digest.len, tag)).await
+            };
+            let bytes = (!matches!(found, BlobCopy::Unread(_))).then_some(read.len);
+            (found, bytes)
+        }
+        BlobCopy::Damaged => (BlobCopy::Damaged, compared),
+        BlobCopy::Gone => (BlobCopy::Gone, None),
+        BlobCopy::Unread(err) => (BlobCopy::Unread(err), None),
+    })
 }
 
 /// What a whole read of `key` (`len` bytes, tagged `tag`) that gave other
@@ -1049,20 +1074,22 @@ async fn other_bytes<S: BlobStore, T>(
 
 /// Read the object `key` at `store`, which is `len` bytes long, into `sink`:
 /// what it is when it cannot be read, and the sink with the read's tag when
-/// it was.
+/// it was. A store that checked the digest itself can report a complete
+/// read with different bytes even though it returned no sink.
 async fn fetch<S: BlobStore, W: Write + Send + 'static>(
     store: &S,
     key: &ObjectKey,
     len: u64,
     sink: W,
-) -> Result<BlobCopy<(W, Option<String>)>> {
+) -> Result<(BlobCopy<(W, Option<String>)>, Option<u64>)> {
     match store.get_whole_tagged_into(key, len, sink).await {
-        Ok(read) => Ok(BlobCopy::Blob(read)),
-        Err(err) if err.is::<OtherLength>() || err.is::<OtherDigest>() => Ok(BlobCopy::Damaged),
+        Ok(read) => Ok((BlobCopy::Blob(read), None)),
+        Err(err) if err.is::<OtherLength>() => Ok((BlobCopy::Damaged, None)),
+        Err(err) if err.is::<OtherDigest>() => Ok((BlobCopy::Damaged, Some(len))),
         Err(err) if err.is::<SinkFailed>() => Err(err),
         Err(err) => Ok(match failed_read(store, key, err).await {
-            Some(err) => BlobCopy::Unread(err),
-            None => BlobCopy::Gone,
+            Some(err) => (BlobCopy::Unread(err), None),
+            None => (BlobCopy::Gone, None),
         }),
     }
 }

@@ -28,11 +28,14 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         name,
         repair,
         temp_dir,
-        deep,
+        depth,
         wait,
         protection: probe,
     } = action
     {
+        if matches!(depth, Depth::Part(_)) && (probe || repair) {
+            anyhow::bail!("--part cannot be used with --repair or --protection");
+        }
         if probe {
             return report_protection(&name, globals).await;
         }
@@ -66,7 +69,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
         // Comparing the bytes of a copy with the catalog needs no secret either:
         // the hash on record is of the stored bytes.
-        let depth = if deep { Depth::Bytes } else { Depth::Size };
+        let deep = depth != Depth::Size;
         let result = verify_reporting(
             &globals.home,
             &name,
@@ -87,7 +90,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
                 eprintln!("Warning: {warning}");
             }
-            print_report(&name, repair, deep, &report);
+            print_report(&name, repair, depth, &report);
         }
         // What could not be checked or repaired makes the command fail, after
         // the report of what was; and so does a backup that is not whole, which
@@ -580,8 +583,20 @@ fn lost_copy_lines(report: &VerifyReport) -> Vec<String> {
     lines
 }
 
-fn print_report(name: &str, repair: bool, deep: bool, report: &VerifyReport) {
-    print_packs(name, repair, deep, report, &report.pack_copies);
+fn print_report(name: &str, repair: bool, depth: Depth, report: &VerifyReport) {
+    let packs = &report.pack_copies;
+    if let Depth::Part(part) = depth
+        && !part.is_whole()
+    {
+        println!(
+            "Deep check part {part} of \"{name}\".\n\
+             Read {} of the recorded pack copies in full ({} bytes).\n\
+             Checked {} of the recorded pack copies by size alone ({} bytes).\n\
+             It did not read all packs of the other parts in full.",
+            packs.read.copies, packs.read.bytes, packs.size_only.copies, packs.size_only.bytes,
+        );
+    }
+    print_packs(name, repair, depth != Depth::Size, report, packs);
     print_heads(report);
 }
 
@@ -872,6 +887,7 @@ mod tests {
             pack_copies: crate::engine::verify::PackCopiesChecked {
                 checked: 5,
                 missing: 0,
+                ..Default::default()
             },
             missing: 0,
             damaged: 0,
@@ -1078,6 +1094,7 @@ mod tests {
             pack_copies: crate::engine::verify::PackCopiesChecked {
                 checked: 2,
                 missing: 1,
+                ..Default::default()
             },
             damaged: 1,
             repaired_by_copy: 1,
@@ -1119,6 +1136,7 @@ mod tests {
             pack_copies: PackCopiesChecked {
                 checked: 5,
                 missing: 2,
+                ..Default::default()
             },
             damaged: 1,
             ..report()
@@ -1255,7 +1273,7 @@ mod tests {
             name: name.to_string(),
             repair,
             temp_dir: None,
-            deep: true,
+            depth: Depth::Bytes,
             wait: false,
             protection: false,
         };
@@ -1274,7 +1292,7 @@ mod tests {
             name: "t".to_string(),
             repair,
             temp_dir: None,
-            deep: false,
+            depth: Depth::Size,
             wait: false,
             protection: false,
         }
@@ -1491,7 +1509,7 @@ mod tests {
             name: name.to_string(),
             repair: false,
             temp_dir: None,
-            deep: false,
+            depth: Depth::Size,
             wait: false,
             protection: true,
         };
@@ -1559,7 +1577,7 @@ mod tests {
                 name: "h".to_string(),
                 repair: false,
                 temp_dir: None,
-                deep: false,
+                depth: Depth::Size,
                 wait: false,
                 protection: true,
             },
@@ -1655,7 +1673,7 @@ mod tests {
                 name: "w".to_string(),
                 repair: false,
                 temp_dir: None,
-                deep: false,
+                depth: Depth::Size,
                 wait: false,
                 protection: true,
             },

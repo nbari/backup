@@ -5,7 +5,8 @@
 //!
 //! Check the head and each object of every credited catalog publication.
 //! With `--deep`, read and hash these objects and every recorded pack copy
-//! in full, including pack copies that no version uses.
+//! in full, including pack copies that no version uses. With `--part`, only
+//! the selected packs get full reads; all others get the usual size check.
 //!
 //! With `--repair`, hold the backup lock, reconcile pending writes, record
 //! confirmed losses, and supply missing chunks for current and older versions.
@@ -43,9 +44,11 @@ use std::{collections::HashSet, io::Write as _, path::Path, sync::Arc};
 
 mod heads;
 mod packs;
+mod part;
 mod protection;
 
 pub use heads::{HeadReport, HeadState};
+pub use part::VerifyPart;
 pub use protection::{Found, MarkerRead, Protected, ProtectionReport, protection};
 
 #[cfg(not(test))]
@@ -120,6 +123,28 @@ pub struct VerifyReport {
 pub struct PackCopiesChecked {
     pub checked: usize,
     pub missing: usize,
+    /// Complete reads of recorded copies in a read-only check.
+    pub read: CopyTotals,
+    /// Recorded copies that matched by size alone in a read-only check.
+    pub size_only: CopyTotals,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyTotals {
+    pub copies: usize,
+    pub bytes: u128,
+}
+
+impl CopyTotals {
+    fn count(&mut self, bytes: u64) {
+        self.copies += 1;
+        self.bytes += u128::from(bytes);
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.copies += other.copies;
+        self.bytes += other.bytes;
+    }
 }
 
 /// What a report keeps of a list that can be as long as the backup (a
@@ -274,6 +299,9 @@ pub enum Depth {
     /// Its bytes: every recorded copy is read and compared with the digest on
     /// record.
     Bytes,
+    /// Read only the pack copies in this part in full, plus the published
+    /// catalog at every destination. A part is always read-only.
+    Part(VerifyPart),
 }
 
 /// [`verify`], looking at each copy as far as `depth` says.
@@ -316,6 +344,11 @@ pub(crate) async fn verify_reporting(
     temp_dir: Option<&Path>,
     reporting: Reporting<'_>,
 ) -> Result<VerifyReport> {
+    let depth = match depth {
+        Depth::Part(_) if repair.is_some() => anyhow::bail!("--part cannot be used with --repair"),
+        Depth::Part(part) if part.is_whole() => Depth::Bytes,
+        depth => depth,
+    };
     // Absolute, as the lock is: a repair works on the backup the lock was taken
     // for, wherever the working directory goes meanwhile.
     let config_dir = std::path::absolute(config_dir)?;
@@ -324,7 +357,7 @@ pub(crate) async fn verify_reporting(
     check_catalog(&catalog.0).await?;
     let pack_checks = packs::Checks {
         depth,
-        progress: reporting.progress.filter(|_| depth == Depth::Bytes),
+        progress: reporting.progress.filter(|_| depth != Depth::Size),
     };
     verify_catalog(
         (&config_dir, name),
@@ -1168,7 +1201,7 @@ async fn look_at<S: BlobStore>(
     // A look of another size is read before it is believed (see
     // [`copy_at`]).
     match depth {
-        Depth::Bytes => read_publication_object(store, key, digest).await,
+        Depth::Bytes | Depth::Part(_) => read_publication_object(store, key, digest).await,
         Depth::Size => match store.head(key).await {
             Ok(None) => BlobCopy::Gone,
             Ok(Some(meta)) if meta.size != digest.len => {

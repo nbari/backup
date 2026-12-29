@@ -289,7 +289,7 @@ pub(super) async fn deep_verify_and_restore(fx: &Fixture, slot: &str) -> Result<
             name: "t".into(),
             repair: false,
             temp_dir: None,
-            deep: true,
+            depth: crate::engine::verify::Depth::Bytes,
             wait: false,
             protection: false,
         },

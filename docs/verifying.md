@@ -34,6 +34,31 @@ The check exits with status 1 for missing or damaged copies, including with
 destination owes the chunks of every completed version, and a recorded pack
 copy is checked even when no version needs its chunks.
 
+## Check a backup in parts
+
+```sh
+backup verify mybackup --deep --part 1/4
+```
+
+The pack's stored name assigns it and all its copies to one part, from 1
+through N. Packs keep their part as other packs arrive or leave. Keep N the
+same for the whole round. Every invocation checks all pack sizes, reading
+outside its part only to confirm a size mismatch. It checks published
+catalogs, heads and markers as a whole deep check does. `--part 1/1` is
+the whole deep check.
+
+The report counts pack copies and bytes read in full at their recorded
+length or checked by size alone. The backup has had a full read only after
+every part has run successfully for those packs. A pack added after its part
+ran is read in a later round. The command saves no progress and keeps no
+reminder about parts you skipped or need to retry.
+To mend what a part found: `backup verify mybackup --repair` is enough for
+copies that are gone or cut short. A copy that has its length but other bytes
+needs `--repair --deep`, which reads every pack.
+See [how to schedule one part a week](schedules.md#check-one-part-each-week).
+
+## Catalog heads
+
 `verify` also looks at the newest catalog head at each destination, as a run
 does before it writes there, and prints it with its generation:
 
@@ -66,6 +91,8 @@ each destination's marker, and a newer head, with the key cache. `verify
 on record at each destination it admitted. `run` prints the catalog generation of each destination it
 supplied (`catalog generation 42`). Keep these numbers, in the log of a
 scheduled run for example: `recover --at-least` takes one.
+
+## Repair
 
 ```bash
 backup verify mybackup --repair

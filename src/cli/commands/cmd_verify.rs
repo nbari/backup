@@ -1,4 +1,4 @@
-use crate::cli::commands::validators;
+use crate::{cli::commands::validators, engine::verify::VerifyPart};
 use clap::{Arg, ArgAction, Command};
 
 pub fn command() -> Command {
@@ -12,6 +12,13 @@ pub fn command() -> Command {
              With --deep, every copy is read and compared with the hash of the \
              stored pack that the catalog keeps, which also finds a copy whose bytes \
              changed. The hash is of encrypted data: no mnemonic is needed.\n\n\
+             Add --part K/N to read just one part of the packs in full. The pack's name \
+             fixes the part of all its copies for a given N. Other packs \
+             still get a size check, and published catalogs get the full check in \
+             every part. Use decimal numbers with 1 <= K <= N <= 1000. Run all N \
+             parts with the same N to cover the backup. No progress is saved. \
+             --part 1/1 is the whole deep check. --part conflicts with --repair \
+             and --protection.\n\n\
              With --repair, missing chunks are supplied by copying checked packs \
              from healthy destinations or re-sealing matching chunks from the \
              source files. Re-sealing may prompt for the recovery mnemonic.\n\n\
@@ -53,8 +60,18 @@ pub fn command() -> Command {
         .arg(
             Arg::new("deep")
                 .long("deep")
-                .help("Read every copy and compare its bytes with the catalog, not only its size")
+                .help("Read copies in full and compare their bytes with the catalog")
                 .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("part")
+                .long("part")
+                .value_name("K/N")
+                .help("With --deep, read just part K of N in full and check sizes elsewhere")
+                .requires("deep")
+                .conflicts_with_all(["repair", "protection"])
+                .allow_hyphen_values(true)
+                .value_parser(clap::value_parser!(VerifyPart)),
         )
         .arg(
             Arg::new("temp-dir")
@@ -143,6 +160,52 @@ mod tests {
         let matches =
             command().try_get_matches_from(vec!["verify", "demo", "--repair", "--deep"])?;
         assert!(matches.get_flag("deep") && matches.get_flag("repair"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_part_requires_a_deep_read_only_check() -> anyhow::Result<()> {
+        use clap::error::ErrorKind;
+
+        let args = ["verify", "demo", "--part", "001/004"];
+        let matches = command().try_get_matches_from(args.into_iter().chain(["--deep"]))?;
+        let parsed = matches
+            .get_one::<VerifyPart>("part")
+            .map(ToString::to_string);
+        assert_eq!(parsed.as_deref(), Some("1/4"));
+        let error = command()
+            .try_get_matches_from(args)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("accepted a part without --deep"))?;
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--deep"));
+        for other in ["--repair", "--protection"] {
+            let error = command()
+                .try_get_matches_from(args.into_iter().chain(["--deep", other]))
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("accepted a part with {other}"))?;
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            assert!(error.to_string().contains(other));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_part_must_be_in_range_and_decimal() -> anyhow::Result<()> {
+        for value in ["1/1", "1/1000", "1000/1000"] {
+            command().try_get_matches_from(["verify", "demo", "--deep", "--part", value])?;
+        }
+        for value in [
+            "", "2", "1/", "/1", "1/2/3", "1/0", "0/1", "2/1", "1/1001", "65537/1", "+1/2", "1/+2",
+            "-1/2", "1/-2", "1/ 2", "１/２",
+        ] {
+            let error = command()
+                .try_get_matches_from(["verify", "demo", "--deep", "--part", value])
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("accepted {value:?}"))?;
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert!(error.to_string().contains("1 <= K <= N <= 1000"));
+        }
         Ok(())
     }
 

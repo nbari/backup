@@ -192,9 +192,8 @@ async fn a_named_read_checks_a_pack_when_head_gives_another_size() -> Result<()>
     let spooled = Spooled::of(vec![42; 3000]);
     let digest = spooled.digest();
     let hash = PackHash::from_bytes(digest.hash);
-    store
-        .create_spooled(&ObjectKey::Pack(hash, digest.len), &spooled)
-        .await?;
+    let key = ObjectKey::Pack(hash, digest.len);
+    store.create_spooled(&key, &spooled).await?;
     mock.hook(|request, state| {
         (request.method == "HEAD").then(|| {
             let mut reply = state.answer(request);
@@ -214,7 +213,14 @@ async fn a_named_read_checks_a_pack_when_head_gives_another_size() -> Result<()>
     };
     assert!(matches!(
         look(&store, &pack, Depth::Size).await?,
-        BlobCopy::Blob(true)
+        (BlobCopy::Blob(true), Some(3000))
+    ));
+    mock.state()
+        .objects
+        .insert(store.name(&key), vec![43; 3000]);
+    assert!(matches!(
+        look(&store, &pack, Depth::Size).await?,
+        (BlobCopy::Damaged, Some(3000))
     ));
     Ok(())
 }

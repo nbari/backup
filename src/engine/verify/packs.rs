@@ -14,8 +14,8 @@ use crate::{
         write::{Place, Wrote, pack_conflict, propose_repack, write_pack_or_repack},
     },
     storage::{
-        BlobCopy, BlobStore, ObjectKey, PackEvidence, PackHash, check_pack, read_pack_evidence,
-        spool::Spooled,
+        BlobCopy, BlobStore, ObjectKey, PackEvidence, PackHash, check_pack_with_read,
+        read_pack_evidence, spool::Spooled,
     },
 };
 use anyhow::Result;
@@ -38,6 +38,26 @@ async fn as_repair<T>(progress: Option<&Progress>, work: impl Future<Output = T>
 pub(super) struct Checks<'a> {
     pub depth: Depth,
     pub progress: Option<&'a Progress>,
+}
+
+impl Checks<'_> {
+    async fn look(
+        self,
+        store: &impl BlobStore,
+        pack: &PackToCheck,
+    ) -> Result<(BlobCopy<bool>, Option<u64>)> {
+        let found = look(store, pack, self.depth).await?;
+        if let Some(progress) = self.progress {
+            let bytes = if matches!(self.depth, Depth::Part(_)) {
+                found.1.unwrap_or(0)
+            } else {
+                // Copy work retired, including copies found gone.
+                pack.len
+            };
+            progress.advance(1, bytes);
+        }
+        Ok(found)
+    }
 }
 
 pub(super) async fn check(
@@ -65,6 +85,8 @@ pub(super) async fn check(
         }
         copies.checked += outcome.copies.checked;
         copies.missing += outcome.copies.missing;
+        copies.read.merge(outcome.copies.read);
+        copies.size_only.merge(outcome.copies.size_only);
         report.missing += outcome.missing_chunks;
         report.damaged += outcome.damaged;
         report.lost_copies.merge(outcome.lost);
@@ -241,12 +263,17 @@ async fn check_copies(
         i64::MAX
     };
     let mut start = checks.progress;
+    let partial = matches!(checks.depth, Depth::Part(_));
     loop {
         let page = if let Some(progress) = start.take() {
             let (page, total) =
                 catalog.packs_page_with_total(dest.id, first, CONTENTS_PAGE, Some(last))?;
             let (items, bytes) = total.unzip();
-            progress.start(Phase::Verify(dest.id), items, bytes);
+            progress.start(
+                Phase::Verify(dest.id),
+                items,
+                if partial { None } else { bytes },
+            );
             page
         } else {
             catalog.packs_page(dest.id, first, CONTENTS_PAGE)?
@@ -260,11 +287,7 @@ async fn check_copies(
         // could not confirm absence or damage.
         let mut checked = stream::iter(page)
             .map(|pack| async move {
-                let found = look(&dest.store, &pack, checks.depth).await;
-                if let Some(progress) = checks.progress {
-                    // The amount of copy work retired, not the bytes successfully read.
-                    progress.advance(1, pack.len);
-                }
+                let found = checks.look(&dest.store, &pack).await;
                 (pack, found)
             })
             .buffer_unordered(scan_worker_count());
@@ -273,7 +296,14 @@ async fn check_copies(
                 continue;
             }
             let (hash, len) = (pack.hash, pack.len);
-            let mut found = found?;
+            let (mut found, read) = found?;
+            if repair.is_none() {
+                if let Some(bytes) = read {
+                    outcome.copies.read.count(bytes);
+                } else if matches!(found, BlobCopy::Blob(false)) {
+                    outcome.copies.size_only.count(len);
+                }
+            }
             if matches!(found, BlobCopy::Damaged)
                 && let Some((repair, work)) = repair
             {
@@ -409,17 +439,27 @@ async fn lose(repair: Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {
         .await
 }
 
-async fn look(store: &impl BlobStore, pack: &PackToCheck, depth: Depth) -> Result<BlobCopy<bool>> {
-    if depth == Depth::Size {
+async fn look(
+    store: &impl BlobStore,
+    pack: &PackToCheck,
+    depth: Depth,
+) -> Result<(BlobCopy<bool>, Option<u64>)> {
+    let read_whole = match depth {
+        Depth::Size => false,
+        Depth::Bytes => true,
+        Depth::Part(part) => part.contains(pack.hash),
+    };
+    if !read_whole {
         match store.head(&ObjectKey::Pack(pack.hash, pack.len)).await {
-            Ok(Some(meta)) if meta.size == pack.len => return Ok(BlobCopy::Blob(false)),
+            Ok(Some(meta)) if meta.size == pack.len => return Ok((BlobCopy::Blob(false), None)),
             Ok(Some(_)) => {}
-            Ok(None) => return Ok(BlobCopy::Gone),
-            Err(err) => return Ok(BlobCopy::Unread(err)),
+            Ok(None) => return Ok((BlobCopy::Gone, None)),
+            Err(err) => return Ok((BlobCopy::Unread(err), None)),
         }
     }
     // A size from HEAD alone does not establish damage.
-    Ok(check_pack(store, pack.hash, pack.len).await?.map(|()| true))
+    let (found, bytes) = check_pack_with_read(store, pack.hash, pack.len).await?;
+    Ok((found.map(|()| true), bytes))
 }
 
 fn missing_chunks(catalog: &SqliteCatalog, dest_id: i64) -> Result<usize> {

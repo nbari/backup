@@ -388,7 +388,7 @@ async fn run_and_verify(fx: &Fixture) -> Result<()> {
                 name: "t".into(),
                 repair,
                 temp_dir: None,
-                deep: true,
+                depth: crate::engine::verify::Depth::Bytes,
                 wait: false,
                 protection: false,
             },
@@ -1703,7 +1703,11 @@ async fn run_verify(fx: &Fixture, deep: bool) -> Result<()> {
             name: "t".into(),
             repair: false,
             temp_dir: None,
-            deep,
+            depth: if deep {
+                crate::engine::verify::Depth::Bytes
+            } else {
+                crate::engine::verify::Depth::Size
+            },
             wait: false,
             protection: false,
         },

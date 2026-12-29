@@ -1055,7 +1055,7 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
             name: "t".to_owned(),
             repair: true,
             temp_dir: None,
-            deep: false,
+            depth: crate::engine::verify::Depth::Size,
             wait: false,
             protection: false,
         },

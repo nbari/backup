@@ -184,12 +184,14 @@ size, that no chunk is missing, and that the published catalog is there.
 ```sh
 backup verify mybackup
 backup verify mybackup --deep
+backup verify mybackup --deep --part 1/4
 backup verify mybackup --repair
 ```
 
 | Option | Default | What it does |
 |---|---|---|
 | `--deep` | off | Reads the recorded copies in full and compares their bytes. It finds damage a size cannot show, and downloads all of those copies from an S3 destination. To mend such damage, give it together with `--repair`. |
+| `--part K/N` | all packs | With `--deep`, reads part K of N in full and checks the other packs by size. Each part checks the published catalogs in full. Use decimal numbers with 1 ≤ K ≤ N ≤ 1000. Conflicts with `--repair` and `--protection`. |
 | `--repair` | off | Supplies what is missing from another destination, or from the source files. It may ask for the recovery words. |
 | `--temp-dir DIR` | the configuration directory | With `--repair`: where the pack plan and packs over 4 MiB are kept. |
 | `--wait` | off | With `--repair`: waits for another command that is changing this backup, instead of exiting with status 75. |

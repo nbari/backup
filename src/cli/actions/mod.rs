@@ -212,8 +212,7 @@ pub enum Action {
         /// Where a repair keeps a pack that is too long for memory while it is
         /// stored: the configuration directory when there is none.
         temp_dir: Option<PathBuf>,
-        /// Read every recorded copy and compare its bytes with the catalog.
-        deep: bool,
+        depth: crate::engine::verify::Depth,
         /// Wait for another command that is changing the backup instead of failing.
         wait: bool,
         /// Report what the keys of each S3 destination may do there instead.

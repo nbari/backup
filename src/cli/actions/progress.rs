@@ -3,7 +3,10 @@
 mod line;
 
 use super::Action;
-use crate::engine::progress::{Phase, Progress};
+use crate::engine::{
+    progress::{Phase, Progress},
+    verify::Depth,
+};
 use line::{Rates, line};
 use rustix::{
     fs::{Mode, OFlags, fstat, open},
@@ -64,7 +67,7 @@ fn enabled(action: &Action, quiet: bool, terminal: bool) -> bool {
             action,
             Action::Run { .. }
                 | Action::Verify {
-                    deep: true,
+                    depth: Depth::Bytes | Depth::Part(_),
                     protection: false,
                     ..
                 }

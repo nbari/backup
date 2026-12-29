@@ -8,10 +8,23 @@ it (`Store::object_name`: the escaped path on a disk, the name in the bucket
 at S3, the destination by its label), and the command line shows the first
 20 and how many more.
 
+`verify --deep --part K/N` picks packs by `PackHash` in the same paged
+pack loop as a whole check. The part rule is fixed across releases. Take
+the first eight bytes of the hash as a big-endian unsigned integer. The
+part is 1 plus that integer modulo N. All
+destination copies use that one assignment. Inside the part, the loop
+does the usual deep read. Outside it, it does the plain size check with
+the same confirmation read on a size mismatch. The report counts full
+reads at the recorded length (including full reads that confirm damage)
+and successful size-only checks in copies and bytes. Missing, cut-short and unreadable
+copies still get the usual reports. `1/1` follows the whole deep path.
+Part checks are read-only and supply no repair, seal, protection or
+publication credit.
+
 `verify` checks the credited head by digest always, and the manifest and
 mapped pieces (`check_credited`) by size with a read to confirm a mismatch,
-or by digest with `--deep`. A check also judges the newest head at each
-destination with an identity (`verify::heads`): read-only, no writer lock,
+or by digest with `--deep` in every part. A check also judges the newest head
+at each destination with an identity (`verify::heads`): read-only, no writer lock,
 no mnemonic. It judges the marker first by admission's rule
 (`destination::marked_as_on_record`, with the key cache; `NotOnRecord` for a
 marker missing, of another length, not this backup's or another

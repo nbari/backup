@@ -176,3 +176,69 @@ when `run` returned 1 or `status` returned 75, and nothing when `run` returned
 The LaunchAgent is loaded on macOS by `scripts/test-schedule-launchd.sh`, which
 the CI runs: launchd starts it at its time, the output is in the two files, and
 the job has the exit status of the script.
+
+## Check one part each week
+
+Use a second job to [read one part in full](verifying.md#check-a-backup-in-parts)
+every Sunday. Save this script as `$HOME/.local/bin/backup-verify-weekly`.
+The script rotates through four parts without storing a counter: it counts
+seven-day blocks that start on Saturday 00:00 UTC, so a Sunday job that
+starts a few days late still reads its own part. A job that starts later
+than Friday reads the part of the next week, and the missed one is not read
+in this round. Nothing reminds you of that: check the missed part by its
+number, or wait for the next round.
+
+```sh
+#!/bin/sh
+backup=$1
+config=$2
+name=$3
+parts=4
+seconds=$(date +%s) || exit
+part=$(((seconds + 432000) / 604800 % parts + 1))
+exec "$backup" -c "$config" verify "$name" --deep --part "$part/$parts"
+```
+
+In cron, keep the percent signs inside the script. Cron treats an
+unescaped percent sign on the crontab line as the start of input to
+the command.
+
+```cron
+0 9 * * 0 /bin/sh /home/alice/.local/bin/backup-verify-weekly /home/alice/.local/bin/backup /home/alice/.backup mybackup >> /home/alice/.local/state/backup/verify.log 2>&1 || echo "backup verify mybackup failed, see verify.log"
+```
+
+For systemd, use a separate `backup-verify-mybackup.service` with
+`Type=oneshot` and `User=alice`. Give its timer the same base name and
+use `OnCalendar=Sun *-*-* 09:00:00` in its `[Timer]` section. Keep
+`Persistent=true` there and `WantedBy=timers.target` in its `[Install]`
+section. In the service, put `OnFailure=backup-failed@verify-mybackup.service`
+in the `[Unit]` section, so that damage it finds is told like a failed run,
+and use this command.
+
+```ini
+ExecStart=/bin/sh /home/alice/.local/bin/backup-verify-weekly /home/alice/.local/bin/backup /home/alice/.backup mybackup
+```
+
+For launchd, make a second LaunchAgent with a unique label and log
+paths. Use these keys in its top-level dictionary. The script does the
+arithmetic under `/bin/sh`, so the arguments are passed as written.
+
+```xml
+<key>ProgramArguments</key>
+<array>
+    <string>/bin/sh</string>
+    <string>/Users/alice/.local/bin/backup-verify-weekly</string>
+    <string>/Users/alice/.local/bin/backup</string>
+    <string>/Users/alice/.backup</string>
+    <string>mybackup</string>
+</array>
+<key>StartCalendarInterval</key>
+<dict>
+    <key>Weekday</key>
+    <integer>0</integer>
+    <key>Hour</key>
+    <integer>9</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+</dict>
+```
