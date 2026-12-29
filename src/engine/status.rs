@@ -92,7 +92,7 @@ impl Report {
     /// alone, none has credit without its evidence on record, no
     /// destination's published catalog is to be replaced by a fresh one, it
     /// is not dated ahead of the clock, and it is not older than the limit
-    /// given. Its scan recorded no unreadable paths.
+    /// given. Its entries have no unreadable paths or torn files.
     #[must_use]
     pub fn ok(&self) -> bool {
         self.reasons.is_empty()
@@ -129,6 +129,7 @@ impl Report {
                 paths.merge(self.catalog.unreadable.missing_mounts.clone());
                 json_paths(&paths)
             }),
+            torn_paths: has_latest.then(|| json_paths(&self.catalog.torn)),
             destinations: self
                 .catalog
                 .destinations
@@ -481,6 +482,13 @@ fn reasons(
             path_sample(&unread.missing_mounts)
         ));
     }
+    if !catalog.torn.is_empty() {
+        reasons.push(format!(
+            "Latest version contains {} file(s) that changed while being read: {}",
+            catalog.torn.len(),
+            path_sample(&catalog.torn)
+        ));
+    }
     if let Some(latest) = catalog.latest {
         let ahead = latest.completed_at.saturating_sub(now);
         if ahead > CLOCK_TOLERANCE {
@@ -629,6 +637,7 @@ struct JsonReport<'a> {
     versions: JsonVersions,
     latest: Option<JsonLatest>,
     unreadable_paths: Option<JsonPaths>,
+    torn_paths: Option<JsonPaths>,
     destinations: Vec<JsonDestination<'a>>,
 }
 

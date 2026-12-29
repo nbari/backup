@@ -89,6 +89,18 @@ descriptors, not the way to them, so a directory another user moves
 elsewhere takes what is restored into it along, and a restore into a
 directory others can write is not protected against them.
 
+The output records reached directory identities and byte paths in the
+restore's private scratch, in SQLite with a bounded page cache. Small
+selections without regular files can keep the queue in memory. Once restored
+entries are in place and staging names are removed, it reopens and syncs
+those directories in reverse path order, checking identities. Lost or
+replaced directories are reported with other failed paths. It also syncs
+`--into`, its direct parent where readable, and the held parents of directories
+created above it, deepest first. A repeat restore includes the directories
+of entries it accepts in place because a stopped restore could have left
+those names unsynced. Final metadata changes are flushed in bounded batches
+using the descriptors used to apply them.
+
 The selected entries keep attribute-set IDs and digests, not payloads. The
 original catalog supplies one bounded, checked set at a time; a replan
 changes copy locations, not the metadata selected for output. Under an unread

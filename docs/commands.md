@@ -176,8 +176,9 @@ listing (`7` or `'#7'`, in quotes).
 
 ## backup status
 
-Tells from the catalog alone how the backup stands: whether the latest version
-is sealed at every destination, and any trouble on record. It opens no destination: to check the copies themselves, use
+Reports from the catalog whether every destination seals the latest version
+and whether any conditions prevent an ok result. A torn file in the latest
+version prevents an ok result. To check the copies themselves, use
 [`verify`](#backup-verify).
 
 ```sh

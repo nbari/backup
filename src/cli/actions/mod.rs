@@ -277,3 +277,26 @@ fn quiet_commands_do_not_install_an_outage_warning() {
     assert!(outage_warning(true).is_none());
     assert!(outage_warning(false).is_some());
 }
+
+/// Tell what the selected version records, even when progress is quiet.
+pub(super) fn warn_torn_selection(
+    version: i64,
+    paths: &crate::engine::verify::Sample<std::path::PathBuf>,
+    stderr: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        stderr,
+        "Warning: {} selected file(s) in version {version} changed while being read. Their saved bytes may mix different states.",
+        paths.len()
+    )?;
+    for path in paths {
+        writeln!(stderr, "  {}", crate::utils::format::escaped_path(path))?;
+    }
+    if paths.more() != 0 {
+        writeln!(stderr, "  and {} more", paths.more())?;
+    }
+    Ok(())
+}

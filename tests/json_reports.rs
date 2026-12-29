@@ -177,7 +177,8 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
                 "skipped": 0, "unreadable": 0, "carried": 0, "torn": 0, "excluded_caches": 0,
                 "excluded_destination_dirs": 0},
             "bytes": {"seen": FILE.len(), "read": FILE.len()},
-            "unreadable_paths": sample(&[]), "excluded_cache_paths": sample(&[]), "packs_stored": 1,
+            "unreadable_paths": sample(&[]), "torn_paths": sample(&[]),
+            "excluded_cache_paths": sample(&[]), "packs_stored": 1,
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "state": "stored", "packs_stored": 1,
                 "holds_latest": true, "sealed_latest": true, "floor_generation": 1,
@@ -190,8 +191,14 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
     assert_eq!(field(&unchanged, "/changed")?, false);
     assert_eq!(field(&unchanged, "/files/changed")?, 0);
     fs::write(&fx.source, b"new bytes")?;
+    let terminal = fx.run(&["run", "t", "--dry-run"])?;
+    status(&terminal, 0)?;
+    assert!(String::from_utf8(terminal.stdout)?.contains("Scanned 1 files (1 read,"));
     let changed = object(&fx.run(&["run", "t", "--json"])?, 0)?;
     assert_eq!(field(&changed, "/files/changed")?, 1);
+    assert_eq!(field(&changed, "/files/seen")?, 1);
+    assert_eq!(field(&changed, "/files/read")?, 1);
+    assert_eq!(field(&changed, "/bytes")?, &json!({"seen": 9, "read": 9}));
     fs::remove_file(&fx.source)?;
     let deleted = object(&fx.run(&["run", "t", "--json"])?, 0)?;
     assert_eq!(field(&deleted, "/files/deleted")?, 1);

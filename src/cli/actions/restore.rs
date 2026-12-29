@@ -72,6 +72,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             if let Some(warning) = backup.version_notice(selection.version())? {
                 let _ = writeln!(io::stderr(), "{warning}");
             }
+            warn_torn(&selection);
             if let Some(into) = into {
                 announce(&selection, &name, &into, globals.quiet, false)?;
                 let options = RestoreOptions {
@@ -103,6 +104,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             "No completed version for \"{name}\" yet. Run `backup run {name}` first."
         ));
     };
+    warn_torn(&selection);
     let Some(into) = into else {
         selection.regular_file()?;
         let mnemonic = ask_for_mnemonic(&name, rpassword::prompt_password)?;
@@ -128,6 +130,14 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     drop(progress);
     drop(mnemonic);
     report_result(&result?, globals.quiet)
+}
+
+fn warn_torn(selection: &Selection) {
+    let _ = super::warn_torn_selection(
+        selection.version(),
+        &selection.torn_paths(),
+        &mut io::stderr(),
+    );
 }
 
 fn announce(

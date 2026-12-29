@@ -28,7 +28,8 @@ pub(crate) struct ScanFiles {
 
 pub(crate) struct ScanFile {
     pub file: ScannedFile,
-    pub read: bool,
+    pub cache_tag: bool,
+    pub read_bytes: Option<u64>,
     pub cached: bool,
     pub sealed: bool,
     pub attrs: AttributeLook,
@@ -138,6 +139,7 @@ impl ScanFiles {
                  sealed INTEGER NOT NULL, attrs_seen INTEGER NOT NULL,
                  attrs_state INTEGER, access_acl INTEGER, default_acl INTEGER,
                  attrs_missing INTEGER, attrs_system INTEGER, attrs_id INTEGER,
+                 extent INTEGER NOT NULL, read_size INTEGER, retried INTEGER NOT NULL, cache_tag INTEGER NOT NULL,
                  PRIMARY KEY (directory, name)
              ) WITHOUT ROWID;
              CREATE TABLE directories (
@@ -166,8 +168,9 @@ impl ScanFiles {
                 .iter()
                 .cloned()
                 .map(|file| ScanFile {
+                    cache_tag: false,
+                    read_bytes: Some(file.observed.signature.size),
                     file,
-                    read: true,
                     cached: false,
                     sealed: false,
                     attrs: AttributeLook::NotSeen,
@@ -183,21 +186,30 @@ impl ScanFiles {
     }
 
     pub(crate) fn append(&self, batch: &[ScanFile]) -> Result<()> {
-        self.append_rows(batch).map_err(|err| self.full(err))
+        self.append_rows(batch, false).map_err(|err| self.full(err))
     }
 
-    fn append_rows(&self, batch: &[ScanFile]) -> Result<()> {
+    pub(crate) fn replace(&self, batch: &[ScanFile]) -> Result<()> {
+        self.append_rows(batch, true).map_err(|err| self.full(err))
+    }
+
+    fn append_rows(&self, batch: &[ScanFile], retried: bool) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
         let values = iter::repeat_n(
-            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             batch.len(),
         )
         .collect::<Vec<_>>()
         .join(",");
         let db = self.db();
-        let mut stmt = db.prepare_cached(&format!("INSERT INTO files VALUES {values}"))?;
+        let insert = if retried {
+            "INSERT OR REPLACE"
+        } else {
+            "INSERT"
+        };
+        let mut stmt = db.prepare_cached(&format!("{insert} INTO files VALUES {values}"))?;
         let mut parameter = 1;
         for item in batch {
             let file = &item.file;
@@ -225,7 +237,7 @@ impl ScanFiles {
                 file.racy,
                 file.torn,
                 file.weak.bits(),
-                item.read,
+                item.read_bytes.is_some(),
                 item.sealed,
                 item.attrs.seen(),
                 look.map(|look| look.state),
@@ -234,6 +246,10 @@ impl ScanFiles {
                 look.map(|look| look.missing),
                 look.map(|look| look.system),
                 look.and_then(|look| look.set),
+                super::to_stored(item.read_bytes.unwrap_or(s.size)),
+                item.read_bytes.map(super::to_stored),
+                retried,
+                item.cache_tag,
             ] {
                 stmt.raw_bind_parameter(parameter, value)?;
                 parameter += 1;
@@ -241,6 +257,137 @@ impl ScanFiles {
         }
         stmt.raw_execute()?;
         Ok(())
+    }
+
+    pub(crate) fn set_torn(&self, paths: &[PathBuf], torn: bool) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let db = self.db();
+        let mut update = db.prepare_cached(
+            "UPDATE files SET torn = ?3, racy = racy OR NOT ?3, attrs_seen = 0
+             WHERE (directory, name) = (?1, ?2)",
+        )?;
+        for path in paths {
+            let (parent, name) = key(path).context("Invalid scanned file path")?;
+            update
+                .execute(params![parent, name, torn])
+                .map_err(|err| self.full(err.into()))?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile only inodes with a proven retry or disagreeing readings.
+    /// Keep the original donor rows while updating names: a name whose
+    /// reading is replaced must not change the proof offered to later names.
+    pub(crate) fn agree_linked_reads(
+        &self,
+        look: impl FnMut(&Path) -> Option<Signature>,
+    ) -> Result<(usize, usize)> {
+        self.reconcile_links(look).map_err(|err| self.full(err))
+    }
+
+    fn reconcile_links(
+        &self,
+        mut look: impl FnMut(&Path) -> Option<Signature>,
+    ) -> Result<(usize, usize)> {
+        const DIFFERENT: &str = "min(hash) != max(hash) OR min(mode) != max(mode)
+            OR min(uid) != max(uid) OR min(gid) != max(gid)
+            OR min(sec) != max(sec) OR min(nsec) != max(nsec)";
+        let db = self.db();
+        db.execute_batch(&format!(
+            "CREATE TEMP TABLE link_reads AS
+             WITH linked AS MATERIALIZED (
+                 SELECT DISTINCT dev, ino FROM files WHERE nlink NOT IN (0, 1)
+             ), changed AS MATERIALIZED (
+                 SELECT dev, ino FROM files CROSS JOIN linked USING (dev, ino)
+                 GROUP BY dev, ino HAVING count(*) > 1 AND (max(retried) OR {DIFFERENT})
+             )
+             SELECT files.* FROM files CROSS JOIN changed USING (dev, ino);
+             CREATE INDEX link_proofs ON link_reads (dev, ino, ctime, retried DESC, directory, name)
+                 WHERE read AND NOT racy AND NOT torn;"
+        ))?;
+
+        let mut agreed = 0;
+        {
+            let mut query = db.prepare(
+                "WITH proofs AS (
+                     SELECT dev, ino, min(ctime) AS oldest, max(ctime) AS newest
+                     FROM link_reads WHERE read AND NOT racy AND NOT torn GROUP BY dev, ino
+                 )
+                 SELECT directory, name, dev, ino FROM link_reads JOIN proofs USING (dev, ino)
+                 WHERE NOT cache_tag AND (ctime != oldest OR ctime != newest OR racy OR torn OR weak != 0)",
+            )?;
+            let mut names = query.query([])?;
+            let mut adopt = db.prepare(
+                "UPDATE files
+                 SET (hash, size, mtime, ctime, nlink, mode, uid, gid, sec, nsec, racy, torn, weak, sealed,
+                      attrs_seen, attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id, extent) =
+                     (proof.hash, proof.size, proof.mtime, proof.ctime, proof.nlink,
+                      proof.mode, proof.uid, proof.gid, proof.sec, proof.nsec, 0, 0, proof.weak, proof.sealed,
+                      proof.attrs_seen, proof.attrs_state, proof.access_acl, proof.default_acl,
+                      proof.attrs_missing, proof.attrs_system, proof.attrs_id, proof.extent)
+                 FROM (
+                     SELECT * FROM link_reads
+                     WHERE (dev, ino, ctime) = (?3, ?4, ?5) AND read AND NOT racy AND NOT torn
+                     ORDER BY retried DESC, directory, name LIMIT 1
+                 ) AS proof
+                 WHERE (files.directory, files.name) = (?1, ?2)
+                   AND (files.ctime != proof.ctime OR files.racy OR files.torn OR files.weak != 0)",
+            )?;
+            while let Some(row) = names.next()? {
+                let path = joined_path(row.get(0)?, row.get(1)?);
+                let (dev, ino) = (row.get::<_, i64>(2)?, row.get::<_, i64>(3)?);
+                if let Some(now) = look(&path)
+                    && (super::to_stored(now.dev), super::to_stored(now.ino)) == (dev, ino)
+                {
+                    let (directory, name) = key(&path).context("Invalid scanned file path")?;
+                    agreed += adopt.execute(params![directory, name, dev, ino, now.ctime_ns])?;
+                }
+            }
+        }
+
+        let apart = db.query_row(
+            &format!(
+                "SELECT count(*) FROM (
+                     SELECT 1 FROM files WHERE (dev, ino) IN (SELECT dev, ino FROM link_reads)
+                     GROUP BY dev, ino HAVING {DIFFERENT}
+                 )"
+            ),
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        db.execute("DROP TABLE link_reads", [])?;
+        Ok((agreed, usize::try_from(apart)?))
+    }
+
+    pub(crate) fn scan_sizes(&self) -> Result<(u128, u128)> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT extent, read_size FROM files")?;
+        let mut rows = query.query([])?;
+        let (mut seen, mut read) = (0, 0);
+        while let Some(row) = rows.next()? {
+            let size = super::from_stored(row.get(0)?);
+            let bytes = row.get::<_, Option<i64>>(1)?.map(super::from_stored);
+            seen += u128::from(size);
+            read += u128::from(bytes.unwrap_or_default());
+        }
+        Ok((seen, read))
+    }
+
+    pub(crate) fn torn_page(&self, after: Option<&Path>) -> Result<Vec<PathBuf>> {
+        let db = self.db();
+        let (parent, name) = after.and_then(key).unwrap_or_default();
+        let mut query = db.prepare_cached(
+            "SELECT directory, name FROM files
+             WHERE torn = 1 AND (directory, name) > (?1, ?2)
+             ORDER BY directory, name LIMIT ?3",
+        )?;
+        Ok(query
+            .query_map(params![parent, name, i64::try_from(SCAN_BATCH)?], |row| {
+                Ok(joined_path(row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn append_directory(&self, path: &Path, look: &Snapshot) -> Result<()> {
@@ -429,6 +576,76 @@ mod tests {
     use std::{fs, process::Command};
 
     #[test]
+    fn a_reused_inode_can_supply_only_a_reading_with_the_current_ctime() -> Result<()> {
+        let file = |name, content, ino, ctime_ns| {
+            let mut file = ScannedFile::of(Path::new("/src").join(name), ContentId::named(content));
+            file.racy = false;
+            file.observed.signature = Signature {
+                dev: 5,
+                ino,
+                ctime_ns,
+                nlink: 2,
+                ..Signature::default()
+            };
+            file
+        };
+        let mut recent = file("recent", "unproven", 17, 30);
+        recent.racy = true;
+        let mut torn = file("torn", "torn", 17, 40);
+        torn.torn = true;
+        let scan = ScanFiles::of_slice(&[
+            file("gone", "old", 17, 10),
+            file("updated", "old", 17, 10),
+            file("unmatched", "old", 17, 10),
+            file("other-inode", "old", 17, 10),
+            file("tag", "old", 17, 10),
+            file("new", "new", 17, 20),
+            recent,
+            torn,
+            file("stable-a", "stable", 18, 20),
+            file("stable-b", "stable", 18, 20),
+        ])?;
+        {
+            let db = scan.db();
+            db.execute("UPDATE files SET retried = 1 WHERE name = ?1", [b"new"])?;
+            db.execute("UPDATE files SET cache_tag = 1 WHERE name = ?1", [b"tag"])?;
+        }
+        let look = |path: &Path| {
+            let (ino, ctime_ns) = match path.file_name()?.to_str()? {
+                "gone" => return None,
+                "updated" | "new" => (17, 20),
+                "unmatched" => (17, 30),
+                "other-inode" => (19, 20),
+                "recent" | "torn" => (17, 40),
+                unexpected => unreachable!("Unexpected follow-up look at {unexpected}"),
+            };
+            Some(Signature {
+                dev: 5,
+                ino,
+                ctime_ns,
+                ..Signature::default()
+            })
+        };
+        assert_eq!(scan.agree_linked_reads(look)?, (1, 1));
+        let db = scan.db();
+        let mut current = db.prepare("SELECT hash, ctime FROM files WHERE name = ?1")?;
+        for (name, content, ctime) in [
+            ("gone", "old", 10),
+            ("updated", "new", 20),
+            ("unmatched", "old", 10),
+            ("other-inode", "old", 10),
+            ("tag", "old", 10),
+            ("recent", "unproven", 30),
+            ("torn", "torn", 40),
+        ] {
+            let seen =
+                current.query_row([name.as_bytes()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            assert_eq!(seen, (ContentId::named(content), ctime), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_sets_are_shared_on_disk_before_file_rows_are_queued() -> Result<()> {
         let scan = ScanFiles::of_slice(&[])?;
         let data = std::sync::Arc::new(vec![7; 240 * 1024]);
@@ -447,11 +664,12 @@ mod tests {
             assert!(matches!(attrs, AttributeLook::Staged(_)));
             assert_eq!(std::sync::Arc::strong_count(&data), 2);
             batch.push(ScanFile {
+                cache_tag: false,
                 file: ScannedFile::of(
                     PathBuf::from(format!("/src/file-{i}")),
                     ContentId::named("content"),
                 ),
-                read: false,
+                read_bytes: None,
                 cached: true,
                 sealed: false,
                 attrs,
@@ -493,8 +711,9 @@ mod tests {
         }
         let batch = (0..SCAN_BATCH)
             .map(|i| ScanFile {
+                cache_tag: false,
                 file: ScannedFile::of(temp.join(format!("file-{i}")), ContentId::named("content")),
-                read: true,
+                read_bytes: Some(0),
                 cached: false,
                 sealed: false,
                 attrs: AttributeLook::NotSeen,
@@ -575,8 +794,9 @@ mod tests {
                 .map(|i| {
                     let file = format!("file-{n}-{i:03}");
                     ScanFile {
+                        cache_tag: false,
                         file: ScannedFile::of(directory.join(&file), ContentId::named(&file)),
-                        read: true,
+                        read_bytes: Some(0),
                         cached: false,
                         sealed: true,
                         attrs: AttributeLook::NotSeen,

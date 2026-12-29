@@ -39,12 +39,43 @@ the descriptor of the directory it was listed in (`walk::Listed`), and the
 scan looks at it, opens it and checks it from there (`source::SourceScan`,
 `observe_other_at`), never through its path again; a configured file is
 read from its directory opened one name at a time without a link
-(`walk::open_plainly`). The scan cuts, hashes and seals the bytes from one read
-and records their manifest, including for a torn file. Manifests commit
-during the scan, before the version. A manifest can be on record without
-any version that references it, and the next read of that content finds it
-`AlreadyOnRecord`. Backfill may reopen a file the scan did not read, without
-following links, and checks the resulting whole-content id against the scan.
+(`walk::open_plainly`). The first read streams into the chunk pipeline. The run keeps its fallback
+hash, observation and attribute IDs in the private scan database. The pack
+writer records the manifest through the usual content path. Separate lists for
+torn and recent files each hold up to 16,384 entries and 4 MiB of paths and
+tag prefixes. After the walk, up to two rounds reopen the parent by path
+without following links and check its recorded directory and mount identity.
+A regular replacement on the original mount can be read there. The walk's
+selection stands, the key-cache check runs again, and cache tags still require
+the original file and prefix.
+
+Each round waits once for the latest ctime, capped at 3 seconds. A stable
+reading with old enough ctime replaces the fallback regardless of mtime.
+A ctime more than 3 seconds ahead rules out a full reread. When no full
+reread proves the file, a first reading that passed its before and after
+checks stays unmarked if the name is gone or points to another file. The fallback
+treats a later birth time as a replacement even when the device and inode number
+match. For the same inode, the scanner can keep an unmarked fallback if the file is
+at least as long as the first reading and its first N bytes match the saved
+content id for that N-byte reading. This also applies to growth during the
+first read. The check streams exactly N bytes without storing chunks or
+waiting for ctime. For torn files over 32 MiB it is the only retry. Shrinkage,
+a different prefix, or a check that cannot be done leaves the observed
+change marked torn. Exclusion tags still require their original identity
+and signature and cannot use either fallback rule. Unmarked fallbacks
+remain racy and cannot supply another hard-link name. Dry runs estimate the
+first pass.
+
+Full rereads and prefix checks share a byte budget of max(1 GiB, one
+quarter of first-read bytes). Full rereads charge the larger of the fallback
+and reread extents, plus a byte to detect growth. Prefix checks charge N.
+Changed files take priority, smallest first, with space reserved for
+further checks before selecting merely recent files. Changes left unresolved
+by the budget are reported as torn. Unused chunks from discarded fallbacks
+and full rereads stay until prune can reclaim them.
+
+Backfill may reopen a file the scan used from cache, without following
+links, and checks the resulting whole-content id against the scan.
 A file takes a worker's place before its task is spawned, so what waits to be
 scanned, and the directories it holds open, stay as few as the workers. Each
 version records its mount points (`MountPoints`: the
@@ -79,23 +110,27 @@ goes by content (holding, verify, restore of files) takes `kind = 'file'`
 entries only, by their `content_id`. A restore makes directories, links and
 pipes, and gives every entry its mode and mtime (its owner when root
 restores), a directory after what is in it; sockets and devices are left
-out. The names of one file (hard links: one device and file number, more
-than one link, the same content and attributes, not torn) are a set of the
-version (`Entries.link_group`, numbered in `LinkGroups` and never numbered
-again, kept from the version before while the set is as it was;
-`link_groups` in `src/db/sqlite.rs`); a carried name of a set is a name of
-the file its cache row last saw, so it keeps a set of one name read, and
-keeps another file from taking the set's number. Within a run, a name of
-a file of more than one name is given the content of another name without
-a read (`LinkedReads` in `src/engine/run.rs`, not with `--rehash`) only
-when both looks were not racy, the read was not torn, and the two agree
-(signature and attributes). Concurrent cache misses for names of the same
-file wait for the first reader. A file is kept from its first read until all
-its names were seen (read or given it), at most 65,536 at once. A restore goes through
-the names of a content one set at a time, and gives a name the file of the
-first name of its set it put in place on that volume (`Output::link`: the
-file held open, linked in the staging, checked to be that file, put in
-place like a file), and writes it apart where it cannot.
+out. The first pass remembers up to 65,536 hard-linked files. Another name
+can take a remembered reading when both observations are old enough and
+their signatures (including ctime) and attributes agree. After rereads, only
+inodes with a proven reread or disagreeing readings can need another look.
+A name can take a stable reading whose ctime had aged past the margin when
+read if a fresh look through a parent opened without links matches its device,
+inode and ctime. The run warns once with a count of inode numbers whose
+readings still differ.
+
+Restore groups use device, inode, content and attributes, so a change in
+link count alone can preserve a group. Equal readings on a reused inode can
+also form a group. A carried name can keep its historical group with a
+readable name last seen on the same inode. Restore links compatible names
+within a recorded group and writes them separately when it cannot link them.
+
+An administrator setting the filesystem clock back invalidates the ctime check.
+It also assumes fresh attributes and a ctime updated by the filesystem on
+the same clock. NFS can return cached attributes or use a server clock, and
+SMB servers can allow clients to set ChangeTime. A second write through an
+already-writable shared mapping on Linux filesystems can change visible bytes
+without advancing ctime or mtime. These cases limit what timestamps can prove.
 
 ## Ignore Rules and Progress
 

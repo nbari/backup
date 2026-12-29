@@ -459,9 +459,10 @@ place.
 `run`, `verify --deep`, `restore`, and `recover` show a progress line on
 foreground terminal stderr. The estimate is for the current phase. A first
 run shows what it has read and the rate; it learns the file total only near
-the end of the walk, so time left appears late. Read bytes include rereads,
-and the scan shows a slow file's path and takes open files into account in
-its estimate.
+the end of the walk, so time left appears late. The byte count follows
+the first read as it happens and uses the selected reading's size when a
+file finishes. The scan shows a slow file's path and takes open files
+into account in its estimate.
 
 Deep verify shows copies and their expected bytes **checked**, including
 checks that end with a damaged, missing, or unreadable copy. Restore
@@ -487,22 +488,39 @@ paths and counts any others.
 
 ## Consistency — what to back up
 
-`backup run` takes a **fast, point-in-time snapshot of the filesystem state**,
-and the data is uploaded afterwards. Each file is captured as a coherent read,
-but the snapshot is **not an atomic image of the whole set** at one instant (no
-filesystem/LVM/ZFS snapshot is taken). What this means in practice:
+A version records files as they were read during the scan. Backup streams
+each file, checking its size and timestamps and that its name still points
+to the same file. Writes in one filesystem clock tick or through a shared
+mapping can escape these checks.
 
-- **Databases and other live, multi-file state:** take an application-level dump
-  or backup **first**, then point `backup` at the result. For example run
-  `pg_dump` / `mariadb-backup` (or `mariadbbackup`) to a directory, and back up
-  that directory — backing up live data files directly is not guaranteed
-  consistent.
-- **Prefer directories with stable / infrequently-changing data.** That is the
-  intended target.
-- **Files that change during a run** (e.g. busy logs) are captured as they exist
-  **at the moment they are read** — a coherent snapshot of that file at that
-  time, just not necessarily the instant `run` started. The next run picks up
-  any later changes.
+At the end of a live scan, Backup can reread changed or recent files up to
+32 MiB. Each of at most two batches waits up to 3 seconds for the newest
+change time (ctime) to age. The rereads and prefix checks share a budget of
+1 GiB or a quarter of the first-pass bytes, whichever is greater. Changed
+files get priority, smallest first. A dry run estimates the first pass.
+
+A growing log can keep the bytes first read when they match a fresh reading
+of the same inode's prefix. The check adds no wait and can stream files
+over 32 MiB. A file saved by rename can supply a stable reread. If the
+rereads stay busy, Backup keeps the first whole reading when the name now
+points elsewhere or is gone. These fallbacks are read again next run.
+An unresolved change or a changed cache exclusion tag is marked torn.
+A log that is continually written and exceeds the retry budget (1 GiB on
+small sources) stays marked torn. Rotate the log and exclude the active file.
+Hard-link names can share a stable reading when a fresh look agrees on
+device, inode and ctime. Backup warns if their readings still differ.
+
+`run` warns about torn files even with `-q` and lists them in the
+skipped-files log. `view` and `restore` warn about torn files in the
+selection. `status` stays unhealthy while the latest version includes a torn
+file.
+
+For programs that write through memory maps, including databases, back up a
+dump or stop the program first. For a live database, use its backup command,
+such as `pg_dump` or `mariadb-backup`. For a virtual machine image,
+shut down the VM or use a filesystem snapshot taken with the guest quiesced,
+then back up the image from there. A filesystem snapshot is also an option
+for databases when prepared according to the database's recovery instructions.
 
 ## Files and names
 
@@ -713,15 +731,16 @@ Within one schema number, fields are only added.
 | `started_at`, `finished_at` | string | Command start and finish, in UTC as in `status --json`, for example `2026-12-29T12:34:56Z`. |
 | `completed_at` | string or null | UTC time the file set was committed. Null if no version was committed. |
 | `files` | object or null | Scan and recording counters, described below. Null if the scan did not finish. |
-| `bytes` | object or null | Integer `seen` and `read`, using the observed sizes of the corresponding regular files. These counts exclude rereads to supply a destination. Null if the scan did not finish. |
+| `bytes` | object or null | Integer `seen` and `read`, using the selected reading's size for files read and the observed size for other regular files. Each path counts once. Null if the scan did not finish. |
 | `unreadable_paths` | object or null | Path sample described below. Null if the scan did not finish. |
+| `torn_paths` | object or null | Sample of paths still marked torn after this scan, in the same format as `unreadable_paths`. Null if the scan did not finish. |
 | `excluded_cache_paths` | object or null | Path sample of the tagged directories whose contents were excluded, in the same format as `unreadable_paths`. Null if the scan did not finish. |
 | `packs_stored` | integer or null | Distinct packs stored at one or more destinations in the run. Null if pack supply did not finish. |
 | `destinations` | array of objects | Destinations in configuration order. |
 
 In `files`, the integers `seen` and `read` count the regular files successfully
 scanned and those read for content, respectively. Integer `torn` counts files
-that changed during the read. The integers `new`, `changed` and `deleted`
+whose saved reading showed a change after retries. The integers `new`, `changed` and `deleted`
 count regular files added, revised (contents or metadata), or confirmed absent
 or replaced by another entry type in the committed version. Exclusions such as
 ignore rules, cache tags and destination namespaces count as deletions for

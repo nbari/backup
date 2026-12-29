@@ -1,11 +1,19 @@
 //! Observe each source and read its bytes only when the scan needs them.
 
+mod retry;
+
+use retry::RetryList;
+pub(super) use retry::RetryScan;
+
 use super::{
-    AttributeLook, LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader, Stop,
-    Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking,
+    AttributeLook, ContentId, LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader,
+    Stop, Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking,
 };
-use crate::engine::progress::{Progress, ScanRead};
-use crate::engine::walk::{CacheTag, Listed, UnreadReason};
+use crate::engine::walk::{CacheTag, Listed, MountIdentity, UnreadReason, open_plainly};
+use crate::engine::{
+    progress::{Progress, ScanRead},
+    seal::chunks::Manifest,
+};
 use crate::utils::{
     attributes::{self, Notices, Snapshot},
     format::escaped_path,
@@ -16,11 +24,12 @@ use anyhow::{Context, Result};
 use rustix::fs::{AtFlags, FileType, statat};
 use std::{
     collections::HashSet,
+    fs::File,
     io::{self, Read},
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, PoisonError},
-    time::SystemTime,
+    sync::{Arc, Condvar, Mutex, PoisonError, atomic::Ordering},
+    time::{Instant, SystemTime},
 };
 
 pub(super) struct SourceScan {
@@ -33,8 +42,11 @@ pub(super) struct SourceScan {
     stop: Stop,
     _lock: LockShare,
     linked_reads: InFlightLinks,
+    retries: Option<Mutex<RetryList>>,
     volumes: Arc<Volumes>,
     notices: Arc<Notices>,
+    #[cfg(test)]
+    retry_clock: Option<SystemTime>,
     #[cfg(test)]
     attribute_open: Option<super::packs::testing::AttributeOpen>,
 }
@@ -80,6 +92,8 @@ enum CacheLook {
     Miss,
 }
 
+// Keep the common result inline so a scan needs no allocation for this enum.
+#[allow(clippy::large_enum_variant)]
 enum ReadFile {
     Found(Scanned),
     KeyCache,
@@ -87,16 +101,55 @@ enum ReadFile {
     Unread(io::Error),
 }
 
-struct SourceReader<'a, R> {
-    input: R,
-    credit: Option<ScanRead<'a>>,
+const RETRY_BYTES: u64 = 32 * 1024 * 1024;
+
+struct Reading {
+    hash: ContentId,
+    manifest: Option<Manifest>,
+    size: u64,
+    observed: Observed,
+    racy: bool,
+    torn: bool,
+    attrs: Snapshot,
 }
 
-impl<R: Read> Read for SourceReader<'_, R> {
+struct SourceReader<'a, 'p, R> {
+    input: R,
+    stop: &'a Stop,
+    credit: Option<&'a mut ScanRead<'p>>,
+    #[cfg(test)]
+    midread: Option<(u64, &'a super::packs::testing::SourceMidread, &'a Path)>,
+}
+
+impl<R: Read> Read for SourceReader<'_, '_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            // Some readers retry Interrupted indefinitely.
+            return Err(io::Error::other("the run stopped while reading the source"));
+        }
+        #[cfg(test)]
+        let buffer = match self.midread.as_mut() {
+            Some((0, _, _)) => {
+                if let Some((_, hook, path)) = self.midread.take() {
+                    hook(path)?;
+                }
+                buffer
+            }
+            Some((left, _, _)) => {
+                let limit = usize::try_from(*left)
+                    .unwrap_or(usize::MAX)
+                    .min(buffer.len());
+                buffer.get_mut(..limit).unwrap_or_default()
+            }
+            None => buffer,
+        };
         let n = self.input.read(buffer)?;
+        #[cfg(test)]
+        if let Some((left, ..)) = self.midread.as_mut() {
+            *left -= n as u64;
+        }
         if n != 0
-            && let Some(credit) = &self.credit
+            && let Some(credit) = &mut self.credit
         {
             credit.read(n as u64);
         }
@@ -116,8 +169,14 @@ impl SourceScan {
             stop: ctx.stop.clone(),
             _lock: ctx.lock.clone(),
             linked_reads: InFlightLinks::default(),
+            retries: ctx.packing.as_ref().map(|_| Mutex::default()),
             volumes,
             notices,
+            #[cfg(test)]
+            retry_clock: super::packs::testing::HOOKS
+                .try_with(|hooks| hooks.retry_clock)
+                .ok()
+                .flatten(),
             #[cfg(test)]
             attribute_open: super::packs::testing::HOOKS
                 .try_with(|hooks| hooks.attribute_open.clone())
@@ -136,6 +195,7 @@ impl SourceScan {
             directory,
             tag,
         } = listed;
+        let cache_tag = tag.is_some();
         let cached = self.cached(&path, directory.clone()).await?;
         let result = match cached {
             CacheLook::Hit(scanned) if self.is_key_cache(&scanned.file.observed) => {
@@ -155,8 +215,9 @@ impl SourceScan {
         };
         let vanished = matches!(result, ReadFile::Vanished(_));
         match result {
-            ReadFile::Found(scanned) => {
-                if scanned.file.torn {
+            ReadFile::Found(mut scanned) => {
+                scanned.cache_tag = cache_tag;
+                if self.retries.is_none() && scanned.file.torn {
                     log_skipped_entry(
                         log,
                         &format!(
@@ -267,7 +328,8 @@ impl SourceScan {
                         torn: false,
                         weak,
                     },
-                    read: false,
+                    cache_tag: false,
+                    read_bytes: None,
                     cached: true,
                     sealed: false,
                     attrs,
@@ -351,7 +413,8 @@ impl SourceScan {
                     torn: false,
                     weak: Unchecked::NONE,
                 },
-                read: false,
+                cache_tag: false,
+                read_bytes: None,
                 cached: false,
                 sealed: false,
                 attrs: AttributeLook::Read(attrs, attrs_seen),
@@ -368,6 +431,7 @@ impl SourceScan {
         tag: Option<Box<CacheTag>>,
     ) -> Result<ReadFile> {
         let name = path.file_name().context("Missing listed file name")?;
+        let is_tag = tag.is_some();
         let (file, observation, prefix) = if let Some(tag) = tag {
             (tag.file, tag.observation, tag.prefix)
         } else {
@@ -393,54 +457,88 @@ impl SourceScan {
             return Ok(ReadFile::KeyCache);
         }
 
-        #[cfg(test)]
-        if let Some(packing) = packing {
-            packing.opened(&path)?;
-        }
-        let reader = SourceReader {
-            input: prefix.as_slice().chain(&file),
-            credit: self.meter.as_ref().map(|meter| {
-                meter.scan_read(
-                    &path,
-                    observation.observed.signature.size,
-                    std::time::Instant::now(),
-                )
-            }),
-        };
-        let (hash, size, manifest) = if let Some(packing) = packing {
-            match packing.chunk_opened(reader, &self.stop)? {
-                Ok((hash, manifest)) => (hash, manifest.size(), Some(manifest)),
-                Err(err) => return Ok(ReadFile::Unread(err)),
-            }
-        } else {
-            match hash_read(reader, &self.naming_key) {
-                Ok((hash, size)) => (hash, size, None),
-                Err(err) => return Ok(ReadFile::Unread(err)),
-            }
-        };
-        let attrs = attributes::stable(file.as_fd(), observation.observed, false, true);
-        let hashed = match observation.finish(&file, hash, size, || {
-            observe_at(&path, directory).ok().map(|now| now.signature)
-        }) {
-            Ok(hashed) => hashed,
+        let mut credit = self.meter.as_ref().map(|meter| {
+            meter.scan_read(&path, observation.observed.signature.size, Instant::now())
+        });
+        let limit = observation
+            .observed
+            .signature
+            .size
+            .saturating_add(RETRY_BYTES + 1);
+        let read = match self.read_attempt(
+            &path,
+            directory,
+            &file,
+            observation,
+            &prefix,
+            packing,
+            limit,
+            credit.as_mut(),
+        )? {
+            Ok(read) => read,
             Err(err) => return Ok(ReadFile::Unread(err)),
         };
+        if let Some(credit) = credit {
+            credit.finish(read.size);
+        }
+        if let Some(retries) = &self.retries
+            && (read.torn
+                || (read.racy
+                    && read.observed.signature.size <= RETRY_BYTES
+                    && read.size <= RETRY_BYTES))
+            && let (Ok(parent), Ok(mount)) =
+                (MountIdentity::of(directory), MountIdentity::of(&file))
+        {
+            let born = file.metadata().ok().and_then(|meta| meta.created().ok());
+            retries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(retry::Retry {
+                    path: path.clone(),
+                    parent,
+                    mount,
+                    tag: is_tag.then_some(retry::Tag { prefix }),
+                    born,
+                    observed: read.observed,
+                    hash: read.hash,
+                    torn: read.torn,
+                    size: read.size,
+                    changed: false,
+                });
+        }
+        Ok(ReadFile::Found(self.scanned(path, packing, read)?))
+    }
+
+    fn scanned(
+        &self,
+        path: PathBuf,
+        packing: Option<&ScanPacking>,
+        read: Reading,
+    ) -> Result<Scanned> {
+        let Reading {
+            hash,
+            manifest,
+            size,
+            observed,
+            racy,
+            torn,
+            attrs,
+        } = read;
         self.notices.note(attrs.missing, &path);
-        let trust = self.volumes.trust_attributes(hashed.observed.signature.dev);
-        let attrs_seen = attrs.reusable() && !hashed.racy && !hashed.torn && trust;
+        let trust = self.volumes.trust_attributes(observed.signature.dev);
+        let attrs_seen = attrs.reusable() && !racy && !torn && trust;
         let sealed = if let (Some(packing), Some(manifest)) = (packing, manifest) {
             packing.record(hash, manifest)?;
-            // The read supplied every chunk of the manifest that is now on record.
             true
         } else {
             false
         };
         let file = ScannedFile {
             path,
-            hash: hashed.id,
-            observed: hashed.observed,
-            racy: hashed.racy,
-            torn: hashed.torn,
+            hash,
+            observed,
+            racy,
+            torn,
             weak: Unchecked::NONE,
         };
         if !self.rehash {
@@ -448,21 +546,11 @@ impl SourceScan {
         }
         // A content read (including --rehash) can succeed even when its
         // attribute look fails. Keep previous metadata only with full evidence.
-        let preserve = !attrs.reusable()
-            && !hashed.torn
-            && trust
-            && file
-                .path
-                .parent()
-                .zip(file.path.file_name())
-                .is_some_and(|(parent, name)| {
-                    self.cache.directory(parent).is_ok_and(|files| {
-                        files.attribute_evidence(name, &file.observed.signature).0
-                    })
-                });
-        Ok(ReadFile::Found(Scanned {
+        let preserve = !attrs.reusable() && !torn && trust && self.has_attribute_evidence(&file);
+        Ok(Scanned {
             file,
-            read: true,
+            cache_tag: false,
+            read_bytes: Some(size),
             cached: false,
             sealed,
             attrs: if preserve {
@@ -470,6 +558,88 @@ impl SourceScan {
             } else {
                 AttributeLook::Read(attrs, attrs_seen)
             },
+        })
+    }
+
+    fn has_attribute_evidence(&self, file: &ScannedFile) -> bool {
+        file.path
+            .parent()
+            .zip(file.path.file_name())
+            .is_some_and(|(parent, name)| {
+                self.cache
+                    .directory(parent)
+                    .is_ok_and(|files| files.attribute_evidence(name, &file.observed.signature).0)
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_attempt(
+        &self,
+        path: &Path,
+        directory: &OwnedFd,
+        file: &File,
+        observation: ReadObservation,
+        prefix: &[u8],
+        packing: Option<&ScanPacking>,
+        limit: u64,
+        credit: Option<&mut ScanRead<'_>>,
+    ) -> Result<io::Result<Reading>> {
+        #[cfg(test)]
+        if let Some(packing) = packing {
+            packing.opened(path)?;
+        }
+        let reader = SourceReader {
+            input: prefix.chain(file).take(limit),
+            stop: &self.stop,
+            credit,
+            #[cfg(test)]
+            midread: packing
+                .and_then(ScanPacking::source_midread)
+                .map(|hook| (observation.observed.signature.size / 2, hook, path)),
+        };
+        let (hash, size, manifest) = if let Some(packing) = packing {
+            match packing.chunk_opened(reader, &self.stop)? {
+                Ok((hash, manifest)) => (hash, manifest.size(), Some(manifest)),
+                Err(err) => return Ok(Err(err)),
+            }
+        } else {
+            match hash_read(reader, &self.naming_key) {
+                Ok((hash, size)) => (hash, size, None),
+                Err(err) => return Ok(Err(err)),
+            }
+        };
+        #[cfg(test)]
+        if let Some(packing) = packing {
+            packing.source_read(path)?;
+        }
+        let attrs = attributes::stable(file.as_fd(), observation.observed, false, true);
+        let named = || observe_at(path, directory).ok().map(|now| now.signature);
+        #[cfg(test)]
+        let checked = if packing.is_some_and(|packing| packing.same_source_tick(path)) {
+            file.metadata().map(|stat| {
+                let mut after = Observed::of(&stat).signature;
+                let mut at_path = named();
+                let mut observation = observation;
+                observation.same_tick(&mut after, &mut at_path);
+                observation.compare(size, &after, at_path.as_ref())
+            })
+        } else {
+            observation.check(file, size, named)
+        };
+        #[cfg(not(test))]
+        let checked = observation.check(file, size, named);
+        let (observed, racy, torn) = match checked {
+            Ok(checked) => checked,
+            Err(err) => return Ok(Err(err)),
+        };
+        Ok(Ok(Reading {
+            hash,
+            manifest,
+            size,
+            observed,
+            racy,
+            torn,
+            attrs,
         }))
     }
 
@@ -477,6 +647,11 @@ impl SourceScan {
         self.key_caches
             .contains(&(observed.signature.dev, observed.signature.ino))
     }
+}
+
+pub(super) fn recheck_link(path: &Path) -> Option<crate::utils::stat::Signature> {
+    let directory = open_plainly(path.parent()?, false).ok()?;
+    Some(observe_at(path, &directory).ok()?.signature)
 }
 
 fn observe_at(path: &Path, directory: &OwnedFd) -> io::Result<Observed> {
@@ -522,9 +697,10 @@ mod tests {
         let progress = Progress::with_scan_workers(2);
         progress.start(Phase::Scan, None, None);
         let snapshot = || progress.snapshot().context("missing scan");
-        let other = progress.scan_read(Path::new("other"), 5, std::time::Instant::now());
+        let mut other = progress.scan_read(Path::new("other"), 5, std::time::Instant::now());
         let tmp = crate::engine::testing::TempRoot::new()?;
         let path = tmp.path().join("short");
+        let stop = Stop::default();
         let mut remaining = Vec::new();
         for fail in [true, false] {
             std::fs::write(&path, b"abc_______")?;
@@ -533,17 +709,20 @@ mod tests {
                 .write(true)
                 .open(&path)?;
             let size = file.metadata()?.len();
-            let credit = Some(progress.scan_read(&path, size, std::time::Instant::now()));
+            let mut credit = progress.scan_read(&path, size, std::time::Instant::now());
             file.set_len(3)?;
             let mut reader = SourceReader {
                 input: file.chain(FailAtEof(fail)),
-                credit,
+                stop: &stop,
+                credit: Some(&mut credit),
+                midread: None,
             };
             let mut buffer = [0; 4];
             assert_eq!(reader.read(&mut buffer)?, 3);
             remaining.push(snapshot()?.active_bytes);
             assert_eq!(reader.read(&mut buffer).is_err(), fail);
             drop(reader);
+            drop(credit);
             remaining.push(snapshot()?.active_bytes);
         }
         assert_eq!(remaining, [12, 5, 12, 5]);

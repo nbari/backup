@@ -36,6 +36,10 @@ backup view mybackup -d 0               # full tree, with file ids
 backup view mybackup --version 3        # an older snapshot
 ```
 
+`view` marks files recorded as torn in the version you browse. The saved
+bytes may mix different states of the source. A depth-limited view also warns
+about torn files that the depth limit can hide.
+
 Pass a target to act on a specific entry:
 
 ```bash
@@ -303,6 +307,22 @@ above the selection does not).
 - A run again costs a read of every file that is there with its recorded
   length and attributes, once, one file at a time, before anything is
   fetched.
+
+A directory restore syncs restored file data before putting files in place.
+After putting entries in place and removing staging names, it syncs output
+directories, children before parents. It syncs the direct parent of
+`--into`, including on a repeat restore, and any higher parent where it
+created a directory. A parent it cannot open for reading because of permissions
+is skipped. A directory moved or replaced during the restore is reported
+with failed paths. Other directory sync errors fail the restore after it has
+attempted the remaining syncs. Filesystems that report directory sync as
+unsupported (`EINVAL`, `ENOTSUP` or `EOPNOTSUPP`) are accepted.
+
+After applying final directory metadata, the restore syncs the changed
+directories again using the descriptors it already opened. It flushes these
+in batches, so restrictive final modes and ACLs still allow the sync.
+A restore, including `--stdout`, warns if the selected version marks any
+selected file as torn.
 
 Current limits of `restore`:
 

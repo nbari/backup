@@ -76,6 +76,9 @@ more than `CLOCK_TOLERANCE` ahead of the clock, and it is not older than
 `--max-age`, and it has no unread roots other than entries that vanished
 between listing and lookup. Status counts and samples the other unread
 roots, retaining a separate reason for missing mounts.
+The latest version's active entries must also be free of torn files.
+Status counts and samples their paths from `Entries.torn`, including any
+torn entries carried from an earlier version.
 `--allow-behind` leaves these reasons in place. An ok backup exits 0.
 Otherwise status reports the reasons and exits 1. A floor
 with no credit and no retained head, in a catalog with a recovered

@@ -657,6 +657,8 @@ pub struct RestoreEntry {
     pub attributes: Attributes,
     /// The set of names of one file (hard links) it is in, in its version.
     pub link_group: Option<i64>,
+    /// Whether the bytes may mix several states of the source file.
+    pub torn: bool,
     pub(crate) extended: RestoreAttributes,
 }
 
@@ -686,6 +688,7 @@ pub(crate) struct RestoreSnapshot {
 pub struct ViewEntry {
     pub id: i64,
     pub path: PathBuf,
+    pub torn: bool,
 }
 
 #[derive(Clone)]
@@ -1333,7 +1336,7 @@ impl SqliteCatalog {
                 Ok(_) => return Err(anyhow!("Staged catalog still has a {suffix} file")),
             }
         }
-        std::fs::File::open(path)?.sync_all()?;
+        crate::utils::durability::sync(std::fs::File::open(path)?)?;
         Ok(())
     }
 
@@ -2463,11 +2466,20 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the metadata cannot be read.
     pub fn file_path_at_version(&self, entry_id: i64, version: i64) -> Result<Option<PathBuf>> {
-        let conn = self.pool.get()?;
+        Ok(self
+            .view_entry_at_version(entry_id, version)?
+            .map(|entry| entry.path))
+    }
 
+    pub(crate) fn view_entry_at_version(
+        &self,
+        entry_id: i64,
+        version: i64,
+    ) -> Result<Option<ViewEntry>> {
+        let conn = self.pool.get()?;
         let row = conn
             .query_row(
-                "SELECT Paths.path, Entries.name
+                "SELECT Entries.entry_id, Paths.path, Entries.name, Entries.torn
                  FROM Entries
                  JOIN Paths ON Paths.path_id = Entries.path_id
                  WHERE Entries.entry_id = ?1
@@ -2476,7 +2488,7 @@ impl SqliteCatalog {
                    AND Entries.first_version <= ?2
                    AND (Entries.last_version IS NULL OR Entries.last_version >= ?2)",
                 params![entry_id, version],
-                |row| Ok(joined_path(row.get(0)?, row.get(1)?)),
+                view_entry,
             )
             .optional()?;
 
@@ -4455,7 +4467,7 @@ fn other_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScannedEntry> {
 
 const RESTORE_COLUMNS: &str = "Paths.path, Entries.name, Contents.hash,
     Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec, Entries.mtime_nsec,
-    Entries.link_group, Contents.size";
+    Entries.link_group, Contents.size, Entries.torn";
 
 /// The files of `version`, sorted, with their content ids. Through the
 /// versions that span it, for the latest one too: the names no version has
@@ -4509,8 +4521,9 @@ fn restore_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RestoreEntry> {
             mtime_nsec: row.get(7)?,
         },
         link_group: row.get(8)?,
-        extended: if row.as_ref().column_count() > 10 {
-            RestoreAttributes::from_row(row, 10)?
+        torn: row.get(10)?,
+        extended: if row.as_ref().column_count() > 11 {
+            RestoreAttributes::from_row(row, 11)?
         } else {
             RestoreAttributes::default()
         },
@@ -4542,7 +4555,7 @@ fn view_sql(names: NamesOf, scoped: bool) -> String {
         NamesOf::Latest => "",
     };
     format!(
-        "SELECT Entries.entry_id, Paths.path, Entries.name
+        "SELECT Entries.entry_id, Paths.path, Entries.name, Entries.torn
          FROM {}
          JOIN Paths ON Paths.path_id = Entries.path_id
          WHERE {}
@@ -4555,30 +4568,31 @@ fn view_sql(names: NamesOf, scoped: bool) -> String {
     )
 }
 
+fn view_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ViewEntry> {
+    Ok(ViewEntry {
+        id: row.get(0)?,
+        path: joined_path(row.get(1)?, row.get(2)?),
+        torn: row.get(3)?,
+    })
+}
+
 /// The files of `names`, below `root` if one is given, sorted, with their ids.
 fn view_listing(conn: &Connection, names: NamesOf, root: Option<&Path>) -> Result<Vec<ViewEntry>> {
     let mut stmt = conn.prepare(&view_sql(names, root.is_some()))?;
-
-    let map_row = |row: &rusqlite::Row| {
-        Ok(ViewEntry {
-            id: row.get(0)?,
-            path: joined_path(row.get(1)?, row.get(2)?),
-        })
-    };
 
     // `?1` is bound when the condition has it: the scope's parameters keep
     // their numbers either way (a statement takes as many as its highest).
     let mut entries = match (root, names.version()) {
         (Some(root), version) => {
             let (directory, first, end) = subtree_bounds(root);
-            stmt.query_map(params![version, directory, first, end], map_row)?
+            stmt.query_map(params![version, directory, first, end], view_entry)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
         (None, Some(version)) => stmt
-            .query_map(params![version], map_row)?
+            .query_map(params![version], view_entry)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
         (None, None) => stmt
-            .query_map([], map_row)?
+            .query_map([], view_entry)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
     };
 

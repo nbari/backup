@@ -218,6 +218,7 @@ pub struct RunBackupResult {
     /// How many of them changed while they were read: each is recorded as it
     /// was read, named in the skipped-files log, and read again next run.
     pub torn_files: usize,
+    pub(crate) torn_paths: Sample<PathBuf>,
     pub excluded_caches: usize,
     pub excluded_destination_dirs: usize,
     pub skipped_entries: usize,
@@ -500,8 +501,10 @@ struct ScanResults {
     read_bytes: u128,
     cached_files: usize,
     has_links: bool,
+    saw_links: bool,
+    saw_unproven: bool,
     /// How many of `files` changed while they were read.
-    torn_files: usize,
+    torn_paths: Sample<PathBuf>,
     attribute_bytes: usize,
     warnings: Vec<String>,
 }
@@ -1080,18 +1083,94 @@ async fn scan(ctx: ScanCtx<'_>, files: Option<&Arc<ScanWork>>) -> Result<(ScanRe
         drop(send);
         writer.await??;
     }
-    scanned.map(|(mut scan, count)| {
-        scan.warnings.extend(notices.warnings());
-        (scan, count)
+    let (mut scan, count, sources) = scanned?;
+    if let Some(files) = files {
+        #[cfg(test)]
+        if let Ok(Some(hook)) = pack_testing::HOOKS.try_with(|hooks| hooks.after_first_scan.clone())
+        {
+            hook()?;
+        }
+        let retry = sources.reread(files, &ctx, scan.read_bytes).await?;
+        finish_scan_files(files, &ctx, &mut scan, retry).await?;
+    } else if scan.saw_unproven {
+        scan.warnings.push(
+            "Dry run estimates the first pass. A live run also tries to prove changed or recent files."
+                .to_owned(),
+        );
+    }
+    scan.warnings.extend(notices.warnings());
+    Ok((scan, count))
+}
+
+async fn finish_scan_files(
+    files: &Arc<ScanWork>,
+    ctx: &ScanCtx<'_>,
+    scan: &mut ScanResults,
+    retry: source::RetryScan,
+) -> Result<()> {
+    let work = files.clone();
+    scan.has_links |= retry.linked;
+    let (agreed, apart, sizes) = tokio::task::spawn_blocking({
+        let saw_links = scan.saw_links || retry.linked;
+        move || {
+            let (agreed, apart) = if saw_links {
+                work.agree_linked_reads(source::recheck_link)?
+            } else {
+                (0, 0)
+            };
+            let sizes = (retry.attempted || agreed != 0)
+                .then(|| work.scan_sizes())
+                .transpose()?;
+            Ok::<_, anyhow::Error>((agreed, apart, sizes))
+        }
     })
+    .await??;
+    if let Some(sizes) = sizes {
+        (scan.scanned_bytes, scan.read_bytes) = sizes;
+    }
+    if agreed != 0 {
+        // Some names which used the cache may now take another name's read.
+        scan.cached_files = 0;
+        scan.has_links = true;
+    }
+    if apart != 0 {
+        scan.warnings.push(format!(
+            "Hard-link names have different readings for {apart} device and inode pairs"
+        ));
+    }
+    if retry.attempted || agreed != 0 || !scan.torn_paths.is_empty() {
+        scan.torn_paths = Sample::default();
+        let mut after = None;
+        loop {
+            let work = files.clone();
+            let paths =
+                tokio::task::spawn_blocking(move || work.torn_page(after.as_deref())).await??;
+            if paths.is_empty() {
+                break;
+            }
+            after = paths.last().cloned();
+            for path in paths {
+                log_skipped_entry(
+                    ctx.skipped_files_log,
+                    &format!(
+                        "Changed while it was read, recorded as read and read again next run: {}",
+                        escaped_path(&path)
+                    ),
+                )
+                .await?;
+                scan.torn_paths.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn scan_sources(
     queue: &mut ScanQueue<'_>,
     ctx: &ScanCtx<'_>,
     notices: &Arc<crate::utils::attributes::Notices>,
-) -> Result<(ScanResults, usize)> {
-    let queued = queue_scan_tasks(queue, ctx, notices).await?;
+) -> Result<(ScanResults, usize, Arc<source::SourceScan>)> {
+    let (queued, sources) = queue_scan_tasks(queue, ctx, notices).await?;
     if let Some(progress) = ctx.progress {
         progress(RunProgress::FilesDiscovered(queued.queued_files));
     }
@@ -1113,7 +1192,7 @@ async fn scan_sources(
     scan.unmounted = queued.unmounted;
     scan.others = queued.others;
     scan.mounts = queued.mounts;
-    Ok((scan, queued.reported_entries))
+    Ok((scan, queued.reported_entries, sources))
 }
 
 struct ScanQueue<'a> {
@@ -2114,7 +2193,7 @@ async fn queue_scan_tasks(
     tasks: &mut ScanQueue<'_>,
     ctx: &ScanCtx<'_>,
     notices: &Arc<crate::utils::attributes::Notices>,
-) -> Result<QueuedScan> {
+) -> Result<(QueuedScan, Arc<source::SourceScan>)> {
     let ScanCtx {
         directories,
         files,
@@ -2207,7 +2286,7 @@ async fn queue_scan_tasks(
         queue_configured_file(file, &walks.mounts, ctx, &spawner, tasks, &mut queued).await?;
     }
 
-    Ok(queued)
+    Ok((queued, spawner.sources))
 }
 
 /// Queue an explicitly named file that the directory walks did not reach.
@@ -2999,7 +3078,8 @@ impl RunBackupResult {
         self.scanned = true;
         self.scanned_files = scan.file_count;
         self.read_files = scan.read_files;
-        self.torn_files = scan.torn_files;
+        self.torn_files = scan.torn_paths.len();
+        self.torn_paths = std::mem::take(&mut scan.torn_paths);
         self.excluded_caches = scan.excluded_cache_paths.len();
         self.excluded_destination_dirs = scan.excluded_destination_dirs;
         self.excluded_cache_paths = std::mem::take(&mut scan.excluded_cache_paths);
@@ -3043,15 +3123,23 @@ impl ScanResults {
             Ok(scanned) => {
                 self.add_attribute_bytes(scanned.attrs.bytes());
                 self.file_count += 1;
-                let bytes = u128::from(scanned.file.observed.signature.size);
+                let bytes = u128::from(
+                    scanned
+                        .read_bytes
+                        .unwrap_or(scanned.file.observed.signature.size),
+                );
                 self.scanned_bytes += bytes;
-                if scanned.read {
+                if scanned.read_bytes.is_some() {
                     self.read_bytes += bytes;
+                    self.read_files += 1;
                 }
-                self.read_files += usize::from(scanned.read);
                 self.cached_files += usize::from(scanned.cached);
                 self.has_links |= scanned.file.link_candidate();
-                self.torn_files += usize::from(scanned.file.torn);
+                self.saw_links |= scanned.file.observed.signature.nlink > 1;
+                self.saw_unproven |= scanned.file.torn || scanned.file.racy;
+                if scanned.file.torn {
+                    self.torn_paths.push(scanned.file.path.clone());
+                }
                 Some(scanned)
             }
             Err(unread) => {
@@ -3482,7 +3570,7 @@ mod tests {
     };
     use anyhow::Context;
     use bip39::{Language, Mnemonic};
-    use std::{collections::BTreeMap, fs};
+    use std::{collections::BTreeMap, fs, sync::atomic::AtomicUsize};
 
     /// Queue the scan of `directories` and `files` the way a run does.
     async fn queue(
@@ -3528,6 +3616,7 @@ mod tests {
             &Arc::default(),
         )
         .await
+        .map(|(queued, _)| queued)
     }
 
     #[tokio::test]
@@ -3545,7 +3634,8 @@ mod tests {
                 .push(tokio::spawn(async {
                     Ok(Ok(Scanned {
                         file: ScannedFile::of("/source/file", ContentId::from_bytes([0; 32])),
-                        read: false,
+                        cache_tag: false,
+                        read_bytes: None,
                         cached: true,
                         sealed: false,
                         attrs: AttributeLook::NotSeen,
@@ -3723,7 +3813,7 @@ mod tests {
         let now = std::time::Instant::now();
         let a = meter.scan_read(Path::new("a"), 1, now);
         let _b = meter.scan_read(Path::new("b"), 2, now);
-        let c = meter.scan_read(Path::new("c"), 4, now);
+        let mut c = meter.scan_read(Path::new("c"), 4, now);
         c.read(4);
         assert_eq!(
             meter.snapshot().map(|s| (s.active_bytes, s.done.bytes)),
@@ -4529,9 +4619,8 @@ mod tests {
             Some(blake3_keyed_bytes(b"first", &naming_key))
         );
 
-        // Dated later than the clock: never to be trusted, read every run.
-        // Dated back, it is read once more (the cache says it was racy), and
-        // not after that.
+        // A future mtime can be confirmed by a reread using ctime.
+        // Changing the mtime again invalidates the per-name cache.
         let c = src.join("c.txt");
         fs::write(&c, b"third")?;
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
@@ -4540,7 +4629,7 @@ mod tests {
             .open(&c)?
             .set_modified(later)?;
         assert_eq!(read(false).await?, (3, 1));
-        assert_eq!(read(false).await?, (3, 1));
+        assert_eq!(read(false).await?, (3, 0));
         let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         fs::File::options()
             .write(true)
@@ -5690,10 +5779,13 @@ mod tests {
         let backup = FileBackup::new()?;
         let changed = backup.src.join("torn");
         fs::write(&changed, b"short")?;
+        let opens = AtomicUsize::new(0);
         let hook = pack_testing::Hooks {
             source_opened: Some(Arc::new(move |path| {
                 if path == changed {
-                    fs::write(path, b"a longer file")?;
+                    let n = opens.fetch_add(1, Ordering::Relaxed);
+                    let byte = if n == 0 { b'x' } else { b'y' };
+                    fs::write(path, vec![byte; 13 + n])?;
                 }
                 Ok(())
             })),
@@ -5723,6 +5815,10 @@ mod tests {
             (scan.done.items, scan.done.bytes, scan.active_bytes),
             (3, 16 + 12 + 13, 0)
         );
+        assert_eq!(
+            (result.read_files, result.scanned_bytes, result.read_bytes),
+            (3, 16 + 12 + 13, 16 + 12 + 13)
+        );
         Ok(())
     }
 
@@ -5735,6 +5831,21 @@ mod tests {
         let file = std::fs::File::create(backup.src.join("large"))?;
         file.set_len(size as u64)?;
 
+        let opens = Arc::new(AtomicUsize::default());
+        let hooks = pack_testing::Hooks {
+            source_opened: Some(Arc::new({
+                let opens = opens.clone();
+                move |_| {
+                    opens.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            })),
+            same_source_tick: Some(Arc::new({
+                let opens = opens.clone();
+                move |_| opens.load(Ordering::Relaxed) == 1
+            })),
+            ..Default::default()
+        };
         for dry_run in [true, false] {
             let meter = Arc::new(Progress::with_scan_workers(scan_worker_count()));
             let observed = Arc::new(Mutex::new(None));
@@ -5747,9 +5858,21 @@ mod tests {
             });
             let mut request = backup.request(Some(progress))?;
             request.dry_run = dry_run;
-            let report =
-                run_with_probes(request, &mut Vec::new(), None, Some(&meter), false).await?;
-            assert_eq!(report.read_files, 1);
+            let report = pack_testing::HOOKS
+                .scope(
+                    hooks.clone(),
+                    run_with_probes(request, &mut Vec::new(), None, Some(&meter), false),
+                )
+                .await?;
+            assert_eq!(
+                (
+                    report.scanned_files,
+                    report.read_files,
+                    report.scanned_bytes,
+                    report.read_bytes
+                ),
+                (1, 1, size as u128, size as u128)
+            );
             let sample = if dry_run {
                 meter.snapshot()
             } else {
@@ -5758,6 +5881,7 @@ mod tests {
             .context("missing scan progress")?;
             assert_eq!((sample.done.items, sample.done.bytes), (1, size as u64));
         }
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
         Ok(())
     }
 
@@ -6006,21 +6130,35 @@ mod tests {
         // written. The run must settle its other readers and the pack writer.
         let changed = backup.src.join("f0.txt");
         let log = backup.cfg.join("t-skipped_files.log");
+        let opens = AtomicUsize::new(0);
         let hook = pack_testing::Hooks {
             source_opened: Some(Arc::new({
                 let log = log.clone();
                 move |path| {
                     if path == changed {
-                        fs::write(path, b"changed while being read")?;
-                        fs::remove_file(&log)?;
-                        fs::create_dir(&log)?;
+                        let n = opens.fetch_add(1, Ordering::Relaxed);
+                        let mut bytes = b"changed while being read".to_vec();
+                        bytes.push(if n == 0 { b'a' } else { b'b' });
+                        bytes.resize(bytes.len() + n, b'!');
+                        fs::write(path, bytes)?;
+                        if n == 0 {
+                            fs::remove_file(&log)?;
+                            fs::create_dir(&log)?;
+                        }
                     }
                     Ok(())
                 }
             })),
             ..Default::default()
         };
-        assert!(pack_testing::HOOKS.scope(hook, backup.run()).await.is_err());
+        let Err(err) = pack_testing::HOOKS.scope(hook, backup.run()).await else {
+            anyhow::bail!("expected the skipped-files log to fail");
+        };
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::EISDIR)
+        );
         // The lock is free, and nothing is still being written.
         let lock = CatalogLock::try_acquire(&backup.cfg, "t")?;
         let stored = files_below(&backup.dest)?;
@@ -6031,11 +6169,20 @@ mod tests {
 
         // With the obstacle gone the next run stores everything, and every blob
         // opens with the key the catalog holds for it.
+        let path = backup.src.join("f0.txt");
+        let changed = fs::read(&path)?;
+        assert!(changed.starts_with(b"changed while being read"));
         fs::remove_dir(&log)?;
         let result = backup.run().await?;
         assert_eq!(result.skipped_entries, 0);
+        let recorded = backup.catalog()?.restore_entries(result.version)?;
+        let entry = recorded
+            .iter()
+            .find(|entry| entry.path == path)
+            .context("missing f0.txt")?;
+        assert_eq!(entry.hash, blake3_keyed_bytes(&changed, &backup.naming_key));
         if let Some(first) = contents.first_mut() {
-            *first = b"changed while being read".to_vec();
+            *first = changed;
         }
         for content in &contents {
             assert!(backup.restores_from(&backup.dest, content).await?);

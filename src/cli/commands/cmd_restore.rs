@@ -65,7 +65,7 @@ pub fn command() -> Command {
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")
-                .help("Where private scratch holds the restore plan and large pack reads, or the fetched catalog with --from. Requires --into or --from. A killed restore can leave scratch behind. Choose a directory outside the backup sources. Defaults to the configuration directory if you own both that directory and the catalog. Otherwise it defaults to system temp and any explicit directory must be outside the configuration directory. With --from, it defaults to system temp and must be outside the configuration directory and selected disk destination")
+                .help("Where private scratch holds the restore plan, directory sync queue and large pack reads, or the fetched catalog with --from. Requires --into or --from. A killed restore can leave scratch behind. Choose a directory outside the backup sources. Defaults to the configuration directory if you own both that directory and the catalog. Otherwise it defaults to system temp and any explicit directory must be outside the configuration directory. With --from, it defaults to system temp and must be outside the configuration directory and selected disk destination")
                 .requires("scratch-output")
                 .value_parser(value_parser!(PathBuf)),
         )

@@ -14,6 +14,7 @@
 //! file before publishing it. Other names with the same content are copied
 //! from a restored file and checked again before publishing.
 
+mod durability;
 mod existing;
 mod metadata;
 mod output;
@@ -42,14 +43,14 @@ use crate::{
         stat::{Attributes, Special},
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use bip39::Mnemonic;
 use output::{
     Found, Given, Inode, Linked, Made, OpenFile, Origin, Output, OutputOptions, Settled, Stage,
     Staged, Taken, Written, directory_names_of, names_of,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
     io::ErrorKind,
@@ -91,6 +92,14 @@ impl Selection {
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.files.len() + self.others.len() + self.above.len()
+    }
+
+    pub(crate) fn torn_paths(&self) -> crate::engine::verify::Sample<PathBuf> {
+        self.files
+            .iter()
+            .filter(|file| file.torn)
+            .map(|file| file.path.clone())
+            .collect()
     }
 
     /// Scratch entries already present in the temporary base.
@@ -542,12 +551,13 @@ async fn restore_selected(
     else {
         return Ok(report);
     };
-    let mut scratch = (!files.is_empty())
-        .then(|| temp_dir.scratch())
-        .transpose()?;
-    if let Some((directory, _)) = &mut scratch {
-        directory.remove_on_drop = publication.is_some();
-    }
+    let (mut scratch, queue) = restore_work(
+        &temp_dir,
+        &files,
+        &others,
+        publication.is_some(),
+        &mut report,
+    )?;
     let place = open_output(
         &Backup {
             config_dir: &config_dir,
@@ -557,6 +567,7 @@ async fn restore_selected(
         },
         &destinations,
         options,
+        queue,
     );
     let Place {
         output,
@@ -565,9 +576,10 @@ async fn restore_selected(
     } = match place {
         Ok(place) => place,
         Err(err) => {
-            return match scratch {
-                Some((mut directory, _)) => finish_scratch(&mut directory, Err(err), &mut report),
-                None => Err(err),
+            return if let Some((directory, _)) = &mut scratch {
+                finish_scratch(directory, Err(err), &mut report)
+            } else {
+                Err(err)
             };
         }
     };
@@ -597,15 +609,53 @@ async fn restore_selected(
     Ok(report)
 }
 
+type RestoreScratch = (
+    super::scratch::ScratchDirectory,
+    crate::storage::spool::Scratch,
+);
+
+fn restore_work(
+    temp_dir: &super::ownership::ReaderBase,
+    files: &[RestoreEntry],
+    others: &[ScannedEntry],
+    from_publication: bool,
+    report: &mut RestoreReport,
+) -> Result<(Option<RestoreScratch>, durability::Directories)> {
+    // Preserve scratch-free directory-only restores for small selections.
+    // Counting every component bounds the number of parents they can reach.
+    let small = files.is_empty()
+        && others
+            .iter()
+            .flat_map(|entry| entry.path.components())
+            .nth(128)
+            .is_none();
+    if small {
+        Ok((None, durability::Directories::in_memory()?))
+    } else {
+        let (mut directory, scratch) = temp_dir.scratch()?;
+        directory.remove_on_drop = from_publication;
+        let queue = directory
+            .create_database_file(durability::QUEUE_FILE)
+            .with_context(|| {
+                format!(
+                    "Cannot create the restore directory sync queue in {}",
+                    escaped_path(directory.path())
+                )
+            })
+            .and_then(|()| durability::Directories::open(directory.path()));
+        match queue {
+            Ok(queue) => Ok((Some((directory, scratch)), queue)),
+            Err(err) => finish_scratch(&mut directory, Err(err), report),
+        }
+    }
+}
+
 async fn restore_selection(
     context: &Context<'_>,
     files: Vec<RestoreEntry>,
     others: Vec<ScannedEntry>,
     above_paths: &HashMap<PathBuf, OsString>,
-    scratch: Option<(
-        super::scratch::ScratchDirectory,
-        crate::storage::spool::Scratch,
-    )>,
+    mut scratch: Option<RestoreScratch>,
     report: &mut RestoreReport,
 ) -> Result<()> {
     // Prepare directories by path, with parents before their children.
@@ -616,9 +666,13 @@ async fn restore_selection(
     let made = make_directories(context, &directories, above_paths, report).await;
     let (files, specials) = below_the_unprepared(&made.unprepared, files, specials, report);
     start_progress(context.progress, &files);
-    let restored = match scratch {
-        Some(scratch) => Box::pin(restore_with_scratch(context, files, scratch, report)).await,
-        None => Ok(()),
+    let restored = if let Some((directory, spool)) = &mut scratch {
+        Box::pin(planned::restore_files(
+            context, files, directory, spool, report,
+        ))
+        .await
+    } else {
+        Ok(())
     };
     if let Some(progress) = context.progress {
         progress.show(Phase::Idle);
@@ -626,10 +680,43 @@ async fn restore_selection(
 
     #[cfg(test)]
     stop::before_settle().await;
-    // Settle directories after files, links, pipes and scratch cleanup.
     make_specials(context, &specials, report).await;
+    // Remove staging names before syncing the directories that held them.
+    for (so_far, why) in context.output.remove_stagings() {
+        report.left_behind.push((context.root.join(so_far), why));
+    }
+    let output = context.output.clone();
+    let synced = tokio::task::spawn_blocking(move || output.sync_directories()).await;
+    let (restored, scratch_sync) = if let Some((mut directory, _)) = scratch {
+        let restored = finish_scratch(&mut directory, restored, report);
+        // Scratch may have shared an output directory. Flush its removal
+        // before any final directory modes can take away access to it.
+        let synced = if follow(&context.temp_dir.path)
+            .is_ok_and(|base| base.reached.starts_with(context.root))
+        {
+            directory.sync_parent()
+        } else {
+            Ok(())
+        };
+        (restored, synced)
+    } else {
+        (restored, Ok(()))
+    };
     settle_directories(context, made, report).await;
-    restored
+    let lost = synced?;
+    if !lost.is_empty() {
+        let paths: HashSet<_> = report.failed.iter().map(|(path, _)| path).collect();
+        let lost: Vec<_> = lost
+            .into_iter()
+            .filter(|(path, _)| !paths.contains(path))
+            .collect();
+        report.failed.extend(lost);
+    }
+    let output = context.output.clone();
+    tokio::task::spawn_blocking(move || output.sync_result())
+        .await?
+        .and(scratch_sync)
+        .and(restored)
 }
 
 fn start_progress(progress: Option<&Progress>, files: &[RestoreEntry]) {
@@ -641,6 +728,7 @@ fn start_progress(progress: Option<&Progress>, files: &[RestoreEntry]) {
     }
 }
 
+#[cfg(test)]
 async fn restore_with_scratch(
     context: &Context<'_>,
     files: Vec<RestoreEntry>,
@@ -980,9 +1068,8 @@ async fn make_specials(
     }
 }
 
-/// Remove the directories files were made in, then give each of the
-/// directories that were `made` ready its attributes, the deepest first, then
-/// each that was opened to its owner the mode it had.
+/// Give each prepared directory its attributes, children before parents,
+/// then give each directory opened to its owner the mode it had.
 async fn settle_directories(
     context: &Context<'_>,
     made: Directories<'_>,
@@ -991,11 +1078,6 @@ async fn settle_directories(
     let Directories {
         prepared, opened, ..
     } = made;
-    // The directories files were made in go first: their removal changes the
-    // time of the directory they are in.
-    for (so_far, why) in context.output.remove_stagings() {
-        report.left_behind.push((context.root.join(so_far), why));
-    }
     for (directory, made) in prepared.into_iter().rev() {
         let names = match directory_names_of(&directory.path) {
             Ok(names) => names,
@@ -1123,6 +1205,7 @@ fn open_output(
     backup: &Backup<'_>,
     destinations: &[Destination],
     options: &RestoreOptions,
+    queue: durability::Directories,
 ) -> Result<Place> {
     // The directories, and the files of the configuration one by one: each
     // of them can be a link to somewhere else.
@@ -1208,7 +1291,7 @@ fn open_output(
             .map(|(dev, ino)| (i128::from(dev), i128::from(ino))),
         );
     }
-    let output = Output::open(
+    let output = Output::open_with_queue(
         &options.into,
         OutputOptions {
             overwrite: options.overwrite,
@@ -1217,6 +1300,7 @@ fn open_output(
             held,
             kept_free,
         },
+        queue,
     )?;
 
     Ok(Place {

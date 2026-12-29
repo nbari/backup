@@ -1,7 +1,10 @@
 //! What `status` reads of the catalog: the committed state of the backup and
 //! of each destination, in one read.
 
-use super::{BARRIER_PENDING, SqliteCatalog, format_number, owed_publication_in, version_seals_in};
+use super::{
+    BARRIER_PENDING, SqliteCatalog, format_number, joined_path, owed_publication_in,
+    version_seals_in,
+};
 use crate::{
     engine::{
         verify::Sample,
@@ -172,6 +175,7 @@ pub struct CatalogStatus {
     pub pruned: u64,
     pub latest: Option<LatestVersion>,
     pub(crate) unreadable: UnreadPaths,
+    pub(crate) torn: Sample<PathBuf>,
     /// In destination order.
     pub destinations: Vec<DestinationStatus>,
 }
@@ -201,6 +205,20 @@ fn unreadable(conn: &Connection, version: i64) -> Result<UnreadPaths> {
         }
     }
     Ok(unread)
+}
+
+fn latest_torn_paths(conn: &Connection) -> Result<Sample<PathBuf>> {
+    let mut stmt = conn.prepare(
+        "SELECT Paths.path, Entries.name FROM Entries INDEXED BY idx_entries_one_active
+         JOIN Paths ON Paths.path_id = Entries.path_id
+         WHERE Entries.torn = 1 AND Entries.last_version IS NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut paths = Sample::default();
+    while let Some(row) = rows.next()? {
+        paths.push(joined_path(row.get(0)?, row.get(1)?));
+    }
+    Ok(paths)
 }
 
 impl SqliteCatalog {
@@ -475,6 +493,11 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
             || Ok(UnreadPaths::default()),
             |latest| unreadable(conn, latest.version),
         )?,
+        torn: if latest.is_some() {
+            latest_torn_paths(conn)?
+        } else {
+            Sample::default()
+        },
         destinations,
     })
 }

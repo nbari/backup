@@ -276,6 +276,12 @@ impl<T: Ord> Extend<T> for Sample<T> {
 
 impl<T: Ord> From<Vec<T>> for Sample<T> {
     fn from(items: Vec<T>) -> Self {
+        items.into_iter().collect()
+    }
+}
+
+impl<T: Ord> FromIterator<T> for Sample<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
         let mut sample = Self::default();
         sample.extend(items);
         sample

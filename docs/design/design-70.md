@@ -1,7 +1,8 @@
 # Terminal progress (issue 70)
 
-- **Run:** Count each completed scan job once. Credit source bytes as reads return,
-  including reads of failed or torn files; a repeated read counts again.
+- **Run:** Count each completed scan job once. Credit source bytes as the
+  first read returns them, including partial reads of failed files.
+  Completion settles the count to the size of the selected reading.
   Cache and hard-link hits add no bytes. The existing walk tells the final
   queued file count before draining the remaining workers. Because queuing
   waits for workers, this happens late in the walk. Before then show what was

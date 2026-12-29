@@ -3,6 +3,7 @@ pub mod catalog_code;
 pub mod chunk;
 pub mod crypto;
 pub mod cutter;
+pub(crate) mod durability;
 pub mod format;
 pub mod hash;
 pub mod recipient;

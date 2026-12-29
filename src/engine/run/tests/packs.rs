@@ -1,3 +1,5 @@
+mod live_files;
+
 use super::super::packs::testing::{HOOKS, Hooks};
 use super::*;
 use crate::db::sqlite::{EncodingSource, Idents, ManifestChunk, Supply};
@@ -21,7 +23,7 @@ use crate::{
 };
 use rusqlite::{Connection, params};
 use std::{
-    os::unix::fs::{FileExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     sync::atomic::AtomicUsize,
     time::Duration,
 };
@@ -162,6 +164,16 @@ impl PackBackup {
 
     fn catalog(&self) -> Result<SqliteCatalog> {
         SqliteCatalog::open(&self.root.path().join("pack.db"))
+    }
+
+    fn status(&self) -> Result<crate::engine::status::Report> {
+        crate::engine::status::status(
+            self.root.path(),
+            "pack",
+            jiff::Timestamp::now().as_second(),
+            None,
+            None,
+        )
     }
 
     fn raw(&self) -> Result<Connection> {
@@ -1329,59 +1341,103 @@ async fn a_pack_catalog_without_destinations_records_manifests_for_later_backfil
 }
 
 #[tokio::test]
-async fn a_file_that_grows_after_partial_eof_is_read_again_when_a_destination_is_added()
--> Result<()> {
+async fn a_rewritten_file_stays_torn_until_read_stably() -> Result<()> {
     use std::io::Write;
 
-    let backup = PackBackup::new(0)?;
+    let backup = PackBackup::new(1)?;
     let path = backup.source()?.join("file");
     fs::write(&path, b"a")?;
-    let appended = AtomicBool::new(false);
+    let reads = Arc::new(AtomicUsize::new(0));
     let hook = Hooks {
-        before_seal_lookup: Some(Arc::new({
-            let path = path.clone();
-            move || {
-                if !appended.swap(true, Ordering::Relaxed) {
-                    fs::OpenOptions::new()
-                        .append(true)
-                        .open(&path)?
-                        .write_all(b"b")?;
-                }
+        source_read: Some(Arc::new({
+            let reads = reads.clone();
+            move |path| {
+                let generation = reads.fetch_add(1, Ordering::Relaxed);
+                let first = if generation % 2 == 0 { b'x' } else { b'z' };
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)?
+                    .write_all_at(&[first], 0)?;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)?
+                    .write_all(b"b")?;
                 Ok(())
             }
         })),
         ..Hooks::default()
     };
-    let first = HOOKS
-        .scope(hook, run_metadata_only(backup.request(None)?))
-        .await?;
+    let first = HOOKS.scope(hook.clone(), backup.run()).await?;
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
     assert_eq!(
-        (first.read_files, first.torn_files, first.stored_packs),
+        (first.read_files, first.torn_files, first.skipped_entries),
         (1, 1, 0)
     );
+    assert_eq!(first.torn_paths.as_slice(), std::slice::from_ref(&path));
+    assert!(fs::read_to_string(&first.skipped_files_log)?.contains(&escaped_path(&path)));
+    assert_eq!(backup.restored(first.version, &path).await?, b"a");
+    assert_eq!(count(&backup.raw()?, "Contents")?, 1);
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 3);
+
     let catalog = backup.catalog()?;
-    let prefix = blake3_keyed_bytes(b"a", &backup.naming);
-    let manifest = catalog.content_manifest(&prefix)?;
-    assert_eq!((manifest.size, manifest.chunks), (1, 1));
+    let entries = catalog.view_entries(first.version, None)?;
+    let Some(entry) = entries.first() else {
+        anyhow::bail!("missing file");
+    };
+    assert!(entry.torn);
     assert_eq!(
         catalog
-            .restore_entries(first.version)?
-            .first()
-            .map(|entry| entry.hash),
-        Some(prefix)
+            .view_entry_at_version(entry.id, first.version)?
+            .as_ref(),
+        Some(entry)
+    );
+    let tree = crate::engine::view::build_tree(&entries);
+    assert!(
+        crate::engine::view::render_lines(&tree, 0)
+            .iter()
+            .any(|line| line.contains("file [changed while being read]"))
+    );
+    let selection = crate::engine::restore::select(
+        backup.root.path(),
+        "pack",
+        Some(path.as_os_str()),
+        Some(first.version),
+    )?
+    .context("missing restore selection")?;
+    assert_eq!(
+        selection.torn_paths().as_slice(),
+        std::slice::from_ref(&path)
     );
 
-    backup.add_destination()?;
-    let second = backup.run().await?;
+    let torn = backup.status()?;
+    assert!(!torn.ok());
+    let json: serde_json::Value = serde_json::from_str(&torn.json()?)?;
     assert_eq!(
-        (second.read_files, second.torn_files, second.stored_packs),
-        (1, 0, 1)
+        json.get("torn_paths"),
+        Some(&serde_json::json!({
+            "count": 1, "paths": [{"path": escaped_path(&path)}], "truncated": false
+        }))
     );
-    let [destination] = second.destinations.as_slice() else {
-        anyhow::bail!("expected one destination");
-    };
-    assert!(destination.held && destination.sealed);
-    assert_eq!(backup.restored(second.version, &path).await?, b"ab");
+
+    let second = backup.run().await?;
+    assert_eq!((second.read_files, second.torn_files), (1, 0));
+    assert!(backup.status()?.ok());
+    assert_eq!(backup.restored(second.version, &path).await?, b"xbbb");
+    assert_eq!(backup.restored(first.version, &path).await?, b"a");
+    assert!(
+        catalog
+            .view_entry_at_version(entry.id, first.version)?
+            .is_some_and(|entry| entry.torn)
+    );
+
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let third = HOOKS.scope(hook, run(request)).await?;
+    assert_eq!(third.torn_files, 1);
+    assert!(!backup.status()?.ok());
+    fs::remove_file(&path)?;
+    backup.run().await?;
+    assert!(backup.status()?.ok());
     Ok(())
 }
 
@@ -1885,6 +1941,10 @@ async fn a_stop_mid_scan_leaves_no_version_and_the_next_run_takes_up_its_pack() 
         );
         raw.execute_batch("DROP TRIGGER IF EXISTS stop_mid_scan")?;
 
+        // This checks pack adoption on a stable read. A recent change would
+        // give the scanner a reason to open the file again.
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+            .await;
         let (hook, opens) = count_opens();
         let result = HOOKS.scope(hook, backup.run()).await?;
         assert_eq!(
@@ -2148,96 +2208,891 @@ async fn new_changed_and_rehashed_files_open_once_and_stable_files_stay_closed()
 }
 
 #[tokio::test]
-async fn a_torn_file_restores_the_bytes_read_and_is_opened_again() -> Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
+async fn twenty_midread_writes_are_proven_in_one_round() -> Result<()> {
+    use std::sync::Mutex;
 
     let backup = PackBackup::new(1)?;
-    let path = backup.source()?.join("file");
-    let prefix = backup.uncut_prefix()?;
-    let mut original = prefix.clone();
-    original.extend_from_slice(b"old");
-    fs::write(&path, &original)?;
-    let opens = AtomicUsize::new(0);
-    let hook = Hooks {
-        before_seal_lookup: Some(Arc::new({
-            let (path, renamed) = (path.clone(), backup.root.path().join("renamed"));
-            move || {
-                if opens.fetch_add(1, Ordering::Relaxed) == 0 {
-                    let mut file = fs::OpenOptions::new().write(true).open(&path)?;
-                    file.seek(SeekFrom::Start(MAX_CHUNK_LEN as u64))?;
-                    file.write_all(b"tail read later")?;
-                    fs::rename(&path, &renamed)?;
-                    fs::write(&path, b"replacement")?;
-                }
-                Ok(())
-            }
-        })),
-        ..Hooks::default()
+    let source = backup.source()?;
+    let original = b"old!old!";
+    let replacement = b"new!new!";
+    for i in 0..20 {
+        fs::write(source.join(format!("file-{i:02}")), original)?;
+    }
+    let reads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let rounds = Arc::new(Mutex::new(Vec::new()));
+    let first = HOOKS
+        .scope(
+            Hooks {
+                scan_workers: Some(8),
+                source_midread: Some(Arc::new(move |path| {
+                    if reads
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(path.to_path_buf())
+                    {
+                        fs::write(path, replacement)?;
+                    }
+                    Ok(())
+                })),
+                retry_round: Some(Arc::new({
+                    let rounds = rounds.clone();
+                    move |count, wait, _| {
+                        rounds
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((count, wait));
+                    }
+                })),
+                ..Hooks::default()
+            },
+            backup.run(),
+        )
+        .await?;
+    let rounds = rounds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let [(20, wait)] = rounds.as_slice() else {
+        anyhow::bail!("expected one round for all 20 files, got {rounds:?}");
     };
-    let first = HOOKS.scope(hook, backup.run()).await?;
+    assert!(*wait <= crate::utils::stat::RACY_MARGIN);
     assert_eq!(
         (first.read_files, first.torn_files, first.skipped_entries),
-        (1, 1, 0)
+        (20, 0, 0)
     );
-    assert_eq!(
-        backup.raw()?.query_row(
-            "SELECT Entries.torn, StatCache.size, Contents.size
-             FROM Entries JOIN StatCache USING (entry_id) JOIN Contents USING (content_id)",
-            [],
-            |row| Ok((
-                row.get::<_, bool>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?
-            )),
-        )?,
-        (
-            true,
-            i64::try_from(original.len())?,
-            i64::try_from(prefix.len() + b"tail read later".len())?
-        )
-    );
-    let mut expected = prefix;
-    expected.extend_from_slice(b"tail read later");
-    assert_eq!(backup.restored(first.version, &path).await?, expected);
-
-    let (hook, opens) = count_opens();
-    let second = HOOKS.scope(hook, backup.run()).await?;
-    assert_eq!(
-        (
-            second.read_files,
-            second.torn_files,
-            opens.load(Ordering::Relaxed)
-        ),
-        (1, 0, 1)
-    );
-    assert_eq!(
-        backup.restored(second.version, &path).await?,
-        b"replacement"
-    );
-    assert_eq!(backup.restored(first.version, &path).await?, expected);
+    for entry in backup.catalog()?.restore_entries(first.version)? {
+        assert_eq!(
+            backup.restored(first.version, &entry.path).await?,
+            replacement
+        );
+    }
+    // The streamed mixed reading can have a recorded manifest and chunks.
+    // Only the stable reading is referenced by the version.
+    assert_eq!(count(&backup.raw()?, "Contents")?, 2);
+    assert_eq!(count(&backup.raw()?, "Encodings")?, 2);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_racy_file_is_opened_once_in_each_run() -> Result<()> {
+async fn five_hundred_fresh_files_in_separate_directories_are_proven_in_one_round() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let retry_files = Arc::new(AtomicUsize::new(0));
+    let version = HOOKS
+        .scope(
+            Hooks {
+                // Set the timestamps as each first read begins so this stays
+                // deterministic on slow test hosts.
+                same_source_tick: Some(Arc::new({
+                    let rounds = rounds.clone();
+                    move |_| rounds.load(Ordering::Relaxed) == 0
+                })),
+                retry_round: Some(Arc::new({
+                    let rounds = rounds.clone();
+                    let retry_files = retry_files.clone();
+                    move |count, _, _| {
+                        rounds.fetch_add(1, Ordering::Relaxed);
+                        retry_files.fetch_add(count, Ordering::Relaxed);
+                    }
+                })),
+                ..Hooks::default()
+            },
+            async {
+                for i in 0..500 {
+                    let directory = source.join(format!("dir-{i:03}"));
+                    fs::create_dir(&directory)?;
+                    fs::write(directory.join("file"), b"fresh")?;
+                }
+                backup.run().await
+            },
+        )
+        .await?;
+    assert_eq!((version.read_files, version.torn_files), (500, 0));
+    assert_eq!(rounds.load(Ordering::Relaxed), 1);
+    assert_eq!(retry_files.load(Ordering::Relaxed), 500);
+    let racy: i64 =
+        backup
+            .raw()?
+            .query_row("SELECT count(*) FROM StatCache WHERE racy", [], |row| {
+                row.get(0)
+            })?;
+    assert_eq!(racy, 0);
+    assert_eq!(backup.run().await?.read_files, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_byte_budget_goes_to_torn_files_before_recent_files() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let racy = source.join("a-recent");
+    let torn = source.join("z-changed");
+    let left_torn = source.join("zz-changed-but-too-large-for-budget");
+    fs::write(&racy, b"recent")?;
+    fs::File::open(&racy)?.set_modified(std::time::SystemTime::now() + Duration::from_hours(1))?;
+    fs::write(&torn, b"old!")?;
+    fs::write(&left_torn, b"left---")?;
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let result = HOOKS
+        .scope(
+            Hooks {
+                // Four bytes and an EOF probe. The recent file is seen first but neither
+                // it nor the second torn file fit after the first torn file is chosen.
+                retry_bytes: Some(5),
+                scan_workers: Some(1),
+                retry_round: Some(Arc::new({
+                    let rounds = rounds.clone();
+                    move |_, _, _| {
+                        rounds.fetch_add(1, Ordering::Relaxed);
+                    }
+                })),
+                source_read: Some(Arc::new({
+                    let racy = racy.clone();
+                    let torn = torn.clone();
+                    let rounds = rounds.clone();
+                    move |path| {
+                        if path == torn && rounds.load(Ordering::Relaxed) == 0 {
+                            fs::write(path, b"new!")?;
+                        } else if path != racy && path != torn {
+                            fs::write(path, b"right--")?;
+                        }
+                        Ok(())
+                    }
+                })),
+                ..Hooks::default()
+            },
+            backup.run(),
+        )
+        .await?;
+    assert_eq!((result.read_files, result.torn_files), (3, 1));
+    assert_eq!(
+        result.torn_paths.as_slice(),
+        std::slice::from_ref(&left_torn)
+    );
+    assert_eq!(rounds.load(Ordering::Relaxed), 1);
+    assert_eq!(backup.restored(result.version, &torn).await?, b"new!");
+    assert_eq!(
+        backup.restored(result.version, &left_torn).await?,
+        b"left---"
+    );
+    let racy_rows: i64 =
+        backup
+            .raw()?
+            .query_row("SELECT count(*) FROM StatCache WHERE racy", [], |row| {
+                row.get(0)
+            })?;
+    assert_eq!(racy_rows, 2);
+    assert_eq!(backup.run().await?.read_files, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_thousand_link_sets_are_read_once_and_restored_as_links() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    for i in 0..1_000 {
+        let directory = source.join(format!("dir-{i:04}"));
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("a"), i.to_string())?;
+        fs::hard_link(directory.join("a"), directory.join("b"))?;
+    }
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + Duration::from_millis(50)).await;
+    let (hook, opens) = count_opens();
+    let report = HOOKS.scope(hook, backup.run()).await?;
+    assert_eq!((report.read_files, report.torn_files), (1_000, 0));
+    assert_eq!(opens.load(Ordering::Relaxed), 1_000);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("Hard-link names")),
+        "{:?}",
+        report.warnings
+    );
+    let output = TempRoot::new()?;
+    backup.restore_into(report.version, output.path()).await?;
+    let restored = output.path().join(source.strip_prefix("/")?);
+    for i in 0..1_000 {
+        let directory = restored.join(format!("dir-{i:04}"));
+        let a = directory.join("a");
+        let b = directory.join("b");
+        assert_eq!(fs::read(&a)?, i.to_string().as_bytes());
+        assert_eq!(fs::metadata(&a)?.ino(), fs::metadata(&b)?.ino());
+        assert_eq!(fs::metadata(&a)?.nlink(), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reused_inode_keeps_the_previous_files_reading() -> Result<()> {
+    const ATTEMPTS: usize = 10_000;
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let old = source.join("old");
+    let alias = source.join("alias");
+    let outside = backup.root.path().join("not-in-scan");
+    fs::write(&old, b"old!")?;
+    fs::hard_link(&old, &alias)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + Duration::from_millis(50)).await;
+    let clock = std::time::SystemTime::now();
+    let original = fs::metadata(&old)?;
+    // Queue both names for a reread using real timestamps even on a slow host.
+    fs::File::open(&old)?.set_modified(std::time::SystemTime::now() + Duration::from_hours(1))?;
+    let reused = Arc::new(AtomicBool::new(false));
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let report = HOOKS
+        .scope(
+            Hooks {
+                after_first_scan: Some(Arc::new({
+                    let reused = reused.clone();
+                    let (old, alias) = (old.clone(), alias.clone());
+                    let ino = original.ino();
+                    let mtime = original.modified()?;
+                    move || {
+                        fs::remove_file(&old)?;
+                        fs::remove_file(&alias)?;
+                        for attempt in 1..=ATTEMPTS {
+                            fs::write(&alias, b"new!")?;
+                            if fs::metadata(&alias)?.ino() == ino {
+                                reused.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if attempt < ATTEMPTS {
+                                fs::remove_file(&alias)?;
+                            }
+                        }
+                        fs::hard_link(&alias, &outside)?;
+                        fs::File::open(&alias)?.set_modified(mtime)?;
+                        Ok(())
+                    }
+                })),
+                ..Hooks::default()
+            },
+            run(request),
+        )
+        .await?;
+    let reused = reused.load(Ordering::Relaxed);
+    if reused {
+        let replacement = fs::metadata(&alias)?;
+        assert_eq!(original.ino(), replacement.ino());
+        assert_ne!(
+            (original.ctime(), original.ctime_nsec()),
+            (replacement.ctime(), replacement.ctime_nsec())
+        );
+        let mut reading = ScannedFile::of(&old, ContentId::named("old"));
+        reading.observed = Observed::of(&original);
+        reading.racy = reading.observed.is_racy(clock);
+        let now = Observed::of(&replacement);
+        assert_eq!(reading.observed.attributes, now.attributes);
+        assert!(
+            now.signature
+                .matches_but(&reading.observed.signature, Unchecked::CTIME)
+        );
+        let mut linked = LinkedReads::default();
+        linked.remember(&reading, None);
+        assert_eq!(linked.content_of(&now), None);
+        assert_eq!(
+            linked.content_of(&reading.observed),
+            Some((reading.hash, None))
+        );
+    } else {
+        eprintln!(
+            "Inode reuse skipped: the filesystem did not reuse the inode after {ATTEMPTS} attempts"
+        );
+    }
+    assert_eq!(report.torn_files, 0);
+    assert_eq!(
+        report
+            .warnings
+            .iter()
+            .filter(|warning| warning.starts_with("Hard-link names"))
+            .count(),
+        usize::from(reused)
+    );
+    let output = TempRoot::new()?;
+    backup.restore_into(report.version, output.path()).await?;
+    let restored = output.path().join(source.strip_prefix("/")?);
+    assert_eq!(fs::read(restored.join("old"))?, b"old!");
+    assert_eq!(fs::read(restored.join("alias"))?, b"new!");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hard_link_names_take_the_same_proven_reading() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let first = source.join("a");
+    let second = source.join("b");
+    let third = source.join("c");
+    fs::write(&first, b"old!")?;
+    fs::hard_link(&first, &second)?;
+    fs::hard_link(&first, &third)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN).await;
+    let opens = Arc::new(AtomicUsize::new(0));
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let version = HOOKS
+        .scope(
+            Hooks {
+                scan_workers: Some(1),
+                source_midread: Some(Arc::new(move |path| {
+                    if opens.fetch_add(1, Ordering::Relaxed) == 1 {
+                        fs::write(path, b"new!")?;
+                    }
+                    Ok(())
+                })),
+                ..Hooks::default()
+            },
+            run(request),
+        )
+        .await?;
+    assert_eq!((version.read_files, version.torn_files), (3, 0));
+    let entries = backup.catalog()?.restore_entries(version.version)?;
+    let [a, b, c] = entries.as_slice() else {
+        anyhow::bail!("missing links: {entries:?}");
+    };
+    assert!(a.link_group.is_some());
+    assert_eq!(a.link_group, b.link_group);
+    assert_eq!(a.link_group, c.link_group);
+    assert_eq!(backup.restored(version.version, &first).await?, b"new!");
+    assert_eq!(backup.restored(version.version, &second).await?, b"new!");
+    assert_eq!(backup.restored(version.version, &third).await?, b"new!");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_same_tick_write_during_read_is_retried() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("file");
+    fs::write(&path, b"old!old!")?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let result = HOOKS
+        .scope(
+            Hooks {
+                source_opened: Some(Arc::new({
+                    let reads = reads.clone();
+                    move |_| {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                })),
+                same_source_tick: Some(Arc::new({
+                    let reads = reads.clone();
+                    move |_| reads.load(Ordering::Relaxed) == 1
+                })),
+                // Read "old!", rewrite in place within the simulated tick,
+                // then read "new!" without a detectable signature change.
+                source_midread: Some(Arc::new({
+                    let reads = reads.clone();
+                    move |path| {
+                        if reads.load(Ordering::Relaxed) == 1 {
+                            fs::write(path, b"new!new!")?;
+                        }
+                        Ok(())
+                    }
+                })),
+                ..Hooks::default()
+            },
+            backup.run(),
+        )
+        .await?;
+    assert_eq!((result.torn_files, reads.load(Ordering::Relaxed)), (0, 2));
+    assert_eq!(backup.restored(result.version, &path).await?, b"new!new!");
+    Ok(())
+}
+
+#[tokio::test]
+async fn many_retryable_readers_finish_without_source_scratch() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let absent = backup.root.path().join("no-spool-directory");
+    let bytes = vec![b'x'; 17 << 20];
+    for n in 0..12 {
+        fs::write(source.join(format!("file-{n}")), &bytes)?;
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        HOOKS.scope(
+            Hooks {
+                scan_workers: Some(12),
+                // The small encrypted pack fits in memory. An attempt at
+                // making a plaintext spool would fail to open a file here.
+                scratch: Some(Scratch::new(&absent)),
+                ..Hooks::default()
+            },
+            backup.run(),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        (result.read_files, result.torn_files, result.skipped_entries),
+        (12, 0, 0)
+    );
+    assert_eq!(
+        backup
+            .restored(result.version, &source.join("file-0"))
+            .await?,
+        bytes
+    );
+    assert!(!absent.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_streaming_file_that_grows_past_the_retry_limit_keeps_all_its_read_bytes() -> Result<()> {
+    use std::io::Write;
+
+    const FIRST_SIZE: usize = 2 << 20;
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("grows");
+    let mut bytes = vec![b'a'; 33 << 20];
+    bytes.get_mut(17..).context("tail")?.fill(b'b');
+    fs::write(
+        &path,
+        bytes.get(..FIRST_SIZE).context("first reading prefix")?,
+    )?;
+    let bytes = Arc::new(bytes);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let result = HOOKS
+        .scope(
+            Hooks {
+                source_opened: Some(Arc::new({
+                    let opens = opens.clone();
+                    move |_| {
+                        opens.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                })),
+                source_midread: Some(Arc::new({
+                    let bytes = bytes.clone();
+                    move |path| {
+                        let appended = bytes
+                            .get(FIRST_SIZE..)
+                            .ok_or_else(|| std::io::Error::other("missing appended bytes"))?;
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(path)?
+                            .write_all(appended)
+                    }
+                })),
+                ..Hooks::default()
+            },
+            backup.run(),
+        )
+        .await?;
+    assert_eq!((result.torn_files, opens.load(Ordering::Relaxed)), (0, 1));
+    assert_eq!(backup.restored(result.version, &path).await?, *bytes);
+    Ok(())
+}
+
+async fn recent_file_at_second_look(case: &str) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("file");
+    fs::write(&path, b"first reading")?;
+    let other = backup.root.path().join("editor-file");
+    fs::write(&other, b"saved by rename")?;
+    let key_cache = backup.root.path().join("pack.wkey");
+    if case == "unreadable" && rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let expected: &[u8] = if case == "rename" {
+        b"saved by rename"
+    } else {
+        b"first reading"
+    };
+    let case = case.to_owned();
+    let result = HOOKS
+        .scope(
+            Hooks {
+                after_first_scan: Some(Arc::new({
+                    let path = path.clone();
+                    let case = case.clone();
+                    move || {
+                        if case == "rename" {
+                            fs::rename(&other, &path)?;
+                        } else if case == "unreadable" {
+                            fs::set_permissions(&path, fs::Permissions::from_mode(0o0))?;
+                        } else {
+                            fs::remove_file(&path)?;
+                            match case.as_str() {
+                                "link" => symlink(&other, &path)?,
+                                "directory" => fs::create_dir(&path)?,
+                                "key-cache" => fs::hard_link(&key_cache, &path)?,
+                                "gone" => (),
+                                _ => anyhow::bail!("unknown case"),
+                            }
+                        }
+                        Ok(())
+                    }
+                })),
+                same_source_tick: Some(Arc::new({
+                    let first = Arc::new(AtomicUsize::new(0));
+                    move |_| first.fetch_add(1, Ordering::Relaxed) == 0
+                })),
+                ..Hooks::default()
+            },
+            backup.run(),
+        )
+        .await?;
+    assert_eq!(result.torn_files, 0, "{case}");
+    assert_eq!(
+        backup.restored(result.version, &path).await?,
+        expected,
+        "{case}"
+    );
+    let health = crate::engine::status::status(
+        backup.root.path(),
+        "pack",
+        jiff::Timestamp::now().as_second(),
+        None,
+        None,
+    )?;
+    assert!(health.ok(), "{case}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn recent_file_gone_keeps_clean_first_reading() -> Result<()> {
+    recent_file_at_second_look("gone").await
+}
+
+#[tokio::test]
+async fn recent_file_renamed_over_takes_the_new_reading() -> Result<()> {
+    recent_file_at_second_look("rename").await
+}
+
+#[tokio::test]
+async fn recent_file_replaced_by_link_keeps_clean_first_reading() -> Result<()> {
+    recent_file_at_second_look("link").await
+}
+
+#[tokio::test]
+async fn recent_file_replaced_by_directory_keeps_clean_first_reading() -> Result<()> {
+    recent_file_at_second_look("directory").await
+}
+
+#[tokio::test]
+async fn recent_file_now_unreadable_keeps_clean_first_reading() -> Result<()> {
+    recent_file_at_second_look("unreadable").await
+}
+
+#[tokio::test]
+async fn recent_file_replaced_by_key_cache_keeps_clean_first_reading() -> Result<()> {
+    recent_file_at_second_look("key-cache").await
+}
+
+async fn changed_exclusion_tag_keeps_its_fallback(replace: bool) -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?;
+    let tag = source.join("CACHEDIR.TAG");
+    let signature = b"Signature: 8a477f597d28d172789f06886806bc55";
+    fs::write(&tag, signature)?;
+    let excluded = source.join("excluded");
+    fs::write(&excluded, b"excluded bytes")?;
+    let mut request = backup.request(None)?;
+    request.ignore_rules.exclude_caches = true;
+    let report = HOOKS
+        .scope(
+            Hooks {
+                same_source_tick: Some(Arc::new(|_| true)),
+                after_first_scan: Some(Arc::new({
+                    let tag = tag.clone();
+                    let replacement = backup.root.path().join("replacement-tag");
+                    move || {
+                        if replace {
+                            // Even another valid tag cannot replace the file used by the walk.
+                            let mut valid_tag = signature.to_vec();
+                            valid_tag.extend_from_slice(b"\nnew tag");
+                            fs::write(&replacement, valid_tag)?;
+                            fs::rename(&replacement, &tag)?;
+                        } else {
+                            fs::write(&tag, b"no longer a cache tag")?;
+                        }
+                        Ok(())
+                    }
+                })),
+                ..Hooks::default()
+            },
+            run(request),
+        )
+        .await?;
+    assert_eq!((report.torn_files, report.excluded_caches), (1, 1));
+    assert_eq!(backup.restored(report.version, &tag).await?, signature);
+    let entries = backup.catalog()?.restore_entries(report.version)?;
+    assert!(entries.iter().all(|entry| entry.path != excluded));
+    Ok(())
+}
+
+#[tokio::test]
+async fn exclusion_tag_changed_after_the_walk_keeps_its_torn_fallback() -> Result<()> {
+    changed_exclusion_tag_keeps_its_fallback(false).await
+}
+
+#[tokio::test]
+async fn an_exclusion_tag_replaced_by_a_valid_tag_keeps_its_torn_fallback() -> Result<()> {
+    changed_exclusion_tag_keeps_its_fallback(true).await
+}
+
+#[tokio::test]
+async fn ctime_ahead_of_the_clock_keeps_a_clean_fallback() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("file");
+    fs::write(&path, b"future ctime")?;
+    let result = HOOKS
+        .scope(
+            Hooks {
+                same_source_tick: Some(Arc::new(|_| true)),
+                retry_clock: Some(std::time::SystemTime::now() - Duration::from_hours(1)),
+                ..Hooks::default()
+            },
+            backup.run(),
+        )
+        .await?;
+    assert_eq!(result.torn_files, 0);
+    let racy: bool = backup
+        .raw()?
+        .query_row("SELECT racy FROM StatCache", [], |row| row.get(0))?;
+    assert!(racy);
+    assert_eq!(
+        backup.restored(result.version, &path).await?,
+        b"future ctime"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unavailable_retry_keeps_the_first_read_and_its_torn_state() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for case in ["gone", "symlink", "directory", "unreadable", "parent-link"] {
+        let backup = PackBackup::new(1)?;
+        let path = backup.source()?.join("sub/file");
+        fs::create_dir_all(path.parent().context("parent")?)?;
+        fs::write(&path, b"source bytes")?;
+        let renamed = backup.root.path().join("renamed");
+        let other = backup.root.path().join("other");
+        fs::write(&other, b"foreign")?;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let result = HOOKS
+            .scope(
+                Hooks {
+                    same_source_tick: Some(Arc::new(|_| true)),
+                    source_read: Some(Arc::new(move |path| {
+                        match case {
+                            "gone" => fs::remove_file(path)?,
+                            "symlink" => {
+                                fs::remove_file(path)?;
+                                symlink(&other, path)?;
+                            }
+                            "directory" => {
+                                fs::remove_file(path)?;
+                                fs::create_dir(path)?;
+                            }
+                            "unreadable" => {
+                                fs::OpenOptions::new().write(true).open(path)?.set_len(1)?;
+                                fs::set_permissions(path, fs::Permissions::from_mode(0o0))?;
+                            }
+                            "parent-link" => {
+                                let parent = path.parent().context("parent")?;
+                                fs::rename(parent, &renamed)?;
+                                symlink(&renamed, parent)?;
+                            }
+                            _ => anyhow::bail!("unknown case"),
+                        }
+                        Ok(())
+                    })),
+                    source_opened: Some(Arc::new({
+                        let opens = opens.clone();
+                        move |_| {
+                            opens.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                    })),
+                    ..Hooks::default()
+                },
+                backup.run(),
+            )
+            .await?;
+        if case == "unreadable" && fs::File::open(&path).is_ok() {
+            continue; // Root can read mode 000.
+        }
+        assert_eq!(
+            (result.torn_files, result.skipped_entries),
+            (usize::from(case != "parent-link"), 0),
+            "{case}"
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 1, "{case}");
+        assert_eq!(
+            backup.restored(result.version, &path).await?,
+            b"source bytes",
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_retry_refuses_a_file_reached_on_a_new_mount() -> Result<()> {
+    use std::process::Command;
+
+    const INSIDE: &str = "BACKUP_TEST_RETRY_MOUNT_NAMESPACE";
+    if std::env::var_os(INSIDE).is_none() {
+        let args = ["--map-root-user", "--mount", "--propagation", "private"];
+        if !Command::new("unshare")
+            .args(args)
+            .arg("true")
+            .output()
+            .is_ok_and(|probe| probe.status.success())
+        {
+            eprintln!("skipped: private mount namespaces are unavailable");
+            return Ok(());
+        }
+        let test = format!(
+            "{}::a_retry_refuses_a_file_reached_on_a_new_mount",
+            module_path!()
+        );
+        let test = test.strip_prefix("backup::").unwrap_or(&test);
+        let output = Command::new("unshare")
+            .args(args)
+            .arg(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(INSIDE, "1")
+            .output()?;
+        let report = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && report.contains("1 passed"),
+            "{report}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    for parent in [false, true] {
+        let backup = PackBackup::new(1)?;
+        let source = backup.source()?;
+        let path = source.join("file");
+        let mounted = if parent {
+            source.to_path_buf()
+        } else {
+            path.clone()
+        };
+        fs::write(&path, b"original")?;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let outcome = HOOKS
+            .scope(
+                Hooks {
+                    same_source_tick: Some(Arc::new(|_| true)),
+                    source_read: Some(Arc::new({
+                        let mounted = mounted.clone();
+                        let opens = opens.clone();
+                        move |_| {
+                            if opens.load(Ordering::Relaxed) == 1 {
+                                let output = Command::new("mount")
+                                    .arg("--bind")
+                                    .arg(&mounted)
+                                    .arg(&mounted)
+                                    .output()?;
+                                anyhow::ensure!(
+                                    output.status.success(),
+                                    "{}",
+                                    String::from_utf8_lossy(&output.stderr)
+                                );
+                            }
+                            Ok(())
+                        }
+                    })),
+                    source_opened: Some(Arc::new({
+                        let opens = opens.clone();
+                        move |_| {
+                            opens.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        }
+                    })),
+                    ..Hooks::default()
+                },
+                backup.run(),
+            )
+            .await;
+        let unmounted = Command::new("umount").arg(&mounted).output()?;
+        let result = outcome?;
+        anyhow::ensure!(
+            unmounted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&unmounted.stderr)
+        );
+        assert_eq!((result.torn_files, opens.load(Ordering::Relaxed)), (0, 1));
+        assert_eq!(backup.restored(result.version, &path).await?, b"original");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_torn_file_over_the_retry_budget_still_streams_once() -> Result<()> {
+    use std::io::Write;
+
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("large");
+    let mut expected = vec![b's'; 33 * 1024 * 1024];
+    expected.get_mut((17 << 20)..).context("tail")?.fill(b't');
+    let size = expected.len() as u64;
+    fs::write(&path, &expected)?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let result = HOOKS
+        .scope(
+            Hooks {
+                source_read: Some(Arc::new({
+                    let reads = reads.clone();
+                    move |path| {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        let mut changed = fs::File::options().write(true).open(path)?;
+                        changed.write_all(b"changed after packing")?;
+                        changed.set_len(size + 1)?;
+                        Ok(())
+                    }
+                })),
+                ..Hooks::default()
+            },
+            backup.run(),
+        )
+        .await?;
+    assert_eq!((result.torn_files, reads.load(Ordering::Relaxed)), (1, 1));
+    let entries = backup.catalog()?.restore_entries(result.version)?;
+    assert_eq!(
+        entries.first().map(|entry| (entry.torn, entry.size)),
+        Some((true, size))
+    );
+    assert_eq!(backup.restored(result.version, &path).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_future_mtime_is_proven_against_ctime() -> Result<()> {
     let backup = PackBackup::new(1)?;
     let path = backup.source()?.join("file");
     fs::write(&path, b"with a future mtime")?;
-    fs::File::open(&path)?
-        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))?;
+    fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH + Duration::from_hours(525_960))?;
     let (hook, opens) = count_opens();
-    for _ in 0..2 {
+    for expected in [(1, 0, 2), (0, 0, 0)] {
         let result = HOOKS.scope(hook.clone(), backup.run()).await?;
         assert_eq!(
-            (result.read_files, opens.swap(0, Ordering::Relaxed)),
-            (1, 1)
+            (
+                result.read_files,
+                result.torn_files,
+                opens.swap(0, Ordering::Relaxed)
+            ),
+            expected
         );
         let racy = backup
             .raw()?
             .query_row("SELECT racy FROM StatCache", [], |row| {
                 row.get::<_, bool>(0)
             })?;
-        assert!(racy);
+        assert!(!racy);
         assert_eq!(
             backup.restored(result.version, &path).await?,
             b"with a future mtime"
@@ -2258,9 +3113,12 @@ async fn a_destination_refused_before_the_scan_stays_incomplete() -> Result<()> 
         .clone();
     let away = backup.root.path().join("away");
     fs::rename(&dest, &away)?;
+    let renamed = std::sync::atomic::AtomicBool::new(false);
     let hook = Hooks {
         source_opened: Some(Arc::new(move |_| {
-            fs::rename(&away, &dest)?;
+            if !renamed.swap(true, Ordering::Relaxed) {
+                fs::rename(&away, &dest)?;
+            }
             Ok(())
         })),
         ..Hooks::default()

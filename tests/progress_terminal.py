@@ -202,6 +202,23 @@ def real_cli(binary, root, only=None):
             tty.deadline = time.monotonic() + (PATIENCE if ignore else 2)
             tty.finish(0 if ignore else -signal.SIGINT)
 
+    if only in (None, "retry"):
+        # Use a separate source so all reading and directory setup ends well
+        # within the production margin.
+        recent = root / "recent"
+        recent.mkdir(mode=0o700)
+        subprocess.run(cmd("new", "retry", "-d", str(recent), "-t", str(disk)),
+                       capture_output=True, check=True)
+        (recent / "changed").write_bytes(b"fresh bytes")
+        with Terminal(root, cmd("run", "retry")) as tty:
+            tty.until(b"Reading 1 changed file again")
+            tty.send(b"\x03")
+            tty.deadline = time.monotonic() + 1
+            tty.finish(-signal.SIGINT)
+        report = subprocess.run(cmd("run", "retry", "--json"),
+                                capture_output=True, check=True)
+        assert json.loads(report.stdout)["version"] == 1
+
     for at_question in (False, True):
         if only not in (None, "question" if at_question else "phrase"):
             continue

@@ -564,10 +564,19 @@ pub(crate) struct MountIdentity {
 }
 
 impl MountIdentity {
+    pub(crate) fn of(fd: impl AsFd) -> std::io::Result<Self> {
+        let fd = fd.as_fd();
+        Ok(mount_identity_of(fd, &fstat(fd)?))
+    }
+
     /// Whether the open `fd` is on this mount, as far as both tell; not
     /// when `fd` cannot be looked at.
     pub(crate) fn is_that_of(self, fd: &OwnedFd) -> bool {
-        fstat(fd).is_ok_and(|stat| self.same_as(mount_identity_of(fd, &stat)))
+        Self::of(fd).is_ok_and(|other| self.same_as(other))
+    }
+
+    pub(crate) fn same_mount(self, other: Self) -> bool {
+        self.dev == other.dev && self.mount == other.mount
     }
 
     /// Whether `other` is the same directory on the same mount. Where one
@@ -585,11 +594,11 @@ pub(crate) fn mount_identity(path: &Path) -> Option<MountIdentity> {
     let flags = search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let fd = openat(CWD, path, flags, Mode::empty()).ok()?;
     let stat = fstat(&fd).ok()?;
-    Some(mount_identity_of(&fd, &stat))
+    Some(mount_identity_of(fd.as_fd(), &stat))
 }
 
 /// The mount of the open `fd`, whose `fstat` is `stat`.
-fn mount_identity_of(fd: &OwnedFd, stat: &Stat) -> MountIdentity {
+fn mount_identity_of(fd: BorrowedFd<'_>, stat: &Stat) -> MountIdentity {
     MountIdentity {
         dev: device_of(stat),
         ino: file_number_of(stat),
@@ -599,7 +608,7 @@ fn mount_identity_of(fd: &OwnedFd, stat: &Stat) -> MountIdentity {
 
 /// The number of the mount `fd` is on, where the system gives one.
 #[cfg(target_os = "linux")]
-fn mount_number(fd: &OwnedFd) -> Option<u64> {
+fn mount_number(fd: BorrowedFd<'_>) -> Option<u64> {
     use rustix::fs::{StatxFlags, statx};
     let stat = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
     StatxFlags::from_bits_retain(stat.stx_mask)
@@ -609,7 +618,7 @@ fn mount_number(fd: &OwnedFd) -> Option<u64> {
 
 /// The number of the mount `fd` is on: not given here.
 #[cfg(not(target_os = "linux"))]
-fn mount_number(_fd: &OwnedFd) -> Option<u64> {
+fn mount_number(_fd: BorrowedFd<'_>) -> Option<u64> {
     None
 }
 
@@ -940,7 +949,7 @@ impl Walk<'_> {
         if self
             .mounts
             .root_mount
-            .is_some_and(|expected| !expected.same_as(mount_identity_of(&fd, &stat)))
+            .is_some_and(|expected| !expected.same_as(mount_identity_of(fd.as_fd(), &stat)))
         {
             let reason = "the volume it is on changed as it was walked".to_string();
             return self.unread(root, true, reason);

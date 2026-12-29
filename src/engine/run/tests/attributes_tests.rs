@@ -328,7 +328,7 @@ async fn a_weak_content_hit_cannot_assert_a_new_acl() -> Result<()> {
 
 #[tokio::test]
 async fn torn_content_retains_a_stable_attribute_look_without_cache_credit() -> Result<()> {
-    use std::{io::Write as _, time::SystemTime};
+    use std::{os::unix::fs::FileExt, time::SystemTime};
 
     let backup = private_backup()?;
     let cases = [("growing", 1, false), ("growing-with-acl", 2, true)];
@@ -354,10 +354,10 @@ async fn torn_content_retains_a_stable_attribute_look_without_cache_credit() -> 
                 .file_name()
                 .is_some_and(|name| name.as_bytes().starts_with(b"growing"))
             {
-                File::options()
-                    .append(true)
-                    .open(path)?
-                    .write_all(b"more")?;
+                let file = File::options().write(true).open(path)?;
+                let end = file.metadata()?.len();
+                file.write_all_at(if end == 6 { b"a" } else { b"b" }, 0)?;
+                file.write_all_at(b"more", end)?;
             }
             Ok(())
         })),

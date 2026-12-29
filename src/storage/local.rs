@@ -25,7 +25,7 @@ use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::{
     fd::OwnedFd,
-    fs::{AtFlags, FileType, Mode, OFlags, fsync, linkat, mkdirat, openat, renameat, unlinkat},
+    fs::{AtFlags, FileType, Mode, OFlags, linkat, mkdirat, openat, renameat, unlinkat},
     io::Errno,
 };
 use std::{
@@ -122,7 +122,7 @@ static SYNCED_FILES: Mutex<BTreeSet<(i128, i128)>> = Mutex::new(BTreeSet::new())
 
 /// Sync `file`, an object or the file that is to be one, to disk.
 fn sync_object(file: &std::fs::File) -> io::Result<()> {
-    file.sync_all()?;
+    crate::utils::durability::sync(file)?;
     #[cfg(test)]
     {
         let stat = rustix::fs::fstat(file)?;
@@ -797,7 +797,7 @@ fn open_directory_below<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
 /// disk. Whether that was done: a filesystem that has no such thing for a
 /// directory says so, which is not a failure where `durability` is lenient.
 fn sync_directory_fd(directory: &OwnedFd, path: &Path, durability: Durability) -> Result<bool> {
-    match fsync(directory) {
+    match crate::utils::durability::sync(directory) {
         Ok(()) => Ok(true),
         Err(err)
             if durability == Durability::Lenient
@@ -2477,7 +2477,7 @@ fn sync_directory(directory: &Path) -> Result<()> {
             ));
         }
     };
-    match file.sync_all() {
+    match crate::utils::durability::sync(&file).map_err(io::Error::from) {
         Ok(()) => Ok(()),
         Err(err) if cannot_be_asked_of_a_directory(&err) => Ok(()),
         Err(err) => Err(destination_write_error(

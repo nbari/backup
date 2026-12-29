@@ -47,6 +47,7 @@ pub enum ViewTarget {
 pub struct TreeNode {
     children: BTreeMap<OsString, TreeNode>,
     is_file: bool,
+    torn: bool,
     /// File id (`entry_id`) for leaf files; `None` for directories.
     id: Option<i64>,
     /// Number of file leaves contained anywhere beneath this node.
@@ -233,12 +234,20 @@ pub fn resolve_file(
     version: Option<i64>,
     id: i64,
 ) -> Result<Option<(i64, Option<PathBuf>)>> {
+    Ok(resolve_entry(config_dir, name, version, id)?
+        .map(|(version, entry)| (version, entry.map(|entry| entry.path))))
+}
+
+pub(crate) fn resolve_entry(
+    config_dir: &Path,
+    name: &str,
+    version: Option<i64>,
+    id: i64,
+) -> Result<Option<(i64, Option<ViewEntry>)>> {
     let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
         return Ok(None);
     };
-
-    let path = catalog.file_path_at_version(id, version)?;
-    Ok(Some((version, path)))
+    Ok(Some((version, catalog.view_entry_at_version(id, version)?)))
 }
 
 /// Build a tree from snapshot entries; leaf files keep their id.
@@ -252,6 +261,7 @@ pub fn build_tree(entries: &[ViewEntry]) -> TreeNode {
             node = node.children.entry(component).or_default();
         }
         node.is_file = true;
+        node.torn = entry.torn;
         node.id = Some(entry.id);
     }
 
@@ -395,7 +405,12 @@ fn render_node(
     let connector = if is_last { "└── " } else { "├── " };
 
     if target.is_file {
-        rows.push((target.id, format!("{prefix}{connector}{display}")));
+        let warning = if target.torn {
+            " [changed while being read]"
+        } else {
+            ""
+        };
+        rows.push((target.id, format!("{prefix}{connector}{display}{warning}")));
         return;
     }
 
@@ -504,6 +519,7 @@ mod tests {
         items
             .iter()
             .map(|(id, path)| ViewEntry {
+                torn: false,
                 id: *id,
                 path: PathBuf::from(path),
             })
@@ -545,29 +561,35 @@ mod tests {
         let raw = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
         let entries = [
             ViewEntry {
+                torn: false,
                 id: 1,
                 path: raw(b"/r/a\xFE"),
             },
             ViewEntry {
+                torn: false,
                 id: 2,
                 path: raw(b"/r/a\xFF"),
             },
             // What both would have been stored as by a lossy conversion.
             ViewEntry {
+                torn: false,
                 id: 3,
                 path: PathBuf::from("/r/a\u{FFFD}"),
             },
             ViewEntry {
+                torn: false,
                 id: 4,
                 path: raw(b"/r/d\xFF/sub/in.txt"),
             },
             // Text that looks like the spelling of id 2, and a name with a line
             // break in it.
             ViewEntry {
+                torn: false,
                 id: 5,
                 path: PathBuf::from("/r/a\\xFF"),
             },
             ViewEntry {
+                torn: false,
                 id: 6,
                 path: PathBuf::from("/r/two\nlines"),
             },

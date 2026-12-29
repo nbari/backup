@@ -46,6 +46,14 @@ differ.
   `backup edit NAME --rm-file PATH`. Excluding a path records its previously
   saved files as deleted in the next version. Older versions still include
   them. Entries that vanish between listing and lookup do not affect status.
+- **The latest version contains torn files.** The scan could not confirm
+  that the saved bytes were coherent, so they can mix different states.
+  `status` gives a count and examples, including files carried forward under
+  unreadable paths. The reason applies even with `--allow-behind`. It clears
+  when a later version saves a coherent reading, such as a matching log
+  prefix or a whole reading from before a rename, or leaves those files out.
+  See [what to back up](backing-up.md#consistency--what-to-back-up) for live
+  databases, virtual machine images and logs.
 - **A fresh publication is owed.** The catalog may have on record that the
   catalog published at a destination must be replaced by a fresh one: a piece
   of it was found missing or damaged there, or the local evidence of it was
@@ -157,6 +165,7 @@ output stays empty:
     "age_seconds": 0
   },
   "unreadable_paths": { "count": 0, "paths": [], "truncated": false },
+  "torn_paths": { "count": 0, "paths": [], "truncated": false },
   "destinations": [
     {
       "id": 1,
@@ -246,6 +255,7 @@ does not have is `null`.
 | `versions.completed`, `versions.pruned` | How many versions are completed, and how many prune removed. |
 | `latest` | The latest completed version: `version`, `completed_at` (RFC 3339, UTC), `completed_at_unix`, `age_seconds` (0 when it is dated ahead of the clock, never negative); `null` when there is none. |
 | `unreadable_paths` | The latest version's unreadable paths, including those carried for missing mounts. Like `run --json`, this has `count`, up to 100 `paths` in path order, and `truncated`. Each example has an escaped `path` and, if escaping changed it, lowercase hex `bytes`. The field is `null` before the first completed version. |
+| `torn_paths` | The latest version's torn files, with the same count and path sample format as `unreadable_paths`. The field is `null` before the first completed version. |
 | `destinations[].id`, `label`, `kind` | The destination's number, label, and kind (`filesystem`, `s3`, `detached`). |
 | `enrolled` | Its marker identity is on record (an S3 destination that never was holds no records). |
 | `latest_held_version`, `latest_sealed_version` | The newest completed version it holds all the data of, and the newest sealed there. |

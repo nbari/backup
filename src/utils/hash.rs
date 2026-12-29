@@ -172,6 +172,10 @@ impl ReadObservation {
         })
     }
 
+    pub(crate) fn clock(&self) -> SystemTime {
+        self.clock
+    }
+
     pub(crate) fn finish(
         self,
         file: &File,
@@ -179,26 +183,70 @@ impl ReadObservation {
         size: u64,
         at_path: impl FnOnce() -> Option<Signature>,
     ) -> io::Result<Hashed> {
-        let after = Observed::of(&file.metadata()?).signature;
-        let at_path = at_path();
+        let (observed, racy, torn) = self.check(file, size, at_path)?;
         Ok(Hashed {
             id,
-            observed: self.observed,
-            racy: self.observed.is_racy(self.clock),
-            torn: is_torn(&self.observed.signature, size, &after, at_path.as_ref()),
+            observed,
+            racy,
+            torn,
         })
+    }
+
+    pub(crate) fn check(
+        self,
+        file: &File,
+        size: u64,
+        at_path: impl FnOnce() -> Option<Signature>,
+    ) -> io::Result<(Observed, bool, bool)> {
+        let after = Observed::of(&file.metadata()?).signature;
+        Ok(self.compare(size, &after, at_path().as_ref()))
+    }
+
+    pub(crate) fn compare(
+        self,
+        size: u64,
+        after: &Signature,
+        at_path: Option<&Signature>,
+    ) -> (Observed, bool, bool) {
+        (
+            self.observed,
+            self.observed.is_racy(self.clock),
+            is_torn(&self.observed.signature, size, after, at_path),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_tick(&mut self, after: &mut Signature, named: &mut Option<Signature>) {
+        let tick = self
+            .clock
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let tick = i64::try_from(tick.as_nanos()).unwrap_or(i64::MAX);
+        let set = |signature: &mut Signature| {
+            signature.mtime_ns = tick;
+            signature.ctime_ns = tick;
+        };
+        set(&mut self.observed.signature);
+        set(after);
+        if let Some(named) = named {
+            set(named);
+        }
     }
 }
 
 /// Whether a file `seen` before a read of `read` bytes changed while it was
 /// read: by its descriptor `after` the read, or by what its path names then
-/// (`at_path`, `None` when nothing).
+/// (`at_path`, `None` when nothing). Writes in one filesystem clock tick
+/// can have identical signatures, so this check needs the separate racy test.
 fn is_torn(seen: &Signature, read: u64, after: &Signature, at_path: Option<&Signature>) -> bool {
-    read != seen.size
-        || after.size != seen.size
-        || after.mtime_ns != seen.mtime_ns
-        || after.ctime_ns != seen.ctime_ns
-        || !at_path.is_some_and(|now| now.dev == seen.dev && now.ino == seen.ino)
+    let matches = |now: &Signature| {
+        now.size == seen.size
+            && now.mtime_ns == seen.mtime_ns
+            && now.ctime_ns == seen.ctime_ns
+            && now.dev == seen.dev
+            && now.ino == seen.ino
+    };
+    read != seen.size || !matches(after) || !at_path.is_some_and(matches)
 }
 
 /// Keyed BLAKE3 content identifier of an in-memory buffer (same keying as

@@ -733,10 +733,9 @@ fn expected_json() -> Result<Value> {
         ],
     });
     let object = report.as_object_mut().context("expected status object")?;
-    object.insert(
-        "unreadable_paths".into(),
-        json!({"count": 0, "paths": [], "truncated": false}),
-    );
+    let empty = json!({"count": 0, "paths": [], "truncated": false});
+    object.insert("unreadable_paths".into(), empty.clone());
+    object.insert("torn_paths".into(), empty);
     Ok(report)
 }
 

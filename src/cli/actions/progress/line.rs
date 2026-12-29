@@ -158,6 +158,22 @@ pub(super) fn line(
     path: Option<&Path>,
     width: usize,
 ) -> String {
+    if state.phase == Phase::Scan && state.reading_again != 0 {
+        let mut frame = Frame {
+            text: String::new(),
+            left: width.saturating_sub(1),
+        };
+        let files = if state.reading_again == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        frame.push(&format!(
+            "Reading {} changed {files} again",
+            state.reading_again
+        ));
+        return frame.text;
+    }
     let (title, unit, what, byte_verb) = match state.phase {
         Phase::Idle => ("", "", "", None),
         Phase::Scan => ("Scan", "files", " examined", Some("read")),
@@ -312,9 +328,37 @@ mod tests {
             },
             items: Some(12),
             bytes: None,
+            reading_again: 0,
             active_bytes: 0,
             paused: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn scan_displays_one_file_and_one_reading_across_retries() -> anyhow::Result<()> {
+        let progress = crate::engine::progress::Progress::with_scan_workers(1);
+        progress.start(Phase::Scan, Some(1), None);
+        let mut reading = progress.scan_read(Path::new("file"), 12 << 20, Instant::now());
+        reading.read(12 << 20);
+        reading.finish(12 << 20);
+        progress.reading_again(1);
+        let frame = || -> anyhow::Result<String> {
+            Ok(line(
+                progress
+                    .snapshot()
+                    .ok_or_else(|| anyhow::anyhow!("missing scan"))?,
+                Duration::ZERO,
+                Speed::default(),
+                None,
+                80,
+            ))
+        };
+        assert!(frame()?.contains("Reading 1 changed file again"));
+        progress.reading_again(0);
+        progress.replace_scan_bytes(12 << 20, 10 << 20);
+        progress.advance(1, 0);
+        assert!(frame()?.contains("1/1 files examined | 10 MiB read"));
+        Ok(())
     }
 
     #[test]

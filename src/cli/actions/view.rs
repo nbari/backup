@@ -3,10 +3,10 @@ use crate::{
         actions::{Action, progress::Display, recover::read_from},
         globals::GlobalArgs,
     },
-    db::sqlite::DestinationSeal,
+    db::sqlite::{DestinationSeal, ViewEntry},
     engine::view::{
         Reading, Snapshot, ViewTarget, build_tree, load_snapshot, parse_target, render_lines,
-        resolve_file, snapshot_in, version_in, version_seals,
+        resolve_entry, snapshot_in, version_in, version_seals,
     },
     utils::format::escaped_path,
 };
@@ -52,8 +52,8 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
                 }
                 match target {
                     Some(ViewTarget::Id(id)) => {
-                        let path = backup.catalog.file_path_at_version(id, version)?;
-                        print_file(id, version, path.as_deref())?;
+                        let entry = backup.catalog.view_entry_at_version(id, version)?;
+                        print_file(id, version, entry.as_ref())?;
                     }
                     path => {
                         let root = match &path {
@@ -137,6 +137,16 @@ fn print_tree(
         };
     }
 
+    if depth != 0 {
+        // A depth limit can hide individual file annotations.
+        let torn = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.torn)
+            .map(|entry| entry.path.clone())
+            .collect();
+        let _ = super::warn_torn_selection(snapshot.version, &torn, &mut io::stderr());
+    }
     let tree = build_tree(&snapshot.entries);
     for line in render_lines(&tree, depth) {
         writeln!(out, "{line}")?;
@@ -145,13 +155,13 @@ fn print_tree(
 }
 
 fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) -> Result<()> {
-    let Some((resolved_version, path)) = resolve_file(&globals.home, name, version, id)? else {
+    let Some((resolved_version, entry)) = resolve_entry(&globals.home, name, version, id)? else {
         println!("No snapshots recorded for \"{name}\". Run `backup run {name}` first.");
         return Ok(());
     };
 
-    print_file(id, resolved_version, path.as_deref())?;
-    if path.is_some()
+    print_file(id, resolved_version, entry.as_ref())?;
+    if entry.is_some()
         && let Some((_, seals)) = version_seals(&globals.home, name, Some(resolved_version))?
     {
         for line in seal_lines(&seals) {
@@ -161,11 +171,18 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
     Ok(())
 }
 
-fn print_file(id: i64, version: i64, path: Option<&Path>) -> io::Result<()> {
+fn print_file(id: i64, version: i64, entry: Option<&ViewEntry>) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    if let Some(path) = path {
+    if let Some(entry) = entry {
+        let path = &entry.path;
         writeln!(out, "File #{id} (version {version}):")?;
         writeln!(out, "  {}", escaped_path(path))?;
+        if entry.torn {
+            writeln!(
+                out,
+                "  Changed while being read. The saved bytes may mix different states."
+            )?;
+        }
         writeln!(out, "Would restore to: {}", escaped_path(path))?;
     } else {
         writeln!(out, "No file with id {id} in version {version}.")?;

@@ -35,6 +35,13 @@ network volumes and others not known to show a change of attributes in a file's
 times, each run opens every file to look at them. On macOS a resource fork
 within the size limit may update the file's access time when read.
 
+A file that changes during its read can be saved with mixed contents and
+marked as torn in that version. The scan retries eligible files, and
+`view` and `restore` report the flag. For databases and virtual machine
+images, back up a dump, the output of the application's backup command,
+or a filesystem snapshot prepared for recovery.
+See [what to back up](backing-up.md#consistency--what-to-back-up).
+
 Implemented:
 
 - create named backup definitions

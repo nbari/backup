@@ -797,6 +797,28 @@ impl ScanPacking {
     }
 
     #[cfg(test)]
+    pub(super) fn source_read(&self, path: &Path) -> Result<()> {
+        if let Some(hook) = &self.run.hooks.source_read {
+            hook(path)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn same_source_tick(&self, path: &Path) -> bool {
+        self.run
+            .hooks
+            .same_source_tick
+            .as_ref()
+            .is_some_and(|hook| hook(path))
+    }
+
+    #[cfg(test)]
+    pub(super) fn source_midread(&self) -> Option<&testing::SourceMidread> {
+        self.run.hooks.source_midread.as_ref()
+    }
+
+    #[cfg(test)]
     pub(super) fn opened(&self, path: &Path) -> Result<()> {
         self.run.source_opened(path)
     }
@@ -995,6 +1017,10 @@ pub(in crate::engine) mod testing {
     type HoldWrite =
         Arc<dyn Fn(i64, PackHash) -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>;
 
+    pub(in crate::engine::run) type SourceMidread =
+        Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+    type RetryRound = Arc<dyn Fn(usize, std::time::Duration, &super::super::Stop) + Send + Sync>;
+    type SourceTick = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
     type SourceOpened = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
     pub(in crate::engine) type AttributeOpen =
         Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
@@ -1003,6 +1029,13 @@ pub(in crate::engine) mod testing {
     pub(in crate::engine) struct Hooks {
         pub scratch: Option<crate::storage::spool::Scratch>,
         pub source_opened: Option<SourceOpened>,
+        pub source_read: Option<SourceOpened>,
+        pub source_midread: Option<SourceMidread>,
+        pub retry_round: Option<RetryRound>,
+        pub retry_bytes: Option<u64>,
+        pub retry_clock: Option<std::time::SystemTime>,
+        pub after_first_scan: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+        pub same_source_tick: Option<SourceTick>,
         pub attribute_open: Option<AttributeOpen>,
         pub before_write: Option<BeforeWrite>,
         pub hold_write: Option<HoldWrite>,

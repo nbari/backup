@@ -73,6 +73,7 @@ pub(crate) struct Snapshot {
     pub items: Option<u64>,
     pub bytes: Option<u64>,
     pub active_bytes: u64,
+    pub reading_again: u64,
 }
 
 #[derive(Default)]
@@ -97,6 +98,7 @@ pub(crate) struct Progress {
     has_total_bytes: AtomicBool,
     has_total_items: AtomicBool,
     readers: Box<[Reader]>,
+    reading_again: AtomicU64,
     /// Every phase started, with its items.
     #[cfg(test)]
     pub(crate) starts: Mutex<Vec<(Phase, Option<u64>)>>,
@@ -118,6 +120,7 @@ impl Default for Progress {
             has_total_bytes: AtomicBool::new(false),
             has_total_items: AtomicBool::new(false),
             readers: Box::new([]),
+            reading_again: AtomicU64::new(0),
             #[cfg(test)]
             starts: Mutex::default(),
         }
@@ -147,6 +150,7 @@ impl Progress {
         }
         self.revision.fetch_add(1, SeqCst);
         self.items.store(0, SeqCst);
+        self.reading_again(0);
         self.bytes.store(0, SeqCst);
         self.totals(items, bytes);
         self.started.store(
@@ -193,6 +197,20 @@ impl Progress {
         self.items.store(items, SeqCst);
     }
 
+    pub(crate) fn reading_again(&self, files: u64) {
+        self.reading_again.store(files, SeqCst);
+    }
+
+    pub(crate) fn replace_scan_bytes(&self, before: u64, after: u64) {
+        add(&self.bytes, after.saturating_sub(before));
+        let excess = before.saturating_sub(after);
+        if excess != 0 {
+            let _ = self.bytes.try_update(SeqCst, SeqCst, |n| {
+                (n != u64::MAX).then(|| n.saturating_sub(excess))
+            });
+        }
+    }
+
     pub(crate) fn scan_read(&self, path: &Path, size: u64, now: Instant) -> ScanRead<'_> {
         let slot = self.readers.iter().find(|slot| {
             !slot.claimed.load(Relaxed)
@@ -214,6 +232,7 @@ impl Progress {
         ScanRead {
             progress: self,
             slot,
+            credited: 0,
         }
     }
 
@@ -267,6 +286,7 @@ impl Progress {
                 .has_total_bytes
                 .load(SeqCst)
                 .then(|| self.total_bytes.load(SeqCst)),
+            reading_again: self.reading_again.load(SeqCst),
             active_bytes: self.readers.iter().fold(0_u64, |sum, slot| {
                 sum.saturating_add(slot.remaining.load(SeqCst))
             }),
@@ -278,16 +298,23 @@ impl Progress {
 pub(crate) struct ScanRead<'a> {
     progress: &'a Progress,
     slot: Option<&'a Reader>,
+    credited: u64,
 }
 
 impl ScanRead<'_> {
-    pub(crate) fn read(&self, bytes: u64) {
+    pub(crate) fn read(&mut self, bytes: u64) {
+        self.credited = self.credited.saturating_add(bytes);
         add(&self.progress.bytes, bytes);
         if let Some(slot) = self.slot {
             let remaining = slot.remaining.load(SeqCst);
             slot.remaining
                 .store(remaining.saturating_sub(bytes), SeqCst);
         }
+    }
+
+    // The selected reading can have a different extent from the first.
+    pub(crate) fn finish(self, size: u64) {
+        self.progress.replace_scan_bytes(self.credited, size);
     }
 }
 

@@ -205,6 +205,12 @@ there after the generation the recovered one knows of), or `as on record`.
 The check passes only once a `run` (or `verify --repair`) of the recovered
 backup has admitted and published to every destination that owes it.
 
+Recovery checkpoints and syncs the staged catalog before installing it.
+After the rename, it syncs the configuration directory. The key cache is
+also synced before its rename and the directory is synced again. If the
+command creates the configuration directory, it syncs the parents of the
+new directories as well.
+
 ## Recovering on a new machine
 
 Keep the recovery phrase offline, along with the destination address and a

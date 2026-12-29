@@ -303,6 +303,215 @@ fn not_in_place<'a>(fx: &Fixture, out: &Path, names: &'a Names) -> (usize, Vec<&
 /// bytes. A stopped restore keeps no descriptor open, as a killed one keeps
 /// none.
 #[tokio::test]
+async fn restore_syncs_names_and_then_final_directory_metadata() -> Result<()> {
+    use crate::engine::restore::durability::{SYNC, SyncHook};
+
+    let fx = backup(1)?;
+    fx.put("files/left", b"shared inode")?;
+    fx.put("files/plain", b"separate file")?;
+    fs::hard_link(fx.src.join("files/left"), fx.src.join("files/right"))?;
+    symlink("left", fx.src.join("files/link"))?;
+    fs::create_dir(fx.src.join("empty"))?;
+    fx.run().await?;
+
+    let parent = fx.out("missing");
+    let out = parent.join("out");
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sync: SyncHook = Arc::new({
+        let calls = calls.clone();
+        let files = fx.restored(&out, "files");
+        let empty = fx.restored(&out, "empty");
+        move |path| {
+            if path == files {
+                assert_eq!(
+                    fs::read(files.join("plain")).ok().as_deref(),
+                    Some(b"separate file".as_slice())
+                );
+                assert_eq!(
+                    fs::read(files.join("left")).ok().as_deref(),
+                    Some(b"shared inode".as_slice())
+                );
+                assert_eq!(
+                    fs::read_link(files.join("link")).ok().as_deref(),
+                    Some(Path::new("left"))
+                );
+                assert_eq!(
+                    fs::metadata(files.join("left")).ok().map(|m| m.ino()),
+                    fs::metadata(files.join("right")).ok().map(|m| m.ino())
+                );
+                assert!(stagings(&files).is_ok_and(|stages| stages.is_empty()));
+            }
+            if path == empty {
+                assert!(fs::read_dir(&empty).is_ok_and(|mut entries| entries.next().is_none()));
+            }
+            calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(path.to_path_buf());
+            Ok(())
+        }
+    });
+
+    let report = SYNC.scope(sync.clone(), fx.restore_all(&out)).await?;
+    assert!(report.is_complete(), "{report:?}");
+    let mut wanted: Vec<_> = fx
+        .restored(&out, "")
+        .ancestors()
+        .take_while(|path| path.starts_with(&out))
+        .map(Path::to_path_buf)
+        .collect();
+    wanted.splice(
+        0..0,
+        [fx.restored(&out, "files"), fx.restored(&out, "empty")],
+    );
+    let mut inside = wanted.clone();
+    let metadata = [
+        fx.restored(&out, "files"),
+        fx.restored(&out, "empty"),
+        fx.restored(&out, ""),
+    ];
+    wanted.extend([parent.clone(), fx.tmp.path().to_path_buf()]);
+    wanted.extend(metadata.clone());
+    inside.push(parent);
+    inside.extend(metadata);
+    assert_eq!(
+        *calls.lock().unwrap_or_else(PoisonError::into_inner),
+        wanted
+    );
+
+    calls.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    fs::write(fx.restored(&out, "files/left"), b"wrong")?;
+    fs::remove_file(fx.restored(&out, "files/link"))?;
+    symlink("wrong", fx.restored(&out, "files/link"))?;
+    let report = SYNC.scope(sync, fx.restore(&out, None, None, true)).await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(
+        *calls.lock().unwrap_or_else(PoisonError::into_inner),
+        inside
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_sync_errors_name_the_directory_and_unsupported_syncs_are_accepted() -> Result<()>
+{
+    use crate::engine::restore::durability::{SYNC, SyncHook};
+    use rustix::io::Errno;
+
+    let fx = backed_up(&[("child/file", b"file")], 1).await?;
+    let out = fx.out("out");
+    let child = fx.restored(&out, "child");
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fail: SyncHook = Arc::new({
+        let child = child.clone();
+        let calls = calls.clone();
+        move |path| {
+            calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(path.to_path_buf());
+            if path == child {
+                Err(Errno::IO)
+            } else {
+                Ok(())
+            }
+        }
+    });
+    let result = SYNC.scope(fail, fx.restore_all(&out)).await;
+    let Err(err) = result else {
+        anyhow::bail!("directory sync failure was accepted");
+    };
+    assert!(
+        err.to_string()
+            .contains(&format!("Cannot sync directory {}", escaped_path(&child)))
+    );
+
+    assert!(
+        calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&out)
+    );
+    assert!(
+        calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&fx.tmp.path().to_path_buf())
+    );
+
+    for error in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP] {
+        let unsupported: SyncHook = Arc::new(move |_| Err(error));
+        let report = SYNC.scope(unsupported, fx.restore_all(&out)).await?;
+        assert!(report.is_complete(), "{report:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_parent_that_cannot_be_opened_for_sync_allows_new_and_repeat_restores() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let fx = backed_up(&[("file", b"file")], 1).await?;
+    let parent = fx.out("write-and-search-only");
+    fs::create_dir(&parent)?;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300))?;
+    let out = parent.join("out");
+    let first = fx.restore_all(&out).await;
+    let second = fx.restore_all(&out).await;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+    assert!(first?.is_complete());
+    assert!(second?.is_complete());
+    assert_eq!(fs::read(fx.restored(&out, "file"))?, b"file");
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_restore_syncs_names_when_it_completes_on_retry() -> Result<()> {
+    use crate::engine::restore::durability::{SYNC, SyncHook};
+
+    let fx = backed_up(&[("child/file", b"file")], 1).await?;
+    let out = fx.out("out");
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sync: SyncHook = Arc::new({
+        let calls = calls.clone();
+        move |path| {
+            calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(path.to_path_buf());
+            Ok(())
+        }
+    });
+    SYNC.scope(sync.clone(), stopped(&fx, &out, Point::Settle))
+        .await?;
+    assert!(
+        calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
+    assert_eq!(fs::read(fx.restored(&out, "child/file"))?, b"file");
+
+    let report = SYNC.scope(sync, fx.restore_all(&out)).await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(report.already, 1);
+    let mut want: Vec<_> = fx
+        .restored(&out, "child")
+        .ancestors()
+        .take_while(|path| path.starts_with(&out))
+        .map(Path::to_path_buf)
+        .collect();
+    want.extend([
+        fx.tmp.path().to_path_buf(),
+        fx.restored(&out, "child"),
+        fx.restored(&out, ""),
+    ]);
+    assert_eq!(*calls.lock().unwrap_or_else(PoisonError::into_inner), want);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_restore_stopped_anywhere_and_run_again_is_one_never_stopped() -> Result<()> {
     let (fx, names) = stoppable().await?;
     let reference = fx.out("reference");

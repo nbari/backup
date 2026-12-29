@@ -140,7 +140,7 @@ pub(super) struct ScratchDirectory {
     path: PathBuf,
     base: OwnedFd,
     directory: OwnedFd,
-    database: Option<(&'static str, OwnedFd)>,
+    databases: Vec<(&'static str, OwnedFd)>,
     pub(super) reader_still_running: bool,
     pub(super) remove_on_drop: bool,
 }
@@ -152,19 +152,17 @@ impl ScratchDirectory {
 
     pub(super) fn create_database_file(&mut self, name: &'static str) -> Result<()> {
         self.check_name()?;
-        ensure!(self.database.is_none(), "scratch already has a database");
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let file = openat(&self.directory, name, flags, Mode::RUSR | Mode::WUSR)?;
-        self.database = Some((name, file));
+        self.databases.push((name, file));
         Ok(())
     }
 
     pub(super) fn database_file(&self) -> Result<fs::File> {
         self.check_name()?;
-        let (name, file) = self
-            .database
-            .as_ref()
-            .context("scratch database is missing")?;
+        let [(name, file)] = self.databases.as_slice() else {
+            anyhow::bail!("expected one scratch database");
+        };
         self.check_file(CString::new(*name)?.as_c_str())?;
         Ok(file.try_clone()?.into())
     }
@@ -181,10 +179,12 @@ impl ScratchDirectory {
         self.check_entries(&mut Dir::read_from(&self.directory)?)?;
         self.check_file(CString::new(name)?.as_c_str())?;
         unlinkat(&self.directory, name, AtFlags::empty())?;
-        let (_, file) = self
-            .database
-            .take()
+        let index = self
+            .databases
+            .iter()
+            .position(|(database, _)| *database == name)
             .context("scratch database is missing")?;
+        let (_, file) = self.databases.swap_remove(index);
         Ok(fstat(&file)?.st_nlink == 0)
     }
 
@@ -229,6 +229,20 @@ impl ScratchDirectory {
             );
         }
         Ok(())
+    }
+
+    /// Sync removal of this scratch name when it was inside the restore output.
+    pub(super) fn sync_parent(&self) -> Result<()> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let result = match openat(&self.base, ".", flags, Mode::empty()) {
+            Ok(parent) => crate::utils::durability::sync_directory(parent),
+            Err(Errno::ACCESS | Errno::PERM) => Ok(()),
+            Err(err) => Err(err),
+        };
+        result.with_context(|| {
+            let parent = self.path.parent().unwrap_or(&self.path);
+            format!("Cannot sync directory {}", escaped_path(parent))
+        })
     }
 
     pub(super) fn close(&self) -> Result<()> {
@@ -280,12 +294,13 @@ impl ScratchDirectory {
     }
 
     fn is_scratch_file(&self, name: &[u8], stat: &rustix::fs::Stat) -> Result<bool> {
-        let Some((database, file)) = &self.database else {
+        let Some((_, file)) = self
+            .databases
+            .iter()
+            .find(|(database, _)| name == database.as_bytes())
+        else {
             return Ok(false);
         };
-        if name != database.as_bytes() {
-            return Ok(false);
-        }
         let held = fstat(file)?;
         Ok((held.st_dev, held.st_ino) == (stat.st_dev, stat.st_ino))
     }
@@ -359,7 +374,7 @@ fn prepare_scratch(
             path,
             base: parent,
             directory,
-            database: None,
+            databases: Vec::new(),
             reader_still_running: false,
             remove_on_drop: false,
         };

@@ -48,14 +48,16 @@
 //! sides of the move. It removes a substituted entry only in the private stage.
 
 use super::{
+    durability::Directories,
     metadata::{self, Metadata, Problems},
     plan::Plan,
 };
 use crate::utils::{
+    durability,
     format::escaped_path,
     stat::{Attributes, Special},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use rand::Rng;
 use rustix::{
     fd::OwnedFd,
@@ -66,7 +68,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
     io,
@@ -221,6 +223,10 @@ pub(super) struct OutputOptions {
 /// The directory a restore writes into.
 pub(super) struct Output {
     root: OwnedFd,
+    root_path: PathBuf,
+    /// The direct parent and any others that gained a directory on the way in.
+    root_parents: Vec<(PathBuf, OwnedFd)>,
+    directories: Directories,
     overwrite: bool,
     wider_modes: bool,
     /// The directories of the backup and the links to them that exist, by
@@ -339,11 +345,6 @@ struct Files {
     /// are. Each with whether it had the attributes a restore gives it when
     /// it was found, before this restore opened it or wrote in it.
     taken: HashMap<Inode, TakenDirectory>,
-    /// Each directory this restore went through, with its path below the
-    /// root: a directory is reached by one path only, so two directories of
-    /// the backup that a volume takes for one name (`A` and `a`) are not
-    /// merged into one.
-    directories: HashMap<Inode, Reached>,
     /// The files that were there and were found to be the files on record
     /// ([`Output::keep`]): one that is given another name is in
     /// `published` as well, and its names that were there already are its
@@ -362,11 +363,6 @@ enum DirectoryWrite {
     New,
     Replace,
     Fill(u32),
-}
-
-struct Reached {
-    path: PathBuf,
-    parent: Option<Inode>,
 }
 
 /// What an entry was given of the attributes on record.
@@ -495,7 +491,16 @@ impl Output {
     /// Returns an error if the directory is one of those to keep out of or is
     /// inside one, if it cannot be made or opened, or if it cannot be told
     /// what one of those to keep out of is.
+    #[cfg(test)]
     pub(super) fn open(root: &Path, options: OutputOptions) -> Result<Arc<Self>> {
+        Self::open_with_queue(root, options, Directories::in_memory()?)
+    }
+
+    pub(super) fn open_with_queue(
+        root: &Path,
+        options: OutputOptions,
+        directories: Directories,
+    ) -> Result<Arc<Self>> {
         let OutputOptions {
             overwrite,
             wider_modes,
@@ -542,8 +547,16 @@ impl Output {
             }
         }
 
-        let (root, root_made) = open_root(root, &identities, &kept_free, wider_modes)
-            .map_err(|err| anyhow!("Cannot restore into {}: {err}", escaped_path(root)))?;
+        let root_path = std::path::absolute(root)?;
+        let mut root_parents = Vec::new();
+        let (root, root_made) = open_root(
+            &root_path,
+            &identities,
+            &kept_free,
+            wider_modes,
+            &mut root_parents,
+        )
+        .map_err(|err| anyhow!("Cannot restore into {}: {err}", escaped_path(root)))?;
         // Made here, it takes the attributes of a source of `/`; one that was
         // there is the restorer's, and keeps its own.
         let mut files = Files::default();
@@ -555,6 +568,9 @@ impl Output {
 
         Ok(Arc::new(Self {
             root,
+            root_path,
+            root_parents,
+            directories,
             overwrite,
             wider_modes,
             kept_out: identities,
@@ -572,6 +588,20 @@ impl Output {
             #[cfg(test)]
             rename_refused: false.into(),
         }))
+    }
+
+    /// Called after the staging names are removed and while directories
+    /// can still be opened in their working modes.
+    pub(super) fn sync_directories(&self) -> Vec<(PathBuf, String)> {
+        let lost = self.directories.sync_reached(&self.root, &self.root_path);
+        for (path, directory) in self.root_parents.iter().rev() {
+            self.directories.sync(directory, path);
+        }
+        lost
+    }
+
+    pub(super) fn sync_result(&self) -> Result<()> {
+        self.directories.result()
     }
 
     /// Whether a test stopped this restore as a kill would: what is dropped
@@ -1024,31 +1054,12 @@ impl Output {
                 return Err(at(anyhow!("{WIDER}{left}")));
             }
             directory = next;
-            let mut files = self.files();
-            match files.directories.entry(inode) {
-                Entry::Occupied(reached) => {
-                    let reached = reached.get();
-                    // The checked parent inode has only one path. If it was
-                    // replaced, compare the full path as before.
-                    let same_edge =
-                        reached.parent == here && reached.path.file_name() == Some(parent);
-                    if !same_edge && reached.path != so_far {
-                        return Err(at(anyhow!(
-                            "another directory of this restore, {}, has this name on this filesystem",
-                            escaped_path(&reached.path)
-                        )));
-                    }
-                }
-                Entry::Vacant(first) => {
-                    first.insert(Reached {
-                        path: so_far.clone(),
-                        parent: here,
-                    });
-                }
-            }
+            // One physical directory may have several spellings on this
+            // volume. Remember the first and sync that directory once.
+            self.directories.remember(inode, &so_far).map_err(at)?;
             here = Some(inode);
             if made {
-                files.made.insert(inode);
+                self.files().made.insert(inode);
             }
         }
         Ok((directory, so_far))
@@ -1331,7 +1342,7 @@ impl Output {
     /// Returns an error if it is not there, is another directory now, or
     /// does not take it.
     pub(super) fn put_back_mode(&self, names: &[OsString], made: Inode, before: u32) -> Result<()> {
-        let (directory, _) = self.walk(names, false)?;
+        let (directory, path) = self.walk(names, false)?;
         if inode_of(&fstat(&directory)?) != made {
             return Err(anyhow!(
                 "it is not the directory that was found: its directory was changed during the \
@@ -1340,7 +1351,10 @@ impl Output {
         }
         rustix::fs::fchmod(&directory, as_mode(before))
             .map_err(|err| anyhow!("cannot give it back its mode {before:04o}: {err}"))?;
-        let now = permissions_of(&fstat(&directory)?);
+        let stat = fstat(&directory);
+        self.directories
+            .sync_metadata(directory, self.root_path.join(path));
+        let now = permissions_of(&stat?);
         if now != before {
             return Err(anyhow!(
                 "it did not take back its mode {before:04o} (it has {now:04o})"
@@ -1381,7 +1395,7 @@ impl Output {
         owner: bool,
         metadata: &Metadata,
     ) -> Result<(Settled, Vec<OsString>, Problems)> {
-        let (directory, _) = self.walk(names, false)?;
+        let (directory, path) = self.walk(names, false)?;
         let stat = fstat(&directory)?;
         if inode_of(&stat) != made {
             return Err(anyhow!(
@@ -1442,8 +1456,10 @@ impl Output {
         } else {
             Problems::default()
         };
-        let (applied, problems, target_mode, added) =
-            self.apply_directory(&directory, attributes, owner, metadata, policy)?;
+        let applied = self.apply_directory(&directory, attributes, owner, metadata, policy);
+        self.directories
+            .sync_metadata(directory, self.root_path.join(path));
+        let (applied, problems, target_mode, added) = applied?;
         let problems = if self.overwrite {
             problems.corrected(compared)
         } else {
@@ -2007,12 +2023,16 @@ impl Output {
                     ));
                 }
             };
-            if !self.kept_out.is_empty() && self.kept_out.contains(&inode_of(&fstat(&directory)?)) {
+            let inode = inode_of(&fstat(&directory)?);
+            if self.kept_out.contains(&inode) {
                 return Err(anyhow!(
                     "{}: {BELONGS_TO_THE_BACKUP}",
                     escaped_path(&so_far)
                 ));
             }
+            // An entry kept on a repeat restore may have been published
+            // immediately before an interruption, before its name was synced.
+            self.directories.remember(inode, &so_far)?;
         }
         Ok(Some(directory))
     }
@@ -2135,7 +2155,7 @@ impl Output {
         moved: &mut bool,
     ) -> Result<Published> {
         if let Some(file) = file {
-            file.sync_all()?;
+            durability::sync(file)?;
         }
 
         let mut files = self.files();
@@ -2917,7 +2937,7 @@ fn keep_name_free(kept_free: &[(Inode, OsString)], here: Inode, name: &OsStr) ->
     Ok(())
 }
 
-fn inode_of(stat: &rustix::fs::Stat) -> Inode {
+pub(super) fn inode_of(stat: &rustix::fs::Stat) -> Inode {
     (i128::from(stat.st_dev), i128::from(stat.st_ino))
 }
 
@@ -2929,15 +2949,21 @@ fn open_root(
     kept_out: &HashSet<Inode>,
     kept_free: &[(Inode, OsString)],
     wider_modes: bool,
+    changed: &mut Vec<(PathBuf, OwnedFd)>,
 ) -> Result<(OwnedFd, bool)> {
-    let path = std::path::absolute(root)?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
 
-    let mut existing = path.as_path();
+    let mut existing = root;
     let mut missing = Vec::new();
-    let mut directory = loop {
+    let (mut directory, mut syncable) = loop {
         match open(existing, flags, Mode::empty()) {
-            Ok(directory) => break directory,
+            Ok(directory) => break (directory, true),
+            Err(Errno::ACCESS | Errno::PERM) if !missing.is_empty() => {
+                let search = flags | crate::engine::walk::search_only();
+                let directory = open(existing, search, Mode::empty())
+                    .with_context(|| format!("Cannot open parent {}", escaped_path(existing)))?;
+                break (directory, false);
+            }
             Err(Errno::NOENT) => {
                 let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
                     return Err(anyhow!("{} does not exist", escaped_path(existing)));
@@ -2956,8 +2982,9 @@ fn open_root(
     }
     // Whether the root itself was made here: the last one made.
     let mut root_made = false;
+    let mut parent = existing.to_path_buf();
     for name in missing.iter().rev() {
-        directory = may_have_name(kept_free, &directory, name)
+        let next = may_have_name(kept_free, &directory, name)
             .and_then(|()| open_directory(&directory, name))
             .and_then(|(made_directory, made)| {
                 let stat = fstat(&made_directory)?;
@@ -2979,8 +3006,25 @@ fn open_root(
                 Ok(made_directory)
             })
             .map_err(|err| anyhow!("{}: {err}", escaped_path(Path::new(name))))?;
+        if root_made && syncable {
+            changed.push((parent.clone(), directory));
+        }
+        directory = next;
+        syncable = true;
+        parent.push(name);
     }
 
+    if !root_made && let Some(parent) = root.parent() {
+        match open(parent, flags, Mode::empty()) {
+            Ok(directory) => changed.push((parent.to_path_buf(), directory)),
+            Err(Errno::ACCESS | Errno::PERM) => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Cannot open parent {} to sync it", escaped_path(parent))
+                });
+            }
+        }
+    }
     Ok((directory, root_made))
 }
 
@@ -3820,14 +3864,10 @@ mod tests {
         );
 
         // `e` as a volume that ignores case would give it to `E` as well.
-        let made = output.make_directory(&names(&["e"]), &attributes, None)?.0;
-        output.files().directories.insert(
-            made,
-            Reached {
-                path: PathBuf::from("E"),
-                parent: None,
-            },
-        );
+        let path = dir.path().join("e");
+        std::fs::create_dir(&path)?;
+        let made = inode_of(&lstat(&path)?);
+        output.directories.remember(made, Path::new("E"))?;
         let Err(err) = output.make_directory(&names(&["e"]), &attributes, None) else {
             return Err(anyhow!("merged two directories"));
         };

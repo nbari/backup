@@ -335,19 +335,38 @@ fn print_scan(result: &RunBackupResult, exclude_caches: bool, dry_run: bool) {
             result.excluded_destination_dirs
         );
     }
-    if result.torn_files > 0 {
-        println!(
-            "{} files changed while they were read: each is recorded as it was read, and \
-             the next run reads it again.",
-            result.torn_files
-        );
-    }
     if result.skipped_entries > 0 {
         println!("Skipped {} entries.", result.skipped_entries);
     }
-    if !dry_run && (result.torn_files > 0 || result.skipped_entries > 0) {
+    if !dry_run && result.skipped_entries > 0 {
         println!("See log: {}", escaped_path(&result.skipped_files_log));
     }
+}
+
+fn warn_torn(result: &RunBackupResult, dry_run: bool, stderr: &mut impl std::io::Write) {
+    if result.torn_paths.is_empty() {
+        return;
+    }
+    let paths: Vec<_> = result
+        .torn_paths
+        .iter()
+        .take(3)
+        .map(|path| escaped_path(path))
+        .collect();
+    let _ = write!(
+        stderr,
+        "Warning: {} file(s) changed while being read, including {}. Their bytes may mix different states.",
+        result.torn_files,
+        paths.join(", ")
+    );
+    if !dry_run {
+        let _ = write!(
+            stderr,
+            " See the full list in {}.",
+            escaped_path(&result.skipped_files_log)
+        );
+    }
+    let _ = writeln!(stderr);
 }
 
 fn warn_unread(
@@ -583,6 +602,7 @@ fn report_scan(
     quiet: bool,
 ) {
     warn_unread(name, result, dry_run, quiet, &mut std::io::stderr());
+    warn_torn(result, dry_run, &mut std::io::stderr());
     if quiet || !(json || finished) {
         return;
     }
@@ -623,6 +643,7 @@ struct JsonRun<'a> {
     files: Option<serde_json::Value>,
     bytes: Option<JsonBytes>,
     unreadable_paths: Option<super::JsonPaths>,
+    torn_paths: Option<super::JsonPaths>,
     excluded_cache_paths: Option<super::JsonPaths>,
     packs_stored: Option<usize>,
     destinations: Vec<serde_json::Value>,
@@ -725,6 +746,9 @@ fn json_report<'a>(
             read: report.read_bytes,
         }),
         unreadable_paths: report.scanned.then(|| super::json_paths(&report.unread)),
+        torn_paths: report
+            .scanned
+            .then(|| super::json_paths(&report.torn_paths)),
         excluded_cache_paths: report
             .scanned
             .then(|| super::json_paths(&report.excluded_cache_paths)),
@@ -737,6 +761,34 @@ fn json_report<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn torn_run_warns_on_stderr_and_includes_escaped_paths_in_json() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/file\n"));
+        let mut report = RunBackupResult::default();
+        report.scanned = true;
+        report.torn_files = 1;
+        report.torn_paths.push(path);
+        report.skipped_files_log = PathBuf::from("/logs/t-skipped_files.log");
+        let mut stderr = Vec::new();
+        warn_torn(&report, false, &mut stderr);
+        let text = String::from_utf8(stderr)?;
+        assert!(text.contains("1 file(s) changed while being read"));
+        assert!(text.contains("/file\\x0A"));
+        assert!(text.contains("/logs/t-skipped_files.log"));
+        let json = serde_json::to_value(json_report("t", &report, 0, 1, true, true, false)?)?;
+        assert_eq!(
+            json.get("torn_paths"),
+            Some(&json!({
+                "count": 1,
+                "paths": [{"path": "/file\\x0A", "bytes": "2f66696c650a"}],
+                "truncated": false
+            }))
+        );
+        Ok(())
+    }
 
     #[test]
     fn run_json_counts_excluded_destination_directories_separately() -> Result<()> {

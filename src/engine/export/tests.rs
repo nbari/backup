@@ -626,7 +626,11 @@ async fn names_are_bytes_with_their_spelling() -> Result<()> {
     assert_eq!(files, viewed(&catalog, 1)?);
     let entries: Vec<crate::db::sqlite::ViewEntry> = files
         .into_iter()
-        .map(|(id, path, _)| crate::db::sqlite::ViewEntry { id, path })
+        .map(|(id, path, _)| crate::db::sqlite::ViewEntry {
+            id,
+            path,
+            torn: false,
+        })
         .collect();
     assert_eq!(
         crate::engine::view::render_lines(&crate::engine::view::build_tree(&entries), 0),

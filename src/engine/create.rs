@@ -6,13 +6,18 @@ use crate::{
         local::{Existing, LocalStore, existing_part},
         retention::Retention,
     },
-    utils::{crypto::backup_keys, format::escaped_path},
+    utils::{crypto::backup_keys, durability, format::escaped_path},
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bip39::{Language, Mnemonic};
+use rustix::{
+    fd::OwnedFd,
+    fs::{Mode, OFlags, open},
+    io::Errno,
+};
 use std::{
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use tracing::debug;
@@ -20,11 +25,89 @@ use tracing::debug;
 /// Make the configuration directory `config_dir` (and what is missing above
 /// it) the owner's alone, whatever the umask: the catalog in it holds every
 /// path in plain text. One that is there is left as it is.
-pub(crate) fn make_config_dir(config_dir: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(config_dir)
+pub(crate) fn make_config_dir(config_dir: &Path) -> Result<()> {
+    make_config_dir_synced(config_dir, open_config_parent, flush_config_parent)
+}
+
+fn make_config_dir_synced(
+    config_dir: &Path,
+    mut open_parent: impl FnMut(&Path) -> Result<Option<OwnedFd>>,
+    mut sync: impl FnMut(&Path, &OwnedFd) -> Result<()>,
+) -> Result<()> {
+    let absolute = std::path::absolute(config_dir)?;
+    let mut missing = Vec::new();
+    let mut ancestor = absolute.as_path();
+    while !ancestor.try_exists()? {
+        missing.push(ancestor);
+        ancestor = ancestor
+            .parent()
+            .context("Configuration path has no existing parent")?;
+    }
+    if missing.is_empty() {
+        anyhow::ensure!(
+            ancestor.is_dir(),
+            "{} is not a directory",
+            escaped_path(ancestor)
+        );
+        return Ok(());
+    }
+
+    // Open the existing parent before making anything. Each new parent can
+    // then be opened as soon as it is made, before anything is made in it.
+    let mut parents = vec![(ancestor, open_parent(ancestor)?)];
+    let mut made = Vec::new();
+    let result = (|| -> Result<()> {
+        for path in missing.iter().rev().copied() {
+            match std::fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {
+                    let stat = std::fs::symlink_metadata(path)?;
+                    made.push((path, (stat.dev(), stat.ino())));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(err) => {
+                    return Err(err).with_context(|| format!("Cannot make {}", escaped_path(path)));
+                }
+            }
+            if path != absolute {
+                parents.push((path, open_parent(path)?));
+            }
+        }
+        for (path, fd) in parents.iter().rev() {
+            if let Some(fd) = fd {
+                sync(path, fd)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        for (path, identity) in made.into_iter().rev() {
+            if std::fs::symlink_metadata(path)
+                .is_ok_and(|stat| stat.is_dir() && (stat.dev(), stat.ino()) == identity)
+                && let Err(cleanup) = std::fs::remove_dir(path)
+                && cleanup.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %escaped_path(path), error = %cleanup, "cannot remove incomplete configuration directory");
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn open_config_parent(directory: &Path) -> Result<Option<OwnedFd>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    match open(directory, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::ACCESS | Errno::PERM) => Ok(None),
+        Err(err) => {
+            Err(err).with_context(|| format!("Cannot open {} to sync it", escaped_path(directory)))
+        }
+    }
+}
+
+fn flush_config_parent(directory: &Path, fd: &OwnedFd) -> Result<()> {
+    durability::sync_directory(fd)
+        .with_context(|| format!("Cannot sync {}", escaped_path(directory)))
 }
 
 /// What `new`, `run` and `recover` tell, once, when the catalog of the backup
@@ -1039,9 +1122,10 @@ fn holds_name(file: std::fs::File, name: &str) -> bool {
 
 /// Put the entries of `directory` on disk.
 fn sync_directory(directory: &Path) -> Result<()> {
-    std::fs::File::open(directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|err| anyhow!("Cannot sync {}: {err}", escaped_path(directory)))
+    if let Some(fd) = open_config_parent(directory)? {
+        flush_config_parent(directory, &fd)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1177,6 +1261,84 @@ mod tests {
             "{shown}"
         );
         assert_eq!(std::fs::read(left)?, b"leftover");
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_config_syncs_each_parent_of_a_created_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("new");
+        let config = parent.join("config");
+        let mut synced = Vec::new();
+        make_config_dir_synced(&config, open_config_parent, |path, _| {
+            assert!(config.is_dir());
+            synced.push(path.to_path_buf());
+            Ok(())
+        })?;
+        assert_eq!(synced, [parent, temp.path().to_path_buf()]);
+        make_config_dir_synced(&config, open_config_parent, |_, _| {
+            anyhow::bail!("sync unexpectedly called for an existing configuration directory")
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_creation_preflights_the_parent_and_rolls_back_on_sync_error() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("new");
+        let config = parent.join("config");
+        let refused = make_config_dir_synced(
+            &config,
+            |path| {
+                assert_eq!(path, temp.path());
+                assert!(!parent.exists());
+                anyhow::bail!("parent failed to open")
+            },
+            flush_config_parent,
+        );
+        assert!(refused.is_err());
+        assert!(!parent.exists());
+
+        let failed = make_config_dir_synced(&config, open_config_parent, |path, _| {
+            assert_eq!(path, parent);
+            assert!(config.is_dir());
+            anyhow::bail!("sync failed")
+        });
+        assert!(failed.is_err());
+        assert!(!parent.exists());
+
+        make_config_dir_synced(
+            &config,
+            |path| {
+                if path == temp.path() {
+                    Ok(None)
+                } else {
+                    open_config_parent(path)
+                }
+            },
+            |path, _| {
+                assert_eq!(path, parent);
+                Ok(())
+            },
+        )?;
+        assert!(config.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_configuration_can_be_created_below_a_parent_that_cannot_be_read() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o300))?;
+        let config = temp.path().join("new").join("config");
+        let made = make_config_dir(&config);
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
+        made?;
+        assert!(config.is_dir());
         Ok(())
     }
 

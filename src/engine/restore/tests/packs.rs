@@ -1497,6 +1497,7 @@ async fn a_refused_counted_source_is_tried_once_per_pack_before_off_record_reads
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn lost_parked_seed_replay(retiring: bool, off_record: bool) -> Result<()> {
     use crate::engine::restore::{
         packs::{Event, WATCH},
@@ -1590,6 +1591,12 @@ async fn lost_parked_seed_replay(retiring: bool, off_record: bool) -> Result<()>
         return Err(anyhow!("expected one file failure: {report:?}"));
     };
     assert_eq!(failure.0, fx.src.join("a-lost/file"));
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|(path, _)| path == &fx.src.join("a-lost"))
+    );
     assert_eq!(fs::read(fx.restored(&out, "z-twin/file"))?, expected);
     assert_eq!(reads.load(Relaxed), 2);
     check_lost_seed_progress(
