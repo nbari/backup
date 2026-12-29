@@ -109,7 +109,10 @@ async fn exercise(fault: Fault, cli: Option<bool>) -> Result<()> {
         retention: Vec::new(),
     })?;
     let bytes = if matches!(fault, Fault::Dead) {
-        incompressible(b"several packs", 34 << 20)
+        // A pack closes once it is over 32 MiB and its last chunk can have up to
+        // 4 MiB. The cut points differ for each backup, so less than this can
+        // land in a single pack.
+        incompressible(b"several packs", 40 << 20)
     } else {
         b"a conditional PUT that can land even if its answer is lost".to_vec()
     };
