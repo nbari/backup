@@ -3517,12 +3517,12 @@ mod tests {
         )?;
         fs::remove_file(manifest_at(&fx, 1, 1)?)?;
         let catalogs = namespace.join("catalog-manifests");
-        if !deny_writes(&catalogs)? {
+        let Some(denied) = Denied::all(&catalogs)? else {
             return Ok(());
-        }
+        };
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
         let checked = verify(&fx.cfg, "t", None, None).await;
-        allow_writes(&catalogs)?;
+        drop(denied);
         let repaired = repaired?;
         assert_eq!(repaired.republished, Vec::<String>::new());
         assert_eq!(repaired.lost_catalogs.len(), 1);
@@ -3887,6 +3887,38 @@ mod tests {
         );
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         Ok(())
+    }
+
+    /// A directory of objects that refuses new ones, until this is dropped. Its
+    /// shards refuse too: the name of a new object can fall in one of them.
+    struct Denied(Vec<PathBuf>);
+
+    impl Denied {
+        /// `None` when a privileged user can write there all the same.
+        fn all(dir: &Path) -> Result<Option<Self>> {
+            let mut directories = vec![dir.to_path_buf()];
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    directories.push(entry.path());
+                }
+            }
+            let denied = Self(directories);
+            for directory in &denied.0 {
+                if !deny_writes(directory)? {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(denied))
+        }
+    }
+
+    impl Drop for Denied {
+        fn drop(&mut self) {
+            for directory in &self.0 {
+                let _ = allow_writes(directory);
+            }
+        }
     }
 
     /// Makes a directory read-only. `false` means that it can be written to all
@@ -4362,27 +4394,12 @@ mod tests {
             .context("no pack shard")?
             .parent()
             .context("no pack directory")?;
-        // The shards that are there refuse too: the pack that would replace
-        // the blob has a name of its own, which can fall in one of them.
-        let mut shards = Vec::new();
-        for entry in fs::read_dir(pack_dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                shards.push(entry.path());
-            }
-        }
-        if !deny_writes(pack_dir)? {
+        let Some(denied) = Denied::all(pack_dir)? else {
             return Ok(());
-        }
-        for shard in &shards {
-            deny_writes(shard)?;
-        }
+        };
 
         let repaired = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await;
-        allow_writes(pack_dir)?;
-        for shard in &shards {
-            allow_writes(shard)?;
-        }
+        drop(denied);
         assert_eq!(repaired?.troubles.len(), 1);
         assert_eq!(fx.copies(&id)?, vec![true, false, false]);
         assert_eq!(fx.held()?, vec![true, true, false]);

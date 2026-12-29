@@ -698,13 +698,13 @@ pub struct SqliteCatalog {
     db_path: PathBuf,
     pool: Arc<Pool<CatalogManager>>,
     reading: Reading,
-    reader: Option<Arc<std::fs::File>>,
+    reader: Option<Arc<crate::engine::lock::ReaderLock>>,
 }
 
 /// Closes the attachment before releasing its share of the reader lock.
 pub(crate) struct CatalogConnection {
     conn: Connection,
-    reader: Option<Arc<std::fs::File>>,
+    reader: Option<Arc<crate::engine::lock::ReaderLock>>,
 }
 
 impl CatalogConnection {
@@ -800,7 +800,10 @@ impl SqliteCatalog {
         Self::read_with_gate(db_path, None)
     }
 
-    pub(crate) fn read_with_gate(db_path: &Path, gate: Option<Arc<std::fs::File>>) -> Result<Self> {
+    pub(crate) fn read_with_gate(
+        db_path: &Path,
+        gate: Option<Arc<crate::engine::lock::ReaderLock>>,
+    ) -> Result<Self> {
         use crate::engine::lock::{reader_lock, unchanging_reader_lock};
 
         let path = catalog_file(db_path)?;
@@ -839,7 +842,7 @@ impl SqliteCatalog {
     fn reading_pool(
         path: PathBuf,
         reading: Reading,
-        reader: Option<Arc<std::fs::File>>,
+        reader: Option<Arc<crate::engine::lock::ReaderLock>>,
     ) -> Result<Self> {
         let pool = create_reading_pool(&path, reading, reader.clone())?;
         Ok(Self {
@@ -3358,7 +3361,7 @@ fn catalog_cache(conn: &Connection) -> rusqlite::Result<()> {
 
 struct CatalogManager {
     sqlite: SqliteConnectionManager,
-    reader: Option<Arc<std::fs::File>>,
+    reader: Option<Arc<crate::engine::lock::ReaderLock>>,
 }
 
 impl ManageConnection for CatalogManager {
@@ -3634,7 +3637,7 @@ fn catalog_uri(db_path: &Path, options: &str) -> String {
 fn create_reading_pool(
     db_file: &Path,
     reading: Reading,
-    reader: Option<Arc<std::fs::File>>,
+    reader: Option<Arc<crate::engine::lock::ReaderLock>>,
 ) -> Result<Arc<Pool<CatalogManager>>> {
     let manager = match reading {
         Reading::Shared => SqliteConnectionManager::file(db_file).with_flags(READ_ONLY),

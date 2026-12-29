@@ -89,7 +89,7 @@ pub struct CatalogLock {
     path: PathBuf,
     file: File,
     /// Only the exceptional rollback path keeps the reader gate for the command.
-    pub(crate) rollback_gate: std::sync::OnceLock<std::sync::Arc<File>>,
+    pub(crate) rollback_gate: std::sync::OnceLock<std::sync::Arc<ReaderLock>>,
     /// The process that took the lock.
     owner: u32,
 }
@@ -296,8 +296,32 @@ fn check_lock_identity(directory: &OwnedFd, lock: &Path, catalog: &Path) -> std:
     Ok(())
 }
 
-/// The independent lock held by readers, and exclusively by a migration.
-pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<File> {
+/// The independent lock held by readers, and exclusively by a migration, until
+/// it is dropped. It is unlocked then, not only closed, and by the process that
+/// took it alone, as a [`CatalogLock`] is and for the same reasons.
+#[derive(Debug)]
+pub(crate) struct ReaderLock {
+    file: File,
+    /// The process that took the lock.
+    owner: u32,
+}
+
+#[cfg(test)]
+impl rustix::fd::AsFd for ReaderLock {
+    fn as_fd(&self) -> rustix::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+impl Drop for ReaderLock {
+    fn drop(&mut self) {
+        if std::process::id() == self.owner {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<ReaderLock> {
     if exclusive {
         let parent = db
             .parent()
@@ -312,7 +336,7 @@ pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<File> {
     lock_reader_file(db, &path, file, false)
 }
 
-pub(crate) fn exclusive_reader_lock(directory: &OwnedFd, db: &Path) -> Result<File> {
+pub(crate) fn exclusive_reader_lock(directory: &OwnedFd, db: &Path) -> Result<ReaderLock> {
     let path = db.with_extension("read");
     let file = open_reader_lock(db, &path, Some(directory))?;
     lock_reader_file(db, &path, file, true)
@@ -320,7 +344,7 @@ pub(crate) fn exclusive_reader_lock(directory: &OwnedFd, db: &Path) -> Result<Fi
 
 /// When a catalog is already being read as immutable, its directory may
 /// prevent opening the lock file. An opened file must still be locked.
-pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<File>> {
+pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<ReaderLock>> {
     let path = db.with_extension("read");
     let Ok(file) = open_reader_lock(db, &path, None) else {
         return Ok(None);
@@ -328,7 +352,7 @@ pub(crate) fn unchanging_reader_lock(db: &Path) -> Result<Option<File>> {
     lock_reader_file(db, &path, file, false).map(Some)
 }
 
-fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Result<File> {
+fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Result<ReaderLock> {
     use rustix::fs::{FlockOperation, flock};
     let operation = if exclusive {
         FlockOperation::NonBlockingLockExclusive
@@ -336,7 +360,10 @@ fn lock_reader_file(db: &Path, path: &Path, file: File, exclusive: bool) -> Resu
         FlockOperation::NonBlockingLockShared
     };
     match flock(&file, operation) {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(ReaderLock {
+            file,
+            owner: std::process::id(),
+        }),
         Err(rustix::io::Errno::WOULDBLOCK) => Err(CatalogBusy {
             name: db
                 .file_stem()
@@ -467,6 +494,25 @@ mod tests {
     /// Set for the child process that [`holder_process`] turns into a lock holder.
     const HOLDER_ENV: &str = "BACKUP_TEST_LOCK_DIR";
 
+    /// A process that is being started holds a copy of every descriptor until
+    /// it runs its program. A reader lock that is given up is free all the
+    /// same: another copy of its descriptor does not keep it.
+    #[test]
+    fn a_reader_lock_given_up_is_free_while_a_copy_of_its_descriptor_is_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = std::fs::canonicalize(dir.path())?.join("t.db");
+        crate::db::sqlite::create_metadata_schema(&db)?;
+        for exclusive in [true, false] {
+            let lock = reader_lock(&db, exclusive)?;
+            let copy = lock.file.try_clone()?;
+            assert!(reader_lock(&db, true).is_err(), "held");
+            drop(lock);
+            drop(reader_lock(&db, true)?);
+            drop(copy);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_reader_publishes_only_a_prepared_lock_and_never_replaces_a_winner() -> Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -492,8 +538,8 @@ mod tests {
             Some(std::io::ErrorKind::AlreadyExists)
         );
         assert_eq!(
-            reader_lock(&db, false)?.metadata()?.ino(),
-            winner.metadata()?.ino()
+            reader_lock(&db, false)?.file.metadata()?.ino(),
+            winner.file.metadata()?.ino()
         );
         Ok(())
     }
