@@ -144,6 +144,14 @@ if its head is gone. A read error is reported as an unconfirmed head. It allows
 at most three advances. A staging guard removes the catalog when recovery is
 cancelled; ordinary failed attempts report removal errors.
 
+`view --from` and `restore --from` share publication selection, phrase and
+recipient validation, catalog assembly and migration, and the witness and
+binding checks around confirmation with `recover`. They adopt the image only
+inside scratch, then open it as an immutable private catalog. They never
+enter recovery's configuration locks, installation, or key-cache path. A
+restore keeps the store from the final binding check as its single pack
+source and uses the confirmed catalog for the whole command.
+
 ## Keys and Recipients
 
 The backup's X25519 keypair, naming key and catalog key are derived from its

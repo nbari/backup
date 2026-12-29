@@ -6,9 +6,20 @@ use tracing_subscriber::{EnvFilter, Registry, fmt, layer::SubscriberExt};
 /// # Errors
 /// Will return an error if the telemetry layer fails to start
 pub fn init() -> Result<()> {
+    init_for_output(false)
+}
+
+pub(crate) fn init_for_output(binary_stdout: bool) -> Result<()> {
     let terminal = io::stdout().is_terminal();
     let fmt_layer = fmt::layer()
-        .with_writer(move || super::actions::progress::TraceWriter(terminal))
+        .with_writer(move || {
+            let writer: Box<dyn io::Write> = if binary_stdout {
+                Box::new(io::stderr())
+            } else {
+                Box::new(super::actions::progress::TraceWriter(terminal))
+            };
+            writer
+        })
         .without_time()
         .with_level(false)
         .with_file(false)

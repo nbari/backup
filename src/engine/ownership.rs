@@ -36,18 +36,28 @@ pub(super) use crate::utils::stat::check_owner;
 pub(super) fn outside_config(config: &Path, directory: &Path, base: &OwnedFd) -> Result<()> {
     use super::walk::directory_identity;
     let forbidden = directory_identity(&rustix::fs::stat(config)?);
+    outside_directory(base, forbidden).and_then(|outside| {
+        anyhow::ensure!(
+            outside,
+            "Choose a directory outside the backup owner's configuration directory: {}",
+            escaped_path(directory)
+        );
+        Ok(())
+    })
+}
+
+pub(super) fn outside_directory(base: &OwnedFd, forbidden: (u64, u64)) -> Result<bool> {
+    use super::walk::directory_identity;
     let root = directory_identity(&rustix::fs::stat("/")?);
     let flags = super::walk::search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let mut here = base.try_clone()?;
     loop {
         let id = directory_identity(&fstat(&here)?);
-        anyhow::ensure!(
-            id != forbidden,
-            "Choose a directory outside the backup owner's configuration directory: {}",
-            escaped_path(directory)
-        );
+        if id == forbidden {
+            return Ok(false);
+        }
         if id == root {
-            return Ok(());
+            return Ok(true);
         }
         here = openat(&here, "..", flags, Mode::empty())?;
     }
@@ -61,10 +71,14 @@ pub(super) struct ReaderBase {
 impl ReaderBase {
     /// Hold the directory checked by `outside_config` for a relative open.
     pub(super) fn checked_directory(config: &Path, path: &Path) -> Result<OwnedFd> {
-        let flags = super::walk::search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let base = open(path, flags, Mode::empty())?;
+        let base = Self::open_directory(path)?;
         outside_config(config, path, &base)?;
         Ok(base)
+    }
+
+    pub(super) fn open_directory(path: &Path) -> Result<OwnedFd> {
+        let flags = super::walk::search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        Ok(open(path, flags, Mode::empty())?)
     }
 
     pub(super) fn external(config: &Path, path: PathBuf) -> Result<Self> {

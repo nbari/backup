@@ -168,6 +168,14 @@ pub fn load_snapshot(
         return Ok(None);
     };
 
+    Ok(Some(snapshot_in(&catalog, version, root)?))
+}
+
+pub(crate) fn snapshot_in(
+    catalog: &SqliteCatalog,
+    version: i64,
+    root: Option<(&Path, Reading)>,
+) -> Result<Snapshot> {
     let root = root
         .map(|(typed, reading)| {
             path_named(typed, reading, |path| {
@@ -179,13 +187,13 @@ pub fn load_snapshot(
     let timestamp = catalog.version_timestamp(version)?;
     let seals = catalog.version_seals(version)?;
 
-    Ok(Some(Snapshot {
+    Ok(Snapshot {
         version,
         timestamp,
         entries,
         seals,
         root,
-    }))
+    })
 }
 
 /// Whether each configured destination holds all the data of a version and
@@ -304,17 +312,19 @@ pub(crate) fn open_at_version(
     // Looking at a version changes nothing.
     let catalog = SqliteCatalog::open_to_read(&db_file)?;
 
-    let version = match version {
-        // A version that a run started and did not complete has no files of its
-        // own: what would show under its number is the version before it.
-        Some(version) => catalog.completed_version(name, version)?,
-        None => match catalog.latest_version()? {
-            Some(version) => version,
-            None => return Ok(None),
-        },
-    };
+    Ok(version_in(&catalog, name, version)?.map(|version| (catalog, version)))
+}
 
-    Ok(Some((catalog, version)))
+pub(crate) fn version_in(
+    catalog: &SqliteCatalog,
+    name: &str,
+    version: Option<i64>,
+) -> Result<Option<i64>> {
+    // An unfinished version has no files of its own.
+    match version {
+        Some(version) => Ok(Some(catalog.completed_version(name, version)?)),
+        None => catalog.latest_version(),
+    }
 }
 
 impl TreeNode {

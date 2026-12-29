@@ -17,3 +17,14 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         reference: matches.get_one("reference").cloned(),
     })
 }
+
+pub(super) fn read_from(matches: &ArgMatches) -> Option<crate::engine::recover::ReadFrom> {
+    Some(crate::engine::recover::ReadFrom {
+        destination: matches.get_one::<String>("from")?.clone(),
+        reference: matches.get_one("reference").cloned(),
+        selection: crate::engine::recover::Selection {
+            generation: matches.get_one("generation").copied(),
+            at_least: matches.get_one("at-least").copied(),
+        },
+    })
+}

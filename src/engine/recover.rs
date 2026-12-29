@@ -59,6 +59,7 @@ use crate::{
 use anyhow::{Context as _, Result, anyhow};
 use bip39::Mnemonic;
 use std::{
+    fs::File,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -289,32 +290,11 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
-        let selection = selection.into();
-        selection.asked_within()?;
-        let (kind, from) = place_of(from)?;
-        let from = from.as_str();
-        let reference = reference.map(Reference::parse).transpose()?;
-        let phrase = phrase()?;
-        let mnemonic = parse_phrase(&phrase).map_err(|err| {
-            if reference.is_none() {
-                anyhow!("{err} {ADDED_RECIPIENT_REFERENCE}")
-            } else {
-                err
-            }
-        })?;
-        drop(phrase);
-        let (keys, expect) = keys_for(
-            kind,
-            from,
-            selection.generation,
-            &mnemonic,
-            reference.as_ref(),
-        )
-        .await?;
+        let read = PublicationRead::begin(from, reference, selection.into(), phrase).await?;
         // Held until the catalog is in place: no other recovery here looks
         // for the catalogs of the backup, under any name, meanwhile.
         let _recovering = lock_directory(&self.config_dir)?;
-        if let Some(other) = catalog_of(&self.config_dir, &keys)? {
+        if let Some(other) = catalog_of(&self.config_dir, &read.keys)? {
             return Err(anyhow!(
                 "The backup \"{other}\" in {} is this backup. Rerun `recover` with `--config` \
                  pointing to a new, empty directory. Do not use both catalogs to write to \
@@ -323,58 +303,28 @@ impl Recovery {
             ));
         }
 
-        let mut found = Found::at(kind, from, selection.generation, &keys, expect).await?;
-        // Before anything is staged: a catalog below what the operator knows
-        // was published is not one to look at further.
-        selection.reached(from, found.head.generation.get())?;
-        let (staging, staged) = self
-            .stage(&mut found, from, selection.generation, &keys)
+        let (found, staging, staged, damaged) = read
+            .confirmed(
+                read.find().await?,
+                StageAt::Install {
+                    config: &self.config_dir,
+                    name: &self.name,
+                },
+                self.progress.as_deref(),
+                async |trusted| confirm(trusted),
+            )
             .await?;
-        let trusted = Trusted {
-            at: staged.shown.clone(),
-            generation: found.head.generation.get(),
-            version: found.head.version,
-            completed_at: staged.completed_at,
-            completed_versions: staged.completed_versions,
-            witnesses: self
-                .checking_witnesses(found.witnesses(&staged.destinations, &keys))
-                .await,
-            ask: selection.at_least.is_none(),
+        let CatalogStage::Install(staging, _) = staging else {
+            return Err(anyhow!("recovery staging has no installation catalog"));
         };
-        if let Err(err) = accepted(&trusted, selection, confirm) {
-            return Err(given_up(&staging, err));
-        }
-        // The answer may have taken any time: what was confirmed is looked
-        // at again before it is installed.
-        let (damaged, checked) = self
-            .checking_witnesses(found.still_as_staged(
-                &staged,
-                &keys,
-                selection.generation.is_some(),
-                &trusted.witnesses,
-            ))
-            .await;
-        if let Err(err) = checked {
-            // An unconfirmed source says what to do itself, and is looked
-            // at before any witness: nothing is damaged to carry.
-            let err = if err.is::<Unconfirmed>() {
-                err
-            } else {
-                err.context(AfterAnswer {
-                    damaged,
-                    generation: trusted.generation,
-                })
-            };
-            return Err(given_up(&staging, err));
-        }
         let db_path = self.config_dir.join(format!("{}.db", self.name));
-        if let Err(error) = put_in_place(&staging, &db_path, &keys, PlaceFor::Recover) {
+        if let Err(error) = put_in_place(&staging, &db_path, &read.keys, PlaceFor::Recover) {
             return Err(if damaged.is_empty() {
                 error
             } else {
                 InstallFailed {
                     damaged,
-                    generation: trusted.generation,
+                    generation: found.head.generation.get(),
                     error,
                 }
                 .into()
@@ -392,18 +342,187 @@ impl Recovery {
             damaged,
         })
     }
+}
 
-    async fn checking_witnesses<T>(&self, read: impl Future<Output = T>) -> T {
-        if let Some(progress) = &self.progress {
-            progress.show(Phase::Witnesses);
-        }
-        let result = read.await;
-        if let Some(progress) = &self.progress {
-            progress.show(Phase::Idle);
-        }
-        result
+/// A publication and the proof it requires before the catalog can be used.
+struct PublicationRead {
+    place: (DestinationKind, String),
+    selection: Selection,
+    keys: BackupKeys,
+    expect: Option<PublicKey>,
+}
+
+impl PublicationRead {
+    async fn begin(
+        from: &str,
+        reference: Option<&str>,
+        selection: Selection,
+        phrase: impl FnOnce() -> Result<Zeroizing<String>>,
+    ) -> Result<Self> {
+        selection.asked_within()?;
+        let place = place_of(from)?;
+        let reference = reference.map(Reference::parse).transpose()?;
+        let phrase = phrase()?;
+        let mnemonic = parse_phrase(&phrase).map_err(|err| {
+            if reference.is_none() {
+                anyhow!("{err} {ADDED_RECIPIENT_REFERENCE}")
+            } else {
+                err
+            }
+        })?;
+        drop(phrase);
+        let (keys, expect) = keys_for(
+            place.0,
+            &place.1,
+            selection.generation,
+            &mnemonic,
+            reference.as_ref(),
+        )
+        .await?;
+        Ok(Self {
+            place,
+            selection,
+            keys,
+            expect,
+        })
     }
 
+    async fn confirmed(
+        &self,
+        mut found: Found,
+        stage_at: StageAt<'_>,
+        progress: Option<&Progress>,
+        confirm: impl AsyncFnOnce(&Trusted) -> Result<bool>,
+    ) -> Result<(Found, CatalogStage, Staged, Vec<Witness>)> {
+        let from = &self.place.1;
+        let keys = &self.keys;
+        let selection = self.selection;
+        let (staging, staged) = stage_at
+            .stage(&mut found, from, selection.generation, keys, progress)
+            .await?;
+        let trusted = Trusted {
+            at: staged.shown.clone(),
+            generation: found.head.generation.get(),
+            version: found.head.version,
+            completed_at: staged.completed_at,
+            completed_versions: staged.completed_versions,
+            witnesses: checking_witnesses(progress, found.witnesses(&staged.destinations, keys))
+                .await,
+            ask: selection.at_least.is_none(),
+        };
+        let install = matches!(stage_at, StageAt::Install { .. });
+        if let Err(err) = accepted(&trusted, selection, install, confirm).await {
+            return Err(given_up(staging, err));
+        }
+        // The answer may have taken any time: what was confirmed is looked
+        // at again before it is installed.
+        let (damaged, checked) = checking_witnesses(
+            progress,
+            found.still_as_staged(
+                &staged,
+                keys,
+                selection.generation.is_some(),
+                &trusted.witnesses,
+            ),
+        )
+        .await;
+        if let Err(err) = checked {
+            // An unconfirmed source says what to do itself, and is looked
+            // at before any witness: nothing is damaged to carry.
+            let err = if err.is::<Unconfirmed>() {
+                err
+            } else {
+                err.context(AfterAnswer {
+                    damaged,
+                    generation: trusted.generation,
+                })
+            };
+            return Err(given_up(staging, err));
+        }
+        Ok((found, staging, staged, damaged))
+    }
+
+    async fn find(&self) -> Result<Found> {
+        let found = Found::at(
+            self.place.0,
+            &self.place.1,
+            self.selection.generation,
+            &self.keys,
+            self.expect,
+        )
+        .await?;
+        // Refuse a catalog below the known floor before staging anything.
+        self.selection
+            .reached(&self.place.1, found.head.generation.get())?;
+        Ok(found)
+    }
+}
+
+async fn checking_witnesses<T>(progress: Option<&Progress>, read: impl Future<Output = T>) -> T {
+    if let Some(progress) = progress {
+        progress.show(Phase::Witnesses);
+    }
+    let result = read.await;
+    if let Some(progress) = progress {
+        progress.show(Phase::Idle);
+    }
+    result
+}
+
+enum StageAt<'a> {
+    Install { config: &'a Path, name: &'a str },
+    Read(&'a super::ownership::ReaderBase),
+}
+
+enum CatalogStage {
+    Install(RecoveryStaging, PathBuf),
+    Read(ReaderStaging, Scratch),
+}
+
+impl CatalogStage {
+    fn start(at: &StageAt<'_>) -> Result<(Self, PathBuf)> {
+        match at {
+            StageAt::Install { config, name } => {
+                let staging = RecoveryStaging(Staging::make(config, name)?);
+                let path = staging.catalog();
+                Ok((Self::Install(staging, config.to_path_buf()), path))
+            }
+            StageAt::Read(base) => {
+                let (directory, scratch) = base.scratch()?;
+                let path = directory.path().join(READER_IMAGE_FILE);
+                Ok((Self::Read(ReaderStaging(Some(directory)), scratch), path))
+            }
+        }
+    }
+
+    fn open_files(&mut self, path: &Path) -> Result<(File, Scratch)> {
+        match self {
+            Self::Install(_, config) => {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)?;
+                Ok((file, Scratch::ready(config.clone())?))
+            }
+            Self::Read(staging, scratch) => {
+                let directory = staging.directory()?;
+                directory.create_database_file(READER_IMAGE_FILE)?;
+                Ok((directory.database_file()?, scratch.clone()))
+            }
+        }
+    }
+
+    fn remove(self) -> Result<()> {
+        match self {
+            Self::Install(staging, _) => staging.remove(),
+            Self::Read(staging, _) => staging.remove(),
+        }
+    }
+}
+
+impl StageAt<'_> {
     /// Stage the catalog `found` at `from` names, adopted, and check the head
     /// at the destination once more once it is staged. Without
     /// an `explicit` generation, a newer head found there meanwhile is taken
@@ -414,36 +533,43 @@ impl Recovery {
         from: &str,
         explicit: Option<u64>,
         keys: &BackupKeys,
-    ) -> Result<(RecoveryStaging, Staged)> {
+        progress: Option<&Progress>,
+    ) -> Result<(CatalogStage, Staged)> {
         loop {
-            if let Some(progress) = &self.progress {
+            if let Some(progress) = progress {
                 progress.show(Phase::Idle);
             }
-            let staging = RecoveryStaging(Staging::make(&self.config_dir, &self.name)?);
+            let (mut staging, path) = CatalogStage::start(self)?;
+            let install = matches!(self, Self::Install { .. });
             let staged = async {
-                let on_record = found
-                    .open_into(&staging, keys, &self.config_dir, self.progress.as_deref())
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "cannot recover the catalog at {}",
-                            escaped_path(Path::new(from))
-                        )
-                    })?;
+                let on_record = async {
+                    let (file, scratch) = staging.open_files(&path)?;
+                    found
+                        .open_into((&path, file), keys, &scratch, progress, install)
+                        .await
+                }
+                .await
+                .with_context(|| {
+                    format!(
+                        "cannot recover the catalog at {}",
+                        escaped_path(Path::new(from))
+                    )
+                })?;
+
                 let probed = found.probe(&on_record, keys).await;
-                let staged = found.adopt(&staging, from, &on_record, &probed)?;
+                let staged = found.adopt(&path, from, &on_record, &probed, install)?;
                 found.reopen(&staged, keys, &on_record, &probed).await?;
                 Ok::<_, anyhow::Error>(staged)
             }
             .await;
-            if let Some(progress) = &self.progress {
+            if let Some(progress) = progress {
                 progress.show(Phase::Idle);
             }
             match staged {
                 Ok(staged) => match found.final_check(keys, explicit.is_some()).await {
                     Ok(true) => staging.remove()?,
                     Ok(false) => return Ok((staging, staged)),
-                    Err(err) => return Err(given_up(&staging, err)),
+                    Err(err) => return Err(given_up(staging, err)),
                 },
                 Err(err) => {
                     if let Err(left) = staging.remove() {
@@ -461,6 +587,139 @@ impl Recovery {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The arguments shared by commands that read a catalog at a destination.
+#[derive(Debug)]
+pub struct ReadFrom {
+    pub destination: String,
+    pub selection: Selection,
+    pub reference: Option<String>,
+}
+
+/// A checked publication and the single store it may read file content from.
+pub(crate) struct ReadBackup {
+    pub catalog: SqliteCatalog,
+    scratch: ReaderStaging,
+    pub identity: std::sync::Arc<Identity>,
+    pub private_key: StaticSecret,
+    pub store: Store,
+    pub dest_id: i64,
+    pub at: String,
+    pub from: PathBuf,
+    pub on_record: Vec<Destination>,
+    pub generation: u64,
+    pub damaged: Vec<Witness>,
+    pub newer: Option<u64>,
+    held: Option<u64>,
+}
+
+impl ReadFrom {
+    pub(crate) async fn read(
+        &self,
+        config: &Path,
+        temp_dir: Option<&Path>,
+        progress: Option<&Progress>,
+        phrase: impl FnOnce() -> Result<Zeroizing<String>>,
+        confirm: impl AsyncFnOnce(&Trusted) -> Result<bool>,
+        mut warn: impl FnMut(String),
+    ) -> Result<ReadBackup> {
+        let read = PublicationRead::begin(
+            &self.destination,
+            self.reference.as_deref(),
+            self.selection,
+            phrase,
+        )
+        .await?;
+        let found = read.find().await?;
+        let path = temp_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let directory = super::ownership::ReaderBase::open_directory(&path)
+            .with_context(|| format!("cannot open scratch base {}", escaped_path(&path)))?;
+        if let Binding::Local {
+            directory: destination,
+            namespace,
+        } = found.binding
+        {
+            anyhow::ensure!(
+                super::ownership::outside_directory(&directory, destination)?
+                    && super::ownership::outside_directory(&directory, namespace)?,
+                "Choose a scratch directory outside the selected destination: {}",
+                escaped_path(&path)
+            );
+        }
+        if config.is_dir() {
+            super::ownership::outside_config(config, &path, &directory)?;
+        }
+        let base = super::ownership::ReaderBase {
+            path,
+            external: Some(directory),
+        };
+        for warning in super::scratch::existing_warnings(config, &base.path) {
+            warn(warning);
+        }
+        let (found, stage, staged, damaged) = read
+            .confirmed(found, StageAt::Read(&base), progress, confirm)
+            .await?;
+        let CatalogStage::Read(mut scratch, _) = stage else {
+            return Err(anyhow!("the catalog was not staged for reading"));
+        };
+        let catalog = SqliteCatalog::open_private_image(
+            &scratch.directory()?.path().join(READER_IMAGE_FILE),
+        )?;
+        let dest_id = staged
+            .destinations
+            .iter()
+            .find(|dest| dest.ident == Some(found.ident))
+            .context("the staged catalog no longer names the destination")?
+            .id;
+        Ok(ReadBackup {
+            catalog,
+            scratch,
+            identity: std::sync::Arc::new(read.keys.identity),
+            private_key: read.keys.private_key,
+            store: found.store,
+            dest_id,
+            at: staged.shown,
+            from: PathBuf::from(read.place.1),
+            on_record: staged.on_record,
+            generation: found.head.generation.get(),
+            damaged,
+            newer: found.newer,
+            held: staged.rebound.held,
+        })
+    }
+}
+
+impl ReadBackup {
+    pub(crate) fn version_notice(&self, version: i64) -> Result<Option<String>> {
+        let whole = self
+            .catalog
+            .version_seals(version)?
+            .iter()
+            .any(|seal| seal.dest_id == self.dest_id && seal.held_at.is_some());
+        if whole {
+            return Ok(None);
+        }
+        let at = escaped_path(Path::new(&self.at));
+        Ok(Some(match self.held {
+            Some(held) => format!(
+                "{at} holds all chunks of version {held}, the newest version it holds whole. It lacks chunks of version {version}."
+            ),
+            None => format!("{at} holds no version whole. It lacks chunks of version {version}."),
+        }))
+    }
+
+    /// Close SQLite before unlinking the private image, reporting cleanup errors.
+    pub(crate) fn finish<T>(self, result: Result<T>) -> Result<T> {
+        drop(self.catalog);
+        match (result, self.scratch.remove()) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(err)) => Err(err),
+            (Err(err), Err(cleanup)) => {
+                Err(err.context(format!("and staging was not removed: {cleanup:#}")))
             }
         }
     }
@@ -577,10 +836,11 @@ pub enum Witnessed {
 /// Whether what a recovery is about to trust may be put in place: no other
 /// destination contradicts it, unless a generation was asked for, and
 /// `confirm` says so.
-fn accepted(
+async fn accepted(
     trusted: &Trusted,
     selection: Selection,
-    confirm: impl FnOnce(&Trusted) -> Result<bool>,
+    install: bool,
+    confirm: impl AsyncFnOnce(&Trusted) -> Result<bool>,
 ) -> Result<()> {
     if selection.generation.is_none()
         && let Err(mut refused) =
@@ -589,11 +849,15 @@ fn accepted(
         refused.why.push_str(". Nothing was installed");
         return Err(refused.into());
     }
-    if confirm(trusted)? {
+    if confirm(trusted).await? {
         Ok(())
-    } else {
+    } else if install {
         Err(anyhow!(
             "Nothing was installed: the catalog was not confirmed (type yes to install it)"
+        ))
+    } else {
+        Err(anyhow!(
+            "The catalog was not confirmed (type yes to use it)"
         ))
     }
 }
@@ -680,7 +944,7 @@ pub(crate) fn uncontradicted(
 }
 
 /// `err`, once `staging` is removed, or with why it could not be.
-fn given_up(staging: &RecoveryStaging, err: anyhow::Error) -> anyhow::Error {
+fn given_up(staging: CatalogStage, err: anyhow::Error) -> anyhow::Error {
     match staging.remove() {
         Ok(()) => err,
         Err(left) => err.context(format!("and staging was not removed: {left:#}")),
@@ -1242,12 +1506,28 @@ impl ReaderStaging {
     }
 }
 
+impl ReaderStaging {
+    fn remove(mut self) -> Result<()> {
+        let directory = self.take()?;
+        directory.close().with_context(|| {
+            format!(
+                "cannot remove catalog scratch {}",
+                escaped_path(directory.path())
+            )
+        })
+    }
+}
+
 impl Drop for ReaderStaging {
     fn drop(&mut self) {
         if let Some(directory) = &self.0
             && let Err(err) = directory.close()
         {
-            tracing::warn!(error = %err, "cannot remove reader catalog scratch");
+            tracing::warn!(
+                path = %escaped_path(directory.path()),
+                error = %err,
+                "cannot remove reader catalog scratch"
+            );
         }
     }
 }
@@ -1521,25 +1801,18 @@ impl Found {
     /// Reconstruct the image in staging before opening it as a catalog.
     async fn open_into(
         &self,
-        staging: &Staging,
+        (path, file): (&Path, File),
         keys: &BackupKeys,
-        config_dir: &Path,
+        scratch: &Scratch,
         progress: Option<&Progress>,
+        install: bool,
     ) -> Result<Vec<Destination>> {
-        let path = staging.catalog();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        let scratch = Scratch::ready(config_dir.to_path_buf())?;
         let file = assemble_reporting(
             &self.store,
             self.head,
             &keys.identity,
             &keys.private_key,
-            &scratch,
+            scratch,
             file,
             progress,
         )
@@ -1547,8 +1820,12 @@ impl Found {
         file.sync_all()?;
         drop(file);
 
-        migrate::bring_forward_private(&path)?;
-        let catalog = SqliteCatalog::open(&path)?;
+        migrate::bring_forward_private(path)?;
+        let catalog = if install {
+            SqliteCatalog::open(path)?
+        } else {
+            SqliteCatalog::open_private_image(path)?
+        };
         // The bytes are compared: a key is wrapped to the bytes on record.
         if catalog.public_key()?.as_bytes() != keys.public_key.as_bytes() {
             return Err(anyhow!(
@@ -1693,13 +1970,17 @@ impl Found {
     /// read before.
     fn adopt(
         &self,
-        staging: &Staging,
+        path: &Path,
         from: &str,
         on_record: &[Destination],
         probed: &[(i64, Probed)],
+        install: bool,
     ) -> Result<Staged> {
-        let path = staging.catalog();
-        let catalog = SqliteCatalog::open(&path)?;
+        let catalog = if install {
+            SqliteCatalog::open(path)?
+        } else {
+            SqliteCatalog::open_private_writable(path)?
+        };
         let (at, others, aliases, unread) = match self.binding {
             Binding::Local { directory, .. } => {
                 let (at, others, aliases) = self.local_place(from, on_record, directory)?;
@@ -1724,7 +2005,9 @@ impl Found {
         let (completed_at, completed_versions) =
             catalog.completion(i64::try_from(self.head.version)?)?;
         drop(catalog);
-        SqliteCatalog::finish_install(&path)?;
+        if install {
+            SqliteCatalog::finish_install(path)?;
+        }
         // By its label: the path on record that leads to it may be one an
         // earlier release took, which may name S3.
         let shown = destinations
@@ -1943,6 +2226,7 @@ impl Found {
 #[cfg(test)]
 mod tests {
     mod paged;
+    mod read;
     mod trust;
     use super::*;
     use crate::engine::{

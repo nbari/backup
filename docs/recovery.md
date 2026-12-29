@@ -3,6 +3,12 @@
 How to get a backup back when its catalog or its machine is lost.
 See the [overview](../README.md) and the [command reference](commands.md).
 
+To look up or retrieve a few files, use
+[`view --from` or `restore --from`](restoring.md#reading-from-one-destination).
+They make the same publication checks and use the catalog in private scratch.
+Use `recover` into a separate configuration directory for longer work so you
+can reuse the installed catalog.
+
 When the catalog is lost with the host or the configuration directory, one
 destination and the founding recovery phrase are enough to get the backup
 back. An [added recipient](recipients.md#recovering-as-a-recipient) also needs the

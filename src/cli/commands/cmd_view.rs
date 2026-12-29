@@ -1,11 +1,18 @@
 use super::validators;
 use clap::{Arg, ArgAction, Command, value_parser};
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 pub fn command() -> Command {
-    Command::new("view")
+    super::cmd_recover::read_from(Command::new("view")
         .visible_alias("browse")
         .about("Browse the backed-up file tree of a snapshot")
+        .long_about(
+            "Browse the backed-up file tree of a snapshot. With --from, enter the founding \
+             recovery phrase, or your own recipient phrase with --reference. The catalog is \
+             fetched into private scratch and checked like `recover`. For longer work, use \
+             `recover` into a separate configuration directory to avoid fetching the catalog \
+             again for each command.",
+        )
         .arg(
             Arg::new("name")
                 .help("Name of the backup. Use \"show\" to see current configurations")
@@ -41,6 +48,10 @@ pub fn command() -> Command {
                 .help("Snapshot version to view (defaults to the latest)")
                 .value_parser(value_parser!(i64)),
         )
+        .arg(Arg::new("temp-dir").long("temp-dir").value_name("DIR")
+            .help("Where the fetched catalog is staged. Defaults to system temp. Choose a directory outside the configuration directory and selected disk destination")
+            .value_parser(value_parser!(PathBuf)).requires("from"))
+    )
 }
 
 #[cfg(test)]
@@ -79,6 +90,19 @@ mod tests {
                 .get_one::<OsString>("target")
                 .map(OsString::as_os_str),
             Some(target)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn view_publication_options_require_a_destination() -> Result<()> {
+        for flag in ["--generation", "--at-least", "--reference", "--temp-dir"] {
+            assert!(matches_for(&["view", "t", flag, "1"]).is_err(), "{flag}");
+        }
+        let matches = matches_for(&["view", "t", "--from", "/disk", "--temp-dir", "/scratch"])?;
+        assert_eq!(
+            matches.get_one::<PathBuf>("temp-dir"),
+            Some(&PathBuf::from("/scratch"))
         );
         Ok(())
     }

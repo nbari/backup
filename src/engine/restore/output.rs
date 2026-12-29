@@ -208,6 +208,7 @@ pub(super) struct OutputOptions {
     /// of the backup, and the links that lead to them. Each path is the entry
     /// it names; a link is not followed.
     pub(super) kept_out: Vec<PathBuf>,
+    pub(super) held: Vec<Inode>,
     /// Names that are kept free in the directory they are in, whether or not
     /// something has them now, under any spelling that differs only in case:
     /// what SQLite makes next to the catalog when it needs it. A volume that
@@ -499,24 +500,29 @@ impl Output {
             overwrite,
             wider_modes,
             kept_out,
+            held,
             kept_free,
         } = options;
-        let kept_free = kept_free
-            .iter()
-            .map(|path| {
-                let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
-                    return Err(anyhow!("{} names no file", escaped_path(path)));
-                };
-                let held = rustix::fs::stat(directory).map_err(|err| {
-                    anyhow!(
+        let mut names = Vec::new();
+        for path in kept_free {
+            let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(anyhow!("{} names no file", escaped_path(&path)));
+            };
+            match rustix::fs::stat(directory) {
+                Ok(held) => names.push((inode_of(&held), name.to_os_string())),
+                // A published restore may have no local catalog directory.
+                // The caller still protects these paths by name.
+                Err(Errno::NOENT | Errno::NOTDIR) => {}
+                Err(err) => {
+                    return Err(anyhow!(
                         "Cannot tell what {} is, which belongs to the backup: {err}",
                         escaped_path(directory)
-                    )
-                })?;
-                Ok((inode_of(&held), name.to_os_string()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut identities = HashSet::new();
+                    ));
+                }
+            }
+        }
+        let kept_free = names;
+        let mut identities: HashSet<_> = held.into_iter().collect();
         for path in &kept_out {
             match lstat(path) {
                 Ok(stat) => {
@@ -3445,6 +3451,7 @@ mod tests {
             root,
             OutputOptions {
                 kept_free: Vec::new(),
+                held: Vec::new(),
                 overwrite,
                 ..OutputOptions::default()
             },
@@ -4769,6 +4776,7 @@ mod tests {
         let options = |overwrite| OutputOptions {
             wider_modes: false,
             kept_free: Vec::new(),
+            held: Vec::new(),
             overwrite,
             kept_out: vec![
                 kept.clone(),
@@ -4840,6 +4848,7 @@ mod tests {
                 OutputOptions {
                     wider_modes: false,
                     kept_free: Vec::new(),
+                    held: Vec::new(),
                     overwrite,
                     kept_out: Vec::new(),
                 },
@@ -4877,6 +4886,7 @@ mod tests {
                 OutputOptions {
                     wider_modes: false,
                     kept_free: Vec::new(),
+                    held: Vec::new(),
                     overwrite,
                     kept_out: vec![link.clone(), store.clone()],
                 },
@@ -4965,6 +4975,7 @@ mod tests {
             overwrite: false,
             kept_out: Vec::new(),
             kept_free: vec![catalogs.join("t.db-journal")],
+            held: Vec::new(),
         };
         let output = Output::open(dir.path(), options())?;
         let Err(err) = output.write(&names(&["catalogs", "T.DB-Journal", "inner"]), b"a") else {
@@ -5011,6 +5022,7 @@ mod tests {
                 overwrite: true,
                 kept_out: Vec::new(),
                 kept_free: vec![dir.path().join("link").join("t.db-wal")],
+                held: Vec::new(),
             },
         )?;
         for name in ["t.db-wal", "T.DB-WAL", "t.db-Wal"] {
@@ -5043,6 +5055,7 @@ mod tests {
         let options = || OutputOptions {
             wider_modes: false,
             kept_free: Vec::new(),
+            held: Vec::new(),
             overwrite: false,
             kept_out: vec![closed.join("store")],
         };
@@ -5088,6 +5101,7 @@ mod tests {
             let options = OutputOptions {
                 wider_modes: false,
                 kept_free: Vec::new(),
+                held: Vec::new(),
                 overwrite: false,
                 kept_out: vec![kept.clone()],
             };

@@ -1,18 +1,24 @@
 use crate::{
     cli::{
-        actions::{Action, progress::Display, view::seal_lines},
+        actions::{Action, progress::Display, recover::read_from, view::seal_lines},
         globals::GlobalArgs,
     },
     engine::{
         recipients::parse_phrase,
-        restore::{RestoreOptions, RestoreReport, restore_reporting, select_as},
+        restore::{
+            RestoreOptions, RestoreReport, Selection, restore_from_publication, restore_reporting,
+            restore_to_writer, select_as, select_in,
+        },
         view::Reading,
     },
     utils::format::escaped_path,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use bip39::Mnemonic;
-use std::path::Path;
+use std::{
+    io::{self, IsTerminal, Write},
+    path::Path,
+};
 use zeroize::Zeroizing;
 
 /// The files that were not restored which are printed one by one; the rest are
@@ -37,31 +43,74 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         overwrite,
         wider_modes,
         temp_dir,
+        from,
     } = action
     else {
         return Ok(());
     };
-
-    // Before the mnemonic is asked for: a restore that cannot begin asks for
-    // nothing.
+    if into.is_none() && std::io::stdout().is_terminal() {
+        return Err(anyhow!(
+            "--stdout requires redirected or piped output. Standard output is a terminal."
+        ));
+    }
+    let counts = progress.as_ref().map(|display| display.counts().as_ref());
     let reading = Reading::from_literal(literal);
+    if let Some(from) = from {
+        let backup = read_from(&from, globals, &name, temp_dir.as_deref(), counts).await?;
+        let result = async {
+            let selection = select_in(
+                backup.catalog.clone(),
+                &globals.home,
+                &name,
+                target.as_deref(),
+                version,
+                reading,
+            )?
+            .ok_or_else(|| {
+                anyhow!("The published catalog has no completed version for \"{name}\".")
+            })?;
+            if let Some(warning) = backup.version_notice(selection.version())? {
+                let _ = writeln!(io::stderr(), "{warning}");
+            }
+            if let Some(into) = into {
+                announce(&selection, &name, &into, globals.quiet, false)?;
+                let options = RestoreOptions {
+                    temp_dir: None,
+                    into,
+                    overwrite,
+                    wider_modes,
+                };
+                let report = restore_from_publication(&backup, selection, &options, counts).await?;
+                Ok(Some(report))
+            } else {
+                restore_to_writer(&selection, None, Some(&backup), io::stdout()).await?;
+                Ok(None)
+            }
+        }
+        .await;
+        drop(progress);
+        let result = result.and_then(|report| match report {
+            Some(report) => report_result(&report, globals.quiet),
+            None => Ok(()),
+        });
+        return backup.finish(result);
+    }
+
+    // Before the mnemonic is asked for: a restore that cannot begin asks for nothing.
     let Some(selection) = select_as(&globals.home, &name, target.as_deref(), version, reading)?
     else {
         return Err(anyhow!(
             "No completed version for \"{name}\" yet. Run `backup run {name}` first."
         ));
     };
-    if !globals.quiet {
-        println!(
-            "Restoring {} entries of version {} of \"{name}\" into {}.",
-            selection.entry_count(),
-            selection.version(),
-            escaped_path(&into)
-        );
-        for line in seal_lines(&selection.seals()?) {
-            println!("{line}");
-        }
-    }
+    let Some(into) = into else {
+        selection.regular_file()?;
+        let mnemonic = ask_for_mnemonic(&name, rpassword::prompt_password)?;
+        return restore_to_writer(&selection, Some(&mnemonic), None, io::stdout())
+            .await
+            .map(drop);
+    };
+    announce(&selection, &name, &into, globals.quiet, true)?;
 
     let mnemonic = ask_for_mnemonic(&name, rpassword::prompt_password)?;
     let options = RestoreOptions {
@@ -75,26 +124,64 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     }) {
         eprintln!("{told}");
     }
-    let result = restore_reporting(
-        selection,
-        &mnemonic,
-        &options,
-        progress.as_ref().map(|display| display.counts().as_ref()),
-    )
-    .await;
+    let result = restore_reporting(selection, &mnemonic, &options, counts).await;
     drop(progress);
-    let report = result?;
     drop(mnemonic);
+    report_result(&result?, globals.quiet)
+}
 
-    for line in problem_lines(&report) {
-        eprintln!("{line}");
-    }
-    if !globals.quiet {
-        for line in summary_lines(&report) {
-            println!("{line}");
+fn announce(
+    selection: &Selection,
+    name: &str,
+    into: &Path,
+    quiet: bool,
+    show_seals: bool,
+) -> Result<()> {
+    if !quiet {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "Restoring {} entries of version {} of \"{name}\" into {}.",
+            selection.entry_count(),
+            selection.version(),
+            escaped_path(into)
+        )?;
+        if show_seals {
+            for line in seal_lines(&selection.seals()?) {
+                writeln!(out, "{line}")?;
+            }
         }
+        out.flush()?;
     }
-    conclude(&report)
+    Ok(())
+}
+
+fn report_result(report: &RestoreReport, quiet: bool) -> Result<()> {
+    write_result(report, quiet, &mut io::stdout(), &mut io::stderr())
+}
+
+/// Write the report without a panic when its reader is gone: a restore from
+/// a published catalog still has to remove its scratch. A failed restore is
+/// told before a failed write.
+fn write_result(
+    report: &RestoreReport,
+    quiet: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<()> {
+    for line in problem_lines(report) {
+        let _ = writeln!(err, "{line}");
+    }
+    let written = if quiet {
+        Ok(())
+    } else {
+        summary_lines(report)
+            .iter()
+            .try_for_each(|line| writeln!(out, "{line}"))
+            .and_then(|()| out.flush())
+    };
+    conclude(report)?;
+    written.context("the restore is complete, but its report could not be written")
 }
 
 /// The end of a restore: it succeeded when every selected file is in place.
@@ -334,6 +421,50 @@ mod tests {
     use super::*;
     use crate::engine::restore::restore;
     use std::path::PathBuf;
+
+    /// A pipe whose reader is gone, as after `| head -1`.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// A closed output is an error, never a panic, which would leave the
+    /// scratch of the command behind. The files that are missing come first.
+    #[test]
+    fn a_report_nobody_reads_is_an_error_and_no_panic() {
+        let complete = RestoreReport::default();
+        let shown = write_result(&complete, false, &mut Closed, &mut Closed)
+            .map_err(|err| format!("{err:#}"));
+        assert!(
+            shown
+                .as_ref()
+                .is_err_and(|err| err.contains("the restore is complete")),
+            "{shown:?}"
+        );
+        assert!(write_result(&complete, true, &mut Closed, &mut Closed).is_ok());
+
+        let failed = RestoreReport {
+            selected: 2,
+            restored: 1,
+            failed: vec![(PathBuf::from("/src/c"), "cannot write".to_string())],
+            ..RestoreReport::default()
+        };
+        let shown = write_result(&failed, false, &mut Closed, &mut Closed)
+            .map_err(|err| format!("{err:#}"));
+        assert!(
+            shown
+                .as_ref()
+                .is_err_and(|err| err.contains("1 of 2 file(s)")),
+            "{shown:?}"
+        );
+    }
 
     #[test]
     fn a_malformed_restore_phrase_says_how_to_retry() -> Result<()> {

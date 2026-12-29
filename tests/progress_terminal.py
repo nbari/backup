@@ -24,7 +24,8 @@ SCAN = CLEAR + b"Scan"
 
 class Terminal:
     def __init__(self, directory, argv, *, split=False, redirect=False,
-                 term="xterm", background=False, ignore=False, extra=None):
+                 term="xterm", background=False, ignore=False, extra=None,
+                 closed_pipe=False, blocked_pipe=False):
         self.out = directory / "stdout"
         self.err = directory / "stderr"
         self.slave = directory / "pty-name"
@@ -32,6 +33,7 @@ class Terminal:
         self.err.write_bytes(b"")
         self.seen = bytearray()
         self.deadline = time.monotonic() + PATIENCE
+        self.pipe, writer = os.pipe() if blocked_pipe else (None, None)
         self.pid, self.master = pty.fork()
         if self.pid == 0:
             try:
@@ -49,7 +51,12 @@ class Terminal:
                     signal.signal(signal.SIGINT, signal.SIG_IGN)
                 else:
                     signal.signal(signal.SIGINT, signal.SIG_DFL)
-                if split:
+                if closed_pipe or blocked_pipe:
+                    reader, writer = os.pipe() if closed_pipe else (self.pipe, writer)
+                    os.close(reader)
+                    os.dup2(writer, 1)
+                    os.close(writer)
+                elif split:
                     with self.out.open("wb") as out:
                         os.dup2(out.fileno(), 1)
                 if redirect:
@@ -59,6 +66,8 @@ class Terminal:
                 os.execv(argv[0], argv)
             finally:
                 os._exit(125)
+        if blocked_pipe:
+            os.close(writer)
         self.waited = False
 
     def __enter__(self):
@@ -67,13 +76,16 @@ class Terminal:
     def __exit__(self, *_):
         if not self.waited:
             os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
         os.close(self.master)
+        if self.pipe is not None:
+            os.close(self.pipe)
+        if not self.waited:
+            os.waitpid(self.pid, 0)
 
     def read(self):
         remaining = max(0, self.deadline - time.monotonic())
         if not select.select([self.master], [], [], remaining)[0]:
-            raise AssertionError("timeout waiting on the PTY")
+            raise AssertionError(f"timeout waiting on the PTY: {self.seen[-1000:]!r}")
         try:
             data = os.read(self.master, 65536)
         except OSError as err:
@@ -117,6 +129,8 @@ class Terminal:
         raise AssertionError("the command waited for stalled terminal output")
 
     def finish(self, expected=0):
+        # Drain before waiting for the session leader. On Darwin an unread
+        # terminal can hold it at exit, even when stdout was redirected.
         while self.read():
             pass
         _, status = os.waitpid(self.pid, 0)

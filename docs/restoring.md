@@ -52,6 +52,61 @@ The path must be the **full absolute path** as stored (e.g.
 `/home/nbari/projects/rust`, not `/rust`); matching is exact, with no partial or
 fuzzy resolution — use the file ids for a shorter handle.
 
+## Reading from one destination
+
+Use `--from` to browse or restore when the original catalog or machine is lost.
+
+```bash
+backup view mybackup --from /mnt/backup
+backup restore mybackup /home/user/docs/report.pdf --from /mnt/backup --into /tmp/restored
+backup restore mybackup /home/user/docs/report.pdf --from /mnt/backup --stdout > report.pdf
+```
+
+Each command asks once for the founding phrase. Give `--reference REFERENCE`
+to use an added recipient's phrase. It fetches and checks the catalog as
+[recovery](recovery.md) does, including what the other destinations show as
+witnesses. The generation, latest version and completion time are shown before
+you type `yes`. Use `--generation` to select a retained publication or
+`--at-least` to require a minimum generation and skip typed confirmation
+when it is met. `--version` selects a file snapshot within that publication.
+
+Only the chosen destination supplies file content. If the selected version
+is incomplete on record there, the command reports the newest version it
+holds whole, if any. You can still browse the selected version or retrieve
+files whose chunks are available there.
+
+The configuration directory can be empty or absent. An existing catalog of
+that name is left alone. The fetched catalog is decrypted and, if needed,
+migrated in private mode-0700 scratch, with wrapped keys as in recovery
+staging. The phrase, unwrapped keys and key cache stay off disk. Scratch
+defaults to the system temporary directory. Use `--temp-dir` to choose a
+directory outside the configuration directory and the backup's sources and
+destinations. The command removes its scratch when done, including if you
+press Ctrl-C during catalog fetching, confirmation, or streaming to a
+blocked pipe. An abrupt process kill can leave it behind. The commands
+write nothing to the destination.
+
+A directory restore checks the recorded local backup paths, even paths from
+the lost machine, to avoid overwriting any part of a backup. If one is
+unreadable on this machine, use `--stdout` for a regular file or run the
+restore under an account that can look up the path.
+
+This is slower for many single files because every command fetches the
+catalog again. For longer work, use [`recover`](recovery.md) into a separate
+configuration directory.
+
+### Writing a file to standard output
+
+Use either `--into` or `--stdout`. With `--stdout`, give the absolute path
+or file id of one regular file and pipe or redirect its bytes. This also
+works from a local catalog. Terminal output and directories are refused.
+Use `--overwrite` and `--wider-modes` only with `--into`. With
+`--stdout`, `--temp-dir` is available with `--from` to stage the fetched
+catalog. Streaming from a local catalog uses no restore scratch.
+Each chunk is verified before it is written. If a later chunk fails, the
+command exits with an error and reports on stderr that the output is
+incomplete. Check the exit status before using the output.
+
 ## Restoring
 
 Restore files into a directory:

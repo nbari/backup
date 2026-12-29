@@ -80,21 +80,44 @@ pub fn command() -> Command {
         )
 }
 
+pub(super) fn read_from(command: Command) -> Command {
+    command
+        .arg(Arg::new("from").long("from").value_name("DESTINATION")
+            .help("Read a published catalog from this destination without installing it. Asks for the recovery phrase")
+            .value_parser(validators::destination()))
+        .arg(Arg::new("generation").long("generation").value_name("N")
+            .help("Read this catalog generation instead of the latest")
+            .value_parser(clap::value_parser!(u64).range(1..))
+            .requires("from"))
+        .arg(Arg::new("at-least").long("at-least").value_name("GENERATION")
+            .help("Refuse a catalog below this generation. Use one that reaches it without asking for confirmation")
+            .value_parser(clap::value_parser!(u64).range(1..))
+            .requires("from"))
+        .arg(Arg::new("reference").long("reference").value_name("REFERENCE")
+            .help("Use a recipient's phrase and backup reference (backup-ref-...) instead of the founding phrase")
+            .requires("from"))
+}
+
 /// The error of a `recover` command line that asks for a generation below
 /// the one it must reach: none for any other command line.
 #[must_use]
 pub fn conflict(matches: &ArgMatches) -> Option<clap::Error> {
-    let (_, recover) = matches
+    let (name, recover) = matches
         .subcommand()
-        .filter(|(name, _)| *name == "recover")?;
+        .filter(|(name, _)| matches!(*name, "recover" | "restore" | "view"))?;
     let asked = recover.get_one::<u64>("generation")?;
     let least = recover.get_one::<u64>("at-least")?;
     (asked < least).then(|| {
-        command().error(
+        let (mut command, verb) = match name {
+            "restore" => (super::cmd_restore::command(), "used"),
+            "view" => (super::cmd_view::command(), "used"),
+            _ => (command(), "installed"),
+        };
+        command.error(
             ErrorKind::ArgumentConflict,
             format!(
                 "--generation {asked} is below --at-least {least}: nothing below the \
-                 generation given with --at-least is installed"
+                 generation given with --at-least is {verb}"
             ),
         )
     })

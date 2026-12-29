@@ -2,8 +2,9 @@
 
 use super::{SqliteCatalog, data, replay::Capture};
 use crate::engine::{
-    restore::{RestoreOptions, restore, select},
+    restore::{RestoreOptions, RestoreReport, Selection, restore, select_in},
     testing::{REFUSED_NAME, check_name},
+    view::Reading,
 };
 use anyhow::{Context as _, Result};
 use bip39::Mnemonic;
@@ -48,8 +49,11 @@ fn accepts_byte_names(into: &Path) -> io::Result<bool> {
     }
 }
 
-fn recorded_owners(db: &Path, version: i64, source: &Path) -> Result<BTreeMap<String, (u32, u32)>> {
-    let catalog = SqliteCatalog::open_to_read(db)?;
+fn recorded_owners(
+    catalog: &SqliteCatalog,
+    version: i64,
+    source: &Path,
+) -> Result<BTreeMap<String, (u32, u32)>> {
     let files = catalog.restore_entries(version)?;
     let others = catalog.other_entries(version)?;
     let entries = files
@@ -150,14 +154,16 @@ fn check_tree(into: &Path, source: &Path, expected: &Tree) -> Result<()> {
 
 impl Capture {
     pub(super) async fn restore(&self, cfg: &Path, version: i64, phrase: &str) -> Result<()> {
+        self.saved_snapshot(version)?.restore(cfg, phrase).await
+    }
+
+    pub(super) fn saved_snapshot(&self, version: i64) -> Result<Snapshot> {
         let source = hex::decode(&self.source_hex)?;
-        Snapshot {
+        Ok(Snapshot {
             source: PathBuf::from(OsStr::from_bytes(&source)),
             version,
             entries: serde_json::from_slice(&fs::read(data().join(format!("{version}.json")))?)?,
-        }
-        .restore(cfg, phrase)
-        .await
+        })
     }
 }
 
@@ -198,21 +204,35 @@ impl Snapshot {
     }
 
     pub(super) async fn restore(self, cfg: &Path, phrase: &str) -> Result<()> {
+        let catalog = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
+        let mnemonic = Mnemonic::parse(phrase)?;
+        self.restore_with(cfg, catalog, async |selection, options| {
+            restore(selection, &mnemonic, options).await
+        })
+        .await
+    }
+
+    pub(super) async fn restore_with(
+        self,
+        cfg: &Path,
+        catalog: SqliteCatalog,
+        restore: impl AsyncFnOnce(Selection, &RestoreOptions) -> Result<RestoreReport>,
+    ) -> Result<()> {
         let source = self.source.as_path();
         let version = self.version;
         let mut expected = self.entries;
-        let owners = recorded_owners(&cfg.join("t.db"), version, source)?;
+        let owners = recorded_owners(&catalog, version, source)?;
         assert_eq!(owners.len(), expected.len());
         for (name, entry) in &expected {
             assert_eq!(owners.get(name), Some(&(entry.uid, entry.gid)), "{name}");
         }
-        let selection = select(cfg, "t", None, Some(version))?.context("missing version")?;
+        let selection = select_in(catalog, cfg, "t", None, Some(version), Reading::AsListed)?
+            .context("missing version")?;
         assert_eq!(selection.entry_count(), expected.len());
         let into = tempfile::tempdir()?;
         let byte_names = accepts_byte_names(into.path())?;
         let report = restore(
             selection,
-            &Mnemonic::parse(phrase)?,
             &RestoreOptions {
                 into: into.path().to_owned(),
                 overwrite: false,

@@ -1,30 +1,74 @@
 use crate::{
-    cli::{actions::Action, globals::GlobalArgs},
+    cli::{
+        actions::{Action, progress::Display, recover::read_from},
+        globals::GlobalArgs,
+    },
     db::sqlite::DestinationSeal,
     engine::view::{
-        Reading, ViewTarget, build_tree, load_snapshot, parse_target, render_lines, resolve_file,
-        version_seals,
+        Reading, Snapshot, ViewTarget, build_tree, load_snapshot, parse_target, render_lines,
+        resolve_file, snapshot_in, version_in, version_seals,
     },
     utils::format::escaped_path,
 };
-use anyhow::Result;
-use std::path::Path;
+use anyhow::{Context as _, Result};
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 
 /// Handle the view action.
 ///
 /// # Errors
 /// Returns an error if the backup database is missing or cannot be read.
-pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
+    let progress = Display::start(&action, globals.quiet);
     if let Action::View {
         name,
         depth,
         version,
         target,
         literal,
+        from,
+        temp_dir,
     } = action
     {
         let reading = Reading::from_literal(literal);
-        match target.as_deref().map(parse_target).transpose()? {
+        let target = target.as_deref().map(parse_target).transpose()?;
+        if let Some(from) = from {
+            let backup = read_from(
+                &from,
+                globals,
+                &name,
+                temp_dir.as_deref(),
+                progress.as_ref().map(|display| display.counts().as_ref()),
+            )
+            .await?;
+            drop(progress);
+            let result = (|| {
+                let version = version_in(&backup.catalog, &name, version)?
+                    .context("The published catalog has no completed version")?;
+                if let Some(warning) = backup.version_notice(version)? {
+                    let _ = writeln!(io::stderr(), "{warning}");
+                }
+                match target {
+                    Some(ViewTarget::Id(id)) => {
+                        let path = backup.catalog.file_path_at_version(id, version)?;
+                        print_file(id, version, path.as_deref())?;
+                    }
+                    path => {
+                        let root = match &path {
+                            Some(ViewTarget::Path(root)) => Some((root.as_path(), reading)),
+                            _ => None,
+                        };
+                        let snapshot = snapshot_in(&backup.catalog, version, root)?;
+                        print_tree(&name, depth, &snapshot, globals.quiet, false)?;
+                    }
+                }
+                Ok(())
+            })();
+            return backup.finish(result);
+        }
+        match target {
             Some(ViewTarget::Id(id)) => show_file(globals, &name, version, id)?,
             Some(ViewTarget::Path(root)) => {
                 list_tree(globals, &name, version, depth, Some((&root, reading)))?;
@@ -50,40 +94,54 @@ fn list_tree(
         return Ok(());
     };
 
-    if !globals.quiet {
-        println!("Backup: {name}");
-        println!(
+    print_tree(name, depth, &snapshot, globals.quiet, true)?;
+    Ok(())
+}
+
+fn print_tree(
+    name: &str,
+    depth: usize,
+    snapshot: &Snapshot,
+    quiet: bool,
+    show_seals: bool,
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if !quiet {
+        writeln!(out, "Backup: {name}")?;
+        writeln!(
+            out,
             "Version: {}{}",
             snapshot.version,
             format_timestamp(snapshot.timestamp)
-        );
+        )?;
         if let Some(root) = &snapshot.root {
-            println!("Path: {}", escaped_path(root));
+            writeln!(out, "Path: {}", escaped_path(root))?;
         }
-        for line in seal_lines(&snapshot.seals) {
-            println!("{line}");
+        if show_seals {
+            for line in seal_lines(&snapshot.seals) {
+                writeln!(out, "{line}")?;
+            }
         }
-        println!();
+        writeln!(out)?;
     }
 
     if snapshot.entries.is_empty() {
-        match &snapshot.root {
-            Some(root) => println!(
+        return match &snapshot.root {
+            Some(root) => writeln!(
+                out,
                 "(no files under {} in version {})",
                 escaped_path(root),
                 snapshot.version
             ),
-            None => println!("(no files in version {})", snapshot.version),
-        }
-        return Ok(());
+            None => writeln!(out, "(no files in version {})", snapshot.version),
+        };
     }
 
     let tree = build_tree(&snapshot.entries);
     for line in render_lines(&tree, depth) {
-        println!("{line}");
+        writeln!(out, "{line}")?;
     }
-
-    Ok(())
+    out.flush()
 }
 
 fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) -> Result<()> {
@@ -92,23 +150,27 @@ fn show_file(globals: &GlobalArgs, name: &str, version: Option<i64>, id: i64) ->
         return Ok(());
     };
 
-    match path {
-        Some(path) => {
-            println!("File #{id} (version {resolved_version}):");
-            println!("  {}", escaped_path(&path));
-            println!("Would restore to: {}", escaped_path(&path));
-            // A file is restored with its version: from a destination that holds
-            // the version in full.
-            if let Some((_, seals)) = version_seals(&globals.home, name, Some(resolved_version))? {
-                for line in seal_lines(&seals) {
-                    println!("{line}");
-                }
-            }
+    print_file(id, resolved_version, path.as_deref())?;
+    if path.is_some()
+        && let Some((_, seals)) = version_seals(&globals.home, name, Some(resolved_version))?
+    {
+        for line in seal_lines(&seals) {
+            println!("{line}");
         }
-        None => println!("No file with id {id} in version {resolved_version}."),
     }
-
     Ok(())
+}
+
+fn print_file(id: i64, version: i64, path: Option<&Path>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if let Some(path) = path {
+        writeln!(out, "File #{id} (version {version}):")?;
+        writeln!(out, "  {}", escaped_path(path))?;
+        writeln!(out, "Would restore to: {}", escaped_path(path))?;
+    } else {
+        writeln!(out, "No file with id {id} in version {version}.")?;
+    }
+    out.flush()
 }
 
 /// Where a version can be restored from: one line per configured destination,

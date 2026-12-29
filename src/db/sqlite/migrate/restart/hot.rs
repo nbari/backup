@@ -16,7 +16,7 @@ pub(super) async fn command(dir: &Path, args: &str) -> Result<()> {
         Action::Show { name } => actions::show::handle(&globals, name.as_deref()),
         Action::Status { .. } => actions::status::handle(action, &globals),
         Action::Verify { .. } => actions::verify::handle(action, &globals).await,
-        Action::View { .. } => actions::view::handle(action, &globals),
+        Action::View { .. } => actions::view::handle(action, &globals).await,
         Action::Restore { .. } => actions::restore::handle(action, &globals).await,
         Action::Export { .. } => actions::export::handle(action, &globals),
         Action::Edit { .. } => actions::edit::handle(action, &globals),

@@ -198,7 +198,9 @@ impl Execution<'_, '_> {
             if plan.retry_lost_seeds()? {
                 continue;
             }
-            let needs_content = plan.pending()?.is_some() && plan.has_pending_content()?;
+            let needs_content = !self.context.fixed_publication
+                && plan.pending()?.is_some()
+                && plan.has_pending_content()?;
             if needs_content && self.replans < MAX_READER_ADVANCES {
                 let current = self
                     .context

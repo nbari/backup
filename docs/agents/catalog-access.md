@@ -47,6 +47,14 @@ while planning a publication may instead be from SQLite's own temporary
 directory. A run says no new version was
 recorded only when it has not completed the version transaction.
 
+The publication readers (`view --from` and `restore --from`) default to
+system temp and keep the reconstructed catalog in mode-0700 scratch outside
+the configuration directory and the chosen disk destination. The mode-0600
+catalog uses DELETE journaling for private migration and adoption. It holds
+wrapped keys. The recovery phrase and unwrapped
+keys stay in memory. The finished image is read with no reader lock or key
+cache. A restore keeps its pack plan and spools under this scratch directory.
+
 ## Writer Lock and Migration
 
 A command that writes to a catalog or to a destination works under the backup's

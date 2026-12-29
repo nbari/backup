@@ -20,6 +20,8 @@ mod output;
 mod packs;
 mod plan;
 mod planned;
+mod stream;
+pub(crate) use stream::restore_to_writer;
 #[cfg(test)]
 mod stop;
 
@@ -29,6 +31,7 @@ use crate::{
     },
     engine::{
         progress::{Phase, Progress},
+        recover::ReadBackup,
         view::{Reading, parse_target},
     },
     storage::{DestinationKind, Namespace, Store},
@@ -61,6 +64,7 @@ use zeroize::Zeroizing;
 /// The files of a version that a restore is to write: found before the
 /// mnemonic is asked for.
 pub struct Selection {
+    exact_file: bool,
     catalog: SqliteCatalog,
     config_dir: PathBuf,
     name: String,
@@ -163,6 +167,17 @@ pub fn select_as(
         ));
     }
     let catalog = SqliteCatalog::open_to_read(&db_file)?;
+    select_in(catalog, config_dir, name, target, version, reading)
+}
+
+pub(crate) fn select_in(
+    catalog: SqliteCatalog,
+    config_dir: &Path,
+    name: &str,
+    target: Option<&OsStr>,
+    version: Option<i64>,
+    reading: Reading,
+) -> Result<Option<Selection>> {
     let target = target.map(parse_target).transpose()?;
     let Some(snapshot) = catalog.restore_snapshot(
         name,
@@ -173,6 +188,7 @@ pub fn select_as(
         return Ok(None);
     };
     Ok(Some(Selection {
+        exact_file: snapshot.exact_file,
         catalog,
         config_dir: config_dir.to_path_buf(),
         name: name.to_string(),
@@ -306,11 +322,12 @@ struct Context<'a> {
     notices: metadata::Notices,
     /// The backup's identity, and the recipient's own private key: the
     /// phrase may be any active recipient's.
-    identity: Identity,
+    identity: Arc<Identity>,
     temp_dir: super::ownership::ReaderBase,
     private_key: StaticSecret,
     naming_key: Arc<Zeroizing<[u8; 32]>>,
     sources: &'a [Source],
+    fixed_publication: bool,
     keys: packs::PackKeys,
     output: Arc<Output>,
     /// The directory restored into, as the system resolves it.
@@ -443,6 +460,44 @@ pub(crate) async fn restore_reporting(
     options: &RestoreOptions,
     progress: Option<&Progress>,
 ) -> Result<RestoreReport> {
+    let (identity, private_key, own) = keys_of(&selection.catalog, mnemonic, &selection.name)?;
+    restore_selected(
+        selection,
+        (Arc::new(identity), private_key, own),
+        None,
+        options,
+        progress,
+    )
+    .await
+}
+
+pub(crate) async fn restore_from_publication(
+    backup: &ReadBackup,
+    selection: Selection,
+    options: &RestoreOptions,
+    progress: Option<&Progress>,
+) -> Result<RestoreReport> {
+    restore_selected(
+        selection,
+        (
+            backup.identity.clone(),
+            backup.private_key.clone(),
+            x25519_dalek::PublicKey::from(&backup.private_key),
+        ),
+        Some(backup),
+        options,
+        progress,
+    )
+    .await
+}
+
+async fn restore_selected(
+    selection: Selection,
+    (identity, private_key, own): (Arc<Identity>, StaticSecret, x25519_dalek::PublicKey),
+    publication: Option<&ReadBackup>,
+    options: &RestoreOptions,
+    progress: Option<&Progress>,
+) -> Result<RestoreReport> {
     let Selection {
         catalog,
         config_dir,
@@ -453,14 +508,12 @@ pub(crate) async fn restore_reporting(
         above,
         directory_attributes,
         attribute_hashes,
+        ..
     } = selection;
 
     // Each hard-link set can hold a file and directory open on each volume.
     crate::engine::walk::raise_descriptor_limit();
 
-    // A wrap is selected by the recipient the phrase is of (`own`), which
-    // is the backup's founding one only for the founding phrase.
-    let (identity, private_key, own) = keys_of(&catalog, mnemonic, &name)?;
     let naming_key = Arc::new(identity.naming_key.clone());
     let temp_dir = super::ownership::reader_base(catalog.db_path(), options.temp_dir.as_deref())?;
     let mut report = RestoreReport {
@@ -473,11 +526,9 @@ pub(crate) async fn restore_reporting(
         return Ok(report);
     }
 
-    let destinations = catalog.destinations()?;
-    let public_key = catalog.public_key()?;
-    let owner = rustix::fs::stat(catalog.db_path())?.st_uid;
-    let (sources, unread) = sources(&destinations, &Namespace::of(&public_key), owner);
+    let (sources, unread) = restore_sources(&catalog, &identity, publication)?;
     report.unread = unread;
+    let destinations = catalog.destinations()?;
     if sources.is_empty() {
         // Each file is told, like one whose content no destination gives;
         // the other entries need none. Nothing is made for a restore that
@@ -491,14 +542,18 @@ pub(crate) async fn restore_reporting(
     else {
         return Ok(report);
     };
-    let scratch = (!files.is_empty())
+    let mut scratch = (!files.is_empty())
         .then(|| temp_dir.scratch())
         .transpose()?;
+    if let Some((directory, _)) = &mut scratch {
+        directory.remove_on_drop = publication.is_some();
+    }
     let place = open_output(
         &Backup {
             config_dir: &config_dir,
             name: &name,
             catalog: catalog.db_path(),
+            publication,
         },
         &destinations,
         options,
@@ -511,7 +566,7 @@ pub(crate) async fn restore_reporting(
         Ok(place) => place,
         Err(err) => {
             return match scratch {
-                Some((directory, _)) => finish_scratch(&directory, Err(err), &mut report),
+                Some((mut directory, _)) => finish_scratch(&mut directory, Err(err), &mut report),
                 None => Err(err),
             };
         }
@@ -528,6 +583,7 @@ pub(crate) async fn restore_reporting(
         private_key,
         naming_key,
         sources: &sources,
+        fixed_publication: publication.is_some(),
         keys: packs::PackKeys::new(own),
         output,
         root: &root,
@@ -595,14 +651,15 @@ async fn restore_with_scratch(
     report: &mut RestoreReport,
 ) -> Result<()> {
     let restored = planned::restore_files(context, files, &mut directory, &scratch, report).await;
-    finish_scratch(&directory, restored, report)
+    finish_scratch(&mut directory, restored, report)
 }
 
 fn finish_scratch<T>(
-    directory: &crate::engine::scratch::ScratchDirectory,
+    directory: &mut crate::engine::scratch::ScratchDirectory,
     restored: Result<T>,
     report: &mut RestoreReport,
 ) -> Result<T> {
+    directory.remove_on_drop = false;
     if let Err(err) = directory.close() {
         let path = directory.path().to_path_buf();
         let message = format!("cannot remove restore scratch: {err:#}");
@@ -627,6 +684,29 @@ fn keys_of(
         unlocked.keys.identity,
         unlocked.keys.private_key,
         unlocked.own,
+    ))
+}
+
+fn restore_sources(
+    catalog: &SqliteCatalog,
+    identity: &Identity,
+    publication: Option<&ReadBackup>,
+) -> Result<(Vec<Source>, Vec<String>)> {
+    if let Some(backup) = publication {
+        return Ok((
+            vec![Source {
+                id: backup.dest_id,
+                name: escaped_path(Path::new(&backup.at)),
+                store: backup.store.clone(),
+            }],
+            Vec::new(),
+        ));
+    }
+    let owner = rustix::fs::stat(catalog.db_path())?.st_uid;
+    Ok(sources(
+        &catalog.destinations()?,
+        &Namespace::of(&identity.public_key),
+        owner,
     ))
 }
 
@@ -1025,13 +1105,14 @@ struct Backup<'a> {
     name: &'a str,
     /// The file of the catalog that is open.
     catalog: &'a Path,
+    publication: Option<&'a ReadBackup>,
 }
 
 /// Open the directory to restore into.
 ///
 /// What holds the backup itself is kept out of: its configuration directory,
-/// the catalog that this restore reads (which may be a link to somewhere
-/// else) with what SQLite keeps next to it, and its destinations that are
+/// the configured catalog (which may be a link to somewhere else) with
+/// what SQLite keeps next to it, and its destinations that are
 /// directories. A file restored there could take the place of what the
 /// restore works from; and so could one that replaces a link on the way to
 /// one of them. They are told in two ways: by what they are
@@ -1045,28 +1126,56 @@ fn open_output(
 ) -> Result<Place> {
     // The directories, and the files of the configuration one by one: each
     // of them can be a link to somewhere else.
-    let directories = std::iter::once(backup.config_dir.to_path_buf()).chain(
-        destinations
-            .iter()
-            .filter(|destination| destination.kind == DestinationKind::Filesystem)
-            .map(|destination| PathBuf::from(&destination.target)),
-    );
-    let files = ["db", "wkey", "lock", "read"]
+    let recorded = backup
+        .publication
+        .into_iter()
+        .flat_map(|backup| &backup.on_record);
+    let directories = std::iter::once(backup.config_dir.to_path_buf())
+        .chain(
+            destinations
+                .iter()
+                .chain(recorded)
+                .filter(|destination| destination.kind == DestinationKind::Filesystem)
+                .map(|destination| PathBuf::from(&destination.target)),
+        )
+        .chain(
+            backup
+                .publication
+                .into_iter()
+                .filter(|backup| matches!(backup.store, Store::Local(_)))
+                .map(|backup| backup.from.clone()),
+        )
+        .chain(
+            backup
+                .publication
+                .and_then(|_| backup.catalog.parent())
+                .map(Path::to_path_buf),
+        );
+    let [catalog, wkey, lock, read] = ["db", "wkey", "lock", "read"]
         .map(|kind| backup.config_dir.join(format!("{}.{kind}", backup.name)));
-    let mut kept_out = Vec::new();
-    for path in directories.chain(files) {
-        let way = follow(&path).map_err(|err| {
+    let resolve = |path: &Path| {
+        follow(path).map_err(|err| {
             anyhow!(
-                "Cannot tell where {} is, which belongs to the backup: {err:#}",
-                escaped_path(&path)
+                "Cannot tell where {} is, which belongs to the backup: {err:#}. \
+                 Use --stdout for one regular file, or restore under an account that can look up this path.",
+                escaped_path(path)
             )
-        })?;
+        })
+    };
+    // Resolve names only, even when the catalog read by this restore is
+    // the private publication.
+    let Way {
+        reached: catalog,
+        links: mut kept_out,
+    } = resolve(&catalog)?;
+    kept_out.push(catalog.clone());
+    for path in directories.chain([wkey, lock, read]) {
+        let way = resolve(&path)?;
         kept_out.push(way.reached);
         kept_out.extend(way.links);
     }
     // What SQLite keeps next to the catalog, where the catalog itself is,
     // and the lock its readers share there.
-    let catalog = follow(backup.catalog)?.reached;
     let mut kept_free = Vec::new();
     let beside = ["-wal", "-shm", "-journal"].map(|sidecar| {
         let mut path = catalog.clone().into_os_string();
@@ -1087,12 +1196,25 @@ fn open_output(
             escaped_path(inside)
         ));
     }
+    let mut held = Vec::new();
+    if let Some(publication) = backup.publication {
+        held.extend(
+            [
+                publication.store.held_identity()?,
+                publication.store.held_namespace()?,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|(dev, ino)| (i128::from(dev), i128::from(ino))),
+        );
+    }
     let output = Output::open(
         &options.into,
         OutputOptions {
             overwrite: options.overwrite,
             wider_modes: options.wider_modes,
             kept_out: kept_out.clone(),
+            held,
             kept_free,
         },
     )?;
@@ -2137,12 +2259,12 @@ mod tests {
     #[test]
     fn a_stray_scratch_file_is_kept_and_reported() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let (directory, _) = crate::engine::scratch::scratch(base.path())?;
+        let (mut directory, _) = crate::engine::scratch::scratch(base.path())?;
         let notes = directory.path().join("notes");
         fs::write(&notes, b"keep these")?;
 
         let mut report = RestoreReport::default();
-        finish_scratch(&directory, Ok(()), &mut report)?;
+        finish_scratch(&mut directory, Ok(()), &mut report)?;
 
         assert_eq!(fs::read(notes)?, b"keep these");
         let [(reported, reason)] = report.left_behind.as_slice() else {
@@ -2159,7 +2281,7 @@ mod tests {
     #[test]
     fn renamed_scratch_and_its_replacement_are_kept_and_reported() -> Result<()> {
         let base = tempfile::tempdir()?;
-        let (directory, _) = crate::engine::scratch::scratch(base.path())?;
+        let (mut directory, _) = crate::engine::scratch::scratch(base.path())?;
         let path = directory.path().to_path_buf();
         let renamed = base.path().join("renamed");
         fs::write(path.join("plan.sqlite"), b"plan")?;
@@ -2168,7 +2290,7 @@ mod tests {
         fs::write(path.join("nested/data"), b"replacement data")?;
 
         let mut report = RestoreReport::default();
-        finish_scratch(&directory, Ok(()), &mut report)?;
+        finish_scratch(&mut directory, Ok(()), &mut report)?;
 
         assert_eq!(fs::read(renamed.join("plan.sqlite"))?, b"plan");
         assert_eq!(fs::read(path.join("nested/data"))?, b"replacement data");

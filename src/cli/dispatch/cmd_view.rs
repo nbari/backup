@@ -4,6 +4,8 @@ use clap::ArgMatches;
 
 pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
     Ok(Action::View {
+        from: super::cmd_recover::read_from(matches),
+        temp_dir: matches.get_one("temp-dir").cloned(),
         name: matches
             .get_one("name")
             .cloned()

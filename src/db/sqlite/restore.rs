@@ -55,6 +55,7 @@ impl SqliteCatalog {
         let mut selected = version
             .map(|version| match target {
                 None => Ok(RestoreSnapshot {
+                    exact_file: false,
                     version,
                     files: restore_entries_with(&tx, version, &file_columns(extended))?,
                     others: other_entries(&tx, version)?,
@@ -377,6 +378,7 @@ fn scoped(
     others.sort_by(|a, b| a.path.cmp(&b.path));
     above.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(RestoreSnapshot {
+        exact_file: shadowed && files.len() == 1 && others.is_empty(),
         version,
         files,
         others,

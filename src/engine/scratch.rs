@@ -142,6 +142,7 @@ pub(super) struct ScratchDirectory {
     directory: OwnedFd,
     database: Option<(&'static str, OwnedFd)>,
     pub(super) reader_still_running: bool,
+    pub(super) remove_on_drop: bool,
 }
 
 impl ScratchDirectory {
@@ -290,6 +291,16 @@ impl ScratchDirectory {
     }
 }
 
+impl Drop for ScratchDirectory {
+    fn drop(&mut self) {
+        if self.remove_on_drop
+            && let Err(err) = self.close()
+        {
+            tracing::warn!(error = %err, "cannot remove restore scratch");
+        }
+    }
+}
+
 pub(super) fn scratch(base: &Path) -> Result<(ScratchDirectory, Scratch)> {
     prepare_scratch(base, None, |path| Scratch::ready(path))
 }
@@ -350,6 +361,7 @@ fn prepare_scratch(
             directory,
             database: None,
             reader_still_running: false,
+            remove_on_drop: false,
         };
         directory.check_new().with_context(|| {
             format!(

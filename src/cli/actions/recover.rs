@@ -7,14 +7,15 @@ use crate::{
         globals::GlobalArgs,
     },
     engine::recover::{
-        AfterAnswer, Contradicted, InstallFailed, Recovered, Recovery, Selection, Trusted, Witness,
-        Witnessed,
+        AfterAnswer, Contradicted, InstallFailed, ReadBackup, ReadFrom, Recovered, Recovery,
+        Selection, Trusted, Witness, Witnessed,
     },
     storage::DestinationKind,
     utils::format::escaped_path,
 };
-use anyhow::{Result, anyhow};
-use std::io::{BufRead, IsTerminal, Write};
+use anyhow::{Context as _, Result, anyhow};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -77,6 +78,87 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn read_from(
+    from: &ReadFrom,
+    globals: &GlobalArgs,
+    name: &str,
+    temp_dir: Option<&Path>,
+    progress: Option<&crate::engine::progress::Progress>,
+) -> Result<ReadBackup> {
+    if !globals.quiet
+        && globals
+            .home
+            .join(format!("{name}.db"))
+            .symlink_metadata()
+            .is_ok()
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "Using the published catalog for \"{name}\". The local catalog is left alone."
+        );
+    }
+    let read = from
+        .read(
+            &globals.home,
+            temp_dir,
+            progress,
+            ask(name, from.reference.is_some()),
+            async |trusted| {
+                let terminal = without_line(|| {
+                    let console = Console {
+                        out: std::io::stderr(),
+                        out_is_terminal: std::io::stderr().is_terminal(),
+                        err: std::io::stderr(),
+                        quiet: globals.quiet,
+                    };
+                    let terminal = confirmation_terminal(
+                        console,
+                        name,
+                        trusted,
+                        || Tty::open(Purpose::Read),
+                        Purpose::Read,
+                    )?;
+                    terminal
+                        .map(|mut terminal| {
+                            question(&mut terminal, Purpose::Read)?;
+                            Ok::<_, anyhow::Error>(terminal)
+                        })
+                        .transpose()
+                })?;
+                match terminal {
+                    Some(terminal) => terminal.answer_async().await,
+                    None => Ok(true),
+                }
+            },
+            |warning| {
+                let _ = writeln!(io::stderr(), "{warning}");
+            },
+        )
+        .await
+        .inspect_err(|err| told_before_refusal(&mut std::io::stderr().lock(), err))?;
+    warn_damaged(
+        &mut std::io::stderr().lock(),
+        &read.damaged,
+        read.generation,
+    );
+    if !globals.quiet
+        && let Some(newer) = read.newer
+    {
+        let at = escaped_path(Path::new(&read.at));
+        let _ = writeln!(
+            std::io::stderr(),
+            "{at} holds generation {newer}, newer than the one selected."
+        );
+    }
+    Ok(read)
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    Install,
+    Read,
+}
+
 /// Ask for the phrase to recover with: the founding recipient's, or that of
 /// any recipient.
 fn ask(name: &str, recipient: bool) -> impl FnOnce() -> Result<Zeroizing<String>> + '_ {
@@ -105,7 +187,13 @@ fn confirm_shown(shown: &str, quiet: bool) -> impl FnOnce(&Trusted) -> Result<bo
             err: std::io::stderr(),
             quiet,
         };
-        confirm_on(console, shown, trusted, Tty::open)
+        confirm_on(
+            console,
+            shown,
+            trusted,
+            || Tty::open(Purpose::Install),
+            Purpose::Install,
+        )
     }
 }
 
@@ -133,19 +221,106 @@ trait Terminal: Write {
 struct Tty(std::fs::File);
 
 impl Tty {
-    fn open() -> Result<Self> {
+    fn open(purpose: Purpose) -> Result<Self> {
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty")
             .map(Self)
-            .map_err(|err| {
-                anyhow!(
+            .map_err(|err| match purpose {
+                Purpose::Install => anyhow!(
                     "Whether to install the catalog could not be asked ({err}): recover from a \
                      terminal, or with --at-least. Nothing was installed"
-                )
+                ),
+                Purpose::Read => anyhow!(
+                    "Whether to use the catalog could not be asked ({err}). Use a terminal or --at-least"
+                ),
             })
     }
+}
+
+impl Tty {
+    async fn answer_async(self) -> Result<bool> {
+        let (answer, waiting) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let result = self.answer_until(|| answer.is_closed());
+            let _ = answer.send(result);
+        });
+        waiting.await?
+    }
+
+    fn answer_until(mut self, cancelled: impl Fn() -> bool) -> Result<bool> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+        // Use the private handle after writing the question. A nonblocking
+        // read also covers input that disappears after select reports it.
+        fcntl_setfl(&self.0, fcntl_getfl(&self.0)? | OFlags::NONBLOCK)?;
+        let mut line = Vec::new();
+        let mut bytes = [0; 1024];
+        while !cancelled() {
+            if !terminal_ready(self.0.as_raw_fd())? {
+                continue;
+            }
+            let len = match self.0.read(&mut bytes) {
+                Ok(len) => len,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let read = bytes
+                .get(..len)
+                .context("the terminal returned an invalid length")?;
+            if let Some((first, _)) = read.split_once(|byte| *byte == b'\n') {
+                line.extend_from_slice(first);
+                break;
+            }
+            if read.is_empty() {
+                break;
+            }
+            line.extend_from_slice(read);
+        }
+        Ok(std::str::from_utf8(&line)?.trim() == "yes")
+    }
+}
+
+// Darwin supports select on /dev/tty even though poll and kqueue cannot
+// watch it. Bound the wait so dropping the receiver also stops the reader.
+fn terminal_ready(fd: RawFd) -> io::Result<bool> {
+    if usize::try_from(fd).map_or(true, |fd| fd >= libc::FD_SETSIZE) {
+        return Err(io::Error::other(
+            "terminal descriptor is out of range for select",
+        ));
+    }
+    let mut timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 100_000,
+    };
+    // SAFETY: The descriptor fits fd_set, all arguments are valid for the
+    // duration of select, and null sets request neither writes nor exceptions.
+    let ready = unsafe {
+        let mut read: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(fd, &raw mut read);
+        libc::select(
+            fd + 1,
+            &raw mut read,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut timeout,
+        )
+    };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(ready > 0)
 }
 
 impl Write for Tty {
@@ -186,11 +361,25 @@ impl Terminal for Tty {
 /// Returns an error if the terminal cannot be opened, the report or the
 /// question cannot be written to it, or the answer cannot be read.
 fn confirm_on<T: Terminal>(
+    console: Console<impl Write, impl Write>,
+    name: &str,
+    trusted: &Trusted,
+    open: impl FnOnce() -> Result<T>,
+    purpose: Purpose,
+) -> Result<bool> {
+    match confirmation_terminal(console, name, trusted, open, purpose)? {
+        Some(mut terminal) => confirmed(&mut terminal, purpose),
+        None => Ok(true),
+    }
+}
+
+fn confirmation_terminal<T: Terminal>(
     mut console: Console<impl Write, impl Write>,
     name: &str,
     trusted: &Trusted,
     open: impl FnOnce() -> Result<T>,
-) -> Result<bool> {
+    purpose: Purpose,
+) -> Result<Option<T>> {
     let damaged = trusted.witnesses.iter().filter(|witness| {
         matches!(
             witness.seen,
@@ -200,22 +389,23 @@ fn confirm_on<T: Terminal>(
     warn_damaged(&mut console.err, damaged, trusted.generation);
     if !trusted.ask {
         if !console.quiet {
-            let _ = told(&mut console.out, name, trusted);
+            let _ = told(&mut console.out, name, trusted, purpose);
         }
-        return Ok(true);
+        return Ok(None);
     }
     if !console.out_is_terminal {
         // Kept where standard output goes, as a record of what was trusted.
-        let _ = told(&mut console.out, name, trusted);
+        let _ = told(&mut console.out, name, trusted, purpose);
     }
     let mut terminal = open()?;
-    told(&mut terminal, name, trusted).map_err(|err| {
-        anyhow!(
+    told(&mut terminal, name, trusted, purpose).map_err(|err| match purpose {
+        Purpose::Install => anyhow!(
             "What is about to be installed could not be shown on the terminal ({err}), so it was \
              not confirmed. Nothing was installed"
-        )
+        ),
+        Purpose::Read => anyhow!("The catalog report could not be shown on the terminal ({err}), so the catalog was not confirmed"),
     })?;
-    confirmed(&mut terminal)
+    Ok(Some(terminal))
 }
 
 /// Tell on `err` each of `damaged`, destinations that show a damaged head,
@@ -256,16 +446,33 @@ fn told_before_refusal(err: &mut impl Write, failed: &anyhow::Error) {
 /// Whether the line typed on `terminal` once the question is written there
 /// is `yes`. What was typed before the question is let go first: a `yes`
 /// typed ahead, with the mnemonic, answers nothing.
-fn confirmed(terminal: &mut impl Terminal) -> Result<bool> {
-    terminal.discard_typed()?;
-    write!(terminal, "Install it? Type yes to continue: ")?;
-    terminal.flush()?;
+fn confirmed(terminal: &mut impl Terminal, purpose: Purpose) -> Result<bool> {
+    question(terminal, purpose)?;
     Ok(terminal.answer()?.trim() == "yes")
+}
+
+fn question(terminal: &mut impl Terminal, purpose: Purpose) -> Result<()> {
+    terminal.discard_typed()?;
+    terminal.write_all(match purpose {
+        Purpose::Install => b"Install it? Type yes to continue: ",
+        Purpose::Read => b"Use it? Type yes to continue: ",
+    })?;
+    terminal.flush()?;
+    Ok(())
 }
 
 /// What a recovery of the backup `name` is about to trust, as `trusted`
 /// says, told before anything is installed.
-fn told(out: &mut impl Write, name: &str, trusted: &Trusted) -> std::io::Result<()> {
+fn told(
+    out: &mut impl Write,
+    name: &str,
+    trusted: &Trusted,
+    purpose: Purpose,
+) -> std::io::Result<()> {
+    let (verb, command, past) = match purpose {
+        Purpose::Install => ("install", "recover", "installed"),
+        Purpose::Read => ("use", "read", "used"),
+    };
     let completed = trusted
         .completed_at
         .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
@@ -275,7 +482,7 @@ fn told(out: &mut impl Write, name: &str, trusted: &Trusted) -> std::io::Result<
         );
     writeln!(
         out,
-        "About to install the catalog of \"{name}\" from {}:",
+        "About to {verb} the catalog of \"{name}\" from {}:",
         escaped_path(Path::new(&trusted.at))
     )?;
     writeln!(
@@ -305,13 +512,13 @@ fn told(out: &mut impl Write, name: &str, trusted: &Trusted) -> std::io::Result<
     if trusted.ask {
         writeln!(
             out,
-            "If you noted a generation while the backup was healthy, recover with --at-least \
+            "If you noted a generation while the backup was healthy, {command} with --at-least \
              GENERATION."
         )?;
     } else {
         writeln!(
             out,
-            "It reaches the generation given with --at-least: it is installed without asking."
+            "It reaches the generation given with --at-least: it is {past} without asking."
         )?;
     }
     out.flush()
@@ -530,14 +737,21 @@ mod tests {
             ("", false),
         ] {
             let mut terminal = Screen::answering(typed);
-            assert_eq!(confirmed(&mut terminal)?, yes, "{typed:?}");
+            assert_eq!(
+                confirmed(&mut terminal, Purpose::Install)?,
+                yes,
+                "{typed:?}"
+            );
             assert_eq!(terminal.shown()?, QUESTION);
         }
         let mut terminal = Screen {
             ahead: "yes\n".to_string(),
             ..Screen::answering("\n")
         };
-        assert!(!confirmed(&mut terminal)?, "a yes typed ahead confirmed");
+        assert!(
+            !confirmed(&mut terminal, Purpose::Install)?,
+            "a yes typed ahead confirmed"
+        );
         assert_eq!(terminal.discarded_at, Some(0));
         Ok(())
     }
@@ -563,7 +777,7 @@ mod tests {
     /// The report of `trusted`, as it is told.
     fn report_of(trusted: &Trusted) -> Result<String> {
         let mut told_out = Vec::new();
-        told(&mut told_out, "t", trusted)?;
+        told(&mut told_out, "t", trusted, Purpose::Install)?;
         Ok(String::from_utf8(told_out)?)
     }
 
@@ -585,7 +799,8 @@ mod tests {
                     err: &mut err,
                     quiet,
                 };
-                let confirmed = confirm_on(console, "t", &asked, || Ok(&mut terminal))?;
+                let confirmed =
+                    confirm_on(console, "t", &asked, || Ok(&mut terminal), Purpose::Install)?;
                 assert_eq!(confirmed, yes, "{answer:?}");
                 assert!(terminal.read);
                 assert_eq!(terminal.shown()?, format!("{report}{QUESTION}"));
@@ -613,7 +828,8 @@ mod tests {
             err: Vec::new(),
             quiet: false,
         };
-        let Err(err) = confirm_on(console, "t", &asked, || Ok(&mut terminal)) else {
+        let Err(err) = confirm_on(console, "t", &asked, || Ok(&mut terminal), Purpose::Install)
+        else {
             return Err(anyhow!("confirmed without the report on the terminal"));
         };
         assert!(format!("{err:#}").contains("not confirmed"), "{err:#}");
@@ -635,7 +851,13 @@ mod tests {
                 err: &mut err,
                 quiet,
             };
-            assert!(confirm_on(console, "t", &reached, not_opened)?);
+            assert!(confirm_on(
+                console,
+                "t",
+                &reached,
+                not_opened,
+                Purpose::Install
+            )?);
             let printed = if quiet {
                 String::new()
             } else {
@@ -677,7 +899,13 @@ mod tests {
             err: &mut err,
             quiet: true,
         };
-        assert!(confirm_on(console, "t", &reached, not_opened)?);
+        assert!(confirm_on(
+            console,
+            "t",
+            &reached,
+            not_opened,
+            Purpose::Install
+        )?);
         let warned = String::from_utf8(err)?;
         let lines: Vec<&str> = warned.lines().collect();
         assert_eq!(lines.len(), 2, "{warned}");
@@ -864,7 +1092,7 @@ mod tests {
                 Selection::default(),
                 move || Ok(Zeroizing::new(phrase)),
                 |trusted| {
-                    told(&mut printed, "t", trusted)?;
+                    told(&mut printed, "t", trusted, Purpose::Install)?;
                     Ok(true)
                 },
             )

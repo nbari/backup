@@ -141,8 +141,9 @@ It has only the options of every command.
 
 ## backup view
 
-Browses the file tree of a version, from the catalog on this machine. `browse`
-is another name for it. It asks for no recovery words.
+Browses the file tree of a version. `browse` is another name for it. By default
+it reads the local catalog without asking for a phrase. With `--from` it asks
+for the recovery phrase and reads a published catalog into private scratch.
 
 ```sh
 backup view mybackup
@@ -157,6 +158,11 @@ listing (`7` or `'#7'`, in quotes).
 | `--version VERSION` | the latest | The version to look at. |
 | `-d`, `--depth LEVELS` | `2` | How many levels to show. `0` shows the whole tree. |
 | `--literal` | off | Takes the path byte for byte. Without it, a path works both as it is and as a listing writes it (`\xNN`, `\\`), and one that could be either is refused. |
+| `--from DESTINATION` | local catalog | Fetch and check a published catalog as in `recover`, then use it from private scratch. |
+| `--generation N` | the latest at the destination | Select a particular publication. Requires `--from`. |
+| `--at-least GENERATION` | none | Refuse older catalogs. A catalog that reaches this generation needs no typed confirmation. Requires `--from`. |
+| `--reference REFERENCE` | founding phrase | Use an added recipient's reference and phrase. Requires `--from`. |
+| `--temp-dir DIR` | system temp | Where the published catalog is staged. Requires `--from`. |
 
 ## backup status
 
@@ -215,16 +221,25 @@ pipes on macOS), which are reported as left out.
 
 | Option | Default | What it does |
 |---|---|---|
-| `-C`, `--into DIR` | required | The directory to restore into. It is made when missing. |
+| `-C`, `--into DIR` | one of `--into` or `--stdout` is required | The directory to restore into. It is made when missing. |
+| `--stdout` | off | Write one regular file to redirected or piped standard output. Requires a target. Conflicts with `--overwrite` and `--wider-modes`. |
+| `--from DESTINATION` | local catalog | Fetch and check a published catalog as in `recover`, then use it from private scratch. |
+| `--generation N` | the latest at the destination | Select a particular publication. Requires `--from`. |
+| `--at-least GENERATION` | none | Refuse older catalogs. A catalog that reaches this generation needs no typed confirmation. Requires `--from`. |
+| `--reference REFERENCE` | founding phrase | Use an added recipient's reference and phrase. Requires `--from`. |
 | `--version VERSION` | the latest | The version to restore from. |
 | `--overwrite` | off | Replaces files, links and pipes that exist, and gives directories that exist their recorded attributes. A directory is never replaced by a file. Without it nothing is replaced, but a directory that exists and is part of the restore can get its recorded attributes, or narrower permissions. |
 | `--wider-modes` | off | Goes on where others may get more access than on record: on a volume that keeps no permissions (FAT), or below a directory that already gives more. Such entries are reported. |
 | `--literal` | off | Takes the path byte for byte, as for `view`. |
-| `--temp-dir DIR` | see below | Where private scratch files are kept. Choose a directory outside the backup's sources. |
+| `--temp-dir DIR` | see below | Where private scratch files are kept. Requires `--into` or `--from`. Choose a directory outside the backup's sources. |
 
 Scratch files go to the configuration directory if you own it and the catalog.
 Otherwise they go to the system's temporary directory, and a `--temp-dir` has to
-be outside the configuration directory.
+be outside the configuration directory. With `--from`, both commands default to
+system temp. An explicit `--temp-dir` must be outside the configuration
+directory and the chosen disk destination. Streaming from a local catalog
+uses no restore scratch. See
+[Reading from one destination](restoring.md#reading-from-one-destination).
 
 ## backup recover
 

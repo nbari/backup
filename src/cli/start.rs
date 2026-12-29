@@ -77,8 +77,8 @@ pub fn start() -> Result<(Action, GlobalArgs)> {
     let config_dir = resolve_config_dir(&matches)?;
     let global_args = GlobalArgs::new(&config_dir, quiet);
 
-    telemetry::init()?;
     let action = handler(&matches)?;
+    telemetry::init_for_output(matches!(action, Action::Restore { into: None, .. }))?;
 
     Ok((action, global_args))
 }
@@ -126,7 +126,7 @@ const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
     ("recipient", &["config"]),
     ("unseal", &["config", "sealed", "file", "key-file"]),
     ("verify", &["config", "temp-dir"]),
-    ("view", &["config", "target"]),
+    ("view", &["config", "target", "temp-dir"]),
     ("show", &["config"]),
     ("status", &["config"]),
 ];

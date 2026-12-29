@@ -1,5 +1,5 @@
 use anyhow::Result;
-use backup::cli::{actions, actions::Action, exit, start};
+use backup::cli::{actions, actions::Action, exit, globals::GlobalArgs, start};
 use std::{io::Write, process::ExitCode};
 
 #[tokio::main]
@@ -19,6 +19,32 @@ async fn run() -> Result<()> {
     // Start the program
     let (action, globals) = start()?;
 
+    if matches!(
+        action,
+        Action::View { from: Some(_), .. }
+            | Action::Restore { from: Some(_), .. }
+            | Action::Restore { into: None, .. }
+    ) {
+        let streaming = matches!(action, Action::Restore { into: None, .. });
+        // Poll the command first: the phrase prompt itself has no scratch yet
+        // and keeps the terminal's usual interrupt behavior.
+        return tokio::select! {
+            biased;
+            result = execute(action, globals) => result,
+            interrupt = tokio::signal::ctrl_c() => {
+                interrupt?;
+                if streaming {
+                    Err(anyhow::anyhow!("Interrupted. Standard output is incomplete."))
+                } else {
+                    Err(anyhow::anyhow!("Interrupted"))
+                }
+            }
+        };
+    }
+    execute(action, globals).await
+}
+
+async fn execute(action: Action, globals: GlobalArgs) -> Result<()> {
     // Handle the action
     match action {
         Action::New { .. } => actions::new::handle(action, &globals)?,
@@ -26,7 +52,7 @@ async fn run() -> Result<()> {
         Action::Status { .. } => actions::status::handle(action, &globals)?,
         Action::Prune { .. } => actions::prune::handle(action, &globals).await?,
         Action::Run { .. } => actions::run::handle(action, globals).await?,
-        Action::View { .. } => actions::view::handle(action, &globals)?,
+        Action::View { .. } => actions::view::handle(action, &globals).await?,
         Action::Edit { .. } => actions::edit::handle(action, &globals)?,
         Action::Export { .. } => actions::export::handle(action, &globals)?,
         Action::Restore { .. } => actions::restore::handle(action, &globals).await?,

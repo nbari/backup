@@ -143,6 +143,77 @@ async fn release_051_recovers_in_staging_with_either_phrase() -> Result<()> {
 }
 
 #[tokio::test]
+async fn release_051_restores_from_either_published_destination_without_installing() -> Result<()> {
+    use crate::engine::{
+        recover::{CONFIRMED, ReadFrom, Selection},
+        restore::restore_from_publication,
+    };
+
+    let _guard = RECORDED_PREFIX.lock().await;
+    let capture = Capture::read()?;
+    let [_, peer] = &capture.destinations;
+    let source = TempRoot::new()?;
+    capture.disk(source.path())?;
+    let disk = source.path().to_str().context("disk target")?;
+    let served = peer.serve(&peer.target)?;
+    let disk_objects = tree(source.path())?;
+    let remote_objects = served.objects();
+    let host = TempRoot::new()?;
+    let config = host.path().join("no-config");
+    let scratch = host.path().join("scratch");
+    fs::create_dir(&scratch)?;
+
+    for target in [disk, &peer.target] {
+        for (phrase, reference) in [
+            (FOUNDING_PHRASE, None),
+            (OTHER_PHRASE, Some(capture.reference.clone())),
+        ] {
+            let from = ReadFrom {
+                destination: target.to_string(),
+                selection: Selection {
+                    generation: Some(9),
+                    at_least: Some(9),
+                },
+                reference,
+            };
+            let backup = from
+                .read(
+                    &config,
+                    Some(&scratch),
+                    None,
+                    || Ok(Zeroizing::new(phrase.to_owned())),
+                    async |trusted| CONFIRMED(trusted),
+                    |_| {},
+                )
+                .await?;
+            assert_eq!(backup.catalog.format()?, crate::db::sqlite::CATALOG_FORMAT);
+            let result = async {
+                for version in [2, 3, 4, 6] {
+                    capture
+                        .saved_snapshot(version)?
+                        .restore_with(
+                            &config,
+                            backup.catalog.clone(),
+                            async |selection, options| {
+                                restore_from_publication(&backup, selection, options, None).await
+                            },
+                        )
+                        .await?;
+                }
+                Ok(())
+            }
+            .await;
+            backup.finish(result)?;
+            assert!(!config.exists());
+            assert!(fs::read_dir(&scratch)?.next().is_none());
+            assert_eq!(tree(source.path())?, disk_objects);
+            assert_eq!(served.objects(), remote_objects);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn release_051_verify_accepts_only_the_recovered_image_sibling() -> Result<()> {
     use crate::engine::{
         lock::CatalogLock,

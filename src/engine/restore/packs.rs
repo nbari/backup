@@ -12,7 +12,10 @@ use crate::{
         s3::error::{Kind, Op, S3Error},
         spool::{Scratch, Spool, Spooled},
     },
-    utils::{chunk::PackKey, hash::BlobDigest},
+    utils::{
+        chunk::{ChunkHash, PackKey},
+        hash::BlobDigest,
+    },
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
@@ -74,6 +77,24 @@ impl PackKeys {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    pub(super) fn open_encoding(
+        &self,
+        catalog: &SqliteCatalog,
+        (private_key, naming_key): (&StaticSecret, &[u8; 32]),
+        (key_id, seq): (i64, u64),
+        (hash, size): (ChunkHash, usize),
+        digest: BlobDigest,
+        bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        ensure!(
+            BlobDigest::of(bytes) == digest,
+            "encoding hash does not match"
+        );
+        self.with_key(catalog, private_key, key_id, |key| {
+            Ok(key.open(seq, naming_key, hash, size, bytes)?.plaintext)
+        })
     }
 
     fn with_key<T>(
@@ -744,26 +765,18 @@ fn open(
         ensure!(got != 0, "encoding is missing from the fetched range");
         filled += got;
     }
-    ensure!(
-        BlobDigest::of(&bytes) == encoding.digest,
-        "encoding hash does not match"
-    );
     let catalog = context
         .catalog
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    context
-        .keys
-        .with_key(&catalog, &context.private_key, encoding.key, |key| {
-            let opened = key.open(
-                encoding.seq,
-                &context.naming_key,
-                encoding.hash,
-                encoding.size,
-                &bytes,
-            )?;
-            Ok(opened.plaintext)
-        })
+    context.keys.open_encoding(
+        &catalog,
+        (&context.private_key, &context.naming_key),
+        (encoding.key, encoding.seq),
+        (encoding.hash, encoding.size),
+        encoding.digest,
+        &bytes,
+    )
 }
 
 #[cfg(test)]
@@ -1054,7 +1067,7 @@ mod tests {
         assert_eq!(plan.bytes_needed(pack.id)?, 0);
         directory.reader_still_running = !reads.wait_for_readers(Duration::ZERO).await;
         let mut report = RestoreReport::default();
-        finish_scratch(&directory, Ok(()), &mut report)?;
+        finish_scratch(&mut directory, Ok(()), &mut report)?;
         assert!(
             directory
                 .path()

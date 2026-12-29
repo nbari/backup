@@ -135,6 +135,8 @@ pub enum Action {
         wait: bool,
     },
     View {
+        from: Option<crate::engine::recover::ReadFrom>,
+        temp_dir: Option<PathBuf>,
         name: String,
         depth: usize,
         version: Option<i64>,
@@ -171,13 +173,14 @@ pub enum Action {
         temp_dir: Option<PathBuf>,
     },
     Restore {
+        from: Option<crate::engine::recover::ReadFrom>,
         temp_dir: Option<PathBuf>,
         name: String,
         target: Option<OsString>,
         /// The path of `target` as its bytes alone.
         literal: bool,
         version: Option<i64>,
-        into: PathBuf,
+        into: Option<PathBuf>,
         overwrite: bool,
         /// Restore onto a volume that gives entries more access than asked.
         wider_modes: bool,

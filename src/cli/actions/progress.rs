@@ -73,6 +73,7 @@ fn enabled(action: &Action, quiet: bool, terminal: bool) -> bool {
                 }
                 | Action::Restore { .. }
                 | Action::Recover { .. }
+                | Action::View { from: Some(_), .. }
         )
 }
 

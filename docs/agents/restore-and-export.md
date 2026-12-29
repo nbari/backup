@@ -2,6 +2,25 @@
 
 ## Restore
 
+`restore --from` selects from the checked private publication shared with
+`view --from`. Directory restore protects the configuration directory, its
+catalog, locks and key cache by path, the sidecars beside the resolved
+catalog, the scratch catalog directory, and the recorded disk destinations.
+It also protects the current path of the selected destination. If a recorded
+path cannot be looked up, directory restore refuses and suggests `--stdout`
+or another account. Restore plans reads against the selected destination alone
+and keeps the confirmed image for all pack reads.
+
+`restore --stdout` requires an exact regular-file target. It pages the file's
+manifest in sequence, tries counted copies first, and uses the same encoding
+digest and authenticated chunk opener as directory restore. It checks file
+length and the keyed content digest before emitting the final chunk. A
+bounded channel feeds the verified chunks to a writer thread so Ctrl-C can
+release the catalog and scratch while output is blocked. A failed chunk or
+stdout write returns an incomplete-output error. Streaming from a local
+catalog uses no scratch.
+
+
 `restore` (`src/engine/restore`) opens the catalog read-only and shares its
 reader lock. It
 resolves the version and the files before the mnemonic is asked for, and checks

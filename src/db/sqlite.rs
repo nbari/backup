@@ -43,7 +43,6 @@ pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use delete_intents::{DeleteIntent, DeleteMode, DeleteWait};
 pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
-#[cfg(test)]
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, RecipientWrap, WriteIntent};
@@ -673,6 +672,7 @@ pub(crate) struct RestoreAttributes {
 }
 
 pub(crate) struct RestoreSnapshot {
+    pub exact_file: bool,
     pub version: i64,
     pub files: Vec<RestoreEntry>,
     pub others: Vec<ScannedEntry>,
@@ -744,6 +744,15 @@ impl SqliteCatalog {
     /// Returns an error if the connection pool cannot be created, or if the
     /// catalog is not in the format this version supports.
     pub fn open(db_path: &Path) -> Result<Self> {
+        Self::open_writable(db_path, true)
+    }
+
+    /// A private recovery reader adopts a staging image in DELETE mode.
+    pub(crate) fn open_private_writable(db_path: &Path) -> Result<Self> {
+        Self::open_writable(db_path, false)
+    }
+
+    fn open_writable(db_path: &Path, wal: bool) -> Result<Self> {
         let db_path = &catalog_file(db_path)?;
         // Look before touching anything: the pool switches the database to WAL,
         // and a database that is not a catalog in this format stays as it is.
@@ -751,7 +760,7 @@ impl SqliteCatalog {
             let conn = probe::open(db_path)?;
             check_catalog_format(&conn, db_path)?;
         }
-        let pool = create_connection_pool(db_path)?;
+        let pool = create_connection_pool(db_path, wal)?;
         Ok(Self {
             db_path: db_path.clone(),
             pool,
@@ -3333,7 +3342,7 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn writable_manager(db_file: &Path) -> SqliteConnectionManager {
+fn writable_manager(db_file: &Path, wal: bool) -> SqliteConnectionManager {
     // A commit is on disk when it returns (`synchronous = FULL`): what a command
     // does next relies on it. The pack map, wraps and write intent must survive
     // a power failure before a pack is sent. Its copy counts once the commit
@@ -3342,9 +3351,11 @@ fn writable_manager(db_file: &Path) -> SqliteConnectionManager {
     // setting does nothing).
     SqliteConnectionManager::file(db_file)
         .with_flags(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .with_init(|conn| {
+        .with_init(move |conn| {
             catalog_cache(conn)?;
-            enable_wal(conn)?;
+            if wal {
+                enable_wal(conn)?;
+            }
             conn.execute_batch(
                 "PRAGMA synchronous = FULL;
                  PRAGMA fullfsync = ON;
@@ -3353,10 +3364,10 @@ fn writable_manager(db_file: &Path) -> SqliteConnectionManager {
         })
 }
 
-fn create_connection_pool(db_file: &Path) -> Result<Arc<Pool<CatalogManager>>> {
+fn create_connection_pool(db_file: &Path, wal: bool) -> Result<Arc<Pool<CatalogManager>>> {
     pool_of(
         CatalogManager {
-            sqlite: writable_manager(db_file),
+            sqlite: writable_manager(db_file, wal),
             reader: None,
         },
         Arc::new(pool_threads()),
@@ -8328,14 +8339,14 @@ mod tests {
 
     #[test]
     fn writable_pool_refuses_non_wal_and_never_creates_a_missing_file() -> Result<()> {
-        let result = writable_manager(Path::new(":memory:")).connect();
+        let result = writable_manager(Path::new(":memory:"), true).connect();
         assert!(result.is_err(), "lent a connection in memory journal mode");
         let err = result.err().ok_or_else(|| anyhow!("missing WAL refusal"))?;
         assert!(err.to_string().contains("Cannot enable WAL"), "{err}");
         assert!(err.to_string().contains("memory"), "{err}");
         let dir = tempfile::tempdir()?;
         let missing = dir.path().join("missing.db");
-        assert!(writable_manager(&missing).connect().is_err());
+        assert!(writable_manager(&missing, true).connect().is_err());
         assert!(!missing.try_exists()?);
         Ok(())
     }

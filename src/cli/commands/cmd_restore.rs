@@ -1,9 +1,9 @@
 use crate::cli::commands::validators;
-use clap::{Arg, ArgAction, Command, value_parser};
+use clap::{Arg, ArgAction, ArgGroup, Command, value_parser};
 use std::{ffi::OsString, path::PathBuf};
 
 pub fn command() -> Command {
-    Command::new("restore")
+    super::cmd_recover::read_from(Command::new("restore")
         .about("Restore files from a backup into a directory")
         .long_about(
             "Restore files from a backup into a directory.\n\n\
@@ -18,7 +18,14 @@ pub fn command() -> Command {
              --overwrite is given: then a file, a link or a pipe is replaced, and a \
              directory that exists takes the mode, owner and time on record. A directory \
              made on the way that is not restored itself is mode 0700.\n\n\
-             The recovery mnemonic is asked for.",
+             The recovery mnemonic is asked for. With --from, the published catalog is fetched \
+             into private scratch and checked like `recover`. Only the chosen destination \
+             supplies file bytes. This takes longer for many individual files because each \
+             command fetches the catalog. For longer work, use `recover` into a separate \
+             configuration directory.\n\n\
+             Use --stdout with one regular file and redirect or pipe the verified bytes. \
+             If a later chunk fails, the stream is incomplete and the command fails. \
+             Use --stdout for one regular file if --into cannot check a recorded backup path.",
         )
         .arg(
             Arg::new("name")
@@ -46,14 +53,20 @@ pub fn command() -> Command {
                 .short('C')
                 .long("into")
                 .help("Directory to restore into (created if missing)")
-                .required(true)
                 .value_parser(value_parser!(PathBuf)),
         )
+        .arg(Arg::new("stdout").long("stdout")
+            .help("Write one regular file to standard output. Requires TARGET and redirected or piped output")
+            .action(ArgAction::SetTrue).requires("target")
+            .conflicts_with_all(["overwrite", "wider-modes"]))
+        .group(ArgGroup::new("output").args(["into", "stdout"]).required(true))
+        .group(ArgGroup::new("scratch-output").args(["into", "from"]).multiple(true))
         .arg(
             Arg::new("temp-dir")
                 .long("temp-dir")
                 .value_name("DIR")
-                .help("Where the private .backup-scratch-* directory holds the plan and pack reads over 4 MiB. A killed restore leaves it behind. Choose a directory outside the backup sources. Defaults to the configuration directory if you own both that directory and the catalog. Otherwise it defaults to system temp and any explicit directory must be outside the configuration directory")
+                .help("Where private scratch holds the restore plan and large pack reads, or the fetched catalog with --from. Requires --into or --from. A killed restore can leave scratch behind. Choose a directory outside the backup sources. Defaults to the configuration directory if you own both that directory and the catalog. Otherwise it defaults to system temp and any explicit directory must be outside the configuration directory. With --from, it defaults to system temp and must be outside the configuration directory and selected disk destination")
+                .requires("scratch-output")
                 .value_parser(value_parser!(PathBuf)),
         )
         .arg(
@@ -80,6 +93,7 @@ pub fn command() -> Command {
                 )
                 .action(ArgAction::SetTrue),
         )
+    )
 }
 
 #[cfg(test)]
@@ -102,6 +116,48 @@ mod tests {
                 .try_get_matches_from(vec!["restore", "demo"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn restore_output_and_from_requirements() -> Result<()> {
+        for args in [
+            vec!["restore", "demo", "--stdout"],
+            vec!["restore", "demo", "7", "--stdout", "--into", "/tmp/out"],
+            vec!["restore", "demo", "7", "--stdout", "--overwrite"],
+            vec!["restore", "demo", "7", "--stdout", "--wider-modes"],
+            vec![
+                "restore",
+                "demo",
+                "7",
+                "--stdout",
+                "--temp-dir",
+                "/tmp/work",
+            ],
+            vec!["restore", "demo", "7", "--stdout", "--generation", "1"],
+            vec!["restore", "demo", "7", "--stdout", "--at-least", "1"],
+            vec!["restore", "demo", "7", "--stdout", "--reference", "ref"],
+        ] {
+            assert!(command().try_get_matches_from(&args).is_err(), "{args:?}");
+        }
+        let matches = command().try_get_matches_from([
+            "restore",
+            "demo",
+            "7",
+            "--stdout",
+            "--from",
+            "/disk",
+            "--temp-dir",
+            "/tmp/work",
+            "--generation",
+            "2",
+            "--at-least",
+            "1",
+            "--reference",
+            "ref",
+        ])?;
+        assert!(matches.get_flag("stdout"));
+        assert_eq!(matches.get_one::<u64>("generation"), Some(&2));
+        Ok(())
     }
 
     #[test]
