@@ -67,6 +67,7 @@ pub fn command() -> Command {
                 .value_parser(validators::is_alphanumeric())
                 .required(true),
         )
+        .args(reporting_args())
         .args(ignore_args())
         .arg(
             Arg::new("dry-run")
@@ -130,6 +131,18 @@ pub fn command() -> Command {
                 .help("Wait for another command that is changing this backup, instead of failing")
                 .action(ArgAction::SetTrue),
         )
+}
+
+fn reporting_args() -> [Arg; 2] {
+    [
+        Arg::new("strict")
+            .long("strict")
+            .help("Exit 3 if the completed run had unreadable paths or torn files")
+            .long_help("Exit 3 if the completed run had unreadable paths or torn files. A named file (-f) confirmed missing counts as deleted and leaves an otherwise successful run at exit 0.")
+            .conflicts_with("dry-run")
+            .action(ArgAction::SetTrue),
+        super::validators::s3_limit().conflicts_with("dry-run"),
+    ]
 }
 
 fn ignore_args() -> [Arg; 3] {

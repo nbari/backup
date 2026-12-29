@@ -1488,6 +1488,8 @@ mod tests {
         })?;
         let globals = GlobalArgs::new(&cfg, true);
         let run = Action::Run {
+            strict: false,
+            s3_limits: Vec::new(),
             json: false,
             name: "t".to_string(),
             gitignore: false,
@@ -1548,6 +1550,8 @@ mod tests {
                 destinations: vec![dest.to_string_lossy().into_owned()],
             })?;
             let run = Action::Run {
+                strict: false,
+                s3_limits: Vec::new(),
                 json: false,
                 name: name.to_string(),
                 gitignore: false,

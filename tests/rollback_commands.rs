@@ -241,6 +241,33 @@ fn destination_enrollment_checks_the_matching_reader_gate() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn prune_holds_the_writer_lock_at_its_confirmation_prompt() -> Result<()> {
+    let b = Backup::new()?;
+    success(&mut command(&b.cfg, &["run", "t"]))?;
+    fs::write(&b.source, b"second version")?;
+    success(&mut command(&b.cfg, &["run", "t"]))?;
+
+    terminal::answer(
+        command(&b.cfg, &["prune", "t", "--keep-last", "1"]),
+        b"Type yes to continue: ",
+        "yes",
+        async {
+            let out = command(&b.cfg, &["run", "t"]).output()?;
+            assert_eq!(out.status.code(), Some(75), "{out:?}");
+            Ok(())
+        },
+    )
+    .await?;
+    let report: serde_json::Value =
+        serde_json::from_str(&success(&mut command(&b.cfg, &["status", "t", "--json"]))?)?;
+    assert_eq!(
+        report.pointer("/versions/pruned"),
+        Some(&serde_json::Value::from(1))
+    );
+    Ok(())
+}
+
 fn first(path: &Path) -> Result<PathBuf> {
     Ok(fs::read_dir(path)?
         .next()
@@ -261,7 +288,10 @@ fn repair_prune_and_changing_edit_continue_past_live_rollback() -> Result<()> {
     fs::write(&b.source, b"second version")?;
     success(&mut command(&b.cfg, &["run", "t"]))?;
     crash::interrupt(&b.cfg, "spill")?;
-    let result = success(&mut command(&b.cfg, &["prune", "t", "--keep-last", "1"]))?;
+    let result = success(&mut command(
+        &b.cfg,
+        &["prune", "t", "--yes", "--keep-last", "1"],
+    ))?;
     anyhow::ensure!(result.contains("Removed 1 version(s)"), "{result}");
 
     let extra = b.root.join("extra");

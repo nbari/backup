@@ -86,7 +86,7 @@ impl SqliteCatalog {
     pub(crate) fn mark_retention(
         &self,
         scratch: &Path,
-        mut keep: impl FnMut(i64, bool) -> Result<bool>,
+        mut keep: impl FnMut(i64, i64, bool) -> Result<bool>,
     ) -> Result<RetentionMark> {
         let mut mark = self.open_retention_mark(scratch)?;
         prepare_mark(&mark.conn, &mark.scratch)?;
@@ -168,7 +168,7 @@ fn attach_mark(conn: &Connection, scratch: &Path) -> Result<()> {
 
 pub(super) fn fill_mark(
     tx: &Transaction<'_>,
-    keep: &mut impl FnMut(i64, bool) -> Result<bool>,
+    keep: &mut impl FnMut(i64, i64, bool) -> Result<bool>,
 ) -> Result<()> {
     let mut kept = tx.prepare("INSERT INTO mark.Kept VALUES (?1)")?;
     let mut expired = tx.prepare("INSERT INTO mark.Expired VALUES (?1)")?;
@@ -179,7 +179,7 @@ pub(super) fn fill_mark(
             latest,
         } = record
         {
-            let keep = keep(completed_at, latest)? || latest;
+            let keep = keep(id, completed_at, latest)? || latest;
             (if keep { &mut kept } else { &mut expired }).execute([id])?;
         }
         Ok(())

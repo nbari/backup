@@ -13,6 +13,7 @@
 pub mod local;
 pub mod retention;
 pub mod s3;
+pub(crate) mod space;
 pub mod spool;
 
 #[cfg(test)]

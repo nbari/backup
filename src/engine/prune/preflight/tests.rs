@@ -217,6 +217,8 @@ impl Fixture {
     async fn run(&self) -> Result<()> {
         actions::run::handle(
             Action::Run {
+                strict: false,
+                s3_limits: Vec::new(),
                 json: false,
                 name: "t".into(),
                 gitignore: false,
@@ -249,6 +251,7 @@ impl Fixture {
     ) -> Result<()> {
         actions::prune::handle(
             Action::Prune {
+                yes: true,
                 abandon: None,
                 json: false,
                 name: "t".into(),
@@ -1640,6 +1643,7 @@ async fn live_prune_with_routine_key_reclaims_both_destinations_and_restores_kep
     );
     actions::prune::handle(
         Action::Prune {
+            yes: true,
             abandon: None,
             json: false,
             name: "t".into(),
@@ -1819,6 +1823,7 @@ async fn live_prune_refuses_aws_overrides_with_either_config_before_s3_requests(
         let cfg = PathBuf::from(cfg);
         let rejected = actions::prune::handle(
             Action::Prune {
+                yes: true,
                 abandon: None,
                 json: false,
                 name: "t".into(),
@@ -1964,6 +1969,7 @@ async fn live_prune_at_a_disk_that_refuses_writes_changes_nothing() -> Result<()
     let prune = || {
         actions::prune::handle(
             Action::Prune {
+                yes: true,
                 abandon: None,
                 json: false,
                 name: "t".into(),
@@ -2219,6 +2225,7 @@ async fn full_prune_overlaps_pack_reads_and_stops_at_the_first_s3_denial() -> Re
             },
             actions::prune::handle(
                 Action::Prune {
+                    yes: true,
                     abandon: None,
                     json: false,
                     name: "t".into(),

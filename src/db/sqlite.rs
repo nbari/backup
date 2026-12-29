@@ -46,10 +46,10 @@ pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, RecipientWrap, WriteIntent};
-pub(crate) use prune::PruneRecord;
 pub(crate) use prune::{
     OrphanSummary, PackChecks, PackRead, PackRetirements, PlannedPrune, RepackLimits, RetentionMark,
 };
+pub(crate) use prune::{PruneRecord, SelectionSummary};
 pub use recipients::{Begun, Recipient, RecipientState, Unwrapped};
 pub(crate) use scan_files::{AttributeLook, SCAN_BATCH, ScanFile, ScanFiles};
 pub use status::{

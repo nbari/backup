@@ -115,6 +115,7 @@ pub enum Action {
     },
     Status {
         name: String,
+        s3_limits: Vec<(i64, u64)>,
         /// Print one JSON object instead of text.
         json: bool,
         /// A latest version older than this is not ok.
@@ -125,6 +126,7 @@ pub enum Action {
     },
     Prune {
         name: String,
+        yes: bool,
         abandon: Option<[i64; 2]>,
         json: bool,
         policy: crate::engine::prune::Retention,
@@ -138,6 +140,8 @@ pub enum Action {
     },
     Run {
         name: String,
+        strict: bool,
+        s3_limits: Vec<(i64, u64)>,
         json: bool,
         gitignore: bool,
         no_ignore: bool,

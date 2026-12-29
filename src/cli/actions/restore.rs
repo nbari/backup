@@ -552,6 +552,8 @@ mod tests {
         let globals = GlobalArgs::new(&cfg, true);
         run::handle(
             Action::Run {
+                strict: false,
+                s3_limits: Vec::new(),
                 json: false,
                 name: "t".into(),
                 gitignore: false,

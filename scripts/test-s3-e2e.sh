@@ -244,7 +244,7 @@ grep -q "across 2 destination(s)" "$second/verify.log" ||
   fail "verify said: $(shown "$second/verify.log")"
 
 status=0
-timeout 60 "$bin" -c "$cfg" prune added --keep-last 1 >"$second/prune.log" 2>&1 || status=$?
+timeout 60 "$bin" -c "$cfg" prune added --yes --keep-last 1 >"$second/prune.log" 2>&1 || status=$?
 check_prune added "$second/prune.log"
 [[ "$status" == 0 ]] || fail "prune exited ${status}: $(shown "$second/prune.log")"
 if ! grep -qFx "${added}: S3: versioning never set; MFA Delete absent; Object Lock off." "$second/prune.log" ||
@@ -304,7 +304,7 @@ cp "$cfg/proof.db" "$third/before.db"
 disk_checksums >"$third/before.disk"
 s3_request "$bucket?list-type=2&prefix=$damage_prefix/" >"$third/before.xml"
 status=0
-timeout 60 "$bin" -c "$cfg" prune proof --keep-last 1 --json >"$third/prune.json" || status=$?
+timeout 60 "$bin" -c "$cfg" prune proof --yes --keep-last 1 --json >"$third/prune.json" || status=$?
 [[ "$status" == 1 ]] || fail "same-size damage gave prune status $status"
 grep -q 'verify --deep --repair' "$third/prune.json" ||
   fail "prune did not report repair"
@@ -313,7 +313,7 @@ cmp "$cfg/proof.db" "$third/before.db" || fail "refused prune changed the catalo
 s3_request "$bucket?list-type=2&prefix=$damage_prefix/" >"$third/after.xml"
 cmp "$third/before.xml" "$third/after.xml" || fail "refused prune changed the bucket"
 disk_checksums | cmp - "$third/before.disk" || fail "refused prune changed disk objects"
-timeout 60 "$bin" -c "$cfg" prune proof --keep-last 1 --sizes-only --json >"$third/sizes.json"
+timeout 60 "$bin" -c "$cfg" prune proof --yes --keep-last 1 --sizes-only --json >"$third/sizes.json"
 python3 - "$third/sizes.json" <<'PY'
 import json
 import sys

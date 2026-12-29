@@ -260,6 +260,7 @@ async fn newer_catalog_names_its_release_without_changing_either_image() -> Resu
     );
     let globals = GlobalArgs::new(home, true);
     let action = Action::Status {
+        s3_limits: Vec::new(),
         name: "t".to_owned(),
         json: true,
         max_age: None,

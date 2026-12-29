@@ -54,10 +54,13 @@ admission. `without_latest_catalog` checks the latest version by the seal rule.
 
 ## Status
 
-`status` (`engine::status`, `SqliteCatalog::status`) reads the catalog alone
-in one read transaction under the readers' lock: no destination, mnemonic
-or scratch, and the catalog and the key cache are left unchanged (a first
-reader can create the empty `{name}.read` and SQLite's side files). Per
+`status` (`engine::status`, `SqliteCatalog::status`) reads a catalog snapshot
+under the readers' lock, and releases it before the concurrent disk space
+checks. The checks share a two-second deadline and an overdue check can
+outlive the report. S3 usage comes from recorded objects. The command
+uses no mnemonic or scratch, and leaves the catalog and key cache
+unchanged (a first reader can create the empty `{name}.read` and SQLite's
+side files). Per
 destination it reports holding and the seal by the
 `VersionSeals` rule, unconfirmed writes, conflicts, publication credit and
 pending prune deletes. It counts owed chunks only at an enrolled destination

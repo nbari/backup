@@ -660,6 +660,8 @@ async fn migration_show_and_dry_run_and_read_only_edit() -> Result<()> {
     let err = refusal(
         run::handle(
             Action::Run {
+                strict: false,
+                s3_limits: Vec::new(),
                 json: false,
                 name: "t".to_owned(),
                 gitignore: false,
@@ -718,6 +720,8 @@ async fn migration_copy_and_read_lock_are_reserved_in_a_run() -> Result<()> {
     fs::write(&copy, b"copy contents")?;
     run::handle(
         Action::Run {
+            strict: false,
+            s3_limits: Vec::new(),
             json: false,
             name: "t".to_owned(),
             gitignore: false,
@@ -930,6 +934,7 @@ fn migration_status_refuses_an_older_catalog_and_is_busy_during_a_migration() ->
     let globals = GlobalArgs::new(dir.path(), false);
     let status = || {
         let action = Action::Status {
+            s3_limits: Vec::new(),
             name: "t".to_owned(),
             json: true,
             max_age: None,
@@ -985,6 +990,8 @@ const BEHIND: Formats = Formats {
 
 fn a_run() -> crate::cli::actions::Action {
     crate::cli::actions::Action::Run {
+        strict: false,
+        s3_limits: Vec::new(),
         json: false,
         name: "t".to_owned(),
         gitignore: false,
@@ -1078,6 +1085,7 @@ async fn migration_every_writing_command_brings_the_catalog_forward() -> Result<
     let limits = crate::engine::prune::RepackLimits::default();
     prune::handle(
         Action::Prune {
+            yes: true,
             abandon: None,
             json: false,
             name: "t".to_owned(),

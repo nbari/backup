@@ -39,14 +39,21 @@ pub(crate) struct Request<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum Event<'a> {
     Phase(&'a str),
+    BeforePackChecks,
     ContentWarning(&'a str),
     PackReads(&'a [PackRead]),
+    Plan {
+        selection: &'a crate::db::sqlite::SelectionSummary,
+        confirm: bool,
+    },
     Summary(&'a Summary),
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub(crate) struct Summary {
     pub versions: u64,
+    #[serde(skip)]
+    pub selection: Option<crate::db::sqlite::SelectionSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<content::Report>,
     pub retention_warning: Option<String>,
@@ -131,6 +138,20 @@ impl DestinationSummary {
 }
 
 impl Summary {
+    fn report_selection(
+        &mut self,
+        selection: crate::db::sqlite::SelectionSummary,
+        confirm: bool,
+        emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+    ) -> Result<()> {
+        emit(Event::Plan {
+            selection: &selection,
+            confirm,
+        })?;
+        self.selection = Some(selection);
+        Ok(())
+    }
+
     fn pending(&self) -> bool {
         self.retention_pending.is_some()
             || self.destinations.iter().any(|at| !at.reasons.is_empty())
@@ -299,10 +320,9 @@ async fn run_locked(
     let directory = scratch_directory(request.config)?;
     let scratch = Scratch::ready(directory.path())?;
     let inspected = admitted.inspect(directory.path(), &clock).await?;
-    let readonly = Recorder::new(admitted.catalog.clone(), lock.clone());
     let key = admitted.key.clone();
     let publisher = Publisher {
-        recorder: &readonly,
+        recorder: &Recorder::new(admitted.catalog.clone(), lock.clone()),
         config_dir: request.config,
         name: request.name,
         key: &key,
@@ -321,10 +341,12 @@ async fn run_locked(
     .await?;
     describe_buckets(&admitted, inspected.as_ref(), clean.is_some(), &mut emit)?;
     if let Some(clean) = clean {
+        summary.report_selection(admitted.catalog.retained_selection()?, false, &mut emit)?;
         summary.destinations = clean.destinations;
         report_zero_reads(&admitted, &mut summary, &mut emit)?;
         return emit(Event::Summary(&summary));
     }
+    emit(Event::BeforePackChecks)?;
     let check_file = tempfile::NamedTempFile::new_in(directory.path())?;
     let checks = request
         .deep
@@ -375,6 +397,36 @@ async fn run_locked(
         .execute(request, now, &mut emit, prepared_mark, history.as_ref())
         .await;
     prune.finish(history.as_ref(), done, &mut emit)
+}
+
+fn report_plan(
+    request: &Request<'_>,
+    catalog: &SqliteCatalog,
+    directory: &Path,
+    now: Timestamp,
+    prepared: &mut Option<PreparedMark>,
+    summary: &mut Summary,
+    emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
+    let plan = if Selection::new(request.policy, now).active() {
+        if prepared.is_none() {
+            *prepared = Some(PreparedMark::new(
+                catalog,
+                directory,
+                request.policy,
+                &request.limits,
+                now,
+            )?);
+        }
+        prepared
+            .as_ref()
+            .context("Missing retention plan")?
+            .plan
+            .selection_summary()?
+    } else {
+        catalog.retained_selection()?
+    };
+    summary.report_selection(plan, true, emit)
 }
 
 enum Deletion {
@@ -507,7 +559,15 @@ async fn prove_content(
     if content.planned_reads.is_empty() {
         report_zero_reads(admitted, summary, emit)?;
     }
-    Ok(())
+    report_plan(
+        request,
+        &admitted.catalog,
+        directory,
+        now,
+        prepared_mark,
+        summary,
+        emit,
+    )
 }
 
 fn report_zero_reads(
@@ -590,9 +650,9 @@ impl PreparedMark {
         let mut selection = Selection::new(policy, now);
         let active = selection.active();
         let file = tempfile::NamedTempFile::new_in(directory)?;
-        let plan = catalog.plan_prune(file.path(), limits, |time, latest| {
+        let plan = catalog.plan_prune(file.path(), limits, |id, time, latest| {
             if active {
-                selection.keep(time, latest)
+                selection.keep_version(id, time, latest)
             } else {
                 Ok(true)
             }
@@ -820,7 +880,7 @@ impl<'a> Prune<'a> {
                 self.summary.retention_pending = Some(format!("{error:#}"));
                 return Ok(());
             }
-            if let Err(error) = self.retire(request, now, prepared_mark).await {
+            if let Err(error) = self.retire(request, now, prepared_mark, emit).await {
                 self.summary.retention_pending = Some(format!("{error:#}"));
                 return Ok(());
             }
@@ -907,12 +967,8 @@ impl<'a> Prune<'a> {
         request: &Request<'_>,
         now: Timestamp,
         prepared_mark: Option<PreparedMark>,
+        emit: &mut impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<()> {
-        let content = self
-            .summary
-            .content
-            .as_mut()
-            .context("Missing prune content report")?;
         let prepared = match prepared_mark {
             Some(prepared) if prepared.plan.unchanged()? => prepared,
             stale => {
@@ -936,10 +992,22 @@ impl<'a> Prune<'a> {
                 )?
             }
         };
-        if !prepared.plan.has_work() {
-            return Ok(());
+        let mut selection = prepared.plan.selection_summary()?;
+        if let Some(initial) = &self.summary.selection {
+            // Show the pending bytes from before this invocation's settlement.
+            for site in &mut selection.destinations {
+                if let Some(before) = initial
+                    .destinations
+                    .iter()
+                    .find(|before| before.id == site.id)
+                {
+                    site.pending_cleanup_bytes = before.pending_cleanup_bytes;
+                }
+            }
         }
-        if let Some(checks) = self.checks
+        let work = prepared.plan.has_work();
+        if work
+            && let Some(checks) = self.checks
             && !prepared.verified
         {
             if !prepared
@@ -950,10 +1018,25 @@ impl<'a> Prune<'a> {
             }
             // The canaries have already run. A new counted candidate needs
             // another invocation's read-only preflight before it can count.
-            content.kept_content_verified = false;
+            self.summary
+                .content
+                .as_mut()
+                .context("Missing prune content report")?
+                .kept_content_verified = false;
             checks.use_for_selection(&prepared.plan)?;
             content::missing(&prepared.plan, None, "")?;
         }
+        if self.summary.selection.as_ref() != Some(&selection) {
+            self.summary.report_selection(selection, work, emit)?;
+        }
+        if !work {
+            return Ok(());
+        }
+        let content = self
+            .summary
+            .content
+            .as_mut()
+            .context("Missing prune content report")?;
         content.kept_content_verified = false;
         self.summary.versions = repack::retire(
             || {

@@ -124,6 +124,10 @@ impl Backup {
     ) -> Result<(Result<()>, String, String)> {
         let words = ["backup", "prune", "t"]
             .into_iter()
+            .chain(
+                (!args.contains(&"--dry-run") && !args.contains(&"--abandon-delete"))
+                    .then_some("--yes"),
+            )
             .chain(args.iter().copied());
         let action =
             dispatch::handler(&commands::new(self.cfg.clone()).try_get_matches_from(words)?)?;
@@ -163,6 +167,95 @@ impl Backup {
         assert_eq!(fs::read(into.join(self.source.strip_prefix("/")?))?, [2, 2]);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn prune_estimates_new_and_earlier_cleanup_per_destination() -> Result<()> {
+    let backup = Backup::new(2).await?;
+    let len = fs::metadata(backup.pack(&backup.disks[0], 1)?)?.len();
+    let readable = indicatif::BinaryBytes(len);
+    let (result, preview) = backup.prune(&["--keep-last", "1", "--dry-run"]).await?;
+    result?;
+    assert_eq!(
+        preview
+            .matches(&format!(
+                "estimated pack space freed by this selection: {readable}"
+            ))
+            .count(),
+        2,
+        "{preview}"
+    );
+    assert!(!preview.contains("Earlier cleanup pending"), "{preview}");
+
+    let stopped = backup
+        .with_events(1, true, |event| {
+            match event {
+                Event::Plan {
+                    selection,
+                    confirm: true,
+                } => {
+                    let plan = serde_json::to_value(selection)?;
+                    assert_eq!(
+                        plan.pointer("/estimated_pack_bytes_freed_sum"),
+                        Some(&Value::from(2 * len))
+                    );
+                    for (index, disk) in backup.disks.iter().enumerate() {
+                        assert_eq!(
+                            plan.pointer(&format!("/destinations/{index}/label")),
+                            Some(&serde_json::to_value(disk)?)
+                        );
+                        assert_eq!(
+                            plan.pointer(&format!(
+                                "/destinations/{index}/estimated_pack_bytes_freed"
+                            )),
+                            Some(&Value::from(len))
+                        );
+                        assert_eq!(
+                            plan.pointer(&format!("/destinations/{index}/pending_cleanup_bytes")),
+                            Some(&Value::from(0))
+                        );
+                    }
+                }
+                Event::Phase("Publishing retention barriers and reclaiming objects") => {
+                    anyhow::bail!("test stop after marking")
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .await
+        .err()
+        .context("expected stop")?;
+    assert!(
+        stopped.to_string().contains("test stop after marking"),
+        "{stopped:#}"
+    );
+
+    let (result, preview) = backup.prune(&["--dry-run"]).await?;
+    result?;
+    let pending = format!("Earlier cleanup pending: {readable}");
+    assert_eq!(preview.matches(&pending).count(), 2, "{preview}");
+
+    let mut prompt_plan = Vec::new();
+    backup
+        .with_events(0, true, |event| {
+            if let Event::Plan {
+                selection,
+                confirm: true,
+            } = event
+            {
+                print_selection(&mut prompt_plan, selection)?;
+            }
+            Ok(())
+        })
+        .await?;
+    let prompt_plan = String::from_utf8(prompt_plan)?;
+    assert!(
+        prompt_plan.contains("Would remove 0 version(s)"),
+        "{prompt_plan}"
+    );
+    assert_eq!(prompt_plan.matches(&pending).count(), 2, "{prompt_plan}");
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+pub(crate) mod capacity;
 pub(crate) mod catalog_pages;
 pub mod create;
 pub(crate) mod destination;
@@ -42,6 +43,15 @@ fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
         .is_some_and(|name| !name.is_empty())
     {
         Some("Catalog being published left out")
+    } else if name
+        .strip_prefix(b".")
+        .and_then(|name| {
+            name.strip_suffix(capacity::SHORTAGE_SUFFIX.as_bytes())
+                .or_else(|| name.strip_suffix(b".growth"))
+        })
+        .is_some_and(|name| !name.is_empty())
+    {
+        Some("Destination capacity receipt left out")
     } else if name.starts_with(lock::READER_STAGE.as_bytes())
         || name
             .strip_suffix(b".read")

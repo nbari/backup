@@ -10,6 +10,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .context("Missing prune count")
     };
     Ok(Action::Prune {
+        yes: matches.get_flag("yes"),
         json: matches.get_flag("json"),
         abandon: matches
             .get_many::<i64>("abandon-delete")
@@ -32,6 +33,9 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             monthly: count("keep-monthly")?,
             yearly: count("keep-yearly")?,
             within: matches.get_one("keep-within").copied(),
+            keep_versions: matches
+                .get_many::<i64>("keep-version")
+                .map_or_else(Vec::new, |ids| ids.copied().collect()),
         },
         min_dead_percent: matches
             .get_one("min-dead-percent")

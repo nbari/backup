@@ -36,6 +36,13 @@ pub fn read_marker(key: &CatalogKey, bytes: &[u8]) -> Result<[u8; 16]> {
     Ok(destination)
 }
 
+/// Unauthenticated identity for advisory disk sampling only.
+pub(crate) fn marker_identity(bytes: &[u8]) -> Result<[u8; 16]> {
+    let mut reader = Fields::of(bytes, MARKER_LEN, "marker")?;
+    reader.magic(*MARKER_MAGIC)?;
+    reader.array()
+}
+
 /// Reads the fixed fields of an object of exactly `len` bytes, in order.
 struct Fields<'a> {
     rest: &'a [u8],

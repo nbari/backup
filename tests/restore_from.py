@@ -256,7 +256,21 @@ def exercise(binary, root):
     latest = json.loads(report.stdout)["destinations"][0]["catalog_code"]
     assert latest and latest != code
     old_head, = disk.glob("*/heads/1")
-    subprocess.run(cmd("prune", "t", "--keep-last", "3"), capture_output=True, check=True)
+    prune = cmd("prune", "t", "--keep-last", "3")
+    plan = b"Would remove 0 version(s). Oldest kept version: 1."
+    preview = subprocess.run([*prune, "--dry-run"], capture_output=True, check=True)
+    assert plan in preview.stdout
+    with Terminal(root, prune) as tty:
+        tty.until(b"Type yes to continue:")
+        assert plan in tty.seen
+        tty.send(b"no\n")
+        assert b"Prune was not confirmed" in tty.finish(1)
+    assert old_head.exists()
+    with Terminal(root, prune) as tty:
+        tty.until(b"Type yes to continue:")
+        assert plan in tty.seen
+        tty.send(b"yes\n")
+        tty.finish()
     assert not old_head.exists()
     for args in (("view", "t", *offline), (*stream, *offline)):
         stdout, err = read((*args, "--exactly", code), status=1)

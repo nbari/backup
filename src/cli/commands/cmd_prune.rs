@@ -119,6 +119,22 @@ fn options(command: Command) -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("keep-version")
+                .long("keep-version")
+                .value_name("VERSION")
+                .value_parser(value_parser!(i64).range(1..))
+                .action(ArgAction::Append)
+                .conflicts_with("abandon-delete")
+                .help("Protect this version from the retention rules for this invocation (repeatable)"),
+        )
+        .arg(
+            Arg::new("yes")
+                .long("yes")
+                .help("Approve live prune without an interactive confirmation")
+                .conflicts_with_all(["dry-run", "abandon-delete"])
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("allow-large")
                 .long("allow-large")
                 .value_name("N")

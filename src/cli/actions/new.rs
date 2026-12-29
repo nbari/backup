@@ -72,7 +72,7 @@ fn handle_to<W: Write>(
             &mut out(),
             created.recovery_phrase(),
             "Write these words down and keep them off this machine. Without them, or those of \
-             another recipient, nobody can restore this backup.",
+             another recipient, nobody can restore this backup.\n\nEvery version is kept and storage grows with each run.",
         );
         if let Err(err) = given {
             return Err(created.abandon(anyhow!(

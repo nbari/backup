@@ -5,6 +5,7 @@
 //! | 0 | The command succeeded. |
 //! | 1 | The command failed. |
 //! | 2 | The command line could not be parsed (reported by the argument parser). |
+//! | 3 | A strict run finished with unreadable paths or torn files. |
 //! | 75 | Another command is at work on the same backup; nothing was changed. |
 //!
 //! 75 is `EX_TEMPFAIL` of `sysexits.h`: a temporary failure, try again later. A
@@ -21,6 +22,19 @@ use crate::engine::lock::CatalogBusy;
 /// The command failed.
 pub const FAILURE: u8 = 1;
 
+#[derive(Debug)]
+pub(crate) struct IncompleteScan;
+
+impl std::fmt::Display for IncompleteScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The version was recorded, but the strict run found unreadable paths or torn files",
+        )
+    }
+}
+
+impl std::error::Error for IncompleteScan {}
+
 /// Another command holds the backup's lock (`EX_TEMPFAIL`).
 pub const BUSY: u8 = 75;
 
@@ -34,6 +48,8 @@ pub fn status(error: &anyhow::Error) -> u8 {
         .any(|cause| cause.downcast_ref::<CatalogBusy>().is_some())
     {
         BUSY
+    } else if error.is::<IncompleteScan>() {
+        3
     } else {
         FAILURE
     }

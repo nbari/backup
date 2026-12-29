@@ -216,8 +216,11 @@ It streams expired versions, planned full-pack counts and bytes per destination,
 pack candidates and repack input costs, recorded
 work, the number of known orphan packs to look for, and the pins in available
 local closure evidence. It opens no destination
-and takes no writer lock. Live prune announces the whole-pack read plan
-before checks start. Clean prunes read no pack content. Repack input, the
+and takes no writer lock. The preview and live prompt show the estimated
+bytes freed at each destination and the separately recorded bytes pending
+from earlier cleanup. Live prune announces the whole-pack read plan before
+checks start. It holds the writer lock through the checks and while waiting
+for the answer. Clean prunes read no pack content and do not prompt. Repack input, the
 existing post-publication survivor proof and retries can add reads. Live
 prune reports the content mode, whether the full proof completed, whether
 earlier pack work was present, expired versions, deleted packs

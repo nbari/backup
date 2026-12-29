@@ -162,7 +162,7 @@ impl Backup {
         let catalog = SqliteCatalog::open(&self.cfg.join("t.db"))?;
         let mut seen = 0;
         catalog
-            .mark_retention(scratch.path(), |_, _| {
+            .mark_retention(scratch.path(), |_, _, _| {
                 seen += 1;
                 Ok(seen != 2)
             })?

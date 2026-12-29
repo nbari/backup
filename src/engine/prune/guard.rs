@@ -20,19 +20,20 @@ impl Window {
         policy: &Retention,
         now: Timestamp,
     ) -> Result<Self> {
+        catalog.check_kept_versions(&policy.keep_versions)?;
         let mut selection = Selection::new(policy, now);
         let active = selection.active();
         let mut window = Self::default();
         catalog.prune_versions(|record| {
             if let PruneRecord::Version {
+                id,
                 completed_at,
                 latest,
-                ..
             } = record
             {
                 window.total += 1;
                 window.newest = window.newest.max(Some(completed_at));
-                if active && !selection.keep(completed_at, latest)? && !latest {
+                if active && !selection.keep_version(id, completed_at, latest)? && !latest {
                     window.expire(completed_at);
                 }
             }

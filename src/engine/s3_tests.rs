@@ -3696,3 +3696,77 @@ async fn a_default_raised_at_the_bucket_refuses_that_destination_at_admission() 
     assert_eq!(report.outcome, DestinationOutcome::Supplied);
     Ok(())
 }
+
+#[tokio::test]
+async fn s3_capacity_uses_catalog_sizes_and_keeps_earlier_objects() -> Result<()> {
+    use crate::engine::{capacity::Pressure, status::status_with_limits};
+    let tmp = crate::engine::testing::TempRoot::new()?;
+    let cfg = tmp.path().join("cfg");
+    let src = tmp.path().join("src");
+    let prefix = prefix();
+    crate::engine::create::make_config_dir(&cfg)?;
+    std::fs::create_dir(&src)?;
+    std::fs::write(src.join("data"), b"initial version")?;
+    created(CreateBackupRequest {
+        retention: Vec::new(),
+        name: "t".into(),
+        config_dir: cfg.clone(),
+        directories: vec![src.clone()],
+        files: Vec::new(),
+        destinations: vec![format!("s3://mock/bucket/{prefix}")],
+    })?;
+    let first = run(run_request(&cfg)?).await?;
+    let before = names_under(&prefix);
+    std::fs::write(src.join("data"), b"next version with different bytes")?;
+    let next = run(run_request(&cfg)?).await?;
+    let after = names_under(&prefix);
+    assert!(after.len() > before.len());
+    assert!(
+        before
+            .iter()
+            .filter(|name| !name.contains(".tmp/"))
+            .all(|name| after.contains(name))
+    );
+    let site = next
+        .destinations
+        .first()
+        .ok_or_else(|| anyhow!("missing site"))?;
+    let capacity = site
+        .capacity
+        .as_ref()
+        .ok_or_else(|| anyhow!("missing capacity"))?;
+    let used = capacity
+        .used_bytes
+        .ok_or_else(|| anyhow!("missing used bytes"))?;
+    assert!(capacity.growth_bytes.is_some_and(|bytes| bytes > 0));
+    let body = mock::shared().0.state().log.len();
+    let now = jiff::Timestamp::now().as_second();
+    for (limit, expected) in [
+        (None, Pressure::Unbounded),
+        (Some(used), Pressure::LimitReached),
+        (Some(used + used / 8), Pressure::Low),
+    ] {
+        let limits = limit.map_or_else(Vec::new, |bytes| vec![(site.id, bytes)]);
+        let status = status_with_limits(&cfg, "t", now, None, None, &limits)?;
+        assert!(status.ok());
+        assert_eq!(status.catalog.oldest_restorable, Some(first.version));
+        let measure = status
+            .capacity
+            .get(&site.id)
+            .ok_or_else(|| anyhow!("missing status capacity"))?;
+        assert_eq!(
+            (measure.pressure, measure.used_bytes, measure.growth_bytes),
+            (expected, Some(used), capacity.growth_bytes)
+        );
+        if limit.is_some() {
+            let warning = measure
+                .warning("t", &site.target, site.kind)
+                .ok_or_else(|| anyhow!("missing warning"))?;
+            assert!(
+                warning.contains("backup prune t --dry-run") && warning.contains("Catalog pieces")
+            );
+        }
+    }
+    assert_eq!(requests_under(&prefix, body), Vec::<String>::new());
+    Ok(())
+}

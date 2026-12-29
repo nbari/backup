@@ -32,6 +32,7 @@ async fn invoke_at(
         ["backup", "prune", "t", "--json"]
             .into_iter()
             .map(OsString::from)
+            .chain((!args.contains(&"--abandon-delete")).then(|| OsString::from("--yes")))
             .chain(
                 admin
                     .into_iter()
@@ -415,6 +416,7 @@ async fn canary_text(fx: &Fixture, delta: u64, quiet: bool) -> Result<(u8, Strin
         OsString::from("backup"),
         "prune".into(),
         "t".into(),
+        "--yes".into(),
         "--s3-admin-config".into(),
         admin.into_os_string(),
     ])?;

@@ -45,6 +45,7 @@ async fn live_with_warnings(
 ) -> Result<()> {
     if let Action::Prune {
         name,
+        yes,
         abandon,
         json,
         policy,
@@ -58,6 +59,7 @@ async fn live_with_warnings(
     } = action
     {
         let mut document = None;
+        let mut selection = None;
         let result = async {
             let lock = lock_backup(globals, &name, wait).await?;
             migrate_backup(globals, &name, wait, &lock).await?;
@@ -74,18 +76,31 @@ async fn live_with_warnings(
                 },
             };
             let mut failures = Vec::new();
-            let ask = || {
-                rpassword::prompt_password(format!(
-                    "Enter the recovery mnemonic for \"{name}\" to unlock: "
-                ))
-                .map(zeroize::Zeroizing::new)
-                .map_err(|err| {
-                    anyhow!(
-                        "Cannot ask for the recovery mnemonic ({err}); run prune from a terminal."
-                    )
-                })
-            };
+            let ask = || ask_for_mnemonic(&name);
+            let mut terminal = None;
             let emit = |event: Event<'_>| {
+                if let Event::BeforePackChecks = event {
+                    if !yes {
+                        terminal = Some(open_confirmation_terminal()?);
+                    }
+                    return Ok(());
+                }
+                if let Event::Plan {
+                    selection: plan,
+                    confirm,
+                } = event
+                {
+                    selection = Some(plan.clone());
+                    if confirm && !yes {
+                        let terminal = terminal
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("Missing prune confirmation terminal"))?;
+                        confirm_prune(terminal, plan)?;
+                    } else if !globals.quiet && !json {
+                        print_selection(output, plan)?;
+                    }
+                    return Ok(());
+                }
                 if let Event::ContentWarning(warning) = event {
                     writeln!(warnings, "{warning}")?;
                     return Ok(());
@@ -100,17 +115,7 @@ async fn live_with_warnings(
                     // The summary is hidden, but the error printed on stderr
                     // still needs the reasons why cleanup could not finish.
                     if let Event::Summary(summary) = event {
-                        if let Some(reason) = &summary.retention_pending {
-                            failures.push(format!("Retention pending ({reason})"));
-                        }
-                        for at in &summary.destinations {
-                            for reason in at.reasons.iter().chain(&at.locked) {
-                                failures.push(format!(
-                                    "{}: {reason}",
-                                    crate::utils::format::escaped_text(&at.label)
-                                ));
-                            }
-                        }
+                        collect_failures(summary, &mut failures);
                     }
                     Ok(())
                 } else {
@@ -131,22 +136,122 @@ async fn live_with_warnings(
         }
         .await;
         if json {
-            let error = result.as_ref().err().map(|e| format!("{e:#}"));
-            let value = serde_json::json!({"schema": 2, "ok": result.is_ok(), "error": error, "summary": document});
-            writeln!(output, "{value}")?;
+            write_live_json(output, &result, document.as_ref(), selection.as_ref())?;
         }
         return result;
     }
-    if globals.quiet {
-        handle_to(action, globals, io::sink())
-    } else {
-        handle_to(action, globals, output)
+    let mut sink = io::sink();
+    let output: &mut dyn Write = if globals.quiet { &mut sink } else { output };
+    handle_to(action, globals, output)
+}
+
+fn write_live_json(
+    output: &mut impl Write,
+    result: &Result<()>,
+    summary: Option<&prune::Summary>,
+    selection: Option<&crate::db::sqlite::SelectionSummary>,
+) -> Result<()> {
+    let error = result.as_ref().err().map(|e| format!("{e:#}"));
+    let selection = selection.or_else(|| summary.and_then(|summary| summary.selection.as_ref()));
+    let mut value =
+        serde_json::json!({"schema": 2, "ok": result.is_ok(), "error": error, "summary": summary});
+    if let Some(selection) = selection
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("selection".into(), serde_json::to_value(selection)?);
     }
+    writeln!(output, "{value}")?;
+    Ok(())
+}
+
+fn collect_failures(summary: &prune::Summary, failures: &mut Vec<String>) {
+    if let Some(reason) = &summary.retention_pending {
+        failures.push(format!("Retention pending ({reason})"));
+    }
+    for at in &summary.destinations {
+        for reason in at.reasons.iter().chain(&at.locked) {
+            failures.push(format!(
+                "{}: {reason}",
+                crate::utils::format::escaped_text(&at.label)
+            ));
+        }
+    }
+}
+
+fn print_selection(
+    output: &mut impl Write,
+    plan: &crate::db::sqlite::SelectionSummary,
+) -> Result<()> {
+    let oldest = plan
+        .oldest_kept_version
+        .map_or_else(|| "none".into(), |id| id.to_string());
+    writeln!(
+        output,
+        "Would remove {} version(s). Oldest kept version: {oldest}.",
+        plan.removed_versions
+    )?;
+    for site in &plan.destinations {
+        let label = crate::utils::format::escaped_text(&site.label);
+        let freed = indicatif::BinaryBytes(site.estimated_pack_bytes_freed);
+        writeln!(
+            output,
+            "  Destination {} ({label}): estimated pack space freed by this selection: {freed}.",
+            site.id
+        )?;
+        if site.pending_cleanup_bytes > 0 {
+            let pending = indicatif::BinaryBytes(site.pending_cleanup_bytes);
+            writeln!(
+                output,
+                "    Earlier cleanup pending: {pending} of recorded objects."
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn open_confirmation_terminal() -> Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty")
+        .map_err(|err| anyhow!("Cannot ask for prune confirmation ({err}). Use a terminal or pass --yes after reviewing --dry-run"))
+}
+
+fn ask_for_mnemonic(name: &str) -> Result<zeroize::Zeroizing<String>> {
+    rpassword::prompt_password(format!(
+        "Enter the recovery mnemonic for \"{name}\" to unlock: "
+    ))
+    .map(zeroize::Zeroizing::new)
+    .map_err(|err| {
+        anyhow!("Cannot ask for the recovery mnemonic ({err}); run prune from a terminal.")
+    })
+}
+
+fn confirm_prune(
+    terminal: &mut std::fs::File,
+    plan: &crate::db::sqlite::SelectionSummary,
+) -> Result<()> {
+    use std::io::{BufRead, Read};
+    print_selection(terminal, plan)?;
+    rustix::termios::tcflush(&*terminal, rustix::termios::QueueSelector::IFlush)?;
+    write!(
+        terminal,
+        "Apply this prune and finish any pending cleanup? Type yes to continue: "
+    )?;
+    terminal.flush()?;
+    let mut answer = String::new();
+    io::BufReader::new(terminal.take(64)).read_line(&mut answer)?;
+    anyhow::ensure!(
+        answer
+            .strip_suffix('\n')
+            .is_some_and(|line| line.trim() == "yes"),
+        "Prune was not confirmed"
+    );
+    Ok(())
 }
 
 fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
     match event {
+        Event::BeforePackChecks => {}
         Event::Phase(phase) | Event::ContentWarning(phase) => writeln!(output, "{phase}")?,
+        Event::Plan { selection, .. } => print_selection(output, selection)?,
         Event::PackReads(reads) => print_reads(reads, true, output)?,
         Event::Summary(summary) => {
             writeln!(output, "Removed {} version(s).", summary.versions)?;
@@ -378,6 +483,7 @@ fn preview_record(
     output: &mut impl Write,
 ) -> Result<()> {
     match record {
+        PruneRecord::Selection(plan) => print_selection(output, &plan)?,
         PruneRecord::RetentionWindow { .. } | PruneRecord::PackRead(_) => {}
         PruneRecord::Version {
             id, completed_at, ..
@@ -525,6 +631,8 @@ mod tests {
     pub(super) async fn run_backup(globals: &GlobalArgs) -> Result<()> {
         run::handle(
             Action::Run {
+                strict: false,
+                s3_limits: Vec::new(),
                 json: false,
                 name: "t".into(),
                 gitignore: false,
@@ -620,8 +728,8 @@ mod tests {
 
         let held = CatalogLock::try_acquire(&cfg, "t")?;
         let globals = GlobalArgs::new(&cfg, true);
-        let args =
-            commands::new(cfg.clone()).try_get_matches_from(["backup", "prune", "t", "--wait"])?;
+        let args = commands::new(cfg.clone())
+            .try_get_matches_from(["backup", "prune", "t", "--yes", "--wait"])?;
         let pending = handle(dispatch::handler(&args)?, &globals);
         tokio::pin!(pending);
         assert!(futures::poll!(&mut pending).is_pending());
@@ -796,6 +904,38 @@ mod tests {
             assert_eq!((report.version, report.restored), (version, 1));
             assert_eq!(fs::read(into.join(file.strip_prefix("/")?))?, expected);
         }
+
+        prune_with_pin(&cfg, &globals).await
+    }
+
+    async fn prune_with_pin(cfg: &Path, globals: &GlobalArgs) -> Result<()> {
+        let args = [
+            "backup",
+            "prune",
+            "t",
+            "--yes",
+            "--keep-last",
+            "1",
+            "--keep-version",
+            "1",
+            "--json",
+        ];
+        let action =
+            dispatch::handler(&commands::new(cfg.to_path_buf()).try_get_matches_from(args)?)?;
+        let mut out = Vec::new();
+        live_to(action, globals, &mut out).await?;
+        let json: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(
+            json.pointer("/selection/removed_versions"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(
+            json.pointer("/selection/oldest_kept_version"),
+            Some(&serde_json::json!(1))
+        );
+        assert!(select(cfg, "t", None, Some(1)).is_ok_and(|result| result.is_some()));
+        assert!(select(cfg, "t", None, Some(2)).is_err());
+        assert!(select(cfg, "t", None, Some(3)).is_ok_and(|result| result.is_some()));
         Ok(())
     }
 }

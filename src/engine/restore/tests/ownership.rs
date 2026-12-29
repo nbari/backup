@@ -120,7 +120,7 @@ async fn root_writers_leave_both_trees_untouched() -> Result<()> {
         &["run", "t"][..],
         &["run", "t", "--dry-run"],
         &["verify", "t", "--repair"],
-        &["prune", "t", "--keep-last", "1"],
+        &["prune", "t", "--yes", "--keep-last", "1"],
         &["edit", "t", "--to", disk],
         &["edit", "t", "--add-recipient", &recipient],
         &["edit", "t", "--rm-recipient", &recipient],

@@ -215,7 +215,7 @@ async fn an_unacknowledged_pack_among_locked_heads_delays_the_policy() -> Result
 }
 
 async fn live(config: &std::path::Path, json: bool) -> Result<(u8, String)> {
-    let args = ["backup", "prune", "t"];
+    let args = ["backup", "prune", "t", "--yes"];
     let matches = commands::new(config.to_owned())
         .try_get_matches_from(args.into_iter().chain(json.then_some("--json")))?;
     let mut output = Vec::new();

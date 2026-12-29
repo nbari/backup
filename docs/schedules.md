@@ -17,10 +17,21 @@ without a terminal cannot answer.
 Save the shared script as `$HOME/.local/bin/backup-scheduled`. It runs
 `backup run`, then `backup status --max-age 36h`. A run that exits 75 found
 another command working on the backup: the script logs that and still checks the
-age, so a backup that stays busy for days fails the job. Every other failure
-ends the job with its exit status. That includes a `status` that exits 75: it
-could not read the catalog, for example while an upgrade of it runs, so the age
-is not known.
+age, so a backup that stays busy for days fails the job. Add `--strict` to
+the run if your scheduler should flag unreadable paths or torn files. On
+exit 3, the script logs that paths were missing or unreadable, or files
+remained torn. It still runs `status` and returns 3, even if that check
+also fails. Other run failures end the job immediately with their exit
+status. When the run returns 0 or 75, the script returns the result of
+`status`. A `status` that exits 75 could not read the catalog, for example
+while an upgrade runs. Capacity notices go to stderr even with `-q`.
+A monitor reading JSON can alert on [capacity pressure](monitoring.md#destination-capacity)
+independently of backup health. For an S3 limit, supply the same
+`--s3-limit DESTINATION BYTES` on each scheduled run or check that needs it.
+
+Keep any pruning job separate and deliberate. Review its keep rules with
+`backup prune NAME --dry-run` before scheduling a live invocation with
+`--yes`.
 
 A job that hangs reports nothing. systemd and launchd start no second one beside
 it, and with cron the lock turns the next run away. Run the same `backup status`
@@ -36,17 +47,28 @@ name=$4
 
 failed() {
     printf '%s\n' "backup $1 $name failed (exit $2)" >&2
-    exit "$2"
 }
 
 "$backup" -c "$config" run "$name" --temp-dir "$scratch"
 result=$?
 case "$result" in
     0) ;;
+    3) printf '%s\n' "$name was recorded, but paths were missing or unreadable, or files remained torn (exit 3)" >&2 ;;
     75) printf '%s\n' "$name is busy, no new backup this time" >&2 ;;
-    *) failed run "$result" ;;
+    *)
+        failed run "$result"
+        exit "$result"
+        ;;
 esac
-"$backup" -c "$config" status "$name" --max-age 36h || failed status "$?"
+check=0
+"$backup" -c "$config" status "$name" --max-age 36h || check=$?
+if [ "$check" -ne 0 ]; then
+    failed status "$check"
+fi
+if [ "$result" -eq 3 ]; then
+    exit 3
+fi
+exit "$check"
 ```
 
 ## Linux with systemd
@@ -54,7 +76,8 @@ esac
 Install these three files in `/etc/systemd/system/` and enable the timer with
 `sudo systemctl daemon-reload` and `sudo systemctl enable --now backup-mybackup.timer`.
 Job output goes to `journalctl -u backup-mybackup.service`. `OnFailure=` starts
-the failure service. As written it only logs to
+the failure service, including when a strict run returns 3 after the
+status check. As written it only logs to
 `journalctl -u backup-failed@mybackup.service`. To be told, replace its `ExecStart=`
 with the command that mails or messages you on this machine.
 
@@ -110,7 +133,9 @@ and load it from that account's login session with
 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.backup.mybackup.plist"`.
 The agent runs as the logged-in user. Output goes to `run.log` and errors to
 `error.log` in `/Users/alice/.local/state/backup`. launchd tells no one when
-the job fails: look at `error.log`, or have something else on this Mac run
+the job fails. A strict run with exit 3 still checks status and leaves
+the missing-path or torn-file notice in `error.log`. Launchd records
+exit 3. For separate monitoring, have something else on this Mac run
 `backup -c /Users/alice/.backup status mybackup --max-age 36h`, which reads the catalog
 there. If the sources are in a folder that macOS protects, such as Documents,
 `backup` may need Full Disk Access in the privacy settings.
@@ -160,11 +185,12 @@ delivers local mail (or to the address in `MAILTO`).
 
 ## Checks
 
-With a stand-in for `backup` whose `run` and `status` each returned 0, 1 and 75:
+With a stand-in for `backup` returning 0, 1, 3 or 75:
 
 - the shared script ran under `sh`; it called `status` after a `run` that
-  returned 0 or 75, and failed when `run` returned 1 or `status` returned 1 or 75.
-  The cron line printed its message only then;
+  returned 0, 3 or 75. It returned 3 after either a successful or a failed
+  status check for an incomplete scan. It also reported a run exit of 1
+  and status exits of 1 or 75 when the run returned 0 or 75;
 - on Linux (systemd 257), `systemd-analyze verify` accepted the units, and the
   same units ran as user units: the timer started the job, a failure
   started the failure service, and a busy `run` with a good `status` did not.

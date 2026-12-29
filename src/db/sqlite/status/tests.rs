@@ -6,6 +6,58 @@ use crate::db::sqlite::{
 use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[test]
+fn growth_uses_recent_nonempty_generations_and_leaves_out_the_first_full_run() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("t.db");
+    drop(SqliteCatalog::initialize(&db)?);
+    let conn = Connection::open(db)?;
+    conn.execute_batch(
+        "INSERT INTO Destinations (dest_id, kind, target, ident) VALUES
+            (1, 'filesystem', '/a', randomblob(16)), (2, 'filesystem', '/b', randomblob(16));
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<15)
+         INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
+         SELECT i, i, i, i FROM n;
+         UPDATE Versions SET completed_at = NULL, pruned = 1 WHERE version_id = 1;
+         INSERT INTO Packs (pack_id, hash, len) VALUES
+            (1, randomblob(32), 10000), (2, randomblob(32), 5000),
+            (3, randomblob(32), 100), (4, randomblob(32), 99), (5, randomblob(32), 80),
+            (6, randomblob(32), 30000), (7, randomblob(32), 25000);
+         INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, uploaded_at) VALUES
+            (1, 1, 'verified', 1, 1), (2, 1, 'verified', 2, 2),
+            (3, 1, 'verified', 3, 3), (4, 1, 'verified', 3, 3),
+            (5, 1, 'verified', 14, 14), (1, 2, 'verified', 4, 4),
+            (6, 1, 'verified', 15, NULL), (7, 1, 'verified', 16, 16);",
+    )?;
+    assert_eq!(recent_growth(&conn, 1)?, Some(5000));
+    assert_eq!(recent_growth(&conn, 2)?, None);
+    conn.execute_batch(
+        "UPDATE PackCopies SET state = 'deleted', retired_gen = 6 WHERE dest_id = 2;
+         INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, uploaded_at)
+         VALUES (3, 2, 'verified', 7, 7);",
+    )?;
+    assert_eq!(recent_growth(&conn, 2)?, Some(100));
+
+    // Eleven newer writing generations push generations 2 and 3 out.
+    // Dropping one write brings the combined total of generation 3 back.
+    for generation in 4_i64..=12 {
+        let pack = generation + 10;
+        conn.execute(
+            "INSERT INTO Packs (pack_id, hash, len) VALUES (?1, randomblob(32), 30)",
+            [pack],
+        )?;
+        conn.execute(
+            "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, uploaded_at)
+             VALUES (?1, 1, 'verified', ?2, ?2)",
+            rusqlite::params![pack, generation],
+        )?;
+    }
+    assert_eq!(recent_growth(&conn, 1)?, Some(80));
+    conn.execute("DELETE FROM PackCopies WHERE recorded_gen = 12", [])?;
+    assert_eq!(recent_growth(&conn, 1)?, Some(199));
+    Ok(())
+}
+
 /// What a statement may go through whole: on the path of a destination that
 /// holds the latest version, `Destinations` and `Versions` (one row per
 /// destination or run) and the one row of `Generations`.

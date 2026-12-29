@@ -58,10 +58,13 @@ pub struct DestinationStatus {
     pub kind: DestinationKind,
     /// The target as it is stored: never printed (see
     /// [`DestinationStatus::label`]).
-    target: String,
+    pub(crate) target: String,
     /// Whether it was enrolled (its marker identity is on record), so that
     /// it holds records: an S3 destination that never was holds none.
     pub enrolled: bool,
+    pub(crate) ident: Option<[u8; 16]>,
+    pub(crate) known_s3_bytes: Option<u64>,
+    pub(crate) growth_bytes: Option<u64>,
     /// The newest completed version it holds all the data of.
     pub latest_held: Option<i64>,
     /// The newest completed version sealed there, with when it was
@@ -174,6 +177,7 @@ pub struct CatalogStatus {
     pub completed: u64,
     pub pruned: u64,
     pub latest: Option<LatestVersion>,
+    pub oldest_restorable: Option<i64>,
     pub(crate) unreadable: UnreadPaths,
     pub(crate) torn: Sample<PathBuf>,
     /// In destination order.
@@ -234,6 +238,18 @@ impl SqliteCatalog {
         self.status_at(jiff::Timestamp::now().as_second())
     }
 
+    pub(crate) fn known_s3_bytes(&self, dest_id: i64, enrolled: bool) -> Result<u64> {
+        let conn = self.pool.get()?;
+        let (packs, retiring) = tallies(&conn, COPIES, dest_id)?;
+        s3_bytes(&conn, dest_id, enrolled, packs, retiring)
+    }
+
+    pub(crate) fn recent_growth(&self, dest_id: i64) -> Option<u64> {
+        recent_growth(&*self.pool.get().ok()?, dest_id)
+            .ok()
+            .flatten()
+    }
+
     pub(crate) fn status_at(&self, now: i64) -> Result<CatalogStatus> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -279,6 +295,36 @@ impl SqliteCatalog {
             .map(u64::try_from)
             .transpose()?)
     }
+}
+
+// The copy and the version get the next publication generation. Group by
+// generation so that versions awaiting the same publication count once.
+// Exclude the initial full run and each destination's first recorded fill.
+// A fill can happen outside a run (repair), and a deleted copy can still
+// mark that first write while it remains on record.
+const RECENT_GROWTH: &str = "SELECT max(bytes) FROM (
+    SELECT sum(p.len) AS bytes
+    FROM PackCopies AS pc JOIN Packs AS p USING (pack_id)
+    WHERE pc.dest_id = ?1 AND pc.state != 'deleted' AND pc.uploaded_at IS NOT NULL
+      AND pc.recorded_gen > (
+          SELECT needs_gen FROM Versions
+          WHERE completed_at IS NOT NULL OR pruned = 1 ORDER BY version_id LIMIT 1
+      )
+      AND pc.recorded_gen > (
+          SELECT min(recorded_gen) FROM PackCopies
+          WHERE dest_id = ?1 AND uploaded_at IS NOT NULL
+      )
+      AND pc.recorded_gen IN (
+          SELECT needs_gen FROM Versions WHERE completed_at IS NOT NULL OR pruned = 1
+      )
+    GROUP BY pc.recorded_gen ORDER BY pc.recorded_gen DESC LIMIT 10
+)";
+
+fn recent_growth(conn: &Connection, dest_id: i64) -> Result<Option<u64>> {
+    let bytes: Option<i64> = conn
+        .prepare_cached(RECENT_GROWTH)?
+        .query_row([dest_id], |row| row.get(0))?;
+    Ok(bytes.map(u64::try_from).transpose()?)
 }
 
 /// Whether the destination `?1` has no credit and no retained head: what a
@@ -408,6 +454,38 @@ pub(super) const COVERAGE: &str = "SELECT count(*), coalesce(sum(size), 0),
         LIMIT -1
     )";
 
+fn s3_bytes(
+    conn: &Connection,
+    dest_id: i64,
+    enrolled: bool,
+    packs: Tally,
+    retiring: Tally,
+) -> Result<u64> {
+    let (manifests, heads): (i64, i64) = conn.query_row(
+        "SELECT coalesce(sum(len), 0), coalesce(sum(heads), 0) FROM (
+            SELECT max(manifest_len) AS len, count(*) AS heads FROM PublicationHeads
+            WHERE dest_id = ?1 AND state = 'acknowledged' GROUP BY manifest_digest
+        )",
+        [dest_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let head_min = crate::engine::catalog_pages::head::HEAD_LENGTHS
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(0);
+    Ok(packs
+        .bytes
+        .saturating_add(retiring.bytes)
+        .saturating_add(u64::try_from(manifests)?)
+        .saturating_add(u64::try_from(heads)?.saturating_mul(head_min))
+        .saturating_add(if enrolled {
+            crate::engine::published::MARKER_LEN as u64
+        } else {
+            0
+        }))
+}
+
 fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
     let format = format_number(conn)?;
     let (completed, pruned) = conn.query_row(VERSION_COUNTS, [], |row| {
@@ -457,6 +535,11 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
             kind,
             target: row.get(2)?,
             enrolled: ident.is_some(),
+            ident: row.get(3)?,
+            known_s3_bytes: (kind == DestinationKind::S3)
+                .then(|| s3_bytes(conn, dest_id, ident.is_some(), packs, retiring).ok())
+                .flatten(),
+            growth_bytes: recent_growth(conn, dest_id).ok().flatten(),
             latest_held: row.get(8)?,
             latest_sealed: latest_sealed_in(conn, dest_id)?,
             holds_latest,
@@ -489,6 +572,14 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
         completed: u64::try_from(completed)?,
         pruned: u64::try_from(pruned)?,
         latest,
+        oldest_restorable: conn.query_row(
+            "SELECT min(s.version_id) FROM VersionSeals AS s
+             JOIN Versions AS v ON v.version_id = s.version_id
+             JOIN Destinations AS d ON d.dest_id = s.dest_id
+             WHERE v.completed_at IS NOT NULL AND d.kind != 'detached'",
+            [],
+            |row| row.get(0),
+        )?,
         unreadable: latest.map_or_else(
             || Ok(UnreadPaths::default()),
             |latest| unreadable(conn, latest.version),

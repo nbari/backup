@@ -40,7 +40,7 @@ fn compare_history(seed: u64) -> Result<()> {
     }
     let scratch = NamedTempFile::new_in(dir.path())?;
     catalog
-        .mark_retention(scratch.path(), |time, _| Ok(time >= cutoff))?
+        .mark_retention(scratch.path(), |_, time, _| Ok(time >= cutoff))?
         .check_witnesses(|_, _, _| Ok(true))?
         .commit()?;
 

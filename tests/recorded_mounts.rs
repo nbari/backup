@@ -481,7 +481,7 @@ async fn repair_publishes_without_ending_the_guard() -> Result<()> {
 
 #[tokio::test]
 async fn prune_publishes_without_ending_the_guard() -> Result<()> {
-    assert_guard_after_publication(&["prune", NAME], false).await
+    assert_guard_after_publication(&["prune", NAME, "--yes"], false).await
 }
 
 #[tokio::test]

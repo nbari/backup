@@ -199,6 +199,7 @@ pub(crate) fn check_destination_mode(
 #[derive(Default)]
 pub struct RunBackupResult {
     details: bool,
+    disk_probes: Vec<super::capacity::DiskProbe>,
     pub(crate) scanned: bool,
     pub(crate) supplied: bool,
     pub(crate) stop_reason: &'static str,
@@ -259,6 +260,7 @@ pub struct DestinationReport {
     pub outcome: DestinationOutcome,
     pub(crate) latest_sealed: Option<i64>,
     pub(crate) reason: Option<&'static str>,
+    pub(crate) capacity: Option<super::capacity::Capacity>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -701,7 +703,7 @@ async fn run_inner(
         skipped_entries: nothing_to_let_go.len(),
         ..RunBackupResult::default()
     });
-    scan_and_store(
+    let work = scan_and_store(
         ctx,
         &publisher,
         &temp,
@@ -710,7 +712,9 @@ async fn run_inner(
         warnings,
         report,
     )
-    .await?;
+    .await;
+    report.finish_capacity(&publisher, &catalog);
+    work?;
 
     if !request.dry_run && report.skipped_entries == 0 {
         report.stop_reason = "Skipped-file log could not be cleaned up";
@@ -1576,6 +1580,19 @@ async fn ready_targets(
         failures,
         resumed: Vec::new(),
     };
+    report
+        .disk_probes
+        .extend(ready.targets.iter().filter_map(|target| {
+            let Store::Local(store) = &target.store else {
+                return None;
+            };
+            ready.admitted.contains(&target.id).then_some(())?;
+            Some(super::capacity::DiskProbe {
+                id: target.id,
+                store: store.for_space_probe(),
+                ident: target.ident?,
+            })
+        }));
     if report.details {
         ready.snapshot(catalog, &ready.destinations, &HashMap::new(), None, report);
     }
@@ -1877,10 +1894,22 @@ impl PreparedTargets {
                         .map(|last| last.version),
                     _ => None,
                 };
+                let admitted = self.admitted.contains(&destination.id);
+                let capacity =
+                    (destination.kind == crate::storage::DestinationKind::S3).then(|| {
+                        super::capacity::Capacity::s3(
+                            catalog
+                                .known_s3_bytes(destination.id, destination.ident.is_some())
+                                .ok(),
+                            None,
+                            None,
+                        )
+                    });
                 DestinationReport {
+                    capacity,
                     id: destination.id,
                     kind: destination.kind,
-                    work: if !self.admitted.contains(&destination.id) {
+                    work: if !admitted {
                         DestinationWork::Unadmitted
                     } else if seals.is_some() {
                         DestinationWork::CoverageKnown
@@ -1898,29 +1927,39 @@ impl PreparedTargets {
                         .map(|(generation, _)| generation),
                     catalog_code: None,
                     latest_sealed,
-                    reason: match &outcome {
-                        DestinationOutcome::Absent { .. } => Some("Disk destination is absent"),
-                        DestinationOutcome::Failed(_) => Some(match index {
-                            None => "Destination could not be opened",
-                            Some(index) if failures.pack_reads.contains_key(&index) => {
-                                "A pack copy was found missing or damaged"
-                            }
-                            Some(index) if failures.failed.contains_key(&index) => failures
-                                .admission_reasons
-                                .get(&index)
-                                .copied()
-                                .unwrap_or("Destination could not be written"),
-                            Some(index) if failures.publication_failed.contains(&index) => {
-                                "Catalog publication did not finish"
-                            }
-                            Some(_) => "Destination could not be supplied in full",
-                        }),
-                        _ => None,
-                    },
+                    reason: failures.report_reason(&outcome, index),
                     outcome,
                 }
             })
             .collect();
+    }
+}
+
+impl Trouble {
+    fn report_reason(
+        &self,
+        outcome: &DestinationOutcome,
+        index: Option<usize>,
+    ) -> Option<&'static str> {
+        match outcome {
+            DestinationOutcome::Absent { .. } => Some("Disk destination is absent"),
+            DestinationOutcome::Failed(_) => Some(match index {
+                None => "Destination could not be opened",
+                Some(index) if self.pack_reads.contains_key(&index) => {
+                    "A pack copy was found missing or damaged"
+                }
+                Some(index) if self.failed.contains_key(&index) => self
+                    .admission_reasons
+                    .get(&index)
+                    .copied()
+                    .unwrap_or("Destination could not be written"),
+                Some(index) if self.publication_failed.contains(&index) => {
+                    "Catalog publication did not finish"
+                }
+                Some(_) => "Destination could not be supplied in full",
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -3074,6 +3113,79 @@ fn found_configured_file(
 }
 
 impl RunBackupResult {
+    fn finish_capacity(&mut self, publisher: &Publisher<'_>, catalog: &SqliteCatalog) {
+        use super::capacity::{self, Capacity, Shortages};
+        use crate::storage::DestinationKind;
+
+        if self.destinations.is_empty() && self.disk_probes.is_empty() {
+            return;
+        }
+        let disks = std::mem::take(&mut self.disk_probes);
+        let records: HashMap<_, _> = disks
+            .iter()
+            .map(|disk| (disk.id, (disk.ident, disk.store.shortage())))
+            .collect();
+        let growth: HashMap<_, _> = self
+            .destinations
+            .iter()
+            .map(|site| (site.id, catalog.recent_growth(site.id)))
+            .collect();
+        let spaces = capacity::disk_spaces(disks);
+        let devices =
+            capacity::disk_growth(&spaces, growth.iter().map(|(&id, &written)| (id, written)));
+
+        let mut shortages = Shortages::read(publisher.config_dir, publisher.name);
+        let mut changed = false;
+        for (&id, &(ident, fresh)) in &records {
+            if let Some(fresh) = fresh {
+                changed |= shortages.update(
+                    ident,
+                    Some(capacity::with_shortfall(fresh, spaces.get(&id).copied())),
+                );
+            }
+        }
+        for site in &mut self.destinations {
+            site.capacity = match site.kind {
+                DestinationKind::Filesystem => {
+                    let space = spaces.get(&site.id).copied();
+                    let written = space.and_then(|space| devices.get(&space.device).copied());
+                    let shortage = records.get(&site.id).and_then(|&(ident, fresh)| {
+                        if let Some(fresh) = fresh {
+                            return Some(capacity::with_shortfall(fresh, space));
+                        }
+                        let still_short = shortages.get(ident, space);
+                        let quota_cleared = still_short.is_some_and(|shortage| shortage.quota)
+                            && site.sealed
+                            && matches!(site.outcome, DestinationOutcome::Supplied);
+                        if still_short.is_none() || quota_cleared {
+                            changed |= shortages.update(ident, None);
+                            return None;
+                        }
+                        still_short
+                    });
+                    Some(Capacity::disk(space, written, shortage))
+                }
+                DestinationKind::S3 => {
+                    let used = site
+                        .capacity
+                        .as_ref()
+                        .and_then(|measure| measure.used_bytes);
+                    Some(Capacity::s3(
+                        used,
+                        growth.get(&site.id).copied().flatten(),
+                        None,
+                    ))
+                }
+                DestinationKind::Detached => None,
+            };
+        }
+        if changed && let Err(err) = shortages.write(publisher.config_dir, publisher.name) {
+            self.warnings.push(format!(
+                "Could not save destination shortages for status: {err}"
+            ));
+        }
+    }
+
     fn scan(&mut self, scan: &mut ScanResults, reported: usize) {
         self.scanned = true;
         self.scanned_files = scan.file_count;
@@ -6224,6 +6336,10 @@ mod tests {
         assert_eq!(
             second.destinations,
             vec![DestinationReport {
+                capacity: second
+                    .destinations
+                    .first()
+                    .and_then(|site| site.capacity.clone()),
                 catalog_code: Some(code),
                 id: 1,
                 kind: crate::storage::DestinationKind::Filesystem,

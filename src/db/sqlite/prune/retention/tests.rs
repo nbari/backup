@@ -64,7 +64,7 @@ fn fixture() -> Result<(tempfile::TempDir, SqliteCatalog)> {
 
 fn plan(dir: &Path, catalog: &SqliteCatalog) -> Result<(NamedTempFile, RetentionMark)> {
     let scratch = NamedTempFile::new_in(dir)?;
-    let marked = catalog.mark_retention(scratch.path(), |time, _| Ok(time == 100))?;
+    let marked = catalog.mark_retention(scratch.path(), |_, time, _| Ok(time == 100))?;
     Ok((scratch, marked))
 }
 

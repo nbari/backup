@@ -159,7 +159,7 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
     for args in [
         "run t",
         "verify t --repair",
-        "prune t",
+        "prune t --yes",
         "edit t -d /",
         &format!("edit t --add-recipient {recipient}"),
         &format!("edit t --rm-recipient {recipient}"),

@@ -167,6 +167,16 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
     }
     let code = catalog_code(&report, 0)?;
     assert_eq!(code.generation().get(), 1);
+    let capacity = report
+        .pointer_mut("/destinations/0/capacity")
+        .context("capacity")?;
+    assert_eq!(field(capacity, "/growth_bytes")?, &Value::Null);
+    assert!(
+        capacity
+            .as_object()
+            .is_some_and(|fields| fields.contains_key("available_bytes"))
+    );
+    *capacity = json!("live measurement");
     assert_eq!(
         report,
         json!({
@@ -183,6 +193,7 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
                 "id": 1, "label": disk, "kind": "filesystem", "state": "stored", "packs_stored": 1,
                 "holds_latest": true, "sealed_latest": true, "floor_generation": 1,
                 "latest_sealed_version": 1, "reason": null, "catalog_code": code.to_string(),
+                "capacity": "live measurement",
             }],
         })
     );
@@ -481,6 +492,209 @@ fn run_warns_once_and_scans_a_directory_with_an_unreadable_cache_tag() -> Result
 }
 
 #[test]
+fn run_warns_and_keeps_backing_up_with_inapplicable_s3_limits() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let output = fx.run(&[
+        "-q",
+        "run",
+        "t",
+        "--json",
+        "--s3-limit",
+        "1",
+        "2G",
+        "--s3-limit",
+        "99",
+        "1T",
+    ])?;
+    let report = object(&output, 0)?;
+    assert_eq!(field(&report, "/version")?, 1);
+    assert_eq!(field(&report, "/destinations/0/sealed_latest")?, true);
+    let stderr = String::from_utf8(output.stderr)?;
+    for id in [1, 99] {
+        let warning = format!("Destination {id} is not a configured S3 destination");
+        assert!(stderr.contains(&warning), "{stderr}");
+        assert!(
+            field(&report, "/warnings")?
+                .as_array()
+                .context("warnings")?
+                .contains(&json!(warning))
+        );
+        let result = fx.run(&["status", "t", "--json", "--s3-limit", &id.to_string(), "8M"])?;
+        status(&result, 1)?;
+        assert_eq!(result.stdout.as_slice(), b"");
+    }
+    for command in ["run", "status"] {
+        for (id, bytes) in [
+            ("1K", "10"),
+            ("1", "3P"),
+            ("1", "0G"),
+            ("1", "16777216T"),
+            ("1", "1.5G"),
+        ] {
+            let output = fx.run(&[command, "t", "--s3-limit", id, bytes])?;
+            status(&output, 2)?;
+            assert!(output.stderr.ends_with(b"\n"), "{output:?}");
+        }
+        let output = fx.run(&[
+            command,
+            "t",
+            "--s3-limit",
+            "1",
+            "2G",
+            "--s3-limit",
+            "1",
+            "3G",
+        ])?;
+        status(&output, 2)?;
+        assert!(output.stderr.ends_with(b"\n"), "{output:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_a_missing_named_file_is_a_deletion_and_succeeds() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t", "--strict"])?, 0)?;
+    fs::remove_file(&fx.source)?;
+    let report = object(&fx.run(&["run", "t", "--strict", "--json"])?, 0)?;
+    assert_eq!(field(&report, "/files/deleted")?, 1);
+    assert_eq!(field(&report, "/files/unreadable")?, 0);
+    assert_eq!(field(&report, "/destinations/0/sealed_latest")?, true);
+    let help = String::from_utf8(fx.run(&["run", "--help"])?.stdout)?;
+    assert!(
+        help.contains("confirmed missing counts as deleted"),
+        "{help}"
+    );
+    Ok(())
+}
+
+#[test]
+fn strict_reports_unreadable_paths_alongside_a_failed_destination() -> Result<()> {
+    let fx = Backup::new("file".into(), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let away = fx.disks.first().context("first disk")?;
+    fs::rename(away, fx.tmp.path().join("away"))?;
+    fs::remove_file(&fx.source)?;
+    fs::create_dir(&fx.source)?;
+    let report = object(&fx.run(&["run", "t", "--strict", "--json"])?, 1)?;
+    let reasons = field(&report, "/reasons")?.as_array().context("reasons")?;
+    for why in [
+        "Strict run found unreadable paths",
+        "Disk destination is absent",
+    ] {
+        assert!(reasons.contains(&json!(why)), "{report}");
+    }
+    assert_eq!(
+        field(&report, "/unreadable_paths")?,
+        &sample(&[json!({"path": escaped_path(&fx.source)})])
+    );
+    Ok(())
+}
+
+#[test]
+fn first_fill_of_an_added_disk_is_not_growth() -> Result<()> {
+    for fill in [&["run", "t"][..], &["verify", "t", "--repair"]] {
+        let fx = Backup::new("file".into(), 1)?;
+        status(&fx.run(&["run", "t"])?, 0)?;
+        let added = fx.config.with_file_name("added");
+        status(
+            &fx.command()
+                .args(["edit", "t", "--to"])
+                .arg(added)
+                .output()?,
+            0,
+        )?;
+        let output = fx.command().args(fill).arg("--json").output()?;
+        let filled = object(&output, 0)?;
+        if fill.first() == Some(&"run") {
+            assert_eq!(
+                field(&filled, "/destinations/1/capacity/growth_bytes")?,
+                &Value::Null
+            );
+        }
+        let report = object(&fx.run(&["status", "t", "--json"])?, 0)?;
+        assert_eq!(field(&report, "/destinations/1/sealed_latest")?, true);
+        assert_eq!(field(&report, "/destinations/1/packs/count")?, 1);
+        assert_eq!(
+            field(&report, "/destinations/1/capacity/growth_bytes")?,
+            &Value::Null
+        );
+    }
+    Ok(())
+}
+
+fn without_terminal(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe and leaves the child without a
+    // controlling terminal, regardless of how the test was launched.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+}
+
+#[test]
+fn prune_with_work_requires_a_terminal_before_reading_packs() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let pack = only_pack(fx.disks.first().context("disk")?)?;
+    let mut bytes = fs::read(&pack)?;
+    *bytes.last_mut().context("empty pack")? ^= 1;
+    fs::write(&pack, bytes)?;
+
+    for flags in [&[][..], &["--json"], &["-q"], &["-q", "--json"]] {
+        let mut command = fx.command();
+        command.args(["prune", "t", "--keep-last", "1"]).args(flags);
+        without_terminal(&mut command);
+        let output = command.output()?;
+        status(&output, 1)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Cannot ask for prune confirmation"),
+            "{stderr}"
+        );
+        if flags.contains(&"--json") {
+            let report = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(field(&report, "/summary")?, &Value::Null);
+        }
+    }
+
+    let output = fx.run(&["prune", "t", "--keep-last", "1", "--yes", "--json"])?;
+    status(&output, 1)?;
+    let report = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(field(&report, "/summary/content/planned_reads/0/packs")?, 1);
+    assert_eq!(
+        field(&report, "/summary/content/kept_content_verified")?,
+        false
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_with_no_work_needs_no_terminal() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let mut command = fx.command();
+    command.args(["prune", "t", "--keep-last", "1", "--json"]);
+    without_terminal(&mut command);
+    let output = command.output()?;
+    status(&output, 0)?;
+    assert_eq!(
+        field(
+            &serde_json::from_slice(&output.stdout)?,
+            "/selection/removed_versions"
+        )?,
+        0
+    );
+    assert!(!String::from_utf8(output.stderr)?.contains("confirmation"));
+    Ok(())
+}
+
+#[test]
 fn a_failed_destination_and_an_absent_disk_have_different_results() -> Result<()> {
     let fx = Backup::new("file".into(), 2)?;
     status(&fx.run(&["run", "t"])?, 0)?;
@@ -499,6 +713,10 @@ fn a_failed_destination_and_an_absent_disk_have_different_results() -> Result<()
             "id": 1, "label": away, "kind": "filesystem",
             "state": "failed", "packs_stored": null, "holds_latest": null, "sealed_latest": null, "floor_generation": 1, "latest_sealed_version": 1,
             "reason": "Disk destination is absent", "catalog_code": null,
+            "capacity": {
+                "used_bytes": null, "available_bytes": null, "total_bytes": null, "threshold_bytes": null,
+                "growth_bytes": null, "estimated_runs_left": null, "pressure": "unknown", "shortage": null,
+            },
         })
     );
     status(&fx.run(&["run", "t", "--allow-absent"])?, 0)?;
@@ -591,20 +809,24 @@ fn run_with_unreadable_directory_writes_json_when_stderr_is_full() -> Result<()>
         &fx.command().args(["edit", "t", "-d"]).arg(tree).output()?,
         0,
     )?;
-    let mut command = fx.command();
-    command
-        .args(["run", "t", "--json"])
-        .stderr(fs::OpenOptions::new().write(true).open("/dev/full")?);
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
-    let output = command.output();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
-    let report = object(&output?, 0)?;
-    assert_eq!(field(&report, "/finished")?, true);
-    assert_eq!(field(&report, "/version")?, 1);
-    assert_eq!(
-        field(&report, "/unreadable_paths")?,
-        &sample(&[json!({"path": escaped_path(&locked)})])
-    );
+    for (strict, exit, version) in [(false, 0, 1), (true, 3, 2)] {
+        let mut command = fx.command();
+        command
+            .args(["run", "t", "--json"])
+            .args(strict.then_some("--strict"))
+            .stderr(fs::OpenOptions::new().write(true).open("/dev/full")?);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        let output = command.output();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
+        let report = object(&output?, exit)?;
+        assert_eq!(field(&report, "/finished")?, true);
+        assert_eq!(field(&report, "/version")?, version);
+        assert_eq!(field(&report, "/destinations/0/sealed_latest")?, true);
+        assert_eq!(
+            field(&report, "/unreadable_paths")?,
+            &sample(&[json!({"path": escaped_path(&locked)})])
+        );
+    }
     Ok(())
 }
 

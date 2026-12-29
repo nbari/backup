@@ -6,7 +6,7 @@ pub fn command() -> Command {
     Command::new("status")
         .about("Tell whether the latest version is sealed at every destination")
         .long_about(
-            "Tell where a backup stands, from its catalog alone: the latest completed \
+            "Report the catalog record of the latest completed \
              version, and for each destination what it holds, what is sealed there, what \
              is still owed and what the catalog has on record of trouble there (pack \
              writes not confirmed, conflicts, refused deletes, a withdrawn credit).\n\n\
@@ -33,10 +33,11 @@ pub fn command() -> Command {
              2 on a wrong command line, 75 while another command holds the catalog \
              exclusively (bringing it to a newer format, or finishing a rollback). \
              With --json, standard output is empty on such an error.\n\n\
-             It only reads the catalog: it opens no destination, asks for no mnemonic, \
-             leaves the catalog and the key cache as they are, takes no writer lock (a \
-             migration waits for it as for any reader), and can run while a run is at \
-             work (it tells what that run has committed). As the first reader it can \
+             Space warnings come from a local filesystem check or an S3 byte limit. \
+             They are separate from the backup verdict. The command closes the catalog \
+             and releases its reader lock before checking disks, with a single two-second \
+             deadline. It contacts no bucket, asks for no mnemonic and takes no writer lock. \
+             During a run it tells what that run has committed. As the first reader it can \
              create the empty readers' lock file (NAME.read) and SQLite's side files \
              beside the catalog.",
         )
@@ -59,6 +60,7 @@ pub fn command() -> Command {
                 .help("Not ok when the latest version completed longer ago (s, m, h, d, or w)")
                 .value_parser(validators::duration),
         )
+        .arg(super::validators::s3_limit())
         .arg(
             Arg::new("allow-behind")
                 .long("allow-behind")
@@ -82,6 +84,16 @@ pub fn allow_behind(matches: &clap::ArgMatches) -> Option<Duration> {
 mod tests {
     use super::*;
     use anyhow::Result;
+
+    #[test]
+    fn help_explains_that_the_disk_probe_follows_the_catalog_read() {
+        let help = command().render_long_help().to_string();
+        assert!(
+            help.contains("releases its reader lock before checking disks"),
+            "{help}"
+        );
+        assert!(help.contains("two-second"), "{help}");
+    }
 
     #[test]
     fn name_is_required_and_flags_default_off() -> Result<()> {

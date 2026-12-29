@@ -20,7 +20,7 @@ mod repack;
 mod sweep;
 
 pub(crate) use crate::db::sqlite::RepackLimits;
-pub(crate) use live::{DestinationSummary, Event, Request, abandon, run};
+pub(crate) use live::{DestinationSummary, Event, Request, Summary, abandon, run};
 
 #[cfg(test)]
 use heads::HeadCleanupReport;
@@ -67,6 +67,7 @@ pub struct Retention {
     pub monthly: u64,
     pub yearly: u64,
     pub within: Option<Duration>,
+    pub keep_versions: Vec<i64>,
 }
 
 pub(crate) fn open_catalog(config: &Path, name: &str) -> Result<SqliteCatalog> {
@@ -131,7 +132,8 @@ pub(crate) fn preview_with_limits(
     catalog.preview_prune(
         scratch,
         selection.active().then_some(limits),
-        |time, latest| selection.keep(time, latest),
+        &policy.keep_versions,
+        |id, time, latest| selection.keep_version(id, time, latest),
         emit,
     )
 }
@@ -148,8 +150,8 @@ fn mark(
         return Ok(None);
     }
     catalog
-        .mark_retention(scratch, |completed_at, latest| {
-            selection.keep(completed_at, latest)
+        .mark_retention(scratch, |id, completed_at, latest| {
+            selection.keep_version(id, completed_at, latest)
         })
         .map(Some)
 }
@@ -218,12 +220,14 @@ struct Selection {
     last: u64,
     buckets: [BucketLimit; 5],
     cutoff: Option<i128>,
+    keep_versions: Vec<i64>,
 }
 
 impl Selection {
     fn new(policy: &Retention, now: Timestamp) -> Self {
         Self {
             last: policy.last,
+            keep_versions: policy.keep_versions.clone(),
             buckets: [
                 BucketLimit::new(Bucket::Hour, policy.hourly),
                 BucketLimit::new(Bucket::Day, policy.daily),
@@ -241,6 +245,10 @@ impl Selection {
 
     fn active(&self) -> bool {
         self.last > 0 || self.cutoff.is_some() || self.buckets.iter().any(|b| b.remaining > 0)
+    }
+
+    fn keep_version(&mut self, id: i64, completed_at: i64, latest: bool) -> Result<bool> {
+        Ok(self.keep(completed_at, latest)? || self.keep_versions.contains(&id))
     }
 
     fn keep(&mut self, completed_at: i64, latest: bool) -> Result<bool> {

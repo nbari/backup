@@ -1,17 +1,23 @@
 //! `status`: whether the latest version of a backup is safely at every
-//! destination, and if not, what is missing where. It reads the catalog alone:
-//! no destination is opened, no secret is asked for and nothing is written.
+//! destination, and what is missing where. Health comes from the catalog.
+//! Capacity also uses local filesystem observations.
 
 use crate::{
     db::sqlite::{CatalogStatus, DestinationStatus, LatestVersion, Publication, Tally},
-    engine::{prune::open_catalog, run::unread_hint, verify::Sample},
-    storage::{DestinationKind, s3::S3Store},
+    engine::{
+        capacity::{self, Capacity, DiskProbe, Shortages},
+        prune::open_catalog,
+        run::unread_hint,
+        verify::Sample,
+    },
+    storage::{DestinationKind, Namespace, local::LocalStore, s3::S3Store},
     utils::format::{JsonPaths, escaped_path, escaped_text, format_duration, json_paths, utc},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use indicatif::BinaryBytes;
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
     time::Duration,
@@ -40,6 +46,7 @@ pub struct Report {
     pub age: Option<i64>,
     /// Why the backup is not ok: none when it is.
     pub reasons: Vec<String>,
+    pub(crate) capacity: BTreeMap<i64, Capacity>,
 }
 
 /// The status of backup `name` at `now` (Unix seconds); with `max_age`, a
@@ -60,8 +67,67 @@ pub fn status(
     max_age: Option<Duration>,
     allow_behind: Option<Duration>,
 ) -> Result<Report> {
-    let catalog = open_catalog(config, name)?.status_at(now)?;
-    Ok(Report::new(name, catalog, now, max_age, allow_behind))
+    status_with_limits(config, name, now, max_age, allow_behind, &[])
+}
+
+pub(crate) fn status_with_limits(
+    config: &Path,
+    name: &str,
+    now: i64,
+    max_age: Option<Duration>,
+    allow_behind: Option<Duration>,
+    requested: &[(i64, u64)],
+) -> Result<Report> {
+    let catalog = open_catalog(config, name)?;
+    let snapshot = catalog.status_at(now)?;
+    let (limits, warnings) = capacity::limits(
+        requested,
+        snapshot
+            .destinations
+            .iter()
+            .map(|site| (site.dest_id, site.kind)),
+    );
+    ensure!(warnings.is_empty(), "{}", warnings.join("\n"));
+    let namespace = catalog.public_key().ok().map(|key| Namespace::of(&key));
+    drop(catalog);
+
+    let shortages = Shortages::read(config, name);
+    let disks = snapshot.destinations.iter().filter_map(|site| {
+        let namespace = namespace.as_ref()?;
+        (site.kind == DestinationKind::Filesystem && site.refused().is_none()).then_some(())?;
+        Some(DiskProbe {
+            id: site.dest_id,
+            store: LocalStore::at(&site.target, namespace),
+            ident: site.ident?,
+        })
+    });
+    let spaces = capacity::disk_spaces(disks.collect());
+    let growth = capacity::disk_growth(
+        &spaces,
+        snapshot
+            .destinations
+            .iter()
+            .map(|site| (site.dest_id, site.growth_bytes)),
+    );
+    let mut report = Report::new(name, snapshot, now, max_age, allow_behind);
+    for site in &report.catalog.destinations {
+        let measure = match site.kind {
+            DestinationKind::Filesystem => {
+                let space = spaces.get(&site.dest_id).copied();
+                let written = space.and_then(|space| growth.get(&space.device).copied());
+                let shortage = site.ident.and_then(|ident| shortages.get(ident, space));
+                Capacity::disk(space, written, shortage)
+            }
+            DestinationKind::S3 => Capacity::s3(
+                site.known_s3_bytes,
+                site.growth_bytes,
+                limits.get(&site.dest_id).copied(),
+            ),
+            DestinationKind::Detached => continue,
+        };
+        report.capacity.insert(site.dest_id, measure);
+    }
+    Ok(report)
 }
 
 impl Report {
@@ -82,6 +148,7 @@ impl Report {
             catalog,
             age,
             reasons,
+            capacity: BTreeMap::new(),
         }
     }
 
@@ -124,6 +191,7 @@ impl Report {
                 pruned: self.catalog.pruned,
             },
             latest,
+            oldest_restorable_version: self.catalog.oldest_restorable,
             unreadable_paths: has_latest.then(|| {
                 let mut paths = self.catalog.unreadable.other.clone();
                 paths.merge(self.catalog.unreadable.missing_mounts.clone());
@@ -134,7 +202,13 @@ impl Report {
                 .catalog
                 .destinations
                 .iter()
-                .map(|destination| JsonDestination::of(destination, has_latest))
+                .map(|destination| {
+                    JsonDestination::of(
+                        destination,
+                        has_latest,
+                        self.capacity.get(&destination.dest_id),
+                    )
+                })
                 .collect(),
         })?)
     }
@@ -166,6 +240,14 @@ impl Report {
             _ => "none".to_owned(),
         };
         field(out, "Latest version", &latest)?;
+        field(
+            out,
+            "Oldest restorable",
+            &self
+                .catalog
+                .oldest_restorable
+                .map_or_else(|| "none".into(), |version| version.to_string()),
+        )?;
         for destination in &self.catalog.destinations {
             writeln!(out)?;
             self.write_destination(out, destination)?;
@@ -219,6 +301,12 @@ impl Report {
             )?;
         }
         field(out, "  Packs", &tally(destination.packs))?;
+        if let Some(capacity) = self.capacity.get(&destination.dest_id) {
+            field(out, "  Space", &capacity.text(destination.kind))?;
+            if destination.kind == DestinationKind::S3 {
+                writeln!(out, "  {}", capacity::S3_SCOPE)?;
+            }
+        }
         if destination.unconfirmed_writes.count > 0 {
             field(
                 out,
@@ -636,6 +724,7 @@ struct JsonReport<'a> {
     catalog_format: i64,
     versions: JsonVersions,
     latest: Option<JsonLatest>,
+    oldest_restorable_version: Option<i64>,
     unreadable_paths: Option<JsonPaths>,
     torn_paths: Option<JsonPaths>,
     destinations: Vec<JsonDestination<'a>>,
@@ -681,6 +770,7 @@ struct JsonDestination<'a> {
     s3_retention: Option<JsonRetention>,
     catalog: JsonCatalog,
     prune: JsonPrune<'a>,
+    capacity: Option<&'a Capacity>,
 }
 
 #[derive(Serialize)]
@@ -730,7 +820,11 @@ struct JsonPrune<'a> {
 }
 
 impl<'a> JsonDestination<'a> {
-    fn of(destination: &'a DestinationStatus, has_latest: bool) -> Self {
+    fn of(
+        destination: &'a DestinationStatus,
+        has_latest: bool,
+        capacity: Option<&'a Capacity>,
+    ) -> Self {
         let (owed_chunks, owed_bytes, held_chunks, held_bytes) = match destination.coverage {
             Some(coverage) => (
                 Some(coverage.owed_chunks),
@@ -773,6 +867,7 @@ impl<'a> JsonDestination<'a> {
                 credit_withdrawn: publication.credit_withdrawn(),
                 recovered_generation: publication.recovered_gen,
             },
+            capacity,
             prune: JsonPrune {
                 barrier_pending: publication.prune_barrier_pending,
                 retiring: destination.retiring.into(),

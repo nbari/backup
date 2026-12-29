@@ -98,6 +98,70 @@ fn text(report: &Report) -> Result<String> {
     Ok(String::from_utf8(out)?)
 }
 
+#[tokio::test]
+async fn status_releases_the_reader_gate_before_probing_a_disk() -> Result<()> {
+    use std::sync::{Arc, mpsc};
+
+    let backup = Backup::new(1)?;
+    let catalog = backup.cfg.join("t.db");
+    let (send, receive) = mpsc::channel();
+    let report = capacity::TEST_PROBE
+        .scope(
+            Arc::new(move |_| {
+                let acquired = crate::engine::lock::reader_lock(&catalog, true).is_ok();
+                let _ = send.send(acquired);
+                None
+            }),
+            async { backup.status(0, None) },
+        )
+        .await?;
+    assert!(
+        receive.try_recv().context("no disk probe")?,
+        "reader gate was held during disk probe"
+    );
+    let (_, measurement) = report.capacity.first_key_value().context("capacity")?;
+    assert_eq!(measurement.pressure, capacity::Pressure::Unknown);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_can_finish_and_release_its_lock_with_a_disk_probe_still_blocked() -> Result<()> {
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        time::Instant,
+    };
+
+    let backup = Backup::new(2)?;
+    fs::write(backup.src.join("a"), b"one file")?;
+    let (release, blocked) = mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let (send, started_probes) = mpsc::channel();
+    let started = Instant::now();
+    let report = capacity::TEST_PROBE
+        .scope(
+            Arc::new(move |id| {
+                let _ = send.send(id);
+                let _ = blocked.lock().ok()?.recv();
+                None
+            }),
+            backup.run(),
+        )
+        .await?;
+    assert!(started.elapsed() < Duration::from_millis(3900));
+    assert_eq!(started_probes.try_iter().count(), 2);
+    assert_eq!(report.destinations.len(), 2);
+    assert!(report.destinations.iter().all(|site| {
+        site.sealed
+            && site
+                .capacity
+                .as_ref()
+                .is_some_and(|measure| measure.pressure == capacity::Pressure::Unknown)
+    }));
+    let _writer = CatalogLock::try_acquire(&backup.cfg, "t")?;
+    drop(release);
+    Ok(())
+}
+
 #[test]
 fn a_backup_without_a_completed_version_is_not_ok() -> Result<()> {
     let backup = Backup::new(1)?;
@@ -219,6 +283,7 @@ async fn a_destination_left_behind_is_named_with_what_it_lacks() -> Result<()> {
     let mut out = Vec::new();
     let err = crate::cli::actions::status::handle_to(
         Action::Status {
+            s3_limits: Vec::new(),
             name: "t".into(),
             json: true,
             max_age: None,
@@ -736,7 +801,26 @@ fn expected_json() -> Result<Value> {
     let empty = json!({"count": 0, "paths": [], "truncated": false});
     object.insert("unreadable_paths".into(), empty.clone());
     object.insert("torn_paths".into(), empty);
+    object.insert("oldest_restorable_version".into(), json!(2));
+    expected_capacity(object)?;
     Ok(report)
+}
+
+fn expected_capacity(object: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let destinations = object
+        .get_mut("destinations")
+        .and_then(Value::as_array_mut)
+        .context("destinations")?;
+    for dest in destinations {
+        let dest = dest.as_object_mut().context("destination")?;
+        let capacity = if dest.get("kind") == Some(&json!("s3")) {
+            crate::engine::capacity::Capacity::s3(Some(0), None, None)
+        } else {
+            crate::engine::capacity::Capacity::disk(None, None, None)
+        };
+        dest.insert("capacity".into(), serde_json::to_value(capacity)?);
+    }
+    Ok(())
 }
 
 /// The JSON object of a catalog whose every row is known, compared whole.
@@ -790,6 +874,7 @@ fn quiet_leaves_the_text_out_and_keeps_the_verdict() -> Result<()> {
         let mut out = Vec::new();
         let err = crate::cli::actions::status::handle_to(
             Action::Status {
+                s3_limits: Vec::new(),
                 name: "t".into(),
                 json,
                 max_age: None,
@@ -858,6 +943,7 @@ fn text_escapes_control_characters() -> Result<()> {
 
     let err = crate::cli::actions::status::handle_to(
         Action::Status {
+            s3_limits: Vec::new(),
             name: "t".into(),
             json: false,
             max_age: None,
@@ -1163,13 +1249,25 @@ async fn allow_behind_lets_a_rotated_disk_lag_within_the_duration() -> Result<()
     let within = status(&backup.cfg, "t", latest_at, None, day)?;
     assert!(within.ok(), "{:?}", within.reasons);
     let mut strict_json: Value = serde_json::from_str(&strict.json()?)?;
-    let within_json: Value = serde_json::from_str(&within.json()?)?;
+    let mut within_json: Value = serde_json::from_str(&within.json()?)?;
     assert_eq!(
         within_json.pointer("/destinations/1/latest_sealed_version"),
         Some(&json!(first))
     );
     *strict_json.pointer_mut("/ok").context("ok")? = json!(true);
     *strict_json.pointer_mut("/reasons").context("reasons")? = json!([]);
+    // Each call samples the filesystem independently of the catalog health.
+    for report in [&mut within_json, &mut strict_json] {
+        let sites = report
+            .get_mut("destinations")
+            .and_then(Value::as_array_mut)
+            .context("destinations")?;
+        for site in sites {
+            site.as_object_mut()
+                .context("destination")?
+                .remove("capacity");
+        }
+    }
     assert_eq!(within_json, strict_json);
     assert!(text(&within)?.contains(
         "

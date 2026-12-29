@@ -77,7 +77,10 @@ pub fn start() -> Result<(Action, GlobalArgs)> {
     let config_dir = resolve_config_dir(&matches)?;
     let global_args = GlobalArgs::new(&config_dir, quiet);
 
-    let action = handler(&matches)?;
+    let action = handler(&matches).map_err(|err| match err.downcast::<clap::Error>() {
+        Ok(usage) => usage.exit(),
+        Err(err) => err,
+    })?;
     telemetry::init_for_output(matches!(
         action,
         Action::Restore { into: None, .. }

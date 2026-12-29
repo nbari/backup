@@ -705,6 +705,24 @@ tagged directories whose contents were excluded. A dry run also lists up to
 100 of their paths, in path order. Tags inside an already excluded directory
 are outside that count unless a separately named source reaches them.
 
+## Make unreadable paths fail a run
+
+Use `backup run NAME --strict` when a scheduler needs to distinguish an
+incomplete scan from a successful one. The run records the version and
+finishes storing it as usual. If a file or directory could not be read or a
+file remained torn after retries, an otherwise successful run exits 3.
+The JSON report gives `ok: false`, `finished: true` and the scan reasons.
+A destination failure still gives exit 1 and the JSON lists the strict
+scan reasons alongside the destination failure. Entries that vanish during
+a directory walk, always-skipped special files, and disks away with
+`--allow-absent` do not trigger strict mode. When a file configured with
+`-f` is confirmed gone, the run counts it as deleted. With an otherwise
+successful run, `--strict` exits 0.
+
+Capacity warnings also go to stderr after a live run, including with `-q`.
+See [Destination capacity](monitoring.md#destination-capacity) for thresholds and
+S3 limits.
+
 ## Run JSON report
 
 `backup run NAME --json` writes one object to stdout, including with `-q`.
@@ -723,8 +741,9 @@ Within one schema number, fields are only added.
 |---|---|---|
 | `schema` | integer | Report schema, currently 1. |
 | `name` | string | Backup name. |
-| `ok` | boolean | True on exit 0, as in text mode. Unreadable and skipped files leave it true. Disks absent with `--allow-absent` also leave it true when at least one destination seals the version and the run otherwise succeeds. For these conditions, monitor `files.unreadable`, `files.skipped` and `destinations[].state` equal to `absent`. |
+| `ok` | boolean | True on exit 0, as in text mode. With `--strict`, unreadable paths and files still torn after retries make it false. Disks absent with `--allow-absent` also leave it true when at least one destination seals the version and the run otherwise succeeds. For these conditions, monitor `files.unreadable`, `files.skipped` and `destinations[].state` equal to `absent`. |
 | `reasons` | array of strings | Short explanations when `ok` is false. Empty on success. |
+| `warnings` | array of strings | Inapplicable `--s3-limit` destination numbers, when given. |
 | `finished` | boolean | Whether the workflow finished reporting its results. It can be true with `ok: false` when a destination failed. |
 | `version` | integer or null | Version whose file set was committed. Null if none was committed. |
 | `changed` | boolean or null | Whether the committed file set or its recorded metadata changed. Null if no version was committed. |
@@ -770,6 +789,7 @@ at an attached disk destination.
 | `floor_generation` | integer or null | Newest head generation on record there, as in `status --json`. Null when there is no floor. This local record can still be reported for an absent disk. |
 | `catalog_code` | string or null | Code for `recover --exactly`. Null when no current head there was authenticated and confirmed by the catalog. |
 | `latest_sealed_version` | integer or null | Newest version recorded as sealed there, as in `status --json`. Null when there is no known seal. |
+| `capacity` | object or null | [Capacity fields](monitoring.md#destination-capacity), with this run's acknowledged growth if admitted. Null at a detached destination. |
 | `reason` | string or null | Brief explanation for `failed`, `absent`, `behind` or `detached`. Null otherwise. Detailed errors appear on stderr. |
 
 A path sample contains an integer `count`, an array `paths` with up to

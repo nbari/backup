@@ -40,12 +40,13 @@ A **duration** is a positive whole number and a unit: `s`, `m`, `h`, `d` or
 | `0` | The command succeeded. For `status`: the backup is ok. A `prune` may still have work waiting, which it tells. |
 | `1` | The command failed. For `status`: the backup is not ok, or its catalog could not be read. |
 | `2` | The command line was not understood. A value refused later, such as an unknown retention mode, gives `1`. |
+| `3` | `run --strict` recorded the version and finished destination work, with unreadable paths or torn files in the scan. |
 | `75` | Another command is at work on this backup. Try again later. |
 
 ## backup new
 
 Makes a backup and prints its **12 recovery words once**. Write them down and
-keep them off this machine.
+keep them off this machine. Every version is kept and storage grows.
 
 ```sh
 backup new mybackup -d /home/alice -t /mnt/disk/mybackup -t s3://aws/my-bucket/backups
@@ -100,6 +101,9 @@ supplied makes it exit with status 1. The version is usually recorded all the
 same, but some troubles stop the run before its scan. A run with no attached
 destination exits with status 1 before recording a version unless
 `--metadata-only` is used. Unreadable paths produce a warning even with `-q`.
+With `--strict`, an otherwise successful live run with unreadable files or
+directories or files that stayed torn after retries exits 3. Its version is
+recorded and stored as usual. It reports destination failures with exit 1.
 A live run's warning names the skipped-files log. A dry run lists up to 100
 unreadable paths and counts any others.
 The scan excludes this backup's namespace at each attached disk destination
@@ -118,6 +122,8 @@ backup run mybackup --dry-run
 |---|---|---|
 | `--json` | off | Prints one [JSON report](backing-up.md#run-json-report) on stdout. Conflicts with `--dry-run`. |
 | `--dry-run` | off | Previews the scan without requiring a destination or changing the skipped-files log. Records no version. |
+| `--strict` | off | Exit 3 and report `ok: false` when a completed run found unreadable paths or files that stayed torn after retries. A configured `-f` file confirmed gone counts as deleted and does not trigger exit 3. Always-skipped special files and destinations left out with `--allow-absent` do not count. Conflicts with `--dry-run`. |
+| `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Use an S3 destination number from `status`. Other numbers produce a warning and the run continues. Repeatable once per destination. Applies to this invocation. Conflicts with `--dry-run`. |
 | `--metadata-only` | off | Records a version in the local catalog without storing file contents. Requires a backup with no attached destination. |
 | `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Outermost sources inherit rules from above. Nested sources use the rules from their own root down. Files named with `-f` are included regardless of ignore rules. |
 | `--no-ignore` | off | Applies no ignore files. Not with `--gitignore`. |
@@ -178,7 +184,10 @@ listing (`7` or `'#7'`, in quotes).
 
 Reports from the catalog whether every destination seals the latest version
 and whether any conditions prevent an ok result. A torn file in the latest
-version prevents an ok result. To check the copies themselves, use
+version prevents an ok result. It reports the oldest version on record as
+restorable from an attached destination. Capacity alerts are independent of
+the verdict. The command releases the reader lock before the bounded
+disk space checks. To check the copies themselves, use
 [`verify`](#backup-verify).
 
 ```sh
@@ -187,6 +196,7 @@ backup status mybackup --max-age 36h
 
 | Option | Default | What it does |
 |---|---|---|
+| `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Requires a configured S3 destination number. Repeatable once per destination. Applies to this invocation. |
 | `--max-age DURATION` | no limit | Not ok when the latest version completed longer ago. |
 | `--allow-behind DURATION` | none | A destination may lack the latest version while the newest one it seals is no older than this and another destination seals the latest. Other trouble still counts. For rotated disks. |
 | `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read. |
@@ -286,7 +296,12 @@ More: [Recovering a backup](recovery.md).
 ## backup prune
 
 Removes the versions that no rule keeps and frees the space only they used.
-Preview first with `--dry-run`.
+Preview first with `--dry-run`. Live prune shows the removal count,
+oldest kept version, estimated pack space freed per destination and pending
+cleanup from earlier prunes. It asks on the terminal after checking kept
+content. It holds the writer lock while waiting, so a concurrent run exits
+75 unless started with `--wait`. A prune with no work exits 0 without a
+prompt. Use `--yes` for an unattended invocation.
 
 ```sh
 backup prune mybackup --keep-last 3 --keep-daily 7 --dry-run
@@ -314,6 +329,8 @@ A later failure during cleanup can leave work to resume.
 | `--keep-monthly N` | `0` | The same for months. |
 | `--keep-yearly N` | `0` | The same for years. |
 | `--keep-within DURATION` | none | Keeps every version completed within this time. |
+| `--keep-version VERSION` | none | Protects a completed version by number for this invocation. Repeatable. |
+| `--yes` | off | Approves live prune without a terminal prompt. Retention warnings still require their matching `--allow-large N`. Conflicts with `--dry-run` and `--abandon-delete`. |
 | `--dry-run` | off | Shows what would go, estimated pack reads by destination, and any retention warning. Opens no destination and exits 0 for a warning. |
 | `--deep` | on | Checks kept pack copies in full before changing retention or reclaiming packs. |
 | `--sizes-only` | off | Accepts matching sizes for retention and reports that full content verification was skipped. Repacking and delete proof can still read data. |

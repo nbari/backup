@@ -24,7 +24,7 @@ use super::{
 use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::{
-    fd::OwnedFd,
+    fd::{AsFd, OwnedFd},
     fs::{AtFlags, FileType, Mode, OFlags, linkat, mkdirat, openat, renameat, unlinkat},
     io::Errno,
 };
@@ -68,6 +68,7 @@ pub struct LocalStore {
     /// The directories whose names this store has synced to disk, so that it
     /// is done once for each and not for every object.
     names: Arc<Names>,
+    shortage: Arc<Mutex<Option<Shortage>>>,
     /// The destination's directory and the namespace in it, opened once
     /// ([`LocalStore::pinned`]): everything is then done in them, wherever
     /// their paths lead meanwhile.
@@ -157,6 +158,7 @@ impl LocalStore {
             base: None,
             hold: None,
             names: Arc::default(),
+            shortage: Arc::default(),
             pinned: None,
             mounted: crate::utils::stat::mounted_on,
         }
@@ -173,9 +175,49 @@ impl LocalStore {
             base: Some(base),
             hold: None,
             names: Arc::default(),
+            shortage: Arc::default(),
             pinned: None,
             mounted: crate::utils::stat::mounted_on,
         }
+    }
+
+    pub(crate) fn shortage(&self) -> Option<Shortage> {
+        *locked(&self.shortage)
+    }
+
+    pub(crate) fn for_space_probe(&self) -> Self {
+        Self {
+            hold: None,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn space(&self, ident: Option<[u8; 16]>) -> Option<super::space::DiskSpace> {
+        let root = self.open_root_to_read().ok()??;
+        if let Some(ident) = ident {
+            // Status has no key. Compare the marker identity only to avoid
+            // sampling the wrong disk. The observation never grants credit.
+            let marker = openat(
+                &root,
+                MARKER_NAME,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            let meta = rustix::fs::fstat(&marker).ok()?;
+            if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile {
+                return None;
+            }
+            let mut bytes = [0; crate::engine::published::MARKER_LEN];
+            let mut file = std::fs::File::from(marker);
+            file.read_exact(&mut bytes).ok()?;
+            if u64::try_from(meta.st_size).ok()? != u64::try_from(bytes.len()).ok()?
+                || crate::engine::published::marker_identity(&bytes).ok()? != ident
+            {
+                return None;
+            }
+        }
+        super::space::sample(root.as_fd())
     }
 
     pub(crate) fn for_owner(mut self, uid: u32) -> Self {
@@ -879,34 +921,38 @@ impl BlobStore for LocalStore {
 
         self.blocking(move |store| {
             let _hold = hold;
-            let root = store.open_root_to_write(durability)?;
-            let fd = store.make_directory(&root, &components, durability)?;
-            let created = if exists_at(&fd, &name, &directory.join(&name))? {
-                confirm(&fd, &directory, &name, &blob, durability)
-            } else {
-                store
-                    .make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)
-                    .and_then(|tmp| {
-                        create_by_link(
-                            (&tmp, &store.root.join(TMP_DIR)),
-                            &fd,
-                            (&directory, &name),
-                            &blob,
-                            durability,
-                        )
-                    })
-            }
-            .and_then(|fingerprint| {
-                // Found again from the root, which is held: a directory put
-                // in place of one that leads to it is not taken for it, nor
-                // a file that changed since it was last looked at.
-                let again = store.find_directory(root.try_clone()?, &components)?;
-                still_named(again.as_ref(), &name, &directory.join(&name), fingerprint)
-            });
-            created.map_err(|err| match err.downcast::<Taken>() {
-                Ok(Taken) => AlreadyThere { key }.into(),
-                Err(err) => err,
-            })
+            let result = (|| {
+                let root = store.open_root_to_write(durability)?;
+                let fd = store.make_directory(&root, &components, durability)?;
+                if exists_at(&fd, &name, &directory.join(&name))? {
+                    confirm(&fd, &directory, &name, &blob, durability)
+                } else {
+                    store
+                        .make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)
+                        .and_then(|tmp| {
+                            create_by_link(
+                                (&tmp, &store.root.join(TMP_DIR)),
+                                &fd,
+                                (&directory, &name),
+                                &blob,
+                                durability,
+                            )
+                        })
+                }
+                .and_then(|fingerprint| {
+                    // Found again from the root, which is held: a directory put
+                    // in place of one that leads to it is not taken for it, nor
+                    // a file that changed since it was last looked at.
+                    let again = store.find_directory(root.try_clone()?, &components)?;
+                    still_named(again.as_ref(), &name, &directory.join(&name), fingerprint)
+                })
+            })();
+            result
+                .map_err(|err| store.describe_space_failure(err, blob.digest().len))
+                .map_err(|err| match err.downcast::<Taken>() {
+                    Ok(Taken) => AlreadyThere { key }.into(),
+                    Err(err) => err,
+                })
         })
         .await
     }
@@ -1684,7 +1730,30 @@ fn create_by_link(
     }
 }
 
+// A one-shot write error at an exact test pack path, scoped to its fixture.
+#[cfg(test)]
+static SPACE_FAILURE: Mutex<Option<(PathBuf, Errno)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn fail_space_write_at(path: PathBuf, errno: Errno) {
+    *locked(&SPACE_FAILURE) = Some((path, errno));
+}
+
+#[cfg(test)]
+fn injected_space_failure(path: &Path) -> Option<Errno> {
+    let mut failure = locked(&SPACE_FAILURE);
+    if failure.as_ref().is_some_and(|(at, _)| at == path) {
+        failure.take().map(|(_, err)| err)
+    } else {
+        None
+    }
+}
+
 fn write_object(blob: &Spooled, file: &mut std::fs::File, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if let Some(err) = injected_space_failure(path) {
+        return Err(destination_write_error("write", path, err.into()));
+    }
     blob.write_to(file).map_err(|err| {
         if err
             .get_ref()
@@ -1712,6 +1781,55 @@ fn destination_full(action: &str, path: &Path, err: io::Error) -> anyhow::Error 
          backup data, then rerun the command. Cannot {action} {}",
         escaped_path(path)
     ))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Shortage {
+    pub quota: bool,
+    pub object_bytes: u64,
+    pub missing_bytes: Option<u64>,
+}
+
+impl LocalStore {
+    fn describe_space_failure(&self, err: anyhow::Error, object_bytes: u64) -> anyhow::Error {
+        let Some(quota) = err
+            .chain()
+            .find_map(|cause| {
+                if cause.is::<ScratchFileError>()
+                    || cause
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::get_ref)
+                        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ScratchFileError>)
+                {
+                    return Some(None);
+                }
+                let raw = cause
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    .or_else(|| {
+                        cause
+                            .downcast_ref::<Errno>()
+                            .map(|errno| errno.raw_os_error())
+                    });
+                match raw {
+                    Some(libc::EDQUOT) => Some(Some(true)),
+                    Some(libc::ENOSPC) => Some(Some(false)),
+                    _ => None,
+                }
+            })
+            .flatten()
+        else {
+            return err;
+        };
+        *locked(&self.shortage) = Some(Shortage {
+            quota,
+            object_bytes,
+            missing_bytes: None,
+        });
+        err.context(format!(
+            "The destination ran out of disk or quota space while storing a {object_bytes}-byte object. Earlier versions already stored here were left in place"
+        ))
+    }
 }
 
 /// Whether `err` is a filesystem saying that it has no hard links.

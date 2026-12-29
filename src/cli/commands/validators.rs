@@ -32,13 +32,9 @@ pub fn duration(value: &str) -> Result<Duration, &'static str> {
         b'w' => 604_800,
         _ => return Err(INVALID),
     };
-    if !digits.iter().all(u8::is_ascii_digit) {
-        return Err(INVALID);
-    }
     value
         .get(..digits.len())
-        .and_then(|digits| digits.parse::<u64>().ok())
-        .filter(|&n| n > 0)
+        .and_then(positive_number)
         .and_then(|n| n.checked_mul(scale))
         .map(Duration::from_secs)
         .ok_or(INVALID)
@@ -237,10 +233,54 @@ pub fn s3_retention_requests(
         .collect()
 }
 
+pub(super) fn s3_limit() -> clap::Arg {
+    clap::Arg::new("s3-limit")
+        .long("s3-limit")
+        .value_names(["DESTINATION", "BYTES"])
+        .num_args(2)
+        .action(clap::ArgAction::Append)
+        .help("Warn at 80% and 100% of this S3 limit (bytes or K, M, G, T; repeatable)")
+}
+
+pub(crate) fn positive_number(value: &str) -> Option<u64> {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| value.parse::<u64>().ok().filter(|&n| n > 0))
+        .flatten()
+}
+
+pub(crate) fn byte_limit(value: &str) -> Option<u64> {
+    let (digits, scale) = match value.as_bytes().last().copied() {
+        Some(b'K' | b'k') => (value.get(..value.len() - 1)?, 1 << 10),
+        Some(b'M' | b'm') => (value.get(..value.len() - 1)?, 1 << 20),
+        Some(b'G' | b'g') => (value.get(..value.len() - 1)?, 1 << 30),
+        Some(b'T' | b't') => (value.get(..value.len() - 1)?, 1 << 40),
+        _ => (value, 1),
+    };
+    positive_number(digits)?.checked_mul(scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::{Result, anyhow};
+
+    #[test]
+    fn byte_limits_accept_exact_binary_units_and_refuse_overflow() {
+        for (value, bytes) in [
+            ("9", 9),
+            ("2K", 2 << 10),
+            ("3M", 3 << 20),
+            ("4G", 4 << 30),
+            ("5T", 5 << 40),
+        ] {
+            assert_eq!(byte_limit(value), Some(bytes));
+        }
+        for value in ["0", "0K", "2KB", "1.5G", "K", "+1", "16777216T"] {
+            assert_eq!(byte_limit(value), None, "{value}");
+        }
+    }
 
     #[test]
     fn a_destination_path_becomes_absolute_and_a_bucket_stays_as_it_is() -> Result<()> {

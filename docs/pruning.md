@@ -12,6 +12,27 @@ backup prune mybackup --keep-last 3 --keep-daily 7 --dry-run
 backup prune mybackup --keep-last 3 --keep-daily 7
 ```
 
+Every version is kept by default. When [capacity runs low](monitoring.md#destination-capacity),
+a person decides whether to add space, add a destination or review a retention
+policy. Both the dry run and live prune give the removal count, oldest
+version kept and estimated pack space freed at each destination. The
+estimate counts whole packs selected for retirement and dead bytes in
+packs selected for repacking. Pending cleanup from earlier invocations is
+reported separately and counts retiring packs and journaled deletes with
+recorded lengths. Actual space returned depends on replacements,
+destination retention and cleanup. When there is work to do, live prune
+without `--yes` opens the confirmation terminal before reading packs and
+asks for a typed `yes` after checking kept pack content. It holds the
+backup's writer lock while waiting, so a concurrent `run` exits 75 unless
+started with `--wait`. When there is no work, prune exits 0 without needing
+a confirmation terminal. For a script, use `--yes` after reviewing the policy
+with `--dry-run`. Declining the prompt exits 1. Any retention warning still
+needs a matching `--allow-large N`.
+Live JSON includes `selection` once it has a preview, with
+`removed_versions`, `oldest_kept_version`, `estimated_pack_bytes_freed_sum`
+and `destinations`. Each destination gives `estimated_pack_bytes_freed`
+and `pending_cleanup_bytes` in bytes.
+
 Live prune locks the backup, reviews the retention selection, and checks
 every destination's marker and latest head. It proves kept pack content
 and deletion rights before making changes. It uses the key
@@ -58,10 +79,16 @@ even if a clock change gave it an older completion time.
   in each of the N newest occupied buckets. Buckets use UTC. ISO weeks
   start on Monday, including the week that crosses New Year. Empty buckets
   take no places.
+- `--keep-version VERSION` protects a completed version by number for this
+  invocation. Repeat it on every invocation that must protect that version.
 - `--keep-within DURATION` keeps every version completed at or after the
   cutoff, including future-dated completions. Prune reads the current time
   once. Give a positive integer followed by `s`, `m`, `h`, `d` or `w`.
   A day is 24 hours and a week is seven days. This rule is off by default.
+
+`--keep-monthly 12` keeps one version per month for the twelve newest
+months with backups. Use `--keep-within` to keep every version in a window
+or combine rules to keep a denser recent history.
 
 `backup prune mybackup --keep-last 2 --keep-daily 3 --dry-run` keeps Tuesday
 18:00 and Tuesday 09:00 if those are the last two completions. If the
@@ -575,7 +602,7 @@ Object Lock. Keep the rules stable during prune.
 Prune can expire versions before it can free their space. It skips locked
 objects, reports the destination, an object name and how many remain
 locked, and continues with other eligible deletes. Keep the same command
-on your schedule, for example `backup prune mybackup --keep-last 7`.
+on your schedule, for example `backup prune mybackup --yes --keep-last 7`.
 Each prune retries earlier deletes first. If only R2 had earlier work,
 prune can then apply the policy even if the rule still protects some
 objects. Those locks alone give exit `0`. If a disk or another S3 provider

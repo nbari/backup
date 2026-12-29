@@ -193,7 +193,7 @@ impl Backup {
         let plan = catalog.plan_prune(path.path(), limits, {
             let mut selection =
                 crate::engine::prune::Selection::new(&policy, Timestamp::UNIX_EPOCH);
-            move |time, latest| selection.keep(time, latest)
+            move |id, time, latest| selection.keep_version(id, time, latest)
         })?;
         crate::engine::prune::content::prove(
             &plan,

@@ -4034,3 +4034,105 @@ async fn a_readded_disk_restores_from_its_counted_replacement_before_the_old_pac
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_full_destination_leaves_earlier_versions_and_packs_in_place() -> Result<()> {
+    use crate::{
+        engine::capacity::{Pressure, TEST_PROBE},
+        storage::space::DiskSpace,
+    };
+    use rustix::io::Errno;
+
+    let backup = PackBackup::new(1)?;
+    let source = backup.source()?.join("file");
+    fs::write(&source, b"earlier version")?;
+    let first = backup.run().await?;
+    let store = backup.store(0)?;
+    let before = store.list_packs().await?;
+    let target = backup.destinations.first().context("destination")?.clone();
+    let probe = crate::engine::status::status(
+        backup.root.path(),
+        "pack",
+        jiff::Timestamp::now().as_second(),
+        None,
+        None,
+    )?;
+    assert_eq!(probe.catalog.oldest_restorable, Some(first.version));
+    let (_, measure) = probe.capacity.first_key_value().context("capacity")?;
+    assert_eq!(measure.growth_bytes, None);
+    assert!(measure.available_bytes.is_some());
+
+    for (content, errno) in [(b"new data A", Errno::NOSPC), (b"new data B", Errno::DQUOT)] {
+        fs::write(&source, content)?;
+        let path = target.clone();
+        let hooks = Hooks {
+            before_write: Some(Arc::new(move |_, hash| {
+                crate::storage::local::fail_space_write_at(pack_path(&path, hash)?, errno);
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let sample = |available| DiskSpace {
+            device: 1,
+            total: available + 9,
+            used: 9,
+            available,
+        };
+        let report = TEST_PROBE
+            .scope(
+                Arc::new(move |_| Some(sample(1))),
+                HOOKS.scope(hooks, backup.run()),
+            )
+            .await?;
+        let at = report.destinations.first().context("destination report")?;
+        let DestinationOutcome::Failed(why) = &at.outcome else {
+            anyhow::bail!("full disk reported {:?}", at.outcome);
+        };
+        assert!(
+            why.contains("Earlier versions already stored here were left in place"),
+            "{why}"
+        );
+        let capacity = at.capacity.as_ref().context("missing capacity")?;
+        let shortage = capacity.shortage.context("missing shortage")?;
+        assert_eq!(shortage.quota, errno == Errno::DQUOT);
+        assert_eq!(
+            shortage.missing_bytes,
+            (!shortage.quota).then_some(shortage.object_bytes - 1)
+        );
+        assert_eq!(capacity.pressure, Pressure::Low);
+        assert_eq!(capacity.estimated_runs_left, None);
+        let status_at_space = |available| {
+            TEST_PROBE.scope(Arc::new(move |_| Some(sample(available))), async {
+                crate::engine::status::status(
+                    backup.root.path(),
+                    "pack",
+                    jiff::Timestamp::now().as_second(),
+                    None,
+                    None,
+                )
+            })
+        };
+        let status = status_at_space(1).await?;
+        let (_, measure) = status.capacity.first_key_value().context("capacity")?;
+        assert_eq!(measure.shortage, Some(shortage));
+        assert_eq!(measure.pressure, Pressure::Low);
+        if shortage.quota {
+            assert_eq!(capacity.available_bytes, None);
+        } else {
+            let status = status_at_space(shortage.object_bytes).await?;
+            let (_, measure) = status.capacity.first_key_value().context("capacity")?;
+            assert_eq!(measure.shortage, None);
+            assert_eq!(measure.pressure, Pressure::Ok);
+        }
+        assert!(!at.sealed);
+        assert_eq!(store.list_packs().await?, before);
+        assert!(
+            backup
+                .catalog()?
+                .version_seals(first.version)?
+                .iter()
+                .all(|seal| seal.sealed)
+        );
+    }
+    Ok(())
+}

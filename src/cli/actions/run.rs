@@ -252,6 +252,13 @@ fn destination_failures(
     ))
 }
 
+struct PreparedRun {
+    lock: crate::engine::lock::CatalogLock,
+    keys: Keys,
+    s3_limits: std::collections::BTreeMap<i64, u64>,
+    limit_warnings: Vec<String>,
+}
+
 async fn prepare_run(
     globals: &GlobalArgs,
     name: &str,
@@ -259,7 +266,8 @@ async fn prepare_run(
     wait: bool,
     accept_unmounted: &[std::path::PathBuf],
     carry_unmounted: bool,
-) -> Result<(crate::engine::lock::CatalogLock, Keys)> {
+    s3_limits: &[(i64, u64)],
+) -> Result<PreparedRun> {
     if dry_run {
         crate::engine::ownership::writer(&globals.home, name)?;
         // Refuse a catalog of another format before changing the writer lock.
@@ -272,6 +280,24 @@ async fn prepare_run(
     if !dry_run || metadata_only {
         check_destination_mode(&lock.read_catalog()?, name, dry_run, metadata_only)?;
     }
+    let (limits, limit_warnings) = if s3_limits.is_empty() {
+        (std::collections::BTreeMap::new(), Vec::new())
+    } else {
+        crate::engine::capacity::limits(
+            s3_limits,
+            lock.read_catalog()?
+                .destinations()?
+                .into_iter()
+                .map(|site| (site.id, site.kind)),
+        )
+    };
+    for warning in &limit_warnings {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Warning: {warning}; ignoring --s3-limit for it"
+        );
+    }
+
     let keys = if dry_run {
         wkey::preview_keys(&globals.home, name, ask_phrase(&globals.home, name))?
     } else {
@@ -283,24 +309,35 @@ async fn prepare_run(
     {
         let _ = writeln!(std::io::stderr(), "{exposed}");
     }
-    Ok((lock, keys))
+    Ok(PreparedRun {
+        lock,
+        keys,
+        s3_limits: limits,
+        limit_warnings,
+    })
 }
 
 async fn run_reporting(
     request: RunBackupRequest,
     quiet: bool,
     progress: Option<Display>,
-    options: (bool, bool),
-    report: &mut Option<RunBackupResult>,
-) -> Result<()> {
+    (json, metadata_only): (bool, bool),
+    s3_limits: &std::collections::BTreeMap<i64, u64>,
+) -> (Result<()>, Option<RunBackupResult>) {
+    let (name, dry_run, exclude_caches) = (
+        request.name.clone(),
+        request.dry_run,
+        request.ignore_rules.exclude_caches,
+    );
     let mut probes = Vec::new();
-    let result = run_reported(
+    let mut report = None;
+    let work = run_reported(
         request,
         &mut probes,
         super::outage_warning(quiet),
         progress.as_ref().map(Display::counts),
-        options,
-        report,
+        (json, metadata_only),
+        &mut report,
     )
     .await;
     drop(progress);
@@ -309,7 +346,17 @@ async fn run_reporting(
             let _ = writeln!(std::io::stderr(), "Warning: {warning}");
         }
     }
-    result
+    if let Some(result) = &mut report {
+        warn_capacity(&name, &mut result.destinations, s3_limits);
+        report_scan(
+            &name,
+            result,
+            (json, exclude_caches),
+            (dry_run, work.is_ok()),
+            quiet,
+        );
+    }
+    (work, report)
 }
 
 fn print_scan(result: &RunBackupResult, exclude_caches: bool, dry_run: bool) {
@@ -482,26 +529,32 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         accept_unmounted,
         carry_unmounted,
         allow_absent,
+        strict,
+        s3_limits,
         temp_dir,
         wait,
     } = action
     {
         // Before anything else, the mnemonic prompt included: a run that finds
         // another one at work says so and changes nothing.
-        let (lock, keys) = match prepare_run(
+        let PreparedRun {
+            lock,
+            keys,
+            s3_limits,
+            limit_warnings,
+        } = match prepare_run(
             &globals,
             &name,
             (dry_run, json, metadata_only),
             wait,
             &accept_unmounted,
             carry_unmounted,
+            &s3_limits,
         )
         .await
-        .map_err(|err| {
-            crate::db::space::unrecorded(crate::db::space::configuration(err, &globals.home))
-        }) {
+        {
             Ok(prepared) => prepared,
-            Err(err) => return preparation_failed(&name, started, json, err),
+            Err(err) => return preparation_failed(&globals.home, &name, started, json, err),
         };
 
         let request = RunBackupRequest {
@@ -524,39 +577,30 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             catalog_key: keys.catalog_key,
             lock,
         };
-        let mut report = None;
-        let options = (json, metadata_only);
-        let work = run_reporting(request, globals.quiet, progress, options, &mut report).await;
+        let (work, report) = run_reporting(
+            request,
+            globals.quiet,
+            progress,
+            (json, metadata_only),
+            &s3_limits,
+        )
+        .await;
         let Some(result) = report else {
             return work;
         };
-
-        let work_completed = work.is_ok();
-        report_scan(
-            &name,
-            &result,
-            (json, exclude_caches),
-            (dry_run, work_completed),
-            globals.quiet,
-        );
+        let finished = work.is_ok();
         let needs_seal = allow_absent && !dry_run && !metadata_only;
-        let failures = work.and_then(|()| {
-            destination_failures(&name, result.version, &result.destinations, needs_seal)
-                .map_or(Ok(()), |why| Err(anyhow!(why)))
-        });
-
+        let failures = verdict(&name, &result, work, needs_seal, strict);
         if json {
-            let document = json_report(
+            write_run_json(
                 &name,
                 &result,
                 started,
-                jiff::Timestamp::now().as_second(),
-                work_completed,
-                failures.is_ok(),
-                needs_seal,
+                (finished, needs_seal, strict),
+                &failures,
+                limit_warnings,
             )?;
-            super::write_json(&document, &failures)?;
-        } else if !globals.quiet && work_completed {
+        } else if !globals.quiet && finished {
             print_result(
                 &result,
                 dry_run,
@@ -565,14 +609,80 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                 timer.elapsed(),
             );
         }
-
         return failures;
     }
 
     Ok(())
 }
 
-fn preparation_failed(name: &str, started: i64, json: bool, err: anyhow::Error) -> Result<()> {
+fn write_run_json(
+    name: &str,
+    result: &RunBackupResult,
+    started: i64,
+    flags: (bool, bool, bool),
+    outcome: &Result<()>,
+    warnings: Vec<String>,
+) -> Result<()> {
+    let document = json_report(
+        name,
+        result,
+        started,
+        jiff::Timestamp::now().as_second(),
+        flags,
+        outcome,
+        warnings,
+    )?;
+    super::write_json(&document, outcome)
+}
+
+fn warn_capacity(
+    name: &str,
+    destinations: &mut [DestinationReport],
+    s3_limits: &std::collections::BTreeMap<i64, u64>,
+) {
+    for site in destinations {
+        if let Some(capacity) = &mut site.capacity {
+            if site.kind == crate::storage::DestinationKind::S3 {
+                let limit = s3_limits.get(&site.id).copied();
+                *capacity = crate::engine::capacity::Capacity::s3(
+                    capacity.used_bytes,
+                    capacity.growth_bytes,
+                    limit,
+                );
+            }
+            if let Some(warning) = capacity.warning(name, &site.target, site.kind) {
+                let _ = writeln!(std::io::stderr(), "{warning}");
+            }
+        }
+    }
+}
+
+fn verdict(
+    name: &str,
+    result: &RunBackupResult,
+    work: Result<()>,
+    needs_seal: bool,
+    strict: bool,
+) -> Result<()> {
+    work?;
+    if let Some(why) = destination_failures(name, result.version, &result.destinations, needs_seal)
+    {
+        return Err(anyhow!(why));
+    }
+    if strict && (!result.unread.is_empty() || result.torn_files > 0) {
+        return Err(crate::cli::exit::IncompleteScan.into());
+    }
+    Ok(())
+}
+
+fn preparation_failed(
+    config: &Path,
+    name: &str,
+    started: i64,
+    json: bool,
+    err: anyhow::Error,
+) -> Result<()> {
+    let err = crate::db::space::unrecorded(crate::db::space::configuration(err, config));
     let reason = err
         .downcast_ref::<DestinationModeError>()
         .map(DestinationModeError::reason);
@@ -580,16 +690,14 @@ fn preparation_failed(name: &str, started: i64, json: bool, err: anyhow::Error) 
     if json && let Some(reason) = reason {
         let mut report = RunBackupResult::default();
         report.stop_reason = reason;
-        let document = json_report(
+        write_run_json(
             name,
             &report,
             started,
-            jiff::Timestamp::now().as_second(),
-            false,
-            false,
-            false,
+            (false, false, false),
+            &failure,
+            Vec::new(),
         )?;
-        super::write_json(&document, &failure)?;
     }
     failure
 }
@@ -635,6 +743,8 @@ struct JsonRun<'a> {
     ok: bool,
     finished: bool,
     reasons: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     version: Option<i64>,
     changed: Option<bool>,
     started_at: String,
@@ -660,11 +770,12 @@ fn json_report<'a>(
     report: &RunBackupResult,
     started: i64,
     ended: i64,
-    finished: bool,
-    ok: bool,
-    needs_seal: bool,
+    (finished, needs_seal, strict): (bool, bool, bool),
+    outcome: &Result<()>,
+    warnings: Vec<String>,
 ) -> Result<JsonRun<'a>> {
     use serde_json::json;
+    let ok = outcome.is_ok();
     let time = |seconds| Ok::<_, jiff::Error>(jiff::Timestamp::from_second(seconds)?.to_string());
     let recorded = report.completed_at.is_some();
     let destinations = report
@@ -695,32 +806,17 @@ fn json_report<'a>(
                 "catalog_code": dest.catalog_code.map(|code| code.to_string()),
                 "latest_sealed_version": dest.latest_sealed,
                 "reason": reason,
+                "capacity": dest.capacity,
             })
         })
         .collect();
-    let mut reasons = Vec::new();
-    if !finished {
-        reasons.push(report.stop_reason);
-    }
-    if !ok {
-        for dest in &report.destinations {
-            if matches!(dest.outcome, DestinationOutcome::Failed(_))
-                && let Some(reason) = dest.reason
-                && !reasons.contains(&reason)
-            {
-                reasons.push(reason);
-            }
-        }
-        if finished && needs_seal && !report.destinations.iter().any(|dest| dest.sealed) {
-            reasons.push("No destination seals the recorded version");
-        }
-    }
     Ok(JsonRun {
         schema: 1,
         name,
         ok,
         finished,
-        reasons,
+        reasons: json_reasons(report, finished, needs_seal, strict, outcome),
+        warnings,
         version: report.completed_at.map(|_| report.version),
         changed: report.completed_at.map(|_| report.changes.any),
         started_at: time(started)?,
@@ -757,6 +853,41 @@ fn json_report<'a>(
     })
 }
 
+fn json_reasons(
+    report: &RunBackupResult,
+    finished: bool,
+    needs_seal: bool,
+    strict: bool,
+    outcome: &Result<()>,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if !finished {
+        reasons.push(report.stop_reason);
+    }
+    if strict {
+        if !report.unread.is_empty() {
+            reasons.push("Strict run found unreadable paths");
+        }
+        if report.torn_files > 0 {
+            reasons.push("Strict run found torn files");
+        }
+    }
+    if outcome.is_err() {
+        for dest in &report.destinations {
+            if matches!(dest.outcome, DestinationOutcome::Failed(_))
+                && let Some(reason) = dest.reason
+                && !reasons.contains(&reason)
+            {
+                reasons.push(reason);
+            }
+        }
+        if finished && needs_seal && !report.destinations.iter().any(|dest| dest.sealed) {
+            reasons.push("No destination seals the recorded version");
+        }
+    }
+    reasons
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,7 +909,15 @@ mod tests {
         assert!(text.contains("1 file(s) changed while being read"));
         assert!(text.contains("/file\\x0A"));
         assert!(text.contains("/logs/t-skipped_files.log"));
-        let json = serde_json::to_value(json_report("t", &report, 0, 1, true, true, false)?)?;
+        let json = serde_json::to_value(json_report(
+            "t",
+            &report,
+            0,
+            1,
+            (true, false, false),
+            &Ok(()),
+            Vec::new(),
+        )?)?;
         assert_eq!(
             json.get("torn_paths"),
             Some(&json!({
@@ -795,7 +934,15 @@ mod tests {
         let mut report = RunBackupResult::default();
         report.scanned = true;
         report.excluded_destination_dirs = 2;
-        let document = json_report("t", &report, 0, 1, true, true, false)?;
+        let document = json_report(
+            "t",
+            &report,
+            0,
+            1,
+            (true, false, false),
+            &Ok(()),
+            Vec::new(),
+        )?;
         let files = document
             .files
             .ok_or_else(|| anyhow!("missing scan counts"))?;
@@ -832,7 +979,15 @@ mod tests {
         let stopped = String::from_utf8(warning)?;
         assert!(stopped.contains("No version was recorded."));
         assert!(!stopped.contains("is kept"));
-        let document = json_report("t", &report, 0, 1, true, true, false)?;
+        let document = json_report(
+            "t",
+            &report,
+            0,
+            1,
+            (true, false, false),
+            &Ok(()),
+            Vec::new(),
+        )?;
         let paths = document
             .unreadable_paths
             .ok_or_else(|| anyhow!("Expected path sample"))?;
@@ -967,6 +1122,8 @@ mod tests {
     /// A run of `t`, with `--allow-absent` when `allow_absent`.
     fn run_action_with(wait: bool, allow_absent: bool) -> Action {
         Action::Run {
+            strict: false,
+            s3_limits: Vec::new(),
             json: false,
             name: "t".to_string(),
             gitignore: false,
@@ -985,6 +1142,111 @@ mod tests {
         }
     }
 
+    #[test]
+    fn strict_verdict_uses_only_unreadable_or_torn_and_keeps_ordinary_failure() -> Result<()> {
+        let mut report = RunBackupResult::default();
+        report.completed_at = Some(1);
+        report.version = 7;
+        report.scanned = true;
+        report.skipped_entries = 2;
+        verdict("t", &report, Ok(()), false, true)?;
+        report.unread.push("/unreadable-directory".into());
+        report.unread.push("/unreadable-file".into());
+        for (unread, torn, expected) in [
+            (true, false, "Strict run found unreadable paths"),
+            (false, true, "Strict run found torn files"),
+        ] {
+            if !unread {
+                report.unread = crate::engine::verify::Sample::default();
+            }
+            report.torn_files = usize::from(torn);
+            verdict("t", &report, Ok(()), false, false)?;
+            let outcome = verdict("t", &report, Ok(()), false, true);
+            assert_eq!(outcome.as_ref().err().map(exit::status), Some(3));
+            let json = json_report(
+                "t",
+                &report,
+                0,
+                1,
+                (true, false, true),
+                &outcome,
+                Vec::new(),
+            )?;
+            assert_eq!(
+                (json.ok, json.finished, json.version),
+                (false, true, Some(7))
+            );
+            assert_eq!(json.reasons, [expected]);
+            let failed = verdict("t", &report, Err(anyhow!("write failed")), false, true);
+            assert_eq!(failed.as_ref().err().map(exit::status), Some(1));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strict_run_records_and_seals_unreadable_sources() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root can read mode-000 sources.
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        // Unix socket paths have a small fixed limit, including on macOS.
+        let tmp = TempRoot::new_in(Path::new("/tmp"))?;
+        let cfg = tmp.path().join("cfg");
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        crate::engine::create::make_config_dir(&cfg)?;
+        let denied = src.join("denied");
+        fs::create_dir_all(&denied)?;
+        fs::write(denied.join("inside"), b"carried directory content")?;
+        let file = src.join("file");
+        fs::write(&file, b"carried file content")?;
+        // The socket is always skipped. It is the only omission on run 1.
+        let _socket = std::os::unix::net::UnixListener::bind(src.join("socket"))?;
+        create(CreateBackupRequest {
+            retention: Vec::new(),
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![
+                dest.to_str()
+                    .ok_or_else(|| anyhow!("invalid disk path"))?
+                    .into(),
+            ],
+        })?;
+        let globals = GlobalArgs::new(&cfg, true);
+        let strict = || {
+            let mut action = run_action(false);
+            if let Action::Run { strict, .. } = &mut action {
+                *strict = true;
+            }
+            action
+        };
+        handle(strict(), globals.clone()).await?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000))?;
+        let ordinary = handle(run_action(false), globals.clone()).await;
+        let outcome = handle(strict(), globals).await;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o700))?;
+        ordinary?;
+        assert_eq!(
+            outcome.as_ref().err().map(exit::status),
+            Some(3),
+            "{outcome:?}"
+        );
+        let catalog = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
+        assert_eq!(catalog.latest_version()?, Some(3));
+        assert!(catalog.version_seals(3)?.iter().all(|seal| seal.sealed));
+        assert_eq!(
+            catalog.restore_entries(3)?.len(),
+            catalog.restore_entries(1)?.len()
+        );
+        Ok(())
+    }
+
     /// With `--allow-absent` a disk that is not mounted does not fail the
     /// run while the other one holds and seals the version (status 0); with
     /// both away the version is still recorded and the run fails with the
@@ -995,7 +1257,11 @@ mod tests {
         let [one, two] = &fx.dests;
         let globals = GlobalArgs::new(&fx.cfg, true);
         fs::rename(two, fx.tmp.path().join("away-two"))?;
-        handle(run_action_with(false, true), globals.clone()).await?;
+        let mut strict_action = run_action_with(false, true);
+        if let Action::Run { strict, .. } = &mut strict_action {
+            *strict = true;
+        }
+        handle(strict_action, globals.clone()).await?;
         assert_eq!(versions(&fx.cfg)?, 3);
 
         fs::rename(one, fx.tmp.path().join("away-one"))?;
@@ -1413,6 +1679,7 @@ mod tests {
     #[test]
     fn each_destination_gets_a_line() {
         let report = |target: &str, stored, (held, sealed), outcome| DestinationReport {
+            capacity: None,
             catalog_code: None,
             id: 1,
             kind: crate::storage::DestinationKind::Filesystem,
@@ -1483,6 +1750,7 @@ mod tests {
     #[test]
     fn allow_absent_needs_a_seal_whatever_the_destinations_are() {
         let report = |target: &str, held, outcome| DestinationReport {
+            capacity: None,
             catalog_code: None,
             id: 1,
             kind: crate::storage::DestinationKind::Filesystem,
@@ -1522,6 +1790,7 @@ mod tests {
     #[test]
     fn an_absent_disk_fails_the_run_only_when_nothing_seals_the_version() {
         let report = |target: &str, sealed, outcome| DestinationReport {
+            capacity: None,
             catalog_code: None,
             id: 1,
             kind: crate::storage::DestinationKind::Filesystem,

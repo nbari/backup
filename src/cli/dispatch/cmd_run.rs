@@ -5,6 +5,8 @@ use clap::ArgMatches;
 pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
     Ok(Action::Run {
         json: matches.get_flag("json"),
+        strict: matches.get_flag("strict"),
+        s3_limits: super::cmd_status::s3_limits(matches)?,
         name: matches
             .get_one("name")
             .cloned()

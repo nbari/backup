@@ -5,7 +5,7 @@ select_case() {
   dir="$work/$1"
   cfg="$dir/cfg"
   src="$dir/src"
-  prune=("$bin" -c "$cfg" prune prot --keep-last 1 --deep)
+  prune=("$bin" -c "$cfg" prune prot --yes --keep-last 1 --deep)
   # Keep all three versions while head 1 is held, but not after its date.
   if [[ "$1" == late ]]; then prune+=(--keep-within 3m); fi
   if [[ "$1" == single ]]; then

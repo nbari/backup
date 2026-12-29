@@ -18,7 +18,118 @@ pub(crate) struct PlannedPrune {
     data_version: i64,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct SelectionSummary {
+    pub removed_versions: u64,
+    pub oldest_kept_version: Option<i64>,
+    pub estimated_pack_bytes_freed_sum: u64,
+    pub destinations: Vec<SelectionDestination>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct SelectionDestination {
+    pub id: i64,
+    pub label: String,
+    pub estimated_pack_bytes_freed: u64,
+    pub pending_cleanup_bytes: u64,
+}
+
+fn check_kept_versions(conn: &Connection, ids: &[i64]) -> Result<()> {
+    if !ids.is_empty() {
+        let mut exists = conn.prepare(
+            "SELECT EXISTS (
+                SELECT 1 FROM Versions WHERE version_id = ?1 AND completed_at IS NOT NULL
+            )",
+        )?;
+        for id in ids {
+            anyhow::ensure!(
+                exists.query_row([id], |row| row.get::<_, bool>(0))?,
+                "Version {id} to keep is missing or was pruned"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Retiring copies include a stopped mark that never reached dispatch. An
+// intent for the same copy would otherwise count it twice. Heads have no
+// recorded length in the delete journal.
+const SELECTION_DESTINATIONS: &str = "SELECT d.dest_id, d.kind, d.target,
+    coalesce((
+        SELECT sum(p.len) FROM PackCopies AS pc JOIN Packs AS p USING (pack_id)
+        WHERE pc.dest_id = d.dest_id AND pc.state = 'retiring'
+    ), 0) + coalesce((
+        SELECT sum(i.object_len) FROM DeleteIntents AS i
+        WHERE i.ident = d.ident AND i.active = 1 AND i.state = 'pending'
+          AND NOT (i.kind = 'pack' AND EXISTS (
+              SELECT 1 FROM Packs AS p JOIN PackCopies AS pc USING (pack_id)
+              WHERE p.hash = i.hash AND pc.dest_id = d.dest_id AND pc.state = 'retiring'
+          ))
+    ), 0)
+    FROM Destinations AS d WHERE d.kind != 'detached' ORDER BY d.dest_id";
+
+const SELECTION_PACK_BYTES: &str = "SELECT coalesce(sum(coalesce(m.dead, p.len)), 0)
+    FROM mark.Retire AS r JOIN Packs AS p USING (pack_id)
+    LEFT JOIN mark.Mixed AS m ON m.dest_id = r.dest_id AND m.pack_id = r.pack_id
+    WHERE r.dest_id = ?1";
+
+fn selection_summary(conn: &Connection, planned: bool) -> Result<SelectionSummary> {
+    let (removed, oldest) = if planned {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM mark.Expired), (SELECT min(version_id) FROM mark.Kept)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
+        )?
+    } else {
+        (
+            0,
+            conn.query_row(
+                "SELECT min(version_id) FROM Versions WHERE completed_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?,
+        )
+    };
+    let mut selection = SelectionSummary {
+        removed_versions: u64::try_from(removed)?,
+        oldest_kept_version: oldest,
+        ..SelectionSummary::default()
+    };
+    let mut stmt = conn.prepare(SELECTION_DESTINATIONS)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let kind = DestinationKind::from_tag(row.get_ref(1)?.as_str()?)
+            .context("Unknown destination kind in the catalog")?;
+        let label = crate::storage::label(kind, id, row.get_ref(2)?.as_str()?);
+        let estimated_pack_bytes_freed = if planned {
+            u64::try_from(
+                conn.prepare_cached(SELECTION_PACK_BYTES)?
+                    .query_row([id], |row| row.get::<_, i64>(0))?,
+            )?
+        } else {
+            0
+        };
+        selection.estimated_pack_bytes_freed_sum = selection
+            .estimated_pack_bytes_freed_sum
+            .checked_add(estimated_pack_bytes_freed)
+            .context("Prune estimate exceeds the supported byte count")?;
+        selection.destinations.push(SelectionDestination {
+            id,
+            label,
+            estimated_pack_bytes_freed,
+            pending_cleanup_bytes: u64::try_from(row.get::<_, i64>(3)?)?,
+        });
+    }
+    Ok(selection)
+}
+
 impl PlannedPrune {
+    pub(crate) fn selection_summary(&self) -> Result<SelectionSummary> {
+        let tx = self.conn.unchecked_transaction()?;
+        selection_summary(&tx, true)
+    }
+
     pub(crate) fn has_work(&self) -> bool {
         self.work
     }
@@ -90,6 +201,7 @@ const NO_HISTORY_OR_HEADS: &str = "SELECT
     AND NOT EXISTS (SELECT 1 FROM PublicationHeads)";
 
 pub(crate) enum PruneRecord {
+    Selection(SelectionSummary),
     RetentionWindow {
         total: i64,
         newest: Option<i64>,
@@ -175,6 +287,20 @@ impl SqliteCatalog {
         visit_versions(&tx, &mut visit)
     }
 
+    pub(crate) fn check_kept_versions(&self, ids: &[i64]) -> Result<()> {
+        if !ids.is_empty() {
+            let conn = self.pool.get()?;
+            check_kept_versions(&conn, ids)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retained_selection(&self) -> Result<SelectionSummary> {
+        let conn = self.pool.get()?;
+        let tx = conn.unchecked_transaction()?;
+        selection_summary(&tx, false)
+    }
+
     pub(crate) fn never_published(&self) -> Result<bool> {
         Ok(self
             .pool
@@ -187,7 +313,7 @@ impl SqliteCatalog {
         &self,
         file: &std::path::Path,
         limits: &RepackLimits,
-        mut keep: impl FnMut(i64, bool) -> Result<bool>,
+        mut keep: impl FnMut(i64, i64, bool) -> Result<bool>,
     ) -> Result<PlannedPrune> {
         let mut conn = Connection::open_in_memory()?;
         conn.execute(
@@ -215,7 +341,8 @@ impl SqliteCatalog {
         &self,
         scratch: &std::path::Path,
         limits: Option<&RepackLimits>,
-        mut keep: impl FnMut(i64, bool) -> Result<bool>,
+        kept_versions: &[i64],
+        mut keep: impl FnMut(i64, i64, bool) -> Result<bool>,
         mut visit: impl FnMut(PruneRecord) -> Result<()>,
     ) -> Result<()> {
         let file = tempfile::NamedTempFile::new_in(scratch)?;
@@ -223,6 +350,7 @@ impl SqliteCatalog {
         self.attach_work(&mut db)?;
         retention::prepare_mark(&db, file.path())?;
         let tx = db.transaction()?;
+        check_kept_versions(&tx, kept_versions)?;
         visit(tx.query_row(
             "SELECT count(*), max(completed_at) FROM Versions WHERE completed_at IS NOT NULL",
             [],
@@ -253,6 +381,10 @@ impl SqliteCatalog {
                 Ok(())
             })?;
         }
+        visit(PruneRecord::Selection(selection_summary(
+            &tx,
+            limits.is_some(),
+        )?))?;
         visit_destinations(&tx, &mut visit)?;
         visit_details(&tx, limits.is_some(), &mut visit)?;
         let planned = limits.is_some()
@@ -513,7 +645,8 @@ mod tests {
         SqliteCatalog::open_to_read(&path)?.preview_prune(
             scratch.path(),
             Some(&RepackLimits::default()),
-            |_, _| Ok(true),
+            &[],
+            |_, _, _| Ok(true),
             |_| {
                 during = entries()?;
                 Ok(())
@@ -550,7 +683,8 @@ mod tests {
         reader.preview_prune(
             tmp.path(),
             Some(&RepackLimits::default()),
-            |_, _| Ok(false),
+            &[],
+            |_, _, _| Ok(false),
             |row| {
                 match row {
                     PruneRecord::Version {

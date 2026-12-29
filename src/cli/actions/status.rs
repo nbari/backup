@@ -33,11 +33,22 @@ pub(crate) fn handle_to(
         json,
         max_age,
         allow_behind,
+        s3_limits,
     } = action
     else {
         return Err(anyhow!("Expected a status action"));
     };
-    let report = status::status(&globals.home, &name, now, max_age, allow_behind)?;
+    let report =
+        status::status_with_limits(&globals.home, &name, now, max_age, allow_behind, &s3_limits)?;
+    for site in &report.catalog.destinations {
+        if let Some(warning) = report
+            .capacity
+            .get(&site.dest_id)
+            .and_then(|capacity| capacity.warning(&name, &site.label(), site.kind))
+        {
+            let _ = writeln!(io::stderr(), "{warning}");
+        }
+    }
     if json {
         writeln!(output, "{}", report.json()?)?;
     } else if !globals.quiet {

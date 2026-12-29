@@ -3,8 +3,8 @@
 How to ask whether a backup is up to date, by hand or from a monitoring system.
 See the [overview](../README.md) and the [command reference](commands.md).
 
-`status` tells, from the catalog alone, whether the latest version of a backup
-is safely at every destination, and if not, what is missing where:
+`status` reports what the catalog records about the latest version and each
+destination. It also checks free space on attached disks.
 
 ```bash
 backup status mybackup
@@ -25,7 +25,7 @@ completed no longer ago than that (and is not dated more than five minutes
 ahead of the clock) and another destination seals the latest: the disk
 rotated away (see [Rotating disks](rotating-disks.md)). It applies to any
 destination enrolled and not detached, an S3 one included: the rule reads
-the catalog alone. A destination that seals nothing, or only something older,
+catalog records. A destination that seals nothing, or only something older,
 is still a reason, told with that version and its age; so is a disk that
 died, once the duration is past. The flag waives only that the latest
 version is not sealed there; every other reason of that destination (a
@@ -78,6 +78,7 @@ Backup "mybackup": not ok
 Catalog format:       49
 Versions:             2 completed, 0 pruned
 Latest version:       2, completed 2026-12-19 19:02:30 UTC (0s ago)
+Oldest restorable:    1
 
 Destination 1: /mnt/a (disk)
   Enrolled:           yes
@@ -116,7 +117,8 @@ stored. When the backup is not ok, the reasons come last, one per line. Text
 kept from elsewhere (a refusal, a label) is written with its control
 characters escaped as `\xNN`.
 
-`status` only reads: it opens no destination, asks for no mnemonic, leaves
+`status` reads the catalog and checks capacity on attached disks. It contacts no
+S3 destination, asks for no mnemonic, and leaves
 the catalog and the key cache as they are and takes no writer lock, so it can
 run while `run` is at work (it
 reports what that run has committed). Like any reader it shares the
@@ -154,6 +156,7 @@ output stays empty:
     "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there"
   ],
   "catalog_format": 49,
+  "oldest_restorable_version": 1,
   "versions": {
     "completed": 2,
     "pruned": 0
@@ -184,6 +187,11 @@ output stays empty:
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
       "s3_retention": null,
+      "capacity": {
+        "used_bytes": null, "available_bytes": null, "total_bytes": null,
+        "threshold_bytes": null, "growth_bytes": null, "estimated_runs_left": null,
+        "pressure": "unknown", "shortage": null
+      },
       "catalog": {
         "credited_generation": 2,
         "floor_generation": 2,
@@ -220,6 +228,11 @@ output stays empty:
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
       "s3_retention": null,
+      "capacity": {
+        "used_bytes": null, "available_bytes": null, "total_bytes": null,
+        "threshold_bytes": null, "growth_bytes": null, "estimated_runs_left": null,
+        "pressure": "unknown", "shortage": null
+      },
       "catalog": {
         "credited_generation": 1,
         "floor_generation": 1,
@@ -253,6 +266,7 @@ does not have is `null`.
 | `name`, `ok`, `reasons` | The backup, the verdict, and why it is not ok (empty when it is). |
 | `catalog_format` | The catalog format. |
 | `versions.completed`, `versions.pruned` | How many versions are completed, and how many prune removed. |
+| `oldest_restorable_version` | Lowest completed version number sealed at an attached destination on record, or `null`. |
 | `latest` | The latest completed version: `version`, `completed_at` (RFC 3339, UTC), `completed_at_unix`, `age_seconds` (0 when it is dated ahead of the clock, never negative); `null` when there is none. |
 | `unreadable_paths` | The latest version's unreadable paths, including those carried for missing mounts. Like `run --json`, this has `count`, up to 100 `paths` in path order, and `truncated`. Each example has an escaped `path` and, if escaping changed it, lowercase hex `bytes`. The field is `null` before the first completed version. |
 | `torn_paths` | The latest version's torn files, with the same count and path sample format as `unreadable_paths`. The field is `null` before the first completed version. |
@@ -265,14 +279,86 @@ does not have is `null`.
 | `packs` | Counted pack copies there (`count`, stored `bytes`). |
 | `unconfirmed_writes`, `conflicts` | Pack writes on record and not confirmed, and those that found another object at the pack's name. |
 | `s3_retention` | The retention recorded for an S3 destination, `{ "mode": "COMPLIANCE" or "GOVERNANCE", "days": N }`, read from the catalog and not from the bucket; `null` at a disk and at an S3 destination that inherits the bucket default (unset is not unlocked). The text output tells it as `Retention:`. |
+| `destinations[].capacity` | Capacity and recent growth, or `null` for a detached destination. See below. |
 | `catalog.credited_generation`, `floor_generation`, `pending_generation` | The published catalog it has the credit of, the newest head known there, and a publication sent and not acknowledged. |
 | `catalog.publication_owed`, `fresh_publication_required`, `credit_withdrawn` | A publication would give it credit it lacks; the catalog published there is to be replaced by a fresh one that reuses nothing there (the backup is then not ok); a catalog was confirmed there and `verify` withdrew its credit. |
 | `catalog.recovered_generation` | The generation of the published catalog this catalog was recovered from, while it has not published there since (the next run or `verify --repair` publishes there once it admits the destination; `backup verify NAME` tells whether it is the one on record); `null` otherwise. |
 | `prune.barrier_pending`, `retiring`, `pending_deletes`, `refused_deletes`, `refusals` | Prune waits for a publication there; copies it retires; deletes it recorded and has not settled, how many carry the reason their last attempt failed, and the first three of those reasons. |
 | `prune.timed_deletes`, `held_deletes`, `earliest_retry_unix`, `overdue_deletes`, `other_pending_deletes` | Recorded retention waits, legal holds, earliest retry in UTC Unix seconds, timed waits ready for recheck, and pending deletes with neither wait (including ordinary confirmations). |
 
-From `cron`, a check each morning that mails only when there is something to
-do (the backup is not ok, or 36 hours passed without a version):
+## Destination capacity
+
+Every version is kept until someone chooses to prune. For disk destinations,
+`run` and `status` warn when free space falls below either ten times the
+estimated growth or the smaller of 10% of the filesystem and 50 GiB. Growth
+from destinations with the same device number is added before comparing it
+with their shared free space.
+
+On Linux, macOS and FreeBSD, the commands use `statvfs` on the backup's
+directory. They check all disks concurrently with a single two-second
+deadline. `status` closes the catalog and releases its reader lock before
+the checks. Free space is unknown for disks that are absent or whose checks
+fail or time out. The figures cover the filesystem, including other files,
+and exclude reserved space from what's available. A separate user, group
+or project quota figure is unavailable.
+
+A disk or quota shortage forces low pressure and suppresses the runs-left
+estimate. The run reports the failed object's size and, when the free-space
+measurement explains the shortage, the additional bytes it needed. The
+`.NAME.shortage` file in the configuration directory is a local receipt of
+those write failures, keyed by destination marker. You may delete it to
+clear the saved warnings. It is not part of the backup. Later status checks
+continue reporting the shortage while the disk lacks room for that object
+or the free space is unknown. For quota errors, a subsequent successful
+run at the destination clears the warning. Earlier stored versions remain
+in place.
+
+For S3, `status` gives the destination numbers. Supply a limit with each
+invocation that should check it. Use bytes or suffixes `K`, `M`, `G` and
+`T` for powers of 1024.
+
+```sh
+backup run mybackup --s3-limit 2 100G
+backup status mybackup --s3-limit 2 100G --json
+```
+
+The first warning is at 80% and the second at or above 100%. The usage
+figure counts recorded packs including retiring copies, acknowledged
+manifests once per object, the minimum size of each acknowledged head,
+and the marker. Catalog pieces, extra bytes in heads with recipient slots,
+unconfirmed and untracked objects, other backups, older object versions and
+unfinished uploads are outside that count. Without a limit, `status` still
+shows recorded S3 usage and estimated growth. An unmatched S3 destination
+number produces a warning during `run` and an error during `status`.
+
+Growth uses the largest total of recorded pack-copy bytes at a destination
+among its ten most recent nonempty publication generations associated with
+completed runs. It excludes the first completed run's generation and each
+destination's first recorded generation with pack writes, including a first
+fill by `verify --repair`. Runs waiting on the same publication generation
+share a total. The catalog records when it confirmed copies, so resumed
+writes and later backfill can count with the run of that generation. Removed
+copies, catalog objects, filesystem overhead and temporary files are outside
+the growth estimate.
+Without qualifying growth, only the disk percentage threshold applies. The
+runs-left estimate divides available bytes by estimated growth, rounds down,
+and appears only below 100 runs.
+
+Both commands warn on stderr even with `-q` and `--json`. The health
+verdict and exit status stay tied to backup health. Alert on the destination
+`capacity.pressure` values `low` and `limit_reached` independently. Other
+values are `ok`, `unknown`, and `unbounded` for S3 with no limit.
+The object includes `used_bytes`, `available_bytes`, `total_bytes`,
+`threshold_bytes`, `growth_bytes`, `estimated_runs_left` and `shortage`.
+Unknown or inapplicable numbers are `null`. For S3, total is the supplied
+limit and available is the remaining allowance, floored at zero.
+`shortage` reports `quota`, `object_bytes` and `missing_bytes` when known.
+
+A person decides whether to add space, add another destination, or inspect
+a retention policy with [`backup prune --dry-run`](pruning.md).
+
+From `cron`, a check each morning that mails when backup health or capacity
+needs attention:
 
 ```bash
 0 7 * * * backup -q status mybackup --max-age 36h

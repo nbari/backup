@@ -316,7 +316,7 @@ class Experiment:
             if versions(self.config) != (1, self.latest):
                 raise MeasurementError("prune did not leave exactly the latest version")
 
-        prune = Metric("prune", ("prune", NAME, "--keep-last", "1",
+        prune = Metric("prune", ("prune", NAME, "--yes", "--keep-last", "1",
                                  "--allow-large", str(self.completed - 1)), check_pruned)
         self.stage = prune.operation
         self.runner.stderr_tail = b""
