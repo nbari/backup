@@ -1,0 +1,51 @@
+---
+name: FreeBSD
+
+# The tests on FreeBSD, in a virtual machine on a Linux runner. A workflow of its
+# own: it is slower than the others, and "CI OK" does not wait for it.
+on:
+  push:
+    branches:
+      - sandbox
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd:
+    name: FreeBSD (test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
+        with:
+          release: "14.4"
+          sync: rsync
+          copyback: false
+          mem: 12288
+          prepare: |
+            set -e
+            mkdir -p /usr/local/etc/pkg/repos
+            sed 's|/quarterly|/latest|' /etc/pkg/FreeBSD.conf > /usr/local/etc/pkg/repos/FreeBSD.conf
+            env ASSUME_ALWAYS_YES=yes pkg install -y rust cmake-core perl5 python3 git bash
+            pw useradd ci -m -s /bin/sh
+          # As a normal user: root reads files that the tests make unreadable.
+          run: |
+            set -e
+            freebsd-version
+            rustc --version
+            cp -R "$GITHUB_WORKSPACE" /home/ci/backup
+            chown -R ci /home/ci/backup
+            su -l ci -c 'cd backup && RUST_BACKTRACE=1 cargo test --locked'
