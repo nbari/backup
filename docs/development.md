@@ -36,6 +36,11 @@ cargo test
 The project uses Rust 2024 and strict lint settings. Warnings, `unwrap()`,
 `expect()`, panics, unchecked indexing, and large stack arrays are denied.
 
+The format 1 key and credential module is in `src/format1`. Its tests run
+with the library tests and use the [format 1 vectors](../tests/fixtures/format1/README.md)
+included in the crate archive. The [standalone fuzz crate](../fuzz/README.md)
+holds the parser targets and seeds and runs separately.
+
 On Linux with Python 3.11 or newer, `scripts/measure-scale.py run` measures a
 release binary on seeded trees, files and histories. Pass `--binary`, a new
 private `--work` path on local disk, and a new `--results` path outside it.

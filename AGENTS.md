@@ -9,6 +9,9 @@ with shared modules exported from `src/lib.rs`.
 - `src/cli/dispatch`: command-to-action mapping.
 - `src/cli/actions`: thin CLI adapters and terminal output.
 - `src/engine`: backup workflows such as create, run, verify, restore, and show.
+- `src/format1`: format 1 keys and credentials, tested through the backup library.
+- `tests/fixtures/format1`: frozen format 1 vectors included in the published crate.
+- `fuzz`: standalone format 1 parser targets and seeds, outside the normal build and crate archive.
 - `src/db`: SQLite metadata catalog and schema logic.
 - `src/storage`: the storage backend trait, typed object keys, the namespace
   of a backup at a destination, the spool that keeps a sealed pack while it is

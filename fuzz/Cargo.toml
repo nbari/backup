@@ -1,0 +1,42 @@
+[package]
+name = "backup-format1-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+backup = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+[workspace]
+
+[[bin]]
+name = "words"
+path = "fuzz_targets/words.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "public_text"
+path = "fuzz_targets/public_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secret_text"
+path = "fuzz_targets/secret_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
