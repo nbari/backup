@@ -29,7 +29,8 @@ jobs:
         env:
           RUST_BACKTRACE: full
           CARGO_INCREMENTAL: 0
-          LLVM_PROFILE_FILE: coverage-%p-%m.profraw
+          # An absolute path: a test may start the program in a directory of its own.
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/coverage-%p-%m.profraw
           RUSTFLAGS: -Cinstrument-coverage -Ccodegen-units=1 -Clink-dead-code -Coverflow-checks=off
           RUSTDOCFLAGS: -Cinstrument-coverage -Ccodegen-units=1 -Clink-dead-code -Coverflow-checks=off
 

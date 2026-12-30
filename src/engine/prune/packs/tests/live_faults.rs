@@ -1767,8 +1767,8 @@ async fn live_prune_rebuilds_a_prepared_mark_after_a_catalog_commit() -> Result<
         let db = backup.catalog()?.db_path().to_path_buf();
         let commit = move || -> Result<()> {
             Connection::open(&db)?.execute(
-                "INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen)
-                 SELECT 4, scanned_at, completed_at, needs_gen FROM Versions WHERE version_id = 3",
+                "INSERT INTO Versions (version_id, scanned_at, completed_at, system, needs_gen)
+                 SELECT 4, scanned_at, completed_at, system, needs_gen FROM Versions WHERE version_id = 3",
                 [],
             )?;
             Ok(())
@@ -1788,7 +1788,7 @@ async fn live_prune_rebuilds_a_prepared_mark_after_a_catalog_commit() -> Result<
             commit()?;
             backup.prune(None, 2).await
         };
-        result?;
+        result.with_context(|| format!("after the plan: {after_plan}; {summary:?}"))?;
         assert_eq!(summary.context("retention summary")?.versions, 1);
         assert!(!backup.path(original)?.exists());
         assert!(select(&backup.cfg, "t", None, Some(2)).is_err());
