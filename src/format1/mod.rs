@@ -13,13 +13,18 @@
 //! - `edit --remove-recipient` and `--rotate-browse` pass a fresh epoch to
 //!   `seal_slot`; removing an owner also uses `issue_writer` or a checked writer
 //!   import. `browse-key` uses `WriterCredential::browse_credential` and `to_text`.
-//! - To publish, use `WriterCredential::seal_manifest` and `head::HeadDraft`.
-//!   `CatalogCode` formats the image commitment.
+//! - To publish, pass the result of `WriterCredential::seal_manifest` to
+//!   `head::HeadDraft`. `CatalogCode` formats the image commitment.
 //! - Check the pinned marker with `marker::Marker`. Use `head::inspect` for
-//!   certificate and tag evidence and candidate admission, then
-//!   `manifest::Manifest` for slots and maps. `BackupKeys::open_session` opens
-//!   sessions with the recipient's words. `CatalogCode::parse` reads an exact
-//!   selector. Founder recovery uses `issue_writer` to start its next term.
+//!   certificate and tag evidence and candidate admission. An admitted head
+//!   still needs destination selection before `manifest::Manifest` opens its
+//!   slots and maps. For an exact lookup, parse the user's `CatalogCode` and
+//!   use `head::SelectedHead::select_by_exact_code` on the admitted candidate.
+//!   Ordinary selection will check the term evidence and destination floors.
+//!   Strict operations require a clean admission. Read-only operations must
+//!   report any warning carried by a warned head. `BackupKeys::open_session`
+//!   opens sessions with the recipient's words. Founder recovery uses
+//!   `issue_writer` to start its next term.
 //! - Step 8 must handle the founder's read-only marker fallback (format §7 step 1).
 //!
 //! The public constructors of one-use stream sealers are:

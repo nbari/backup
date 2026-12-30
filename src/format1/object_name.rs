@@ -210,7 +210,7 @@ impl ArchiveName {
 
     #[must_use]
     pub fn matches_bytes(self, stored: &[u8]) -> bool {
-        self.hash == blake3::hash(stored)
+        (!self.canary || stored.len() == 16) && self.hash == blake3::hash(stored)
     }
 }
 

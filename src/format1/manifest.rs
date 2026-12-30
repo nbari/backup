@@ -10,16 +10,18 @@ use subtle::ConstantTimeEq;
 
 use super::{
     Error, Result, field,
-    head::AdmittedHead,
+    head::{AdmittedHead, SelectedHead, SignatureWarning},
     hpke::{Member, ReaderCredential, Role, SLOT_LEN, Slot},
     inner_frame::InnerFrame,
     marker::Marker,
     object_name::{ArchiveName, ArchiveObject},
     page_map::{MapKind, PageMap},
     sealed_stream::{StreamContext, StreamLength, invalid, staging_file},
+    sign::BackupId,
     text::{BrowseCredential, WriterCredential},
     tree::{
-        ContentManifestKey, DestinationId, Epoch, FounderRoot, Generation, ManifestSalt, Root, Term,
+        ContentManifestKey, DestinationId, Epoch, FounderRoot, Generation, ManifestSalt, Root,
+        Term, TermSalt,
     },
 };
 
@@ -207,18 +209,26 @@ fn write_header(
     output.write_all(&[u8::try_from(slots).map_err(io::Error::other)?])
 }
 
-/// A manifest whose stored bytes and header match an admitted head.
-pub struct Manifest<'wire, 'head> {
+/// A manifest whose stored bytes and header match a selected head.
+///
+/// ```compile_fail,E0308
+/// # use backup::format1::{head::AdmittedHead, manifest::Manifest};
+/// # fn attempt(bytes: &[u8], admitted: &AdmittedHead<'_>) {
+/// let _ = Manifest::parse(bytes, admitted);
+/// # }
+/// ```
+pub struct Manifest<'wire, 'head, W = ()> {
     envelope: Envelope<'wire>,
-    head: &'head AdmittedHead<'head>,
+    head: &'head AdmittedHead<'head, W>,
 }
 
-impl<'wire, 'head> Manifest<'wire, 'head> {
+impl<'wire, 'head, W: Copy> Manifest<'wire, 'head, W> {
     /// # Errors
     /// Refuses a mismatched hash or bound field, or invalid framing.
-    pub fn parse(input: &'wire [u8], head: &'head AdmittedHead<'head>) -> Result<Self> {
+    pub fn parse(input: &'wire [u8], selected: &'head SelectedHead<'head, W>) -> Result<Self> {
+        let head = selected.admitted();
         Ok(Self {
-            envelope: Envelope::parse(input, head.binding(), head.publication().manifest)?,
+            envelope: Envelope::parse(input, head.binding(), head.manifest_extent())?,
             head,
         })
     }
@@ -293,13 +303,16 @@ impl<'wire, 'head> Manifest<'wire, 'head> {
         Ok(names)
     }
 
+    /// After opening the content image, call [`Self::check_slots`] with its
+    /// active added recipients' slots in recipient ID order.
+    ///
     /// # Errors
     /// Refuses mismatched keys, invalid streams or maps, or a failed commitment check.
     pub fn open_as_reader(
         &self,
         reader: &ReaderCredential,
         scratch: &Path,
-    ) -> io::Result<ManifestMaps> {
+    ) -> io::Result<ManifestMaps<W>> {
         self.check_browse(reader.browse())?;
         let binding = self.envelope.binding;
         let content = reader
@@ -312,13 +325,16 @@ impl<'wire, 'head> Manifest<'wire, 'head> {
         self.open_both(reader.browse(), &content, scratch)
     }
 
+    /// After opening the content image, call [`Self::check_slots`] with its
+    /// active added recipients' slots in recipient ID order.
+    ///
     /// # Errors
     /// Refuses mismatched keys, invalid streams or maps, or a failed commitment check.
     pub fn open_as_writer(
         &self,
         writer: &WriterCredential,
         scratch: &Path,
-    ) -> io::Result<ManifestMaps> {
+    ) -> io::Result<ManifestMaps<W>> {
         self.head.check_tag(writer).map_err(io::Error::other)?;
         let binding = self.envelope.binding;
         let browse = writer
@@ -335,13 +351,16 @@ impl<'wire, 'head> Manifest<'wire, 'head> {
         self.open_both(&browse, &content, scratch)
     }
 
+    /// After opening the content image, call [`Self::check_slots`] with its
+    /// active added recipients' slots in recipient ID order.
+    ///
     /// # Errors
     /// Refuses mismatched words, tag, streams, maps, or commitment.
     pub fn open_as_founder(
         &self,
         founder: &FounderRoot,
         scratch: &Path,
-    ) -> io::Result<ManifestMaps> {
+    ) -> io::Result<ManifestMaps<W>> {
         self.head.check_founder(founder).map_err(io::Error::other)?;
         let binding = self.envelope.binding;
         let reader = founder
@@ -378,7 +397,7 @@ impl<'wire, 'head> Manifest<'wire, 'head> {
         browse: &BrowseCredential,
         key: &ContentManifestKey,
         scratch: &Path,
-    ) -> io::Result<ManifestMaps> {
+    ) -> io::Result<ManifestMaps<W>> {
         let names = self.open_names(browse, scratch)?;
         let ManifestBinding {
             destination,
@@ -390,7 +409,7 @@ impl<'wire, 'head> Manifest<'wire, 'head> {
             .envelope
             .content
             .open(key.bytes(), &aad, MapKind::Content, scratch)?;
-        let maps = ManifestMaps::new(names, content)?;
+        let maps = ManifestMaps::checked(names, content, self.head.warning())?;
         self.check_commitment(browse, maps.names())?;
         Ok(maps)
     }
@@ -410,16 +429,33 @@ impl<'wire, 'head> Manifest<'wire, 'head> {
     }
 }
 
-/// Both parts, after cross-image checks.
-pub struct ManifestMaps {
+impl Manifest<'_, '_, SignatureWarning> {
+    #[must_use]
+    pub fn signature_warning(&self) -> SignatureWarning {
+        self.head.signature_warning()
+    }
+}
+
+/// Both parts, after cross-image checks. When opening an existing manifest,
+/// call [`Manifest::check_slots`] once the content image is available. Compare
+/// with its active added recipients' slots in recipient ID order before using
+/// the catalog.
+pub struct ManifestMaps<W = ()> {
     names: PageMap,
     content: PageMap,
+    warning: W,
 }
 
 impl ManifestMaps {
     /// # Errors
     /// Refuses swapped parts, disagreeing content digests or shared pieces.
     pub fn new(names: PageMap, content: PageMap) -> io::Result<Self> {
+        Self::checked(names, content, ())
+    }
+}
+
+impl<W> ManifestMaps<W> {
+    fn checked(names: PageMap, content: PageMap, warning: W) -> io::Result<Self> {
         if names.kind() != MapKind::Names || content.kind() != MapKind::Content {
             return Err(invalid("manifest map kind"));
         }
@@ -439,7 +475,11 @@ impl ManifestMaps {
                 return Err(invalid("piece in two images"));
             }
         }
-        Ok(Self { names, content })
+        Ok(Self {
+            names,
+            content,
+            warning,
+        })
     }
 
     #[must_use]
@@ -453,13 +493,36 @@ impl ManifestMaps {
     }
 }
 
-/// Staged immutable manifest bytes and their extent for the head.
+impl ManifestMaps<SignatureWarning> {
+    #[must_use]
+    pub fn signature_warning(&self) -> SignatureWarning {
+        self.warning
+    }
+}
+
+/// Staged immutable manifest bytes with the binding and extent for the head.
 pub struct SealedManifest {
     file: File,
+    backup: BackupId,
+    binding: ManifestBinding,
+    term_salt: TermSalt,
     extent: ManifestExtent,
 }
 
 impl SealedManifest {
+    pub(super) fn backup(&self) -> &BackupId {
+        &self.backup
+    }
+
+    #[must_use]
+    pub fn binding(&self) -> ManifestBinding {
+        self.binding
+    }
+
+    pub(super) fn term_salt(&self) -> &TermSalt {
+        &self.term_salt
+    }
+
     #[must_use]
     pub fn extent(&self) -> ManifestExtent {
         self.extent
@@ -532,6 +595,12 @@ impl WriterCredential {
         let mut hash = blake3::Hasher::new();
         hash.update_reader(&mut file)?;
         let extent = ManifestExtent::new(total, hash.finalize()).map_err(io::Error::other)?;
-        Ok(SealedManifest { file, extent })
+        Ok(SealedManifest {
+            file,
+            backup: *self.backup(),
+            binding,
+            term_salt: *self.certificate().salt(),
+            extent,
+        })
     }
 }

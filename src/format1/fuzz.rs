@@ -219,7 +219,7 @@ pub fn marker(input: &[u8]) {
 
 pub fn remote_head(input: &[u8]) {
     use super::{
-        head::{Authority, Operation, inspect},
+        head::{Admission, Authority, Operation, inspect},
         marker::{MARKER_LEN, Marker},
         object_name::HeadName,
         tree::{Generation, Term},
@@ -249,7 +249,11 @@ pub fn remote_head(input: &[u8]) {
     })()
     .unwrap_or_default();
     let checked = inspect(wire, &path, &marker, Authority::Public, Operation::Strict);
-    if let Ok(head) = checked.admission {
+    assert!(matches!(
+        &checked.admission,
+        Err(_) | Ok(Admission::Clean(_))
+    ));
+    if let Ok(Admission::Clean(head)) = checked.admission {
         let binding = head.binding();
         let name = HeadName::new(binding.term, head.term_salt(), binding.generation);
         assert_eq!(HeadName::parse(&path).ok(), Some(name));

@@ -8,16 +8,23 @@ use super::{
 };
 use crate::format1::{
     Error, bytes,
-    head::{Authority, HeadDraft, Operation, Publication, SignatureWarning, inspect},
+    head::{
+        Admission, Authority, HeadDraft, Operation, Publication, SelectedHead, SignatureWarning,
+        inspect,
+    },
     hpke::{Member, Role, Slot},
     manifest::{Envelope, Manifest, ManifestBinding, ManifestExtent, ManifestMaps},
     marker::{MARKER_LEN, Marker},
     object_name::{ArchiveName, ArchiveObject, HeadName, TermDirectory},
     page_map::{MapKind, PageMap, PageRun, PieceRecord},
     random::PieceKey,
-    sign::BackupId,
+    sign::{
+        BackupId, HEAD_CERT_OFFSET, HEAD_SIGNED_LEN, HEAD_WRITER_OFFSET, HeadMessage,
+        WriterSigningKey,
+    },
     text::{BrowseCredential, CatalogCode, SecretText, WriterCredential},
     tree::{DestinationId, Epoch, FounderRoot, Generation, Root, Term, TermSalt},
+    words::Words,
 };
 
 fn wire(name: &str) -> TestResult<Vec<u8>> {
@@ -122,6 +129,16 @@ fn marker_vectors() -> TestResult {
 }
 
 #[test]
+fn marker_refuses_other_signature_suite() -> TestResult {
+    let mut wire = wire("marker")?;
+    *wire.get_mut(9).ok_or("signature suite")? ^= 1;
+    rejects(
+        Marker::parse(&wire, &pin()?),
+        "The destination marker suite is unsupported.",
+    )
+}
+
+#[test]
 fn head_refusal_vectors_and_independent_evidence() -> TestResult {
     let marker = marker()?;
     let writer = writer()?;
@@ -169,7 +186,11 @@ fn head_refusal_vectors_and_independent_evidence() -> TestResult {
         } else {
             assert!(flag(output, "accept")?);
             let warning = output.get("warn").map(|_| SignatureWarning::Head);
-            assert_eq!(checked.admission?.signature_warning(), warning, "{name}");
+            let observed = match checked.admission? {
+                Admission::Clean(_) => None,
+                Admission::Warned(head) => Some(head.signature_warning()),
+            };
+            assert_eq!(observed, warning, "{name}");
             assert_eq!(checked.tag_evidence.is_some(), trusted, "{name}");
         }
     }
@@ -201,7 +222,7 @@ fn head_names_and_authentication_paths() -> TestResult {
             continue;
         }
         let certified = checked.certificate?;
-        let head = checked.admission?;
+        let head = checked.admission?.require_clean()?;
         assert_eq!(
             parsed,
             HeadName::new(
@@ -250,6 +271,7 @@ fn head_names_and_authentication_paths() -> TestResult {
 
 #[test]
 fn founder_and_writer_seal_the_certified_head() -> TestResult {
+    let scratch = tempfile::tempdir()?;
     let marker = marker()?;
     let founder = FounderRoot::from_words(phrase("founder.words")?)?;
     let writer = writer()?;
@@ -262,37 +284,43 @@ fn founder_and_writer_seal_the_certified_head() -> TestResult {
         Authority::Writer(&writer),
         Operation::Strict,
     );
-    let publication = checked.admission?.publication();
+    let admitted = checked.admission?.require_clean()?;
+    let publication = admitted.publication();
     let term = checked.certificate?;
+    let binding = admitted.binding();
+    let manifest = writer.seal_manifest(
+        &marker,
+        binding.generation,
+        binding.epoch,
+        &[],
+        &ManifestMaps::new(names()?, content()?)?,
+        scratch.path(),
+    )?;
     for sealed in [
-        HeadDraft::new(&writer, &marker, publication)?.sign()?,
-        founder.seal_head(&term, &marker, publication)?,
+        HeadDraft::new(&writer, &marker, &manifest, publication)?.sign()?,
+        founder.seal_head(&term, &marker, &manifest, publication)?,
     ] {
         assert_eq!(sealed.name().to_string(), path);
-        assert_eq!(sealed.as_bytes().get(..5583), original.get(..5583));
-        assert!(
-            inspect(
-                sealed.as_bytes(),
-                path,
-                &marker,
-                Authority::Writer(&writer),
-                Operation::Strict
-            )
-            .admission
-            .is_ok()
+        assert_eq!(sealed.as_bytes().get(..42), original.get(..42));
+        assert_eq!(
+            sealed.as_bytes().get(82..HEAD_SIGNED_LEN),
+            original.get(82..HEAD_SIGNED_LEN)
         );
+        let head = inspect(
+            sealed.as_bytes(),
+            path,
+            &marker,
+            Authority::Writer(&writer),
+            Operation::Strict,
+        )
+        .admission?
+        .require_clean()?;
+        assert!(head.binding() == binding);
+        assert_eq!(head.manifest_extent().length(), manifest.extent().length());
+        assert_eq!(head.manifest_extent().hash(), manifest.extent().hash());
     }
-    let head = inspect(
-        &original,
-        path,
-        &marker,
-        Authority::Public,
-        Operation::Strict,
-    )
-    .admission?;
-    head.check_code(&CatalogCode::parse(string(target("head.1.code")?)?)?)?;
-    head.check_parent(publication.parent)?;
-    head.check_version(publication.version)?;
+    admitted.check_parent(publication.parent)?;
+    admitted.check_version(publication.version)?;
     let case = source("head.version_mismatch")?;
     let mismatched = wire(txt(case, "fixture")?)?;
     let wrong = inspect(
@@ -302,7 +330,8 @@ fn founder_and_writer_seal_the_certified_head() -> TestResult {
         Authority::Public,
         Operation::Strict,
     )
-    .admission?;
+    .admission?
+    .require_clean()?;
     rejects(wrong.check_version(publication.version), "head version")?;
     Ok(())
 }
@@ -322,7 +351,12 @@ fn manifest_vector_opens_with_each_credential() -> TestResult {
         Authority::Founder(&founder),
         Operation::Strict,
     )
-    .admission?;
+    .admission?
+    .require_clean()?;
+    let head = SelectedHead::select_by_exact_code(
+        head,
+        &CatalogCode::parse(string(target("head.1.code")?)?)?,
+    )?;
     let manifest_wire = wire("manifest")?;
     let manifest = Manifest::parse(&manifest_wire, &head)?;
     let mut roundtrip = Vec::new();
@@ -374,7 +408,7 @@ fn manifest_vector_opens_with_each_credential() -> TestResult {
         &manifest.open_as_browser(&browse, scratch.path())?,
         "map.names",
     )?;
-    let wrong_epoch = writer.browse_credential(head.binding().epoch.next()?)?;
+    let wrong_epoch = writer.browse_credential(head.admitted().binding().epoch.next()?)?;
     assert!(
         inspect(
             &head_wire,
@@ -393,6 +427,41 @@ fn manifest_vector_opens_with_each_credential() -> TestResult {
     Ok(())
 }
 
+fn check_fixture_slots(active: &[Slot]) -> TestResult {
+    let marker = marker()?;
+    let head_wire = wire("head.1")?;
+    let admitted = inspect(
+        &head_wire,
+        txt(source("head.1")?, "path")?,
+        &marker,
+        Authority::Public,
+        Operation::Strict,
+    )
+    .admission?
+    .require_clean()?;
+    let selected = SelectedHead::assume_selected_for_codec_test(admitted);
+    let manifest_wire = wire("manifest")?;
+    rejects(
+        Manifest::parse(&manifest_wire, &selected)?.check_slots(active),
+        "manifest slots",
+    )
+}
+
+#[test]
+fn manifest_refuses_swapped_slots() -> TestResult {
+    check_fixture_slots(&[
+        Slot::parse(&wire("slot.reader")?)?,
+        Slot::parse(&wire("slot.coowner")?)?,
+    ])
+}
+
+#[test]
+fn manifest_refuses_changed_slot_byte() -> TestResult {
+    let mut slot = wire("slot.coowner")?;
+    *slot.last_mut().ok_or("slot extent")? ^= 1;
+    check_fixture_slots(&[Slot::parse(&slot)?, Slot::parse(&wire("slot.reader")?)?])
+}
+
 fn assert_map(map: &PageMap, fixture: &str) -> TestResult {
     let mut encoded = Zeroizing::new(Vec::new());
     map.encode(&mut *encoded)?;
@@ -409,28 +478,35 @@ fn binding(input: &Value) -> TestResult<ManifestBinding> {
     })
 }
 
-fn seal_bound_head(
-    writer: &WriterCredential,
-    marker: &Marker,
-    wire: &[u8],
-    hash: blake3::Hash,
-    commitment: blake3::Hash,
-) -> TestResult<crate::format1::head::SealedHead> {
-    let input = source("manifest")?;
-    let bind = binding(input)?;
-    Ok(HeadDraft::new(
-        writer,
-        marker,
-        Publication {
-            generation: bind.generation,
-            epoch: bind.epoch,
-            version: 3,
-            manifest: ManifestExtent::new(wire.len() as u64, hash)?,
-            commitment,
-            parent: None,
-        },
-    )?
-    .sign()?)
+fn sign_fixture(wire: &mut [u8], founder: &FounderRoot, signer: &WriterSigningKey) -> TestResult {
+    let (prefix, trailer) = wire.split_at_mut(HEAD_SIGNED_LEN);
+    let message = HeadMessage::parse(prefix)?;
+    let tag = founder.head_tag(&message)?;
+    let signature = signer.sign_head(&message)?;
+    let (tag_out, sig_out) = trailer.split_at_mut(32);
+    tag_out.copy_from_slice(tag.as_bytes());
+    sig_out.copy_from_slice(signature.as_bytes());
+    Ok(())
+}
+
+fn sign_fixture_as_founder(wire: &mut [u8], founder: &FounderRoot) -> TestResult {
+    let message = HeadMessage::parse(wire.get(..HEAD_SIGNED_LEN).ok_or("prefix")?)?;
+    let owner = founder.owner(message.term()?, &message.salt()?)?;
+    sign_fixture(wire, founder, &WriterSigningKey::new(&owner)?)
+}
+
+// Authenticate the malformed manifest bytes so the test reaches manifest opening.
+fn fixture_head_over(manifest: &[u8]) -> TestResult<Vec<u8>> {
+    let mut head = wire("head.1")?;
+    head.get_mut(42..50)
+        .ok_or("manifest length")?
+        .copy_from_slice(&(manifest.len() as u64).to_be_bytes());
+    head.get_mut(50..82)
+        .ok_or("manifest hash")?
+        .copy_from_slice(blake3::hash(manifest).as_bytes());
+    let founder = FounderRoot::from_words(phrase("founder.words")?)?;
+    sign_fixture_as_founder(&mut head, &founder)?;
+    Ok(head)
 }
 
 #[test]
@@ -468,17 +544,18 @@ fn manifest_refusal_vectors() -> TestResult {
     for name in ["manifest.bad_salt", "manifest.bad_stream"] {
         let input = source(name)?;
         let wire = mutation(input)?;
-        let commitment = blake3::Hash::from_bytes(*bytes(&self::wire("image.commitment")?)?);
-        let head = seal_bound_head(&writer, &marker, &wire, blake3::hash(&wire), commitment)?;
+        let head = fixture_head_over(&wire)?;
         let opened = inspect(
-            head.as_bytes(),
-            &head.name().to_string(),
+            &head,
+            txt(source("head.1")?, "path")?,
             &marker,
             Authority::Writer(&writer),
             Operation::Strict,
         )
-        .admission?;
-        let manifest = Manifest::parse(&wire, &opened)?;
+        .admission?
+        .require_clean()?;
+        let selected = SelectedHead::assume_selected_for_codec_test(opened);
+        let manifest = Manifest::parse(&wire, &selected)?;
         rejects(
             manifest.open_as_writer(&writer, scratch.path()),
             "frame authentication failed",
@@ -496,8 +573,10 @@ fn manifest_refusal_vectors() -> TestResult {
         Authority::Writer(&writer),
         Operation::Strict,
     )
-    .admission?;
-    let manifest = Manifest::parse(&wire, &head)?;
+    .admission?
+    .require_clean()?;
+    let selected = SelectedHead::assume_selected_for_codec_test(head);
+    let manifest = Manifest::parse(&wire, &selected)?;
     rejects(
         manifest.open_as_writer(&writer, scratch.path()),
         txt(target("manifest.piece_in_both")?, "refuse")?,
@@ -510,7 +589,12 @@ fn manifest_new_seals_roundtrip_and_retry() -> TestResult {
     let scratch = tempfile::tempdir()?;
     let marker = marker()?;
     let writer = writer()?;
-    let bind = binding(source("manifest")?)?;
+    let original_binding = binding(source("manifest")?)?;
+    let bind = ManifestBinding {
+        generation: original_binding.generation.next()?,
+        epoch: original_binding.epoch.next()?,
+        ..original_binding
+    };
     let maps = ManifestMaps::new(names()?, content()?)?;
     let reader = Root::from_words(phrase("reader.words")?)?;
     let slot = writer.seal_slot(&reader.recipient_key()?, Role::Reader, bind.epoch)?;
@@ -535,7 +619,12 @@ fn manifest_new_seals_roundtrip_and_retry() -> TestResult {
         &maps.names().digest(),
         &maps.content().digest(),
     )?;
-    let head = seal_bound_head(&writer, &marker, &bytes, sealed.extent().hash(), commitment)?;
+    let publication = Publication {
+        version: 3,
+        commitment,
+        parent: None,
+    };
+    let head = HeadDraft::new(&writer, &marker, &sealed, publication)?.sign()?;
     let admitted = inspect(
         head.as_bytes(),
         &head.name().to_string(),
@@ -543,8 +632,10 @@ fn manifest_new_seals_roundtrip_and_retry() -> TestResult {
         Authority::Writer(&writer),
         Operation::Strict,
     )
-    .admission?;
-    let manifest = Manifest::parse(&bytes, &admitted)?;
+    .admission?
+    .require_clean()?;
+    let selected = SelectedHead::assume_selected_for_codec_test(admitted);
+    let manifest = Manifest::parse(&bytes, &selected)?;
     assert_map(
         manifest.open_as_writer(&writer, scratch.path())?.names(),
         "map.names",
@@ -553,13 +644,16 @@ fn manifest_new_seals_roundtrip_and_retry() -> TestResult {
         manifest.open_member(&marker, &reader),
         "multiple manifest slots open",
     )?;
-    let wrong = seal_bound_head(
+    let wrong = HeadDraft::new(
         &writer,
         &marker,
-        &bytes,
-        sealed.extent().hash(),
-        blake3::hash(b"wrong"),
-    )?;
+        &sealed,
+        Publication {
+            commitment: blake3::hash(b"wrong"),
+            ..publication
+        },
+    )?
+    .sign()?;
     let admitted = inspect(
         wrong.as_bytes(),
         &wrong.name().to_string(),
@@ -567,9 +661,11 @@ fn manifest_new_seals_roundtrip_and_retry() -> TestResult {
         Authority::Writer(&writer),
         Operation::Strict,
     )
-    .admission?;
+    .admission?
+    .require_clean()?;
+    let selected = SelectedHead::assume_selected_for_codec_test(admitted);
     rejects(
-        Manifest::parse(&bytes, &admitted)?.open_as_browser(&browse, scratch.path()),
+        Manifest::parse(&bytes, &selected)?.open_as_browser(&browse, scratch.path()),
         "head commitment",
     )?;
     Ok(())
@@ -615,6 +711,7 @@ fn map_vectors_and_archive_names() -> TestResult {
     let body = bin(canary, "body")?;
     assert_eq!(body, wire("random.canary")?);
     let name = ArchiveName::canary(blake3::hash(&body));
+    assert!(name.matches_bytes(&body));
     assert_eq!(ArchiveName::parse(&name.to_string())?, name);
     assert_eq!(
         format!("{}/{}", pin()?.namespace(), name),
@@ -714,6 +811,93 @@ fn independent_map_bounds_and_repeated_slots() -> TestResult {
 }
 
 #[test]
+fn manifest_refuses_swapped_maps() -> TestResult {
+    let digest = blake3::hash(b"image");
+    let one_page = |id, content_digest| {
+        PageMap::new(
+            1,
+            digest,
+            content_digest,
+            vec![piece(id, 1, 25)?],
+            vec![run(0, 0, 1)],
+        )
+    };
+    let content = one_page(1, None)?;
+    let names = one_page(2, Some(digest))?;
+    rejects(ManifestMaps::new(content, names), "manifest map kind")
+}
+
+#[test]
+fn manifest_sealing_refuses_generation_before_term() -> TestResult {
+    let marker = marker()?;
+    let writer = writer()?;
+    let scratch = tempfile::tempdir()?;
+    let before = Generation::new(writer.certificate().first_generation().get() - 1)?;
+    rejects(
+        writer.seal_manifest(
+            &marker,
+            before,
+            Epoch::new(1)?,
+            &[],
+            &ManifestMaps::new(names()?, content()?)?,
+            scratch.path(),
+        ),
+        "first generation",
+    )
+}
+
+#[test]
+fn manifest_sealing_accepts_fifteen_slots_and_refuses_sixteen() -> TestResult {
+    let marker = marker()?;
+    let writer = writer()?;
+    let scratch = tempfile::tempdir()?;
+    let generation = writer.certificate().first_generation();
+    let epoch = Epoch::new(1)?;
+    let maps = ManifestMaps::new(names()?, content()?)?;
+    let slots = (0..16)
+        .map(|_| {
+            let recipient = Root::from_words(Words::generate()?)?.recipient_key()?;
+            writer.seal_slot(&recipient, Role::Reader, epoch)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let active = slots.get(..15).ok_or("active slots")?;
+    let mut sealed =
+        writer.seal_manifest(&marker, generation, epoch, active, &maps, scratch.path())?;
+    let publication = Publication {
+        version: 3,
+        commitment: writer.browse_credential(epoch)?.commit(
+            generation,
+            &maps.names().digest(),
+            &maps.content().digest(),
+        )?,
+        parent: None,
+    };
+    let head = HeadDraft::new(&writer, &marker, &sealed, publication)?.sign()?;
+    let admitted = inspect(
+        head.as_bytes(),
+        &head.name().to_string(),
+        &marker,
+        Authority::Writer(&writer),
+        Operation::Strict,
+    )
+    .admission?
+    .require_clean()?;
+    let selected = SelectedHead::assume_selected_for_codec_test(admitted);
+    let mut wire = Vec::new();
+    sealed.encode(&mut wire)?;
+    let manifest = Manifest::parse(&wire, &selected)?;
+    manifest.check_slots(active)?;
+    assert_map(
+        manifest.open_as_writer(&writer, scratch.path())?.content(),
+        "map.content",
+    )?;
+    rejects(
+        writer.seal_manifest(&marker, generation, epoch, &slots, &maps, scratch.path()),
+        "slot count",
+    )
+}
+
+#[test]
 fn object_names_refuse_noncanonical_paths() -> TestResult {
     let term = Term::new(1)?;
     let salt = TermSalt::parse(&[0; 32])?;
@@ -746,9 +930,19 @@ fn object_names_refuse_noncanonical_paths() -> TestResult {
 }
 
 #[test]
+fn canary_refuses_hash_matching_bodies_of_other_lengths() {
+    for body in [&[0u8; 15][..], &[0u8; 17][..]] {
+        let hash = blake3::hash(body);
+        assert!(!ArchiveName::canary(hash).matches_bytes(body));
+        assert!(ArchiveObject::Pack.name(hash).matches_bytes(body));
+    }
+}
+
+#[test]
 fn head_builder_rejects_invalid_publications() -> TestResult {
     let marker = marker()?;
     let writer = writer()?;
+    let scratch = tempfile::tempdir()?;
     let original = wire("head.1")?;
     let path = txt(source("head.1")?, "path")?;
     let admitted = inspect(
@@ -758,36 +952,42 @@ fn head_builder_rejects_invalid_publications() -> TestResult {
         Authority::Public,
         Operation::Strict,
     )
-    .admission?;
+    .admission?
+    .require_clean()?;
     let publication = admitted.publication();
-    let before = Publication {
-        generation: Generation::new(3)?,
-        ..publication
-    };
-    rejects(HeadDraft::new(&writer, &marker, before), "first generation")?;
+    let binding = admitted.binding();
+    let sealed = writer.seal_manifest(
+        &marker,
+        binding.generation,
+        binding.epoch,
+        &[],
+        &ManifestMaps::new(names()?, content()?)?,
+        scratch.path(),
+    )?;
     let version = Publication {
         version: 1 << 63,
         ..publication
     };
-    rejects(HeadDraft::new(&writer, &marker, version), "head number")?;
+    rejects(
+        HeadDraft::new(&writer, &marker, &sealed, version),
+        "head number",
+    )?;
     let parent = Publication {
         parent: Some(blake3::Hash::from_bytes([0; 32])),
         ..publication
     };
-    rejects(HeadDraft::new(&writer, &marker, parent), "head parent")?;
+    rejects(
+        HeadDraft::new(&writer, &marker, &sealed, parent),
+        "head parent",
+    )?;
     rejects(
         admitted.check_parent(Some(blake3::hash(b"different parent"))),
         "head parent",
     )?;
-    let wrong = CatalogCode::new(
-        publication.generation,
-        blake3::hash(b"different catalog").as_bytes(),
-    )?;
-    rejects(admitted.check_code(&wrong), "head commitment")?;
     let founder = FounderRoot::from_words(phrase("reader.words")?)?;
     let wrong = Marker::new(*marker.destination(), founder.identity()?);
     assert_eq!(
-        HeadDraft::new(&writer, &wrong, publication).err(),
+        HeadDraft::new(&writer, &wrong, &sealed, publication).err(),
         Some(Error::Binding)
     );
     assert_eq!(
@@ -806,30 +1006,142 @@ fn head_builder_rejects_invalid_publications() -> TestResult {
 }
 
 #[test]
-fn tag_evidence_survives_certificate_and_placement_failures() -> TestResult {
-    use crate::format1::sign::{HEAD_SIGNED_LEN, HeadMessage, WriterSigningKey};
+fn head_builder_refuses_a_manifest_for_another_binding() -> TestResult {
+    let marker = marker()?;
+    let founder = FounderRoot::from_words(phrase("founder.words")?)?;
+    let writer = writer()?;
+    let scratch = tempfile::tempdir()?;
+    let generation = writer.certificate().first_generation();
+    let sealed = writer.seal_manifest(
+        &marker,
+        generation,
+        Epoch::new(1)?,
+        &[],
+        &ManifestMaps::new(names()?, content()?)?,
+        scratch.path(),
+    )?;
+    let publication = Publication {
+        version: 3,
+        commitment: blake3::hash(b"image"),
+        parent: None,
+    };
+    let mut other_destination = *bytes::<16>(marker.destination().as_bytes())?;
+    *other_destination.last_mut().ok_or("destination id")? ^= 1;
+    let other_destination = Marker::new(
+        DestinationId::parse(&other_destination)?,
+        marker.identity().clone(),
+    );
+    assert_eq!(
+        HeadDraft::new(&writer, &other_destination, &sealed, publication).err(),
+        Some(Error::Binding)
+    );
+    let salt = writer.certificate().salt();
+    let mut other_salt = *bytes::<32>(salt.as_bytes())?;
+    *other_salt.last_mut().ok_or("term salt")? ^= 1;
+    for (term, salt) in [
+        (writer.term().next()?, *salt),
+        (writer.term(), TermSalt::parse(&other_salt)?),
+    ] {
+        let other = founder.issue_writer(term, salt, generation)?;
+        assert_eq!(
+            HeadDraft::new(&other, &marker, &sealed, publication).err(),
+            Some(Error::Binding)
+        );
+    }
+    let other_founder = FounderRoot::from_words(phrase("reader.words")?)?;
+    let other_marker = Marker::new(*marker.destination(), other_founder.identity()?);
+    let other_writer = other_founder.issue_writer(writer.term(), *salt, generation)?;
+    assert_eq!(
+        HeadDraft::new(&other_writer, &other_marker, &sealed, publication).err(),
+        Some(Error::Binding)
+    );
+    let later_first = founder.issue_writer(writer.term(), *salt, generation.next()?)?;
+    rejects(
+        HeadDraft::new(&later_first, &marker, &sealed, publication),
+        "first generation",
+    )
+}
 
+#[test]
+fn exact_selection_refuses_wrong_generation_or_commitment() -> TestResult {
+    let marker = marker()?;
+    let wire = wire("head.1")?;
+    let path = txt(source("head.1")?, "path")?;
+    let admitted = || {
+        inspect(&wire, path, &marker, Authority::Public, Operation::Strict)
+            .admission?
+            .require_clean()
+    };
+    let exact = CatalogCode::parse(string(target("head.1.code")?)?)?;
+    for code in [
+        CatalogCode::new(exact.generation.next()?, exact.commitment())?,
+        CatalogCode::new(
+            exact.generation,
+            blake3::hash(b"different catalog").as_bytes(),
+        )?,
+    ] {
+        rejects(
+            SelectedHead::select_by_exact_code(admitted()?, &code),
+            "head commitment",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn founder_refuses_tagged_head_with_a_different_writer() -> TestResult {
+    let marker = marker()?;
+    let founder = FounderRoot::from_words(phrase("founder.words")?)?;
+    let path = txt(source("head.1")?, "path")?;
+    let mut wire = wire("head.1")?;
+    let original = HeadMessage::parse(wire.get(..HEAD_SIGNED_LEN).ok_or("prefix")?)?;
+    let term = marker.identity().verify_term(&original)?;
+    let other_owner = founder.owner(term.term().next()?, term.salt())?;
+    let other_writer = WriterSigningKey::new(&other_owner)?;
+    let certificate = founder.signing_key()?.certify(
+        term.term(),
+        *term.salt(),
+        term.first_generation(),
+        other_writer.public_key(),
+    )?;
+    wire.get_mut(HEAD_WRITER_OFFSET..HEAD_CERT_OFFSET)
+        .ok_or("writer key")?
+        .copy_from_slice(certificate.writer_key().as_bytes());
+    wire.get_mut(HEAD_CERT_OFFSET..HEAD_SIGNED_LEN)
+        .ok_or("certificate")?
+        .copy_from_slice(certificate.signature().as_bytes());
+    sign_fixture(&mut wire, &founder, &other_writer)?;
+    inspect(&wire, path, &marker, Authority::Public, Operation::Strict)
+        .admission?
+        .require_clean()?;
+    let checked = inspect(
+        &wire,
+        path,
+        &marker,
+        Authority::Founder(&founder),
+        Operation::Strict,
+    );
+    assert!(checked.certificate.is_ok());
+    assert!(checked.tag_evidence.is_none());
+    rejects(checked.admission, "head writer")
+}
+
+#[test]
+fn tag_evidence_survives_certificate_and_placement_failures() -> TestResult {
     let marker = marker()?;
     let founder = FounderRoot::from_words(phrase("founder.words")?)?;
     let path = txt(source("head.1")?, "path")?;
     let mut wire = mutation(source("head.bad_certificate_ml")?)?;
-    let message = HeadMessage::parse(wire.get(..HEAD_SIGNED_LEN).ok_or("prefix")?)?;
-    let tag = founder.head_tag(&message)?;
-    let owner = founder.owner(message.term()?, &message.salt()?)?;
-    let signature = WriterSigningKey::new(&owner)?.sign_head(&message)?;
-    let trailer = wire.get_mut(HEAD_SIGNED_LEN..).ok_or("head trailer")?;
-    let (tag_out, sig_out) = trailer.split_at_mut(32);
-    tag_out.copy_from_slice(tag.as_bytes());
-    sig_out.copy_from_slice(signature.as_bytes());
+    sign_fixture_as_founder(&mut wire, &founder)?;
     let authority = Authority::Founder(&founder);
     let checked = inspect(&wire, path, &marker, authority, Operation::ReadOnly);
     assert!(checked.certificate.is_err());
     let proof = checked.tag_evidence.ok_or("tag proves term")?;
     assert_eq!(proof.directory(), HeadName::parse(path)?.directory);
-    assert_eq!(
-        checked.admission?.signature_warning(),
-        Some(SignatureWarning::Certificate)
-    );
+    let Admission::Warned(head) = checked.admission? else {
+        return Err("expected certificate warning".into());
+    };
+    assert_eq!(head.signature_warning(), SignatureWarning::Certificate);
     rejects(
         inspect(&wire, path, &marker, authority, Operation::Strict).admission,
         "certificate",
@@ -844,6 +1156,52 @@ fn tag_evidence_survives_certificate_and_placement_failures() -> TestResult {
     assert!(misplaced.tag_evidence.is_some());
     rejects(misplaced.admission, "head path")?;
     Ok(())
+}
+
+#[test]
+fn both_signature_failures_survive_opening_a_warned_head() -> TestResult {
+    let marker = marker()?;
+    let founder = FounderRoot::from_words(phrase("founder.words")?)?;
+    let scratch = tempfile::tempdir()?;
+    let path = txt(source("head.1")?, "path")?;
+    let mut wire = mutation(source("head.bad_certificate_ml")?)?;
+    sign_fixture_as_founder(&mut wire, &founder)?;
+    *wire.get_mut(HEAD_SIGNED_LEN + 32).ok_or("head signature")? ^= 1;
+    let authority = Authority::Founder(&founder);
+    let checked = inspect(&wire, path, &marker, authority, Operation::ReadOnly);
+    assert!(checked.certificate.is_err());
+    assert!(checked.tag_evidence.is_some());
+    let admission = checked.admission?;
+    let Admission::Warned(head) = admission else {
+        return Err("expected both signature warnings".into());
+    };
+    assert_eq!(
+        head.signature_warning(),
+        SignatureWarning::CertificateAndHead
+    );
+    let code = CatalogCode::parse(string(target("head.1.code")?)?)?;
+    let selected = SelectedHead::select_by_exact_code(head, &code)?;
+    let manifest_wire = self::wire("manifest")?;
+    let manifest = Manifest::parse(&manifest_wire, &selected)?;
+    assert_eq!(
+        manifest.signature_warning(),
+        SignatureWarning::CertificateAndHead
+    );
+    let maps = manifest.open_as_founder(&founder, scratch.path())?;
+    assert_eq!(
+        maps.signature_warning(),
+        SignatureWarning::CertificateAndHead
+    );
+    rejects(
+        inspect(&wire, path, &marker, authority, Operation::Strict).admission,
+        "certificate and head signature",
+    )?;
+    rejects(
+        inspect(&wire, path, &marker, authority, Operation::ReadOnly)
+            .admission?
+            .require_clean(),
+        "certificate and head signature",
+    )
 }
 
 fn framed_manifest(names: u64, content: usize, slots: u8) -> TestResult<Vec<u8>> {
@@ -882,25 +1240,20 @@ fn manifest_extent_and_split_limits() -> TestResult {
         let wire = framed_manifest(names, content, slots)?;
         check(&wire, wire.len() as u64)?;
     }
-    let writer = writer()?;
     let marker = marker()?;
     let scratch = tempfile::tempdir()?;
-    let head = seal_bound_head(
-        &writer,
-        &marker,
-        &wire,
-        extent.hash(),
-        blake3::hash(b"image"),
-    )?;
+    let head = fixture_head_over(&wire)?;
     let admitted = inspect(
-        head.as_bytes(),
-        &head.name().to_string(),
+        &head,
+        txt(source("head.1")?, "path")?,
         &marker,
         Authority::Public,
         Operation::Strict,
     )
-    .admission?;
-    let manifest = Manifest::parse(&wire, &admitted)?;
+    .admission?
+    .require_clean()?;
+    let selected = SelectedHead::assume_selected_for_codec_test(admitted);
+    let manifest = Manifest::parse(&wire, &selected)?;
     rejects(
         manifest.open_as_browser(&browse()?, scratch.path()),
         "manifest extent",
