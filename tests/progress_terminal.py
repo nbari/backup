@@ -68,6 +68,9 @@ class Terminal:
                     os.set_inheritable(os.dup(0), True)
                     with open(os.devnull, "rb") as stdin:
                         os.dup2(stdin.fileno(), 0)
+                # CI turns backtraces on, and they would follow an error's line.
+                os.environ.pop("RUST_BACKTRACE", None)
+                os.environ.pop("RUST_LIB_BACKTRACE", None)
                 os.environ.update({"TERM": term, **(extra or {})})
                 os.execv(argv[0], argv)
             finally:

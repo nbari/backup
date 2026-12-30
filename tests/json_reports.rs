@@ -67,7 +67,13 @@ impl Backup {
 
 fn command(config: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_backup"));
-    command.arg("-c").arg(config).env_remove("RUST_LOG");
+    // CI turns backtraces on, and they would follow the one line of an error.
+    command
+        .arg("-c")
+        .arg(config)
+        .env_remove("RUST_LOG")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE");
     command
 }
 
