@@ -2186,6 +2186,8 @@ async fn a_cut_evidence_read_keeps_the_copy_and_its_map() -> Result<()> {
     }
     let cut = Arc::new(AtomicBool::new(true));
     let cutting = cut.clone();
+    let cut_reads = Arc::new(AtomicUsize::new(0));
+    let seen = cut_reads.clone();
     let mut first_whole = true;
     mock.add_hook(move |req, state| {
         if req.method != "GET" || !req.key.starts_with(&prefix) || !req.key.ends_with(&name) {
@@ -2199,20 +2201,33 @@ async fn a_cut_evidence_read_keeps_the_copy_and_its_map() -> Result<()> {
         }
         let reply = state.answer(req);
         let prefix_len = reply.body.len().checked_sub(1)?;
+        seen.fetch_add(1, Ordering::Relaxed);
         Some(Answer::Cut(reply, prefix_len))
     });
 
-    let report = backup.repair(Depth::Bytes).await?;
+    let report = mock::RETRY_TIME
+        .scope(mock::RetryTime::new(), backup.repair(Depth::Bytes))
+        .await?;
     assert_eq!((report.damaged, report.repaired_by_copy), (0, 0));
     assert!(!report.troubles.is_empty());
     assert_eq!(backup.copies(remote)?, [hash]);
     assert!(catalog.pack_source(hash).is_ok());
+    assert!(
+        cut_reads.swap(0, Ordering::Relaxed) > 1,
+        "the counted copy's cut evidence read was not retried"
+    );
 
     catalog.record_pack_lost(hash, remote)?;
-    let report = backup.repair(Depth::Bytes).await?;
-    assert_eq!(report.repaired_by_copy, 0);
+    let report = mock::RETRY_TIME
+        .scope(mock::RetryTime::new(), backup.repair(Depth::Bytes))
+        .await?;
+    assert_eq!((report.damaged, report.repaired_by_copy), (0, 0));
     assert!(!report.troubles.is_empty());
     assert!(catalog.pack_source(hash).is_ok());
+    assert!(
+        cut_reads.load(Ordering::Relaxed) > 1,
+        "the lost copy's cut evidence read was not retried"
+    );
 
     cut.store(false, Ordering::Relaxed);
     let report = backup.repair(Depth::Bytes).await?;

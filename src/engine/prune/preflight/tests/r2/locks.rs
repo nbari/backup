@@ -84,6 +84,8 @@ async fn failed_install_still_reports_the_enrollment_probe() -> Result<()> {
 
 #[tokio::test]
 async fn locked_resends_acknowledge_the_pending_head_after_a_lost_answer() -> Result<()> {
+    use crate::storage::s3::mock::{RETRY_TIME, RetryTime};
+
     let _guard = BUCKET.lock().await;
     answers(|_, _| None);
     let fx = Fixture::with_hosts(&["cloud"])?;
@@ -102,7 +104,8 @@ async fn locked_resends_acknowledge_the_pending_head_after_a_lost_answer() -> Re
         }
         reply
     });
-    assert!(fx.run().await.is_err());
+    // The other R2 tests share this bucket while the head PUT keeps losing its answer.
+    assert!(RETRY_TIME.scope(RetryTime::new(), fx.run()).await.is_err());
     let pending = fx.catalog()?.pending_paged_publications()?;
     let [attempt] = pending.as_slice() else {
         anyhow::bail!("expected one pending publication: {pending:?}");
