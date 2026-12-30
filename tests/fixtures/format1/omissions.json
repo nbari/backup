@@ -23,42 +23,12 @@
       "attributes.trailing",
       "attributes.truncated"
     ],
-    "Canary object framing and placement belong to the destination step.": [
-      "canary"
-    ],
     "Logical file records and size validation belong to the catalog step.": [
       "file.empty",
       "file.many",
       "file.one",
       "file.sparse_logical",
       "file.wrong_size"
-    ],
-    "Head envelope admission, placement and trust decisions belong to the head step.": [
-      "head.bad_certificate_ed",
-      "head.bad_certificate_ml",
-      "head.bad_commit",
-      "head.bad_destination",
-      "head.bad_epoch",
-      "head.bad_first",
-      "head.bad_format",
-      "head.bad_generation",
-      "head.bad_magic",
-      "head.bad_manifest_hash",
-      "head.bad_manifest_len",
-      "head.bad_parent",
-      "head.bad_salt",
-      "head.bad_sig_ed",
-      "head.bad_sig_ml",
-      "head.bad_suite",
-      "head.bad_tag_public",
-      "head.bad_tag_trusted",
-      "head.bad_term",
-      "head.bad_version",
-      "head.bad_writer",
-      "head.short",
-      "head.signature_failure_read",
-      "head.signature_failure_write",
-      "head.wrong_path"
     ],
     "Local keep-list handling belongs to the retention step.": [
       "local.keep_empty",
@@ -74,37 +44,7 @@
       "local.rewrap_answer_zero_incomplete",
       "local.rewrap_request"
     ],
-    "Manifest envelope and cross-part validation belong to the manifest object step.": [
-      "manifest.bad_dest",
-      "manifest.bad_epoch",
-      "manifest.bad_format",
-      "manifest.bad_generation",
-      "manifest.bad_hash",
-      "manifest.bad_magic",
-      "manifest.bad_slots",
-      "manifest.bad_split",
-      "manifest.bad_term",
-      "manifest.piece_in_both"
-    ],
-    "Map record validation belongs to the manifest object step.": [
-      "map.bad_coverage",
-      "map.bad_index",
-      "map.bad_pages",
-      "map.bad_piece_count",
-      "map.bad_size",
-      "map.bad_slot",
-      "map.trailing"
-    ],
-    "Destination marker admission belongs to the destination step.": [
-      "marker",
-      "marker.bad_format",
-      "marker.bad_magic",
-      "marker.bad_pinned_key",
-      "marker.bad_suite",
-      "marker.short"
-    ],
     "The outer piece envelope is checked in the piece object step.": [
-      "piece.bad_hash",
       "piece.bad_magic"
     ],
     "Head and destination selection belong to the recovery step.": [

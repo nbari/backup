@@ -1,0 +1,564 @@
+{
+  "done": {
+    "canary": {
+      "in": {
+        "fixture": "random.canary",
+        "namespace": "65418fd546843d843bbdbd31f9dc0103"
+      },
+      "kind": "canary",
+      "out": {
+        "body": "5c86fd9ee1c9615cb03d82773a387d74",
+        "path": "65418fd546843d843bbdbd31f9dc0103/packs/ec/ece29250b8f3c00fb5c2a71946a3ef22483312ba1e3ee1cf3e9f4126cd813f34.canary"
+      }
+    },
+    "head.bad_certificate_ed": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 5550,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "certificate"
+      }
+    },
+    "head.bad_certificate_ml": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 2178,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "certificate"
+      }
+    },
+    "head.bad_commit": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 82,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head signature"
+      }
+    },
+    "head.bad_destination": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 26,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "destination"
+      }
+    },
+    "head.bad_epoch": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 193,
+        "xor": 2
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head number"
+      }
+    },
+    "head.bad_first": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 189,
+        "xor": 2
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "first generation"
+      }
+    },
+    "head.bad_format": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 8,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head format"
+      }
+    },
+    "head.bad_generation": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 17,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head path"
+      }
+    },
+    "head.bad_magic": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 0,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head magic"
+      }
+    },
+    "head.bad_manifest_hash": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 50,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head signature"
+      }
+    },
+    "head.bad_manifest_len": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 42,
+        "xor": 128
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "manifest extent"
+      }
+    },
+    "head.bad_parent": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 114,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head signature"
+      }
+    },
+    "head.bad_salt": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 150,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head path"
+      }
+    },
+    "head.bad_sig_ed": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 8955,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head signature"
+      }
+    },
+    "head.bad_sig_ml": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 5583,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head signature"
+      }
+    },
+    "head.bad_suite": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 9,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head suite"
+      }
+    },
+    "head.bad_tag_public": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 5551,
+        "trusted": false,
+        "xor": 1
+      },
+      "kind": "head_admission",
+      "out": {
+        "accept": true
+      }
+    },
+    "head.bad_tag_trusted": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 5551,
+        "trusted": true,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head tag"
+      }
+    },
+    "head.bad_term": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 149,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head path"
+      }
+    },
+    "head.bad_version": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 18,
+        "xor": 128
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head number"
+      }
+    },
+    "head.bad_writer": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 194,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "certificate"
+      }
+    },
+    "head.short": {
+      "in": {
+        "drop": 1,
+        "fixture": "head.1"
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head length"
+      }
+    },
+    "head.signature_failure_read": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 5583,
+        "read_only": true,
+        "trusted": true,
+        "xor": 1
+      },
+      "kind": "head_admission",
+      "out": {
+        "accept": true,
+        "warn": "head signature"
+      }
+    },
+    "head.signature_failure_write": {
+      "in": {
+        "fixture": "head.1",
+        "offset": 5583,
+        "trusted": true,
+        "xor": 1
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head signature"
+      }
+    },
+    "head.wrong_path": {
+      "in": {
+        "fixture": "head.1",
+        "path": "heads/4294967295-b180b49b3aca8b79/00000000000000000005"
+      },
+      "kind": "head_refusal",
+      "out": {
+        "refuse": "head path"
+      }
+    },
+    "manifest.bad_dest": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 9,
+        "refresh_hash": true,
+        "xor": 1
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest binding"
+      }
+    },
+    "manifest.bad_epoch": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 40,
+        "refresh_hash": true,
+        "xor": 1
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest binding"
+      }
+    },
+    "manifest.bad_format": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 8,
+        "refresh_hash": true,
+        "xor": 1
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest format"
+      }
+    },
+    "manifest.bad_generation": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 32,
+        "refresh_hash": true,
+        "xor": 1
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest binding"
+      }
+    },
+    "manifest.bad_hash": {
+      "in": {
+        "fixture": "manifest",
+        "offset": -1,
+        "refresh_hash": false,
+        "xor": 1
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest hash"
+      }
+    },
+    "manifest.bad_magic": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 0,
+        "refresh_hash": true,
+        "xor": 1
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest magic"
+      }
+    },
+    "manifest.bad_slots": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 73,
+        "refresh_hash": true,
+        "xor": 128
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "slot count"
+      }
+    },
+    "manifest.bad_split": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 2556,
+        "refresh_hash": true,
+        "xor": 128
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest extent"
+      }
+    },
+    "manifest.bad_term": {
+      "in": {
+        "fixture": "manifest",
+        "offset": 36,
+        "refresh_hash": true,
+        "xor": 1
+      },
+      "kind": "manifest_refusal",
+      "out": {
+        "refuse": "manifest binding"
+      }
+    },
+    "manifest.piece_in_both": {
+      "in": {
+        "fixture": "head.overlapping_maps",
+        "wire": "6261636b75704d000348cc4818c268ae52ed9a138b6749e94a0000000000000005000000010000000212df529f657881b001f28dfd318ee5f83f49a5bef84971709f1235c0039f0a9602e281631baa2c94c3a89e1e7bdc1d0624ba8b2d67bb3ee252ffb1ac2489472a14a94d260f36256a310be181b429eb93e4a6ef45d158e01df61727381e50f6631e70b18f41eec8c83ce8c0e1cfebf9a88a1c8f7ad0bbfeda0764eee14725253169f5482282258f30fef5bf96ae7b52f802ee165fa3fc005ecb93b3212db88df3b4c87245f5cebc3e5fd5a3279fa897fae3cc69caf4a8965fdfdec35761c5a58954356b30c373062797854b0c25c4644beae39d7f445debb6320c639592fbcfffa75fdbc6fc7a9952aa00087972646d2c333b2117a7d3456a1feabf391306985d7fde98e3b6726299288b5acc7204b83781d8c0086863537fd9ee322acb9d0dde2352f965544f9db78908c19a79ce567c0c41f9242de090c837e26896ecc20d77b428d8d277f9d2207cda5ad4bfa6f63c8a09f3accb5df0a535456b823b4f4aa9c148deccab4fe41377d54b1b14e0c4c3b5762c95dfb7e7cfc98dc70c5a7da4b3fd6803f9a72919fcd781317d7f88c74eba2a94a4968c9d2e30a8ab0ab655796028680dcdf1f15f04a7aa47fe34a39249c45d3d52a64ef682c32e27e7168efd2070d86760dc97b773b2e3a0a82eb32daabf22fbb680c17a047989cc521fd53a518a63a4a6bf0ae682e1c30c75ce428cc4f6633df4c0cf3248c33f747185cf18b4fe56680d656873abcb2edd7757f98142595ae0eed9fd5be7e65837836587724817559a1b66884748d4005742667ba5eb7b0eb4476628fd420a2b32b28dca0c7df0d229f9f12e2a1b5c92fc1be385cc35c89ccad128172ad1807621d48f3fc29577458b0bf6b4a18822f2f8794fe9579bd3c7ddfbaacd26b7e3b881fb4876cffa3e3006edeba94937ed1ea0ee13b60445c748c84727194e9c956ca50caf9fe54f3001e30a74240558b1c27d309257fdc797e4ae280fd83a3c8ad7a7f7f3309909ab770a8f6d099f97d57e4679f0108dbf2d3a766f71fdafde27022430e4ab63d251bf8511afd0388e4ed450c029c63dd06650b350952d1568bbf7ff42be5eba0b2942e9bb8293041b1dde7b07e5bad1ff913917789f6e298c6df970545ac7c72349bee823a3279e1e908f6c55302650540afbc60f137b59c3a7f38249cb5b563c9d51a535c909cd405dd106e1c435fc0b9c7748dd5d15eccbb0fec22195dba6bf1b007d7c645382d9b92b47aaf5829746230db45ed032916f19c0a47f0f9e7ba2d3a0e108bbe0d80b5da3befc78e6a5926b8a1bf005ce2ef3ef5c11fcf51623e17fe39f21dfffa96384a071afbb344c727ead7a41287fa263eda7607f9a48258a42de0ca3a94fb2edade577b3e5957e772e7ba966f23dad5ea54e55638f0dd017fba47e466514e245e5f882ed670ef775db86b17c157e0bb0d31eaa59683515f064d600070ee1b4c9fdc7bcb1af43a43d45fcbe7739d1729f70ee6256b9a0458bd4f01a5204c655c29081b0ff8eff1a891596fa50d3656e7e8a30c2ef3cf393af28ef60eb3affa1a1a7c998a72cbbca81b69cb0aac690973b660edbc26c13bf2e4ab8b6cc858acd919c438fa6c292da32c47dd3450b4449afa95986df351837c757e586fbb400cd153d01497e5d3d3f231a0d0f42a5734559ad1c3823d7951a34ecd4003a1f2dd865ff38ac5546747a4f55c4677e403e7e00fe1154f5beebab0f8f94094dfef173223dbdf30319c052a0945308793e9d21e4138ef0f3295c72d8b9bd0cbf41e2f764d6d7c50b8836bf2d34cd1d12dd22ba8f96b6e66722674b88bb9594fc0b7e6e6c2907939531734c0e6e9e71f8417b0732552f0496a335b47109bd7a283e04ecc8b38921ac1462f430107bd84d7c07d60bd363527f246069c33463fba7d2c2920020efc403461fa1f37622308db44471e9c67bf67354e9e1ca73ac072578938eec22f5cdb8f0b4041c2d9458126e850cb1c950c832dc72d8e513cab1bce454d48c01cf03a77a55f7100e65214337bf7c37d5d87571fe0caa701953736b3501778634690a89732a99b7fda440effc5cf88c50ceb095a43f7b7454788a1a9558e0d444bd6a305d2f0d03412958eda4c0dd998123ed56a15e81912951f8edb07c91d2937a3df22f14f10cc143e62d8bcc585920c1b7dbd4d959019148733f3dcb8a3a11e79cbcf6ae3bb55a64a336f25e13597b2289523b035e17701b0d8a5c5ee8d5805c6f4cdffc96eb66242ec9bafb33df56a6b214b5c6fd1e8448be6bae6d29cf8e5bcabdb70f690536e58d311442fed944b2eb682476b2fac614b8a1a1800b4db48fda7ac805ac358894b1bfd6c68579d0de65cd9abbe11baf957a3965bb98500d72cdbcb7dff655995bbc772c2da3a00a10c96b2976b580993ffcd69ff0cb32be7e2d9ff60fb88bb7d17e7c93c48595927be8158cbf40ffd4b56c0ed51d2cd940801190e304ea26595e11d16f3d8de1f99fe60659f50909c72561e5854fa886551799812b6042d5fd21b9de19f0a3da40aea4cfae9ceeb85d91d7816db037fb3a802afc75ddd3ffeec60fe90be8f88979484157da75114047dc8d3949d769a500acc0727c43b0872a8222e97c5e1b82e611d9914440a58db16b12034f4d1d5743bfd05d7367dfc9b778c96aee3e374eb950e5a73c2673804e960e2620827f1eddcad7a517bb4c8fda8d271bd6b1905bf5ac7c34e889c6fcd142fac58237837a1c7266f5f66e32e2c4855824004e0fb2978920ac40b43bf20fa91fbc0c7b23c5422e625bc3405e697e732ac81787ee80a1473fc2fa446c941872f9e1a28d236348c9a559a4183e034f46c0216fb4b6d26576bfe7846fffc26be5f810b0fae8f115c4cd3e8b8b8bc04b9ba841124b3e780b2a6cbdff4d965c1146de79da6bf8f4d88aa2bc701e94f1e2dd1b8b3d4a943565193ffb317d83435d8add6443aa58d690ed47cc1a89e8d76a8f053370dde09b2775c3eb547af536f8e7f6510468d9c035a4eaeac76df3e5e5a0aa08a43effe5460b14c391589205bc65e42aa5312a39a2ddfd9210bb6315923e3d38258cfbeaec2c992496bb54518e3f8a18853958147a25a397211c1d118ef48e5b472915fdafdc8e975c3b70f1786cffcb5b491cb1eb5ae38122b11d1868f175ef621646268c08467dd35fb0efc76c2cedbe7a8faba019644cac09ec6eee9d7824d9701d649e3a07dc864a41232f04e2e4db4dce231de30e2c00b110a71796aa5570850d776e93e7c761ac97a46f6107a4738015eb08d490027421550248a020fc07bd3eb0d43ec83d68c54e3d3d82ed1348fb968594494aff8d845bbd022a18c5874c4b0e109ffa08004b06ae05855fc1768e8dbe9c632797b4651e1a622f412c3fb4c3a3cc15535d2a4185e207d16ff990d3a90fb29bc12047ae41805633754224978f4c792720131d392fe85eb7b168ab15163fa142794b9074cbebfd464a9d8508b7081cb5cf56df1c3c7b3d5999e76535dea21a669a014d430a9b6806df75ce5ca33a7913326027076ad744f4cf4b73411e6b4710063647d6d6d4c29d5600000000000000d036639a7259085d86878806c125b11ec3437374f16584997e06889467fc69ce6c9f33341afafd415811b7325edcb5228353eb5aa4ca3eefb6c6c639cfa014405bba566dbeb7659199703a6fc1a49531aba6cc778df4c90ee6fd6d63627d9d7c12c4846b6a16773b59accb523dfe55acf9b8e389d83b41fe57937a65e340c54d8471906f30e0b7b9a2db8d03fdfff9b95ef5d6a2ac00409118f1b846ef2c4f5007183d236d915cdaca5f7d93de304eecff0311b78dc8e2fac70270bb84850ac9f62328e0b6c6a4a93fc732ccca4724db20a509dd5ddfb6506166874bc6df1128e7441c192f8b3108afbbf0ed5044e9893fa8a9477220a4b92d65e7155a28085a83730f1d2e66bc2986d1f27f4435d35703eb19794c4084dafbf3cb1562127d6ac200e90a7a41c6fc7172b02595f40a16f1a6f7edd2b8988734f9ddc14e24ae6817e11f096d3b4b7d339308aea7d819cb859ffe4782bda8d4764ad05b0ff1505917c66310fccd4698d630b9836ed5f050a3"
+      },
+      "kind": "sealed_manifest_refusal",
+      "out": {
+        "refuse": "piece in two images"
+      }
+    },
+    "map.bad_coverage": {
+      "in": {
+        "fixture": "map.names",
+        "offset": -1,
+        "xor": 1
+      },
+      "kind": "map_refusal",
+      "out": {
+        "refuse": "run range"
+      }
+    },
+    "map.bad_index": {
+      "in": {
+        "fixture": "map.names",
+        "offset": -5,
+        "xor": 1
+      },
+      "kind": "map_refusal",
+      "out": {
+        "refuse": "piece index"
+      }
+    },
+    "map.bad_pages": {
+      "in": {
+        "fixture": "map.names",
+        "offset": 4,
+        "xor": 128
+      },
+      "kind": "map_refusal",
+      "out": {
+        "refuse": "page count"
+      }
+    },
+    "map.bad_piece_count": {
+      "in": {
+        "fixture": "map.names",
+        "offset": 75,
+        "xor": 1
+      },
+      "kind": "map_refusal",
+      "out": {
+        "refuse": "piece count"
+      }
+    },
+    "map.bad_size": {
+      "in": {
+        "fixture": "map.names",
+        "offset": 3,
+        "xor": 1
+      },
+      "kind": "map_refusal",
+      "out": {
+        "refuse": "page size"
+      }
+    },
+    "map.bad_slot": {
+      "in": {
+        "fixture": "map.names",
+        "offset": -3,
+        "xor": 1
+      },
+      "kind": "map_refusal",
+      "out": {
+        "refuse": "run range"
+      }
+    },
+    "map.trailing": {
+      "in": {
+        "append": "78",
+        "fixture": "map.names"
+      },
+      "kind": "map_refusal",
+      "out": {
+        "refuse": "map length"
+      }
+    },
+    "marker": {
+      "in": {
+        "destination": "48cc4818c268ae52ed9a138b6749e94a",
+        "founder": "founder.sig_public",
+        "id": "backup_id",
+        "namespace": "65418fd546843d843bbdbd31f9dc0103",
+        "xwing": "founder.xwing_public"
+      },
+      "kind": "marker",
+      "out": "6261636b7570640002010148cc4818c268ae52ed9a138b6749e94ac6be1eed8b7898ce4a22fffa5879e287d97e160da423d8fab7d058acc11c2ff516314b7f3c7308be14a4d2c676356290e05f0f9d937e1dc5be4817ee52e7ac55aab0fa176fa431270de2fbf692b90fbfe8847f80c2f1a393f496d04d0c8dc8704987e54e0826a3c7cd332717ad9f1d6c88ea258289c3dca373b1d69882cc3ae6dbe16e2a1982b95c2707f90e79f0d3d6d31787b32baaee15dcf5bd93fec39c9efb955af9fc5e2966979f8f84b59cec426c2892a6524c5bf2f2dd45516a91112316f836dd52198d7b75dbb8dfd28f019021bd3c104c782fdd31f775cd901feda7ded3417f9aeb87013d58d71a197fa5d0901aef1a3a6a527ab5ba6fcf7d2db849d2f100d44d12ab345dd8846cb98962662f06224a0afdbd0db47e65c93f9fae86e1ac4049a46aa7c8a104ada6b5d58f1fa90ab902f89be7f0aadb77719c11b581fb43f8aaa707cbaa3e63189739b4d4cf0b36308129a21bc7f870bf3839b1986f443f88f3bdd2c99e4a11b450ab47846867a052aa21ffbd765e1ac98497a0eee3ec5d23c3fff20ac543b1db39871c6de17a7ed58f79ef3668b8f9844df467c59458e7204fdc0b6e5f430e19a8f1ac734c056891f7400c0897b36f910c54814c5844e4eae34911b326d31a95f7066726662444ea17e337e3a50e2ced77c0b94076165d734558f1e991807efc3d998e9be21ac60c581cef3611e63066087c897395fba4dfa82d5cf1f2a019a42111dfbef0ff604d2db3aa04b27d5e8b73e2427dc3503a4468de6ce567ca34fbb3270ad17d1d4761d3b94dab624440650c5677951750b2d82b962f8e5e5776b64dd5c5abe94b9e37324cb06eac5a7c8aeaf0a3f56ab864d366486adcf496ea3903955e18890cd4a0d7e1fd30325580b7af57d53f100d08c4874ba28b626fb9bb4d1daf0037cd4dd6ff36562fdcdaba0614c1aedfe37869571ff718936f0d8c91218b7ba44628c4acae6b0110621a2c7ba1ee874735cec229869168fa641933c49c3ff15618307c88dcc0c33ee86a14bec55baccfe2bab6e9d49d4910dbbbdec544f7f0f515e3c6010c6cb94a8f1fc3dc15a55ed2e3f1af3c25b2e92e0967c24e0f28092b3409a01875bcaad7280485b5d77ecef91cf7a9f43fb580722694735a7afb26e006c4de830a06ace976c9b665ce7185bb773f16fd80ebe06dfc6c2ec432fff57e3430c22276352e93a81134850e2c19c3a4f617c1026c3c51e6e201543721e19947b4b9426183a6a140bcc079089934aecb6005e9ddc18ea7eb6c276a7238ad8344ecdb463678ac7ea26a14298c1d38760c635f4b0a99e8836d77de7689cdfc0d0d817897dc7eea9c3735cb0bb7cab6dccfbe5982f87675a1e665358db0dd3308bc47b337d718a496351ca52801f97bd9640b3b8dcd060745929c3abc470106919cac48cda8c5195d92205493f2275beb0fb08a354ea22a27307b5af5d4c36cf17fb380d2e31a7cb53def18a716682eb79e04a3dd0896fe4c789f1a5848b0ab44a421e65b6e91dc47e58b9ec4f0c22d7aa108ae1486ecae466d13ef4aa689ea52d8d8885b82712c9158a098d14707a42bef11473bb6b0ba36a1b17a226926855830edc47aab79401565298a9fcdf4b200df507f8770777176cfdcd5700dd7839531e30adb75c6cea8997189535cbbb69ca4445e211cf7057be39fd388565f43c8daeb2f2ac97b34910975a09311d1459deee40bdba4564a9522d2c984056f77f38b207c6aa044e408871297b5fb74be5134ac4e38083c161fbdf1f82b0f81ba684c1f84600e59289a6be489f657c0446431b5a3f24c2344ee11ff36ea4be12a4ee9045b2eeee4ad72889184144e78b87504f3a00127e2dad34278978db31cea15d3707b9ea460fff5a505b4378acc1cd1db95d265044325393dc007afbac6e7d489c0392a8ab710c9bd218169355e48115faf299daac1e3491925616aac38e1c3b522819b5015db2a94b327ad612253286cbb6176dd6894cc4bc7395a3ccb88983de8ee440696dfea3aa0cc5f1a647a44c26a1f7248097b1c016c544193e6be8fc7e3f10bf51ae2de02cae8d8148f4e54abcb4ada08b06d81fb0eeb198207bd103c3295489005ad71cf4e343e45d4f0fd48822532cec031c6f397a44be24362ae3a583f04d3842ce6eceff67dffd7d514ca42b18d683cc3f19fc80189e1d82b3499d5466d35c5948bb65d5d56ea5762477ebe12056dbd4e572ed6a2f7a671b0c4eb08d945bbee43ea13592eb8abc9f1e163640b6463bdfb35a3eb5608a8fdf3a3f98fb8f4f5a9973d8424e9f5234daddc7e060ea104a0ccc9b23613f56b0c607e485fdd9b0d6dfb49136239a55a7ac755910cf527ca73f98d1802e35c573b72fec98d5aae8e84ff8d8fdc8523900efa55bcde0884b0dd9f47f3829c33effeec893e0a1598748e36d98e41a4c3cec6e1f227fe3751b359b22147a392a7441006a32c080f45b827e21de17a2b14382526c1c83762093135e8349d5ca87f943eb1925902f4e2318423b9d99c039d57c1f10cacf4d4521a8f756ec5e6b65528e01b49ab741394798bb1f7b10050040d08d5408a61731af14889a48b9c541e50c2d5944b7f23d72350bb3acc464d8a87564253e639d024029327c7ec90a07692984c6f65e9bf168484365ccb03d0be19b444218d5b87e60be8a7e83a0799c3ab8ad1a5abc3a2d1a90e1ab3e0459b79130e3b6d3da7e4b5e1350c6cd368cc10ff8231263e5e804ab777fa02d1d22674cabf4966357dafb7333b0203864dfc5a167d45645869311b3613f3baa7871b86a30bbd95ed5af40c7f8a51c1c98387bc26b4eba0a671b5dda64330ca19679b659cfb8fd56c35b54c1fc6277aed2615ff48a1dbf8cf13807bff536d81f8a60f40a9735bcd71f54e1e4c8030931909f326f8a4b0f9646c69ab376ad03f6d9560a599b004534bf3d48f0b7b89241550ada364ad410a5559a1adf5b2d2320f8ac7834cb96840cb7f41d41f3d26a2b3d70a256218c70031aa23bd9748201a3c69665a0a33dcacaaaab1e0492d7a261d39078e824acbed9715fb43a08f35929ec06642721795c06e8f5ccf7c1ab4b2b9128b6ab3db98497a3274ad91c6e640ab8cd3903cdc163115b4d5b0b739a1c9798950583a4695e32644c714058b485ba802f6375823510240c032e102b35ac882a90784948bc0ed6750da9a13c74303ad543ce87818cafc16b4948e0a664e8ee074a46492172103e4ab40769b597b616c616184764a75a2113f518c804ca950830631dcab2f49c90f161503f0348e822493025a22783accc69361c69568e4576a6d31c9849b336bd30c6704666f671058cb30b47197c9043686f72f33ea2416142e52b61da1d20c857882a2d721dd53cc9eb2c975193136521c7790429d7466d89803b63a8c21f15c024ac8c53a944fc631d5d65c91c66698bc9f35752025e8034b50aeae1b18eb5849816a74edf6245ab9774d6b17e52639a45124c2069e432a4ca0e8256e6aa96709a275868ffa794bbbd785ae456a299b9bbbaabe4653b33a4a3bef76029e0b0025d99542a84df9b14f89531ea2133b0c3c17c6237f8d727951666a585b2b7399bca2aaae0c929dadd7c8becb847abc7fdc82c00b000f5665356ee599de16a9ba412672082cc3b97b47b65e1a8c2cc2c44318d312d200a323fb5f1fb492a4092f21b66aad1cbbf8d265da0a237c00b5bd4565a77a4cfafc00aca48f037112f66787281179d6e44e6a13afd230c8ec7a77a14b83c7274000891da3ac74abf75dbe309075a27b395c340879340e85aeadf25fd873ba7ef5cd98674677631a3848b5f8e8b729b39edc4c4319c64b8f76c90d15ae1ebb687b1a2a6278c12d358696eb4f9da9a50578597ecba6b93747bbe5393642cb72242d3c516a4ea8c809906163b12f3fb63e4b3ccd8fd52100960d37e74ddcd029509429f53b2421a48839499f3bbb15e0571f1df07d929a2b754474340838c752b28e71038afc928df18c03892912e64ad336464cbb4248f437353138840c4bcdabb12535a10dc635b268c4ab47ca65f846d4ecbd3e76ab881ac820b306b2390d4d17ba9b71bb9db3296ce09cf6d2945e18caea611bfb53b89f395524f4b73c88271402182013298b0932e5d56c7458b07f04a26fd63c0d75c914693cb27853123862bf550fd60b1d373a6d249473c0f3806a6bad7d4c43f2097a6f97060ab83fe307361be3c5c0d90a21662d44ab145ec353a78860d37658fb481eb13925a5e63f2cea2aacd4058fe413a0eb0dab4ba5ceda4388980e140c290cfa354adb8ec1125dd73282dcf348c1b306aff0a02f6233fdfa6ea27a2e5c166965eba99930c7c2809c33932fecb33b1b8b65fc468c32ca11267ab193d65f8a315da5e98da3967d3c624b5425be6da0a3efea7a3b7c139fc15e0b4a11b5096d6d223824f265c02508704760ce023793f1e55e6ac988c057c09ab466b484c1ad40408b0ac9b958be39dd1f65a78746bd580ba79de394baeb9375a02e8bc1a2ba2d757a"
+    },
+    "marker.bad_format": {
+      "in": {
+        "fixture": "marker",
+        "offset": 8,
+        "xor": 1
+      },
+      "kind": "marker_refusal",
+      "out": {
+        "refuse": "format"
+      }
+    },
+    "marker.bad_magic": {
+      "in": {
+        "fixture": "marker",
+        "offset": 0,
+        "xor": 1
+      },
+      "kind": "marker_refusal",
+      "out": {
+        "refuse": "magic"
+      }
+    },
+    "marker.bad_pinned_key": {
+      "in": {
+        "fixture": "marker",
+        "offset": 27,
+        "xor": 1
+      },
+      "kind": "marker_refusal",
+      "out": {
+        "refuse": "backup id"
+      }
+    },
+    "marker.bad_suite": {
+      "in": {
+        "fixture": "marker",
+        "offset": 10,
+        "xor": 1
+      },
+      "kind": "marker_refusal",
+      "out": {
+        "refuse": "suite"
+      }
+    },
+    "marker.short": {
+      "in": {
+        "drop": 1,
+        "fixture": "marker"
+      },
+      "kind": "marker_refusal",
+      "out": {
+        "refuse": "length"
+      }
+    },
+    "piece.bad_hash": {
+      "in": {
+        "fixture": "piece.names",
+        "offset": -1,
+        "xor": 1
+      },
+      "kind": "piece_refusal",
+      "out": {
+        "refuse": "piece hash"
+      }
+    }
+  }
+}

@@ -46,9 +46,16 @@ impl InnerFrame {
     /// # Errors
     /// Returns an error if compression or scratch I/O fails.
     pub fn compress(mut input: impl Read, scratch: &Path) -> io::Result<Self> {
+        Self::compress_with(scratch, |output| io::copy(&mut input, output).map(|_| ()))
+    }
+
+    pub(super) fn compress_with(
+        scratch: &Path,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let mut encoder = zstd::stream::write::Encoder::new(staging_file(scratch)?, LEVEL)?;
         encoder.window_log(21)?;
-        io::copy(&mut input, &mut encoder)?;
+        write(&mut encoder)?;
         let mut compressed = encoder.finish()?;
         let length = InnerLength::new(compressed.stream_position()?)?;
         compressed.rewind()?;

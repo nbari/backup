@@ -75,3 +75,24 @@ path = "fuzz_targets/sqlite_image.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "marker"
+path = "fuzz_targets/marker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "head"
+path = "fuzz_targets/head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false

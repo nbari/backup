@@ -13,7 +13,12 @@ use super::{Error, Result, bytes, field, known_bytes, known_digest, self_check};
 pub const PUBLIC_LEN: usize = 1984;
 pub const SIGNATURE_LEN: usize = 3373;
 const CERTIFICATE_MESSAGE_LEN: usize = 2060;
-const HEAD_WRITER_OFFSET: usize = 194;
+pub(super) const HEAD_WRITER_OFFSET: usize = 194;
+pub(super) const HEAD_TERM_OFFSET: usize = 146;
+pub(super) const HEAD_SALT_OFFSET: usize = 150;
+pub(super) const HEAD_FIRST_OFFSET: usize = 182;
+pub(super) const HEAD_CERT_OFFSET: usize = HEAD_WRITER_OFFSET + PUBLIC_LEN;
+pub(super) const HEAD_SIGNED_LEN: usize = HEAD_CERT_OFFSET + SIGNATURE_LEN;
 const ML_PUBLIC_LEN: usize = 1952;
 const ML_SIGNATURE_LEN: usize = 3309;
 const LABEL: &[u8] = b"COMPSIG-MLDSA65-Ed25519-SHA512";
@@ -279,14 +284,17 @@ impl FounderIdentity {
     /// # Errors
     /// Refuses invalid keys or keys that identify a different backup.
     pub fn parse(pinned: &BackupId, signing: &[u8], recipient: &[u8]) -> Result<Self> {
-        let identity = Self::new(
-            FounderPublicKey::parse(signing)?,
-            RecipientKey::parse(recipient)?,
-        );
-        if !identity.backup.matches(pinned) {
+        let signing = bytes::<PUBLIC_LEN>(signing)?;
+        let recipient = bytes::<{ super::kem::PUBLIC_LEN }>(recipient)?;
+        let backup = BackupId::derive_wire(signing, recipient);
+        if !backup.matches(pinned) {
             return Err(Error::Binding);
         }
-        Ok(identity)
+        Ok(Self {
+            backup,
+            signing: FounderPublicKey::parse(signing)?,
+            recipient: RecipientKey::parse(recipient)?,
+        })
     }
 
     #[must_use]
@@ -309,11 +317,11 @@ impl FounderIdentity {
     /// # Errors
     /// Refuses invalid term fields, writer keys, or certificates.
     pub fn verify_term(&self, head: &HeadMessage<'_>) -> Result<CertifiedTerm> {
-        CertifiedTerm::verify(
+        CertifiedTerm::verify_fields(
             self.clone(),
-            head.term()?,
+            u32::from_be_bytes(*field(head.0, HEAD_TERM_OFFSET)?),
             head.salt()?,
-            Generation::new(u64::from_be_bytes(*field(head.0, 182)?))?,
+            u64::from_be_bytes(*field(head.0, HEAD_FIRST_OFFSET)?),
             WriterPublicKey::parse(field::<PUBLIC_LEN>(head.0, HEAD_WRITER_OFFSET)?)?,
             CompositeSignature::parse(head.certificate_signature()?)?,
         )
@@ -387,15 +395,27 @@ impl CertifiedTerm {
         writer: WriterPublicKey,
         signature: CompositeSignature,
     ) -> Result<Self> {
-        let certificate = CertificateMessage::new(identity.backup(), term, &salt, first, &writer);
+        Self::verify_fields(identity, term.get(), salt, first.get(), writer, signature)
+    }
+
+    fn verify_fields(
+        identity: FounderIdentity,
+        term: u32,
+        salt: TermSalt,
+        first: u64,
+        writer: WriterPublicKey,
+        signature: CompositeSignature,
+    ) -> Result<Self> {
+        let certificate =
+            CertificateMessage::with_numbers(identity.backup(), term, &salt, first, &writer);
         identity
             .signing
             .verify_certificate(&certificate, &signature)?;
         Ok(Self {
             identity,
-            term,
+            term: Term::new(term)?,
             salt,
-            first,
+            first: Generation::new(first)?,
             writer,
             signature,
         })
@@ -434,7 +454,7 @@ impl CertifiedTerm {
     fn check_head_binding(&self, head: &HeadMessage<'_>) -> Result<()> {
         if head.term()? != self.term
             || &head.salt()? != self.salt()
-            || u64::from_be_bytes(*field(head.0, 182)?) != self.first.get()
+            || u64::from_be_bytes(*field(head.0, HEAD_FIRST_OFFSET)?) != self.first.get()
             || !bool::from(
                 self.writer
                     .as_bytes()
@@ -511,7 +531,7 @@ impl WriterSigningKey {
     }
 }
 
-pub struct HeadMessage<'a>(&'a [u8; 5551]);
+pub struct HeadMessage<'a>(&'a [u8; HEAD_SIGNED_LEN]);
 
 impl<'a> HeadMessage<'a> {
     /// # Errors
@@ -521,15 +541,15 @@ impl<'a> HeadMessage<'a> {
     }
 
     pub(super) fn term(&self) -> Result<Term> {
-        Term::new(u32::from_be_bytes(*field(self.0, 146)?))
+        Term::new(u32::from_be_bytes(*field(self.0, HEAD_TERM_OFFSET)?))
     }
 
     pub(super) fn salt(&self) -> Result<TermSalt> {
-        TermSalt::parse(field::<32>(self.0, 150)?)
+        TermSalt::parse(field::<32>(self.0, HEAD_SALT_OFFSET)?)
     }
 
     fn certificate_signature(&self) -> Result<&[u8; SIGNATURE_LEN]> {
-        field(self.0, 2178)
+        field(self.0, HEAD_CERT_OFFSET)
     }
 
     #[must_use]
@@ -549,15 +569,25 @@ impl CertificateMessage {
         first: Generation,
         writer: &WriterPublicKey,
     ) -> Self {
+        Self::with_numbers(backup, term.get(), salt, first.get(), writer)
+    }
+
+    fn with_numbers(
+        backup: &BackupId,
+        term: u32,
+        salt: &TermSalt,
+        first: u64,
+        writer: &WriterPublicKey,
+    ) -> Self {
         let mut output = [0; CERTIFICATE_MESSAGE_LEN];
         let (id, tail) = output.split_at_mut(32);
         let (term_bytes, tail) = tail.split_at_mut(4);
         let (salt_bytes, tail) = tail.split_at_mut(32);
         let (first_bytes, writer_bytes) = tail.split_at_mut(8);
         id.copy_from_slice(backup.as_bytes());
-        term_bytes.copy_from_slice(&term.get().to_be_bytes());
+        term_bytes.copy_from_slice(&term.to_be_bytes());
         salt_bytes.copy_from_slice(salt.as_bytes());
-        first_bytes.copy_from_slice(&first.get().to_be_bytes());
+        first_bytes.copy_from_slice(&first.to_be_bytes());
         writer_bytes.copy_from_slice(writer.as_bytes());
         Self(output)
     }
@@ -574,12 +604,16 @@ pub struct BackupId([u8; 32]);
 impl BackupId {
     #[must_use]
     fn derive(founder: &FounderPublicKey, recipient: &RecipientKey) -> Self {
+        Self::derive_wire(founder.as_bytes(), recipient.as_bytes())
+    }
+
+    fn derive_wire(founder: &[u8], recipient: &[u8]) -> Self {
         let mut digest = blake3::Hasher::new_derive_key("backup 1 id");
         digest
             .update(&[1])
-            .update(founder.as_bytes())
+            .update(founder)
             .update(&[1])
-            .update(recipient.as_bytes());
+            .update(recipient);
         Self(*digest.finalize().as_bytes())
     }
 

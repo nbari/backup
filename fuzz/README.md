@@ -33,3 +33,18 @@ mkdir -p fuzz/corpus/sqlite_image
 cp fuzz/seeds/sqlite_image/* fuzz/corpus/sqlite_image/
 CARGO_BUILD_JOBS=5 CARGO_INCREMENTAL=0 cargo +nightly fuzz run sqlite_image -- -max_total_time=60 -max_len=145000 -timeout=10
 ```
+
+The marker input prefixes the pinned backup ID. The head input prefixes that
+ID and the marker, then tests a head at its canonical path. The manifest
+target uses selector 0 for the stored envelope, 1 for a names map and 2 for
+a content map. It recomputes the manifest hash for envelope mutations so
+they can reach framing checks. Successful parses must round-trip.
+
+```sh
+export CARGO_BUILD_JOBS=6 CARGO_INCREMENTAL=0
+for target in marker head manifest; do
+  mkdir -p "fuzz/corpus/$target"
+  cp "fuzz/seeds/$target/"* "fuzz/corpus/$target/"
+  cargo +nightly fuzz run "$target" -- -max_total_time=60 -max_len=22000
+done
+```

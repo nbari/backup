@@ -9,10 +9,12 @@ and signatures. The byte fixtures keep their original names and values.
 `sqlite.json` selects all 52 SQLite-related fixtures, including both SQLite images,
 patched images, refusals and the head-version binding case.
 
-`omissions.json` lists the cases that are in neither file, by reason. The
-ordinary tests check the combined set of bundled and omitted names against
-the SHA-256 of the original sorted case names, with one LF per name. Outer
-object admission has its own format step.
+`codecs.json` adds 50 marker, head, manifest, page map and object name cases.
+The codec tests also use the signed heads and sealed manifests in `vectors.json`.
+
+`omissions.json` lists the cases that are outside the three bundles, by reason.
+The inventory test requires each original case name to appear once and checks
+the SHA-256 of the sorted names, with one LF per name.
 
 `published.json` is copied verbatim from `backup-design/fresh/step1`. Its
 source fields identify the English BIP-39 list and Trezor mnemonic vectors,

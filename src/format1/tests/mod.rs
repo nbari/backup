@@ -5,6 +5,7 @@ use serde_json::Value;
 mod anchors;
 mod chunk_timing;
 mod chunks;
+mod codecs;
 mod interoperability;
 mod packs;
 mod published;
@@ -42,7 +43,15 @@ fn published() -> TestResult<&'static Value> {
 
 fn fixture(name: &str) -> TestResult<&'static Value> {
     static SQLITE: OnceLock<Value> = OnceLock::new();
+    static CODECS: OnceLock<Value> = OnceLock::new();
     if let Some(case) = get(vectors()?, "done")?.get(name) {
+        return Ok(case);
+    }
+    let codecs = load(
+        include_str!("../../../tests/fixtures/format1/codecs.json"),
+        &CODECS,
+    )?;
+    if let Some(case) = get(codecs, "done")?.get(name) {
         return Ok(case);
     }
     let sqlite = load(

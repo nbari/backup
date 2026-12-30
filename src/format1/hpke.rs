@@ -735,8 +735,17 @@ impl ReaderCredential {
     ) -> Result<(NamesManifestKey, ContentManifestKey)> {
         Ok((
             self.browse.manifest_key(destination, generation, salt)?,
-            self.content.manifest_key(destination, generation, salt)?,
+            self.content_manifest_key(destination, generation, salt)?,
         ))
+    }
+
+    pub(super) fn content_manifest_key(
+        &self,
+        destination: &DestinationId,
+        generation: Generation,
+        salt: &ManifestSalt,
+    ) -> Result<ContentManifestKey> {
+        self.content.manifest_key(destination, generation, salt)
     }
 }
 

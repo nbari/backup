@@ -1,4 +1,4 @@
-//! Keys and credentials for backup format 1.
+//! Keys, credentials and object codecs for backup format 1.
 //!
 //! - `new`, `keys new`, and `keys new-term` use `FounderRoot::from_words`,
 //!   `identity` and `issue_writer`. A host imports with `WriterCredential::parse`
@@ -13,17 +13,13 @@
 //! - `edit --remove-recipient` and `--rotate-browse` pass a fresh epoch to
 //!   `seal_slot`; removing an owner also uses `issue_writer` or a checked writer
 //!   import. `browse-key` uses `WriterCredential::browse_credential` and `to_text`.
-//! - `run` uses the writer's `new_session`, `seal_session`, `new_manifest`,
-//!   `head_tag` and `sign_head`. `CatalogCode` formats the image commitment.
-//! - `view`, `restore`, `verify`, and `recover` use `FounderIdentity::verify_term`
-//!   and `CertifiedTerm::verify_head` for public evidence. Founders use
-//!   `head_tag` and `read_epoch`; members use `Root::open_slot` and co-owners
-//!   get the same writer as a key-file import. `BackupKeys::open_session`
-//!   opens sessions with the recipient's words. Read piece keys with
-//!   `PieceKey::parse` after authenticating the manifest. Browse strings use
-//!   `BrowseCredential::check_binding` and `manifest_key` for names.
-//!   `CatalogCode::parse` reads an exact selector. Founder recovery uses
-//!   `issue_writer` to start its next term.
+//! - To publish, use `WriterCredential::seal_manifest` and `head::HeadDraft`.
+//!   `CatalogCode` formats the image commitment.
+//! - Check the pinned marker with `marker::Marker`. Use `head::inspect` for
+//!   certificate and tag evidence and candidate admission, then
+//!   `manifest::Manifest` for slots and maps. `BackupKeys::open_session` opens
+//!   sessions with the recipient's words. `CatalogCode::parse` reads an exact
+//!   selector. Founder recovery uses `issue_writer` to start its next term.
 //! - Step 8 must handle the founder's read-only marker fallback (format §7 step 1).
 //!
 //! The public constructors of one-use stream sealers are:
@@ -43,13 +39,18 @@ mod compression;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzz;
+pub mod head;
 mod hkdf;
 pub mod hpke;
 pub mod image;
 pub mod inner_frame;
 pub mod kem;
+pub mod manifest;
+pub mod marker;
+pub mod object_name;
 pub mod pack;
 pub mod padding;
+pub mod page_map;
 pub mod random;
 pub mod sealed_stream;
 pub mod sign;
@@ -62,7 +63,7 @@ use std::{fmt, sync::OnceLock};
 use sha2::{Digest, Sha256};
 
 /// Format errors contain only a checkpoint, including for secret input.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Length,
     Number,
@@ -83,11 +84,13 @@ pub enum Error {
     Binding,
     KeyFile,
     SelfCheck,
+    Wire(&'static str),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str(match self {
+            Self::Wire(message) => message,
             Self::Length => "invalid length",
             Self::Number => "invalid format number",
             Self::Random => "system randomness unavailable",

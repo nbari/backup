@@ -369,6 +369,7 @@ impl BrowseCredential {
 /// ```
 pub struct WriterCredential {
     certificate: CertifiedTerm,
+    trusted_head_key: bool,
     owner: Owner,
     keys: BackupKeys,
 }
@@ -403,7 +404,9 @@ impl FounderRoot {
             return Err(Error::Binding);
         }
         let owner = self.owner(certificate.term(), certificate.salt())?;
-        WriterCredential::from_slot(certificate.clone(), owner, self.shared()?)
+        let mut writer = WriterCredential::from_slot(certificate.clone(), owner, self.shared()?)?;
+        writer.trusted_head_key = true;
+        Ok(writer)
     }
 }
 
@@ -412,6 +415,7 @@ impl WriterCredential {
         let keys = BackupKeys::new(*certificate.identity().backup(), shared);
         Self {
             certificate,
+            trusted_head_key: true,
             owner,
             keys,
         }
@@ -432,7 +436,9 @@ impl WriterCredential {
         {
             return Err(Error::Binding);
         }
-        Ok(Self::new(certificate, owner, shared))
+        let mut writer = Self::new(certificate, owner, shared);
+        writer.trusted_head_key = false;
+        Ok(writer)
     }
 
     /// # Errors
@@ -573,10 +579,24 @@ impl WriterCredential {
         Ok((
             self.browse_credential(epoch)?
                 .manifest_key(destination, generation, salt)?,
-            self.owner
-                .content_key(epoch)?
-                .manifest_key(destination, generation, salt)?,
+            self.content_manifest_key(epoch, destination, generation, salt)?,
         ))
+    }
+
+    pub(super) fn content_manifest_key(
+        &self,
+        epoch: Epoch,
+        destination: &DestinationId,
+        generation: Generation,
+        salt: &ManifestSalt,
+    ) -> Result<ContentManifestKey> {
+        self.owner
+            .content_key(epoch)?
+            .manifest_key(destination, generation, salt)
+    }
+
+    pub(super) fn has_trusted_head_key(&self) -> bool {
+        self.trusted_head_key
     }
 
     /// Compute a tag for a head of this term and salt, independently of its signature checks.
@@ -592,7 +612,7 @@ impl WriterCredential {
 
     /// # Errors
     /// Refuses a head outside this certificate or a signing or verification failure.
-    pub fn sign_head(&self, head: &HeadMessage<'_>) -> Result<CompositeSignature> {
+    pub(super) fn sign_head(&self, head: &HeadMessage<'_>) -> Result<CompositeSignature> {
         self.certificate.check_head_for_signing(head)?;
         WriterSigningKey::new(&self.owner)?.sign_head(head)
     }

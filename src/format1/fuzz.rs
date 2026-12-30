@@ -203,3 +203,106 @@ pub fn pack(input: &[u8]) {
         }));
     }
 }
+
+pub fn marker(input: &[u8]) {
+    use super::marker::Marker;
+
+    let Some((pin, wire)) = input.split_first_chunk::<32>() else {
+        return;
+    };
+    if let Ok(pin) = BackupId::parse(pin)
+        && let Ok(marker) = Marker::parse(wire, &pin)
+    {
+        assert_eq!(marker.encode().as_slice(), wire);
+    }
+}
+
+pub fn remote_head(input: &[u8]) {
+    use super::{
+        head::{Authority, Operation, inspect},
+        marker::{MARKER_LEN, Marker},
+        object_name::HeadName,
+        tree::{Generation, Term},
+    };
+
+    let Some((pin, tail)) = input.split_first_chunk::<32>() else {
+        return;
+    };
+    let Some((marker, wire)) = tail.split_first_chunk::<MARKER_LEN>() else {
+        return;
+    };
+    let Ok(marker) = BackupId::parse(pin).and_then(|pin| Marker::parse(marker, &pin)) else {
+        return;
+    };
+    let path = (|| {
+        let message = HeadMessage::parse(wire.get(..5551)?).ok()?;
+        let generation = u64::from_be_bytes(*super::field(wire, 10).ok()?);
+        let term: Term = message.term().ok()?;
+        Some(
+            HeadName::new(
+                term,
+                &message.salt().ok()?,
+                Generation::new(generation).ok()?,
+            )
+            .to_string(),
+        )
+    })()
+    .unwrap_or_default();
+    let checked = inspect(wire, &path, &marker, Authority::Public, Operation::Strict);
+    if let Ok(head) = checked.admission {
+        let binding = head.binding();
+        let name = HeadName::new(binding.term, head.term_salt(), binding.generation);
+        assert_eq!(HeadName::parse(&path).ok(), Some(name));
+        assert!(checked.certificate.is_ok());
+    }
+}
+
+pub fn manifest(input: &[u8]) {
+    use super::{
+        manifest::{Envelope, ManifestBinding, ManifestExtent},
+        page_map::{MapKind, PageMap},
+        tree::{Epoch, Generation, Term},
+    };
+    use zeroize::Zeroizing;
+
+    let Some((&selector, wire)) = input.split_first() else {
+        return;
+    };
+    let kind = match selector {
+        1 => MapKind::Names,
+        2 => MapKind::Content,
+        0 => {
+            // Use a checked synthetic extent so mutations reach the envelope.
+            let (Ok(destination), Ok(generation), Ok(term), Ok(epoch), Ok(extent)) = (
+                DestinationId::parse(&[
+                    0x48, 0xcc, 0x48, 0x18, 0xc2, 0x68, 0xae, 0x52, 0xed, 0x9a, 0x13, 0x8b, 0x67,
+                    0x49, 0xe9, 0x4a,
+                ]),
+                Generation::new(5),
+                Term::new(1),
+                Epoch::new(2),
+                ManifestExtent::new(wire.len() as u64, blake3::hash(wire)),
+            ) else {
+                return;
+            };
+            let binding = ManifestBinding {
+                destination,
+                generation,
+                term,
+                epoch,
+            };
+            if let Ok(envelope) = Envelope::parse(wire, binding, extent) {
+                let mut round_trip = Vec::new();
+                assert!(envelope.encode(&mut round_trip).is_ok());
+                assert_eq!(round_trip, wire);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if let Ok(map) = PageMap::decode(wire, kind) {
+        let mut round_trip = Zeroizing::new(Vec::new());
+        assert!(map.encode(&mut *round_trip).is_ok());
+        assert!(round_trip.as_slice() == wire);
+    }
+}

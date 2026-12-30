@@ -53,7 +53,7 @@ fn stream_case(name: &str) -> TestResult<(Vec<u8>, [u8; 32], Vec<u8>)> {
     Ok((sealed(&bin(from, "plaintext")?, &key, &aad)?, key, aad))
 }
 
-fn flip(input: &mut [u8], change: &Value) -> TestResult {
+pub(super) fn flip(input: &mut [u8], change: &Value) -> TestResult {
     let offset = get(change, "offset")?.as_i64().ok_or("fixture offset")?;
     let index = if offset.is_negative() {
         input
@@ -539,10 +539,11 @@ struct Omissions {
     omissions: UniqueMap<Vec<String>>,
 }
 
-fn bundles<T: for<'de> Deserialize<'de>>() -> TestResult<[Bundle<T>; 2]> {
+fn bundles<T: for<'de> Deserialize<'de>>() -> TestResult<[Bundle<T>; 3]> {
     Ok([
         serde_json::from_str(include_str!("../../../tests/fixtures/format1/vectors.json"))?,
         serde_json::from_str(include_str!("../../../tests/fixtures/format1/sqlite.json"))?,
+        serde_json::from_str(include_str!("../../../tests/fixtures/format1/codecs.json"))?,
     ])
 }
 
@@ -552,10 +553,7 @@ fn omissions() -> TestResult<Omissions> {
     ))?)
 }
 
-fn accounted_names<'a, T>(
-    bundles: &'a [Bundle<T>; 2],
-    inventory: &'a Omissions,
-) -> BTreeSet<&'a str> {
+fn accounted_names<'a, T>(bundles: &'a [Bundle<T>], inventory: &'a Omissions) -> BTreeSet<&'a str> {
     for reason in inventory.omissions.0.keys() {
         assert!(!reason.trim().is_empty(), "missing reason for omissions");
     }
