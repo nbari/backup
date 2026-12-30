@@ -4,13 +4,16 @@ use ed25519_dalek::Signer;
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 
-use super::{TestResult, bin, get, hex, number, source, string, target, txt, vectors};
+use super::{
+    TestResult, bin, get, hex, number, source, streams::collect, string, target, txt, vectors,
+};
 use crate::format1::hpke::{
     ExportWrap, Member, Mode, Role, SessionWrap, Slot, SlotBinding, SlotKeys, new_export, schedule,
     seal,
 };
 use crate::format1::kem::{RecipientKey, SharedSecret};
 use crate::format1::random::{self, Kind, draw_for_test};
+use crate::format1::sealed_stream::StreamLength;
 use crate::format1::sign::{
     BackupId, CertificateMessage, CompositeSignature, FounderIdentity, HeadMessage,
     WriterPublicKey, WriterSigningKey, composite_input, encode_signature, verify_for_test,
@@ -899,9 +902,15 @@ fn session_rewrap_and_export_with_phrase_backed_access() -> TestResult {
     let export = new_export(*writer.backup())?;
     let wrap = ExportWrap::seal(&recipient, &export)?;
     let opened = wrap.open(&reader, writer.backup(), export.id())?;
-    assert!(bool::from(
-        opened.expose_secret().ct_eq(export.expose_secret())
-    ));
+    let scratch = tempfile::tempdir()?;
+    let plain = b"phrase-backed export";
+    let length = StreamLength::from_plain(plain.len() as u64)?;
+    let mut wire = Vec::new();
+    export.seal_stream(plain.as_slice(), &mut wire, length)?;
+    assert_eq!(
+        collect(opened.open_stream(wire.as_slice(), length, scratch.path())?)?,
+        plain
+    );
     Ok(())
 }
 
@@ -1093,12 +1102,13 @@ fn check_secret_text(actual: &str, expected: &str) {
 #[test]
 fn fixture_inventory() -> TestResult {
     assert_eq!(number(vectors()?, "format")?, 1);
-    assert_eq!(values()?.len(), 250);
+    assert_eq!(values()?.len(), 261);
     for (kind, count) in [
         ("browse_refusal", 1),
         ("certificate", 4),
         ("certificate_message", 4),
         ("chunk", 2),
+        ("chunk_boundary", 6),
         ("chunk_refusal", 2),
         ("code", 5),
         ("code_refusal", 3),
@@ -1131,12 +1141,14 @@ fn fixture_inventory() -> TestResult {
         ("mnemonic_refusal", 3),
         ("namespace", 1),
         ("manifest", 1),
+        ("manifest_refusal", 2),
         ("map", 2),
         ("nonce", 1),
         ("pack", 1),
         ("pack_refusal", 1),
         ("padme", 22),
         ("piece", 2),
+        ("piece_refusal", 3),
         ("published_aead", 1),
         ("published_bip39", 1),
         ("published_hpke", 1),

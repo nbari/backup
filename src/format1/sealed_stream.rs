@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{self, Read, Seek, Write},
+    path::Path,
 };
 
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag, aead::inout::InOutBuf};
@@ -11,8 +12,14 @@ use zeroize::Zeroizing;
 use crate::utils::sealing::{FRAME_LEN, SEALED_FRAME_LEN};
 
 use super::{
+    Result,
+    random::{self, PieceSealer},
     sign::BackupId,
-    tree::{DestinationId, ExportId, Generation},
+    text::WriterCredential,
+    tree::{
+        ContentManifestKey, DestinationId, Epoch, ExportId, Generation, ManifestSalt,
+        NamesManifestKey,
+    },
 };
 
 const TAG_LEN: usize = SEALED_FRAME_LEN - FRAME_LEN;
@@ -158,7 +165,7 @@ pub(super) fn open_frame(
 ///
 /// # Errors
 /// Returns an error for a wrong length, I/O failure or encryption failure.
-pub fn seal(
+pub(super) fn seal(
     mut input: impl Read,
     mut output: impl Write,
     length: StreamLength,
@@ -189,8 +196,158 @@ pub fn seal(
     Ok(())
 }
 
-/// Open a complete stream into a private anonymous file. No earlier frame
-/// becomes available if any frame or the extent fails verification.
+impl PieceSealer {
+    /// Seal a piece, spending its key even if sealing fails. Discard any
+    /// partial output and draw a new key for a fresh sealing attempt.
+    ///
+    /// ```compile_fail,E0382
+    /// # use std::io;
+    /// # use backup::format1::{random::PieceSealer, sealed_stream::StreamLength, sign::BackupId};
+    /// # fn retry(key: PieceSealer, backup: &BackupId, length: StreamLength) {
+    /// let _ = key.seal(&b"a"[..], io::sink(), length, backup);
+    /// let _ = key.seal(&b"b"[..], io::sink(), length, backup);
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns an error for a wrong length, I/O failure or encryption failure.
+    pub fn seal(
+        self,
+        input: impl Read,
+        output: impl Write,
+        length: StreamLength,
+        backup: &BackupId,
+    ) -> io::Result<()> {
+        seal(
+            input,
+            output,
+            length,
+            self.bytes(),
+            &StreamContext::Piece(backup).associated_data(),
+        )
+    }
+}
+
+/// Fresh material for one names part, created by [`WriterCredential::new_manifest`].
+///
+/// ```compile_fail,E0599
+/// # use backup::format1::sealed_stream::NamesManifestSealer;
+/// # fn duplicate(names: NamesManifestSealer) {
+/// let _ = names.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0451
+/// # use backup::format1::{sealed_stream::NamesManifestSealer, tree::NamesManifestKey};
+/// # fn recreate(key: NamesManifestKey, aad: Vec<u8>) {
+/// let _ = NamesManifestSealer { key, aad };
+/// # }
+/// ```
+pub struct NamesManifestSealer {
+    key: NamesManifestKey,
+    aad: Vec<u8>,
+}
+
+impl NamesManifestSealer {
+    /// Seal a names part, spending its key even if sealing fails.
+    ///
+    /// ```compile_fail,E0382
+    /// # use backup::format1::sealed_stream::{NamesManifestSealer, StreamLength};
+    /// # fn retry(names: NamesManifestSealer, length: StreamLength) {
+    /// let _ = names.seal(&b"a"[..], std::io::sink(), length);
+    /// let _ = names.seal(&b"b"[..], std::io::sink(), length);
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns an error for a wrong length, I/O failure or encryption failure.
+    pub fn seal(
+        self,
+        input: impl Read,
+        output: impl Write,
+        length: StreamLength,
+    ) -> io::Result<()> {
+        seal(input, output, length, self.key.bytes(), &self.aad)
+    }
+}
+
+/// Fresh material for one content part, created by [`WriterCredential::new_manifest`].
+///
+/// ```compile_fail,E0599
+/// # use backup::format1::sealed_stream::ContentManifestSealer;
+/// # fn duplicate(content: ContentManifestSealer) {
+/// let _ = content.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0451
+/// # use backup::format1::{sealed_stream::ContentManifestSealer, tree::ContentManifestKey};
+/// # fn recreate(key: ContentManifestKey, aad: Vec<u8>) {
+/// let _ = ContentManifestSealer { key, aad };
+/// # }
+/// ```
+pub struct ContentManifestSealer {
+    key: ContentManifestKey,
+    aad: Vec<u8>,
+}
+
+impl ContentManifestSealer {
+    /// Seal a content part, spending its key even if sealing fails.
+    ///
+    /// ```compile_fail,E0382
+    /// # use backup::format1::sealed_stream::{ContentManifestSealer, StreamLength};
+    /// # fn retry(content: ContentManifestSealer, length: StreamLength) {
+    /// let _ = content.seal(&b"a"[..], std::io::sink(), length);
+    /// let _ = content.seal(&b"b"[..], std::io::sink(), length);
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns an error for a wrong length, I/O failure or encryption failure.
+    pub fn seal(
+        self,
+        input: impl Read,
+        output: impl Write,
+        length: StreamLength,
+    ) -> io::Result<()> {
+        seal(input, output, length, self.key.bytes(), &self.aad)
+    }
+}
+
+impl WriterCredential {
+    /// Draw one salt for both parts of a manifest and bind their sealers to
+    /// this backup, destination and generation. Store the returned salt in
+    /// the manifest. If either part fails, discard both and draw a new pair.
+    ///
+    /// # Errors
+    /// Returns an error if randomness or key derivation fails.
+    pub fn new_manifest(
+        &self,
+        epoch: Epoch,
+        destination: &DestinationId,
+        generation: Generation,
+    ) -> Result<(ManifestSalt, NamesManifestSealer, ContentManifestSealer)> {
+        let salt = random::manifest_salt()?;
+        let (names, content) = self.manifest_keys(epoch, destination, generation, &salt)?;
+        let backup = self.backup();
+        Ok((
+            salt,
+            NamesManifestSealer {
+                key: names,
+                aad: StreamContext::NamesManifest(backup, destination, generation)
+                    .associated_data(),
+            },
+            ContentManifestSealer {
+                key: content,
+                aad: StreamContext::ContentManifest(backup, destination, generation)
+                    .associated_data(),
+            },
+        ))
+    }
+}
+
+/// Open a complete stream into a private anonymous file in `scratch`. No
+/// earlier frame becomes available if any frame or the extent fails verification.
 ///
 /// # Errors
 /// Returns an error for a wrong length, I/O failure or invalid tag.
@@ -199,9 +356,10 @@ pub fn open(
     length: StreamLength,
     key: &[u8; 32],
     aad: &[u8],
+    scratch: &Path,
 ) -> io::Result<StagedPlaintext> {
     let cipher = cipher(key);
-    StagedPlaintext::write_with(|output| {
+    StagedPlaintext::write_with(scratch, |output| {
         let mut frame = Zeroizing::new(vec![0; SEALED_FRAME_LEN]);
         let frames = length.sealed.div_ceil(SEALED_FRAME);
         for index in 0..frames {
@@ -229,8 +387,11 @@ pub struct StagedPlaintext {
 }
 
 impl StagedPlaintext {
-    pub(super) fn write_with(write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<Self> {
-        let mut file = tempfile::tempfile()?;
+    pub(super) fn write_with(
+        scratch: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut file = staging_file(scratch)?;
         write(&mut file)?;
         let length = file.stream_position()?;
         file.rewind()?;
@@ -254,4 +415,10 @@ impl StagedPlaintext {
         self.file.rewind()?;
         Ok(self.file)
     }
+}
+
+pub(super) fn staging_file(scratch: &Path) -> io::Result<File> {
+    // The caller chooses where to keep private data and can put large stages
+    // on disk when the system temporary directory is backed by RAM.
+    tempfile::tempfile_in(scratch)
 }

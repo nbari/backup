@@ -48,6 +48,19 @@ fn pack_limits_and_partial_write() -> TestResult {
     assert!(PackExtent::new(MAX_PACK_BODY, MAX_PACK_LEN + 1).is_err());
     PackExtent::new(MAX_PACK_BODY, MAX_PACK_LEN)?;
 
+    let mut offset = 16;
+    let mut entries = Vec::new();
+    for _ in 0..8 {
+        let end = offset + 4 * 1024 * 1024;
+        entries.push(offset..end);
+        offset = end;
+    }
+    assert!(offset > PACK_TARGET);
+    // A reader also accepts a valid encoding after the writer's target.
+    let body_len = offset + 17;
+    entries.push(offset..body_len);
+    PackExtent::new(body_len, padme(body_len)?)?.check_encodings(entries)?;
+
     let mut writer = PackWriter::new(io::sink())?;
     assert!(writer.append(&[0; 16]).is_err());
     let mut entries = Vec::new();
@@ -190,7 +203,8 @@ fn a_full_pack_streams_in_bounded_memory() -> TestResult {
     let encoding = vec![7; MAX_ENCODING_LEN];
     #[cfg(target_os = "linux")]
     let before = peak_rss_kib()?;
-    let mut pack = PackWriter::new(BoundedIo(tempfile::tempfile()?))?;
+    let scratch = tempfile::tempdir()?;
+    let mut pack = PackWriter::new(BoundedIo(tempfile::tempfile_in(scratch.path())?))?;
     let mut entries = Vec::new();
     while !pack.is_full() {
         entries.push(pack.append(&encoding)?);

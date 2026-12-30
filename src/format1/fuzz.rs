@@ -1,5 +1,7 @@
 //! Parser entry points for the separate fuzz targets.
 
+use std::path::Path;
+
 use super::hpke::{ExportWrap, SessionWrap, Slot};
 use super::kem::{Encapsulation, RecipientKey};
 use super::random::PieceKey;
@@ -101,7 +103,7 @@ pub fn catalog_code(input: &[u8]) {
     }
 }
 
-pub fn sealed_stream(input: &[u8]) {
+pub fn sealed_stream(input: &[u8], scratch: &Path) {
     use super::sealed_stream::{StreamLength, open};
 
     let Some((len, wire)) = input.split_first_chunk::<8>() else {
@@ -112,7 +114,7 @@ pub fn sealed_stream(input: &[u8]) {
     );
     if let (Ok(length), Ok(key)) = (StreamLength::from_sealed(u64::from_be_bytes(*len)), key) {
         assert_eq!(StreamLength::from_plain(length.plain()).ok(), Some(length));
-        let _ = open(wire, length, &key, b"frame vector");
+        let _ = open(wire, length, &key, b"frame vector", scratch);
     }
 }
 
@@ -153,10 +155,10 @@ pub fn chunk_encoding(input: &[u8]) {
     let _ = record.open(&wire, &key, &naming);
 }
 
-pub fn inner_frame(input: &[u8]) {
+pub fn inner_frame(input: &[u8], scratch: &Path) {
     use super::inner_frame::InnerFrame;
 
-    let _ = InnerFrame::decode(input, input.len() as u64, 1 << 20);
+    let _ = InnerFrame::decode(input, input.len() as u64, 1 << 20, scratch);
 }
 
 pub fn pack(input: &[u8]) {

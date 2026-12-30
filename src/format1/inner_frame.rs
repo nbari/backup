@@ -3,12 +3,13 @@
 use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, Write},
+    path::Path,
 };
 
 use super::{
     compression::{HEADER_MAX, LEVEL, check_header},
     padding::padme,
-    sealed_stream::{self, StagedPlaintext, StreamLength, invalid, require_end},
+    sealed_stream::{self, StagedPlaintext, StreamLength, invalid, require_end, staging_file},
 };
 
 struct InnerLength {
@@ -40,10 +41,12 @@ pub struct InnerFrame {
 }
 
 impl InnerFrame {
+    /// Compress into a private anonymous file in `scratch`.
+    ///
     /// # Errors
     /// Returns an error if compression or scratch I/O fails.
-    pub fn compress(mut input: impl Read) -> io::Result<Self> {
-        let mut encoder = zstd::stream::write::Encoder::new(tempfile::tempfile()?, LEVEL)?;
+    pub fn compress(mut input: impl Read, scratch: &Path) -> io::Result<Self> {
+        let mut encoder = zstd::stream::write::Encoder::new(staging_file(scratch)?, LEVEL)?;
         encoder.window_log(21)?;
         io::copy(&mut input, &mut encoder)?;
         let mut compressed = encoder.finish()?;
@@ -66,7 +69,8 @@ impl InnerFrame {
     }
 
     /// Check the framed limit before opening, then decompress the authenticated
-    /// stream into private staging for the enclosing object's checks.
+    /// stream into private staging for the enclosing object's checks. Both
+    /// staging files are in `scratch`.
     ///
     /// # Errors
     /// Refuses lengths outside the supplied limits, invalid tags, noncanonical
@@ -78,18 +82,20 @@ impl InnerFrame {
         aad: &[u8],
         framed_limit: u64,
         output_limit: u64,
+        scratch: &Path,
     ) -> io::Result<StagedPlaintext> {
         if length.plain() > framed_limit {
             return Err(invalid("inner frame exceeds its limit"));
         }
-        let (file, plain_len) = sealed_stream::open(input, length, key, aad)?.into_parts();
-        Self::decode(file, plain_len, output_limit)
+        let (file, plain_len) = sealed_stream::open(input, length, key, aad, scratch)?.into_parts();
+        Self::decode(file, plain_len, output_limit, scratch)
     }
 
     pub(super) fn decode(
         mut input: impl Read,
         length: u64,
         output_limit: u64,
+        scratch: &Path,
     ) -> io::Result<StagedPlaintext> {
         let mut prefix = [0; 8];
         input.read_exact(&mut prefix)?;
@@ -98,7 +104,7 @@ impl InnerFrame {
             return Err(invalid("invalid padded inner frame length"));
         }
 
-        StagedPlaintext::write_with(|output| {
+        StagedPlaintext::write_with(scratch, |output| {
             inflate((&mut input).take(extent.coded), output, output_limit)?;
             let mut padding = (&mut input).take(extent.padding());
             let mut buffer = [0; 4096];

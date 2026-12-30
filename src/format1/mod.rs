@@ -13,7 +13,7 @@
 //! - `edit --remove-recipient` and `--rotate-browse` pass a fresh epoch to
 //!   `seal_slot`; removing an owner also uses `issue_writer` or a checked writer
 //!   import. `browse-key` uses `WriterCredential::browse_credential` and `to_text`.
-//! - `run` uses the writer's `new_session`, `seal_session`, `manifest_keys`,
+//! - `run` uses the writer's `new_session`, `seal_session`, `new_manifest`,
 //!   `head_tag` and `sign_head`. `CatalogCode` formats the image commitment.
 //! - `view`, `restore`, `verify`, and `recover` use `FounderIdentity::verify_term`
 //!   and `CertifiedTerm::verify_head` for public evidence. Founders use
@@ -25,6 +25,16 @@
 //!   `CatalogCode::parse` reads an exact selector. Founder recovery uses
 //!   `issue_writer` to start its next term.
 //! - Step 8 must handle the founder's read-only marker fallback (format §7 step 1).
+//!
+//! The public constructors of one-use stream sealers are:
+//!
+//! - [`hpke::new_export`] draws the export identifier and key for one export body.
+//! - [`random::piece_key`] draws a key for one catalog piece.
+//! - [`text::WriterCredential::new_manifest`] draws one salt and returns it
+//!   with the names and content sealers. Each sealer spends its own key.
+//!
+//! Sealing consumes the sealer even on failure. Use freshly drawn material
+//! for a new sealing attempt. Stored keys and salts are used to open streams.
 
 #![forbid(unsafe_code)]
 

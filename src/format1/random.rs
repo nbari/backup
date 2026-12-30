@@ -65,13 +65,24 @@ secret!(pub(super) SessionMaterial, 48);
 secret!(pub(super) ExportMaterial, 48);
 secret!(pub(super) EncapsulationCoins, 64);
 
-/// A random key for a catalog piece.
+/// A key read from an authenticated catalog piece record.
+///
+/// ```compile_fail,E0599
+/// # use backup::format1::{random::PieceKey, sealed_stream::StreamLength, sign::BackupId};
+/// # fn reseal(key: PieceKey, length: StreamLength, backup: &BackupId) {
+/// let _ = key.seal(&b"body"[..], std::io::sink(), length, backup);
+/// # }
+/// ```
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct PieceKey([u8; 32]);
+
+/// A freshly drawn key for sealing one catalog piece, created by [`piece_key`].
 ///
 /// ```
-/// # use backup::format1::{random::manifest_salt, tree::ManifestSalt};
+/// # use backup::format1::tree::ManifestSalt;
 /// # fn store_salt(_: ManifestSalt) {}
 /// # fn store() -> Result<(), backup::format1::Error> {
-/// store_salt(manifest_salt()?);
+/// store_salt(ManifestSalt::parse(&[0; 32])?);
 /// # Ok(())
 /// # }
 /// ```
@@ -84,8 +95,21 @@ secret!(pub(super) EncapsulationCoins, 64);
 /// # Ok(())
 /// # }
 /// ```
-#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
-pub struct PieceKey([u8; 32]);
+///
+/// ```compile_fail,E0599
+/// # use backup::format1::random::PieceSealer;
+/// # fn duplicate(piece: PieceSealer) {
+/// let _ = piece.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use backup::format1::random::PieceSealer;
+/// # fn recreate(stored: &[u8]) {
+/// let _ = PieceSealer::parse(stored);
+/// # }
+/// ```
+pub struct PieceSealer(PieceKey);
 
 impl PieceKey {
     /// Read a key from a piece record in an authenticated manifest.
@@ -96,10 +120,26 @@ impl PieceKey {
         Ok(Self(*bytes(input)?))
     }
 
-    /// Borrow the key to seal a catalog piece.
+    /// Borrow the key to open the piece body.
     #[must_use]
     pub fn expose_secret(&self) -> &[u8] {
+        self.bytes()
+    }
+
+    pub(super) fn bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+impl PieceSealer {
+    /// Borrow the key to store in the authenticated piece record.
+    #[must_use]
+    pub fn expose_secret(&self) -> &[u8] {
+        self.0.expose_secret()
+    }
+
+    pub(super) fn bytes(&self) -> &[u8; 32] {
+        self.0.bytes()
     }
 }
 
@@ -126,27 +166,27 @@ draw_value!(pub(super), export, Export, ExportMaterial, from_bytes);
 draw_value!(pub(super), encapsulation, Encapsulation, EncapsulationCoins, from_bytes);
 draw_value!(pub(super), words, Words, Entropy, from_bytes);
 
-macro_rules! draw_public_value {
-    ($method:ident, $kind:ident, $type:ident, $len:literal) => {
+macro_rules! draw_parsed_value {
+    ($visibility:vis, $method:ident, $kind:ident, $type:ident, $len:literal) => {
         /// # Errors
         /// Returns an error if system randomness or expansion fails.
-        pub fn $method() -> Result<$type> {
+        $visibility fn $method() -> Result<$type> {
             $type::parse(draw::<$len>(Kind::$kind)?.as_ref())
         }
     };
 }
 
-draw_public_value!(term_salt, TermSalt, TermSalt, 32);
-draw_public_value!(destination_id, DestinationId, DestinationId, 16);
-draw_public_value!(manifest_salt, ManifestSalt, ManifestSalt, 32);
-draw_public_value!(pack_salt, PackSalt, PackSalt, 16);
-draw_public_value!(canary, Canary, Canary, 16);
-draw_public_value!(pack_key_id, PackKeyId, KeyIdent, 16);
+draw_parsed_value!(pub, term_salt, TermSalt, TermSalt, 32);
+draw_parsed_value!(pub, destination_id, DestinationId, DestinationId, 16);
+draw_parsed_value!(pub(super), manifest_salt, ManifestSalt, ManifestSalt, 32);
+draw_parsed_value!(pub, pack_salt, PackSalt, PackSalt, 16);
+draw_parsed_value!(pub, canary, Canary, Canary, 16);
+draw_parsed_value!(pub, pack_key_id, PackKeyId, KeyIdent, 16);
 
 /// # Errors
 /// Returns an error if system randomness or expansion fails.
-pub fn piece_key() -> Result<PieceKey> {
-    Ok(PieceKey(*draw(Kind::PieceKey)?))
+pub fn piece_key() -> Result<PieceSealer> {
+    Ok(PieceSealer(PieceKey(*draw(Kind::PieceKey)?)))
 }
 
 fn draw<const N: usize>(kind: Kind) -> Result<Zeroizing<[u8; N]>> {

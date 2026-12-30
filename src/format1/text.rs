@@ -535,6 +535,32 @@ impl WriterCredential {
         BrowseCredential::from_owner(*self.backup(), &self.owner, epoch)
     }
 
+    /// Derive the opening keys for a stored manifest.
+    ///
+    /// ```compile_fail,E0599
+    /// # use backup::format1::{sealed_stream::StreamLength, text::WriterCredential,
+    /// #     tree::{DestinationId, Epoch, Generation, ManifestSalt}};
+    /// # fn reseal(writer: &WriterCredential, epoch: Epoch, dest: &DestinationId,
+    /// #     generation: Generation, salt: &ManifestSalt, length: StreamLength)
+    /// #     -> Result<(), backup::format1::Error> {
+    /// let (names, _) = writer.manifest_keys(epoch, dest, generation, salt)?;
+    /// let _ = names.seal(&b"names"[..], std::io::sink(), length);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// # use backup::format1::{sealed_stream::StreamLength, text::WriterCredential,
+    /// #     tree::{DestinationId, Epoch, Generation, ManifestSalt}};
+    /// # fn reseal(writer: &WriterCredential, epoch: Epoch, dest: &DestinationId,
+    /// #     generation: Generation, salt: &ManifestSalt, length: StreamLength)
+    /// #     -> Result<(), backup::format1::Error> {
+    /// let (_, content) = writer.manifest_keys(epoch, dest, generation, salt)?;
+    /// let _ = content.seal(&b"content"[..], std::io::sink(), length);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     /// Returns an error if key derivation fails.
     pub fn manifest_keys(

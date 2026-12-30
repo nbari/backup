@@ -4,7 +4,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::{
     TestResult,
-    streams::{corrupt_every_bit, wrap_inner},
+    streams::{corrupt_every_bit, reference_frames, wrap_inner},
 };
 use crate::format1::{
     chunk::{ChunkSealer, Encoding, MAX_CHUNK_LEN, MAX_ENCODING_LEN, seal_payload},
@@ -44,6 +44,14 @@ fn chunk_borders_across_both_codecs() -> TestResult {
             assert_eq!(encoding.sequence, sequence);
             assert_eq!(encoding.codec, if size == 1 { Codec::Raw } else { codec });
             assert!(sealed.bytes.len() <= MAX_ENCODING_LEN);
+            if encoding.codec == Codec::Raw {
+                let seal_key = key.chunk_seal_key(sequence, &encoding.id, Codec::Raw)?;
+                let aad = [encoding.id.as_bytes().as_slice(), &[4, 0]].concat();
+                assert_eq!(
+                    sealed.bytes,
+                    reference_frames(&plain, seal_key.bytes(), &aad)?
+                );
+            }
             if codec == Codec::Raw && size == MAX_CHUNK_LEN {
                 assert_eq!(sealed.bytes.len(), MAX_ENCODING_LEN);
             }
@@ -244,6 +252,7 @@ fn both_zstd_readers_enforce_the_wire_rules_and_output_bounds() -> TestResult {
     let concatenated = [valid.as_slice(), &valid].concat();
     let skippable = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
 
+    let scratch = tempfile::tempdir()?;
     for coded in [
         valid.clone(),
         rle_frame(0x68, None),
@@ -251,7 +260,12 @@ fn both_zstd_readers_enforce_the_wire_rules_and_output_bounds() -> TestResult {
     ] {
         assert_eq!(read_zstd_chunk(&coded, &plain)??.as_slice(), plain);
         let inner = wrap_inner(&coded)?;
-        let out = InnerFrame::decode(inner.as_slice(), inner.len() as u64, plain.len() as u64)?;
+        let out = InnerFrame::decode(
+            inner.as_slice(),
+            inner.len() as u64,
+            plain.len() as u64,
+            scratch.path(),
+        )?;
         assert_eq!(super::streams::collect(out)?, plain);
     }
     for coded in [
@@ -271,7 +285,13 @@ fn both_zstd_readers_enforce_the_wire_rules_and_output_bounds() -> TestResult {
         assert!(read_zstd_chunk(&coded, &plain)?.is_err(), "{coded:02x?}");
         let inner = wrap_inner(&coded)?;
         assert!(
-            InnerFrame::decode(inner.as_slice(), inner.len() as u64, plain.len() as u64).is_err()
+            InnerFrame::decode(
+                inner.as_slice(),
+                inner.len() as u64,
+                plain.len() as u64,
+                scratch.path(),
+            )
+            .is_err()
         );
     }
 

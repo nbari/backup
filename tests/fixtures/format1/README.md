@@ -1,11 +1,14 @@
 # Format 1 vectors
 
 `vectors.json` selects cases from `backup-design/fresh/step1/vectors.json`.
-The 250 cases cover credentials and key derivation, text and signatures, sealed
+The 261 cases cover credentials and key derivation, text and signatures, sealed
 streams, Padmé lengths, chunk encodings, packs, and the inner framing of
 pieces, manifest parts and exports. The head entries supply signed messages
 and signatures. The byte fixtures keep their original names and values.
-Outer object admission and SQLite validation have their own format steps.
+`omissions.json` lists the omitted cases by reason. The ordinary tests
+check the combined set of bundled and omitted names against the SHA-256
+of the original sorted case names, with one LF per name. Outer object
+admission and SQLite validation have their own format steps.
 
 `published.json` is copied verbatim from `backup-design/fresh/step1`. Its
 source fields identify the English BIP-39 list and Trezor mnemonic vectors,
@@ -23,11 +26,11 @@ CARGO_INCREMENTAL=0 cargo test --locked -j 6 --lib format1::
 ```
 
 When the original vector file is available, compare every bundled case
-directly with it.
+directly with it and verify the list of omitted names.
 
 ```sh
 BACKUP_FORMAT1_ORIGINAL_VECTORS=/path/to/step1/vectors.json \
-  CARGO_INCREMENTAL=0 cargo test --locked -j 6 --lib fixtures_match_original_subset -- --ignored
+  CARGO_INCREMENTAL=0 cargo test --locked -j 6 --lib format1::tests::wire_vectors::fixtures_match_original_subset -- --ignored
 ```
 
 The key timing test measures each operation for ten seconds. The chunk timing

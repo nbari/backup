@@ -74,9 +74,6 @@ fn wrap_round_trips_and_wrong_bindings() -> TestResult {
     let wrap = ExportWrap::seal(&recipient, &export)?;
     let opened = wrap.open_with_seed(&seed, &binding.backup, id)?;
     assert!(opened.id() == id);
-    assert!(bool::from(
-        opened.expose_secret().ct_eq(export.expose_secret())
-    ));
     let other_export = new_export(binding.backup)?;
     assert_eq!(
         wrap.open_with_seed(&seed, &binding.backup, other_export.id())

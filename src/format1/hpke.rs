@@ -1,3 +1,8 @@
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+};
+
 use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use subtle::ConstantTimeEq;
@@ -6,6 +11,7 @@ use zeroize::Zeroizing;
 use super::chunk::ChunkSealer;
 use super::kem::{ENCAPSULATION_LEN, Encapsulation, RecipientKey, SharedSecret};
 use super::random;
+use super::sealed_stream::{self, StagedPlaintext, StreamContext, StreamLength};
 use super::sign::{BackupId, CertifiedTerm};
 use super::text::{BrowseCredential, WriterCredential};
 use super::tree::{
@@ -245,19 +251,12 @@ impl Session {
     }
 }
 
-/// An export identifier and the key it names.
+/// The export key recovered from an authenticated wrap.
 ///
-/// ```
-/// # use backup::format1::{Error, hpke::{Export, new_export}, sign::BackupId};
-/// # fn create(backup: BackupId) -> Result<Export, Error> {
-/// new_export(backup)
-/// # }
-/// ```
-///
-/// ```compile_fail,E0451
-/// # use backup::format1::hpke::Export;
-/// # fn mix(a: &Export, b: Export) -> Export {
-/// Export { id: *a.id(), ..b }
+/// ```compile_fail,E0599
+/// # use backup::format1::{hpke::Export, sealed_stream::StreamLength};
+/// # fn reseal(export: Export, length: StreamLength) {
+/// let _ = export.seal_stream(&b"body"[..], std::io::sink(), length);
 /// # }
 /// ```
 pub struct Export {
@@ -275,6 +274,78 @@ impl Export {
     #[must_use]
     pub fn expose_secret(&self) -> &[u8] {
         self.key.bytes()
+    }
+
+    /// Open the export body using the binding authenticated by the wrap.
+    ///
+    /// # Errors
+    /// Returns an error for a wrong length, I/O failure or invalid tag.
+    pub fn open_stream(
+        &self,
+        input: impl Read,
+        length: StreamLength,
+        scratch: &Path,
+    ) -> io::Result<StagedPlaintext> {
+        sealed_stream::open(
+            input,
+            length,
+            self.key.bytes(),
+            &StreamContext::Export(&self.backup, &self.id).associated_data(),
+            scratch,
+        )
+    }
+}
+
+/// Fresh material for one export body, created by [`new_export`].
+///
+/// ```compile_fail,E0599
+/// # use backup::format1::hpke::ExportSealer;
+/// # fn duplicate(export: ExportSealer) {
+/// let _ = export.clone();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0423
+/// # use backup::format1::hpke::{Export, ExportSealer};
+/// # fn recreate(opened: Export) {
+/// let _ = ExportSealer(opened);
+/// # }
+/// ```
+pub struct ExportSealer(Export);
+
+impl ExportSealer {
+    #[must_use]
+    pub fn id(&self) -> &ExportId {
+        self.0.id()
+    }
+
+    /// Seal the export body with freshly drawn material after wrapping its
+    /// key. This spends the export material even if sealing fails.
+    ///
+    /// ```compile_fail,E0382
+    /// # use backup::format1::{hpke::ExportSealer, sealed_stream::StreamLength};
+    /// # fn retry(export: ExportSealer, length: StreamLength) {
+    /// let _ = export.seal_stream(&b"a"[..], std::io::sink(), length);
+    /// let _ = export.seal_stream(&b"b"[..], std::io::sink(), length);
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns an error for a wrong length, I/O failure or encryption failure.
+    pub fn seal_stream(
+        self,
+        input: impl Read,
+        output: impl Write,
+        length: StreamLength,
+    ) -> io::Result<()> {
+        let Export { backup, id, key } = self.0;
+        sealed_stream::seal(
+            input,
+            output,
+            length,
+            key.bytes(),
+            &StreamContext::Export(&backup, &id).associated_data(),
+        )
     }
 }
 
@@ -294,14 +365,14 @@ pub(super) fn new_session(backup: BackupId, psk: WrapSecret) -> Result<Session> 
 
 /// # Errors
 /// Returns an error if system randomness or expansion fails.
-pub fn new_export(backup: BackupId) -> Result<Export> {
+pub fn new_export(backup: BackupId) -> Result<ExportSealer> {
     let material = random::export()?;
     let raw = material.bytes();
-    Ok(Export {
+    Ok(ExportSealer(Export {
         backup,
         id: ExportId::parse(field::<16>(raw, 0)?)?,
         key: ExportKey::from_bytes(field(raw, 16)?),
-    })
+    }))
 }
 
 fn session_info(backup: &BackupId, ident: &SessionIdent) -> Vec<u8> {
@@ -464,7 +535,8 @@ fn export_info(backup: &BackupId, id: &ExportId) -> Vec<u8> {
 impl ExportWrap {
     /// # Errors
     /// Returns an error if key validation, randomness, or sealing fails.
-    pub fn seal(recipient: &RecipientKey, export: &Export) -> Result<Self> {
+    pub fn seal(recipient: &RecipientKey, export: &ExportSealer) -> Result<Self> {
+        let export = &export.0;
         Ok(Self(seal(
             recipient.encapsulate()?,
             Mode::Base,
