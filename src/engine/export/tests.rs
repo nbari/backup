@@ -315,12 +315,7 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
         Ok(())
     };
     for (sql, required) in [
-        // The release a format needs is no secret, and can be the one that
-        // makes the export, which says so.
-        (
-            "SELECT value FROM Config WHERE name NOT GLOB 'minimum_release:*'",
-            true,
-        ),
+        ("SELECT value FROM Config", true),
         ("SELECT public_key FROM Recipients", true),
         ("SELECT wrapped FROM KeyWraps", true),
         ("SELECT ephemeral_public_key FROM KeyWraps", true),
@@ -394,7 +389,6 @@ async fn no_secret_and_no_pruned_path_is_exported() -> Result<()> {
     }
     assert!(!contains(&plain_bytes, b"DESTMARKER"));
     assert!(!contains(&plain_bytes, b"PRUNEDMARK"));
-    assert!(!contains(&plain_bytes, b"minimum_release"));
     assert!(contains(&plain_bytes, b"keep.txt"));
 
     let conn = export_db(&backup.at("plain.db"))?;
@@ -720,7 +714,7 @@ fn the_queries_of_the_page_run_on_an_export() -> Result<()> {
 }
 
 /// The output is made new and private, never over what exists; a failure
-/// after it was made leaves nothing; a migration holding the catalog is
+/// after it was made leaves nothing; an exclusive reader gate is
 /// busy (75), a run at work is not in the way.
 #[tokio::test]
 async fn the_output_is_new_private_and_gone_on_failure() -> Result<()> {
@@ -776,11 +770,11 @@ async fn the_output_is_new_private_and_gone_on_failure() -> Result<()> {
     );
 
     {
-        let _migration = reader_lock(&fs::canonicalize(backup.cfg.join("t.db"))?, true)?;
+        let _exclusive = reader_lock(&fs::canonicalize(backup.cfg.join("t.db"))?, true)?;
         let err = backup
             .export("busy.db", None, Sealing::Plain)
             .err()
-            .context("exported while a migration held the catalog")?;
+            .context("exported while the reader gate was held")?;
         assert_eq!(exit::status(&err), exit::BUSY);
         assert!(!backup.at("busy.db").exists());
     }

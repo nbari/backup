@@ -331,7 +331,7 @@ impl Drop for HeldLock {
     }
 }
 
-/// The independent lock held by readers, and exclusively by a migration.
+/// The independent lock held by readers, and exclusively during rollback.
 pub(crate) fn reader_lock(db: &Path, exclusive: bool) -> Result<HeldLock> {
     if exclusive {
         let parent = db
@@ -390,7 +390,7 @@ pub(crate) fn prepare_reader_lock(db: &Path, staged: &Path) -> Result<()> {
 }
 
 /// A reader opens the file to read, which is all `flock` asks for. A
-/// migration opens it to write as well where it may: a filesystem that keeps
+/// writer rolling back a journal opens it to write as well where it may: a filesystem that keeps
 /// `flock` as a byte-range lock (NFS) gives an exclusive one only to a
 /// descriptor that can write.
 fn open_reader_lock(db: &Path, path: &Path, exclusive: Option<&OwnedFd>) -> Result<File> {

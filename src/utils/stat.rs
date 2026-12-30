@@ -403,7 +403,7 @@ fn mounted_by(
 /// Give `file`, which this process has just made beside a catalog whose
 /// attributes are `catalog`, to the catalog's owner and group when the
 /// process runs as root: what root makes there (the reader lock, the copy a
-/// migration keeps, a skipped-files log) must not leave the catalog's owner
+/// rollback trial needs, a skipped-files log) must not leave the catalog's owner
 /// unable to run the backup. Anyone else makes it as their own.
 ///
 /// # Errors

@@ -58,7 +58,7 @@ pub struct Report {
 /// # Errors
 /// Returns an error if the backup does not exist or its catalog cannot be
 /// read: [`crate::engine::lock::CatalogBusy`] while another command holds it
-/// exclusively (a migration, or a writer that finished a rollback), the
+/// exclusively (a writer that finished a rollback), the
 /// readers' refusal when it is in an older one.
 pub fn status(
     config: &Path,

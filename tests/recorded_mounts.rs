@@ -25,6 +25,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod common;
+use common::without_disk_space_warning;
+
 const NAME: &str = "mounts";
 
 struct Backup {
@@ -711,7 +714,11 @@ async fn a_mount_once_recorded_at_the_path_of_a_configured_file_does_not_hold_it
     for (version, content) in [(2, b"read again"), (3, b"and later!")] {
         fs::write(&backup.extra, content)?;
         let output = backup.cli(&["run", NAME])?;
-        assert!(output.stderr.is_empty(), "{output:?}");
+        assert!(
+            without_disk_space_warning(&output.stderr, std::slice::from_ref(&backup.dest))?
+                .is_empty(),
+            "{output:?}"
+        );
         success(output)?;
         assert_eq!(backup.restored(version, &backup.extra).await?, content);
         // Recorded again, for the ordinary rule of the later run.

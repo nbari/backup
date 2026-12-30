@@ -1,10 +1,15 @@
 # Catalog Publication, Recovery, and Recipients
 
-Format-49 attribute sets are sealed inside the catalog image, not published
+Attribute sets are sealed inside the catalog image, not published
 separately. The shared catalog checker validates their encodings, platform
 and entry references, and Linux ACL structure and access mode before adoption.
 
 ## Catalog Framing
+
+A destination marker uses format 2. A marker of format 1 is identified
+only to refuse the 0.5.x namespace, before checking head slots or
+enrolling it. The head reader fetches only the lengths of the current
+format, from zero through fifteen recipient slots.
 
 `engine::catalog_pages` seals pieces and manifests with version-2 framing
 from `utils::sealing`: a zstd stream in authenticated 64 KiB frames under a
@@ -145,7 +150,7 @@ at most three advances. A staging guard removes the catalog when recovery is
 cancelled; ordinary failed attempts report removal errors.
 
 `view --from` and `restore --from` share publication selection, phrase and
-recipient validation, catalog assembly and migration, and the witness and
+recipient validation, catalog assembly, and the witness and
 binding checks around confirmation with `recover`. They adopt the image only
 inside scratch, then open it as an immutable private catalog. They never
 enter recovery's configuration locks, installation, or key-cache path. A

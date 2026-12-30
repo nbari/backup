@@ -134,7 +134,7 @@ without advancing ctime or mtime. These cases limit what timestamps can prove.
 
 ## Ignore Rules and Progress
 
-Format 49 records descriptor-only attribute looks and validated Linux ACLs;
+The catalog records descriptor-only attribute looks and validated Linux ACLs;
 a cached content hit survives a failed attribute look, and only a full match
 on a trusted volume can reuse `attrs_seen`. Sets are interned in private scan
 scratch before completed file rows enter the writer queue.

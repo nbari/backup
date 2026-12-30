@@ -45,7 +45,7 @@ const fn to(to: &'static str) -> Disposition {
     }
 }
 
-/// The tables of catalog format 49, each with every one of its columns.
+/// The tables of the working catalog, each with every one of its columns.
 pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     // Marker identities and head digests of removed destinations.
     (

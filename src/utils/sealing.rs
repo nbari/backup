@@ -1168,51 +1168,6 @@ mod tests {
         Ok(())
     }
 
-    /// A blob of version 1, sealed in one piece for `TEST_ID`.
-    fn whole(codec: u8, payload: &[u8], key: [u8; 32]) -> Result<Vec<u8>> {
-        let nonce = [7_u8; 12];
-        let sealed = cipher_for(&key)?
-            .encrypt(
-                &nonce_from(&nonce)?,
-                Payload {
-                    msg: payload,
-                    aad: &content_aad(TEST_ID, 1, codec),
-                },
-            )
-            .map_err(|_| anyhow!("cannot seal"))?;
-        Ok([&[1, codec][..], &nonce, &sealed].concat())
-    }
-
-    /// A blob of version 1 is refused at its header: it could only be opened
-    /// whole in memory. That holds for one that an earlier release made (the
-    /// key and content `ID`), and for any other.
-    #[test]
-    fn a_blob_in_one_piece_is_not_read() -> Result<()> {
-        const ID: &str = "abcd1234deadbeefabcd1234deadbeefabcd1234deadbeefabcd1234deadbeef";
-        const BLOB: &str =
-            "0100e1e6f47e01d4897da7d115adc134810390448fff821179bfd8c3bbcca4b70975f5042a";
-        const KEY: &str = "633814cbccc9c3fef6c9de5f117c9f4d437e18abe2b7e0f9ab4894c19f6f5b0a";
-        let key: [u8; 32] = hex::decode(KEY)?
-            .try_into()
-            .map_err(|_| anyhow!("bad key length"))?;
-        let compressed = zstd::encode_all(b"payload".as_slice(), ZSTD_LEVEL)?;
-        for (blob, key, id) in [
-            (hex::decode(BLOB)?, key, ID),
-            (whole(CODEC_RAW, b"payload", [37; 32])?, [37; 32], TEST_ID),
-            (whole(CODEC_ZSTD, &compressed, [37; 32])?, [37; 32], TEST_ID),
-        ] {
-            let (header, _) = blob.split_at(HEADER_LEN);
-            let mut opener = Opener::new(Vec::new(), id, &key);
-            let refused = opener.write_all(header).err();
-            assert!(
-                refused.is_some_and(|err| err.to_string().contains("unsupported blob version")),
-                "{blob:x?}"
-            );
-        }
-
-        Ok(())
-    }
-
     /// A header that names another version or codec is refused.
     #[test]
     fn what_the_header_does_not_name_is_refused() -> Result<()> {

@@ -17,6 +17,9 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+mod common;
+use common::without_disk_space_warning;
+
 const FILE: &[u8] = b"one file in the backup";
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const CACHE_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
@@ -1115,7 +1118,8 @@ fn assert_known_skip_is_quiet(fx: &Backup, log: &Path) -> Result<()> {
     let skipped = fx.run(&["-q", "run", "t"])?;
     status(&skipped, 0)?;
     assert!(
-        skipped.stdout.is_empty() && skipped.stderr.is_empty(),
+        skipped.stdout.is_empty()
+            && without_disk_space_warning(&skipped.stderr, &fx.disks)?.is_empty(),
         "{skipped:?}"
     );
     assert!(log.is_file());
@@ -1137,7 +1141,7 @@ fn assert_unreadable_report(
         paths.push(json!({"path": escaped_path(mount)}));
     }
     for output in [quiet, json_run] {
-        let warning = std::str::from_utf8(&output.stderr)?;
+        let warning = without_disk_space_warning(&output.stderr, &fx.disks)?;
         assert_eq!(warning.matches("Warning:").count(), 1, "{warning}");
         assert!(
             warning.contains(&format!("Could not read {}", paths.len())),
@@ -1883,7 +1887,7 @@ fn unwritable_text_output_fails_after_the_command_finishes() -> Result<()> {
     let catalog = || SqliteCatalog::open_to_read(&fx.config.join("t.db"));
     let failed_report = |output: Output| -> Result<String> {
         status(&output, 1)?;
-        let stderr = String::from_utf8(output.stderr)?;
+        let stderr = without_disk_space_warning(&output.stderr, &fx.disks)?;
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
         assert!(
             stderr.contains("The output could not be written"),

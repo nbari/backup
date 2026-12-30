@@ -163,7 +163,7 @@ a new SQLite file with a schema and a format number of its own (`build`),
 made from one snapshot of the catalog. It opens the catalog with
 `open_to_read` (the shared reader lock, no writer lock: an ordinary run goes
 on; 1 with rollback advice when its first read still finds a hot journal,
-75 when it reaches the reader lock while a migrating or recovering writer
+75 when it reaches the reader lock while a writer that recovered a journal
 holds it exclusively; neither creates the export) and builds the export in a
 private scratch directory through `open_work`, in one transaction, reading
 the entries through `idx_entries_path_history` a row at a time with no

@@ -49,7 +49,7 @@ Exit statuses: 0 success, 1 failure, 2 command line not understood, 3 a `run --s
 - [Where a backup stands](https://raw.githubusercontent.com/nbari/backup/main/docs/monitoring.md): status, its JSON and monitoring
 - [Schedules](https://raw.githubusercontent.com/nbari/backup/main/docs/schedules.md): systemd, launchd and FreeBSD examples
 - [Exporting the history](https://raw.githubusercontent.com/nbari/backup/main/docs/exporting.md): the list of files as SQLite, and queries for it
-- [Catalog format and upgrades](https://raw.githubusercontent.com/nbari/backup/main/docs/upgrading.md): what a newer release does to a backup
+- [Catalog format and upgrades](https://raw.githubusercontent.com/nbari/backup/main/docs/upgrading.md): start a fresh backup after 0.5.x and handle interrupted catalog writes
 - [Security model](https://raw.githubusercontent.com/nbari/backup/main/docs/security.md): what each key can open
 
 ## Optional

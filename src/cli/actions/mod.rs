@@ -59,6 +59,9 @@ pub(crate) async fn lock_backup(
     name: &str,
     wait: bool,
 ) -> Result<CatalogLock> {
+    crate::db::sqlite::admission::refuse_release05_if_known(
+        &globals.home.join(format!("{name}.db")),
+    )?;
     CatalogLock::acquire(&globals.home, name, wait, |busy| {
         if !globals.quiet {
             let holder = busy
@@ -74,20 +77,20 @@ pub(crate) async fn lock_backup(
     .await
 }
 
-pub(crate) async fn migrate_backup(
+pub(crate) async fn admit_backup_writer(
     globals: &GlobalArgs,
     name: &str,
     wait: bool,
     lock: &CatalogLock,
 ) -> Result<()> {
     use crate::{
-        db::sqlite::migrate,
+        db::sqlite::admission,
         engine::lock::{CatalogBusy, WAIT_INTERVAL},
     };
     let path = globals.home.join(format!("{name}.db"));
     let mut told = false;
     loop {
-        match migrate::bring_forward(&path, lock) {
+        match admission::admit_writer(&path, lock) {
             Err(err) if wait && err.is::<CatalogBusy>() => {
                 if !told && !globals.quiet {
                     let _ = writeln!(

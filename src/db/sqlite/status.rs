@@ -493,11 +493,7 @@ fn s3_bytes(
         [dest_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let head_min = crate::engine::catalog_pages::head::HEAD_LENGTHS
-        .iter()
-        .copied()
-        .min()
-        .unwrap_or(0);
+    let head_min = crate::engine::catalog_pages::head::head_len(0) as u64;
     Ok(packs
         .bytes
         .saturating_add(retiring.bytes)

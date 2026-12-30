@@ -1,0 +1,121 @@
+# Migration schema, copies and fixtures
+src/db/sqlite/migrate/fixture.rs::migration_fixture_listing_leaves_out_only_the_tables_named	Checked the formatter for the removed compatibility bundle.
+src/db/sqlite/migrate/fixture.rs::migration_fixture_listing_sees_every_row	Checked the formatter for the removed compatibility bundle.
+src/db/sqlite/migrate/fixture.rs::migration_fixture_only_the_ceiling_can_move_with_a_step	Enforced the permanent format-48 floor and the removed chain.
+src/db/sqlite/migrate/fixture.rs::migration_fixture_opens_and_matches_its_expected_history	Compared the old fixture across synthetic catalog formats.
+src/db/sqlite/migrate/fixture.rs::migration_fixture_rebuilds_real_entries_and_link_groups_without_reusing_ids	Exercised removed schema rebuilding helpers. Normal allocation and retention tests still check entry and link IDs.
+src/db/sqlite/migrate/fixture/writer.rs::migration_fixture_maintenance_only_adds_a_new_number	Guarded the removed numbered catalog fixture writer.
+src/db/sqlite/migrate/restart/full.rs::migration_copy_out_of_space_publishes_nothing_and_retries	Only exercised failure while making the removed pre-conversion copy. Ordinary writes still exercise full-disk rollback.
+src/db/sqlite/migrate/restart/reuse.rs::migration_copy_cannot_be_the_live_catalog	Tested reuse, protection or sync of the removed pre-conversion copy.
+src/db/sqlite/migrate/restart/reuse.rs::migration_keeps_incompatible_copies_but_does_not_use_them	Tested reuse, protection or sync of the removed pre-conversion copy.
+src/db/sqlite/migrate/restart/reuse.rs::migration_syncs_the_copy_directory_again_before_entering_step_one	Tested reuse, protection or sync of the removed pre-conversion copy.
+src/db/sqlite/migrate/restart/stops.rs::migration_reuses_a_copy_but_never_migrates_from_it	Tested reuse, protection or sync of the removed pre-conversion copy.
+src/db/sqlite/migrate/schema.rs::migration_schema_compares_identifiers_and_keeps_literals	Only tested the removed schema comparator.
+src/db/sqlite/migrate/schema.rs::migration_schema_keeps_every_real_difference	Only tested the removed schema comparator.
+src/db/sqlite/migrate/schema.rs::migration_schema_queries_use_no_temporary_btrees	Only tested the removed schema comparator.
+src/db/sqlite/migrate/tests.rs::migration_checks_roll_back_body_foreign_key_schema_and_sequence_failures	Checked step-runner validators on synthetic schemas. Catalog and rollback checks still run in their normal paths.
+src/db/sqlite/migrate/tests.rs::migration_copy_belongs_to_the_catalog_owner	Checked ownership of the removed pre-conversion copy.
+src/db/sqlite/migrate/tests.rs::migration_copy_failure_leaves_catalog_byte_for_byte	Only exercised an obstructed pre-conversion copy path.
+src/db/sqlite/migrate/tests.rs::migration_fresh_schema_matches_format	-> src/db/sqlite/admission/tests.rs::fresh_catalog_matches_the_frozen_format_60_schema
+src/db/sqlite/migrate/tests.rs::migration_queries_do_not_use_temporary_btrees	Checked query plans for schema conversion and its saved copy.
+src/db/sqlite/migrate/tests.rs::migration_resumes_from_last_committed_format	Checked dispatch through synthetic intermediate formats. Both journal modes still exercise restarting after the first of two ordinary commits.
+src/db/sqlite/migrate/tests.rs::migration_step_commits_once_with_its_format	Counted synthetic step commits. The writer restart cases check ordinary commit boundaries.
+src/db/sqlite/migrate/tests.rs::migration_steps_are_ordered_and_copy_is_single_file	Checked step ordering and the removed pre-conversion copy.
+src/db/sqlite/migrate/tests.rs::migration_write_schema_fixture	Wrote schema snapshots for the removed chain.
+src/engine/prune/packs/tests/live_faults/migration_fixture.rs::migration_write_catalog_fixture	Captured the removed catalog conversion fixtures.
+
+# 0.5.1 bundle and replay
+src/db/sqlite/migrate/fixture/upgrade.rs::release_051_migrates_a_private_copy_of_a_read_only_catalog	Exercised conversion of a read-only 0.5.1 catalog via a private copy.
+src/db/sqlite/migrate/fixture/upgrade.rs::release_051_migrates_intact_and_restores_from_either_site	-> src/engine/recover.rs::a_backup_is_recovered_from_one_destination_alone
+src/db/sqlite/migrate/fixture/upgrade/recovery.rs::release_051_recovers_in_staging_with_either_phrase	Checked conversion during recovery. Current recipient recovery with both phrases is covered in rotation and published-reader tests.
+src/db/sqlite/migrate/fixture/upgrade/recovery.rs::release_051_recovery_checks_live_wraps_before_installing	-> src/engine/recover.rs::recovery_checks_live_wraps_before_installing
+src/db/sqlite/migrate/fixture/upgrade/recovery.rs::release_051_restores_from_either_published_destination_without_installing	-> tests/restore_from.rs::restores_and_views_every_kept_version_from_disk_and_s3_as_either_recipient
+src/db/sqlite/migrate/fixture/upgrade/recovery.rs::release_051_verify_accepts_only_the_recovered_image_sibling	-> src/engine/recover/tests/paged.rs::paged_publication_admits_a_late_recovered_sibling_by_image_commitment
+src/db/sqlite/migrate/fixture/upgrade/restored.rs::release_051_reports_only_the_unrepresentable_name	-> src/engine/recover.rs::a_recovered_restore_reports_only_the_unrepresentable_name
+src/db/sqlite/migrate/fixture/upgrade/working/lifecycle.rs::release_051_keeps_working_after_upgrade	Ran the full workflow specifically on converted on-disk history. Current run, verify, prune, restore and restart tests remain.
+src/db/sqlite/migrate/fixture/upgrade/working/readers.rs::release_051_admits_tips_and_prunes_only_the_older_candidate	Replayed a captured old publication. Current head admission, retention barriers and older sibling cleanup are covered by current-format tests.
+src/db/sqlite/migrate/fixture/upgrade/working/readers.rs::release_051_locked_head_pins_its_sealed_manifest_until_unlock	-> src/engine/prune/preflight/tests/r2/sweep.rs::locked_heads_keep_only_their_closures_until_unlock
+tests/compat.rs::release_051_bundle_is_intact_and_has_interrupted_prune	Verified the retired bundle itself. Current prune interruption and settlement tests remain.
+
+# Restart, reader locks and rollback trial
+src/db/sqlite/migrate/restart.rs::migration_reap_timeout_collects_a_live_child	-> src/db/sqlite/admission/restart.rs::restart_reap_timeout_collects_a_live_child
+src/db/sqlite/migrate/restart.rs::migration_writer_process	-> src/db/sqlite/admission/restart.rs::catalog_writer_process
+src/db/sqlite/migrate/restart/admission.rs::hot_writer_admission	-> src/db/sqlite/admission/restart/admission.rs::hot_writer_admission
+src/db/sqlite/migrate/restart/boundary.rs::live_boundary_process	-> src/db/sqlite/admission/restart/boundary.rs::live_boundary_process
+src/db/sqlite/migrate/restart/boundary.rs::live_rollback_boundary	-> src/db/sqlite/admission/restart/boundary.rs::live_rollback_boundary
+src/db/sqlite/migrate/restart/full.rs::migration_step_out_of_pages_rolls_back_and_retries	-> src/db/sqlite/admission/restart/full.rs::catalog_write_out_of_pages_rolls_back_and_retries
+src/db/sqlite/migrate/restart/hot.rs::busy_and_unsupported_are_not_rollback_refusals	-> src/db/sqlite/admission/restart/hot.rs::busy_and_unsupported_are_not_rollback_refusals
+src/db/sqlite/migrate/restart/hot.rs::hot_journal_discovery_only_suggests_runnable_names	-> src/db/sqlite/admission/restart/hot.rs::hot_journal_discovery_only_suggests_runnable_names
+src/db/sqlite/migrate/restart/hot.rs::hot_journal_stops_readers_and_writers_without_changing_either_file	-> src/db/sqlite/admission/restart/hot.rs::hot_journal_stops_readers_and_writers_without_changing_either_file
+src/db/sqlite/migrate/restart/stops.rs::migration_restarts_after_delete_stops_between_two_steps	-> src/db/sqlite/admission/restart/stops.rs::writer_restarts_after_delete_stops_between_two_writes
+src/db/sqlite/migrate/restart/stops.rs::migration_restarts_after_every_delete_stop_of_one_step	-> src/db/sqlite/admission/restart/stops.rs::writer_restarts_after_every_delete_stop_of_one_write
+src/db/sqlite/migrate/restart/stops.rs::migration_restarts_after_every_wal_stop_of_one_step	-> src/db/sqlite/admission/restart/stops.rs::writer_restarts_after_every_wal_stop_of_one_write
+src/db/sqlite/migrate/restart/stops.rs::migration_restarts_after_wal_stops_between_two_steps	-> src/db/sqlite/admission/restart/stops.rs::writer_restarts_after_wal_stops_between_two_writes
+src/db/sqlite/migrate/restart/stops.rs::stopped_writer_process	-> src/db/sqlite/admission/restart.rs::catalog_writer_process
+src/db/sqlite/migrate/restart/trial.rs::hot_pair_trial_outcomes	-> src/db/sqlite/admission/restart/trial.rs::hot_pair_trial_outcomes
+src/db/sqlite/migrate/restart/trial.rs::hot_trial_writer	-> src/db/sqlite/admission/restart/trial.rs::hot_trial_writer
+src/db/sqlite/migrate/restart/trial.rs::interrupted_trial_is_reported_and_not_reused	-> src/db/sqlite/admission/restart/trial.rs::interrupted_trial_is_reported_and_not_reused
+src/db/sqlite/migrate/restart/trial.rs::named_trial_through_linked_and_canonical_ancestors	-> src/db/sqlite/admission/restart/trial.rs::named_trial_through_linked_and_canonical_ancestors
+src/db/sqlite/migrate/rollback/tests.rs::both_inputs_nofollow_nonblocking_regular_and_owned	-> src/db/sqlite/admission/rollback/tests.rs::both_inputs_nofollow_nonblocking_regular_and_owned
+src/db/sqlite/migrate/rollback/tests.rs::exclude_both_sidecars_and_lookup_errors	-> src/db/sqlite/admission/rollback/tests.rs::exclude_both_sidecars_and_lookup_errors
+src/db/sqlite/migrate/rollback/tests.rs::first_batch_count_original_size_and_pending_tail	-> src/db/sqlite/admission/rollback/tests.rs::first_batch_count_original_size_and_pending_tail
+src/db/sqlite/migrate/rollback/tests.rs::header_geometry_and_initial_sector	-> src/db/sqlite/admission/rollback/tests.rs::header_geometry_and_initial_sector
+src/db/sqlite/migrate/rollback/tests.rs::journal_magic_and_super_journal_suffix	-> src/db/sqlite/admission/rollback/tests.rs::journal_magic_and_super_journal_suffix
+src/db/sqlite/migrate/rollback/tests.rs::main_size_links_and_distinct_files	-> src/db/sqlite/admission/rollback/tests.rs::main_size_links_and_distinct_files
+src/db/sqlite/migrate/rollback/tests.rs::pinned_directory_must_still_be_named	-> src/db/sqlite/admission/rollback/tests.rs::pinned_directory_must_still_be_named
+src/db/sqlite/migrate/rollback/tests.rs::recheck_each_name_and_held_descriptor	-> src/db/sqlite/admission/rollback/tests.rs::recheck_each_name_and_held_descriptor
+src/db/sqlite/migrate/rollback/tests/copying.rs::clean_marked_private_database_is_not_authority	-> src/db/sqlite/admission/rollback/tests/copying.rs::clean_marked_private_database_is_not_authority
+src/db/sqlite/migrate/rollback/tests/copying.rs::closes_after_a_successful_private_fetch	-> src/db/sqlite/admission/rollback/tests/copying.rs::closes_after_a_successful_private_fetch
+src/db/sqlite/migrate/rollback/tests/copying.rs::copy_faults_refuse_cleanly_before_playback	-> src/db/sqlite/admission/rollback/tests/copying.rs::copy_faults_refuse_cleanly_before_playback
+src/db/sqlite/migrate/rollback/tests/copying.rs::private_copy_is_independent_exact_and_beside_live_pair	-> src/db/sqlite/admission/rollback/tests/copying.rs::private_copy_is_independent_exact_and_beside_live_pair
+src/db/sqlite/migrate/rollback/tests/copying.rs::private_pager_checks_fetch_and_close_errors	-> src/db/sqlite/admission/rollback/tests/copying.rs::private_pager_checks_fetch_and_close_errors
+src/db/sqlite/migrate/rollback/tests/copying.rs::unexpected_entry_is_reported_not_removed	-> src/db/sqlite/admission/rollback/tests/copying.rs::unexpected_entry_is_reported_not_removed
+src/db/sqlite/migrate/tests.rs::migration_copy_carries_committed_wal_and_can_be_restored_after_kill	-> src/db/sqlite/admission/restart/stops.rs::a_killed_writer_leaves_its_committed_wal_for_the_next_writer
+src/db/sqlite/migrate/tests.rs::migration_wait_retries_the_reader_lock	-> src/db/sqlite/admission/restart/hot.rs::waiting_writer_retries_the_reader_gate_and_completes_rollback
+src/db/sqlite/migrate/tests.rs::migration_wal_process	-> src/db/sqlite/admission/restart.rs::catalog_writer_process
+
+# Release stamps
+src/db/sqlite/migrate/restart/full.rs::migration_synthetic_steps_stamp_their_release_above_the_floor	Tested the removed per-format release hint or the transaction that wrote it.
+src/db/sqlite/migrate/tests/release.rs::invalid_release_is_never_quoted	Tested the removed per-format release hint or the transaction that wrote it.
+src/db/sqlite/migrate/tests/release.rs::only_marked_newer_catalogs_try_config_and_denial_is_silent	Tested the removed per-format release hint or the transaction that wrote it.
+src/db/sqlite/migrate/tests/release.rs::only_the_exact_key_in_the_frozen_main_table_counts	Tested the removed per-format release hint or the transaction that wrote it.
+src/db/sqlite/migrate/tests/release.rs::release_comes_from_the_classification_snapshot	Tested the removed per-format release hint or the transaction that wrote it.
+src/db/sqlite/migrate/tests/release.rs::wrong_storage_class_under_the_frozen_schema_is_ignored	Tested the removed per-format release hint or the transaction that wrote it.
+src/db/sqlite/migrate/tests/release/stamp.rs::creation_stamps_only_above_48_and_48_tolerates_a_hint	Tested the removed per-format release hint or the transaction that wrote it.
+src/db/sqlite/migrate/tests/release/stamp.rs::step_stamp_and_effect_commit_together_or_not_at_all	Tested the removed per-format release hint or the transaction that wrote it.
+
+# Catalog admission and identity
+src/db/sqlite/migrate/tests.rs::migration_copy_and_read_lock_are_reserved_in_a_run	-> src/db/sqlite/admission/tests.rs::old_catalog_copies_and_reader_locks_are_reserved_in_a_run
+src/db/sqlite/migrate/tests.rs::migration_every_writing_command_brings_the_catalog_forward	-> src/db/sqlite/admission/restart/hot.rs::hot_journal_stops_readers_and_writers_without_changing_either_file
+src/db/sqlite/migrate/tests.rs::migration_fails_closed_when_the_lock_file_cannot_be_opened	-> src/db/sqlite/admission/restart/hot.rs::hot_writer_fails_closed_when_the_reader_lock_cannot_be_opened
+src/db/sqlite/migrate/tests.rs::migration_lock_inherits_catalog_permissions_and_owner	-> src/db/sqlite/admission/tests.rs::reader_lock_inherits_catalog_permissions_and_owner
+src/db/sqlite/migrate/tests.rs::migration_lock_owner_process	-> src/db/sqlite/admission/tests.rs::reader_lock_owner_process
+src/db/sqlite/migrate/tests.rs::migration_needs_the_lock_of_its_own_backup	-> src/db/sqlite/admission/tests.rs::writer_admission_needs_the_lock_of_its_own_backup
+src/db/sqlite/migrate/tests.rs::migration_private_image_uses_no_copy_or_reader_lock	-> src/db/sqlite/admission/tests.rs::private_catalog_reader_leaves_only_the_image
+src/db/sqlite/migrate/tests.rs::migration_reader_lock_lives_with_borrowed_pool_and_attached_connection	-> src/db/sqlite/admission/tests.rs::reader_lock_lives_with_borrowed_pool_and_attached_connection
+src/db/sqlite/migrate/tests.rs::migration_reader_that_starts_during_step_is_refused	-> src/db/sqlite/admission/restart/trial.rs::hot_pair_trial_outcomes
+src/db/sqlite/migrate/tests.rs::migration_readers_and_writers_refuse_an_older_supported_format	-> tests/release_05.rs::the_binary_refuses_release_05_catalogs_and_publications
+src/db/sqlite/migrate/tests.rs::migration_recovery_key_keeps_the_frozen_config_contract	-> src/db/sqlite/admission/tests.rs::recovery_key_keeps_the_frozen_config_contract
+src/db/sqlite/migrate/tests.rs::migration_refuses_wrong_formats_and_bad_source_without_a_copy	-> src/db/sqlite/admission/restart/admission.rs::hot_writer_admission
+src/db/sqlite/migrate/tests.rs::migration_shared_reader_does_not_switch_to_immutable_to_bypass_a_lock	-> src/db/sqlite/admission/tests.rs::shared_reader_does_not_switch_to_immutable_to_bypass_a_lock
+src/db/sqlite/migrate/tests.rs::migration_show_and_dry_run_and_read_only_edit	-> tests/release_05.rs::the_binary_refuses_release_05_catalogs_and_publications
+src/db/sqlite/migrate/tests.rs::migration_show_lists_a_catalog_that_is_being_brought_forward	-> src/db/sqlite/admission/tests.rs::show_lists_a_catalog_behind_the_exclusive_reader_gate
+src/db/sqlite/migrate/tests.rs::migration_status_refuses_an_older_catalog_and_is_busy_during_a_migration	-> src/db/sqlite/admission/tests.rs::status_refuses_an_older_catalog_and_reports_a_busy_gate
+src/db/sqlite/migrate/tests/release.rs::newer_catalog_names_its_release_without_changing_either_image	-> src/db/sqlite.rs::database_that_is_not_a_current_catalog_is_refused_and_left_alone
+
+src/db/sqlite.rs::a_catalog_of_format_45_is_refused_and_has_to_be_made_again	-> src/db/sqlite.rs::catalogs_of_release_05_are_refused_without_changes
+
+# Published readers and attribute scans
+src/engine/catalog_pages/tests.rs::objects_of_earlier_formats_are_refused_by_their_format	-> src/engine/catalog_pages/tests.rs::an_earlier_envelope_is_refused_by_its_format
+src/engine/published.rs::the_frozen_catalog_envelope_keeps_opening	Opened the retired whole-file catalog envelope. Framed streams and current envelopes retain their frozen vectors.
+src/engine/recover.rs::migration_in_recovery_preserves_the_fetched_image_and_reads_an_older_peer	-> src/engine/recover.rs::recovery_preserves_the_fetched_image_beside_an_older_peer
+src/engine/recover.rs::migration_restore_replan_leaves_a_different_format_unused	-> src/engine/recover.rs::restore_replan_leaves_a_different_format_unused
+src/engine/recover/tests/paged.rs::recovery_refuses_a_head_of_format_2_without_installing	-> src/engine/recover/tests/paged.rs::recovery_refuses_an_invalid_head_length_without_installing
+src/engine/recover/tests/paged.rs::recovery_refuses_a_whole_catalog_head_without_installing	-> src/engine/recover/tests/paged.rs::recovery_refuses_an_invalid_head_length_without_installing
+src/engine/restore/plan.rs::migration_restore_refresh_keeps_its_starting_format	-> src/engine/restore/plan.rs::restore_refresh_keeps_its_starting_format
+src/engine/run/tests/attributes_tests.rs::migration_looks_at_cached_attributes_without_reading_content	-> src/engine/run/tests/attributes_tests.rs::missing_attribute_observations_are_refreshed_without_reading_content
+src/utils/sealing.rs::a_blob_in_one_piece_is_not_read	-> src/utils/sealing.rs::what_the_header_does_not_name_is_refused
+
+
+# Attribute restores
+src/engine/restore/tests/extended.rs::a_format_48_file_with_local_attributes_and_acl_is_in_place	-> src/engine/restore/tests/extended.rs::a_file_with_unrecorded_attributes_keeps_its_local_attributes_and_acl

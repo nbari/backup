@@ -10,7 +10,7 @@ keywords = ["backup", "cli", "restore"]
 categories = ["command-line-interface", "command-line-utilities"]
 license = "BSD-3-Clause"
 edition = "2024"
-exclude = ["/fuzz/", "/tests/fixtures/compat/0.5.1/"]
+exclude = ["/fuzz/", "/scripts/test-inventory.py", "/scripts/test-inventory-changes.txt"]
 
 [lints.rust]
 warnings = "deny"
@@ -99,8 +99,6 @@ zstd = "0.14.6"
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "unstable"] }
 chacha20 = "0.10.2"
 tokio = { version = "1", features = ["process"] }
-# The commit hook counts the commits of a migration step.
-rusqlite = { version = "0.43", features = ["hooks"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

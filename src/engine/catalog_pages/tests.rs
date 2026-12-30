@@ -543,97 +543,6 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
     Ok(())
 }
 
-/// A piece, a manifest and a head that an earlier release (0.5.0) published
-/// together: the piece and the manifest are envelopes of format 1, sealed to
-/// the recipient 7…7, and the head is of format 2 under the catalog key 11…11.
-const EARLIER_PIECE_BYTES: &str = concat!(
-    "6261636b75705000010d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d197fc2c567dc03ee2aadf0ed86681dac24daa76e83ca55",
-    "5875dd3be7376e530602050505050505050505050505341e501685d793ce2ee8e7d3633f959d539b84de2b8399ed7ffc",
-    "e410f8bd597a966c8c9f4c3860089d95d3319704248802016f353e810fc7e0aad5447810e6700d367b706cf169609840",
-    "868e21726ed9cfc0479bd1",
-);
-const EARLIER_PIECE_DIGEST: &str =
-    "d06c98bfac76239125caacaa27d1ac778eea6c97e2452b55111e4240e0b740f8";
-const EARLIER_PIECE_LENGTH: u64 = 155;
-
-const EARLIER_MANIFEST_BYTES: &str = concat!(
-    "6261636b75704d0001111111111111111111111111111111110000000000000007197fc2c567dc03ee2aadf0ed86681d",
-    "ac24daa76e83ca555875dd3be7376e5306020606060606060606060606066e423623edbc7a13abf2c2c1744c0621a66c",
-    "36a0ec16e910b4eb8b490d39422e8e9559793c93ac52aadff030860928c102018ad0e119f83d00a6eb47cbc7451869a2",
-    "7f4f766b6dca4487c8b9e8f775abd0e5d3ea521a5cd1ccbfe0539ef52cc500fac47f057115442e82cf90b5ed89bb0994",
-    "2bfb75d694d9fc77c79d87df371d24ba589a0814c5ee21958d97bcb86b0ccf5c8968e8422e2fafaa0dc698fd57d93917",
-    "2aea2b8c9b5a343eae1d01",
-);
-const EARLIER_MANIFEST_DIGEST: &str =
-    "e81f5f91307a16bd59d4355bacb5b43db0814b38410b35fa9a8d055966fef2ef";
-const EARLIER_MANIFEST_LENGTH: u64 = 251;
-
-const EARLIER_HEAD_BYTES: &str = concat!(
-    "6261636b7570680002000000000000000700000000000000031111111111111111111111111111111100000000000000",
-    "fbe81f5f91307a16bd59d4355bacb5b43db0814b38410b35fa9a8d055966fef2ef26b62e81f72997eeaf77692f1375aa",
-    "7056d96e7a9e646e0b5baf7a9180d676360638de4b5b57c0be8e078b22092cd2bdcb0633a8d2b4700b27d6ada563150c",
-    "b8",
-);
-const EARLIER_HEAD_DIGEST: &str =
-    "c7129c23e39de6001ad2362b36fbb737516a6e1457ced7c151f1b9b983792b73";
-const EARLIER_HEAD_LENGTH: u64 = 145;
-
-fn known_digest(hash: &str, len: u64) -> Result<BlobDigest> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(hash, &mut bytes)?;
-    Ok(BlobDigest { hash: bytes, len })
-}
-
-/// What an earlier release published is refused by its format, which the
-/// error names: the head of format 2 and the manifest and the piece of
-/// format 1, each read with the digest that names it and the key that
-/// opened it then.
-#[test]
-fn objects_of_earlier_formats_are_refused_by_their_format() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let scratch = Scratch::new(dir.path());
-    let recipient = StaticSecret::from([7; 32]);
-    let namespace = Namespace::of(&PublicKey::from(&recipient));
-    let at = location(&namespace)?;
-    let key = CatalogKey::from(Zeroizing::new([11; 32]));
-    let head_bytes = hex::decode(EARLIER_HEAD_BYTES)?;
-    assert_eq!(
-        BlobDigest::of(&head_bytes),
-        known_digest(EARLIER_HEAD_DIGEST, EARLIER_HEAD_LENGTH)?
-    );
-    let err = error(Head::decode(
-        &key,
-        &head_bytes,
-        at.generation,
-        at.destination,
-    ))?;
-    assert!(
-        err.contains("paged head of format 2 is not supported"),
-        "{err}"
-    );
-
-    let manifest = known_digest(EARLIER_MANIFEST_DIGEST, EARLIER_MANIFEST_LENGTH)?;
-    let sealed = Spooled::of(hex::decode(EARLIER_MANIFEST_BYTES)?);
-    let err = error(Manifest::open(&sealed, manifest, &recipient, at, &scratch))?;
-    assert!(
-        err.contains("catalog object of format 1 is not supported"),
-        "{err}"
-    );
-    assert!(err.contains("backup new"), "{err}");
-
-    let piece = Piece {
-        sealed: known_digest(EARLIER_PIECE_DIGEST, EARLIER_PIECE_LENGTH)?,
-        pages: 1,
-    };
-    let sealed = Spooled::of(hex::decode(EARLIER_PIECE_BYTES)?);
-    let err = error(open_piece(&sealed, piece, &recipient, &namespace, &scratch))?;
-    assert!(
-        err.contains("catalog object of format 1 is not supported"),
-        "{err}"
-    );
-    Ok(())
-}
-
 #[test]
 fn a_newer_envelope_needs_a_newer_release_not_a_new_backup() -> Result<()> {
     for magic in [PIECE_MAGIC, MANIFEST_MAGIC] {
@@ -642,6 +551,21 @@ fn a_newer_envelope_needs_a_newer_release_not_a_new_backup() -> Result<()> {
         let err = error(read_format(&mut header.as_slice(), magic))?;
         assert!(err.contains("newer release"), "{err}");
         assert!(!err.contains("backup new"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_earlier_envelope_is_refused_by_its_format() -> Result<()> {
+    for magic in [PIECE_MAGIC, MANIFEST_MAGIC] {
+        let mut header = magic.to_vec();
+        let format = FORMAT - 1;
+        header.push(format);
+        let err = error(read_format(&mut header.as_slice(), magic))?;
+        assert!(
+            err.contains(&format!("format {format} is not supported")),
+            "{err}"
+        );
     }
     Ok(())
 }

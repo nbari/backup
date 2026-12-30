@@ -30,14 +30,11 @@ const TAG_LEN: usize = 32;
 pub(crate) const MAX_SLOTS: usize = 15;
 /// The longest head.
 pub(crate) const HEAD_MAX: usize = head_len(MAX_SLOTS);
-/// Every length a head can have, shortest first.
-pub(crate) const HEAD_LENGTHS: [u64; MAX_SLOTS + 1] = [
-    146, 332, 518, 704, 890, 1076, 1262, 1448, 1634, 1820, 2006, 2192, 2378, 2564, 2750, 2936,
-];
-/// The length of a head of format 2, which an earlier release wrote. It is
-/// read by recovery only to be refused by its format, so that the refusal
-/// names it rather than a length.
-pub(crate) const EARLIER_FORMAT_LEN: u64 = 145;
+/// The lengths of the current head, one per permitted slot count.
+pub(crate) fn head_lengths() -> [u64; MAX_SLOTS + 1] {
+    std::array::from_fn(|slots| head_len(slots) as u64)
+}
+
 const HEAD_DOMAIN: &[u8] = b"backup paged head with recipients v1";
 const IMAGE_DOMAIN: &[u8] = b"backup catalog image v1";
 
@@ -48,7 +45,7 @@ pub(crate) const fn head_len(slots: usize) -> usize {
 
 /// Whether a head can be `len` bytes long.
 pub(crate) fn is_head_len(len: u64) -> bool {
-    HEAD_LENGTHS.contains(&len)
+    head_lengths().contains(&len)
 }
 
 /// The length of the object at a head's name as the store tells it, when it
@@ -319,8 +316,8 @@ mod tests {
         let lengths: Vec<u64> = (0..=MAX_SLOTS)
             .map(|slots| head_len(slots) as u64)
             .collect();
-        assert_eq!(HEAD_LENGTHS.as_slice(), lengths.as_slice());
-        assert!(!is_head_len(EARLIER_FORMAT_LEN));
+        assert_eq!(head_lengths().as_slice(), lengths.as_slice());
+        assert!(!is_head_len(head_len(0) as u64 - 1));
         assert_eq!(HEAD_MAX, 2936);
     }
 
@@ -347,28 +344,11 @@ mod tests {
         Ok(())
     }
 
-    /// A head of format 2 (145 bytes, tagged under its own domain, as an
-    /// earlier release wrote it) and one of any other format are refused by
-    /// their format, which the error names; so is a head of format 3 cut to
-    /// a length no head has.
+    /// The head's format and length are checked even if its tag is valid.
     #[test]
     fn a_head_of_another_format_is_refused_by_its_format() -> Result<()> {
         let head = head()?;
         let decode = |bytes: &[u8]| Head::decode(&key(), bytes, head.generation, head.destination);
-        let mut earlier = head.encode(&key(), &[])?;
-        earlier.truncate(BODY_LEN);
-        *earlier.get_mut(8).context("short head")? = 2;
-        earlier.extend_from_slice(&[0; TAG_LEN]);
-        retag(&mut earlier, b"backup paged head v1");
-        assert_eq!(earlier.len() as u64, EARLIER_FORMAT_LEN);
-        let err = decode(&earlier).err().context("accepted format 2")?;
-        assert!(
-            err.to_string()
-                .contains("paged head of format 2 is not supported"),
-            "{err:#}"
-        );
-        assert!(err.to_string().contains("backup new"), "{err:#}");
-
         let mut later = head.encode(&key(), &[])?;
         *later.get_mut(8).context("short head")? = 4;
         retag(&mut later, HEAD_DOMAIN);

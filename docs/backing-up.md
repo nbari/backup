@@ -447,9 +447,9 @@ never leaves a backup locked and there is nothing to clean up: leave the
 read-only commands such as `show`, `status`, `view`, `restore`, `verify`
 without `--repair`, `prune --dry-run` and `edit` without changes share a separate
 `.read` lock. They can run while another command backs up or checks the same
-catalog. A [catalog migration](upgrading.md) needs exclusive use of the
-reader lock, as does a writer finishing a rollback. After rollback the writer
-keeps that lock until its command ends. Readers blocked by the lock must wait
+catalog. A writer needs exclusive use of the reader lock to
+[roll back a catalog journal](upgrading.md#interrupted-catalog-writes).
+After rollback the writer keeps that lock until its command ends. Readers blocked by the lock must wait
 or try again (exit 75); `show` instead lists that catalog as busy. A reader
 whose first probe still finds a hot journal exits 1 with rollback advice.
 If a reader holds the lock, the writer needing exclusive use exits

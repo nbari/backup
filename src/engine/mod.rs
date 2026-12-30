@@ -63,7 +63,8 @@ fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
         .skip(1)
         .any(|part| part == b".db.format-")
     {
-        Some("Catalog migration copy left out")
+        // An old copy still holds private paths if the configuration is scanned.
+        Some("Old catalog copy left out")
     } else {
         None
     }

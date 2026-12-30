@@ -1899,8 +1899,6 @@ async fn prune_head_report_keeps_the_blocked_reason_if_retained_evidence_fails()
 
 mod orphans;
 
-mod migration_fixture;
-
 #[tokio::test]
 async fn live_prune_rechecks_all_kept_content_before_resuming_pack_deletes() -> Result<()> {
     let backup = Backup::new(&[false])?;

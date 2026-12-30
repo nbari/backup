@@ -1,7 +1,7 @@
 use super::output::Output;
 use crate::{
     cli::{
-        actions::{Action, lock_backup, migrate_backup, progress::Display, run::resolve_keys},
+        actions::{Action, admit_backup_writer, lock_backup, progress::Display, run::resolve_keys},
         globals::GlobalArgs,
     },
     engine::verify::{
@@ -49,7 +49,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             let lock = lock_backup(globals, &name, wait)
                 .await
                 .map_err(configuration)?;
-            migrate_backup(globals, &name, wait, &lock)
+            admit_backup_writer(globals, &name, wait, &lock)
                 .await
                 .map_err(configuration)?;
             Some(lock)

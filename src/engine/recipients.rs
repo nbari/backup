@@ -19,7 +19,7 @@
 //! catalog key.
 
 use crate::{
-    db::sqlite::{Recipient, RecipientState, SqliteCatalog, migrate},
+    db::sqlite::{Recipient, RecipientState, SqliteCatalog, admission},
     engine::{catalog_pages::slot::Slot, lock::CatalogLock, wkey},
     storage::Namespace,
     utils::{
@@ -194,13 +194,14 @@ pub struct Added {
     pub catalog_len: u64,
 }
 
-/// Lock backup `name` in `config_dir` for a change of its recipients, bring
-/// its catalog forward, and open it.
+/// Lock backup `name` in `config_dir` for a change of its recipients and
+/// admit its catalog before opening it.
 fn locked(config_dir: &Path, name: &str) -> Result<(CatalogLock, SqliteCatalog, PathBuf)> {
     let config_dir = std::path::absolute(config_dir)?;
-    let lock = CatalogLock::try_acquire_existing(&config_dir, name)?;
     let db_path = config_dir.join(format!("{name}.db"));
-    migrate::bring_forward(&db_path, &lock)?;
+    admission::refuse_release05_if_known(&db_path)?;
+    let lock = CatalogLock::try_acquire_existing(&config_dir, name)?;
+    admission::admit_writer(&db_path, &lock)?;
     let catalog = SqliteCatalog::open(&db_path)?;
     Ok((lock, catalog, config_dir))
 }

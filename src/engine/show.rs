@@ -1,5 +1,5 @@
 use crate::{
-    db::sqlite::{NeedsMigration, SqliteCatalog, UnsupportedFormat},
+    db::sqlite::{SqliteCatalog, UnsupportedFormat},
     engine::{lock::CatalogBusy, prune::open_catalog, walk::volume_gone},
     utils::format::escaped_path,
 };
@@ -82,7 +82,7 @@ pub struct BackupDefinition {
     pub name: String,
     /// Why nothing else of the backup is listed: its catalog is of a format
     /// this release does not open, or another command holds it exclusively
-    /// (a migration, or a writer that finished a rollback).
+    /// (a writer that finished a rollback).
     pub note: Option<String>,
     pub directories: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
@@ -110,11 +110,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
         ));
         let catalog = match SqliteCatalog::open_to_read(&db_file) {
             Ok(catalog) => catalog,
-            Err(err)
-                if err.is::<NeedsMigration>()
-                    || err.is::<CatalogBusy>()
-                    || err.is::<UnsupportedFormat>() =>
-            {
+            Err(err) if err.is::<CatalogBusy>() || err.is::<UnsupportedFormat>() => {
                 let note = if err.is::<CatalogBusy>() {
                     "Another command is using this catalog. Try again when it has finished."
                         .to_owned()

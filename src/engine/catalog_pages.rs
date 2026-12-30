@@ -274,16 +274,13 @@ fn read_format(reader: &mut impl Read, magic: [u8; 8]) -> Result<()> {
 }
 
 fn require_format(kind: &str, format: u8, current: u8) -> Result<()> {
-    if format != current {
-        let advice = if format > current {
-            "Use a newer release."
-        } else {
-            "Use the earlier release to read its history. To start a new history, make it again with `backup new`."
-        };
-        anyhow::bail!(
-            "a {kind} of format {format} is not supported by this release of backup. {advice}"
-        );
+    if format > current {
+        anyhow::bail!("a {kind} of format {format} needs a newer release");
     }
+    ensure!(
+        format == current,
+        "a {kind} of format {format} is not supported by this release of backup"
+    );
     Ok(())
 }
 

@@ -15,6 +15,9 @@ links to explain how things work and why.
 | Let someone else recover | [`recipient`](#backup-recipient) |
 | Share the file listing only | [`export`](#backup-export), [`unseal`](#backup-unseal) |
 
+A 0.5.x catalog or destination namespace needs that release. Keep it until
+a restore from a fresh backup has worked. See [Catalog format and upgrades](upgrading.md).
+
 ## Options of every command
 
 | Option | Default | What it does |

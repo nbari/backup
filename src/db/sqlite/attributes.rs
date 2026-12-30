@@ -168,13 +168,6 @@ pub(super) fn intern(conn: &Connection, data: &[u8]) -> Result<i64> {
 }
 
 pub(super) fn check(conn: &Connection) -> Result<()> {
-    if super::format_number(conn)? < 49 {
-        return Ok(());
-    }
-    #[cfg(test)]
-    if super::migrate::uses_test_formats() && !super::has_table(conn, "AttributeSets")? {
-        return Ok(());
-    }
     let mut sets = conn.prepare(
         "SELECT set_id, CASE WHEN length(hash) = 32 THEN hash END,
                 CASE WHEN length(data) <= ?1 THEN data END

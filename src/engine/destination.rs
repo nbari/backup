@@ -24,7 +24,7 @@ use crate::{
     db::sqlite::{Destination, GENERATION_MAX, Idents, SqliteCatalog},
     engine::{
         catalog_pages::head::{HEAD_MAX, Head, stored_len},
-        published::{MARKER_LEN, marker, read_marker},
+        published::{MARKER_LEN, check_marker_format, marker, read_marker},
     },
     storage::{
         BlobStore, CatalogObjects, Generation, ObjectKey, OtherLength, Store,
@@ -381,6 +381,7 @@ async fn existing_marker(store: &Store, key: &CatalogKey) -> Result<Option<([u8;
         return Ok(None);
     }
     let bytes = read_marker_bytes(store).await?;
+    check_marker_format(&bytes)?;
     let ident = read_marker(key, &bytes)
         .map_err(|err| anyhow!("{err:#}: it holds the marker of another backup"))?;
     Ok(Some((ident, bytes)))

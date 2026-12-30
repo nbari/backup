@@ -2,7 +2,7 @@ use super::output::Output;
 use crate::{
     cli::{
         actions::{
-            Action, lock_backup, migrate_backup,
+            Action, admit_backup_writer, lock_backup,
             terminal::{PromptInterrupt, require_foreground},
         },
         globals::GlobalArgs,
@@ -69,7 +69,7 @@ async fn live_with_warnings(
         let mut interrupt = PromptInterrupt::default();
         let result = async {
             let lock = lock_backup(globals, &name, wait).await?;
-            migrate_backup(globals, &name, wait, &lock).await?;
+            admit_backup_writer(globals, &name, wait, &lock).await?;
             let request = Request {
                 config: &globals.home,
                 name: &name,

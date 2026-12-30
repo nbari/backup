@@ -703,7 +703,7 @@ fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
     Ok(())
 }
 
-/// A recipient row of format 46 for the tests: `key` stands for its public
+/// A recipient row for the tests: `key` stands for its public
 /// key, `state` is its state, and its slot is 186 zero bytes.
 fn add_recipient(catalog: &SqliteCatalog, key: u8, state: &str) -> Result<i64> {
     Ok(catalog.pool.get()?.query_row(

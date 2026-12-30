@@ -770,8 +770,21 @@ pub fn create(request: CreateBackupRequest) -> Result<Created> {
 }
 
 pub(crate) fn create_with_probes(
+    request: CreateBackupRequest,
+    probes: impl FnOnce(&[String]),
+) -> Result<Created> {
+    create_with_mnemonic(request, probes, || {
+        Ok(Mnemonic::generate_in(
+            Language::English,
+            bip39::WordCount::Words12,
+        )?)
+    })
+}
+
+fn create_with_mnemonic(
     mut request: CreateBackupRequest,
     probes: impl FnOnce(&[String]),
+    mnemonic: impl FnOnce() -> Result<Mnemonic>,
 ) -> Result<Created> {
     check_name(&request.name).map_err(|err| anyhow!("{err}"))?;
     ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
@@ -791,13 +804,14 @@ pub(crate) fn create_with_probes(
     // Resolved once: the lock, the catalog and the key cache are in one directory,
     // wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
+    let db_path = request.config_dir.join(format!("{}.db", request.name));
+    crate::db::sqlite::admission::refuse_release05_if_known(&db_path)?;
 
     // Held from before the name is looked up until the definition is complete, so
     // a `run` cannot find a catalog that has no sources or destinations yet, and
     // two `new` of the same name cannot both go ahead.
     let lock = CatalogLock::try_acquire(&request.config_dir, &request.name)?;
 
-    let db_path = request.config_dir.join(format!("{}.db", request.name));
     let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
 
     // What a `new` of this name that stopped left is in staging directories
@@ -812,7 +826,7 @@ pub(crate) fn create_with_probes(
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
     let staging = Staging::make(&request.config_dir, &request.name)?;
-    match initialize(&staging, request, db_path, probes) {
+    match mnemonic().and_then(|phrase| initialize(&staging, request, db_path, probes, &phrase)) {
         Ok((result, keys, written)) => Ok(Created {
             result,
             staging,
@@ -835,13 +849,13 @@ fn initialize(
     mut request: CreateBackupRequest,
     final_path: PathBuf,
     probes: impl FnOnce(&[String]),
+    mnemonic: &Mnemonic,
 ) -> Result<(
     CreateBackupResult,
     crate::utils::crypto::BackupKeys,
     destination::Written,
 )> {
-    let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
-    let keys = backup_keys(&mnemonic)?;
+    let keys = backup_keys(mnemonic)?;
 
     debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
 
@@ -1235,6 +1249,136 @@ fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    const OLD_PHRASE: &str =
+        "lock near valid lab address twice struggle exile shell foam fiber jelly";
+    const OLD_MARKER: &[u8] = include_bytes!("../../tests/fixtures/release-0.5.6/marker.bin");
+    const OLD_HEAD: &[u8] = include_bytes!("../../tests/fixtures/release-0.5.6/head.bin");
+
+    fn old_mnemonic() -> Result<Mnemonic> {
+        Ok(Mnemonic::parse_in_normalized(
+            Language::English,
+            OLD_PHRASE,
+        )?)
+    }
+
+    fn at_old_namespace(config: &Path, destinations: Vec<String>) -> CreateBackupRequest {
+        CreateBackupRequest {
+            name: "t".to_owned(),
+            config_dir: config.to_path_buf(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            destinations,
+            retention: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn new_and_edit_refuse_a_release_05_destination() -> Result<()> {
+        use super::super::edit::{EditBackupRequest, edit};
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        make_config_dir(&cfg)?;
+        let disk = tmp.path().join("disk");
+        let public_key = backup_keys(&old_mnemonic()?)?.public_key;
+        let namespace = disk.join(Namespace::of(&public_key).as_str());
+        fs::create_dir_all(namespace.join("heads"))?;
+        fs::write(namespace.join("destination"), OLD_MARKER)?;
+        fs::write(namespace.join("heads/1"), OLD_HEAD)?;
+        let before = super::super::testing::tree(&disk)?;
+        let target = disk.to_str().context("Test path")?.to_owned();
+        let new = create_with_mnemonic(
+            at_old_namespace(&cfg, vec![target.clone()]),
+            |_| {},
+            old_mnemonic,
+        );
+        let err = new.err().context("new enrolled a 0.5.x destination")?;
+        assert!(
+            format!("{err:#}").contains(crate::engine::published::RELEASE_05_DESTINATION),
+            "{err:#}"
+        );
+        assert!(!cfg.join("t.db").exists());
+        assert_eq!(super::super::testing::tree(&disk)?, before);
+
+        create_with_mnemonic(at_old_namespace(&cfg, Vec::new()), |_| {}, old_mnemonic)?.finish()?;
+        let edit = edit(EditBackupRequest {
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            add_directories: Vec::new(),
+            add_files: Vec::new(),
+            add_destinations: vec![target],
+            remove_directories: Vec::new(),
+            remove_files: Vec::new(),
+            remove_destinations: Vec::new(),
+            remove_destination_ids: Vec::new(),
+            retention: Vec::new(),
+            ask_phrase: None,
+        });
+        let err = edit.err().context("edit enrolled a 0.5.x destination")?;
+        assert!(
+            format!("{err:#}").contains(crate::engine::published::RELEASE_05_DESTINATION),
+            "{err:#}"
+        );
+        assert_eq!(
+            SqliteCatalog::open_to_read(&cfg.join("t.db"))?.destinations()?,
+            []
+        );
+        assert_eq!(super::super::testing::tree(&disk)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn new_enrolls_another_namespace_in_a_bucket_with_a_release_05_backup() -> Result<()> {
+        use crate::storage::{Generation, ObjectKey, s3::mock};
+
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        make_config_dir(tmp.path())?;
+        let remote = format!("s3://mock/bucket/refusal-{:016x}", rand::random::<u64>());
+        let public_key = backup_keys(&old_mnemonic()?)?.public_key;
+        let namespace = Namespace::of(&public_key);
+        let stores = open_s3_destinations(std::slice::from_ref(&remote), &[], &namespace)?;
+        let (_, store) = stores.first().context("Expected one bucket")?;
+        let before = [
+            (store.object_name(&ObjectKey::Marker), OLD_MARKER.to_vec()),
+            (
+                store.object_name(&ObjectKey::Head(Generation::new(1)?)),
+                OLD_HEAD.to_vec(),
+            ),
+        ];
+        let mock = &mock::shared().0;
+        for (name, bytes) in &before {
+            mock.state().objects.insert(name.clone(), bytes.clone());
+        }
+        let err = create_with_mnemonic(
+            at_old_namespace(tmp.path(), vec![remote.clone()]),
+            |_| {},
+            old_mnemonic,
+        )
+        .err()
+        .context("new enrolled the existing namespace")?;
+        assert!(
+            format!("{err:#}").contains(crate::engine::published::RELEASE_05_DESTINATION),
+            "{err:#}"
+        );
+
+        create(at_old_namespace(tmp.path(), vec![remote.clone()]))?.finish()?;
+        let fresh_key = SqliteCatalog::open_to_read(&tmp.path().join("t.db"))?.public_key()?;
+        let fresh = Namespace::of(&fresh_key);
+        assert_ne!(fresh.as_str(), namespace.as_str());
+        let stores = open_s3_destinations(&[remote], &[], &fresh)?;
+        let (_, fresh_store) = stores.first().context("Expected fresh store")?;
+        let state = mock.state();
+        for (key, bytes) in &before {
+            assert_eq!(state.objects.get(key), Some(bytes), "{key}");
+        }
+        assert!(
+            state
+                .objects
+                .contains_key(&fresh_store.object_name(&ObjectKey::Marker))
+        );
+        Ok(())
+    }
 
     fn refuses_leftover(file: &str) -> Result<()> {
         let tmp = crate::engine::testing::TempRoot::new()?;

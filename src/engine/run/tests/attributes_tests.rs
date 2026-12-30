@@ -1,10 +1,6 @@
 use super::{FileBackup, fs, run};
 use crate::engine::run::packs::testing::{HOOKS, Hooks};
-use crate::{
-    db::sqlite::migrate::bring_forward,
-    engine::lock::CatalogLock,
-    utils::{attributes::encoding, stat::RACY_MARGIN},
-};
+use crate::utils::{attributes::encoding, stat::RACY_MARGIN};
 use anyhow::Result;
 use rusqlite::Connection;
 use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
@@ -28,7 +24,7 @@ fn private_backup() -> Result<FileBackup> {
 }
 
 #[tokio::test]
-async fn migration_looks_at_cached_attributes_without_reading_content() -> Result<()> {
+async fn missing_attribute_observations_are_refreshed_without_reading_content() -> Result<()> {
     let backup = private_backup()?;
     let path = backup.src.join("a.txt");
     let name = b"user.nonutf8-\xff";
@@ -44,11 +40,12 @@ async fn migration_looks_at_cached_attributes_without_reading_content() -> Resul
     let initial = backup.run().await?;
     let db_path = backup.cfg.join("t.db");
     let db = Connection::open(&db_path)?;
-    forget_format_49(&db)?;
-    {
-        let lock = CatalogLock::try_acquire(&backup.cfg, "t")?;
-        bring_forward(&db_path, &lock)?;
-    }
+    db.execute_batch(
+        "UPDATE Entries SET attrs_id = NULL, attrs_state = 0, attrs_system = NULL,
+            access_acl = 0, default_acl = 0, attrs_missing = 0;
+         UPDATE StatCache SET attrs_seen = 0;
+         DELETE FROM AttributeSets;",
+    )?;
     let opens = Arc::new(AtomicUsize::new(0));
     let hooks = Hooks {
         attribute_open: Some(Arc::new({
@@ -60,9 +57,9 @@ async fn migration_looks_at_cached_attributes_without_reading_content() -> Resul
         })),
         ..Hooks::default()
     };
-    let migrated = HOOKS.scope(hooks.clone(), backup.run()).await?;
+    let refreshed = HOOKS.scope(hooks.clone(), backup.run()).await?;
     assert_eq!(opens.load(Ordering::Relaxed), 2);
-    assert_eq!((migrated.read_files, migrated.stored_packs), (0, 0));
+    assert_eq!((refreshed.read_files, refreshed.stored_packs), (0, 0));
     let rows = db
         .prepare(
             "SELECT kind, attrs_state, first_version, attrs_seen
@@ -81,8 +78,8 @@ async fn migration_looks_at_cached_attributes_without_reading_content() -> Resul
     assert_eq!(
         rows,
         [
-            ("dir".to_owned(), 1, migrated.version, None),
-            ("file".to_owned(), 1, migrated.version, Some(true)),
+            ("dir".to_owned(), 1, refreshed.version, None),
+            ("file".to_owned(), 1, refreshed.version, Some(true)),
             ("file".to_owned(), 0, initial.version, Some(true)),
         ]
     );
@@ -111,7 +108,7 @@ async fn migration_looks_at_cached_attributes_without_reading_content() -> Resul
     assert_eq!(
         (first.0, first.1, second.0, second.1),
         (
-            migrated.version,
+            refreshed.version,
             Some(changed.version - 1),
             changed.version,
             None
@@ -120,25 +117,6 @@ async fn migration_looks_at_cached_attributes_without_reading_content() -> Resul
     assert!(first.2.ends_with(b"first") && second.2.ends_with(b"second"));
     assert_eq!(encoding::check(&second.2)?, (1, None, false));
     backup.catalog()?.check()?;
-    Ok(())
-}
-
-fn forget_format_49(db: &Connection) -> Result<()> {
-    // Discard only metadata that format 48 did not have, keeping the cache.
-    db.execute_batch(
-        "DROP INDEX idx_entries_attrs_missing;
-         DROP INDEX idx_entries_attrs;
-         ALTER TABLE Entries DROP COLUMN attrs_id;
-         ALTER TABLE Entries DROP COLUMN attrs_state;
-         ALTER TABLE Entries DROP COLUMN access_acl;
-         ALTER TABLE Entries DROP COLUMN default_acl;
-         ALTER TABLE Entries DROP COLUMN attrs_missing;
-         ALTER TABLE Entries DROP COLUMN attrs_system;
-         ALTER TABLE StatCache DROP COLUMN attrs_seen;
-         DROP TABLE AttributeSets;
-         DELETE FROM Config WHERE name = 'minimum_release:49';
-         PRAGMA user_version = 48;",
-    )?;
     Ok(())
 }
 

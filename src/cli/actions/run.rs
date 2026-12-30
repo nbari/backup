@@ -1,7 +1,7 @@
 use super::output::{self, Output};
 use crate::{
     cli::{
-        actions::{Action, lock_backup, migrate_backup, progress::Display},
+        actions::{Action, admit_backup_writer, lock_backup, progress::Display},
         globals::GlobalArgs,
     },
     db::sqlite::LatestVersion,
@@ -276,7 +276,7 @@ async fn prepare_run(
     }
     let lock = lock_backup(globals, name, wait).await?;
     if !dry_run {
-        migrate_backup(globals, name, wait, &lock).await?;
+        admit_backup_writer(globals, name, wait, &lock).await?;
     }
     if !dry_run || metadata_only {
         check_destination_mode(&lock.read_catalog()?, name, dry_run, metadata_only)?;

@@ -2349,6 +2349,58 @@ fn check_bucket_against_record(
     Ok(())
 }
 
+#[tokio::test]
+async fn s3_marker_errors_respect_a_supplied_reference() -> Result<()> {
+    use crate::{
+        engine::{catalog_pages::testing, recover::Recovery},
+        utils::{crypto::backup_keys, recipient::Reference},
+    };
+    use zeroize::Zeroizing;
+
+    let home = crate::engine::testing::temp_config()?;
+    let keys = backup_keys(&bip39::Mnemonic::parse_in_normalized(
+        bip39::Language::English,
+        testing::FOUNDING_PHRASE,
+    )?)?;
+    let reference = Reference::of(&keys).to_string();
+    let missing = format!("s3://mock/bucket/{}", prefix());
+    let blocked = prefix();
+    let unreadable = format!("s3://mock/bucket/{blocked}");
+    let object_prefix = format!("{blocked}/");
+    mock::shared().0.add_hook(move |request, _| {
+        (request.key.starts_with(&object_prefix) && request.key.ends_with("/destination"))
+            .then(|| mock::Reply::error(403, "AccessDenied").into())
+    });
+
+    for (target, message) in [
+        (
+            &missing,
+            format!("No backup of this reference is at {missing}"),
+        ),
+        (
+            &unreadable,
+            format!("{unreadable}: the marker of the destination"),
+        ),
+    ] {
+        let result = Recovery::begin(home.path(), "t")?
+            .recover_recipient(
+                target,
+                &reference,
+                None,
+                || Ok(Zeroizing::new(testing::OTHER_PHRASE.to_owned())),
+                crate::engine::recover::CONFIRMED,
+            )
+            .await;
+        let err = result.err().ok_or_else(|| anyhow!("unexpected recovery"))?;
+        let told = format!("{err:#}");
+        assert!(told.starts_with(&message), "{told}");
+        assert!(!told.contains("this recovery phrase"), "{told}");
+        assert!(!told.contains("--reference"), "{told}");
+        assert!(!home.path().join("t.db").exists());
+    }
+    Ok(())
+}
+
 /// A recipient added to a backup kept at an S3 destination recovers it from
 /// the bucket alone, with their own phrase and the reference, and restores
 /// its file.

@@ -445,7 +445,7 @@ const MISSING_AT: &str = "it is on the volume mounted at ";
 const NOT_MOUNTED_NOW: &str = ", which is not mounted now;";
 
 /// The mount-related reasons stored in `UnreadRoots`, including those
-/// written by 0.5.1. The root's path need not be the mount point.
+/// on disk. The root can live below the mount point.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MissingMount {
     Here,

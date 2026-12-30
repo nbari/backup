@@ -33,7 +33,7 @@ fn restore_scope_seeks_both_indexes_without_scans_or_sorts() -> Result<()> {
         for rows in [
             Rows::Any,
             Rows::NonDirectory,
-            Rows::Files(true),
+            Rows::Files,
             Rows::Others,
             Rows::Directories,
             Rows::Specials,

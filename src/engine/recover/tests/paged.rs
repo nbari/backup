@@ -209,37 +209,19 @@ async fn check_history(fx: &Fixture, namespace: &Path) -> Result<()> {
 }
 
 #[tokio::test]
-async fn recovery_refuses_a_whole_catalog_head_without_installing() -> Result<()> {
+async fn recovery_refuses_an_invalid_head_length_without_installing() -> Result<()> {
     let fx = fixture().await?;
     let from = fx.dest(0)?;
-    let cfg = fx.other_host("old-format")?;
-    let mut whole_head = b"backuph\0\x01".to_vec();
-    whole_head.resize(113, 0);
-    overwrite(&namespace_dir(from)?.join("heads/1"), &whole_head)?;
-    refused(&fx, &cfg, &fx.phrase, "recovery needs a paged publication").await
-}
-
-/// A destination whose head is of format 2, as an earlier release published
-/// it (145 bytes, the format byte 2), is refused by that format, named in
-/// the error, and nothing is installed.
-#[tokio::test]
-async fn recovery_refuses_a_head_of_format_2_without_installing() -> Result<()> {
-    let fx = fixture().await?;
-    let from = fx.dest(0)?;
-    let cfg = fx.other_host("earlier-format")?;
+    let cfg = fx.other_host("invalid-head")?;
     let path = namespace_dir(from)?.join("heads/1");
-    let mut earlier = fs::read(&path)?;
-    earlier.truncate(113);
-    *earlier.get_mut(8).context("short head")? = 2;
-    earlier.resize(145, 0);
-    overwrite(&path, &earlier)?;
-    refused(
-        &fx,
-        &cfg,
-        &fx.phrase,
-        "paged head of format 2 is not supported",
-    )
-    .await
+    let head = fs::read(&path)?;
+    for length in [head.len() - 1, head.len() + 1] {
+        let mut invalid = head.clone();
+        invalid.resize(length, 0);
+        overwrite(&path, &invalid)?;
+        refused(&fx, &cfg, &fx.phrase, "invalid length of head").await?;
+    }
+    Ok(())
 }
 
 pub(super) fn object_path(namespace: &Path, kind: &str, digest: BlobDigest) -> Result<PathBuf> {
@@ -428,7 +410,10 @@ async fn a_changed_or_compacted_page_that_moves_after_hashing_gets_no_head_or_cr
 
 #[tokio::test]
 async fn paged_publication_admits_a_late_recovered_sibling_by_image_commitment() -> Result<()> {
-    use crate::engine::destination;
+    use crate::engine::{
+        destination,
+        verify::{HeadState, verify},
+    };
     use crate::storage::Store;
 
     let fx = fixture().await?;
@@ -484,9 +469,30 @@ async fn paged_publication_admits_a_late_recovered_sibling_by_image_commitment()
             .await
             .is_err()
     );
+    let sibling_report = || async {
+        verify(&cfg, "t", None, None)
+            .await?
+            .heads
+            .into_iter()
+            .find(|head| Path::new(&head.name) == b)
+            .map(|head| head.state)
+            .context("missing sibling head report")
+    };
+    assert!(matches!(
+        sibling_report().await?,
+        HeadState::Refused { summary, .. } if summary.starts_with("NEWER: generation 3,")
+    ));
     assert_eq!(catalog.credited_publications()?, []);
 
     fs::write(&tip, &genuine)?;
+    assert_eq!(
+        sibling_report().await?,
+        HeadState::Current {
+            generation: 3,
+            version: Some(3),
+            ahead: true
+        }
+    );
     let store =
         Store::open(sibling.kind, &sibling.target, &namespace)?.context("sibling store missing")?;
     let admitted = destination::admit(&catalog, sibling, &store, &keys.catalog_key).await?;

@@ -100,113 +100,24 @@ A content id is a `utils::hash::ContentId` (32 bytes) end to end, and the
 catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 `src/db/sqlite.rs`. Use lowercase hex (`to_hex`) for textual output.
 
-## Format Compatibility and Changes
+## Catalog and Published Formats
 
-The name rule of an encoding never changes.
+Only catalog format 60 opens. Refuse marked formats 45 through 59 before
+changing the catalog or its sidecars. Tell the user to keep 0.5.x and the
+directory until a restore from a new backup works. A newer format needs
+a newer release. Keep the catalog mark, `Config(name, value)` and the
+base64 encoding of its 32-byte `public_key` fixed. Recovery reads that
+identity from marked catalogs of format 45 or later to detect another
+catalog of the same backup.
+Until 0.6.0 is released, a step that changes the schema renews
+`tests/fixtures/catalog/schema-60.sql` in the same commit. After release,
+a schema change needs a new catalog format number.
 
-From 0.5.1 on, carry catalog format 48 and every later format forward by
-migration. Keep heads of format 3, catalog manifests and pieces of framing 2
-and the destination marker of 0.5.1 readable. Formats before 0.5.1 keep
-their refusals: read that history with the earlier release and start a new
-backup with `backup new`. A newer format needs a newer release, never a
-new backup.
-
-An unsupported envelope is refused by its format byte. A head is refused
-by its length first:
-admission, verify and prune read only the lengths of a head of format 3
-(`HEAD_LENGTHS`) and refuse any other as a head they cannot read, without
-naming a format. The authenticated recovery reader also reads the 145
-bytes of a head of format 2 (`EARLIER_FORMAT_LEN`, 0.5.0) to refuse it by
-that format, and refuses a 113-byte whole-file head as "recovery needs
-a paged publication". Recovery with an added recipient's phrase reads
-slots first and accepts only `HEAD_LENGTHS` in that read, so it refuses
-both older heads by length. A head of a length of format 3 with another
-format byte is refused by that byte. Keep the catalog mark, `Config(name, value)`
-and the base64 encoding of its 32-byte `public_key` fixed so recovery can
-identify other backups across releases: `recovery_public_key` reads them
-from every marked catalog of format `IDENTITY_FORMAT` (45, the first with
-them) or later, a format this release does not open included, so an
-unrelated catalog of an earlier release does not stop a recovery and one
-of the same backup does.
-
-Starting with the first release that reads `minimum_release:N`, a marked
-catalog newer than the reader can name the release it needs in the refusal.
-0.5.1 itself gives only the generic advice to use a newer release. Read only
-the key for that exact format from the frozen `main.Config`, in the same
-transaction as the mark and format. Accept only TEXT of at most 32 bytes,
-three canonical unsigned decimal `u64` components separated by dots. A
-missing, invalid or unreadable hint leaves the refusal unchanged. Never use
-it for admission or export it.
-
-The [0.5.1 bundle](tests/fixtures/compat/0.5.1/README.md) is a second
-format-48 fixture, captured once at the tag by the test driver in the
-recipe. Never regenerate it in ordinary tests. `migrate::fixture::upgrade`
-checks the saved copy and the full listing through synthetic formats 49
-and 50 before relocating only the targets on another copy. Set the private
-catalog copy to 0600 even for a read-only checkout. It restores
-each retained version from each destination alone with both phrases.
-Compare recorded owners even when a non-root restore keeps its own UID
-and can give only a group it belongs to. Probe each restore directory once.
-Where byte names work (normally Linux and FreeBSD), require the entire
-tree. Only `EILSEQ` on creation (as on macOS APFS) calls for a single
-reported failure, `sub/name-` followed by byte `ff`, and the exact rest
-of the tree. Never trim the selection or the catalog comparison, or skip
-either recovery. Recovery migrates the frozen publication in staging;
-adoption clears publication credit and pending prune work, so never use
-the adopted catalog for the listing or pending-work comparison.
-
-`upgrade::working` compares a separate copy before relocation. At 48 a
-test predecessor and a step recording the retained IDs exercise the
-locked writer. From the first bump, migrate the untouched 48 through
-the production chain instead. No format override reaches the workers.
-Replace only the configured source with a private new directory for
-the run; never scan or rewrite the historical paths. Check plain and
-deep verify, the original pack receipts and barrier, and both sites'
-seals. Restore 2, 3, 4 and 6 before keeping the last two, then 6 and 7
-with the new source gone.
-
-Serialize recovery at the recorded loopback prefix. Verify the sibling
-above its floor without a known digest, with and without a matching
-recovered image commitment. Admission authenticates the frozen tips;
-only cleanup replays add generation 1 below witnesses 8 and 9. Share
-`prune::r2_testing::BUCKET` for R2: a current lock refusal, not just a
-pending intent, must pin the older closure without local state. Keep
-the barrier while a retiring pack is still locked. Never edit the
-saved objects. Set object ages explicitly. Read the bundle only
-at run time from `CARGO_MANIFEST_DIR`. Missing files fail the checkout
-tests; build the crate archive without running these tests, since it
-excludes the bundle.
-
-Next format change:
-
-- Raise `CATALOG_FORMAT` alone in `src/db/sqlite.rs`. Never raise
-  `OLDEST_FORMAT` (48), change `OLDEST_RELEASE` (0.5.1), or remove or
-  replace a fixture.
-- Append one step per format to `MIGRATIONS` in `src/db/sqlite/migrate.rs`,
-  with its first release. Append its schema to `SCHEMAS` with `include_str!`.
-  The runner writes `minimum_release:N` with that step's release (`X.Y.Z`)
-  in the transaction that sets format N, including intermediate steps.
-  Creation writes only the current format's row. Neither writes a hint at
-  48, and a hint there is ignored. Include each stamp in the expected listing.
-  The ignored `migration_write_schema_fixture` writes `schema-N.sql` and
-  refuses a changed schema at an existing number.
-- Declare each step's expected change to the release listing in `CHANGES`
-  (`src/db/sqlite/migrate/fixture.rs`), including an explicit identity
-  transformation if nothing changes. Test each
-  transition and the full chain from the 0.5.1 fixtures. Compare every
-  row, then exercise run, verify, prune and restore on an upgraded backup.
-  To capture a new number only, set `BACKUP_CATALOG_FIXTURE_DIR` to an
-  empty directory and run the ignored `migration_write_catalog_fixture`.
-- Classify new tables and columns in `engine::export::inventory` in the
-  same commit (exported or left out, and why). Its test fails otherwise.
-- At a wire format change keep the old readers, including their length
-  checks, and add frozen bytes for the new format.
-
-An export format change bumps `EXPORT_FORMAT` in
-`src/engine/export/build.rs` and adds its schema fixture
-(`tests/fixtures/export/schema-<N>.sql`, written by the ignored
-`export_write_schema_fixture` test, which refuses a changed schema at an
-existing number).
+Read the current destination marker, head layout and envelope framing.
+Refuse an old marker without changing its namespace. The name rule of an
+encoding never changes. Classify new tables and columns in
+`engine::export::inventory`. An export format change bumps `EXPORT_FORMAT`
+and adds the corresponding schema fixture under `tests/fixtures/export`.
 
 ## Testing Guidelines
 
@@ -248,11 +159,11 @@ you change; the documents below have the details:
 - Read [Restore and export](docs/agents/restore-and-export.md) for restore planning, output, and browse-only export.
 - Read [Prune](docs/agents/prune.md) for retention, deletion journals, versioned cleanup, and survivor proofs.
 - Read [Verification and status](docs/agents/verification-and-status.md) for pack and head checks, publication credit, and status reporting.
-- Read [Catalog access and scratch space](docs/agents/catalog-access.md) for locking, migration, installation, rollback, scratch, and spooling.
+- Read [Catalog access and scratch space](docs/agents/catalog-access.md) for locking, admission, installation, rollback, scratch, and spooling.
 
 ## Commit & Pull Request Guidelines
 
 Use short, imperative commit subjects. PRs should describe behavior changes,
-mention schema or migration impact, and list verification commands such as
+mention catalog or published format changes, and list verification commands such as
 `cargo test`, `cargo clippy --all-targets --all-features`, and
 `cargo fmt --all -- --check`.

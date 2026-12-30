@@ -219,9 +219,9 @@ async fn legacy_pair_and_later_name_restore_to_one_inode() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_format_48_file_with_local_attributes_and_acl_is_in_place() -> Result<()> {
+async fn a_file_with_unrecorded_attributes_keeps_its_local_attributes_and_acl() -> Result<()> {
     let fx = backup(1)?;
-    fx.put("file", b"format 48")?;
+    fx.put("file", b"unrecorded attributes")?;
     let source = fx.src.join("file");
     fs::set_permissions(&source, fs::Permissions::from_mode(0o640))?;
     fx.run().await?;

@@ -7,8 +7,11 @@ use anyhow::{Result, anyhow};
 pub const MARKER_LEN: usize = 57;
 
 const MARKER_MAGIC: &[u8; 8] = b"backupd\0";
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 const TAG_LEN: usize = 32;
+pub(super) const RELEASE_05_DESTINATION: &str = "This destination holds a backup made with 0.5.x. \
+    Recover or restore it with 0.5.x. The destination was left as it is. \
+    Use another prefix or directory for a new backup.";
 
 /// The marker of the destination `destination`.
 #[must_use]
@@ -27,8 +30,7 @@ pub fn marker(key: &CatalogKey, destination: &[u8; 16]) -> Vec<u8> {
 /// Returns an error if `bytes` is not a marker of this format, or its tag was
 /// not made with `key`.
 pub fn read_marker(key: &CatalogKey, bytes: &[u8]) -> Result<[u8; 16]> {
-    let mut reader = Fields::of(bytes, MARKER_LEN, "marker")?;
-    reader.magic(*MARKER_MAGIC)?;
+    let mut reader = marker_fields(bytes)?;
     let destination = reader.array::<16>()?;
     let tag = Tag::from_bytes(reader.array::<TAG_LEN>()?);
     key.verify_marker(&destination, &tag)
@@ -38,9 +40,26 @@ pub fn read_marker(key: &CatalogKey, bytes: &[u8]) -> Result<[u8; 16]> {
 
 /// Unauthenticated identity for advisory disk sampling only.
 pub(crate) fn marker_identity(bytes: &[u8]) -> Result<[u8; 16]> {
-    let mut reader = Fields::of(bytes, MARKER_LEN, "marker")?;
-    reader.magic(*MARKER_MAGIC)?;
+    let mut reader = marker_fields(bytes)?;
     reader.array()
+}
+
+// Format 1 is identified only to refuse it before enrollment or recovery.
+pub(crate) fn check_marker_format(bytes: &[u8]) -> Result<()> {
+    marker_fields(bytes).map(|_| ())
+}
+
+fn marker_fields(bytes: &[u8]) -> Result<Fields<'_>> {
+    let mut reader = Fields::of(bytes, MARKER_LEN, "marker")?;
+    if reader.array::<8>()? != *MARKER_MAGIC {
+        return Err(anyhow!("not a marker"));
+    }
+    let [format] = reader.array::<1>()?;
+    match format {
+        FORMAT => Ok(reader),
+        1 => Err(anyhow!(RELEASE_05_DESTINATION)),
+        _ => Err(anyhow!("a marker of format {format}, not {FORMAT}")),
+    }
 }
 
 /// Reads the fixed fields of an object of exactly `len` bytes, in order.
@@ -65,18 +84,6 @@ impl<'a> Fields<'a> {
         self.rest = rest;
         Ok(*field)
     }
-
-    /// The magic of the object, and its format.
-    fn magic(&mut self, magic: [u8; 8]) -> Result<()> {
-        if self.array::<8>()? != magic {
-            return Err(anyhow!("not a {}", self.what));
-        }
-        let [format] = self.array::<1>()?;
-        if format != FORMAT {
-            return Err(anyhow!("a {} of format {format}, not {FORMAT}", self.what));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -84,7 +91,7 @@ mod tests {
     use super::*;
     use zeroize::Zeroizing;
 
-    const MARKER_C: &str = "6261636b757064000105050505050505050505050505050505faf0c9e31e58c75be396d78aa4fb80d991c229a619c1bd6b29a2133990eb7482";
+    const MARKER_C: &str = "6261636b75706400020505050505050505050505050505050563d05f63a15724f5438e87b76aafa8708c7b0d5f00a24a498d0dbd24294760d9";
 
     fn key(byte: u8) -> CatalogKey {
         CatalogKey::from(Zeroizing::new([byte; 32]))
@@ -115,57 +122,6 @@ mod tests {
             resized.resize(len, 0);
             assert!(read_marker(&key(1), &resized).is_err(), "{len}");
         }
-        Ok(())
-    }
-
-    const FROZEN_CATALOG: &str = concat!(
-        "6261636b75706300010000000000000005f449d593e42241e6b89bd9c24598cb",
-        "bc34ecfa5df2a0daa49039d6c5e5d1fc7402656a93111f2ce50c88ba71241040",
-        "0ef387542038f6aff4ac9ba302b4b5a3e06bdc99ef4c78335a665191d7b56fdf",
-        "cad85e2a14fe0c31fa4ebd5858b602011cf58f9bbd4501b465dc8949dbff28ff",
-        "dbdf25da9bfb8dedafc0088b885273a753b4fd374d1adb481082a6047f10ba4d",
-        "01dfdefaa6d74f6eaa5aa6ff4ec97f25ee5e4495072cd88b0c81e0914a46e533",
-        "4c2b283885f0",
-    );
-
-    // Keep checking the original v2 wrap and envelope context.
-    #[test]
-    fn the_frozen_catalog_envelope_keeps_opening() -> Result<()> {
-        use crate::utils::{
-            crypto::unwrap_key,
-            sealing::{Opener, wrapped_key_context},
-            tag::field,
-        };
-        use std::io::Write as _;
-        use x25519_dalek::StaticSecret;
-
-        let bytes = hex::decode(FROZEN_CATALOG)?;
-        let (tagged, tag) = bytes.split_at(bytes.len() - TAG_LEN);
-        let mut hasher = key(1).hasher(b"backup catalog v1");
-        field(&mut hasher, tagged);
-        Tag::from_bytes(*hasher.finalize().as_bytes()).verify(&Tag::from_bytes(tag.try_into()?))?;
-        let (prefix, body) = tagged.split_at(110);
-        let mut fields = Fields::of(prefix, 110, "sealed catalog")?;
-        fields.magic(*b"backupc\0")?;
-        assert_eq!(fields.array::<8>()?, 5_u64.to_be_bytes());
-        let ephemeral = fields.array::<32>()?;
-        let wrapped = fields.array::<61>()?;
-        let secret = StaticSecret::from([3; 32]);
-        let context = "catalog 5";
-        let content_key = unwrap_key(&wrapped, &ephemeral, &secret, &wrapped_key_context(context))?;
-        let content_key = Zeroizing::new(content_key.as_slice().try_into()?);
-        let mut opener = Opener::new(Vec::new(), context, &content_key);
-        opener.write_all(body)?;
-        assert_eq!(opener.finish()?, b"a frozen catalog, sealed once");
-        assert!(
-            unwrap_key(
-                &wrapped,
-                &ephemeral,
-                &secret,
-                &wrapped_key_context("catalog 4")
-            )
-            .is_err()
-        );
         Ok(())
     }
 }

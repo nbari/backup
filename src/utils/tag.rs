@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow};
 use zeroize::Zeroizing;
 
 /// What the marker of a destination is tagged as.
-const MARKER_DOMAIN: &[u8] = b"backup destination v1";
+const MARKER_DOMAIN: &[u8] = b"backup destination v2";
 
 /// The key that authenticates the catalogs of a backup. It is never printed.
 pub struct CatalogKey(Zeroizing<[u8; 32]>);

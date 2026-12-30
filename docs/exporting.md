@@ -113,8 +113,8 @@ killing it can leave the export there, unsealed. `export` only reads the
 catalog: it can run alongside an ordinary backup and leaves out its unfinished
 version. If its first read still finds a catalog left with a rollback journal,
 `export` exits 1 with rollback advice; if it reaches the reader lock while a
-writer holds it exclusively (for a migration, or after finishing a rollback),
-it exits 75. Neither case creates the export.
+writer holds it exclusively for rollback or the work that follows, it
+exits 75. Neither case creates the export.
 
 By default the export is **sealed to a view key**: 32 random bytes, unrelated
 to the recovery mnemonic. With `--key-file PATH` the key is kept in that file:

@@ -2,7 +2,7 @@
 
 use super::{
     OTHER_COLUMNS, RESTORE_COLUMNS, RestoreAttributes, RestoreSnapshot, Special, SqliteCatalog,
-    completed_version_in, format_number, joined_path, other_entries, other_entry, path_bytes,
+    completed_version_in, joined_path, other_entries, other_entry, path_bytes,
     restore_entries_with, restore_entry, subtree_bounds,
 };
 use crate::{
@@ -23,12 +23,8 @@ mod tests;
 const FILE_METADATA: &str = "Entries.attrs_id, Entries.attrs_state, Entries.attrs_system,
     Entries.access_acl, Entries.default_acl, Entries.attrs_missing";
 
-fn file_columns(extended: bool) -> Cow<'static, str> {
-    if extended {
-        Cow::Owned(format!("{RESTORE_COLUMNS}, {FILE_METADATA}"))
-    } else {
-        Cow::Borrowed(RESTORE_COLUMNS)
-    }
+fn file_columns() -> String {
+    format!("{RESTORE_COLUMNS}, {FILE_METADATA}")
 }
 
 impl SqliteCatalog {
@@ -48,25 +44,21 @@ impl SqliteCatalog {
                 |row| row.get::<_, Option<i64>>(0),
             )?,
         };
-        let extended = format_number(&tx)? >= 49;
-        #[cfg(test)]
-        let extended = extended
-            && (!super::migrate::uses_test_formats() || super::has_table(&tx, "AttributeSets")?);
         let mut selected = version
             .map(|version| match target {
                 None => Ok(RestoreSnapshot {
                     exact_file: false,
                     version,
-                    files: restore_entries_with(&tx, version, &file_columns(extended))?,
+                    files: restore_entries_with(&tx, version, &file_columns())?,
                     others: other_entries(&tx, version)?,
                     above: Vec::new(),
                     directory_attributes: HashMap::new(),
                     attribute_hashes: HashMap::new(),
                 }),
-                Some((target, reading)) => scoped(&tx, name, version, target, reading, extended),
+                Some((target, reading)) => scoped(&tx, name, version, target, reading),
             })
             .transpose()?;
-        if extended && let Some(selection) = &mut selected {
+        if let Some(selection) = &mut selected {
             extended_attributes(&tx, selection)?;
         }
         tx.commit()?;
@@ -192,7 +184,7 @@ enum Scope<'a> {
 enum Rows {
     Any,
     NonDirectory,
-    Files(bool),
+    Files,
     Others,
     Directories,
     Specials,
@@ -209,8 +201,8 @@ impl Scope<'_> {
         let (columns, join, kind) = match rows {
             Rows::Any => (Cow::Borrowed("1"), "", ""),
             Rows::NonDirectory => (Cow::Borrowed("1"), "", "AND Entries.kind <> 'dir'"),
-            Rows::Files(extended) => (
-                file_columns(extended),
+            Rows::Files => (
+                Cow::Owned(file_columns()),
                 "CROSS JOIN Contents ON Contents.content_id = Entries.content_id",
                 "AND Entries.kind = 'file'",
             ),
@@ -313,7 +305,6 @@ fn scoped(
     version: i64,
     target: &ViewTarget,
     reading: Reading,
-    extended: bool,
 ) -> Result<RestoreSnapshot> {
     let wanted = match target {
         ViewTarget::Id(id) => id_path(conn, version, *id)?.ok_or_else(|| {
@@ -337,13 +328,7 @@ fn scoped(
     let mut others = Vec::new();
     if shadowed {
         for scope in exact(&path) {
-            scope.collect(
-                conn,
-                version,
-                Rows::Files(extended),
-                &mut files,
-                restore_entry,
-            )?;
+            scope.collect(conn, version, Rows::Files, &mut files, restore_entry)?;
             scope.collect(conn, version, Rows::Specials, &mut others, other_entry)?;
         }
     } else {
@@ -352,13 +337,7 @@ fn scoped(
         }
         let (directory, first, end) = subtree_bounds(&path);
         for scope in [Scope::Children(&directory), Scope::Below(&first, &end)] {
-            scope.collect(
-                conn,
-                version,
-                Rows::Files(extended),
-                &mut files,
-                restore_entry,
-            )?;
+            scope.collect(conn, version, Rows::Files, &mut files, restore_entry)?;
             scope.collect(conn, version, Rows::Others, &mut others, other_entry)?;
         }
     }

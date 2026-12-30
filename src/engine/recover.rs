@@ -28,12 +28,10 @@
 //! backup of that name is. It writes nothing at the destination.
 
 use crate::{
-    db::sqlite::{
-        Destination, Rebound, RecoveredFrom, SqliteCatalog, migrate, recovery_public_key,
-    },
+    db::sqlite::{Destination, Rebound, RecoveredFrom, SqliteCatalog, recovery_public_key},
     engine::{
         catalog_pages::{
-            head::{EARLIER_FORMAT_LEN, HEAD_LENGTHS, Head, unauthenticated_slots},
+            head::{Head, head_lengths, unauthenticated_slots},
             recovery::{assemble, assemble_reporting},
             slot::Slot,
         },
@@ -41,7 +39,7 @@ use crate::{
         destination::{MarkerVerdict, judge_marker},
         lock::CatalogLock,
         progress::{Phase, Progress},
-        published::{MARKER_LEN, read_marker},
+        published::{MARKER_LEN, check_marker_format, read_marker},
         recipients::{ENTER_COMPLETE_PHRASE, parse_phrase},
         scratch::ScratchDirectory,
         wkey,
@@ -215,10 +213,12 @@ impl Recovery {
                 escaped_path(config_dir)
             )
         })?;
+        let db_path = config_dir.join(format!("{name}.db"));
+        crate::db::sqlite::admission::refuse_release05_if_known(&db_path)?;
         let lock = CatalogLock::try_acquire(&config_dir, name)?;
         Staging::remove_left(&config_dir, name)?;
         ensure_names_free(
-            &config_dir.join(format!("{name}.db")),
+            &db_path,
             &wkey::wkey_path(&config_dir, name),
             name,
             PlaceFor::Recover,
@@ -367,6 +367,7 @@ struct PublicationRead {
     selection: Selection,
     keys: BackupKeys,
     expect: Option<PublicKey>,
+    has_reference: bool,
     install: bool,
 }
 
@@ -398,6 +399,7 @@ impl PublicationRead {
             selection,
             keys,
             expect,
+            has_reference: reference.is_some(),
             install,
         })
     }
@@ -473,6 +475,7 @@ impl PublicationRead {
             self.selection,
             &self.keys,
             self.expect,
+            self.has_reference,
         )
         .await
         .map_err(|err| exact_refusal_context(err, self.install))?;
@@ -1100,13 +1103,18 @@ fn no_backup_of_the_phrase(from: &str) -> String {
 }
 
 /// The marker at `store`, opened at `from` under the namespace of the
-/// phrase. A marker that is confirmed not there is told apart from one that
+/// phrase or reference. A marker that is confirmed not there is told apart from one that
 /// cannot be read (the error of the read), with what was looked at: the
 /// name of the newest catalog head as listed (that object is not read or
 /// checked, so it is told as a name, never as a head), and at a disk the
 /// namespace's directory, which is there. Nothing else is listed, so
 /// nothing is said of other objects.
-async fn marker_at(store: &Store, kind: DestinationKind, from: &str) -> Result<Vec<u8>> {
+async fn marker_at(
+    store: &Store,
+    kind: DestinationKind,
+    from: &str,
+    has_reference: bool,
+) -> Result<Vec<u8>> {
     let err = match store
         .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
         .await
@@ -1121,14 +1129,22 @@ async fn marker_at(store: &Store, kind: DestinationKind, from: &str) -> Result<V
         let mut told = unread(&err);
         // A key scoped to the backup is refused at the namespace of the
         // phrase of an added recipient.
-        if kind == DestinationKind::S3 {
+        if kind == DestinationKind::S3 && !has_reference {
             told = anyhow!("{told:#}. {ADDED_RECIPIENT_REFERENCE}");
         }
         return Err(told);
     }
     let heads = store.highest().await;
+    let backup = if has_reference {
+        "the backup of this reference"
+    } else {
+        "the backup of this recovery phrase"
+    };
     let found = match (kind, heads) {
         // At S3 the namespace is no directory that could be seen there.
+        (DestinationKind::S3, Ok(None)) if has_reference => {
+            return Err(anyhow!("No backup of this reference is at {from}"));
+        }
         (DestinationKind::S3, Ok(None)) => {
             return Err(anyhow!(
                 "Neither a destination marker nor a catalog head of the backup of this recovery \
@@ -1142,13 +1158,13 @@ async fn marker_at(store: &Store, kind: DestinationKind, from: &str) -> Result<V
             return Err(unread(&err).context(format!("{look:#}")));
         }
         (DestinationKind::S3, Ok(Some(head))) => format!(
-            "At {from} no destination marker of the backup of this recovery phrase is there, \
+            "At {from} no destination marker of {backup} is there, \
              but the name of a catalog head is listed (generation {}; that object was not read \
              or checked)",
             head.get()
         ),
         (_, heads) => format!(
-            "At {from} the directory of the backup of this recovery phrase is there, but no \
+            "At {from} the directory of {backup} is there, but no \
              destination marker is in it{}",
             match heads {
                 Ok(None) => ", and no catalog head is listed in it".to_string(),
@@ -1241,7 +1257,8 @@ async fn recipient_keys(
 ) -> Result<BackupKeys> {
     let namespace = Namespace::of(reference.public_key());
     let opened = Store::open(kind, from, &namespace);
-    let from = escaped_path(Path::new(from));
+    let source = from;
+    let from = escaped_path(Path::new(source));
     let store = opened
         .map_err(|err| anyhow!("{from}: {err:#}"))?
         .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?;
@@ -1251,6 +1268,8 @@ async fn recipient_keys(
                  not mounted): {err:#}"
         )
     })?;
+    let marker = marker_at(&store, kind, source, true).await?;
+    check_marker_format(&marker)?;
     let generation = match selection.selected_generation() {
         Some(asked) => Generation::new(asked)?,
         None => store
@@ -1259,7 +1278,7 @@ async fn recipient_keys(
             .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?,
     };
     let bytes = match store
-        .get_small(&ObjectKey::Head(generation), &HEAD_LENGTHS)
+        .get_small(&ObjectKey::Head(generation), &head_lengths())
         .await
     {
         Ok(bytes) => bytes,
@@ -1509,17 +1528,9 @@ pub(in crate::engine) async fn read_head(
     ident: [u8; 16],
     generation: Generation,
 ) -> Result<(Head, [u8; 32])> {
-    const WHOLE_HEAD_LEN: u64 = 113;
-    // Heads of earlier formats are read only to be refused by what they are.
-    let mut lengths = HEAD_LENGTHS.to_vec();
-    lengths.extend([WHOLE_HEAD_LEN, EARLIER_FORMAT_LEN]);
     let bytes = store
-        .get_small(&ObjectKey::Head(generation), &lengths)
+        .get_small(&ObjectKey::Head(generation), &head_lengths())
         .await?;
-    anyhow::ensure!(
-        bytes.len() as u64 != WHOLE_HEAD_LEN,
-        "recovery needs a paged publication"
-    );
     let head = Head::decode(&keys.catalog_key, &bytes, generation, ident)?;
     Ok((head, *blake3::hash(&bytes).as_bytes()))
 }
@@ -1795,6 +1806,7 @@ impl Found {
         selection: Selection,
         keys: &Identity,
         expect: Option<PublicKey>,
+        has_reference: bool,
     ) -> Result<Self> {
         let namespace = Namespace::of(&keys.public_key);
         let path = escaped_path(Path::new(from));
@@ -1805,7 +1817,7 @@ impl Found {
             .pinned()
             .await
             .map_err(|err| first_open_failed(from, &err))?;
-        let marker = marker_at(&store, kind, from).await?;
+        let marker = marker_at(&store, kind, from, has_reference).await?;
         let from = path;
         let ident =
             read_marker(&keys.catalog_key, &marker).map_err(|err| anyhow!("{from}: {err:#}"))?;
@@ -1946,7 +1958,6 @@ impl Found {
         file.sync_all()?;
         drop(file);
 
-        migrate::bring_forward_private(path)?;
         let catalog = if install {
             SqliteCatalog::open(path)?
         } else {
@@ -2775,28 +2786,87 @@ mod tests {
     #[tokio::test]
     async fn a_backup_is_recovered_from_one_destination_alone() -> Result<()> {
         let fx = fixture().await?;
-        let a = fs::read(fx.src.join("a.txt"))?;
+        let versions = [
+            b"the first file".as_slice(),
+            b"changed file",
+            b"the first file",
+        ];
         let b = fs::read(fx.src.join("dir").join("b.bin"))?;
+        for bytes in versions.iter().skip(1) {
+            fs::write(fx.src.join("a.txt"), bytes)?;
+            run_in(&fx.cfg).await?;
+        }
         fs::remove_dir_all(&fx.src)?;
-        fs::remove_dir_all(fx.dest(1)?)?;
         fs::remove_dir_all(&fx.cfg)?;
 
-        let cfg = fx.other_host("new-host")?;
-        let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
-        assert_eq!((recovered.version, recovered.generation), (1, 1));
-        assert_eq!(
-            recovered.rebound,
-            Rebound {
-                held: Some(1),
-                ..Rebound::default()
+        let away = fx.tmp.path().join("away");
+        for (i, dest) in fx.dests.iter().enumerate() {
+            let sibling = fx.dest(1 - i)?;
+            fs::rename(sibling, &away)?;
+            let cfg = fx.other_host(&format!("new-host-{i}"))?;
+            let recovered = fx.recover(&cfg, dest, None, &fx.phrase).await?;
+            assert_eq!((recovered.version, recovered.generation), (3, 3));
+            assert_eq!(recovered.rebound.held, Some(3));
+            assert_eq!(Path::new(&recovered.at), dest.as_path());
+            assert_eq!(recovered.destinations.len(), 2);
+            assert!(wkey::wkey_path(&cfg, "t").is_file());
+            for (j, bytes) in versions.iter().enumerate() {
+                let out = fx.tmp.path().join(format!("out-{i}-{j}"));
+                let version = i64::try_from(j + 1)?;
+                let (a, restored_b) = fx.restored(&cfg, &out, Some(version)).await?;
+                assert_eq!(&a, bytes);
+                assert_eq!(restored_b, b);
             }
-        );
-        assert_eq!(Path::new(&recovered.at), fx.dest(0)?.as_path());
-        assert_eq!(recovered.destinations.len(), 2);
-        assert!(wkey::wkey_path(&cfg, "t").is_file());
+            fs::rename(&away, sibling)?;
+        }
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn a_recovered_restore_reports_only_the_unrepresentable_name() -> Result<()> {
+        use crate::engine::testing::REFUSED_NAME;
+        use std::{ffi::OsStr, io};
+
+        let fx = fixture().await?;
+        let refused = OsStr::new("unrepresentable");
+        let path = fx.src.join("dir").join(refused);
+        fs::write(&path, b"another file")?;
+        run_in(&fx.cfg).await?;
+        let cfg = fx.other_host("refused-name")?;
+        fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
         let out = fx.tmp.path().join("out");
-        assert_eq!(fx.restored(&cfg, &out, None).await?, (a, b));
+        let selection = select(&cfg, "t", None, Some(2))?.context("missing version")?;
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &fx.phrase)?;
+        let report = REFUSED_NAME
+            .scope(
+                refused,
+                restore(
+                    selection,
+                    &mnemonic,
+                    &RestoreOptions {
+                        temp_dir: None,
+                        into: out.clone(),
+                        overwrite: false,
+                        wider_modes: false,
+                    },
+                ),
+            )
+            .await?;
+        let [(failed, reason)] = report.failed.as_slice() else {
+            anyhow::bail!("Expected one refused name: {report:?}");
+        };
+        assert_eq!(failed, &path);
+        assert!(reason.ends_with(&io::Error::from_raw_os_error(libc::EILSEQ).to_string()));
+        assert_eq!(report.restored + 1, report.selected);
+        assert_eq!(report.others_made, report.others_selected);
+        let mut expected = crate::engine::testing::tree(&fx.src)?;
+        expected
+            .remove(path.strip_prefix(&fx.src)?)
+            .context("missing source file")?;
+        assert_eq!(
+            crate::engine::testing::tree(&out.join(fx.src.strip_prefix("/")?))?,
+            expected
+        );
         Ok(())
     }
 
@@ -3127,6 +3197,8 @@ mod tests {
         let same = cfg.join("old.db");
         SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.paged_snapshot_into(&same)?;
         stamp(&same, 45)?;
+        rusqlite::Connection::open(&same)?.pragma_update(None, "journal_mode", "wal")?;
+        let saved = fs::read(&same)?;
         refused(
             fx.recover(&cfg, from, None, &fx.phrase).await,
             &format!(
@@ -3135,6 +3207,10 @@ mod tests {
                 escaped_path(&cfg)
             ),
         )?;
+        assert_eq!(fs::read(&same)?, saved);
+        for sidecar in ["old.db-shm", "old.db-wal", "old.db-journal"] {
+            assert!(!cfg.join(sidecar).try_exists()?, "{sidecar}");
+        }
         stamp(&same, 44)?;
         refused(
             fx.recover(&cfg, from, None, &fx.phrase).await,
@@ -3284,18 +3360,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_in_recovery_preserves_the_fetched_image_and_reads_an_older_peer()
-    -> Result<()> {
+    async fn recovery_checks_live_wraps_before_installing() -> Result<()> {
+        let fx = fixture().await?;
+        let from = fx.dest(0)?;
+        let cfg = fx.other_host("missing-wrap")?;
+        let snapshot = fx.tmp.path().join("missing-wrap.db");
+        crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &snapshot)?;
+        let deleted = rusqlite::Connection::open(&snapshot)?.execute(
+            "DELETE FROM KeyWraps WHERE key_id = (SELECT min(key_id) FROM Keys WHERE NOT retired)
+             AND recipient_id = (SELECT recipient_id FROM Recipients WHERE slot IS NULL)",
+            [],
+        )?;
+        assert_eq!(deleted, 1);
+        paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
+        let before = crate::engine::testing::tree(from)?;
+        let err = fx
+            .recover(&cfg, from, None, &fx.phrase)
+            .await
+            .err()
+            .context("installed a catalog with a missing live wrap")?;
+        assert!(
+            err.chain()
+                .any(|cause| cause.to_string() == "Catalog check failed"),
+            "{err:#}"
+        );
+        assert_eq!(
+            err.root_cause().to_string(),
+            "Live key 1 has no wrap for an active recipient"
+        );
+        assert_eq!(crate::engine::testing::tree(from)?, before);
+        nothing_in(&cfg)
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_the_fetched_image_beside_an_older_peer() -> Result<()> {
         use crate::{
-            db::sqlite::{
-                CATALOG_FORMAT,
-                migrate::{CURRENT_SCHEMA, Formats, Migration, test_formats},
-            },
+            db::sqlite::CATALOG_FORMAT,
             engine::{catalog_pages::testing as pages, lock::reader_lock, testing::tree},
         };
-        // The image is of the current schema, stamped one format older.
         let fx = fixture().await?;
-        let cfg = fx.other_host("migrated-recovery")?;
+        let cfg = fx.other_host("recovery-with-peer")?;
         let peer = cfg.join("peer.db");
         let other = SqliteCatalog::initialize(&peer)?;
         let peer_key = x25519_dalek::PublicKey::from([42; 32]);
@@ -3309,13 +3413,8 @@ mod tests {
             CATALOG_FORMAT - 1,
         )?;
 
-        let snapshot = fx.tmp.path().join("older-image");
+        let snapshot = fx.tmp.path().join("published-image");
         pages::snapshot(&fx.cfg, &snapshot)?;
-        rusqlite::Connection::open(&snapshot)?.pragma_update(
-            None,
-            "user_version",
-            CATALOG_FORMAT - 1,
-        )?;
         let from = fx.dest(0)?;
         let store = crate::storage::local::LocalStore::new(namespace_dir(from)?);
         let keys = pages::keys(&fx.phrase)?;
@@ -3325,31 +3424,10 @@ mod tests {
         let ident = read_marker(&keys.catalog_key, &marker)?;
         let (head, _) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
         let before = tree(from)?;
-        let _formats = test_formats(Formats {
-            oldest: CATALOG_FORMAT - 1,
-            current: CATALOG_FORMAT,
-            schemas: &[CURRENT_SCHEMA; 2],
-            steps: &[Migration {
-                release: "0.0.1",
-                apply: |tx, _| {
-                    let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-                    assert_eq!(mode, "delete", "private image in recovery staging");
-                    anyhow::ensure!(
-                        tx.execute("DELETE FROM StatCache", [])? > 0,
-                        "The image has no cache"
-                    );
-                    Ok(())
-                },
-            }],
-        });
         assert_eq!(recovery_public_key(&peer)?, peer_key);
         let recovered = fx.recover(&cfg, from, Some(2), &fx.phrase).await?;
         assert_eq!((recovered.generation, recovered.version), (2, 1));
         assert_eq!(tree(from)?, before);
-        assert!(
-            !cfg.join(format!("t.db.format-{}", CATALOG_FORMAT - 1))
-                .exists()
-        );
         let local = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
         assert_eq!(local.format()?, CATALOG_FORMAT);
         let source = local
@@ -3361,17 +3439,11 @@ mod tests {
             local.head_evidence(source.id, 2)?.image_commitment,
             Some(head.image_commitment)
         );
-        let cached: i64 = rusqlite::Connection::open(local.db_path())?.query_row(
-            "SELECT count(*) FROM StatCache",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(cached, 0);
         Ok(())
     }
 
     #[tokio::test]
-    async fn migration_restore_replan_leaves_a_different_format_unused() -> Result<()> {
+    async fn restore_replan_leaves_a_different_format_unused() -> Result<()> {
         use crate::{
             db::sqlite::CATALOG_FORMAT,
             engine::{catalog_pages::testing as pages, scratch::existing_scratch},
@@ -3383,7 +3455,7 @@ mod tests {
         rusqlite::Connection::open(&snapshot)?.pragma_update(
             None,
             "user_version",
-            CATALOG_FORMAT - 1,
+            CATALOG_FORMAT + 1,
         )?;
         let store = Store::Local(LocalStore::new(namespace_dir(fx.dest(0)?)?));
         let keys = pages::keys(&fx.phrase)?;
@@ -3406,7 +3478,7 @@ mod tests {
             anyhow::bail!("The reader used another format");
         };
         assert!(
-            format!("{err:#}").contains(&format!("format {}", CATALOG_FORMAT - 1)),
+            format!("{err:#}").contains(&format!("format {}", CATALOG_FORMAT + 1)),
             "{err:#}"
         );
         assert_eq!(existing_scratch(&fx.cfg, |_| {}), Vec::<PathBuf>::new());
@@ -3802,6 +3874,7 @@ mod tests {
             Some(1).into(),
             &keys,
             None,
+            false,
         )
         .await?;
         assert!(found.advance(&keys).await?);

@@ -122,8 +122,7 @@ S3 destination, asks for no mnemonic, and leaves
 the catalog and the key cache as they are and takes no writer lock, so it can
 run while `run` is at work (it
 reports what that run has committed). Like any reader it shares the
-catalog's readers' lock, so neither a migration nor live rollback can start
-while `status` holds it. (A reader of a catalog in a directory it cannot write may go on without
+catalog's readers' lock, so live rollback waits while `status` holds it. (A reader of a catalog in a directory it cannot write may go on without
 that lock when the lock file cannot be opened.)
 `status` does not keep a log of runs: it reports what the catalog has on record. To
 check the copies themselves, run `verify`. A first reader may leave the
@@ -137,7 +136,7 @@ or root can be the first reader.
 | `0` | The backup is ok. |
 | `1` | The backup is not ok (after the report and its reasons), or the backup is missing or its catalog could not be read. |
 | `2` | The command line is wrong (an unknown option, a `--max-age` it does not take). |
-| `75` | Another command holds the reader lock exclusively (migration or rollback); try again. |
+| `75` | Another command holds the reader lock exclusively during or after rollback. Try again. |
 
 When the backup is not ok, standard error also gets one line,
 `Error: Backup "NAME" is not ok: ` and the reasons, with or without `-q`.

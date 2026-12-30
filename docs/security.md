@@ -125,9 +125,9 @@ host that somebody else controls at that moment can read the phrase.
   with `chown`. Paths in messages are for display, not shell quoting.
 - **Local file modes:** a new configuration directory is `0700`. Except for
   the reader lock, new files in it are `0600` (a umask can only take more away):
-  the catalog (SQLite gives its `-wal` and `-shm` the same mode), the copy
-  kept before a migration (`NAME.db.format-N`), the writer lock, the publication
-  state, the scratch, the logs of skipped files and the key cache.
+  the catalog (SQLite gives its `-wal` and `-shm` the same mode), the
+  writer lock, the publication state, the scratch, the logs of skipped
+  files and the key cache.
 
   A missing reader lock (`NAME.read`) takes the catalog's owner and mode
   before publication, even under a stricter umask. The configuration
@@ -147,7 +147,7 @@ host that somebody else controls at that moment can read the phrase.
   The bundled SQLite normally gives new `-wal` and `-shm` files the catalog's ownership
   when running as root. This is SQLite's behavior, not a guarantee by
   `backup`: interruption or an ownership error can leave a sidecar owned
-  by the reader. The owner makes the logs and any migration copy.
+  by the reader. The owner makes the logs.
   Of the files that are there already, the
   logs of skipped files are tightened: a run (`NAME-skipped_files.log`) and a
   repair (`NAME-repair-skipped_files.log`) open theirs without following a

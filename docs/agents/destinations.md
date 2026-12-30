@@ -144,7 +144,7 @@ ID. R2 deletes are final by contract: only there is the canary history
 listing omitted, never the checked listing for current absence. A clean return says
 deletion was not tested. R2 bucket rules are not read. A locked canary
 keeps its journal (tags 11–13 instead of 8–10 for the old packs location;
-refuse a mismatch, no migration), blocks a new policy and dependent pack
+refuse a mismatch), blocks a new policy and dependent pack
 work, but allows independent cleanup elsewhere. A single-key lock refusal
 or that code per key in a 200 delete result leaves that archival intent
 pending, never confirmed. Continue dispatch and confirm only acknowledged,

@@ -83,9 +83,8 @@ holds whole, if any. You can still browse the selected version or retrieve
 files whose chunks are available there.
 
 The configuration directory can be empty or absent. An existing catalog of
-that name is left alone. The fetched catalog is decrypted and, if needed,
-migrated in private mode-0700 scratch, with wrapped keys as in recovery
-staging. The phrase, unwrapped keys and key cache stay off disk. Scratch
+that name is left alone. The fetched catalog is decrypted and checked in private mode-0700 scratch,
+with wrapped keys as in recovery staging. The phrase, unwrapped keys and key cache stay off disk. Scratch
 defaults to the system temporary directory. Use `--temp-dir` to choose a
 directory outside the configuration directory and the backup's sources and
 destinations. The command removes its scratch when done, including if you

@@ -813,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_restore_refresh_keeps_its_starting_format() -> Result<()> {
+    fn restore_refresh_keeps_its_starting_format() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("backup.db");
         let catalog = SqliteCatalog::initialize(&path)?;
