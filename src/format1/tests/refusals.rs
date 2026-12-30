@@ -549,6 +549,9 @@ fn backup_build_selects_only_aws_lc_for_tls() -> TestResult {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "tree",
+            // Forced colors would hide the mark of a repeated package.
+            "--color",
+            "never",
             "--locked",
             "--offline",
             "--edges",
