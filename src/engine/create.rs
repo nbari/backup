@@ -805,13 +805,13 @@ fn create_with_mnemonic(
     // wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
     let db_path = request.config_dir.join(format!("{}.db", request.name));
+    let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
+    ensure_names_free(&db_path, &wkey_path, &request.name, PlaceFor::New)?;
 
-    // Held from before the name is looked up until the definition is complete, so
+    // Held from before the name is checked again until the definition is complete, so
     // a `run` cannot find a catalog that has no sources or destinations yet, and
     // two `new` of the same name cannot both go ahead.
     let lock = CatalogLock::try_acquire(&request.config_dir, &request.name)?;
-
-    let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
 
     // What a `new` of this name that stopped left is in staging directories
     // of its own, which nothing else uses (no other is at work, under the

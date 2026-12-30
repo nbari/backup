@@ -1,28 +1,35 @@
 use super::output::Output;
 use crate::{
     cli::globals::GlobalArgs,
-    engine::show::{RecordedMounts, list, named},
-    utils::format::escaped_path,
+    engine::show::{RecordedMounts, entries, named},
+    utils::format::{escaped_path, escaped_text},
 };
-use anyhow::Result;
-use std::path::PathBuf;
+use anyhow::{Result, anyhow};
+use std::{io::Write as _, path::PathBuf};
 
 /// Handle the show action.
 ///
 /// # Errors
 /// Returns an error if backup databases cannot be listed or read.
 pub fn handle(globals: &GlobalArgs, name: Option<&str>) -> Result<()> {
+    let mut refusals = Vec::new();
     let (backups, mounts) = if let Some(name) = name {
         let (backup, mounts) = named(&globals.home, name)?;
         (vec![backup], Some(mounts))
     } else {
-        (list(&globals.home)?, None)
+        let mut backups = Vec::new();
+        for entry in entries(&globals.home)? {
+            match entry {
+                Ok(backup) => backups.push(backup),
+                Err(err) => refusals.push(err),
+            }
+        }
+        (backups, None)
     };
 
     let mut out = Output::stdout();
-    if backups.is_empty() {
+    if backups.is_empty() && refusals.is_empty() {
         out.line(format_args!("No Backup files found."));
-        return out.finish(Ok(()));
     }
 
     let mut backup_iter = backups.iter().peekable();
@@ -75,7 +82,19 @@ pub fn handle(globals: &GlobalArgs, name: Option<&str>) -> Result<()> {
         }
     }
 
-    out.finish(Ok(()))
+    let result = if refusals.is_empty() {
+        Ok(())
+    } else {
+        let mut stderr = std::io::stderr().lock();
+        for err in &refusals {
+            let _ = writeln!(stderr, "Error: {}", escaped_text(&format!("{err:#}")));
+        }
+        Err(anyhow!(
+            "Could not read all backup catalogs ({} failed).",
+            refusals.len()
+        ))
+    };
+    out.finish(result)
 }
 
 fn print_tree(

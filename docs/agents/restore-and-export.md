@@ -133,8 +133,8 @@ Without `--overwrite`, settled directories fill missing attributes and ACLs
 without replacing existing ones. A kept, unknown or unconfirmed access ACL
 limits group and other bits to the intersection of found and recorded modes.
 Private or unknown access gets no set-id bits. An ACL changed only in the
-owner entry or mask takes the recorded mode again. Preparation uses the 0.5.4
-mode test. A stopped restore can leave a directory owner-only or owner-writable
+owner entry or mask takes the recorded mode again. Preparation checks the
+directory's mode. A stopped restore can leave a directory owner-only or owner-writable
 if read-only; another run settles it. Overwrite writes attributes before the
 mode, clears extras for complete sets and makes unknown access private. State
 0 applies the legacy mode and keeps both ACLs.

@@ -3,7 +3,7 @@ use crate::{
     engine::{lock::CatalogBusy, prune::open_catalog, walk::volume_gone},
     utils::format::escaped_path,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
     fs,
@@ -100,43 +100,37 @@ pub struct BackupDefinition {
 /// Returns an error if backup databases cannot be listed or read for another
 /// reason than their format.
 pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
-    let db_files = get_db_files(config_dir)?;
-    let mut backups = Vec::new();
+    entries(config_dir)?.collect()
+}
 
-    for db_file in db_files {
-        let name = escaped_path(Path::new(
-            db_file
-                .file_stem()
-                .ok_or_else(|| anyhow!("Invalid backup database file name"))?,
-        ));
-        let catalog = match SqliteCatalog::open_to_read(&db_file) {
-            Ok(catalog) => catalog,
-            Err(err) if err.is::<CatalogBusy>() || err.is::<UnsupportedFormat>() => {
-                let note = if err.is::<CatalogBusy>() {
-                    "Another command is using this catalog. Try again when it has finished."
-                        .to_owned()
-                } else {
-                    err.to_string()
-                };
-                backups.push(BackupDefinition {
-                    name,
-                    note: Some(note),
-                    directories: Vec::new(),
-                    files: Vec::new(),
-                    destinations: Vec::new(),
-                    recipients: 0,
-                    latest: None,
-                });
-                continue;
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("Cannot open {}", escaped_path(&db_file)));
-            }
-        };
-        backups.push(definition(name, &catalog)?);
-    }
+pub(crate) fn entries(config_dir: &Path) -> Result<impl Iterator<Item = Result<BackupDefinition>>> {
+    Ok(get_db_files(config_dir)?
+        .into_iter()
+        .map(|path| listed(&path).with_context(|| format!("Cannot read {}", escaped_path(&path)))))
+}
 
-    Ok(backups)
+fn listed(path: &Path) -> Result<BackupDefinition> {
+    let name = escaped_path(Path::new(
+        path.file_stem()
+            .context("Invalid backup database file name")?,
+    ));
+    let note = match SqliteCatalog::open_to_read(path) {
+        Ok(catalog) => return definition(name, &catalog),
+        Err(err) if err.is::<CatalogBusy>() => {
+            "Another command is using this catalog. Try again when it has finished.".to_owned()
+        }
+        Err(err) if err.is::<UnsupportedFormat>() => err.to_string(),
+        Err(err) => return Err(err),
+    };
+    Ok(BackupDefinition {
+        name,
+        note: Some(note),
+        directories: Vec::new(),
+        files: Vec::new(),
+        destinations: Vec::new(),
+        recipients: 0,
+        latest: None,
+    })
 }
 
 fn definition(name: String, catalog: &SqliteCatalog) -> Result<BackupDefinition> {
@@ -192,7 +186,7 @@ fn get_db_files(dir: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Result;
+    use anyhow::{Result, anyhow};
     use std::fs::File;
     use tempfile::tempdir;
 

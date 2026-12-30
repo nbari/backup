@@ -59,6 +59,7 @@ pub(crate) async fn lock_backup(
     name: &str,
     wait: bool,
 ) -> Result<CatalogLock> {
+    crate::engine::ownership::writer(&globals.home, name)?;
     crate::db::sqlite::admission::refuse_unsupported_if_known(
         &globals.home.join(format!("{name}.db")),
     )?;

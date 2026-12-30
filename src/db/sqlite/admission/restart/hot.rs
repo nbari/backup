@@ -13,11 +13,13 @@ pub(super) async fn command(dir: &Path, args: &str) -> Result<()> {
         .try_get_matches_from(std::iter::once("backup").chain(args.split_whitespace()))?;
     let action = dispatch::handler(&matches)?;
     match action {
+        Action::New { .. } => actions::new::handle(action, &globals),
         Action::Show { name } => actions::show::handle(&globals, name.as_deref()),
         Action::Status { .. } => actions::status::handle(action, &globals),
         Action::Verify { .. } => actions::verify::handle(action, &globals).await,
         Action::View { .. } => actions::view::handle(action, &globals).await,
         Action::Restore { .. } => actions::restore::handle(action, &globals).await,
+        Action::Recover { .. } => actions::recover::handle(action, &globals).await,
         Action::Export { .. } => actions::export::handle(action, &globals),
         Action::Edit { .. } => actions::edit::handle(action, &globals),
         Action::Prune { .. } => actions::prune::handle(action, &globals).await,
@@ -55,6 +57,111 @@ fn unsupported_format(err: &anyhow::Error, case: &str) {
         message, "Catalog format 31 is not supported by this release of backup.",
         "{case}"
     );
+}
+
+#[tokio::test]
+async fn commands_refuse_unsupported_catalogs_without_changes() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let recipient =
+        crate::utils::recipient::recipient_string(&x25519_dalek::PublicKey::from([5; 32]));
+    let original = testing::temp_config()?;
+    seed(original.path(), "delete")?;
+    let original_path = original.path().join("t.db");
+    let writer = rusqlite::Connection::open(&original_path)?;
+    writer.pragma_update(None, "user_version", 97)?;
+    let delete = fs::read(&original_path)?;
+    writer.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE pending (value INTEGER);",
+    )?;
+    let wal_main = fs::read(&original_path)?;
+    let wal = fs::read(original.path().join("t.db-wal"))?;
+    assert!(wal.len() > 32, "Fixture WAL has no frames");
+    let unsupported = "Catalog format 97 is not supported by this release of backup.";
+    for (case, main, with_wal, message) in [
+        ("clean WAL", wal_main.as_slice(), false, unsupported),
+        ("clean DELETE", &delete, false, unsupported),
+        ("WAL with frames", &wal_main, true, "cannot be told"),
+        ("DELETE with leftover WAL", &delete, true, unsupported),
+        (
+            "empty main with WAL",
+            &[],
+            true,
+            "empty beside a non-empty write-ahead log",
+        ),
+    ] {
+        let home = testing::temp_config()?;
+        let dir = home.path();
+        fs::write(dir.join("t.db"), main)?;
+        if with_wal {
+            fs::write(dir.join("t.db-wal"), &wal)?;
+        }
+        if case == "DELETE with leftover WAL" {
+            fs::write(dir.join("t.db-journal"), [])?;
+        }
+        let image = || -> Result<_> {
+            let mut metadata = std::collections::BTreeMap::new();
+            let mut record = |path: &Path| -> Result<()> {
+                let stat = fs::symlink_metadata(path)?;
+                metadata.insert(
+                    path.strip_prefix(dir)?.to_owned(),
+                    (
+                        stat.mode(),
+                        stat.mtime(),
+                        stat.mtime_nsec(),
+                        stat.ctime(),
+                        stat.ctime_nsec(),
+                    ),
+                );
+                Ok(())
+            };
+            record(dir)?;
+            for entry in fs::read_dir(dir)? {
+                record(&entry?.path())?;
+            }
+            Ok((testing::tree(dir)?, metadata))
+        };
+        let before = image()?;
+        let listed = command(dir, "show").await;
+        assert_eq!(listed.is_ok(), message == unsupported, "{case}, show");
+        assert_eq!(image()?, before, "{case}, show");
+        for args in [
+            "run t",
+            "prune t --yes",
+            "verify t --repair",
+            "edit t -d /",
+            &format!("edit t --add-recipient {recipient}"),
+            &format!("edit t --rm-recipient {recipient}"),
+            "status t",
+            "show t",
+            "export t history",
+            "view t",
+            "verify t",
+            "restore t --into out",
+            "run t --dry-run",
+            "prune t --dry-run",
+            "edit t",
+            "new t",
+            "recover t --from /unused",
+        ] {
+            let err = refusal(command(dir, args).await)?;
+            assert_eq!(exit::status(&err), 1, "{case}, {args}");
+            let occupied = args.starts_with("new ") || args.starts_with("recover ");
+            assert_eq!(
+                err.is::<sqlite::UnsupportedFormat>(),
+                !occupied && message == unsupported,
+                "{case}, {args}: {err:#}"
+            );
+            let message = if occupied { "already exists" } else { message };
+            assert!(
+                format!("{err:#}").contains(message),
+                "{case}, {args}: {err:#}"
+            );
+            assert_eq!(image()?, before, "{case}, {args}");
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -106,7 +213,7 @@ async fn hot_journal_discovery_only_suggests_runnable_names() -> Result<()> {
             dir.join(format!("old copy{suffix}")),
         )?;
     }
-    let show = refusal(command(dir, "show").await)?;
+    let show = refusal(crate::engine::show::list(dir))?;
     let peer = discover_hot_peer(dir).await?;
     for (case, err) in [("show", show), ("recovery peer", peer)] {
         let message = preservation_advice(&err, case);
@@ -157,7 +264,7 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
     for args in [
         "status t",
         "verify t",
-        "show",
+        "show t",
         "restore t --into out",
         "export t history",
         "prune t --dry-run",

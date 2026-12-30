@@ -98,7 +98,7 @@ src/db/sqlite/migrate/tests.rs::migration_readers_and_writers_refuse_an_older_su
 src/db/sqlite/migrate/tests.rs::migration_recovery_key_keeps_the_frozen_config_contract	-> src/db/sqlite/admission/tests.rs::recovery_key_keeps_the_frozen_config_contract
 src/db/sqlite/migrate/tests.rs::migration_refuses_wrong_formats_and_bad_source_without_a_copy	-> src/db/sqlite/admission/restart/admission.rs::hot_writer_admission
 src/db/sqlite/migrate/tests.rs::migration_shared_reader_does_not_switch_to_immutable_to_bypass_a_lock	-> src/db/sqlite/admission/tests.rs::shared_reader_does_not_switch_to_immutable_to_bypass_a_lock
-src/db/sqlite/migrate/tests.rs::migration_show_and_dry_run_and_read_only_edit	-> src/db/sqlite.rs::unsupported_catalog_is_refused_without_changes
+src/db/sqlite/migrate/tests.rs::migration_show_and_dry_run_and_read_only_edit	-> src/db/sqlite/admission/restart/hot.rs::commands_refuse_unsupported_catalogs_without_changes
 src/db/sqlite/migrate/tests.rs::migration_show_lists_a_catalog_that_is_being_brought_forward	-> src/db/sqlite/admission/tests.rs::show_lists_a_catalog_behind_the_exclusive_reader_gate
 src/db/sqlite/migrate/tests.rs::migration_status_refuses_an_older_catalog_and_is_busy_during_a_migration	-> src/db/sqlite/admission/tests.rs::status_refuses_an_older_catalog_and_reports_a_busy_gate
 src/db/sqlite/migrate/tests/release.rs::newer_catalog_names_its_release_without_changing_either_image	-> src/db/sqlite.rs::database_that_is_not_a_current_catalog_is_refused_and_left_alone
@@ -124,9 +124,10 @@ src/engine/restore/tests/extended.rs::a_format_48_file_with_local_attributes_and
 src/db/sqlite/pack_supply.rs::chunk_supply_seeks_the_locations_of_one_chunk_without_sorting	-> src/db/sqlite/pack_supply.rs::chunk_supply_seeks_the_locations_of_one_chunk
 
 # Current-format admission
-tests/release_05.rs::the_binary_refuses_release_05_catalogs_and_publications	Release-specific compatibility was retired in favor of synthetic format refusals.
+src/engine/catalog_pages/tests.rs::a_newer_envelope_needs_a_newer_release_not_a_new_backup	-> src/engine/catalog_pages/tests.rs::a_newer_envelope_is_refused_by_its_format
+tests/release_05.rs::the_binary_refuses_release_05_catalogs_and_publications	The command checks for catalog refusals are covered by src/db/sqlite/admission/restart/hot.rs::commands_refuse_unsupported_catalogs_without_changes. The binary test against frozen release 0.5 artifacts was retired.
 src/db/sqlite.rs::catalogs_of_release_05_are_refused_without_changes	-> src/db/sqlite.rs::unsupported_catalog_is_refused_without_changes
-src/db/sqlite/admission/tests.rs::recovery_reads_a_clean_release_05_wal_identity_without_sidecars	-> src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone
+src/db/sqlite/admission/tests.rs::recovery_reads_a_clean_release_05_wal_identity_without_sidecars	Clean WAL refusals are covered by src/db/sqlite/admission/restart/hot.rs::commands_refuse_unsupported_catalogs_without_changes. Recovery skips marked unsupported peers in src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone.
 src/db/sqlite/probe.rs::immutable_probe_cannot_distinguish_release_05_wal_from_delete	-> src/db/sqlite.rs::refused_database_keeps_its_write_ahead_log
 src/engine/create.rs::new_and_edit_refuse_a_release_05_destination	-> src/engine/create.rs::new_and_edit_refuse_an_unsupported_marker
 src/engine/create.rs::new_enrolls_another_namespace_in_a_bucket_with_a_release_05_backup	-> src/engine/create.rs::new_enrolls_another_namespace_beside_an_unsupported_marker

@@ -86,7 +86,6 @@ fn classification(found: &CatalogFormat) -> String {
         CatalogFormat::Current => "Current".to_owned(),
         CatalogFormat::TooOld(n) => format!("TooOld({n})"),
         CatalogFormat::Newer(n) => format!("Newer({n})"),
-        CatalogFormat::Legacy => "Legacy".to_owned(),
         CatalogFormat::Foreign => "Foreign".to_owned(),
     }
 }

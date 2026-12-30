@@ -62,7 +62,9 @@ from their caller. `edit` and `new` take it themselves. Named writer
 admission checks the locked catalog before key lookup or a writable pool
 opens. Format 60 is the only format it admits. The probe checks a WAL
 catalog's main header before a pager read can initialize or change shared
-memory. Backup sets the format at creation.
+memory. Backup sets the format at creation. A non-empty WAL beside an
+empty main file, or beside a WAL-mode main header that fails the format
+check, stops the probe. Leave the catalog and its sidecars together.
 
 ## Catalog Installation
 
@@ -94,10 +96,13 @@ main/journal UID and GID and no set-ID bits on the journal: the bundled
 Unix VFS can chown even a read-only journal and thereby clear those bits.
 The pre-open checks and the opens are not atomic: the trusted directory
 and its ancestors must not be changed between them.
-Before touching the lock files, a writer refuses an unsupported catalog
-whose format can be established from its WAL-mode header or by a plain
-read in DELETE mode. An exact 776 on a hot DELETE catalog leaves the
-format to the trial under both locks.
+Before touching the lock files, a writer checks ownership and refuses an
+empty main file beside a non-empty WAL, a WAL-mode header that fails the
+format check beside a non-empty WAL, or an unsupported catalog whose
+format can be established. With a readable DELETE-mode header and no
+non-empty rollback journal, a leftover non-empty WAL makes the header
+decisive. An exact 776 on a hot DELETE catalog leaves the format to the
+trial under both locks.
 Only a second 776 triggers pair inspection. Relative to the held
 directory require two distinct regular files of the caller, opened
 nonblocking without following links, and unchanged name bindings. Require

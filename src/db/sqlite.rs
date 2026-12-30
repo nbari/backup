@@ -77,11 +77,6 @@ const APPLICATION_ID: i64 = 0x6263_6B70;
 const READ_ONLY: OpenFlags =
     OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 
-/// The table 0.1.x recorded versions in. It knew neither mark; its catalogs are
-/// recognised by this table, and because the table is called `Versions` now, a
-/// 0.1.x binary fails when it opens a current catalog instead of writing to it.
-const EARLIER_VERSIONS_TABLE: &str = "BackupVersions";
-
 /// A source file as a scan found it: its path, and the id of its content (the
 /// keyed hash of its bytes).
 /// What the stat cache has of the files of one directory that a scan may
@@ -3020,9 +3015,11 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     // A file with something in it is only looked at: it must already be a
     // catalog in this format, and a writable connection would change it (it
     // checkpoints a write-ahead log, for one).
-    if std::fs::metadata(db_path).is_ok_and(|metadata| metadata.len() > 0) {
+    if let Ok(metadata) = std::fs::metadata(db_path) {
         let conn = probe::open(db_path)?;
-        return check_catalog_format(&conn, db_path);
+        if metadata.len() > 0 {
+            return check_catalog_format(&conn, db_path);
+        }
     }
 
     // A catalog made here is the owner's alone, whatever the umask: it holds
@@ -3218,20 +3215,11 @@ fn application_id(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("PRAGMA application_id", [], |row| row.get(0))?)
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![table],
-        |row| row.get(0),
-    )?)
-}
-
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CatalogFormat {
     Current,
     TooOld(i64),
     Newer(i64),
-    Legacy,
     Foreign,
 }
 
@@ -3243,17 +3231,9 @@ fn classify(conn: &Connection) -> Result<CatalogFormat> {
         .then(|| conn.unchecked_transaction())
         .transpose()?;
     if application_id(conn)? != APPLICATION_ID {
-        return unmarked_format(conn);
+        return Ok(CatalogFormat::Foreign);
     }
     Ok(CatalogFormat::marked(format_number(conn)?))
-}
-
-fn unmarked_format(conn: &Connection) -> Result<CatalogFormat> {
-    Ok(if has_table(conn, EARLIER_VERSIONS_TABLE)? {
-        CatalogFormat::Legacy
-    } else {
-        CatalogFormat::Foreign
-    })
 }
 
 /// A catalog whose format this release does not support. Typed so that
@@ -3284,10 +3264,6 @@ impl CatalogFormat {
             Self::TooOld(format) | Self::Newer(format) => Err(UnsupportedFormat(format!(
                 "Catalog format {format} is not supported by this release of backup."
             ))
-            .into()),
-            Self::Legacy => Err(UnsupportedFormat(
-                "This catalog format is not supported by this release of backup.".to_owned(),
-            )
             .into()),
             Self::Foreign => Err(anyhow!("Not a backup catalog.")),
         }
@@ -3550,7 +3526,7 @@ fn unchanging_connection(db_path: &Path, refused: anyhow::Error) -> Result<(Read
             Err(rustix::io::Errno::NOENT) => false,
             Err(err)
                 if suffix == "-journal"
-                    && probe::impossible_journal(err, rustix::fs::CWD, Path::new(&beside)) =>
+                    && probe::impossible_sidecar(err, rustix::fs::CWD, Path::new(&beside)) =>
             {
                 false
             }
@@ -8397,11 +8373,7 @@ mod tests {
         let unsupported = |format: i64| format!("Catalog format {format} is not supported");
         let (too_new, too_old) = (unsupported(CATALOG_FORMAT + 1), unsupported(31));
         for (db_path, message, attempts) in [
-            (
-                &earlier,
-                "catalog format is not supported",
-                vec![open, initialize],
-            ),
+            (&earlier, "Not a backup catalog", vec![open, initialize]),
             (&later, too_new.as_str(), vec![open, initialize]),
             (&previous, too_old.as_str(), vec![open, initialize]),
             (
@@ -8777,6 +8749,8 @@ mod tests {
 
     #[test]
     fn refused_database_keeps_its_write_ahead_log() -> Result<()> {
+        use std::os::unix::fs::FileExt as _;
+
         let dir = crate::engine::testing::temp_config()?;
         let original = dir.path().join("original.db");
         let writer = Connection::open(&original)?;
@@ -8791,25 +8765,32 @@ mod tests {
         let wal_path = refused.join("t.db-wal");
         std::fs::copy(&original, &db_path)?;
         assert!(std::fs::copy(dir.path().join("original.db-wal"), &wal_path)? > 0);
-        let before = crate::engine::testing::tree(&refused)?;
-
-        for attempt in [
-            SqliteCatalog::open as Open,
-            SqliteCatalog::open_to_read,
-            SqliteCatalog::initialize,
+        for (mode, message) in [
+            (2, "cannot be told"),
+            (1, "Catalog format 97 is not supported"),
         ] {
-            let error = attempt(&db_path).err().context("opened format 97")?;
-            assert_eq!(
-                format!("{error:#}"),
-                "Catalog format 97 is not supported by this release of backup."
-            );
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)?
+                .write_all_at(&[mode, mode], 18)?;
+            let before = crate::engine::testing::tree(&refused)?;
+            for attempt in [
+                SqliteCatalog::open as Open,
+                SqliteCatalog::open_to_read,
+                SqliteCatalog::initialize,
+            ] {
+                let error = attempt(&db_path).err().context("opened format 97")?;
+                assert!(format!("{error:#}").contains(message), "{error:#}");
+                assert_eq!(error.is::<UnsupportedFormat>(), mode == 1);
+                assert_eq!(crate::engine::testing::tree(&refused)?, before);
+            }
+            let error = admission::refuse_unsupported_if_known(&db_path)
+                .err()
+                .context("accepted format 97")?;
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+            assert_eq!(error.is::<UnsupportedFormat>(), mode == 1);
             assert_eq!(crate::engine::testing::tree(&refused)?, before);
         }
-        let error = admission::refuse_unsupported_if_known(&db_path)
-            .err()
-            .context("accepted format 97")?;
-        assert!(error.is::<UnsupportedFormat>());
-        assert_eq!(crate::engine::testing::tree(&refused)?, before);
         drop(writer);
         Ok(())
     }
@@ -8820,7 +8801,6 @@ mod tests {
         let conn = Connection::open(catalog.db_path())?;
 
         // 0.1.x starts by looking at `BackupVersions` and adding a column to it.
-        assert!(!has_table(&conn, EARLIER_VERSIONS_TABLE)?);
         let error = conn
             .execute(
                 "ALTER TABLE BackupVersions ADD COLUMN completed_at INTEGER",

@@ -544,13 +544,16 @@ fn the_paged_head_authenticates_its_manifest_and_image() -> Result<()> {
 }
 
 #[test]
-fn a_newer_envelope_needs_a_newer_release_not_a_new_backup() -> Result<()> {
+fn a_newer_envelope_is_refused_by_its_format() -> Result<()> {
     for magic in [PIECE_MAGIC, MANIFEST_MAGIC] {
         let mut header = magic.to_vec();
-        header.push(FORMAT + 1);
+        let format = FORMAT + 1;
+        header.push(format);
         let err = error(read_format(&mut header.as_slice(), magic))?;
-        assert!(err.contains("newer release"), "{err}");
-        assert!(!err.contains("backup new"), "{err}");
+        assert!(
+            err.contains(&format!("format {format} is not supported")),
+            "{err}"
+        );
     }
     Ok(())
 }

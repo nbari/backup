@@ -115,10 +115,7 @@ fn commit_state(dir: &Path, state: &str) -> Result<()> {
         "unmarked" => conn.pragma_update(None, "application_id", 0)?,
         "legacy" => {
             conn.pragma_update(None, "application_id", 0)?;
-            conn.execute_batch(&format!(
-                "CREATE TABLE \"{}\" (x)",
-                crate::db::sqlite::EARLIER_VERSIONS_TABLE
-            ))?;
+            conn.execute_batch("CREATE TABLE BackupVersions (x)")?;
         }
         other => return Err(anyhow!("Unknown committed state {other}")),
     }

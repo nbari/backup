@@ -255,14 +255,10 @@ deletion; COMPLIANCE, unlike GOVERNANCE, has no key-based bypass.
   characters as `\xNN`, a literal backslash doubled, so the spelling is unique
   and takes one line. Destinations are text (a local path or an S3 target).
 - The SQLite application mark is `PRAGMA application_id` ("bckp") and
-  the format is `PRAGMA user_version`. `CATALOG_FORMAT` is the format this
-  build writes and `OLDEST_FORMAT` is the first it can migrate. The
-  project is a prototype with no users: a format change bumps both
-  together, with no migration step, so both are 47 and a catalog of
-  another format is refused (a backup made by an earlier release, 0.5.0
-  included, is made again with `backup new`). Heads (format 3) and catalog
-  envelopes (format 2) follow the same rule. Reads and ordinary opens
-  require the current format.
+  the format is `PRAGMA user_version`. The only supported catalog format is
+  `CATALOG_FORMAT` (60). Make a fresh backup with `backup new` when moving
+  from an unsupported format. Heads (format 3) and catalog envelopes
+  (format 2) also require the current format.
 - Format 47 adds `Destinations.s3_retention_mode` and `s3_retention_days` (both or neither;
   COMPLIANCE or GOVERNANCE and 1 to 365 days; only S3 and detached rows): the
   explicit Object Lock retention of an S3 destination, local operational data
@@ -282,19 +278,6 @@ deletion; COMPLIANCE, unlike GOVERNANCE, has no key-based bypass.
   `recipient_id` order (`publication_recipients`, read once when the
   attempt is made). `Keys`, `KeyWraps` and `Config` keep their shape. Recovery identifies peer catalogs from the mark, format and
   stable `Config.public_key` encoding in one snapshot.
-- The ordered migration list, empty while the oldest and current formats
-  coincide and kept for the day formats have to be carried forward, has
-  one transaction per format increment
-  ([#25](https://github.com/nbari/backup/issues/25)). The writer holds both
-  locks while it checks the source schema and foreign keys, keeps a synced
-  single-file SQLite snapshot and applies the steps. Every step checks
-  foreign keys, the target schema and surviving `sqlite_sequence` values
-  before committing its new format. Checkpointing between steps limits
-  write-ahead log growth. The successor can resume at a committed step.
-  The private image assembled by recovery goes through the same steps
-  in place, with no local copy. The recorded commitment still names the
-  fetched image. Published artifacts and pending publication bytes
-  describe their original images. A migration does not owe a publication.
 
 ## 5. Design properties & tradeoffs
 
@@ -1510,7 +1493,7 @@ current format.
   every call says so until a fresh publication is acknowledged), the version
   is not dated more than five minutes ahead of the clock, and it is not
   older than `--max-age`; exit 0 when ok, 1 when not (after the reasons), 75
-  while a migration runs. A rotated disk that is away does not seal the
+  while a writer holds the reader lock exclusively. A rotated disk that is away does not seal the
   latest version: with `--allow-behind`, a destination that can hold records
   (a disk or an S3 one: the rule reads the catalog alone) and does not seal
   it is no reason while the newest version it seals (`LATEST_SEALED`, one
@@ -1608,10 +1591,9 @@ current format.
   not free while something of a failed or abandoned run still writes to the
   catalog or puts a blob in place (the skipped-files log, a diagnostics file,
   is outside this guarantee). Readers share `<name>.read` for the lifetime
-  of open catalog connections. An older supported format requires the
-  migration to take `<name>.read` exclusively after taking `<name>.lock`.
-  The migration releases the reader lock before the writing command opens
-  the catalog normally. Both lock files stay in place.
+  of open catalog connections. A writer performing rollback takes
+  `<name>.read` exclusively after taking `<name>.lock` and holds both locks
+  for the rest of the command. Both lock files stay in place.
 
 ## 9. Future / deferred
 
@@ -1770,8 +1752,6 @@ the least risk; nothing in a later phase blocks an earlier one.
       healthy destination after comparing it with the recorded digest, else work
       from an unrecorded copy that matches, else re-seal from source); `--deep` reads
       and re-hashes every recorded copy (§8)
-- [ ] Ordered catalog migrations, before the first release meant for real
-      backups (§4, #25)
 - [x] `prune` + GFS retention, with an optional separate delete-capable S3 credential (§8, #44, #57)
       Versioned and Object Lock reclamation remains #39.
 

@@ -1,5 +1,5 @@
 //! A legacy installation is a `new` catalog folded into a standalone DELETE
-//! database. No migration copy authorizes any of the commands exercised here.
+//! database. These commands roll back the original catalog in place.
 #[path = "rollback_commands/crash.rs"]
 mod crash;
 #[path = "rollback_commands/terminal.rs"]
@@ -237,6 +237,85 @@ fn destination_enrollment_checks_the_matching_reader_gate() -> Result<()> {
     assert!(
         listing.contains(&backup::utils::format::escaped_path(&target)),
         "{listing}"
+    );
+    Ok(())
+}
+
+#[test]
+fn show_lists_other_backups_beside_an_unmarked_catalog_in_either_mode() -> Result<()> {
+    let backup = Backup::new()?;
+    let legacy = backup.cfg.join("legacy.db");
+    Connection::open(&legacy)?.execute_batch("CREATE TABLE BackupVersions (version_id INTEGER)")?;
+    for mode in ["delete", "wal"] {
+        Connection::open(&legacy)?.pragma_update(None, "journal_mode", mode)?;
+        let before = fs::read(&legacy)?;
+        let out = command(&backup.cfg, &["show"]).output()?;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8(out.stdout)?.contains("Backup: t"));
+        let error = String::from_utf8(out.stderr)?;
+        assert!(
+            error.contains("legacy.db") && error.contains("Not a backup catalog."),
+            "{error}"
+        );
+        assert_eq!(fs::read(&legacy)?, before);
+        for sidecar in [
+            "legacy.db-wal",
+            "legacy.db-shm",
+            "legacy.db-journal",
+            "legacy.read",
+        ] {
+            assert!(!backup.cfg.join(sidecar).try_exists()?, "{mode}, {sidecar}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn show_reports_each_unreadable_catalog_before_the_summary() -> Result<()> {
+    let backup = Backup::new()?;
+    let original = backup.root.join("unmarked.db");
+    let conn = Connection::open(&original)?;
+    conn.execute_batch("CREATE TABLE t(x)")?;
+    let unmarked = backup.cfg.join("unmarked.db");
+    fs::copy(&original, &unmarked)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; INSERT INTO t VALUES (1);",
+    )?;
+    let wal = fs::read(original.with_file_name("unmarked.db-wal"))?;
+    assert!(wal.len() > 32, "Fixture WAL has no frames");
+    fs::write(backup.cfg.join("unmarked.db-wal"), &wal)?;
+    fs::write(backup.cfg.join("empty.db"), [])?;
+    fs::write(backup.cfg.join("empty.db-wal"), &wal)?;
+
+    let out = command(&backup.cfg, &["show"])
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .output()?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8(out.stdout)?.contains("Backup: t"));
+    let errors = String::from_utf8(out.stderr)?;
+    let lines: Vec<_> = errors.lines().collect();
+    let [first, second, summary] = lines.as_slice() else {
+        anyhow::bail!("Expected two refusals and one summary: {errors}");
+    };
+    for (name, message) in [
+        ("unmarked.db", "Not a backup catalog."),
+        ("empty.db", "empty beside a non-empty write-ahead log"),
+    ] {
+        assert!(
+            [first, second].into_iter().any(|line| {
+                line.starts_with("Error: Cannot read")
+                    && line.contains(name)
+                    && line.contains(message)
+            }),
+            "{errors}"
+        );
+        assert_eq!(fs::read(backup.cfg.join(format!("{name}-wal")))?, wal);
+        assert!(!backup.cfg.join(format!("{name}-shm")).try_exists()?);
+    }
+    assert_eq!(
+        *summary,
+        "Error: Could not read all backup catalogs (2 failed)."
     );
     Ok(())
 }

@@ -115,8 +115,7 @@ fn hot_trial_writer() -> Result<()> {
             format!("Catalog format {committed} is not supported by this release of backup.")
         }
         "foreign" => "a foreign database".to_owned(),
-        "unmarked" => "an unmarked database".to_owned(),
-        "legacy" => "This catalog format is not supported by this release of backup.".to_owned(),
+        "unmarked" | "legacy" => "an unmarked database".to_owned(),
         _ => anyhow::bail!("unexpected fixture state {state}"),
     };
     if recoverable {
@@ -144,7 +143,7 @@ fn hot_trial_writer() -> Result<()> {
         let err = refusal(result)?;
         let message = format!("{err:#}");
         assert!(message.contains(&expected), "{state}: {message}");
-        if matches!(state.as_str(), "newer" | "below" | "legacy") {
+        if matches!(state.as_str(), "newer" | "below") {
             assert_eq!(message, expected);
         } else {
             assert!(

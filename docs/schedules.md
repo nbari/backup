@@ -23,8 +23,8 @@ exit 3, the script logs that paths were missing or unreadable, or files
 remained torn. It still runs `status` and returns 3, even if that check
 also fails. Other run failures end the job immediately with their exit
 status. When the run returns 0 or 75, the script returns the result of
-`status`. A `status` that exits 75 could not read the catalog, for example
-while an upgrade runs. Capacity notices go to stderr even with `-q`.
+`status`. A `status` that exits 75 found a writer holding the catalog's
+reader lock exclusively after rollback. Capacity notices go to stderr even with `-q`.
 A monitor reading JSON can alert on [capacity pressure](monitoring.md#destination-capacity)
 independently of backup health. For an S3 limit, supply the same
 `--s3-limit DESTINATION BYTES` on each scheduled run or check that needs it.

@@ -403,6 +403,12 @@ backup is handed off again or pruned:
 
 ## Interrupted catalog writes
 
+Recovery into a configuration directory stops if a catalog there is empty
+beside a non-empty write-ahead log, or if a WAL-mode catalog's header fails
+the format check and its write-ahead log is non-empty. Leave the catalog
+and its sidecars together and use `--config` to recover into a separate,
+empty directory. Do not use both catalogs to write to the destinations.
+
 **If SQLite says the catalog needs rollback processing**, leave the
 catalog and its sidecars (including `NAME.db-journal`) together. The owner
 can try `backup run NAME` in a writable configuration. An interrupted

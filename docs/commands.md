@@ -155,7 +155,8 @@ includes the same history for the latest completed version.
 ## backup show
 
 Lists the backups. With a name it shows that one, and checks the mount points
-recorded for its sources.
+recorded for its sources. If a catalog cannot be read, the listing continues
+with the other backups. A read error names the catalog and sets exit status 1.
 
 ```sh
 backup show

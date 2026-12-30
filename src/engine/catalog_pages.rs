@@ -274,9 +274,6 @@ fn read_format(reader: &mut impl Read, magic: [u8; 8]) -> Result<()> {
 }
 
 fn require_format(kind: &str, format: u8, current: u8) -> Result<()> {
-    if format > current {
-        anyhow::bail!("a {kind} of format {format} needs a newer release");
-    }
     ensure!(
         format == current,
         "a {kind} of format {format} is not supported by this release of backup"

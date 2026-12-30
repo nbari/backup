@@ -1,4 +1,4 @@
-//! Check the rollback journal before a plain read-only catalog probe.
+//! Check the sidecars and main header before a read-only pager probe.
 
 use crate::utils::format::escaped_path;
 use anyhow::{Context, Result};
@@ -18,41 +18,85 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
 }
 
 pub(super) fn open_at(directory: impl AsFd, entry: &Path, path: &Path) -> Result<Connection> {
-    let conn = checked_open(directory, entry, path)?;
-    if let Some((JournalMode::Wal, format)) = header_format(&conn) {
-        format.require_current()?;
-    }
-    Ok(conn)
+    Ok(checked_open(directory, entry, path)?.0)
 }
 
 /// Refuse a recognizable incompatible catalog before touching the writer locks.
 /// A hot rollback journal can hide the committed format. Leave that case to
 /// the private rollback trial under the existing admission locks.
 pub(crate) fn refuse_unsupported_if_known(path: &Path) -> Result<()> {
-    let classification = (|| {
-        let path = path.canonicalize().ok()?;
-        if !std::fs::metadata(&path).ok()?.is_file() {
-            return None;
-        }
-        let conn = checked_open(fs::CWD, &path, &path).ok()?;
-        match header_format(&conn)? {
-            (JournalMode::Wal, format) => Some(format),
-            (
-                JournalMode::Delete,
-                super::CatalogFormat::TooOld(_) | super::CatalogFormat::Newer(_),
-            ) => super::classify(&conn).ok(),
-            _ => None,
-        }
-    })();
-    classification.map_or(Ok(()), super::CatalogFormat::require_current)
+    let Ok(path) = path.canonicalize() else {
+        return Ok(());
+    };
+    if !path.is_file() {
+        return Ok(());
+    }
+    let (conn, header) = checked_open(fs::CWD, &path, &path)?;
+    if let Some((
+        JournalMode::Delete,
+        super::CatalogFormat::TooOld(_) | super::CatalogFormat::Newer(_),
+    )) = header
+        && let Ok(format) = super::classify(&conn)
+    {
+        format.require_current()?;
+    }
+    Ok(())
 }
 
-fn checked_open(directory: impl AsFd, entry: &Path, path: &Path) -> Result<Connection> {
-    check_journal(directory, entry, path)?;
-    Ok(Connection::open_with_flags(path, super::READ_ONLY)?)
+fn checked_open(
+    directory: impl AsFd,
+    entry: &Path,
+    path: &Path,
+) -> Result<(Connection, Option<(JournalMode, super::CatalogFormat)>)> {
+    use super::CatalogFormat::Current;
+
+    let has_journal = check_journal(&directory, entry, path)?;
+    if fs::statat(&directory, entry, AtFlags::empty())?.st_size == 0 {
+        anyhow::ensure!(
+            !nonempty_wal(&directory, entry, path)?,
+            "The catalog {} is empty beside a non-empty write-ahead log. Leave the catalog and its sidecars together.",
+            escaped_path(path)
+        );
+    }
+    let conn = Connection::open_with_flags(path, super::READ_ONLY)?;
+    let header = header_format(&conn);
+    match header {
+        Some((JournalMode::Wal, format)) if format != Current => {
+            anyhow::ensure!(
+                !nonempty_wal(&directory, entry, path)?,
+                "The format of {} cannot be told from its header while it has a non-empty write-ahead log. Leave the catalog and its sidecars together.",
+                escaped_path(path)
+            );
+            format.require_current()?;
+        }
+        Some((JournalMode::Delete, format)) if format != Current && !has_journal => {
+            // A leftover WAL would make the pager open it even in DELETE mode.
+            if nonempty_wal(&directory, entry, path)? {
+                format.require_current()?;
+            }
+        }
+        _ => {}
+    }
+    Ok((conn, header))
 }
 
-fn check_journal(directory: impl AsFd, entry: &Path, path: &Path) -> Result<()> {
+fn nonempty_wal(directory: impl AsFd, entry: &Path, path: &Path) -> Result<bool> {
+    let mut wal = entry.as_os_str().to_owned();
+    wal.push("-wal");
+    match fs::statat(&directory, &wal, AtFlags::empty()) {
+        Ok(stat) => Ok(stat.st_size > 0),
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) if impossible_sidecar(err, &directory, Path::new(&wal)) => Ok(false),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Cannot inspect the write-ahead log of {}. Leave the catalog and its sidecars together",
+                escaped_path(path)
+            )
+        }),
+    }
+}
+
+fn check_journal(directory: impl AsFd, entry: &Path, path: &Path) -> Result<bool> {
     let mut journal = entry.as_os_str().to_owned();
     journal.push("-journal");
     let inspect = || {
@@ -85,14 +129,14 @@ fn check_journal(directory: impl AsFd, entry: &Path, path: &Path) -> Result<()> 
                     main.st_gid
                 );
             }
+            Ok(stat.st_size > 0)
         }
-        Err(Errno::NOENT) => (),
+        Err(Errno::NOENT) => Ok(false),
         // A name longer than the directory allows cannot be a journal there.
         // Any other cause of the same error is still the caller's to see.
-        Err(err) if impossible_journal(err, &directory, Path::new(&journal)) => {}
-        Err(err) => return Err(err).with_context(inspect),
+        Err(err) if impossible_sidecar(err, &directory, Path::new(&journal)) => Ok(false),
+        Err(err) => Err(err).with_context(inspect),
     }
-    Ok(())
 }
 
 // SQLite can change shared memory even on a read-only WAL connection.
@@ -151,15 +195,15 @@ fn header_format(conn: &Connection) -> Option<(JournalMode, super::CatalogFormat
     Some((mode, format))
 }
 
-pub(super) fn impossible_journal(err: Errno, directory: impl AsFd, journal: &Path) -> bool {
-    err == Errno::NAMETOOLONG && matches!(exceeds_name_limit(directory, journal), Ok(true))
+pub(super) fn impossible_sidecar(err: Errno, directory: impl AsFd, sidecar: &Path) -> bool {
+    err == Errno::NAMETOOLONG && matches!(exceeds_name_limit(directory, sidecar), Ok(true))
 }
 
 // Indeterminate limits (including -1 without errno) prove nothing.
-fn exceeds_name_limit(directory: impl AsFd, journal: &Path) -> Result<bool> {
+fn exceeds_name_limit(directory: impl AsFd, sidecar: &Path) -> Result<bool> {
     use std::os::fd::AsRawFd as _;
-    let name = journal.file_name().context("Journal has no name")?;
-    let parent = journal
+    let name = sidecar.file_name().context("Sidecar has no name")?;
+    let parent = sidecar
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
     let held = parent
@@ -183,6 +227,42 @@ mod tests {
     use super::*;
 
     const LONGEST: usize = 248;
+
+    #[test]
+    fn bundled_sqlite_unlinks_a_wal_beside_an_empty_main_file() -> Result<()> {
+        let home = crate::engine::testing::temp_config()?;
+        let path = home.path().join("empty.db");
+        let wal = home.path().join("empty.db-wal");
+        std::fs::write(&path, [])?;
+        std::fs::write(&wal, b"nonempty WAL")?;
+
+        let conn = Connection::open_with_flags(&path, crate::db::sqlite::READ_ONLY)?;
+        assert!(wal.try_exists()?);
+        assert_eq!(crate::db::sqlite::application_id(&conn)?, 0);
+        assert!(!wal.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_catalog_keeps_its_wal_when_refused() -> Result<()> {
+        use crate::{db::sqlite, engine::testing};
+
+        let home = testing::temp_config()?;
+        let path = home.path().join("empty.db");
+        std::fs::write(&path, [])?;
+        std::fs::write(home.path().join("empty.db-wal"), b"nonempty WAL")?;
+        let before = testing::tree(home.path())?;
+        for result in [
+            sqlite::SqliteCatalog::open_to_read(&path).map(|_| ()),
+            sqlite::recovery_public_key(&path).map(|_| ()),
+            sqlite::create_metadata_schema(&path),
+        ] {
+            let error = result.err().context("accepted the empty catalog")?;
+            assert!(format!("{error:#}").contains("empty beside a non-empty write-ahead log"));
+            assert_eq!(testing::tree(home.path())?, before);
+        }
+        Ok(())
+    }
 
     fn catalog(directory: &Path, length: usize) -> Result<std::path::PathBuf> {
         let path = directory.join(format!("{}.db", "c".repeat(length - ".db".len())));

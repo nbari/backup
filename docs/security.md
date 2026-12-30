@@ -117,12 +117,9 @@ host that somebody else controls at that moment can read the phrase.
   If the two owners differ, stop backup commands and have the administrator
   determine who should own both before changing ownership.
 
-  A run as root with 0.5.1 may have left `.NAME.publish` and its contents,
-  `NAME.lock`, `NAME.read`, `NAME.wkey`, `.NAME.tmp.wkey` or disk directories
-  and objects owned by root. Nothing is automatically given back. Stop backup commands, check
-  which files and directories belong to this backup (including any hard
-  links), and ask root to give those entries back to their intended owner
-  with `chown`. Paths in messages are for display, not shell quoting.
+  If backup files or directories are owned by root, stop backup commands and
+  check which entries belong to this backup, including any hard links. Ask the
+  administrator to return those entries to their intended owner with `chown`.
 - **Local file modes:** a new configuration directory is `0700`. Except for
   the reader lock, new files in it are `0600` (a umask can only take more away):
   the catalog (SQLite gives its `-wal` and `-shm` the same mode), the
@@ -161,8 +158,7 @@ host that somebody else controls at that moment can read the phrase.
   Everything else that is there keeps its mode: the configuration
   directory, the catalog, its `-wal` and `-shm`, the reader lock
   (`NAME.read`, made with the catalog's mode), the lock, the key cache and
-  the publication state (earlier releases made them with the umask,
-  commonly `0755` and `0644`). The catalog is told, not changed: `new`,
+  the publication state. The catalog is told, not changed: `new`,
   `run` and `recover` say once, on standard error (not with `-q`), when it
   can be read by other users: `NAME.db is readable by other users (mode
   0644) and holds every path in plain text: chmod 600 it, and chmod 700 its

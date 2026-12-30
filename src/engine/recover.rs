@@ -214,14 +214,11 @@ impl Recovery {
             )
         })?;
         let db_path = config_dir.join(format!("{name}.db"));
+        let wkey_path = wkey::wkey_path(&config_dir, name);
+        ensure_names_free(&db_path, &wkey_path, name, PlaceFor::Recover)?;
         let lock = CatalogLock::try_acquire(&config_dir, name)?;
         Staging::remove_left(&config_dir, name)?;
-        ensure_names_free(
-            &db_path,
-            &wkey::wkey_path(&config_dir, name),
-            name,
-            PlaceFor::Recover,
-        )?;
+        ensure_names_free(&db_path, &wkey_path, name, PlaceFor::Recover)?;
         Ok(Self {
             config_dir,
             name: name.to_string(),
@@ -1488,7 +1485,7 @@ fn catalog_of(config_dir: &Path, keys: &Identity) -> Result<Option<String>> {
         let key = recovery_public_key(&path).with_context(|| {
             format!(
                 "Cannot tell whether the backup \"{name}\" in this configuration directory \
-                     is this one"
+                     is this one. Recover into a new, empty directory with `--config`."
             )
         })?;
         if key.is_some_and(|key| key.as_bytes() == keys.public_key.as_bytes()) {
@@ -3355,6 +3352,7 @@ mod tests {
             db::sqlite::CATALOG_FORMAT,
             engine::{catalog_pages::testing as pages, testing::tree},
         };
+        use std::os::unix::fs::FileExt as _;
         let fx = fixture().await?;
         let cfg = fx.other_host("recovery-with-peer")?;
         let peer = cfg.join("peer.db");
@@ -3368,6 +3366,11 @@ mod tests {
         )?;
         fs::copy(&original, &peer)?;
         fs::copy(original.with_file_name("peer-original.db-wal"), &peer_wal)?;
+        // A DELETE catalog with a leftover WAL still declares its format.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&peer)?
+            .write_all_at(&[1, 1], 18)?;
         let saved = (fs::read(&peer)?, fs::read(&peer_wal)?);
 
         let snapshot = fx.tmp.path().join("published-image");
@@ -3397,6 +3400,73 @@ mod tests {
             local.head_evidence(source.id, 2)?.image_commitment,
             Some(head.image_commitment)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_stops_at_a_peer_whose_wal_can_hold_the_current_format() -> Result<()> {
+        use crate::{
+            db::sqlite::{CATALOG_FORMAT, UnsupportedFormat, recovery_public_key},
+            engine::{catalog_pages::testing as pages, testing::tree},
+        };
+        use std::os::unix::fs::FileExt as _;
+
+        let fx = fixture_of(1).await?;
+        let original = fx.tmp.path().join("peer-original.db");
+        pages::snapshot(&fx.cfg, &original)?;
+        let writer = rusqlite::Connection::open(&original)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE pending (value INTEGER);",
+        )?;
+        let wal = original.with_file_name("peer-original.db-wal");
+
+        for (offset, damage) in [(60, 97_i32), (68, 0)] {
+            let dir = fx.other_host(&format!("peer-damaged-at-{offset}"))?;
+            let peer = dir.join("peer.db");
+            let peer_wal = dir.join("peer.db-wal");
+            fs::copy(&original, &peer)?;
+            fs::copy(&wal, &peer_wal)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&peer)?
+                .write_all_at(&damage.to_be_bytes(), offset)?;
+
+            let control = fx.tmp.path().join("control.db");
+            fs::copy(&peer, &control)?;
+            fs::copy(&peer_wal, control.with_file_name("control.db-wal"))?;
+            let conn = rusqlite::Connection::open(&control)?;
+            let format: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            assert_eq!(format, CATALOG_FORMAT);
+            drop(conn);
+            assert_eq!(
+                recovery_public_key(&control)?,
+                Some(pages::keys(&fx.phrase)?.identity.public_key)
+            );
+
+            let recovery = Recovery::begin(&dir, "t")?;
+            let before = tree(&dir)?;
+            let from = fx.dest(0)?.to_str().context("Destination path")?;
+            let err = recovery
+                .recover(
+                    from,
+                    None,
+                    || Ok(Zeroizing::new(fx.phrase.clone())),
+                    |_| anyhow::bail!("Unexpected recovery confirmation"),
+                )
+                .await
+                .err()
+                .context("installed a second catalog")?;
+            assert!(!err.is::<UnsupportedFormat>(), "{err:#}");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("\"peer\"")
+                    && message.contains("cannot be told")
+                    && message.contains("Recover into a new, empty directory with `--config`"),
+                "{message}"
+            );
+            assert_eq!(tree(&dir)?, before);
+        }
         Ok(())
     }
 

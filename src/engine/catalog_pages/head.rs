@@ -353,9 +353,10 @@ mod tests {
         *later.get_mut(8).context("short head")? = 4;
         retag(&mut later, HEAD_DOMAIN);
         let err = decode(&later).err().context("accepted format 4")?;
-        assert!(err.to_string().contains("format 4"), "{err:#}");
-        assert!(err.to_string().contains("newer release"), "{err:#}");
-        assert!(!err.to_string().contains("backup new"), "{err:#}");
+        assert_eq!(
+            err.to_string(),
+            "a paged head of format 4 is not supported by this release of backup"
+        );
 
         let mut other = head.encode(&key(), &[])?;
         *other.first_mut().context("short head")? ^= 1;
