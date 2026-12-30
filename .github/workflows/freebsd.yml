@@ -48,4 +48,4 @@ jobs:
             rustc --version
             cp -R "$GITHUB_WORKSPACE" /home/ci/backup
             chown -R ci /home/ci/backup
-            su -l ci -c 'cd backup && RUST_BACKTRACE=1 cargo test --locked'
+            su -l ci -c 'cd backup && RUST_BACKTRACE=1 cargo test --locked --no-fail-fast'

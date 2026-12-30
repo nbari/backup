@@ -3511,6 +3511,12 @@ mod tests {
         Ok(std::fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
     }
 
+    /// New files can inherit a directory group that the test process cannot give.
+    fn set_file_group(file: &File) -> Result<()> {
+        rustix::fs::fchown(file, None, Some(rustix::process::getegid()))?;
+        Ok(())
+    }
+
     /// Every temporary file of a restore that is left below `root`.
     fn leftovers(root: &Path) -> Result<Vec<PathBuf>> {
         let mut left = Vec::new();
@@ -3824,6 +3830,7 @@ mod tests {
         let path = dir.path().join("program");
         std::fs::write(&path, b"x")?;
         let file = File::open(&path)?;
+        set_file_group(&file)?;
         // Root's, with a group no one restoring here is one of.
         let given = apply(&file, &recorded(0o6770, 0, 0x7fff_fff0), false)?;
         assert!(matches!(given, Given::Less(Taken { mode: 0o0700, .. })));
@@ -5476,10 +5483,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("file");
         std::fs::write(&path, b"x")?;
-        let me = std::fs::metadata(&path)?;
+        let file = File::open(&path)?;
+        set_file_group(&file)?;
+        let me = file.metadata()?;
         let as_root = rustix::process::geteuid().is_root();
         let mine = recorded(0o640, me.uid(), me.gid());
-        apply(&File::open(&path)?, &mine, as_root)?;
+        apply(&file, &mine, as_root)?;
         let stat = rustix::fs::stat(&path)?;
         assert!(as_restored(&stat, &mine, as_root, true));
         assert!(is_own(&stat, &mine));
