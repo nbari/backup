@@ -100,3 +100,104 @@ pub fn catalog_code(input: &[u8]) {
         }));
     }
 }
+
+pub fn sealed_stream(input: &[u8]) {
+    use super::sealed_stream::{StreamLength, open};
+
+    let Some((len, wire)) = input.split_first_chunk::<8>() else {
+        return;
+    };
+    let key = super::known_bytes::<32>(
+        "638c3e50ddad99b0d238c992d23a20a8669c081a9b97af5dfd284ad4b8f77bae",
+    );
+    if let (Ok(length), Ok(key)) = (StreamLength::from_sealed(u64::from_be_bytes(*len)), key) {
+        assert_eq!(StreamLength::from_plain(length.plain()).ok(), Some(length));
+        let _ = open(wire, length, &key, b"frame vector");
+    }
+}
+
+pub fn chunk_encoding(input: &[u8]) {
+    use super::{
+        chunk::{Encoding, MAX_CHUNK_LEN, seal_payload},
+        tree::{ChunkIdKey, Codec, PackKey},
+    };
+
+    let Some((length, input)) = input.split_first_chunk::<4>() else {
+        return;
+    };
+    let Some((&mode, data)) = input.split_first() else {
+        return;
+    };
+    let key = PackKey::from_bytes(&[11; 32]);
+    let naming = ChunkIdKey::from_bytes(&[12; 32]);
+    let id = blake3::hash(data);
+    let Ok(codec) = Codec::try_from(mode & 3) else {
+        return;
+    };
+    if data.is_empty() || data.len() > MAX_CHUNK_LEN {
+        return;
+    }
+    let mut wire = data.to_vec();
+    // Authenticate mutated payloads on one path so they reach the decoder.
+    if mode & 4 == 0 && seal_payload(&mut wire, &key, 0, &id, codec).is_err() {
+        return;
+    }
+    let record = Encoding {
+        id,
+        codec,
+        sequence: 0,
+        plain_len: u32::from_be_bytes(*length) as usize,
+        sealed_len: wire.len(),
+        hash: blake3::hash(&wire),
+    };
+    let _ = record.open(&wire, &key, &naming);
+}
+
+pub fn inner_frame(input: &[u8]) {
+    use super::inner_frame::InnerFrame;
+
+    let _ = InnerFrame::decode(input, input.len() as u64, 1 << 20);
+}
+
+pub fn pack(input: &[u8]) {
+    use super::pack::{PackDigest, PackExtent};
+
+    let Some((body, tail)) = input.split_first_chunk::<8>() else {
+        return;
+    };
+    let Some((len, tail)) = tail.split_first_chunk::<8>() else {
+        return;
+    };
+    let Some((hash, wire)) = tail.split_first_chunk::<32>() else {
+        return;
+    };
+    let Ok(extent) = PackExtent::new(u64::from_be_bytes(*body), u64::from_be_bytes(*len)) else {
+        return;
+    };
+    let digest = PackDigest {
+        extent,
+        hash: blake3::Hash::from_bytes(*hash),
+    };
+    let _ = digest.verify(wire);
+    let max = extent.object_len() + 1;
+    let ranges = wire.as_chunks::<8>().0.iter().map(|entry| {
+        let (start, end) = entry.split_at(4);
+        let start = start.try_into().map_or(0, u32::from_be_bytes);
+        let end = end.try_into().map_or(0, u32::from_be_bytes);
+        u64::from(start) % max..u64::from(end) % max
+    });
+    let _ = extent.check_encodings(ranges.clone());
+    if let Ok(merged) = extent.read_ranges(ranges) {
+        assert!(
+            merged
+                .iter()
+                .all(|r| r.start < r.end && r.end <= extent.object_len())
+        );
+        assert!(merged.windows(2).all(|pair| {
+            let Some([first, second]) = pair.first_chunk::<2>() else {
+                return false;
+            };
+            first.end + 256 * 1024 < second.start
+        }));
+    }
+}

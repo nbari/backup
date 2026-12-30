@@ -40,3 +40,31 @@ path = "fuzz_targets/wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sealed_stream"
+path = "fuzz_targets/sealed_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk_encoding"
+path = "fuzz_targets/chunk_encoding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inner_frame"
+path = "fuzz_targets/inner_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pack"
+path = "fuzz_targets/pack.rs"
+test = false
+doc = false
+bench = false

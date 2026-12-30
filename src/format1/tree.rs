@@ -89,11 +89,23 @@ public_value!(KeyIdent, 16);
 public_value!(PackSalt, 16);
 public_value!(Canary, 16);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Codec {
     Raw = 0,
     Zstd = 1,
+}
+
+impl TryFrom<u8> for Codec {
+    type Error = Error;
+
+    fn try_from(byte: u8) -> Result<Self> {
+        match byte {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Zstd),
+            _ => Err(Error::Suite),
+        }
+    }
 }
 
 /// A recovery phrase used as a recipient.

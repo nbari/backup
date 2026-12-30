@@ -44,7 +44,7 @@ fn values() -> TestResult<&'static serde_json::Map<String, Value>> {
         .ok_or_else(|| "missing fixture cases".into())
 }
 
-fn group(kind: &str, count: usize) -> TestResult<Vec<&'static str>> {
+pub(super) fn group(kind: &str, count: usize) -> TestResult<Vec<&'static str>> {
     let names: Vec<_> = values()?
         .iter()
         .filter(|(_, value)| value.get("kind").and_then(Value::as_str) == Some(kind))
@@ -76,7 +76,7 @@ fn check_content_id(key: &ContentIdKey) -> TestResult {
     check("file.many_id", actual.as_bytes())
 }
 
-fn phrase(name: &str) -> TestResult<Words> {
+pub(super) fn phrase(name: &str) -> TestResult<Words> {
     Ok(Words::parse(SecretText::new(
         string(target(name)?)?.to_owned(),
     ))?)
@@ -1093,20 +1093,27 @@ fn check_secret_text(actual: &str, expected: &str) {
 #[test]
 fn fixture_inventory() -> TestResult {
     assert_eq!(number(vectors()?, "format")?, 1);
-    assert_eq!(values()?.len(), 200);
+    assert_eq!(values()?.len(), 250);
     for (kind, count) in [
         ("browse_refusal", 1),
         ("certificate", 4),
         ("certificate_message", 4),
+        ("chunk", 2),
+        ("chunk_refusal", 2),
         ("code", 5),
         ("code_refusal", 3),
         ("composite_input", 13),
         ("composite_public", 3),
         ("derive_hash", 2),
         ("ed_anchor", 1),
+        ("export", 1),
+        ("export_extent", 2),
+        ("export_output_refusal", 1),
         ("expand", 48),
         ("extract", 3),
         ("fingerprint", 1),
+        ("frame", 4),
+        ("frame_refusal", 4),
         ("gear_words", 1),
         ("hash", 1),
         ("hash_xof", 1),
@@ -1123,12 +1130,21 @@ fn fixture_inventory() -> TestResult {
         ("mnemonic_input", 1),
         ("mnemonic_refusal", 3),
         ("namespace", 1),
+        ("manifest", 1),
+        ("map", 2),
+        ("nonce", 1),
+        ("pack", 1),
+        ("pack_refusal", 1),
+        ("padme", 22),
+        ("piece", 2),
         ("published_aead", 1),
         ("published_bip39", 1),
         ("published_hpke", 1),
         ("published_hpke_base", 1),
         ("published_xwing", 1),
         ("seed", 3),
+        ("sealed_piece_refusal", 2),
+        ("sqlite", 2),
         ("slice", 4),
         ("slot_refusal", 1),
         ("text", 4),

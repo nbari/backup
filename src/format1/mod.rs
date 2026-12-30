@@ -28,13 +28,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chunk;
+mod compression;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzz;
 mod hkdf;
 pub mod hpke;
+pub mod inner_frame;
 pub mod kem;
+pub mod pack;
+pub mod padding;
 pub mod random;
+pub mod sealed_stream;
 pub mod sign;
 pub mod text;
 pub mod tree;

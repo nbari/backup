@@ -3,11 +3,16 @@ use std::sync::OnceLock;
 use serde_json::Value;
 
 mod anchors;
+mod chunk_timing;
+mod chunks;
 mod interoperability;
+mod packs;
 mod published;
 mod refusals;
+mod streams;
 mod timings;
 mod vectors;
+mod wire_vectors;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

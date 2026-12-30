@@ -3,6 +3,7 @@ use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use super::chunk::ChunkSealer;
 use super::kem::{ENCAPSULATION_LEN, Encapsulation, RecipientKey, SharedSecret};
 use super::random;
 use super::sign::{BackupId, CertifiedTerm};
@@ -212,12 +213,24 @@ pub struct Session {
     psk: WrapSecret,
     ident: SessionIdent,
     key: SessionKey,
+    next_chunk_sequence: Option<u64>,
 }
 
 impl Session {
     #[must_use]
     pub fn ident(&self) -> &SessionIdent {
         &self.ident
+    }
+
+    /// Derive a fresh pack key and borrow the session's sealing sequence.
+    ///
+    /// # Errors
+    /// Refuses a session opened from a wrap, or failed randomness or derivation.
+    pub fn chunk_sealer(&mut self) -> Result<ChunkSealer<'_>> {
+        let next = self.next_chunk_sequence.as_mut().ok_or(Error::Binding)?;
+        let ident = random::pack_key_id()?;
+        let key = self.key.pack_key(&ident)?;
+        Ok(ChunkSealer::new(ident, key, next))
     }
 
     #[cfg(test)]
@@ -275,6 +288,7 @@ pub(super) fn new_session(backup: BackupId, psk: WrapSecret) -> Result<Session> 
         psk,
         ident: SessionIdent::parse(field::<16>(raw, 0)?)?,
         key: SessionKey::from_bytes(field(raw, 16)?),
+        next_chunk_sequence: Some(0),
     })
 }
 
@@ -433,6 +447,7 @@ impl SessionWrap {
             psk: WrapSecret::from_bytes(psk.bytes()),
             ident: *ident,
             key: SessionKey::from_bytes(&plain),
+            next_chunk_sequence: None,
         })
     }
 }
