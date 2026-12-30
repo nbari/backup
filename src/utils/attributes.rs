@@ -30,6 +30,27 @@ pub(crate) const ABSENT: i64 = 1;
 pub(crate) const RECORDED: i64 = 2;
 pub(crate) const UNKNOWN: i64 = 3;
 
+/// An observation recorded in the working catalog and names image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum State {
+    Absent = 0,
+    Present = 1,
+    Unsupported = 2,
+    Unreadable = 3,
+    Omitted = 4,
+}
+
+impl State {
+    pub(crate) const fn of_flags(flags: Option<u64>) -> Self {
+        match flags {
+            None => Self::Omitted,
+            Some(0) => Self::Absent,
+            Some(_) => Self::Present,
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Snapshot {
     pub data: Option<Arc<Vec<u8>>>,
@@ -38,6 +59,8 @@ pub(crate) struct Snapshot {
     pub system: u8,
     pub access: i64,
     pub default: i64,
+    pub attrs_state: State,
+    pub acl_state: State,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -61,6 +84,8 @@ impl Snapshot {
             system: platform::SYSTEM,
             access: UNKNOWN,
             default: if directory { UNKNOWN } else { 0 },
+            attrs_state: State::Unreadable,
+            acl_state: State::Unreadable,
         }
     }
 

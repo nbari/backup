@@ -448,7 +448,7 @@ read-only commands such as `show`, `status`, `view`, `restore`, `verify`
 without `--repair`, `prune --dry-run` and `edit` without changes share a separate
 `.read` lock. They can run while another command backs up or checks the same
 catalog. A writer needs exclusive use of the reader lock to
-[roll back a catalog journal](upgrading.md#interrupted-catalog-writes).
+[roll back a catalog journal](recovery.md#interrupted-catalog-writes).
 After rollback the writer keeps that lock until its command ends. Readers blocked by the lock must wait
 or try again (exit 75); `show` instead lists that catalog as busy. A reader
 whose first probe still finds a hot journal exits 1 with rollback advice.

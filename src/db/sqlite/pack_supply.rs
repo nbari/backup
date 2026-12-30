@@ -74,8 +74,8 @@ macro_rules! missing {
     };
 }
 
-// The reader array is in destination order. For each eligible destination,
-// find its lowest matching pack through the chunk and copy indexes.
+// Seek eligible readers by destination ID so LIMIT stops at the first
+// reader with a matching pack. Within each reader, seek by chunk and copy.
 const CHUNK_SUPPLY: &str = concat!(
     "WITH chunk(id) AS MATERIALIZED (SELECT chunk_id FROM Chunks WHERE hash = ?1),
           lacking(dest_id) AS MATERIALIZED (
@@ -83,16 +83,18 @@ const CHUNK_SUPPLY: &str = concat!(
     missing!("(SELECT id FROM chunk)", "d.value"),
     "
           ), source AS MATERIALIZED (
-              SELECT p.pack_id, d.value AS reader, p.hash, p.len
-              FROM json_each(?5) AS d CROSS JOIN Packs AS p ON p.pack_id = (
+              SELECT p.pack_id, d.dest_id AS reader, p.hash, p.len
+              FROM Destinations AS d CROSS JOIN Packs AS p ON p.pack_id = (
                   SELECT min(pe.pack_id) FROM chunk
                   CROSS JOIN Encodings AS e ON e.chunk_id = chunk.id
                   CROSS JOIN PackEntries AS pe USING (enc_id)
-                  CROSS JOIN PackCopies AS pc ON pc.pack_id = pe.pack_id AND pc.dest_id = d.value
+                  CROSS JOIN PackCopies AS pc ON pc.pack_id = pe.pack_id AND pc.dest_id = d.dest_id
                   WHERE pc.state IN ('uploaded', 'verified')
-                    AND pe.pack_id > CASE WHEN d.value = ?2 THEN ?3 ELSE 0 END
+                    AND pe.pack_id > CASE WHEN d.dest_id = ?2 THEN ?3 ELSE 0 END
               )
-              WHERE EXISTS (SELECT 1 FROM lacking) AND d.value >= ?2 LIMIT 1
+              WHERE EXISTS (SELECT 1 FROM lacking) AND d.dest_id >= ?2
+                AND d.dest_id IN (SELECT value FROM json_each(?5))
+              ORDER BY d.dest_id LIMIT 1
           )
      SELECT dest_id, pack_id, reader, hash, len FROM lacking LEFT JOIN source ON 1"
 );
@@ -220,7 +222,7 @@ impl SqliteCatalog {
                  WHEN (SELECT count(*) FROM unheld) < (SELECT count(*) FROM at)
                   AND EXISTS (
                      SELECT 1 FROM Entries AS e
-                     WHERE e.content_id = f.content_id AND e.last_version IS NULL
+                     WHERE e.content_id = f.content_id AND e.is_active = 1
                  ) THEN EXISTS (
                      SELECT 1 FROM unheld AS d CROSS JOIN ContentChunks AS c
                      WHERE c.content_id = f.content_id AND {missing}
@@ -272,11 +274,11 @@ impl SqliteCatalog {
         let mut query = conn.prepare_cached(
             "WITH same_content AS MATERIALIZED (
                  SELECT content_id, entry_id FROM Entries
-                 WHERE last_version IS NULL AND content_id = ?1 AND entry_id > ?2
+                 WHERE is_active = 1 AND content_id = ?1 AND entry_id > ?2
                  ORDER BY entry_id LIMIT ?3
              ), later_contents AS (
                  SELECT content_id, entry_id FROM Entries
-                 WHERE last_version IS NULL AND content_id > ?1
+                 WHERE is_active = 1 AND content_id > ?1
                  ORDER BY content_id, entry_id LIMIT (SELECT ?3 - count(*) FROM same_content)
              ), page AS (
                  SELECT * FROM same_content UNION ALL SELECT * FROM later_contents
@@ -312,12 +314,12 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         // A path still on record can have bytes from an earlier version.
         let entries = if latest {
-            "AND e.last_version IS NULL"
+            "AND e.is_active = 1"
         } else {
-            "AND e.last_version IS NOT NULL AND EXISTS (
+            "AND e.is_active = 0 AND EXISTS (
                 SELECT 1 FROM Entries AS current
                 WHERE current.path_id = e.path_id AND current.name = e.name
-                  AND current.last_version IS NULL AND current.kind = 'file'
+                  AND current.is_active = 1 AND current.kind = 'file'
                   AND current.content_id <> e.content_id
              )"
         };
@@ -702,7 +704,7 @@ impl SqliteCatalog {
                      WHERE c.chunk_id = e.chunk_id
                  ) AND ",
             missing!("e.chunk_id", "d.value"),
-            ") FROM json_each(?3) AS d"
+            ") FROM json_each(?3) AS d ORDER BY d.key"
         ))?;
         let mut rows = query.query(params![pack, destination_ids(at), destination_ids(readers)])?;
         let mut plan = CopyPlan {
@@ -802,14 +804,14 @@ const PACK_HOLDERS: &str = "SELECT d.value, EXISTS (
     ) FROM json_each(?2) AS d WHERE EXISTS (
         SELECT 1 FROM catalog.PackCopies AS pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.value
           AND pc.state IN ('uploaded', 'verified')
-    )";
+    ) ORDER BY d.key";
 const CLEAR_CONTENTS: &str = "DELETE FROM repair_contents";
 const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
     SELECT c.content_id FROM json_each(?1) AS chunk
     CROSS JOIN catalog.ContentChunks AS c ON c.chunk_id = chunk.value
     WHERE EXISTS (
         SELECT 1 FROM catalog.Entries AS e
-        WHERE e.content_id = c.content_id AND (NOT ?2 OR e.last_version IS NULL)
+        WHERE e.content_id = c.content_id AND (NOT ?2 OR e.is_active = 1)
     )";
 const CONTENT_PAGE: &str = "SELECT c.content_id, f.hash FROM repair_contents AS c
     CROSS JOIN catalog.Contents AS f ON f.content_id = c.content_id
@@ -1023,6 +1025,22 @@ mod tests {
         let path = dir.path().join("plan.sqlite");
         std::fs::File::create_new(&path)?;
         let work = catalog.pack_work(&path)?;
+        let mut explain = work
+            .0
+            .prepare(&format!("EXPLAIN QUERY PLAN {PACK_HOLDERS}"))?;
+        let details = explain
+            .query_map(params![1, "[1,2]"], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            details,
+            [
+                "SCAN d VIRTUAL TABLE INDEX 1:",
+                "SEARCH pc EXISTS USING PRIMARY KEY (pack_id=? AND dest_id=?)",
+                "CORRELATED SCALAR SUBQUERY 1",
+                "SEARCH lost USING PRIMARY KEY (pack_id=? AND dest_id=?)",
+                "USE TEMP B-TREE FOR ORDER BY",
+            ],
+        );
         super::super::assert_indexed_queries(
             &work.0,
             [
@@ -1040,7 +1058,6 @@ mod tests {
                 ("queue loss", QUEUE_LOSS),
                 ("first loss", FIRST_LOSS),
                 ("finish loss", FINISH_LOSS),
-                ("pack holders", PACK_HOLDERS),
                 ("clear contents", CLEAR_CONTENTS),
                 ("collect contents", COLLECT_CONTENTS),
                 ("content page", CONTENT_PAGE),
@@ -1196,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_supply_seeks_the_locations_of_one_chunk_without_sorting() -> Result<()> {
+    fn chunk_supply_seeks_the_locations_of_one_chunk() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
         let conn = catalog.pool.get()?;
@@ -1221,6 +1238,49 @@ mod tests {
             details.iter().all(|line| !line.contains("USE TEMP B-TREE")),
             "{details:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_supply_stops_at_the_first_of_one_hundred_readers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+        let conn = catalog.pool.get()?;
+        conn.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM ids WHERE n < 101)
+             INSERT INTO Destinations (dest_id, kind, target) SELECT n, 's3', n FROM ids;
+             INSERT INTO Chunks VALUES (1, zeroblob(32), 1);
+             INSERT INTO Keys (key_id, ident, kind) VALUES (1, zeroblob(16), 'pack');
+             INSERT INTO Encodings VALUES (1, 1, 1, 0, 0, 21, zeroblob(32));
+             INSERT INTO Packs (pack_id, hash, len) VALUES
+                (1, zeroblob(32), 100), (2, CAST(printf('%032d', 2) AS BLOB), 100);
+             INSERT INTO PackEntries VALUES (1, 16, 1), (2, 16, 1);
+             INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
+                SELECT CASE WHEN dest_id = 1 THEN 2 ELSE 1 END, dest_id, 'uploaded', 1
+                FROM Destinations WHERE dest_id <= 100;",
+        )?;
+        let steps = |readers: &[i64], after: i64, expected: (i64, i64)| -> Result<i32> {
+            let mut query = conn.prepare(CHUNK_SUPPLY)?;
+            let selected = query.query_row(
+                params![
+                    [0_u8; 32].as_slice(),
+                    1,
+                    after,
+                    "[101]",
+                    destination_ids(readers)
+                ],
+                |row| Ok((row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            )?;
+            assert_eq!(selected, expected);
+            Ok(query.get_status(rusqlite::StatementStatus::VmStep))
+        };
+        let readers: Vec<i64> = (1..=100).collect();
+        // Both inputs contain a hundred JSON elements. Repeating the first
+        // ID gives the same list setup cost with only one possible pack seek.
+        let one = steps(&[1; 100], 0, (2, 1))?;
+        let hundred = steps(&readers, 0, (2, 1))?;
+        assert_eq!(hundred, one, "later readers added VM steps");
+        steps(&readers, 2, (1, 2))?;
         Ok(())
     }
 

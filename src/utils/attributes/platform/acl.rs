@@ -64,18 +64,13 @@ impl Acl {
 }
 
 const fn absent(errno: Option<c_int>) -> bool {
-    match errno {
-        Some(libc::ENOENT | libc::ENOATTR | libc::EOPNOTSUPP | libc::ENOSYS) => true,
-        #[cfg(target_os = "macos")]
-        Some(libc::ENOTSUP) => true,
-        _ => false,
-    }
+    matches!(errno, Some(libc::ENOENT | libc::ENOATTR))
 }
 
 #[cfg(all(test, target_os = "macos"))]
 const _: () = {
-    assert!(absent(Some(libc::EOPNOTSUPP)));
-    assert!(absent(Some(libc::ENOTSUP)));
+    assert!(!absent(Some(libc::EOPNOTSUPP)));
+    assert!(!absent(Some(libc::ENOTSUP)));
     assert!(!absent(Some(libc::EACCES)));
 };
 
@@ -127,7 +122,7 @@ pub(super) fn excluded(
     }
     match has_kind(fd, libc::_PC_ACL_EXTENDED) {
         Ok(true) => (),
-        Ok(false) => return (Ok(false), Ok(false)),
+        Ok(false) => return unable(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
         Err(err) => return unable(err),
     }
     let default = if directory {

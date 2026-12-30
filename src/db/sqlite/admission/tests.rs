@@ -234,7 +234,7 @@ async fn old_catalog_copies_and_reader_locks_are_reserved_in_a_run() -> Result<(
 
 #[test]
 fn recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
-    use crate::db::sqlite::{IDENTITY_FORMAT, RECOVERY_PUBLIC_KEY, recovery_public_key};
+    use crate::db::sqlite::recovery_public_key;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("t.db");
     crate::db::sqlite::create_metadata_schema(&path)?;
@@ -262,43 +262,17 @@ fn recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
     )?;
     assert_eq!(stored, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
     tx.commit()?;
-    crate::db::sqlite::assert_indexed_queries(
-        &conn,
-        [("recovery public key", RECOVERY_PUBLIC_KEY)],
-    )?;
-    // The bound is the first format of the fixed key row (0.5.0), below the
-    // format this release opens.
-    assert_eq!(IDENTITY_FORMAT, 45);
-    for format in [IDENTITY_FORMAT, CATALOG_FORMAT, CATALOG_FORMAT + 1] {
+    assert_eq!(recovery_public_key(&path)?, Some(key));
+    for format in [31, 97] {
         conn.pragma_update(None, "user_version", format)?;
         let expected = fs::read(&path)?;
-        assert_eq!(recovery_public_key(&path)?, key);
+        assert_eq!(recovery_public_key(&path)?, None);
         assert_eq!(fs::read(&path)?, expected);
         assert!(!path.with_extension("read").exists());
     }
-    conn.pragma_update(None, "user_version", IDENTITY_FORMAT - 1)?;
-    assert!(recovery_public_key(&path).is_err());
-    conn.pragma_update(None, "user_version", IDENTITY_FORMAT)?;
+    conn.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     conn.pragma_update(None, "application_id", 0)?;
     assert!(recovery_public_key(&path).is_err());
-    Ok(())
-}
-
-#[test]
-fn recovery_reads_a_clean_release_05_wal_identity_without_sidecars() -> Result<()> {
-    let (dir, path) = fixture()?;
-    let mut conn = Connection::open(&path)?;
-    let key = x25519_dalek::PublicKey::from([7; 32]);
-    let tx = conn.transaction()?;
-    super::super::save_public_key_in(&tx, &key)?;
-    tx.commit()?;
-    conn.pragma_update(None, "user_version", 49)?;
-    conn.pragma_update(None, "journal_mode", "wal")?;
-    conn.close().map_err(|(_, err)| err)?;
-    let before = fs::read(&path)?;
-    assert_eq!(super::super::recovery_public_key(&path)?, key);
-    assert_eq!(fs::read(&path)?, before);
-    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
     Ok(())
 }
 
@@ -368,7 +342,7 @@ fn status_refuses_an_older_catalog_and_reports_a_busy_gate() -> Result<()> {
         (result, out)
     };
     {
-        Connection::open(&path)?.pragma_update(None, "user_version", 49)?;
+        Connection::open(&path)?.pragma_update(None, "user_version", 97)?;
         let before = fs::read(&path)?;
         let (result, out) = status();
         let err = refusal(result)?;
@@ -378,7 +352,8 @@ fn status_refuses_an_older_catalog_and_reports_a_busy_gate() -> Result<()> {
             "{err:#}"
         );
         assert!(
-            format!("{err:#}").contains(crate::RELEASE_05_ADVICE),
+            format!("{err:#}")
+                .contains("Catalog format 97 is not supported by this release of backup."),
             "{err:#}"
         );
         assert_eq!(exit::status(&err), exit::FAILURE);

@@ -124,6 +124,26 @@ fn print_tree(
             snapshot.version,
             format_timestamp(snapshot.timestamp)
         )?;
+        if let Some(history) = &snapshot.history {
+            let carried = snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.state >= 2)
+                .count();
+            if carried != 0 {
+                writeln!(
+                    out,
+                    "{carried} listed file(s) carried from earlier versions"
+                )?;
+            }
+            if history.files_unread != 0 {
+                writeln!(
+                    out,
+                    "{} unread path(s) in this version",
+                    history.files_unread
+                )?;
+            }
+        }
         if let Some(root) = &snapshot.root {
             writeln!(out, "Path: {}", escaped_path(root))?;
         }
@@ -199,11 +219,15 @@ fn print_file(
         let path = &entry.path;
         writeln!(out, "File #{id} (version {version}):")?;
         writeln!(out, "  {}", escaped_path(path))?;
+        writeln!(out, "  {} bytes", entry.size)?;
         if entry.torn {
             writeln!(
                 out,
                 "  Changed while being read. The saved bytes may mix different states."
             )?;
+        }
+        if entry.state >= 2 {
+            writeln!(out, "  Carried from an earlier version.")?;
         }
         writeln!(out, "Would restore to: {}", escaped_path(path))?;
     } else {

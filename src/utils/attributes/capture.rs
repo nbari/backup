@@ -1,7 +1,8 @@
 //! The stability bracket and the byte/name budgets of one look.
 
 use super::{
-    ABSENT, ACL_KIND, COMPLETE, INCOMPLETE, LIMIT, RECORDED, REFUSED, Snapshot, UNKNOWN, UNSTABLE,
+    ABSENT, ACL_KIND, CAPABILITY, COMPLETE, INCOMPLETE, LIMIT, OTHER, RECORDED, REFUSED, Snapshot,
+    State, UNKNOWN, UNSTABLE,
     encoding::{self, NAMES, PLAIN, VALUE},
     nfs4, platform,
     policy::{self, Name},
@@ -17,6 +18,7 @@ mod tests;
 pub(super) enum Acl {
     Absent,
     Found(Vec<u8>),
+    Unsupported,
     Unknown(u8),
 }
 
@@ -34,6 +36,8 @@ impl From<Result<Option<Vec<u8>>, u8>> for Acl {
 pub(super) struct Plain {
     kept: BTreeMap<Vec<u8>, Vec<u8>>,
     missing: u8,
+    ignored: bool,
+    unsupported: bool,
     nfs4: Option<Acl>,
 }
 
@@ -102,52 +106,80 @@ fn assemble(
     directory: bool,
     record_access: bool,
 ) -> Snapshot {
-    if let Some(acl) = &plain.nfs4 {
-        plain.missing |= match acl {
-            Acl::Found(bytes) if nfs4::mode_only(bytes) => 0,
-            Acl::Found(_) => ACL_KIND,
-            Acl::Absent => ACL_KIND | UNSTABLE,
-            Acl::Unknown(bit) => ACL_KIND | bit,
-        };
-    }
-    let unsupported = plain.missing & ACL_KIND != 0;
+    let attrs_state = if !plain.kept.is_empty() {
+        State::Present
+    } else if plain.missing & (REFUSED | UNSTABLE) != 0 {
+        State::Unreadable
+    } else if plain.ignored || plain.missing & (LIMIT | CAPABILITY | OTHER) != 0 {
+        State::Omitted
+    } else if plain.unsupported {
+        State::Unsupported
+    } else {
+        State::Absent
+    };
+    let nfs4_missing = match &plain.nfs4 {
+        None => 0,
+        Some(Acl::Found(bytes)) if nfs4::mode_only(bytes) => 0,
+        Some(Acl::Found(_)) => ACL_KIND,
+        Some(Acl::Absent | Acl::Unsupported) => ACL_KIND | UNSTABLE,
+        Some(Acl::Unknown(bit)) => ACL_KIND | bit,
+    };
+    let listed_acl_missing = (plain.missing & ACL_KIND) | nfs4_missing;
+    plain.missing |= listed_acl_missing;
     let mut state = |name: &[u8], acl, valid: &dyn Fn(&[u8]) -> bool| match acl {
-        Acl::Absent => ABSENT,
+        Acl::Absent => (ABSENT, State::Absent),
+        // There are no restorable bytes on this filesystem.
+        Acl::Unsupported => (ABSENT, State::Unsupported),
         Acl::Found(mut value) => {
             posix::sort_named(&mut value);
             if valid(&value) {
                 plain.kept.insert(name.to_vec(), value);
-                RECORDED
+                (RECORDED, State::Present)
+            } else if name == posix::ACCESS && !record_access {
+                plain.missing |= UNSTABLE;
+                (UNKNOWN, State::Omitted)
             } else {
-                plain.missing |= if name == posix::ACCESS && !record_access {
-                    UNSTABLE
-                } else {
-                    REFUSED
-                };
-                UNKNOWN
+                plain.missing |= REFUSED;
+                (UNKNOWN, State::Unreadable)
             }
         }
         Acl::Unknown(bit) => {
             plain.missing |= bit;
-            UNKNOWN
+            let state = if bit & (REFUSED | UNSTABLE) != 0 {
+                State::Unreadable
+            } else {
+                State::Omitted
+            };
+            (UNKNOWN, state)
         }
     };
-    let access = state(
+    let (access, access_state) = state(
         posix::ACCESS,
-        if unsupported && !matches!(access, Acl::Unknown(UNSTABLE)) {
-            Acl::Unknown(ACL_KIND)
+        if listed_acl_missing != 0
+            && !matches!(access, Acl::Unknown(bit) if bit & (REFUSED | UNSTABLE) != 0)
+        {
+            Acl::Unknown(listed_acl_missing)
         } else {
             access
         },
         &|value| record_access && posix::mode(value) == Some(expected.attributes.mode & 0o777),
     );
-    let default = if directory {
+    let (default, default_state) = if directory {
         state(posix::DEFAULT, default, &|value| {
             posix::mode(value).is_some()
         })
     } else {
-        0
+        (0, State::Absent)
     };
+    let acl_state = [
+        State::Present,
+        State::Unreadable,
+        State::Omitted,
+        State::Unsupported,
+    ]
+    .into_iter()
+    .find(|state| *state == access_state || *state == default_state)
+    .unwrap_or(State::Absent);
     let data = encoding::encode(
         platform::SYSTEM,
         plain
@@ -167,27 +199,33 @@ fn assemble(
         system: platform::SYSTEM,
         access,
         default,
+        attrs_state,
+        acl_state,
     }
 }
 
 pub(super) fn plain(fd: BorrowedFd<'_>) -> Plain {
     let mut small = [0; 512];
     let mut large;
-    let list: Result<&[u8], u8> = match platform::list(fd, &mut small) {
-        Ok(n) => small.get(..n).ok_or(REFUSED),
+    let list = match platform::list(fd, &mut small) {
         Err(err) if err.raw_os_error() == Some(libc::ERANGE) => {
             large = vec![0; PLAIN + 1];
-            platform::list(fd, &mut large)
-                .map_err(|err| reason(&err))
-                .and_then(|n| large.get(..n).ok_or(LIMIT))
+            platform::list(fd, &mut large).map(|n| large.get(..n))
         }
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(&[]),
+        result => result.map(|n| small.get(..n)),
+    };
+    let list = match list {
+        Ok(Some(names)) => platform::names(names).ok_or(REFUSED),
+        Ok(None) => Err(LIMIT),
+        Err(err) if platform::unsupported(&err) => {
+            return Plain {
+                unsupported: true,
+                ..Plain::default()
+            };
+        }
         Err(err) => Err(reason(&err)),
     };
-    read_plain(
-        list.and_then(|names| platform::names(names).ok_or(REFUSED)),
-        |name, limit| value(fd, name, limit, false),
-    )
+    read_plain(list, |name, limit| value(fd, name, limit))
 }
 
 fn read_plain(
@@ -205,7 +243,8 @@ fn read_plain(
     let (mut remaining, mut names_left) = (PLAIN, NAMES);
     for name in names {
         match policy::classify(platform::SYSTEM, name) {
-            Name::Ignore | Name::Access | Name::Default => (),
+            Name::Ignore => plain.ignored = true,
+            Name::Access | Name::Default => (),
             Name::Nfs4 => plain.nfs4 = Some(Acl::from(read(name, VALUE))),
             Name::Excluded(bit) => plain.missing |= bit,
             Name::Plain if names_left == 0 || remaining < name.len() => {
@@ -228,13 +267,16 @@ fn read_plain(
 }
 
 pub(super) fn nfs4_acl(fd: BorrowedFd<'_>) -> Acl {
-    value(fd, nfs4::NAME, VALUE, false).into()
+    value(fd, nfs4::NAME, VALUE).into()
 }
 
 pub(super) fn acls(fd: BorrowedFd<'_>, directory: bool) -> (Acl, Acl) {
     #[cfg(target_os = "linux")]
     {
-        let read = |name| Acl::from(value(fd, name, VALUE, true));
+        let read = |name| match platform::get(fd, name, &mut []) {
+            Err(err) if platform::unsupported(&err) => Acl::Unsupported,
+            size => read_value(fd, name, VALUE, size).into(),
+        };
         (
             read(posix::ACCESS),
             if directory {
@@ -247,26 +289,30 @@ pub(super) fn acls(fd: BorrowedFd<'_>, directory: bool) -> (Acl, Acl) {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
         let (access, default) = platform::excluded_acls(fd, directory);
-        let state = |found| {
-            Acl::from(match found {
-                Ok(false) => Ok(None),
-                Ok(true) => Err(ACL_KIND),
-                Err(_) => Err(REFUSED),
-            })
+        let state = |found| match found {
+            Ok(false) => Acl::Absent,
+            Ok(true) => Acl::Unknown(ACL_KIND),
+            Err(err) if platform::unsupported(&err) => Acl::Unsupported,
+            Err(_) => Acl::Unknown(REFUSED),
         };
         (state(access), state(default))
     }
 }
 
-fn value(fd: BorrowedFd<'_>, name: &[u8], limit: usize, acl: bool) -> Result<Option<Vec<u8>>, u8> {
-    let size = match platform::get(fd, name, &mut []) {
+fn value(fd: BorrowedFd<'_>, name: &[u8], limit: usize) -> Result<Option<Vec<u8>>, u8> {
+    read_value(fd, name, limit, platform::get(fd, name, &mut []))
+}
+
+fn read_value(
+    fd: BorrowedFd<'_>,
+    name: &[u8],
+    limit: usize,
+    size: io::Result<usize>,
+) -> Result<Option<Vec<u8>>, u8> {
+    let size = match size {
         Ok(size) if size <= limit => size,
         Ok(_) => return Err(LIMIT),
-        Err(err)
-            if platform::no_data(&err) || (acl && err.kind() == io::ErrorKind::Unsupported) =>
-        {
-            return Ok(None);
-        }
+        Err(err) if platform::no_data(&err) => return Ok(None),
         Err(err) => return Err(reason(&err)),
     };
     let mut buf = vec![0; size + 1];

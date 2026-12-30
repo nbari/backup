@@ -102,19 +102,17 @@ catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 
 ## Catalog and Published Formats
 
-Only catalog format 60 opens. Refuse marked formats 45 through 59 before
-changing the catalog or its sidecars. Tell the user to keep 0.5.x and the
-directory until a restore from a new backup works. A newer format needs
-a newer release. Keep the catalog mark, `Config(name, value)` and the
-base64 encoding of its 32-byte `public_key` fixed. Recovery reads that
-identity from marked catalogs of format 45 or later to detect another
-catalog of the same backup.
+Only catalog format 60 opens. Refuse an unsupported format in one plain
+sentence before changing the catalog or its sidecars. Keep the catalog
+mark, `Config(name, value)` and the base64 encoding of its 32-byte
+`public_key` fixed. Recovery checks identity only in current-format
+catalogs. An occupied name stays occupied.
 Until 0.6.0 is released, a step that changes the schema renews
 `tests/fixtures/catalog/schema-60.sql` in the same commit. After release,
 a schema change needs a new catalog format number.
 
 Read the current destination marker, head layout and envelope framing.
-Refuse an old marker without changing its namespace. The name rule of an
+Refuse an unsupported marker without changing its namespace. The name rule of an
 encoding never changes. Classify new tables and columns in
 `engine::export::inventory`. An export format change bumps `EXPORT_FORMAT`
 and adds the corresponding schema fixture under `tests/fixtures/export`.

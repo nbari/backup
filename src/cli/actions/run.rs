@@ -418,7 +418,7 @@ fn warn_torn(result: &RunBackupResult, dry_run: bool, stderr: &mut impl std::io:
     if !dry_run {
         let _ = write!(
             stderr,
-            " See the full list in {}.",
+            " See this run's skipped-files log at {}.",
             escaped_path(&result.skipped_files_log)
         );
     }
@@ -766,6 +766,7 @@ struct JsonRun<'a> {
     started_at: String,
     finished_at: String,
     completed_at: Option<String>,
+    history: Option<&'a crate::db::sqlite::VersionDetails>,
     files: Option<serde_json::Value>,
     bytes: Option<JsonBytes>,
     unreadable_paths: Option<super::JsonPaths>,
@@ -783,7 +784,7 @@ struct JsonBytes {
 
 fn json_report<'a>(
     name: &'a str,
-    report: &RunBackupResult,
+    report: &'a RunBackupResult,
     started: i64,
     ended: i64,
     (finished, needs_seal, strict): (bool, bool, bool),
@@ -838,6 +839,7 @@ fn json_report<'a>(
         started_at: time(started)?,
         finished_at: time(ended)?,
         completed_at: report.completed_at.map(time).transpose()?,
+        history: report.history.as_ref(),
         files: report.scanned.then(|| {
             json!({
                 "seen": report.scanned_files,

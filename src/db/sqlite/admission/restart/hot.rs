@@ -48,12 +48,12 @@ fn owner_advice(err: &anyhow::Error, case: &str) {
     }
 }
 
-fn old_release(err: &anyhow::Error, case: &str) {
+fn unsupported_format(err: &anyhow::Error, case: &str) {
     let message = format!("{err:#}");
     assert_eq!(exit::status(err), 1, "{case}: {message}");
-    assert!(
-        message.contains(crate::RELEASE_05_ADVICE),
-        "{case}: {message}"
+    assert_eq!(
+        message, "Catalog format 31 is not supported by this release of backup.",
+        "{case}"
     );
 }
 
@@ -120,7 +120,7 @@ async fn hot_journal_discovery_only_suggests_runnable_names() -> Result<()> {
 async fn hot_journal_stops_readers_and_writers_without_changing_either_file() -> Result<()> {
     let home = testing::temp_config()?;
     let dir = home.path();
-    interrupt_test(WRITER, dir, "delete", "spill", Some("release05")).await?;
+    interrupt_test(WRITER, dir, "delete", "spill", Some("below")).await?;
     let path = dir.join("t.db");
     let journal = dir.join("t.db-journal");
     let original = fs::read(&path)?;
@@ -142,14 +142,14 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         75
     );
     drop(held);
-    old_release(
+    unsupported_format(
         &refusal(tokio::time::timeout(super::LIMIT, waiting).await?)?,
         "--wait after reader released",
     );
     unchanged("reader contention")?;
     let decoy = dir.join("independent.db");
     sqlite::create_metadata_schema(&decoy)?;
-    old_release(
+    unsupported_format(
         &refusal(command(dir, "run t").await)?,
         "with another catalog",
     );
@@ -181,7 +181,7 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
     ] {
         let err = refusal(command(dir, args).await)?;
         unchanged(args)?;
-        old_release(&err, args);
+        unsupported_format(&err, args);
     }
     let private = refusal(SqliteCatalog::open_private_writable(&path))?;
     assert!(sqlite::needs_rollback(&private), "{private:#}");
@@ -208,16 +208,12 @@ async fn busy_and_unsupported_are_not_rollback_refusals() -> Result<()> {
     let home = testing::temp_config()?;
     let dir = home.path();
     seed(dir, "delete")?;
-    rusqlite::Connection::open(dir.join("t.db"))?.pragma_update(
-        None,
-        "user_version",
-        sqlite::IDENTITY_FORMAT - 1,
-    )?;
     let gate = reader_lock(&dir.join("t.db"), true)?;
     let busy = refusal(command(dir, "status t").await)?;
     assert_eq!(exit::status(&busy), 75);
     assert!(!format!("{busy:#}").contains("rollback processing"));
     drop(gate);
+    rusqlite::Connection::open(dir.join("t.db"))?.pragma_update(None, "user_version", 31)?;
     let err = refusal(command(dir, "status t").await)?;
     assert!(err.is::<sqlite::UnsupportedFormat>(), "{err:#}");
     assert!(!format!("{err:#}").contains("rollback processing"));

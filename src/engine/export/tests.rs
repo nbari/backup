@@ -624,6 +624,8 @@ async fn names_are_bytes_with_their_spelling() -> Result<()> {
             id,
             path,
             torn: false,
+            state: 0,
+            size: 0,
         })
         .collect();
     assert_eq!(
@@ -954,8 +956,8 @@ fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
         let conn = Connection::open(&db)?;
         conn.execute_batch(
             "BEGIN;
-             INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-             VALUES (1, 1700000000, 1700000100, 1), (2, 1700086400, 1700086500, 1);
+             INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+             VALUES (1, 1700000000, 1700000100, 1700000100, 1), (2, 1700086400, 1700086500, 1700086500, 1);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000)
              INSERT INTO Paths (path_id, path)
              SELECT i, CAST('/srv/data/project-' || (i / 100) || '/dir-' || i AS BLOB) FROM n;
@@ -966,15 +968,16 @@ fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
              INSERT INTO ContentChunks (content_id, seq, chunk_id, offset)
              SELECT content_id, 0, content_id, 0 FROM Contents;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
-             INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version,
-                                  mode, uid, gid, mtime_sec, mtime_nsec, torn)
+             INSERT INTO Entries (path_id, name, kind, content_id, first_version, size,
+                                  mode, uid, gid, mtime_sec, mtime_nsec, state)
              SELECT (i - 1) % 50000 + 1, CAST('file-' || i || '.txt' AS BLOB), 'file', i, 1,
-                    CASE WHEN i % 10 = 0 THEN 1 END, 420, 1000, 1000, 1700000000, 0, 0 FROM n;
+                    4096, 420, 1000, 1000, 1700000000, 0, 0 FROM n;
+             INSERT INTO Ends (entry_id, last_version) SELECT entry_id, 1 FROM Entries WHERE content_id % 10 = 0;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
-             INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version,
-                                  mode, uid, gid, mtime_sec, mtime_nsec, torn)
+             INSERT INTO Entries (path_id, name, kind, content_id, first_version, size,
+                                  mode, uid, gid, mtime_sec, mtime_nsec, state)
              SELECT (i * 10 - 1) % 50000 + 1, CAST('file-' || (i * 10) || '.txt' AS BLOB),
-                    'file', 1000000 + i, 2, NULL, 420, 1000, 1000, 1700086000, 0, 0 FROM n;
+                    'file', 1000000 + i, 2, 4096, 420, 1000, 1000, 1700086000, 0, 0 FROM n;
              INSERT INTO Keys (key_id, ident, kind) VALUES (1, randomblob(16), 'pack');
              INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
              SELECT chunk_id, chunk_id, 1, chunk_id, 1, 4096, randomblob(32) FROM Chunks;
@@ -989,7 +992,7 @@ fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
              SELECT pack_id, dest_id, 'uploaded', 1 FROM Packs CROSS JOIN Destinations;
              INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
              SELECT entry_id, 4096, 0, 0, entry_id, 1, 1, 0, 0 FROM Entries
-             WHERE last_version IS NULL;
+             WHERE is_active = 1;
              COMMIT;",
         )?;
     }

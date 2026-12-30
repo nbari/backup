@@ -805,7 +805,6 @@ fn create_with_mnemonic(
     // wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
     let db_path = request.config_dir.join(format!("{}.db", request.name));
-    crate::db::sqlite::admission::refuse_release05_if_known(&db_path)?;
 
     // Held from before the name is looked up until the definition is complete, so
     // a `run` cannot find a catalog that has no sources or destinations yet, and
@@ -1251,19 +1250,23 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const OLD_PHRASE: &str =
-        "lock near valid lab address twice struggle exile shell foam fiber jelly";
-    const OLD_MARKER: &[u8] = include_bytes!("../../tests/fixtures/release-0.5.6/marker.bin");
-    const OLD_HEAD: &[u8] = include_bytes!("../../tests/fixtures/release-0.5.6/head.bin");
+    const UNSUPPORTED_MARKER: &str = "Destination marker format 97 is not supported.";
 
-    fn old_mnemonic() -> Result<Mnemonic> {
+    fn test_mnemonic() -> Result<Mnemonic> {
         Ok(Mnemonic::parse_in_normalized(
             Language::English,
-            OLD_PHRASE,
+            crate::engine::catalog_pages::testing::FOUNDING_PHRASE,
         )?)
     }
 
-    fn at_old_namespace(config: &Path, destinations: Vec<String>) -> CreateBackupRequest {
+    fn unsupported_marker() -> Result<Vec<u8>> {
+        let keys = backup_keys(&test_mnemonic()?)?;
+        let mut bytes = crate::engine::published::marker(&keys.identity.catalog_key, &[1; 16]);
+        *bytes.get_mut(b"backupd\0".len()).context("marker format")? = 97;
+        Ok(bytes)
+    }
+
+    fn in_namespace(config: &Path, destinations: Vec<String>) -> CreateBackupRequest {
         CreateBackupRequest {
             name: "t".to_owned(),
             config_dir: config.to_path_buf(),
@@ -1275,33 +1278,32 @@ mod tests {
     }
 
     #[test]
-    fn new_and_edit_refuse_a_release_05_destination() -> Result<()> {
+    fn new_and_edit_refuse_an_unsupported_marker() -> Result<()> {
         use super::super::edit::{EditBackupRequest, edit};
         let tmp = crate::engine::testing::TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         make_config_dir(&cfg)?;
         let disk = tmp.path().join("disk");
-        let public_key = backup_keys(&old_mnemonic()?)?.public_key;
+        let public_key = backup_keys(&test_mnemonic()?)?.public_key;
         let namespace = disk.join(Namespace::of(&public_key).as_str());
         fs::create_dir_all(namespace.join("heads"))?;
-        fs::write(namespace.join("destination"), OLD_MARKER)?;
-        fs::write(namespace.join("heads/1"), OLD_HEAD)?;
+        fs::write(namespace.join("destination"), unsupported_marker()?)?;
+        fs::write(namespace.join("heads/1"), b"head stays in place")?;
         let before = super::super::testing::tree(&disk)?;
         let target = disk.to_str().context("Test path")?.to_owned();
         let new = create_with_mnemonic(
-            at_old_namespace(&cfg, vec![target.clone()]),
+            in_namespace(&cfg, vec![target.clone()]),
             |_| {},
-            old_mnemonic,
+            test_mnemonic,
         );
-        let err = new.err().context("new enrolled a 0.5.x destination")?;
-        assert!(
-            format!("{err:#}").contains(crate::engine::published::RELEASE_05_DESTINATION),
-            "{err:#}"
-        );
+        let err = new
+            .err()
+            .context("new enrolled a destination with an unsupported marker")?;
+        assert!(format!("{err:#}").contains(UNSUPPORTED_MARKER), "{err:#}");
         assert!(!cfg.join("t.db").exists());
         assert_eq!(super::super::testing::tree(&disk)?, before);
 
-        create_with_mnemonic(at_old_namespace(&cfg, Vec::new()), |_| {}, old_mnemonic)?.finish()?;
+        create_with_mnemonic(in_namespace(&cfg, Vec::new()), |_| {}, test_mnemonic)?.finish()?;
         let edit = edit(EditBackupRequest {
             name: "t".into(),
             config_dir: cfg.clone(),
@@ -1315,11 +1317,10 @@ mod tests {
             retention: Vec::new(),
             ask_phrase: None,
         });
-        let err = edit.err().context("edit enrolled a 0.5.x destination")?;
-        assert!(
-            format!("{err:#}").contains(crate::engine::published::RELEASE_05_DESTINATION),
-            "{err:#}"
-        );
+        let err = edit
+            .err()
+            .context("edit enrolled a destination with an unsupported marker")?;
+        assert!(format!("{err:#}").contains(UNSUPPORTED_MARKER), "{err:#}");
         assert_eq!(
             SqliteCatalog::open_to_read(&cfg.join("t.db"))?.destinations()?,
             []
@@ -1329,21 +1330,21 @@ mod tests {
     }
 
     #[test]
-    fn new_enrolls_another_namespace_in_a_bucket_with_a_release_05_backup() -> Result<()> {
+    fn new_enrolls_another_namespace_beside_an_unsupported_marker() -> Result<()> {
         use crate::storage::{Generation, ObjectKey, s3::mock};
 
         let tmp = crate::engine::testing::TempRoot::new()?;
         make_config_dir(tmp.path())?;
         let remote = format!("s3://mock/bucket/refusal-{:016x}", rand::random::<u64>());
-        let public_key = backup_keys(&old_mnemonic()?)?.public_key;
+        let public_key = backup_keys(&test_mnemonic()?)?.public_key;
         let namespace = Namespace::of(&public_key);
         let stores = open_s3_destinations(std::slice::from_ref(&remote), &[], &namespace)?;
         let (_, store) = stores.first().context("Expected one bucket")?;
         let before = [
-            (store.object_name(&ObjectKey::Marker), OLD_MARKER.to_vec()),
+            (store.object_name(&ObjectKey::Marker), unsupported_marker()?),
             (
                 store.object_name(&ObjectKey::Head(Generation::new(1)?)),
-                OLD_HEAD.to_vec(),
+                b"head stays in place".to_vec(),
             ),
         ];
         let mock = &mock::shared().0;
@@ -1351,18 +1352,15 @@ mod tests {
             mock.state().objects.insert(name.clone(), bytes.clone());
         }
         let err = create_with_mnemonic(
-            at_old_namespace(tmp.path(), vec![remote.clone()]),
+            in_namespace(tmp.path(), vec![remote.clone()]),
             |_| {},
-            old_mnemonic,
+            test_mnemonic,
         )
         .err()
         .context("new enrolled the existing namespace")?;
-        assert!(
-            format!("{err:#}").contains(crate::engine::published::RELEASE_05_DESTINATION),
-            "{err:#}"
-        );
+        assert!(format!("{err:#}").contains(UNSUPPORTED_MARKER), "{err:#}");
 
-        create(at_old_namespace(tmp.path(), vec![remote.clone()]))?.finish()?;
+        create(in_namespace(tmp.path(), vec![remote.clone()]))?.finish()?;
         let fresh_key = SqliteCatalog::open_to_read(&tmp.path().join("t.db"))?.public_key()?;
         let fresh = Namespace::of(&fresh_key);
         assert_ne!(fresh.as_str(), namespace.as_str());
@@ -1377,6 +1375,36 @@ mod tests {
                 .objects
                 .contains_key(&fresh_store.object_name(&ObjectKey::Marker))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn new_and_recover_leave_an_occupied_name_in_place() -> Result<()> {
+        let config = crate::engine::testing::temp_config()?;
+        let path = config.path().join("t.db");
+        crate::db::sqlite::create_metadata_schema(&path)?;
+        rusqlite::Connection::open(&path)?.pragma_update(None, "user_version", 97)?;
+        let sidecar = config.path().join("t.db-wal");
+        fs::write(&sidecar, b"keep this file")?;
+        let before = fs::read(&path)?;
+
+        let new = create(in_namespace(config.path(), Vec::new()))
+            .err()
+            .context("new took the occupied name")?;
+        let recover = crate::engine::recover::Recovery::begin(config.path(), "t")
+            .err()
+            .context("recover took the occupied name")?;
+        for err in [new, recover] {
+            assert!(
+                err.to_string()
+                    .starts_with("A backup with the name 't' already exists."),
+                "{err:#}"
+            );
+        }
+        assert_eq!(fs::read(&path)?, before);
+        assert_eq!(fs::read(&sidecar)?, b"keep this file");
+        assert!(!config.path().join("t.db-shm").try_exists()?);
+        assert!(!config.path().join("t.wkey").try_exists()?);
         Ok(())
     }
 

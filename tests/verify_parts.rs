@@ -245,3 +245,55 @@ fn a_part_reads_its_own_packs_and_looks_at_the_others() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_catalog_checks_after_new_edit_run_repair_and_prune() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().canonicalize()?;
+    let config = root.join("config");
+    let source = root.join("source");
+    let added = root.join("added");
+    let disk = root.join("disk");
+    fs::write(&source, b"the original file")?;
+    fs::write(&added, b"an explicit file")?;
+    let check = || -> Result<()> {
+        check_output(&command(&config).args(["verify", "t"]).output()?, 0)?;
+        Ok(())
+    };
+    check_output(
+        &command(&config)
+            .args(["new", "t", "-f"])
+            .arg(&source)
+            .arg("--to")
+            .arg(&disk)
+            .output()?,
+        0,
+    )?;
+    check()?;
+    check_output(&command(&config).args(["run", "t"]).output()?, 0)?;
+    check()?;
+    check_output(
+        &command(&config)
+            .args(["edit", "t", "-f"])
+            .arg(&added)
+            .output()?,
+        0,
+    )?;
+    check()?;
+    check_output(&command(&config).args(["run", "t"]).output()?, 0)?;
+    check()?;
+    check_output(
+        &command(&config)
+            .args(["verify", "t", "--deep", "--repair"])
+            .output()?,
+        0,
+    )?;
+    check()?;
+    check_output(
+        &command(&config)
+            .args(["prune", "t", "--keep-last", "1", "--yes"])
+            .output()?,
+        0,
+    )?;
+    check()
+}

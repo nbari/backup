@@ -80,13 +80,13 @@ fn populate_history(db: &Connection, rng: &mut StdRng, latest: i64) -> Result<Ve
             .then(|| rng.random_range(1_i64..=10));
         let needs = rng.random_range(1..=10);
         db.execute(
-            "INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (?1, ?2, ?3)",
+            "INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen) VALUES (?1, ?2, ?2, ?3)",
             params![version, time, needs],
         )?;
         if let Some(time) = time {
             completed.push((version, time));
             db.execute(
-                "INSERT INTO UnreadRoots VALUES (?1, x'2f62ff', ?2, 'unread')",
+                "INSERT INTO UnreadRoots (version_id, path, subtree, reason_code, detail) VALUES (?1, x'2f62ff', ?2, 0, 'unread')",
                 params![version, rng.random_bool(0.5)],
             )?;
             db.execute(
@@ -112,8 +112,8 @@ fn populate_history(db: &Connection, rng: &mut StdRng, latest: i64) -> Result<Ve
     // A pair of hard links lives through the pruned gaps.
     db.execute(
         "INSERT INTO Entries (path_id, name, kind, content_id, first_version, mode, uid, gid,
-                              mtime_sec, mtime_nsec, torn, link_group)
-         SELECT 2, CAST(value AS BLOB), 'file', 1, 1, 420, 1, 1, 0, 0, 0, 1
+                              mtime_sec, mtime_nsec, state, link_group, size)
+         SELECT 2, CAST(value AS BLOB), 'file', 1, 1, 420, 1, 1, 0, 0, 0, 1, 0
          FROM json_each('[\"left\",\"right\"]')",
         [],
     )?;
@@ -134,11 +134,18 @@ fn random_intervals(
         let content = rng.random_bool(0.75).then(|| rng.random_range(1..=6));
         let kind = if content.is_some() { "file" } else { "dir" };
         db.execute(
-            "INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version,
-                                  mode, uid, gid, mtime_sec, mtime_nsec, torn)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 420, 1, 1, ?5, 0, 0)",
-            params![path, name, kind, content, start, last],
+            "INSERT INTO Entries (path_id, name, kind, content_id, first_version,
+                                  mode, uid, gid, mtime_sec, mtime_nsec, state, size)
+             VALUES (?1, ?2, ?3, ?4, ?5, 420, 1, 1, ?5, 0, 0,
+                     (SELECT size FROM Contents WHERE content_id = ?4))",
+            params![path, name, kind, content, start],
         )?;
+        if let Some(last) = last {
+            db.execute(
+                "INSERT INTO Ends VALUES (?1, ?2)",
+                params![db.last_insert_rowid(), last],
+            )?;
+        }
         start = end + rng.random_range(1..=3);
     }
     Ok(())
@@ -156,6 +163,10 @@ fn populate_packs(db: &Connection, rng: &mut StdRng) -> Result<()> {
         let size = rng.random_range(1..=3);
         db.execute(
             "UPDATE Contents SET size = ?2, chunks = ?2 WHERE content_id = ?1",
+            params![content, size],
+        )?;
+        db.execute(
+            "UPDATE Entries SET size = ?2 WHERE content_id = ?1",
             params![content, size],
         )?;
         for seq in 0..size {
@@ -231,10 +242,10 @@ fn check_coverage(db: &Connection) -> Result<()> {
         "
         WITH Active AS (
             SELECT v.version_id, e.entry_id, e.content_id
-            FROM Versions AS v JOIN Entries AS e
-              ON e.first_version <= v.version_id
-             AND (e.last_version IS NULL OR e.last_version >= v.version_id)
+            FROM Versions AS v JOIN Entries AS e ON e.first_version <= v.version_id
+            LEFT JOIN Ends AS x USING (entry_id)
             WHERE v.completed_at IS NOT NULL
+              AND (x.last_version IS NULL OR x.last_version >= v.version_id)
         ), Live AS (
             SELECT DISTINCT a.version_id, cc.chunk_id
             FROM Active AS a JOIN ContentChunks AS cc USING (content_id)
@@ -257,7 +268,7 @@ fn check_coverage(db: &Connection) -> Result<()> {
         LEFT JOIN Supply ON Supply.chunk_id = Live.chunk_id AND Supply.dest_id = d.dest_id
         WHERE Supply.gen IS NULL
         UNION ALL
-        SELECT 4 FROM HeldVersions JOIN Versions USING (version_id) WHERE pruned
+        SELECT 4 FROM HeldVersions JOIN PrunedVersions USING (version_id)
         UNION ALL
         SELECT 5 FROM Versions AS v CROSS JOIN Destinations AS d
         LEFT JOIN HeldVersions AS h ON h.version_id = v.version_id AND h.dest_id = d.dest_id
@@ -271,7 +282,7 @@ fn check_coverage(db: &Connection) -> Result<()> {
         )
         UNION ALL
         SELECT 6 FROM Destinations WHERE prune_barrier_gen != 11
-          AND (EXISTS (SELECT 1 FROM Versions WHERE pruned)
+          AND (EXISTS (SELECT 1 FROM PrunedVersions)
                OR EXISTS (SELECT 1 FROM PackCopies WHERE state = 'retiring'));
     ",
     )?;

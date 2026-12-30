@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{io::Write as _, path::Path};
 
-pub(crate) use super::probe::refuse_release05_if_known;
+pub(crate) use super::probe::refuse_unsupported_if_known;
 
 pub(crate) fn admit_writer(db_path: &Path, lock: &CatalogLock) -> Result<()> {
     let path = catalog_file(db_path)?;
@@ -48,11 +48,15 @@ pub(crate) fn admit_writer(db_path: &Path, lock: &CatalogLock) -> Result<()> {
     }
     let ((), live, space) = rollback::inspect(&path, &directory)
         .and_then(|inputs| inputs.trial(parent, &directory))
-        .with_context(|| {
-            format!(
-                "Cannot recover {}. Leave the catalog and its sidecars together",
-                escaped_path(&path)
-            )
+        .map_err(|err| {
+            if err.is::<super::UnsupportedFormat>() && err.chain().len() == 1 {
+                err
+            } else {
+                err.context(format!(
+                    "Cannot recover {}. Leave the catalog and its sidecars together",
+                    escaped_path(&path)
+                ))
+            }
         })?;
     let format = super::CATALOG_FORMAT;
     (|| -> Result<()> {

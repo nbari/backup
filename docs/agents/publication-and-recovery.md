@@ -6,9 +6,8 @@ and entry references, and Linux ACL structure and access mode before adoption.
 
 ## Catalog Framing
 
-A destination marker uses format 2. A marker of format 1 is identified
-only to refuse the 0.5.x namespace, before checking head slots or
-enrolling it. The head reader fetches only the lengths of the current
+A destination marker uses format 2. An unsupported marker is refused
+before checking head slots or enrolling the destination. The head reader fetches only the lengths of the current
 format, from zero through fifteen recipient slots.
 
 `engine::catalog_pages` seals pieces and manifests with version-2 framing
@@ -101,8 +100,10 @@ admission and verify, keeps its own reads and words); what follows, the
 selected head last, goes through that opening. A failure is `Unconfirmed`
 (could not be read, or is not the one read; no `edit` advice). It also
 rechecks the other bindings (disk aliases, S3 probes).
-Recovery writes nothing at the destination. A head below `--at-least` is
-refused before staging. Once staged, `Found::witnesses` reads the newest
+Recovery writes nothing at the destination. An occupied local name blocks
+installation. Recovery checks for a duplicate backup by reading the
+public key only from current-format neighboring catalogs. A head below
+`--at-least` is refused before staging. Once staged, `Found::witnesses` reads the newest
 head of every witness: each other destination on record in the recovered
 catalog, enrolled and attached, at its recorded place (`marked`: an S3 one
 by its target, a disk only where its path holds the namespace), with the
@@ -179,7 +180,7 @@ secret, neither is taken for the other, and a refusal never quotes what was
 given), the slot in `catalog_pages::slot` (186 bytes: the naming key and the
 catalog key wrapped to the recipient, bound to the namespace; it names no
 recipient), the rows in `db::sqlite::recipients` (`Recipients.state` and
-`slot`, catalog format 46) and the commands in `engine::recipients` (`add`,
+`slot`) and the commands in `engine::recipients` (`add`,
 `remove`, `unlock`, `listing`, `reference`) and `backup recipient`
 (`src/cli/actions/recipient.rs`). The founding recipient is the row without a
 slot: it is `Config.public_key`, always `active`, and cannot be removed.

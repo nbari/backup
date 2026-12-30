@@ -136,11 +136,12 @@ fn definition(conn: &Connection, version: i64, dest: i64) -> Result<Option<i64>>
     let mut stmt = conn.prepare(
         "SELECT c.chunk_id, p.recorded_gen
          FROM ContentChunks c JOIN Entries e ON e.content_id = c.content_id
+         LEFT JOIN Ends AS x USING (entry_id)
          LEFT JOIN Encodings enc ON enc.chunk_id = c.chunk_id
          LEFT JOIN PackEntries pe ON pe.enc_id = enc.enc_id
          LEFT JOIN PackCopies p ON p.pack_id = pe.pack_id AND p.dest_id = ?2
               AND p.state IN ('uploaded', 'verified')
-         WHERE e.first_version <= ?1 AND coalesce(e.last_version, ?1) >= ?1",
+         WHERE e.first_version <= ?1 AND coalesce(x.last_version, ?1) >= ?1",
     )?;
     let mut rows = stmt.query(params![version, dest])?;
     while let Some(row) = rows.next()? {

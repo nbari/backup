@@ -144,7 +144,7 @@ async fn settling_an_incomplete_directory_keeps_unrecorded_plain_names() -> Resu
     )?;
     fx.run().await?;
     db(&fx)?.execute(
-        "UPDATE Entries SET attrs_state=2, attrs_missing=1 WHERE name=?1 AND kind='dir'",
+        "UPDATE Entries SET attrs_capture=2, attrs_missing=1 WHERE name=?1 AND kind='dir'",
         [b"dir".as_slice()],
     )?;
 
@@ -194,13 +194,13 @@ async fn legacy_pair_and_later_name_restore_to_one_inode() -> Result<()> {
     fx.run().await?;
     let conn = db(&fx)?;
     conn.execute_batch(
-        "UPDATE Entries SET attrs_id=NULL, attrs_state=0, attrs_system=NULL,
+        "UPDATE Entries SET attrs_id=NULL, attrs_capture=0, attrs_system=NULL,
          attrs_missing=0, access_acl=0, default_acl=0 WHERE kind='file'",
     )?;
     fs::hard_link(fx.src.join("a"), fx.src.join("c"))?;
     fx.run().await?;
     conn.execute(
-        "UPDATE Entries SET attrs_state=1, attrs_system=1, access_acl=1 WHERE name=?1",
+        "UPDATE Entries SET attrs_capture=1, attrs_system=1, access_acl=1 WHERE name=?1",
         [b"c".as_slice()],
     )?;
 
@@ -226,7 +226,7 @@ async fn a_file_with_unrecorded_attributes_keeps_its_local_attributes_and_acl() 
     fs::set_permissions(&source, fs::Permissions::from_mode(0o640))?;
     fx.run().await?;
     db(&fx)?.execute_batch(
-        "UPDATE Entries SET attrs_id=NULL, attrs_state=0, attrs_system=NULL,
+        "UPDATE Entries SET attrs_id=NULL, attrs_capture=0, attrs_system=NULL,
          attrs_missing=0, access_acl=0, default_acl=0 WHERE kind='file'",
     )?;
     let out = fx.out("legacy-acl");
@@ -438,7 +438,7 @@ async fn unknown_acl_or_invalid_set_does_not_hold_back_content() -> Result<()> {
     fx.run().await?;
     let conn = db(&fx)?;
     conn.execute_batch(
-        "UPDATE Entries SET attrs_state=2, attrs_system=1, access_acl=3, attrs_missing=4,
+        "UPDATE Entries SET attrs_capture=2, attrs_system=1, access_acl=3, attrs_missing=4,
          mode=2464 WHERE name=x'756e6b6e6f776e';
          UPDATE Entries SET uid=4294967295 WHERE name=x'77726f6e672d6f776e6572';",
     )?;
@@ -457,8 +457,8 @@ async fn unknown_acl_or_invalid_set_does_not_hold_back_content() -> Result<()> {
         rusqlite::params![blake3::hash(&foreign).as_bytes(), foreign],
     )?;
     conn.execute(
-        "UPDATE Entries SET attrs_state=1, attrs_system=2, access_acl=1,
-        attrs_id=?1 WHERE name=?2",
+        "UPDATE Entries SET attrs_capture=1, attrs_system=2, access_acl=1,
+        attrs_state=1, attrs_id=?1 WHERE name=?2",
         rusqlite::params![conn.last_insert_rowid(), b"foreign"],
     )?;
 

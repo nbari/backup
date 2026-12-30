@@ -60,9 +60,9 @@ cache. A restore keeps its pack plan and spools under this scratch directory.
 `prune`, `run` and `verify --repair` receive the backup's `CatalogLock`
 from their caller. `edit` and `new` take it themselves. Named writer
 admission checks the locked catalog before key lookup or a writable pool
-opens. Format 60 is the only format it admits. A 0.5.x catalog whose main
-header is already in WAL mode is refused before a read can initialize or
-change the shared-memory index.
+opens. Format 60 is the only format it admits. The probe checks a WAL
+catalog's main header before a pager read can initialize or change shared
+memory. Backup sets the format at creation.
 
 ## Catalog Installation
 
@@ -94,12 +94,10 @@ main/journal UID and GID and no set-ID bits on the journal: the bundled
 Unix VFS can chown even a read-only journal and thereby clear those bits.
 The pre-open checks and the opens are not atomic: the trusted directory
 and its ancestors must not be changed between them.
-Before touching the lock files, a writer checks for a stamped 0.5.x WAL
-header or a DELETE catalog whose committed format is readable. An exact
-776 on a hot DELETE catalog leaves the format to the trial under both locks.
-Recovery's identity scan uses an immutable read for a 0.5.x WAL catalog
-whose WAL is absent or an empty regular file. Reading a pending WAL may
-create or update shared memory.
+Before touching the lock files, a writer refuses an unsupported catalog
+whose format can be established from its WAL-mode header or by a plain
+read in DELETE mode. An exact 776 on a hot DELETE catalog leaves the
+format to the trial under both locks.
 Only a second 776 triggers pair inspection. Relative to the held
 directory require two distinct regular files of the caller, opened
 nonblocking without following links, and unchanged name bindings. Require

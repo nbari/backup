@@ -17,9 +17,13 @@ pub fn without_disk_space_warning(stderr: &[u8], disks: &[PathBuf]) -> anyhow::R
     Ok(std::str::from_utf8(stderr)?
         .split_inclusive('\n')
         .filter(|line| {
-            !(prefixes.iter().any(|prefix| line.starts_with(prefix))
-                && line.contains("Quota availability is unknown.")
-                && line.trim_end().ends_with("--dry-run` and a keep rule."))
+            !prefixes.iter().any(|prefix| {
+                line.strip_prefix(prefix).is_some_and(|body| {
+                    !body.contains("object did not fit")
+                        && body.contains("Quota availability is unknown.")
+                        && body.trim_end().ends_with("--dry-run` and a keep rule.")
+                })
+            })
         })
         .collect())
 }

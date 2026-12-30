@@ -24,6 +24,21 @@ const FILE: &[u8] = b"one file in the backup";
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const CACHE_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 
+#[test]
+fn low_space_filter_checks_the_warning_after_the_destination() -> Result<()> {
+    let disk = PathBuf::from("/disk/object did not fit");
+    let prefix = "Warning: /disk/object did not fit is running low on space (filesystem: 1 GiB used, 1 MiB left).";
+    let rest = " Quota availability is unknown. Run `backup prune t --dry-run` and a keep rule.\n";
+    let shortage =
+        format!("{prefix} A 2 MiB object did not fit. At least 1 MiB more needed.{rest}");
+    let stderr = format!("{prefix}{rest}{shortage}other warning\n");
+    assert_eq!(
+        without_disk_space_warning(stderr.as_bytes(), &[disk])?,
+        format!("{shortage}other warning\n")
+    );
+    Ok(())
+}
+
 struct Backup {
     tmp: tempfile::TempDir,
     config: PathBuf,
@@ -154,6 +169,44 @@ fn no_issues() -> Value {
     json!({"missing": sample(&[]), "damaged": sample(&[]), "unreadable": sample(&[])})
 }
 
+fn check_run_history(report: &mut Value) -> Result<()> {
+    let history = report
+        .as_object_mut()
+        .context("run object")?
+        .remove("history")
+        .context("completed version history")?;
+    let timestamp = |key| -> Result<i64> {
+        history
+            .get(key)
+            .and_then(Value::as_i64)
+            .context("Unix seconds in version history")
+    };
+    let started = timestamp("started_at")?;
+    let scanned = timestamp("scanned_at")?;
+    let completed = timestamp("completed_at")?;
+    assert!(started <= scanned && scanned <= completed);
+    let shown_completion: jiff::Timestamp = field(report, "/completed_at")?
+        .as_str()
+        .context("completion time")?
+        .parse()?;
+    assert_eq!(shown_completion.as_second(), completed);
+    let omitted = timestamp("meta_omitted")?;
+    assert!((0..=1).contains(&omitted));
+    if cfg!(target_os = "linux") {
+        assert_eq!(omitted, 1);
+    }
+    assert_eq!(
+        history,
+        json!({
+            "started_at": started, "scanned_at": scanned, "completed_at": completed,
+            "as_of": null, "label": null, "pinned": false, "system": std::env::consts::OS,
+            "files_read": 1, "files_carried": 0, "files_unread": 0, "files_torn": 0,
+            "meta_omitted": omitted,
+        })
+    );
+    Ok(())
+}
+
 #[test]
 fn run_json_golden_and_exit_parity() -> Result<()> {
     let fx = Backup::new("file".into(), 1)?;
@@ -167,6 +220,7 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
             .output()?,
         0,
     )?;
+    check_run_history(&mut report)?;
     for key in ["started_at", "finished_at", "completed_at"] {
         let time = report.get_mut(key).context("timestamp")?;
         let iso = time.as_str().context("UTC timestamp string")?;
@@ -803,7 +857,7 @@ fn prune_warns_once_per_path_when_every_whole_reading_would_go() -> Result<()> {
     }
     let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
     db.execute(
-        "UPDATE Entries SET torn = 1 WHERE kind = 'file' AND
+        "UPDATE Entries SET state = 1 WHERE kind = 'file' AND
            (first_version = 2 OR (first_version = 3 AND name != ?1))",
         [b"kept-whole".as_slice()],
     )?;

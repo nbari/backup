@@ -48,6 +48,8 @@ pub(crate) struct StagedLook {
     default: i64,
     missing: u8,
     system: u8,
+    attrs_state: u8,
+    acl_state: u8,
     set: Option<i64>,
     bytes: usize,
     seen: bool,
@@ -61,6 +63,8 @@ impl StagedLook {
             default: look.default,
             missing: look.missing,
             system: look.system,
+            attrs_state: look.attrs_state as u8,
+            acl_state: look.acl_state as u8,
             set,
             bytes: look.data.as_ref().map_or(0, |data| data.len()),
             seen,
@@ -140,12 +144,15 @@ impl ScanFiles {
                  attrs_state INTEGER, access_acl INTEGER, default_acl INTEGER,
                  attrs_missing INTEGER, attrs_system INTEGER, attrs_id INTEGER,
                  extent INTEGER NOT NULL, read_size INTEGER, retried INTEGER NOT NULL, cache_tag INTEGER NOT NULL,
+                 birth_sec INTEGER, birth_nsec INTEGER, flags INTEGER,
+                 plain_state INTEGER, acl_state INTEGER,
                  PRIMARY KEY (directory, name)
              ) WITHOUT ROWID;
              CREATE TABLE directories (
                  path BLOB PRIMARY KEY, attrs_state INTEGER NOT NULL,
                  access_acl INTEGER NOT NULL, default_acl INTEGER NOT NULL,
-                 attrs_missing INTEGER NOT NULL, attrs_system INTEGER NOT NULL, attrs_id INTEGER
+                 attrs_missing INTEGER NOT NULL, attrs_system INTEGER NOT NULL, attrs_id INTEGER,
+                 plain_state INTEGER NOT NULL, acl_state INTEGER NOT NULL
              ) WITHOUT ROWID;
              CREATE TABLE files_by_hash (
                  hash BLOB NOT NULL, directory BLOB NOT NULL, name BLOB NOT NULL,
@@ -158,7 +165,7 @@ impl ScanFiles {
         })
     }
 
-    pub(super) fn of_slice(files: &[ScannedFile]) -> Result<Self> {
+    pub(crate) fn of_slice(files: &[ScannedFile]) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("scan.sqlite");
         std::fs::File::create_new(&path)?;
@@ -198,7 +205,7 @@ impl ScanFiles {
             return Ok(());
         }
         let values = iter::repeat_n(
-            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             batch.len(),
         )
         .collect::<Vec<_>>()
@@ -250,6 +257,11 @@ impl ScanFiles {
                 item.read_bytes.map(super::to_stored),
                 retried,
                 item.cache_tag,
+                a.birth_time.map(|(sec, _)| sec),
+                a.birth_time.map(|(_, nsec)| nsec),
+                a.flags.map(super::to_stored),
+                look.map(|look| look.attrs_state),
+                look.map(|look| look.acl_state),
             ] {
                 stmt.raw_bind_parameter(parameter, value)?;
                 parameter += 1;
@@ -322,11 +334,12 @@ impl ScanFiles {
             let mut adopt = db.prepare(
                 "UPDATE files
                  SET (hash, size, mtime, ctime, nlink, mode, uid, gid, sec, nsec, racy, torn, weak, sealed,
-                      attrs_seen, attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id, extent) =
+                      attrs_seen, attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id, extent, birth_sec, birth_nsec, flags, plain_state, acl_state) =
                      (proof.hash, proof.size, proof.mtime, proof.ctime, proof.nlink,
                       proof.mode, proof.uid, proof.gid, proof.sec, proof.nsec, 0, 0, proof.weak, proof.sealed,
                       proof.attrs_seen, proof.attrs_state, proof.access_acl, proof.default_acl,
-                      proof.attrs_missing, proof.attrs_system, proof.attrs_id, proof.extent)
+                      proof.attrs_missing, proof.attrs_system, proof.attrs_id, proof.extent,
+                      proof.birth_sec, proof.birth_nsec, proof.flags, proof.plain_state, proof.acl_state)
                  FROM (
                      SELECT * FROM link_reads
                      WHERE (dev, ino, ctime) = (?3, ?4, ?5) AND read AND NOT racy AND NOT torn
@@ -398,19 +411,23 @@ impl ScanFiles {
             .map(|data| intern(&db, data))
             .transpose()
             .map_err(|err| self.full(err))?;
-        db.prepare_cached("INSERT OR REPLACE INTO directories VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
-            .and_then(|mut stmt| {
-                stmt.execute(params![
-                    path_bytes(path),
-                    look.state,
-                    look.access,
-                    look.default,
-                    look.missing,
-                    look.system,
-                    id,
-                ])
-            })
-            .map_err(|err| self.full(err.into()))?;
+        db.prepare_cached(
+            "INSERT OR REPLACE INTO directories VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .and_then(|mut stmt| {
+            stmt.execute(params![
+                path_bytes(path),
+                look.state,
+                look.access,
+                look.default,
+                look.missing,
+                look.system,
+                id,
+                look.attrs_state as u8,
+                look.acl_state as u8,
+            ])
+        })
+        .map_err(|err| self.full(err.into()))?;
         Ok(())
     }
 
@@ -500,10 +517,10 @@ pub(super) fn directory_attributes(db: &Connection, path: &Path) -> Result<Optio
     use rusqlite::OptionalExtension as _;
     Ok(db
         .prepare_cached(
-            "SELECT attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id
+            "SELECT attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id, plain_state, acl_state
          FROM directories WHERE path = ?1",
         )?
-        .query_row([path_bytes(path)], |row| Metadata::staged(row, 0))
+        .query_row([path_bytes(path)], |row| Metadata::staged(row, 0, 6))
         .optional()?
         .flatten())
 }
@@ -561,6 +578,8 @@ pub(super) fn scanned(row: &Row<'_>) -> rusqlite::Result<ScannedFile> {
                 gid: row.get(11)?,
                 mtime_sec: row.get(12)?,
                 mtime_nsec: row.get(13)?,
+                birth_time: super::history::birth_time(row, 30)?,
+                flags: row.get::<_, Option<i64>>(32)?.map(super::from_stored),
             },
         },
         racy: row.get(14)?,
@@ -656,6 +675,8 @@ mod tests {
             system: 1,
             access: 1,
             default: 0,
+            attrs_state: crate::utils::attributes::State::Present,
+            acl_state: crate::utils::attributes::State::Absent,
         };
         let mut batch = Vec::with_capacity(SCAN_BATCH);
         for i in 0..SCAN_BATCH {

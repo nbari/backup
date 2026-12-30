@@ -44,10 +44,11 @@ const KEPT: &str = "INSERT INTO Kept
 
 const CONTENTS: &str = "INSERT OR IGNORE INTO LiveContents
     SELECT e.content_id FROM catalog.Entries AS e
+    LEFT JOIN catalog.Ends AS x USING (entry_id)
     WHERE e.kind = 'file' AND (
         SELECT k.version_id FROM Kept AS k
         WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1
-    ) <= coalesce(e.last_version, 9223372036854775807)";
+    ) <= coalesce(x.last_version, 9223372036854775807)";
 
 const LIVE: &str = "INSERT OR IGNORE INTO Live
     SELECT cc.chunk_id FROM LiveContents AS live

@@ -105,7 +105,7 @@ pub(in crate::db::sqlite::admission) fn live_closed() -> Result<()> {
 
 pub(in crate::db::sqlite::admission) fn live_classification(found: CatalogFormat) -> CatalogFormat {
     if std::env::var(CASE).as_deref() == Ok("disagree") {
-        CatalogFormat::Release05
+        CatalogFormat::TooOld(31)
     } else {
         found
     }

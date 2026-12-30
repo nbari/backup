@@ -20,8 +20,12 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-const FILE_METADATA: &str = "Entries.attrs_id, Entries.attrs_state, Entries.attrs_system,
-    Entries.access_acl, Entries.default_acl, Entries.attrs_missing";
+// An unsupported or omitted observation cannot authorize removing
+// attributes that already exist on the restore target.
+const FILE_METADATA: &str = "Entries.attrs_id,
+    CASE WHEN Entries.attrs_capture = 1 AND Entries.attrs_state >= 2
+         THEN 2 ELSE Entries.attrs_capture END,
+    Entries.attrs_system, Entries.access_acl, Entries.default_acl, Entries.attrs_missing";
 
 fn file_columns() -> String {
     format!("{RESTORE_COLUMNS}, {FILE_METADATA}")
@@ -117,7 +121,7 @@ fn extended_attributes(conn: &Connection, selection: &mut RestoreSnapshot) -> Re
     };
     for file in &mut selection.files {
         if file.extended.access == 2 {
-            file.extended.carried = carried(&file.path);
+            file.extended.carried = file.state >= 2 || carried(&file.path);
         }
     }
     for directory in selection.others.iter().chain(&selection.above) {
@@ -220,19 +224,20 @@ impl Scope<'_> {
             Rows::DirectoryAttributes => (
                 Cow::Borrowed(FILE_METADATA),
                 "",
-                "AND Entries.kind = 'dir' AND Entries.attrs_state != 0",
+                "AND Entries.kind = 'dir' AND Entries.attrs_capture != 0",
             ),
         };
         // Drive the lookups from the byte path index, even for a catalog
-        // whose statistics would favor scanning entries by version.
+        // whose statistics would favor scanning entries by version. The
+        // caller selects a completed version in the same read transaction.
         format!(
             "SELECT {columns} FROM Paths
-             CROSS JOIN Entries INDEXED BY idx_entries_path_history ON Entries.path_id = Paths.path_id
+             CROSS JOIN Entries INDEXED BY sqlite_autoindex_Entries_1 ON Entries.path_id = Paths.path_id
              {join}
+             LEFT JOIN Ends USING (entry_id)
              WHERE {scope} {kind}
-               AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)
                AND Entries.first_version <= ?1
-               AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)"
+               AND (Ends.last_version IS NULL OR Ends.last_version >= ?1)"
         )
     }
 
@@ -276,9 +281,10 @@ impl Scope<'_> {
 
 const ID_PATH: &str = "SELECT Paths.path, Entries.name FROM Entries
              JOIN Paths ON Paths.path_id = Entries.path_id
+             LEFT JOIN Ends USING (entry_id)
              WHERE Entries.entry_id = ?1 AND Entries.kind = 'file'
                AND Entries.first_version <= ?2
-               AND (Entries.last_version IS NULL OR Entries.last_version >= ?2)";
+               AND (Ends.last_version IS NULL OR Ends.last_version >= ?2)";
 
 fn id_path(conn: &Connection, version: i64, id: i64) -> Result<Option<PathBuf>> {
     Ok(conn

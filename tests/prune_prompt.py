@@ -35,7 +35,7 @@ def exercise(binary, root):
         (source / "file").write_text(text)
         subprocess.run(cmd("run", "t"), capture_output=True, check=True)
     catalog = sqlite3.connect(config / "t.db")
-    marked = catalog.execute("UPDATE Entries SET torn = 1 WHERE kind = 'file' AND first_version > 1")
+    marked = catalog.execute("UPDATE Entries SET state = 1 WHERE kind = 'file' AND first_version > 1")
     assert marked.rowcount == 2, marked.rowcount
     catalog.commit()
     catalog.close()

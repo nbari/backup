@@ -1,8 +1,8 @@
 //! Intern a checked set and keep only its identity in entry history.
 
 use crate::utils::attributes::{
-    ABSENT, ACL_KIND, CAPABILITY, COMPLETE, INCOMPLETE, LIMIT, RECORDED, REFUSED, SYSTEM, UNKNOWN,
-    UNSTABLE, encoding,
+    ACL_KIND, CAPABILITY, INCOMPLETE, LIMIT, RECORDED, REFUSED, SYSTEM, State, UNKNOWN, UNSTABLE,
+    encoding,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -14,8 +14,7 @@ pub(super) const SCHEMA: &str = "
         hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
         data BLOB NOT NULL
     ) STRICT;
-    ALTER TABLE Entries ADD COLUMN attrs_id INTEGER REFERENCES AttributeSets(set_id);
-    ALTER TABLE Entries ADD COLUMN attrs_state INTEGER NOT NULL DEFAULT 0 CHECK (attrs_state BETWEEN 0 AND 2);
+    ALTER TABLE Entries ADD COLUMN attrs_capture INTEGER NOT NULL DEFAULT 0 CHECK (attrs_capture BETWEEN 0 AND 2);
     ALTER TABLE Entries ADD COLUMN access_acl INTEGER NOT NULL DEFAULT 0 CHECK (access_acl BETWEEN 0 AND 3);
     ALTER TABLE Entries ADD COLUMN default_acl INTEGER NOT NULL DEFAULT 0 CHECK (default_acl BETWEEN 0 AND 3);
     ALTER TABLE Entries ADD COLUMN attrs_missing INTEGER NOT NULL DEFAULT 0 CHECK (attrs_missing BETWEEN 0 AND 63);
@@ -23,10 +22,10 @@ pub(super) const SCHEMA: &str = "
     ALTER TABLE StatCache ADD COLUMN attrs_seen INTEGER NOT NULL DEFAULT 0 CHECK (attrs_seen IN (0, 1));
     CREATE INDEX idx_entries_attrs ON Entries(attrs_id) WHERE attrs_id IS NOT NULL;
     CREATE INDEX idx_entries_attrs_missing ON Entries(entry_id)
-        WHERE last_version IS NULL AND attrs_missing != 0;
+        WHERE is_active = 1 AND attrs_missing != 0;
 ";
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Metadata {
     pub id: Option<i64>,
     pub state: i64,
@@ -34,10 +33,31 @@ pub(super) struct Metadata {
     pub default: i64,
     pub missing: u8,
     pub system: Option<u8>,
+    pub attrs_state: u8,
+    pub acl_state: u8,
+}
+
+impl Default for Metadata {
+    fn default() -> Self {
+        Self {
+            id: None,
+            state: 0,
+            access: 0,
+            default: 0,
+            missing: 0,
+            system: None,
+            attrs_state: State::Omitted as u8,
+            acl_state: State::Omitted as u8,
+        }
+    }
 }
 
 impl Metadata {
-    pub(super) fn staged(row: &Row<'_>, first: usize) -> rusqlite::Result<Option<Self>> {
+    pub(super) fn staged(
+        row: &Row<'_>,
+        first: usize,
+        states: usize,
+    ) -> rusqlite::Result<Option<Self>> {
         let Some(state) = row.get(first)? else {
             return Ok(None);
         };
@@ -48,6 +68,8 @@ impl Metadata {
             missing: row.get(first + 3)?,
             system: row.get(first + 4)?,
             id: row.get(first + 5)?,
+            attrs_state: row.get(states)?,
+            acl_state: row.get(states + 1)?,
         }))
     }
 
@@ -59,6 +81,11 @@ impl Metadata {
                 .transpose()?;
         }
         self.access = UNKNOWN;
+        self.acl_state = if self.default == RECORDED {
+            State::Present
+        } else {
+            State::Unreadable
+        } as u8;
         self.state = INCOMPLETE;
         self.missing |= UNSTABLE;
         self.system.get_or_insert(SYSTEM);
@@ -68,19 +95,14 @@ impl Metadata {
         Ok(self)
     }
 
-    pub(super) fn same(self, new: Self) -> bool {
-        self == new
-            || (self == Self::default()
-                && new.id.is_none()
-                && new.state == COMPLETE
-                && new.access == ABSENT
-                && new.default <= ABSENT)
-    }
-
     pub(super) fn write(self, conn: &Connection, entry: i64, sets: &mut Sets) -> Result<()> {
+        let observed = self
+            .id
+            .map(|id| sets.observed(conn, id))
+            .transpose()?
+            .unwrap_or_default();
         if self.access == RECORDED {
-            let expected =
-                sets.access_mode(conn, self.id.context("Recorded access ACL has no set")?)?;
+            let expected = observed.access;
             let mode = conn
                 .prepare_cached("SELECT mode & 511 FROM Entries WHERE entry_id = ?1")?
                 .query_row([entry], |row| row.get::<_, u32>(0))?;
@@ -91,12 +113,22 @@ impl Metadata {
         }
         if self != Self::default() {
             conn.prepare_cached(
-                "UPDATE Entries SET attrs_id = ?1, attrs_state = ?2, access_acl = ?3, default_acl = ?4,
-                 attrs_missing = ?5, attrs_system = ?6 WHERE entry_id = ?7",
+                "UPDATE Entries SET attrs_id = ?1, attrs_capture = ?2, access_acl = ?3, default_acl = ?4,
+                 attrs_missing = ?5, attrs_system = ?6, attrs_state = ?7, acl_state = ?8
+                 WHERE entry_id = ?9",
             )?
-            .execute(params![self.id, self.state, self.access, self.default, self.missing, self.system, entry])?;
+            .execute(params![
+                self.id, self.state, self.access, self.default, self.missing, self.system,
+                self.attrs_state, self.acl_state, entry
+            ])?;
         }
         Ok(())
+    }
+
+    pub(super) fn omitted(self) -> bool {
+        self.attrs_state >= State::Unsupported as u8
+            || self.acl_state >= State::Unsupported as u8
+            || self.missing != 0
     }
 }
 
@@ -104,7 +136,7 @@ impl Metadata {
 #[derive(Default)]
 pub(super) struct Sets {
     transferred: HashMap<i64, i64>,
-    access_modes: HashMap<i64, Option<u32>>,
+    observed: HashMap<i64, ObservedSet>,
 }
 
 impl Sets {
@@ -119,9 +151,9 @@ impl Sets {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     let data = set_bytes(scratch, id)?;
-                    let (_, access, _) = encoding::check(&data)?;
+                    let observed = ObservedSet::read(&data)?;
                     let catalog_id = intern(conn, &data)?;
-                    self.access_modes.insert(catalog_id, access);
+                    self.observed.insert(catalog_id, observed);
                     *entry.insert(catalog_id)
                 }
             });
@@ -129,14 +161,23 @@ impl Sets {
         Ok(attrs)
     }
 
-    fn access_mode(&mut self, conn: &Connection, id: i64) -> Result<Option<u32>> {
-        Ok(match self.access_modes.entry(id) {
+    fn observed(&mut self, conn: &Connection, id: i64) -> Result<ObservedSet> {
+        Ok(match self.observed.entry(id) {
             Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let (_, access, _) = encoding::check(&set_bytes(conn, id)?)?;
-                *entry.insert(access)
-            }
+            Entry::Vacant(entry) => *entry.insert(ObservedSet::read(&set_bytes(conn, id)?)?),
         })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObservedSet {
+    access: Option<u32>,
+}
+
+impl ObservedSet {
+    fn read(data: &[u8]) -> Result<Self> {
+        let (_, access, _) = encoding::check(data)?;
+        Ok(Self { access })
     }
 }
 
@@ -198,24 +239,25 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
     let invalid: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM Entries AS e WHERE
              (link_group IS NOT NULL AND kind != 'file')
-             OR attrs_state NOT BETWEEN 0 AND 2
+             OR attrs_capture NOT BETWEEN 0 AND 2
              OR attrs_missing NOT BETWEEN 0 AND 63
-             OR (attrs_state = 0) != (attrs_system IS NULL)
+             OR (attrs_capture = 0) != (attrs_system IS NULL)
              OR attrs_system NOT BETWEEN 1 AND 3
-             OR (attrs_state = 2) != (attrs_missing != 0)
+             OR (attrs_capture = 2) != (attrs_missing != 0)
              OR access_acl NOT BETWEEN 0 AND 3
              OR default_acl NOT BETWEEN 0 AND 3
              OR (kind != 'dir' AND default_acl != 0)
-             OR (kind NOT IN ('dir','file') AND attrs_state != 0)
-             OR (attrs_state = 0 AND (access_acl != 0 OR default_acl != 0))
-             OR (attrs_state != 0 AND (access_acl = 0 OR (kind = 'dir' AND default_acl = 0)))
+             OR (kind NOT IN ('dir','file') AND attrs_capture != 0)
+             OR (attrs_capture = 0 AND (access_acl != 0 OR default_acl != 0))
+             OR (attrs_capture != 0 AND (access_acl = 0 OR (kind = 'dir' AND default_acl = 0)))
              OR ((access_acl = 3 OR default_acl = 3) AND (attrs_missing & ?1) = 0
                  AND (attrs_system != 1 OR (attrs_missing & ?4) = 0))
              OR ((attrs_missing & ?2) != 0 AND access_acl != 3 AND default_acl != 3)
              OR ((attrs_missing & ?3) != 0 AND attrs_system != 1)
              OR (attrs_system != 1 AND (access_acl = 2 OR default_acl = 2))
-             OR (attrs_id IS NULL AND (access_acl = 2 OR default_acl = 2))
-             OR (attrs_id IS NOT NULL AND (attrs_state NOT IN (1, 2)
+             OR (attrs_id IS NULL AND (attrs_state = 1 OR acl_state = 1))
+             OR (acl_state != 1 AND (access_acl = 2 OR default_acl = 2))
+             OR (attrs_id IS NOT NULL AND (attrs_capture NOT IN (1, 2)
                  OR NOT EXISTS (SELECT 1 FROM AttributeSets WHERE set_id = e.attrs_id))))",
         params![
             REFUSED | UNSTABLE | ACL_KIND,
@@ -233,6 +275,7 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db::sqlite::SqliteCatalog;
+    use crate::utils::attributes::{ABSENT, COMPLETE};
 
     #[test]
     fn catalog_checker_rejects_a_hashed_but_truncated_set() -> Result<()> {
@@ -268,8 +311,8 @@ mod tests {
         db.execute("INSERT INTO Paths (path_id,path) VALUES (1,x'2f')", [])?;
         db.execute(
             "INSERT INTO Entries (path_id,name,kind,first_version,mode,uid,gid,mtime_sec,mtime_nsec,
-                                  torn,attrs_id,attrs_state,attrs_system,access_acl,default_acl)
-             VALUES (1,x'61','dir',1,416,1,1,0,0,0,?1,1,1,2,1)",
+                                  state,attrs_id,attrs_capture,attrs_system,access_acl,default_acl,acl_state)
+             VALUES (1,x'61','dir',1,416,1,1,0,0,0,?1,1,1,2,1,1)",
             [id],
         )?;
         let mut sets = Sets::default();
@@ -280,6 +323,8 @@ mod tests {
             default: ABSENT,
             missing: 0,
             system: Some(1),
+            attrs_state: State::Absent as u8,
+            acl_state: State::Present as u8,
         };
         attrs.write(&db, 1, &mut sets)?;
         let wrong = db.unchecked_transaction()?;
@@ -304,6 +349,8 @@ mod tests {
             "attrs_missing = 1",
             "attrs_system = NULL",
             "default_acl = 3",
+            // The plain state keeps the set legal under the table CHECK.
+            "attrs_state = 1, acl_state = 0",
         ] {
             let save = db.unchecked_transaction()?;
             save.execute(&format!("UPDATE Entries SET {mutation}"), [])?;
@@ -316,6 +363,27 @@ mod tests {
             params![blake3::hash(malformed).as_bytes(), malformed],
         )?;
         assert!(check(&db).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn captured_attributes_or_acls_require_a_set() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+        let db = catalog.pool.get()?;
+        db.execute_batch(
+            "INSERT INTO Paths (path_id,path) VALUES (1,x'2f');
+             INSERT INTO Entries (path_id,name,kind,first_version,mode,uid,gid,mtime_sec,mtime_nsec,
+                                  attrs_capture,attrs_system,access_acl,default_acl)
+             VALUES (1,x'61','dir',1,416,1,1,0,0,1,1,1,1);",
+        )?;
+        check(&db)?;
+        for state in ["attrs_state", "acl_state"] {
+            let save = db.unchecked_transaction()?;
+            save.execute(&format!("UPDATE Entries SET {state} = 1"), [])?;
+            assert!(check(&save).is_err(), "missing set with {state} = 1");
+            save.rollback()?;
+        }
         Ok(())
     }
 

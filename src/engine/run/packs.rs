@@ -106,10 +106,11 @@ impl PackRun {
     pub(super) async fn store(self: &Arc<Self>, ctx: &UploadCtx<'_>) -> Result<UploadOutcome> {
         let mut read_again = self.supply_scan(ctx).await?;
         if !read_again.is_empty() {
-            read_again.sort_unstable();
+            read_again.sort_unstable_by(|left, right| left.path.cmp(&right.path));
             let files = ctx.files.clone();
             read_again = tokio::task::spawn_blocking(move || {
-                files.remove(&read_again)?;
+                let paths: Vec<_> = read_again.iter().map(|root| root.path.clone()).collect();
+                files.remove(&paths)?;
                 Ok::<_, anyhow::Error>(read_again)
             })
             .await??;
@@ -126,7 +127,7 @@ impl PackRun {
         })
     }
 
-    async fn supply_scan(self: &Arc<Self>, ctx: &UploadCtx<'_>) -> Result<Vec<PathBuf>> {
+    async fn supply_scan(self: &Arc<Self>, ctx: &UploadCtx<'_>) -> Result<Vec<UnreadRoot>> {
         let show_progress = ctx.progress.is_some() || ctx.meter.is_some();
         if ctx.all_cached {
             let active = self.active();
@@ -266,7 +267,7 @@ impl PackRun {
         ctx: &UploadCtx<'_>,
         files: &Arc<ScanWork>,
         groups: usize,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<Vec<UnreadRoot>> {
         let mut next = None;
         let (plans, examined) = plan_scanned(files, &mut next, self).await?;
         if let Some(progress) = ctx.progress {
@@ -347,11 +348,11 @@ impl PackRun {
     async fn run_plans(
         self: &Arc<Self>,
         ctx: &UploadCtx<'_>,
-        tasks: &mut Tasks<Result<Vec<PathBuf>>>,
+        tasks: &mut Tasks<Result<Vec<UnreadRoot>>>,
         plans: Vec<ContentPlan>,
         writers: &PackWriters,
         workers: usize,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<Vec<UnreadRoot>> {
         let mut plans = plans.into_iter();
         let mut skipped = Vec::new();
         loop {
@@ -530,16 +531,8 @@ impl PackRun {
 
     /// Keep one page of at most 128 preceding file entries and their content
     /// ids, plus the unread roots. Use the scan itself for path membership.
-    async fn supply_carried(&self, ctx: &UploadCtx<'_>, read_again: &[PathBuf]) -> Result<()> {
-        let left_out = read_again
-            .iter()
-            .map(|path| UnreadRoot {
-                path: path.clone(),
-                subtree: false,
-                reason: String::new(),
-            })
-            .collect::<Vec<_>>();
-        let roots = Carried::new(ctx.unread.iter().chain(&left_out), &[]);
+    async fn supply_carried(&self, ctx: &UploadCtx<'_>, read_again: &[UnreadRoot]) -> Result<()> {
+        let roots = Carried::new(ctx.unread.iter().chain(read_again), &[]);
         self.carried_pass(&roots, &ctx.files, &ctx.others, true)
             .await?;
         self.flush_backfills().await?;
@@ -656,7 +649,7 @@ impl PackRun {
         pool: &Arc<PackPool>,
         sender: &mpsc::Sender<SealJob>,
         skipped_log: &Path,
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<Vec<UnreadRoot>> {
         let lacking = self.lacking_content(plan.recorded).await?;
         if lacking.is_empty() {
             return Ok(Vec::new());
@@ -686,26 +679,35 @@ impl PackRun {
                 let outcome = self
                     .seal_source(path.clone(), plan.hash, pool, sender)
                     .await?;
-                let why = match outcome {
+                let (code, why) = match outcome {
                     Resealed::Matched => return Ok(skipped),
-                    Resealed::Changed if read => {
+                    Resealed::Changed if read => (
+                        0,
                         format!(
                             "Changed before its recorded chunks could be supplied: {}",
                             escaped_path(&path)
-                        )
-                    }
-                    Resealed::Changed => {
-                        format!("Changed during backup, skipped: {}", escaped_path(&path))
-                    }
-                    Resealed::Unread(err) => {
-                        format!("Read error for {}: {err}", escaped_path(&path))
-                    }
+                        ),
+                    ),
+                    Resealed::Changed => (
+                        0,
+                        format!("Changed during backup, skipped: {}", escaped_path(&path)),
+                    ),
+                    Resealed::Unread(err) => (
+                        i64::from(err.raw_os_error().unwrap_or_default()),
+                        format!("Read error for {}: {err}", escaped_path(&path)),
+                    ),
                 };
                 log_skipped_entry(Some(skipped_log), &why).await?;
                 // Keep a completed scan observation even if the source changes
                 // again before the recorded cuts can be supplied.
                 if !read {
-                    skipped.push(path.clone());
+                    skipped.push(UnreadRoot {
+                        path: path.clone(),
+                        subtree: false,
+                        reason: why,
+                        reason_code: code,
+                        kind: crate::db::sqlite::UnreadKind::Other,
+                    });
                 }
                 after = Some(path);
             }
@@ -1030,6 +1032,7 @@ pub(in crate::engine) mod testing {
         pub after_first_scan: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub same_source_tick: Option<SourceTick>,
         pub attribute_open: Option<AttributeOpen>,
+        pub empty_link_target: Option<std::path::PathBuf>,
         pub before_write: Option<BeforeWrite>,
         pub hold_write: Option<HoldWrite>,
         pub before_merge_copy: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,

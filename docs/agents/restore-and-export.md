@@ -166,8 +166,8 @@ on; 1 with rollback advice when its first read still finds a hot journal,
 75 when it reaches the reader lock while a writer that recovered a journal
 holds it exclusively; neither creates the export) and builds the export in a
 private scratch directory through `open_work`, in one transaction, reading
-the entries through `idx_entries_path_history` a row at a time with no
-temporary b-tree (its plan test). Only columns `inventory` marks exported go
+the entries in the unique directory, name and starting version key order,
+with end lookups by entry ID and no temporary b-tree (its plan test). Only columns `inventory` marks exported go
 in: no key, wrap, content or chunk id, pack name, marker identity,
 namespace, owner, inode or device number, and nothing of what the catalog
 records of a destination's address (a destination is its number and kind,

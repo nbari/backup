@@ -423,8 +423,8 @@ mod tests {
         ] {
             let time: Timestamp = time.parse()?;
             conn.execute(
-                "INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-                 VALUES (?1, ?2, ?2, 1)",
+                "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+                 VALUES (?1, ?2, ?2, ?2, 1)",
                 (id, time.as_second()),
             )?;
         }
@@ -499,9 +499,9 @@ mod tests {
         let _catalog = SqliteCatalog::initialize(&path)?;
         let conn = Connection::open(&path)?;
         conn.execute_batch(
-            "INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-             VALUES (1, 1000, 500, 1), (2, 200, 900, 1), (3, 100, 900, 1),
-                    (4, 50, 100, 1), (5, 2000, NULL, 1);",
+            "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+             VALUES (1, 1000, 500, 500, 1), (2, 200, 900, 900, 1), (3, 100, 900, 900, 1),
+                    (4, 50, 100, 100, 1), (5, 2000, NULL, NULL, 1);",
         )?;
         let expired = |policy: &Retention| -> Result<Vec<(i64, i64)>> {
             let mut expired = Vec::new();

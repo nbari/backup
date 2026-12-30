@@ -238,7 +238,7 @@ async fn live_prune_records_no_orphan_copy_when_the_version_mark_fails() -> Resu
     };
     let before = record(&conn)?;
     conn.execute_batch(
-        "CREATE TRIGGER fail_mark BEFORE UPDATE OF pruned ON Versions WHEN NEW.pruned = 1
+        "CREATE TRIGGER fail_mark BEFORE INSERT ON PrunedVersions
          BEGIN SELECT RAISE(ABORT, 'mark interrupted'); END;",
     )?;
     let (result, _) = backup.prune(Some(&admin), 1).await;

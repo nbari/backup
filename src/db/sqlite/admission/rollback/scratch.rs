@@ -68,7 +68,13 @@ impl Inputs {
             result,
             close(self.journal.file).context("Cannot close inspected journal"),
         );
-        let (found, path) = result.with_context(|| space.clone())?;
+        let (found, path) = result.map_err(|err| {
+            if err.is::<super::super::super::UnsupportedFormat>() && err.chain().len() == 1 {
+                err
+            } else {
+                err.context(space.clone())
+            }
+        })?;
         Ok((found, path, space))
     }
 

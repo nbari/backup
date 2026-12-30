@@ -82,13 +82,13 @@ pub(super) fn walk_unread(
     reason: &UnreadReason,
 ) {
     match reason {
-        UnreadReason::MissingMount(MissingMount::Here) => {
+        UnreadReason::MissingMount(MissingMount::Here, _) => {
             points.insert(path.to_path_buf());
             points.extend(missing_below(mounts, path).cloned());
         }
         // The walk found no directory at this path. It cannot reach any
         // of the held mount points here or below it.
-        UnreadReason::MissingMount(MissingMount::Below) => points.extend(
+        UnreadReason::MissingMount(MissingMount::Below, _) => points.extend(
             mounts
                 .before
                 .keys()

@@ -10,13 +10,15 @@
 //! [`Walked::Unread`], so that what the version before had there is carried
 //! and never taken for deleted.
 
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+use crate::utils::stat::is_mount_root;
 use crate::{
     db::sqlite::SqliteCatalog,
     storage::{DestinationKind, Namespace},
     utils::{
         format::escaped_path,
         hash::{ReadObservation, open_plain_at},
-        stat::{Observed, is_mount_root},
+        stat::{EntryStat, Observed},
     },
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -160,16 +162,41 @@ tokio::task_local! {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum UnreadReason {
     Vanished,
-    MissingMount(MissingMount),
+    MissingMount(MissingMount, i32),
+    CarriedMount(String),
     Other(String),
+    Failed(i32, String),
 }
 
 impl UnreadReason {
+    pub(crate) fn code(&self) -> i32 {
+        match self {
+            Self::Vanished => libc::ENOENT,
+            Self::MissingMount(_, code) | Self::Failed(code, _) => *code,
+            Self::Other(_) | Self::CarriedMount(_) => 0,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> crate::db::sqlite::UnreadKind {
+        use crate::db::sqlite::UnreadKind;
+        match self {
+            Self::Vanished => UnreadKind::Vanished,
+            Self::MissingMount(..) | Self::CarriedMount(_) => UnreadKind::Mount,
+            Self::Other(_) | Self::Failed(..) => UnreadKind::Other,
+        }
+    }
+
+    fn errno(err: Errno) -> Self {
+        Self::Failed(err.raw_os_error(), err.to_string())
+    }
+
     pub(crate) fn recorded(&self, path: &Path) -> String {
         match self {
             Self::Vanished => VANISHED_REASON.to_owned(),
-            Self::MissingMount(kind) => kind.reason(path),
-            Self::Other(reason) => reason.clone(),
+            Self::MissingMount(kind, _) => kind.reason(path),
+            Self::Other(reason) | Self::CarriedMount(reason) | Self::Failed(_, reason) => {
+                reason.clone()
+            }
         }
     }
 }
@@ -453,6 +480,7 @@ pub(crate) enum MissingMount {
     AboveSource,
 }
 
+#[cfg(test)]
 pub(crate) fn recorded_missing_mount(reason: &str) -> Option<MissingMount> {
     if reason.starts_with(MISSING_HERE) {
         Some(MissingMount::Here)
@@ -917,10 +945,10 @@ impl Walk<'_> {
         }
         // Reached the way its path reads, never through a link put on the
         // way since it was added.
-        let (fd, stat) = match open_plainly(root, true).and_then(|fd| Ok((fstat(&fd)?, fd))) {
-            Ok((stat, fd)) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
-                (fd, stat)
-            }
+        let (fd, stat) = match open_plainly(root, true)
+            .and_then(|fd| Ok((EntryStat::held(fd.as_fd())?, fd)))
+        {
+            Ok((stat, fd)) if stat.kind == FileType::Directory => (fd, stat),
             Ok(_) => return self.unread(root, true, "it is not a directory".to_string()),
             Err(err) => {
                 let reason = if matches!(err.raw_os_error(), Some(code) if code == Errno::LOOP.raw_os_error() || code == Errno::NOTDIR.raw_os_error() || code == Errno::MLINK.raw_os_error())
@@ -931,12 +959,15 @@ impl Walk<'_> {
                 } else {
                     err.to_string()
                 };
-                return self.unread(root, true, reason);
+                return self.unread_directory(
+                    root,
+                    UnreadReason::Failed(err.raw_os_error().unwrap_or_default(), reason),
+                );
             }
         };
         if self
             .excluded
-            .destination_identity(directory_identity(&stat))
+            .destination_identity((stat.observed.signature.dev, stat.observed.signature.ino))
         {
             return self.exclude_destination(root);
         }
@@ -944,13 +975,15 @@ impl Walk<'_> {
         // directory above that cannot be looked at tells nothing.
         let above = root.parent().map(|parent| {
             statat(CWD, parent, AtFlags::empty())
-                .map_or_else(|_| device_of(&stat), |above| device_of(&above))
+                .map_or(stat.observed.signature.dev, |above| device_of(&above))
         });
-        if self
-            .mounts
-            .root_mount
-            .is_some_and(|expected| !expected.same_as(mount_identity_of(fd.as_fd(), &stat)))
-        {
+        if self.mounts.root_mount.is_some_and(|expected| {
+            !expected.same_as(MountIdentity {
+                dev: stat.observed.signature.dev,
+                ino: stat.observed.signature.ino,
+                mount: stat.mount_id,
+            })
+        }) {
             let reason = "the volume it is on changed as it was walked".to_string();
             return self.unread(root, true, reason);
         }
@@ -973,7 +1006,7 @@ impl Walk<'_> {
                 Ok(next) => chain = next,
                 Err(reason) => {
                     // Carry anything these unreadable rules may have left out.
-                    self.unread(root, true, reason);
+                    self.unread_directory(root, reason);
                     break;
                 }
             }
@@ -1009,24 +1042,24 @@ impl Walk<'_> {
     /// Whatever fails leaves it, and all below it, unread.
     fn enter(
         &mut self,
-        (fd, stat): (OwnedFd, Stat),
+        (fd, stat): (OwnedFd, EntryStat),
         path: &Path,
         parent: Option<u64>,
         above: Arc<Chain>,
     ) {
-        let (dev, ino) = directory_identity(&stat);
+        let (dev, ino) = (stat.observed.signature.dev, stat.observed.signature.ino);
         if self.excluded.destination_identity((dev, ino)) {
             return self.exclude_destination(path);
         }
         if self.excluded.live_scratch == Some((dev, ino)) {
             return;
         }
-        let mounted = is_mount_root(&fd, path).unwrap_or(parent != Some(dev));
+        let mounted = stat.is_mount_root(&fd, path).unwrap_or(parent != Some(dev));
         if !mounted && self.mounts.held(path) && self.mounts.before.get(path) != Some(&(dev, ino)) {
             // What is there is the directory it was mounted on (not the
             // directory itself, mounted on itself): neither it nor what was
             // below it is told by it, and the entry on record is carried.
-            return self.unread_directory(path, UnreadReason::MissingMount(MissingMount::Here));
+            return self.unread_directory(path, UnreadReason::MissingMount(MissingMount::Here, 0));
         }
         // What was opened is the directory listed: it is told as it is.
         let fd = Arc::new(fd);
@@ -1036,7 +1069,7 @@ impl Walk<'_> {
                 directory: fd.clone(),
                 tag: None,
             },
-            observed: Observed::of_stat(&stat),
+            observed: stat.observed,
         });
         if mounted {
             self.out.push_back(Walked::Mount {
@@ -1081,12 +1114,13 @@ impl Walk<'_> {
             Err(reason) => {
                 // Its rules cannot be told: nothing below it is matched
                 // against a part of them.
-                return self.unread(path, true, format!("its ignore rules: {reason}"));
+                let detail = format!("its ignore rules: {}", reason.recorded(path));
+                return self.unread_directory(path, UnreadReason::Failed(reason.code(), detail));
             }
         };
         let (entries, incomplete) = listed.unwrap_or_else(|| listing(&fd));
         if let Some(reason) = incomplete {
-            self.unread(path, true, reason);
+            self.unread_directory(path, UnreadReason::errno(reason));
         } else {
             // The way to a mount point gone with what was mounted on it
             // (some systems remove a mount point once nothing is mounted
@@ -1101,7 +1135,7 @@ impl Walk<'_> {
                 .filter(|gone| (self.skip)(gone).is_none() && !rules.excludes(gone, true))
                 .collect();
             for gone in gone {
-                self.unread_directory(&gone, UnreadReason::MissingMount(MissingMount::Below));
+                self.unread_directory(&gone, UnreadReason::MissingMount(MissingMount::Below, 0));
             }
         }
         self.stack.push(Frame {
@@ -1116,7 +1150,10 @@ impl Walk<'_> {
 
     fn probe_cache_tag(&mut self, directory: &Path, fd: &OwnedFd) -> Option<CacheTag> {
         let path = directory.join(CACHE_TAG);
-        if (self.skip)(&path).is_some() || self.guarded.contains(&path) {
+        if self.excluded.separate_source(&path)
+            || (self.skip)(&path).is_some()
+            || self.guarded.contains(&path)
+        {
             return None;
         }
         match read_cache_tag(fd.as_fd(), || Ok(())) {
@@ -1169,12 +1206,12 @@ impl Walk<'_> {
                 Err(err) => {
                     let reason = if err == Errno::NOENT {
                         if self.guarded.contains(&path) && !frame.rules.excludes(&path, true) {
-                            UnreadReason::MissingMount(MissingMount::Below)
+                            UnreadReason::MissingMount(MissingMount::Below, libc::ENOENT)
                         } else {
                             UnreadReason::Vanished
                         }
                     } else {
-                        UnreadReason::Other(err.to_string())
+                        UnreadReason::errno(err)
                     };
                     // It may be a directory: what is below it too.
                     return self.unread_directory(&path, reason);
@@ -1196,7 +1233,8 @@ impl Walk<'_> {
         // On the way to a mount point, and no directory any more: what
         // took its name tells nothing of what was below.
         if !is_dir && self.guarded.contains(&path) && !frame.rules.excludes(&path, true) {
-            return self.unread_directory(&path, UnreadReason::MissingMount(MissingMount::Below));
+            return self
+                .unread_directory(&path, UnreadReason::MissingMount(MissingMount::Below, 0));
         }
         if frame.rules.excludes(&path, is_dir) {
             return;
@@ -1224,7 +1262,7 @@ impl Walk<'_> {
                     Err(UnreadReason::Vanished) if self.guarded.contains(&path) => {
                         self.unread_directory(
                             &path,
-                            UnreadReason::MissingMount(MissingMount::Below),
+                            UnreadReason::MissingMount(MissingMount::Below, libc::ENOENT),
                         );
                     }
                     Err(reason) => self.unread_directory(&path, reason),
@@ -1249,7 +1287,7 @@ impl Walk<'_> {
         path: &Path,
         by_path: bool,
         above: Arc<Chain>,
-    ) -> Result<Arc<Chain>, String> {
+    ) -> Result<Arc<Chain>, UnreadReason> {
         let read = |name: &str| {
             if by_path {
                 rules_in(at, &path.join(name), path, name)
@@ -1295,7 +1333,9 @@ fn read_cache_tag(
     let replaced = || io::Error::other("it changed as it was checked");
     let mut file = open_plain_at(directory, name)?.ok_or_else(replaced)?;
     let observation = ReadObservation::before(&file)?;
-    if observation.observed != seen {
+    if observation.observed.signature != seen.signature
+        || !observation.observed.attributes.same_access(seen.attributes)
+    {
         return Err(replaced());
     }
     let mut prefix = Vec::with_capacity(CACHE_SIGNATURE.len());
@@ -1347,9 +1387,9 @@ fn file_number_of(stat: &Stat) -> u64 {
 fn mount_root_at(path: &Path) -> rustix::io::Result<Option<bool>> {
     use rustix::fs::{StatxAttributes, StatxFlags, statx};
     // A system without the call does not tell.
-    let stat = match statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS) {
-        Err(Errno::NOSYS) => return Ok(None),
-        looked => looked?,
+    let result = statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS);
+    let Some(stat) = crate::utils::stat::statx_if_available(&result)? else {
+        return Ok(None);
     };
     Ok(stat
         .stx_attributes_mask
@@ -1388,20 +1428,23 @@ fn open_checked(
     name: &Path,
     path: &Path,
     seen: &Stat,
-) -> Result<(OwnedFd, Stat), UnreadReason> {
+) -> Result<(OwnedFd, EntryStat), UnreadReason> {
     const REPLACED: &str = "it was replaced as it was listed";
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = openat(parent, name, flags, Mode::empty()).map_err(|err| match err {
         // FreeBSD tells a link that is not followed by EMLINK.
-        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => UnreadReason::Other(REPLACED.to_owned()),
+        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => {
+            UnreadReason::Failed(err.raw_os_error(), REPLACED.to_owned())
+        }
         Errno::NOENT => UnreadReason::Vanished,
-        err => UnreadReason::Other(err.to_string()),
+        err => UnreadReason::errno(err),
     })?;
-    let opened = fstat(&fd).map_err(|err| UnreadReason::Other(err.to_string()))?;
-    let same = |stat: &Stat| stat.st_dev == opened.st_dev && stat.st_ino == opened.st_ino;
+    let opened = EntryStat::held(fd.as_fd()).map_err(UnreadReason::errno)?;
+    let signature = opened.observed.signature;
+    let same = |stat: &Stat| directory_identity(stat) == (signature.dev, signature.ino);
     let mounted = || {
-        opened.st_dev != seen.st_dev
-            && is_mount_root(&fd, path) != Some(false)
+        signature.dev != device_of(seen)
+            && opened.is_mount_root(&fd, path) != Some(false)
             && statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|now| same(&now))
     };
     if same(seen) || mounted() {
@@ -1447,66 +1490,70 @@ fn rules_in(
     named: &Path,
     path: &Path,
     name: &str,
-) -> Result<Option<Gitignore>, String> {
+) -> Result<Option<Gitignore>, UnreadReason> {
     let file = path.join(name);
-    let trouble = |err: &dyn std::fmt::Display| format!("{}: {err}", escaped_path(&file));
+    let trouble = |code, err: &dyn std::fmt::Display| {
+        UnreadReason::Failed(code, format!("{}: {err}", escaped_path(&file)))
+    };
     let is_rules = |stat: &Stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
     match statat(at, named, AtFlags::empty()) {
         Ok(stat) if !is_rules(&stat) => return Ok(None),
         Ok(stat) if u64::try_from(stat.st_size).map_or(true, |size| size > RULES_MAX) => {
-            return Err(trouble(&"it is longer than any file of rules"));
+            return Err(trouble(0, &"it is longer than any file of rules"));
         }
         Ok(_) => {}
         Err(Errno::NOENT) => {
             // Absent, unless its name is there: a link to nothing.
             return match statat(at, named, AtFlags::SYMLINK_NOFOLLOW) {
                 Err(Errno::NOENT) => Ok(None),
-                Ok(_) => Err(trouble(&"it leads to nothing")),
-                Err(err) => Err(trouble(&err)),
+                Ok(_) => Err(trouble(libc::ENOENT, &"it leads to nothing")),
+                Err(err) => Err(trouble(err.raw_os_error(), &err)),
             };
         }
-        Err(err) => return Err(trouble(&err)),
+        Err(err) => return Err(trouble(err.raw_os_error(), &err)),
     }
     // Never left waiting by what took its place since.
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let opened = openat(at, named, flags, Mode::empty()).map_err(|err| trouble(&err))?;
-    if !fstat(&opened).is_ok_and(|stat| is_rules(&stat)) {
-        return Err(trouble(&"it was replaced as it was read"));
+    let opened =
+        openat(at, named, flags, Mode::empty()).map_err(|err| trouble(err.raw_os_error(), &err))?;
+    let stat = fstat(&opened).map_err(|err| trouble(err.raw_os_error(), &err))?;
+    if !is_rules(&stat) {
+        return Err(trouble(0, &"it was replaced as it was read"));
     }
     let mut bytes = Vec::new();
     std::fs::File::from(opened)
         .take(RULES_MAX + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| trouble(&err))?;
+        .map_err(|err| trouble(err.raw_os_error().unwrap_or_default(), &err))?;
     if u64::try_from(bytes.len()).map_or(true, |len| len > RULES_MAX) {
-        return Err(trouble(&"it is longer than any file of rules"));
+        return Err(trouble(0, &"it is longer than any file of rules"));
     }
-    let text = std::str::from_utf8(&bytes).map_err(|_| trouble(&"it is not UTF-8"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| trouble(0, &"it is not UTF-8"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut builder = GitignoreBuilder::new(path);
     for line in text.lines() {
         builder
             .add_line(Some(file.clone()), line)
-            .map_err(|err| trouble(&err))?;
+            .map_err(|err| trouble(0, &err))?;
     }
-    builder.build().map(Some).map_err(|err| trouble(&err))
+    builder.build().map(Some).map_err(|err| trouble(0, &err))
 }
 
 /// The entries of the directory `fd`, with the type the listing gives each
 /// (`Unknown` where it gives none), and why the listing did not run to its
 /// end, if it did not.
-pub(crate) fn listing(fd: &OwnedFd) -> (Vec<(OsString, FileType)>, Option<String>) {
+pub(crate) fn listing(fd: &OwnedFd) -> (Vec<(OsString, FileType)>, Option<Errno>) {
     listing_before(fd, |_, _| false)
 }
 
 fn listing_before(
     fd: &OwnedFd,
     mut stop_at: impl FnMut(&OsStr, FileType) -> bool,
-) -> (Vec<(OsString, FileType)>, Option<String>) {
+) -> (Vec<(OsString, FileType)>, Option<Errno>) {
     let mut entries = Vec::new();
     let dir = match Dir::read_from(fd) {
         Ok(dir) => dir,
-        Err(err) => return (entries, Some(err.to_string())),
+        Err(err) => return (entries, Some(err)),
     };
     for entry in dir {
         match entry {
@@ -1521,7 +1568,7 @@ fn listing_before(
                 }
                 entries.push((name.to_os_string(), kind));
             }
-            Err(err) => return (entries, Some(err.to_string())),
+            Err(err) => return (entries, Some(err)),
         }
     }
     (entries, None)
@@ -1710,6 +1757,34 @@ mod tests {
                 root.join("wrong/payload"),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_parent_walk_does_not_probe_a_cache_tag_at_a_separate_source() -> Result<()> {
+        let root = crate::engine::testing::TempRoot::new()?;
+        let tag = root.path().join(CACHE_TAG);
+        // The separately walked source can have been replaced with a file
+        // between its own walk and the parent's look.
+        fs::write(&tag, CACHE_SIGNATURE)?;
+        let payload = root.path().join("payload");
+        fs::write(&payload, b"keep")?;
+        let sources = HashSet::from([root.path(), tag.as_path()]);
+        let exclusions = WalkExclusions {
+            sources: Some(&sources),
+            ..WalkExclusions::default()
+        };
+        let rules = IgnoreRules {
+            exclude_caches: true,
+            ..IgnoreRules::none()
+        };
+        let files: Vec<_> = walk(root.path(), rules, Mounts::default(), &|_| None, exclusions)
+            .filter_map(|event| match event {
+                Walked::File(file) => Some(file.path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(files, [payload]);
         Ok(())
     }
 

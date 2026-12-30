@@ -15,8 +15,9 @@ links to explain how things work and why.
 | Let someone else recover | [`recipient`](#backup-recipient) |
 | Share the file listing only | [`export`](#backup-export), [`unseal`](#backup-unseal) |
 
-A 0.5.x catalog or destination namespace needs that release. Keep it until
-a restore from a fresh backup has worked. See [Catalog format and upgrades](upgrading.md).
+Backup opens catalog format 60 and destination marker format 2.
+Unsupported formats are refused before the catalog or destination is changed.
+`new` and `recover` require an unused backup name.
 
 ## Options of every command
 
@@ -125,7 +126,7 @@ backup run mybackup --dry-run
 |---|---|---|
 | `--json` | off | Prints one [JSON report](backing-up.md#run-json-report) on stdout. Conflicts with `--dry-run`. |
 | `--dry-run` | off | Previews the scan without requiring a destination or changing the skipped-files log. Records no version. |
-| `--strict` | off | Exit 3 and report `ok: false` when a completed run found unreadable paths or files that stayed torn after retries. A configured `-f` file confirmed gone counts as deleted and does not trigger exit 3. Always-skipped special files and destinations left out with `--allow-absent` do not count. Conflicts with `--dry-run`. |
+| `--strict` | off | Exit 3 and report `ok: false` when a completed run recorded unread roots, including names that vanished during the scan, or files with torn readings, including carried files. A configured `-f` file confirmed gone counts as deleted and does not trigger exit 3. Always-skipped special files and destinations left out with `--allow-absent` do not count. Conflicts with `--dry-run`. |
 | `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Use an S3 destination number from `status`. Other numbers produce a warning and the run continues. Repeatable once per destination. Applies to this invocation. Conflicts with `--dry-run`. |
 | `--metadata-only` | off | Records a version in the local catalog without storing file contents. Requires a backup with no attached destination. |
 | `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Outermost sources inherit rules from above. Nested sources use the rules from their own root down. Files named with `-f` are included regardless of ignore rules. |
@@ -144,6 +145,12 @@ More: [Ignore rules](backing-up.md#ignore-rules),
 [Cache directories](backing-up.md#cache-directories),
 [Runs, interruption and locking](backing-up.md#runs-interruption-and-locking),
 [schedules](schedules.md).
+
+Completed runs include a `history` object in their JSON report with the
+start, scan and completion times in Unix seconds, the source system, and
+the counts of files read, files carried, unread paths, files that changed
+while being read, and entries with omitted or unreadable metadata. Status
+includes the same history for the latest completed version.
 
 ## backup show
 
@@ -205,6 +212,12 @@ backup status mybackup --max-age 36h
 | `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read. |
 
 More: [Where a backup stands](monitoring.md).
+
+The unread count includes distinct paths that vanished during the scan.
+Those paths alone do not make status unhealthy. The torn count includes
+files carried from an earlier torn read. On Linux, `meta_omitted` counts
+every entry observed or confirmed in the version because the writer leaves
+file flags out.
 
 ## backup verify
 

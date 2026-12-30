@@ -667,10 +667,10 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
          INSERT INTO Destinations (dest_id, kind, target, s3_retention_mode, s3_retention_days)
              VALUES (3, 's3', 's3://host/bucket/p', 'COMPLIANCE', 30);
          UPDATE Generations SET catalog_gen = 4, copies_changed_gen = 3;
-         INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen, pruned) VALUES
-             (1, 1699900000, NULL, 1, 1),
-             (2, 1700000000, 1700000000, 2, 0),
-             (3, 1700172800, 1700172800, 3, 0);
+         INSERT INTO PrunedVersions (version_id, needs_gen) VALUES (1, 1);
+         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen) VALUES
+             (2, 1700000000, 1700000000, 1700000000, 2),
+             (3, 1700172800, 1700172800, 1700172800, 3);
          INSERT INTO Paths (path_id, path) VALUES (1, CAST('/src' AS BLOB));
          INSERT INTO Chunks (chunk_id, hash, size) VALUES
              (1, randomblob(32), 200), (2, randomblob(32), 100), (3, randomblob(32), 100);
@@ -678,11 +678,11 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
              (1, randomblob(32), 300, 2), (2, randomblob(32), 100, 1);
          INSERT INTO ContentChunks (content_id, seq, chunk_id, offset) VALUES
              (1, 0, 1, 0), (1, 1, 2, 200), (2, 0, 3, 0);
-         INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version, mode,
-                              uid, gid, mtime_sec, mtime_nsec, torn) VALUES
-             (1, CAST('one' AS BLOB), 'file', 1, 2, NULL, 420, 0, 0, 0, 0, 0),
-             (1, CAST('same' AS BLOB), 'file', 1, 3, NULL, 420, 0, 0, 0, 0, 0),
-             (1, CAST('two' AS BLOB), 'file', 2, 3, NULL, 420, 0, 0, 0, 0, 0);
+         INSERT INTO Entries (path_id, name, kind, content_id, first_version, size, mode,
+                              uid, gid, mtime_sec, mtime_nsec, state) VALUES
+             (1, CAST('one' AS BLOB), 'file', 1, 2, 300, 420, 0, 0, 0, 0, 0),
+             (1, CAST('same' AS BLOB), 'file', 1, 3, 300, 420, 0, 0, 0, 0, 0),
+             (1, CAST('two' AS BLOB), 'file', 2, 3, 100, 420, 0, 0, 0, 0, 0);
          INSERT INTO Keys (key_id, ident, kind) VALUES (1, randomblob(16), 'pack');
          INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash) VALUES
              (1, 1, 1, 0, 0, 10, zeroblob(32)), (2, 2, 1, 1, 0, 10, zeroblob(32)),
@@ -721,6 +721,7 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
 
 /// The object `the_json_object_is_the_documented_one` expects of
 /// [`fixed_catalog`] an hour after its latest version.
+#[allow(clippy::too_many_lines)]
 fn expected_json() -> Result<Value> {
     let tally = |count: u64, bytes: u64| json!({ "count": count, "bytes": bytes });
     let catalog = |credited: Option<u64>, floor: Option<u64>, pending: Option<u64>, owed: bool| {
@@ -734,6 +735,20 @@ fn expected_json() -> Result<Value> {
             "recovered_generation": null,
         })
     };
+    let history = json!({
+            "started_at": 1_700_172_800,
+            "scanned_at": 1_700_172_800,
+            "completed_at": 1_700_172_800,
+            "as_of": null,
+            "label": null,
+            "pinned": false,
+            "system": "linux",
+            "files_read": 0,
+            "files_carried": 0,
+            "files_unread": 0,
+            "files_torn": 0,
+            "meta_omitted": 0,
+    });
     let mut report = json!({
         "schema": 3,
         "name": "t",
@@ -817,6 +832,8 @@ fn expected_json() -> Result<Value> {
     });
     let object = report.as_object_mut().context("expected status object")?;
     let empty = json!({"count": 0, "paths": [], "truncated": false});
+    object.insert("history".into(), history);
+    object.insert("unread_reasons".into(), json!([]));
     object.insert("unreadable_paths".into(), empty.clone());
     object.insert("torn_paths".into(), empty);
     object.insert("oldest_restorable_version".into(), json!(2));
@@ -988,8 +1005,8 @@ fn a_backup_without_a_destination_is_not_ok() -> Result<()> {
     let root = TempRoot::new()?;
     drop(SqliteCatalog::initialize(&root.path().join("t.db"))?);
     Connection::open(root.path().join("t.db"))?.execute_batch(
-        "INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-         VALUES (1, 1700000000, 1700000000, 1);",
+        "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+         VALUES (1, 1700000000, 1700000000, 1700000000, 1);",
     )?;
     let report = status(root.path(), "t", 1_700_000_060, None, None)?;
     assert!(!report.ok());

@@ -64,6 +64,8 @@ fn wanted(file: &File) -> Result<Attributes> {
         gid: stat.st_gid,
         mtime_sec: stat.st_mtime,
         mtime_nsec: u32::try_from(stat.st_mtime_nsec)?,
+        birth_time: None,
+        flags: None,
     })
 }
 

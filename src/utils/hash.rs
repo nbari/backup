@@ -167,7 +167,7 @@ impl ReadObservation {
     pub(crate) fn before(file: &File) -> io::Result<Self> {
         let clock = SystemTime::now();
         Ok(Self {
-            observed: Observed::of(&file.metadata()?),
+            observed: super::stat::EntryStat::held(std::os::fd::AsFd::as_fd(file))?.observed,
             clock,
         })
     }

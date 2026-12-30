@@ -162,6 +162,13 @@ fn announce(
             selection.version(),
             escaped_path(into)
         )?;
+        let carried = selection.carried_files();
+        if carried != 0 {
+            writeln!(
+                out,
+                "{carried} selected file(s) were carried from earlier versions."
+            )?;
+        }
         if show_seals {
             for line in seal_lines(&selection.seals()?) {
                 writeln!(out, "{line}")?;

@@ -1,7 +1,8 @@
 # Prune
 
-The retention transaction sweeps unreferenced attribute sets after its entry
-sweep; older publications keep their sets until those publications are pruned.
+The retention transaction sweeps unreferenced owner and group names and
+attribute sets after its entry sweep. Older publications keep their own
+copies until those publications are pruned.
 
 ## Admission and S3 Version History
 
@@ -101,8 +102,9 @@ Prune reconciles pack writes and resumes pending publications, then settles
 earlier retirements and delete intents. With a positive rule it marks the
 union of kept versions using one time, always keeps the latest completed
 ID, checks counted coverage, repacks selected mixed copies and confirms their
-baseline before committing retention. The expired IDs remain as pruned rows
-to preserve interval endpoints. With a rule, prune also retires known orphan
+baseline before committing retention. It removes the expired versions from
+`Versions` and preserves their IDs and generation requirements in
+`PrunedVersions`. Surviving interval endpoints keep their original values. With a rule, prune also retires known orphan
 objects listed at their recorded length, excluding packs pinned by a write
 or active delete intent or by a live chunk without counted coverage.
 The same transaction clears the orphan flag for those retirements. Repair

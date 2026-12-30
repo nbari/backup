@@ -121,6 +121,11 @@ CREATE TABLE Encodings (
     UNIQUE (key_id, seq)
 ) STRICT;
 
+CREATE TABLE Ends (
+            entry_id INTEGER PRIMARY KEY REFERENCES Entries(entry_id) ON DELETE CASCADE,
+            last_version INTEGER NOT NULL CHECK (last_version > 0)
+        ) STRICT;
+
 CREATE TABLE Entries (
             entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
             path_id INTEGER NOT NULL,
@@ -128,28 +133,43 @@ CREATE TABLE Entries (
             kind TEXT NOT NULL
                 CHECK (kind IN ('file', 'dir', 'symlink', 'fifo', 'socket', 'char', 'block')),
             content_id INTEGER,
+            size INTEGER,
             target BLOB,
             rdev_major INTEGER,
             rdev_minor INTEGER,
-            first_version INTEGER NOT NULL,
-            last_version INTEGER,
+            first_version INTEGER NOT NULL CHECK (first_version > 0),
             mode INTEGER NOT NULL CHECK (mode BETWEEN 0 AND 4095),
-            uid INTEGER NOT NULL,
-            gid INTEGER NOT NULL,
+            uid INTEGER NOT NULL CHECK (uid BETWEEN 0 AND 4294967295),
+            gid INTEGER NOT NULL CHECK (gid BETWEEN 0 AND 4294967295),
+            user_name_id INTEGER REFERENCES Names(name_id),
+            group_name_id INTEGER REFERENCES Names(name_id),
             mtime_sec INTEGER NOT NULL,
             mtime_nsec INTEGER NOT NULL CHECK (mtime_nsec BETWEEN 0 AND 999999999),
-            torn INTEGER NOT NULL CHECK (torn IN (0, 1)),
-            link_group INTEGER, attrs_id INTEGER REFERENCES AttributeSets(set_id), attrs_state INTEGER NOT NULL DEFAULT 0 CHECK (attrs_state BETWEEN 0 AND 2), access_acl INTEGER NOT NULL DEFAULT 0 CHECK (access_acl BETWEEN 0 AND 3), default_acl INTEGER NOT NULL DEFAULT 0 CHECK (default_acl BETWEEN 0 AND 3), attrs_missing INTEGER NOT NULL DEFAULT 0 CHECK (attrs_missing BETWEEN 0 AND 63), attrs_system INTEGER CHECK (attrs_system BETWEEN 1 AND 3),
+            btime_sec INTEGER,
+            btime_nsec INTEGER CHECK (btime_nsec BETWEEN 0 AND 999999999),
+            flags INTEGER,
+            state INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),
+            link_group INTEGER,
+            attrs_id INTEGER REFERENCES AttributeSets(set_id),
+            attrs_state INTEGER NOT NULL DEFAULT 4 CHECK (attrs_state BETWEEN 0 AND 4),
+            acl_state INTEGER NOT NULL DEFAULT 4 CHECK (acl_state BETWEEN 0 AND 4),
+            flags_state INTEGER NOT NULL DEFAULT 4 CHECK (flags_state BETWEEN 0 AND 4),
+            is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)), attrs_capture INTEGER NOT NULL DEFAULT 0 CHECK (attrs_capture BETWEEN 0 AND 2), access_acl INTEGER NOT NULL DEFAULT 0 CHECK (access_acl BETWEEN 0 AND 3), default_acl INTEGER NOT NULL DEFAULT 0 CHECK (default_acl BETWEEN 0 AND 3), attrs_missing INTEGER NOT NULL DEFAULT 0 CHECK (attrs_missing BETWEEN 0 AND 63), attrs_system INTEGER CHECK (attrs_system BETWEEN 1 AND 3),
 
             FOREIGN KEY (path_id) REFERENCES Paths(path_id),
             FOREIGN KEY (content_id) REFERENCES Contents(content_id),
             FOREIGN KEY (link_group) REFERENCES LinkGroups(link_group),
-            CHECK(last_version IS NULL OR last_version >= first_version),
             CHECK ((kind = 'file') = (content_id IS NOT NULL)),
+            CHECK ((kind = 'file') = (size IS NOT NULL) AND coalesce(size, 0) >= 0),
             CHECK ((kind = 'symlink') = (target IS NOT NULL)),
+            CHECK (target IS NULL OR (length(target) > 0 AND instr(target, x'00') = 0)),
             CHECK ((kind IN ('char', 'block')) = (rdev_major IS NOT NULL)),
             CHECK ((rdev_major IS NULL) = (rdev_minor IS NULL)),
-            CHECK (torn = 0 OR kind = 'file'),
+            CHECK (rdev_major BETWEEN 0 AND 4294967295 AND rdev_minor BETWEEN 0 AND 4294967295),
+            CHECK ((btime_sec IS NULL) = (btime_nsec IS NULL)),
+            CHECK ((flags IS NOT NULL) = (flags_state = 1)),
+            CHECK (attrs_id IS NULL OR attrs_state = 1 OR acl_state = 1),
+            CHECK (state NOT IN (1, 3) OR kind = 'file'),
             CHECK (link_group IS NULL OR kind = 'file'),
             CHECK (name <> x'' OR kind = 'dir'),
 
@@ -194,7 +214,7 @@ CREATE TABLE Keys (                -- one per pack key
 
 CREATE TABLE LinkGroups (
         link_group INTEGER PRIMARY KEY AUTOINCREMENT,
-        first_version INTEGER NOT NULL
+        first_version INTEGER NOT NULL CHECK (first_version > 0)
     ) STRICT;
 
 CREATE TABLE MountPoints (
@@ -204,6 +224,13 @@ CREATE TABLE MountPoints (
             ino INTEGER NOT NULL,
             volume_id INTEGER,
             PRIMARY KEY (version_id, path)
+        ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE Names (
+            name_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL CHECK (kind IN ('user', 'group')),
+            name BLOB NOT NULL,
+            UNIQUE (kind, name)
         ) STRICT;
 
 CREATE TABLE PackCopies (
@@ -232,8 +259,14 @@ CREATE TABLE Packs (
 ) STRICT;
 
 CREATE TABLE Paths (
-            path_id INTEGER PRIMARY KEY,
+            path_id INTEGER PRIMARY KEY AUTOINCREMENT,
             path BLOB NOT NULL UNIQUE
+        ) STRICT;
+
+CREATE TABLE PrunedVersions (
+            version_id INTEGER PRIMARY KEY CHECK (version_id > 0),
+            needs_gen INTEGER NOT NULL
+                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905)
         ) STRICT;
 
 CREATE TABLE PublicationHeads (
@@ -290,18 +323,29 @@ CREATE TABLE UnreadRoots (
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
             path BLOB NOT NULL,
             subtree INTEGER NOT NULL CHECK (subtree IN (0, 1)),
-            reason TEXT NOT NULL,
+            reason_code INTEGER NOT NULL CHECK (reason_code >= 0),
+            detail TEXT,
+            unread_kind INTEGER NOT NULL DEFAULT 0 CHECK (unread_kind BETWEEN 0 AND 2),
             PRIMARY KEY (version_id, path)
-        ) STRICT;
+        ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE Versions (
-            version_id INTEGER PRIMARY KEY,
-            timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
+            version_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            scanned_at INTEGER,
             completed_at INTEGER,
+            as_of INTEGER,
+            label TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+            system TEXT NOT NULL DEFAULT 'linux' CHECK (system IN ('linux', 'freebsd', 'macos')),
+            files_read INTEGER NOT NULL DEFAULT 0 CHECK (files_read >= 0),
+            files_carried INTEGER NOT NULL DEFAULT 0 CHECK (files_carried >= 0),
+            files_unread INTEGER NOT NULL DEFAULT 0 CHECK (files_unread >= 0),
+            files_torn INTEGER NOT NULL DEFAULT 0 CHECK (files_torn >= 0),
+            meta_omitted INTEGER NOT NULL DEFAULT 0 CHECK (meta_omitted >= 0),
             needs_gen INTEGER NOT NULL
                 CHECK (needs_gen BETWEEN 1 AND 4611686018427387905),
-            pruned INTEGER NOT NULL DEFAULT 0 CHECK (pruned IN (0, 1)),
-            CHECK (pruned = 0 OR completed_at IS NULL)
+            CHECK (completed_at IS NULL OR scanned_at IS NOT NULL)
         ) STRICT;
 
 CREATE TABLE WriteIntents (
@@ -340,33 +384,32 @@ CREATE INDEX idx_delete_intents_page ON DeleteIntents(ident, active, state, inte
 
 CREATE INDEX idx_encodings_chunk ON Encodings(chunk_id);
 
+CREATE INDEX idx_ends_version ON Ends(last_version);
+
 CREATE INDEX idx_entries_active_content
-        ON Entries(content_id) WHERE last_version IS NULL AND content_id IS NOT NULL;
+        ON Entries(content_id) WHERE is_active = 1 AND content_id IS NOT NULL;
 
 CREATE INDEX idx_entries_attrs ON Entries(attrs_id) WHERE attrs_id IS NOT NULL;
 
 CREATE INDEX idx_entries_attrs_missing ON Entries(entry_id)
-        WHERE last_version IS NULL AND attrs_missing != 0;
+        WHERE is_active = 1 AND attrs_missing != 0;
 
 CREATE INDEX idx_entries_content
         ON Entries(content_id);
 
 CREATE INDEX idx_entries_link_group
         ON Entries(link_group)
-        WHERE link_group IS NOT NULL AND last_version IS NULL;
+        WHERE link_group IS NOT NULL AND is_active = 1;
 
 CREATE INDEX idx_entries_link_group_history
         ON Entries(link_group) WHERE link_group IS NOT NULL;
 
 CREATE UNIQUE INDEX idx_entries_one_active
         ON Entries(path_id, name)
-        WHERE last_version IS NULL;
-
-CREATE INDEX idx_entries_path_history
-        ON Entries(path_id, name, first_version, last_version);
+        WHERE is_active = 1;
 
 CREATE INDEX idx_entries_version
-        ON Entries(first_version, last_version);
+        ON Entries(first_version);
 
 CREATE INDEX idx_heldversions_destination
         ON HeldVersions(dest_id, version_id);
@@ -389,8 +432,12 @@ CREATE INDEX idx_publicationheads_retained
         ON PublicationHeads(dest_id, gen) WHERE retained = 1;
 
 CREATE INDEX idx_versions_completed
-            ON Versions(completed_at DESC, version_id DESC)
+            ON Versions(coalesce(as_of, completed_at) DESC, version_id DESC)
             WHERE completed_at IS NOT NULL;
+
+CREATE INDEX idx_versions_kept ON Versions(version_id) WHERE completed_at IS NOT NULL;
+
+CREATE UNIQUE INDEX idx_versions_label ON Versions(label) WHERE label IS NOT NULL;
 
 CREATE INDEX idx_writeintents_destination ON WriteIntents(dest_id, pack_id);
 
@@ -404,6 +451,14 @@ CREATE TRIGGER archive_publication_heads BEFORE DELETE ON Destinations
             ELSE OLD.kind
         END, gen, head_digest
         FROM PublicationHeads WHERE dest_id = OLD.dest_id;
+    END;
+
+CREATE TRIGGER ends_close_entry AFTER INSERT ON Ends
+    BEGIN
+        SELECT CASE WHEN NEW.last_version <
+            (SELECT first_version FROM Entries WHERE entry_id = NEW.entry_id)
+        THEN RAISE(ABORT, 'entry ends before it starts') END;
+        UPDATE Entries SET is_active = 0 WHERE entry_id = NEW.entry_id;
     END;
 
 CREATE VIEW VersionSeals AS

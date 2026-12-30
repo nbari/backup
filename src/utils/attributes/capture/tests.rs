@@ -53,10 +53,7 @@ fn directory_activity_does_not_invalidate_the_default_acl() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fd = File::open(dir.path())?;
     fsetxattr(&fd, posix::DEFAULT, &acl(), XattrFlags::empty())?;
-    assert_eq!(
-        value(fd.as_fd(), posix::DEFAULT, VALUE, true),
-        Ok(Some(acl()))
-    );
+    assert_eq!(value(fd.as_fd(), posix::DEFAULT, VALUE), Ok(Some(acl())));
     let observed = Observed::of(&fd.metadata()?);
     let mut changed = observed;
     changed.signature.nlink += 1;
@@ -162,10 +159,7 @@ fn continuous_appends_with_unchanged_attributes_do_not_make_acl_absence_unknown(
 fn oversized_name_list_does_not_hide_an_independent_acl() -> Result<()> {
     let file = tempfile::tempfile()?;
     fsetxattr(&file, posix::ACCESS, &acl(), XattrFlags::empty())?;
-    assert_eq!(
-        value(file.as_fd(), posix::ACCESS, VALUE, true),
-        Ok(Some(acl()))
-    );
+    assert_eq!(value(file.as_fd(), posix::ACCESS, VALUE), Ok(Some(acl())));
     let observed = Observed::of(&file.metadata()?);
     let look = stable(
         || Ok(observed),
@@ -320,5 +314,106 @@ fn listed_nfs4_acl_compares_raw_bytes_and_omits_only_mode_only_values() {
     assert_eq!(
         (look(owner, b"bad").access, look(owner, b"bad").missing),
         (UNKNOWN, ACL_KIND | UNSTABLE)
+    );
+}
+
+#[test]
+fn capture_outcomes_keep_distinct_metadata_states() {
+    use State::{Absent, Omitted, Present, Unreadable, Unsupported};
+    let mut observed = Observed::default();
+    observed.attributes.mode = 0o640;
+    let listing = |names| read_plain(Ok(names), |_, _| Ok(Some(vec![1])));
+    let unavailable = Plain {
+        unsupported: true,
+        ..Plain::default()
+    };
+    let scenarios = [
+        (
+            "observed absent",
+            Plain::default(),
+            Acl::Absent,
+            Some(0),
+            (Absent, Absent, Absent),
+        ),
+        (
+            "captured",
+            listing(vec![b"user.keep"]),
+            Acl::Found(acl()),
+            Some(1),
+            (Present, Present, Present),
+        ),
+        (
+            "unsupported filesystem",
+            unavailable,
+            Acl::Unsupported,
+            None,
+            (Unsupported, Unsupported, Omitted),
+        ),
+        (
+            "failed reads",
+            read_plain(Err(REFUSED), |_, _| Ok(None)),
+            Acl::Unknown(REFUSED),
+            None,
+            (Unreadable, Unreadable, Omitted),
+        ),
+        (
+            "ignored security name",
+            listing(vec![b"security.selinux"]),
+            Acl::Absent,
+            None,
+            (Omitted, Absent, Omitted),
+        ),
+        (
+            "ignored trusted name",
+            listing(vec![b"trusted.x"]),
+            Acl::Absent,
+            None,
+            (Omitted, Absent, Omitted),
+        ),
+        (
+            "unlisted name and ACL type",
+            listing(vec![b"system.foo"]),
+            Acl::Unknown(ACL_KIND),
+            None,
+            (Omitted, Omitted, Omitted),
+        ),
+        (
+            "attribute and ACL size limits",
+            read_plain(Err(LIMIT), |_, _| Ok(None)),
+            Acl::Unknown(LIMIT),
+            Some(0),
+            (Omitted, Omitted, Absent),
+        ),
+        (
+            "ACL read failed with no ordinary attributes",
+            Plain::default(),
+            Acl::Unknown(REFUSED),
+            Some(0),
+            (Absent, Unreadable, Absent),
+        ),
+        (
+            "attribute read failed with no ACL",
+            read_plain(Err(REFUSED), |_, _| Ok(None)),
+            Acl::Absent,
+            Some(0),
+            (Unreadable, Absent, Absent),
+        ),
+    ];
+    for (label, plain, acl, flags, expected) in scenarios {
+        let snapshot = assemble(plain, (acl, Acl::Absent), observed, false, true);
+        assert_eq!(
+            (
+                snapshot.attrs_state,
+                snapshot.acl_state,
+                State::of_flags(flags)
+            ),
+            expected,
+            "{label}"
+        );
+    }
+    let failed = Snapshot::failed(true, UNSTABLE);
+    assert_eq!(
+        (failed.attrs_state, failed.acl_state, State::of_flags(None)),
+        (Unreadable, Unreadable, Omitted)
     );
 }

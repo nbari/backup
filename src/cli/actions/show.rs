@@ -56,6 +56,13 @@ pub fn handle(globals: &GlobalArgs, name: Option<&str>) -> Result<()> {
         if backup.note.is_none() {
             out.line(format_args!(""));
             out.line(format_args!("  Recipients: {}", backup.recipients));
+            if let Some(latest) = &backup.latest {
+                out.line(format_args!(
+                    "  Last completed {} on {}",
+                    crate::utils::format::utc(latest.as_of.unwrap_or(latest.completed_at)),
+                    latest.system
+                ));
+            }
         }
         if mounts.is_some() {
             out.line(format_args!(

@@ -98,10 +98,9 @@ CREATE TABLE Holdings (
 ) STRICT, WITHOUT ROWID;
 ";
 
-/// The completed versions between `?1` and `?2`. A pruned version is never
-/// completed (the catalog checks `pruned = 0 OR completed_at IS NULL`).
+/// The retained, completed versions between `?1` and `?2`.
 pub(super) const VERSIONS: &str = "INSERT INTO main.Versions (version, started_at, completed_at)
-     SELECT version_id, timestamp, completed_at FROM catalog.Versions
+     SELECT version_id, started_at, completed_at FROM catalog.Versions
      WHERE version_id BETWEEN ?1 AND ?2 AND completed_at IS NOT NULL
      ORDER BY version_id";
 
@@ -114,14 +113,14 @@ pub(super) const RANGE: &str = "SELECT min(version), max(version), count(*) FROM
 /// exported, for an entry that has not ended). An entry with no exported
 /// version in its interval has NULL for one of them, or a first above its
 /// last, and is left out.
-pub(super) const ENTRIES: &str = "SELECT e.path_id, e.name, e.entry_id, e.kind, c.size, e.target,
-            e.mode, e.mtime_sec, e.mtime_nsec, e.torn,
+pub(super) const ENTRIES: &str = "SELECT e.path_id, e.name, e.entry_id, e.kind, e.size, e.target,
+            e.mode, e.mtime_sec, e.mtime_nsec, (e.state IN (1, 3)),
             (SELECT v.version FROM main.Versions AS v
              WHERE v.version >= e.first_version ORDER BY v.version LIMIT 1),
             (SELECT v.version FROM main.Versions AS v
-             WHERE v.version <= coalesce(e.last_version, ?1) ORDER BY v.version DESC LIMIT 1)
-     FROM catalog.Entries AS e INDEXED BY idx_entries_path_history
-     LEFT JOIN catalog.Contents AS c ON c.content_id = e.content_id
+             WHERE v.version <= coalesce(x.last_version, ?1) ORDER BY v.version DESC LIMIT 1)
+     FROM catalog.Entries AS e INDEXED BY sqlite_autoindex_Entries_1
+     LEFT JOIN catalog.Ends AS x USING (entry_id)
      ORDER BY e.path_id, e.name, e.first_version";
 
 const ADD_ENTRY: &str = "INSERT INTO main.Entries (dir, name, first_version, last_version, id,
@@ -448,12 +447,12 @@ mod tests {
                 "entries" => {
                     assert_eq!(
                         scans,
-                        ["SCAN e USING INDEX idx_entries_path_history"],
+                        ["SCAN e USING INDEX sqlite_autoindex_Entries_1"],
                         "{plan:?}"
                     );
                     assert!(
                         plan.iter()
-                            .any(|step| step.starts_with("SEARCH c USING INTEGER PRIMARY KEY")),
+                            .any(|step| step.starts_with("SEARCH x USING INTEGER PRIMARY KEY")),
                         "{plan:?}"
                     );
                 }

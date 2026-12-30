@@ -3,8 +3,8 @@
 ## Supported versions
 
 Security fixes ship in a new release. Earlier releases get none. Please report a
-problem even if you cannot use the latest release. [Upgrading](../docs/upgrading.md)
-says what an update does to existing backups.
+problem even if you cannot use the latest release. The
+[command reference](../docs/commands.md) lists the supported backup formats.
 
 | Version | Security fixes |
 | --- | --- |

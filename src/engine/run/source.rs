@@ -21,7 +21,7 @@ use crate::utils::{
     stat::Observed,
 };
 use anyhow::{Context, Result};
-use rustix::fs::{AtFlags, FileType, statat};
+use rustix::fs::FileType;
 use std::{
     collections::HashSet,
     fs::File,
@@ -242,7 +242,10 @@ impl SourceScan {
                 Ok(Err(if vanished {
                     UnreadReason::Vanished
                 } else {
-                    UnreadReason::Other("it could not be read".to_owned())
+                    UnreadReason::Failed(
+                        err.raw_os_error().unwrap_or_default(),
+                        "it could not be read".to_owned(),
+                    )
                 }))
             }
         }
@@ -277,20 +280,21 @@ impl SourceScan {
             let Ok(observed) = observe_at(&path, &directory) else {
                 return CacheLook::Miss;
             };
+            if observed.signature.has_saturated_time() {
+                return CacheLook::Miss;
+            }
             let hit = path
                 .parent()
                 .zip(path.file_name())
                 .and_then(|(parent, name)| {
                     let unchecked = cache.volumes.unchecked_on(observed.signature.dev)?;
                     match cache.directory(parent) {
-                        Ok(files) => files.unchanged(name, &observed.signature, unchecked).map(
-                            |(hash, weak)| {
+                        Ok(files) => files
+                            .unchanged_with_attributes(name, &observed.signature, unchecked)
+                            .map(|(hash, weak, full, seen)| {
                                 let trust = scan.volumes.trust_attributes(observed.signature.dev);
-                                let (full, seen) =
-                                    files.attribute_evidence(name, &observed.signature);
                                 (hash, weak, trust, full, seen)
-                            },
-                        ),
+                            }),
                         Err(err) => {
                             tracing::debug!(
                                 "the stat cache could not be used, the file is read: {err:#}"
@@ -362,7 +366,10 @@ impl SourceScan {
             let file = open_plain_at(directory.as_fd(), name)
                 .map_err(|err| look_error(&err))?
                 .ok_or(attributes::UNSTABLE)?;
-            if Observed::of(&file.metadata().map_err(|err| look_error(&err))?) != listed {
+            let opened = Observed::of(&file.metadata().map_err(|err| look_error(&err))?);
+            if opened.signature != listed.signature
+                || !opened.attributes.same_access(listed.attributes)
+            {
                 return Err(attributes::UNSTABLE);
             }
             let snapshot = attributes::stable(file.as_fd(), listed, false, record_access);
@@ -658,9 +665,9 @@ fn observe_at(path: &Path, directory: &OwnedFd) -> io::Result<Observed> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("missing file name"))?;
-    let stat = statat(directory.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
-        Ok(Observed::of_stat(&stat))
+    let stat = crate::utils::stat::EntryStat::at(directory.as_fd(), name)?;
+    if stat.kind == FileType::RegularFile {
+        Ok(stat.observed)
     } else {
         Err(io::Error::from_raw_os_error(libc::ESTALE))
     }

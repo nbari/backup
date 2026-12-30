@@ -92,10 +92,11 @@ fn seal_requirements(tx: &Transaction<'_>, dest: i64) -> Result<()> {
     )?;
     tx.execute(
         "INSERT OR IGNORE INTO mark.Intervals
-         SELECT c.gen, e.first_version, coalesce(e.last_version, 9223372036854775807)
+         SELECT c.gen, e.first_version, coalesce(x.last_version, 9223372036854775807)
          FROM mark.LiveEntries AS live
          CROSS JOIN Entries AS e USING (entry_id)
-         CROSS JOIN mark.ContentSeals AS c USING (content_id) WHERE c.gen IS NOT NULL",
+         CROSS JOIN mark.ContentSeals AS c USING (content_id)
+         LEFT JOIN Ends AS x USING (entry_id) WHERE c.gen IS NOT NULL",
         [],
     )?;
     // Share identical intervals across files. Visit the highest requirements

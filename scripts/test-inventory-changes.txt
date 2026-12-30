@@ -94,21 +94,21 @@ src/db/sqlite/migrate/tests.rs::migration_needs_the_lock_of_its_own_backup	-> sr
 src/db/sqlite/migrate/tests.rs::migration_private_image_uses_no_copy_or_reader_lock	-> src/db/sqlite/admission/tests.rs::private_catalog_reader_leaves_only_the_image
 src/db/sqlite/migrate/tests.rs::migration_reader_lock_lives_with_borrowed_pool_and_attached_connection	-> src/db/sqlite/admission/tests.rs::reader_lock_lives_with_borrowed_pool_and_attached_connection
 src/db/sqlite/migrate/tests.rs::migration_reader_that_starts_during_step_is_refused	-> src/db/sqlite/admission/restart/trial.rs::hot_pair_trial_outcomes
-src/db/sqlite/migrate/tests.rs::migration_readers_and_writers_refuse_an_older_supported_format	-> tests/release_05.rs::the_binary_refuses_release_05_catalogs_and_publications
+src/db/sqlite/migrate/tests.rs::migration_readers_and_writers_refuse_an_older_supported_format	-> src/db/sqlite.rs::unsupported_catalog_is_refused_without_changes
 src/db/sqlite/migrate/tests.rs::migration_recovery_key_keeps_the_frozen_config_contract	-> src/db/sqlite/admission/tests.rs::recovery_key_keeps_the_frozen_config_contract
 src/db/sqlite/migrate/tests.rs::migration_refuses_wrong_formats_and_bad_source_without_a_copy	-> src/db/sqlite/admission/restart/admission.rs::hot_writer_admission
 src/db/sqlite/migrate/tests.rs::migration_shared_reader_does_not_switch_to_immutable_to_bypass_a_lock	-> src/db/sqlite/admission/tests.rs::shared_reader_does_not_switch_to_immutable_to_bypass_a_lock
-src/db/sqlite/migrate/tests.rs::migration_show_and_dry_run_and_read_only_edit	-> tests/release_05.rs::the_binary_refuses_release_05_catalogs_and_publications
+src/db/sqlite/migrate/tests.rs::migration_show_and_dry_run_and_read_only_edit	-> src/db/sqlite.rs::unsupported_catalog_is_refused_without_changes
 src/db/sqlite/migrate/tests.rs::migration_show_lists_a_catalog_that_is_being_brought_forward	-> src/db/sqlite/admission/tests.rs::show_lists_a_catalog_behind_the_exclusive_reader_gate
 src/db/sqlite/migrate/tests.rs::migration_status_refuses_an_older_catalog_and_is_busy_during_a_migration	-> src/db/sqlite/admission/tests.rs::status_refuses_an_older_catalog_and_reports_a_busy_gate
 src/db/sqlite/migrate/tests/release.rs::newer_catalog_names_its_release_without_changing_either_image	-> src/db/sqlite.rs::database_that_is_not_a_current_catalog_is_refused_and_left_alone
 
-src/db/sqlite.rs::a_catalog_of_format_45_is_refused_and_has_to_be_made_again	-> src/db/sqlite.rs::catalogs_of_release_05_are_refused_without_changes
+src/db/sqlite.rs::a_catalog_of_format_45_is_refused_and_has_to_be_made_again	-> src/db/sqlite.rs::unsupported_catalog_is_refused_without_changes
 
 # Published readers and attribute scans
 src/engine/catalog_pages/tests.rs::objects_of_earlier_formats_are_refused_by_their_format	-> src/engine/catalog_pages/tests.rs::an_earlier_envelope_is_refused_by_its_format
 src/engine/published.rs::the_frozen_catalog_envelope_keeps_opening	Opened the retired whole-file catalog envelope. Framed streams and current envelopes retain their frozen vectors.
-src/engine/recover.rs::migration_in_recovery_preserves_the_fetched_image_and_reads_an_older_peer	-> src/engine/recover.rs::recovery_preserves_the_fetched_image_beside_an_older_peer
+src/engine/recover.rs::migration_in_recovery_preserves_the_fetched_image_and_reads_an_older_peer	-> src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone
 src/engine/recover.rs::migration_restore_replan_leaves_a_different_format_unused	-> src/engine/recover.rs::restore_replan_leaves_a_different_format_unused
 src/engine/recover/tests/paged.rs::recovery_refuses_a_head_of_format_2_without_installing	-> src/engine/recover/tests/paged.rs::recovery_refuses_an_invalid_head_length_without_installing
 src/engine/recover/tests/paged.rs::recovery_refuses_a_whole_catalog_head_without_installing	-> src/engine/recover/tests/paged.rs::recovery_refuses_an_invalid_head_length_without_installing
@@ -119,3 +119,16 @@ src/utils/sealing.rs::a_blob_in_one_piece_is_not_read	-> src/utils/sealing.rs::w
 
 # Attribute restores
 src/engine/restore/tests/extended.rs::a_format_48_file_with_local_attributes_and_acl_is_in_place	-> src/engine/restore/tests/extended.rs::a_file_with_unrecorded_attributes_keeps_its_local_attributes_and_acl
+
+# Pack supply query plans
+src/db/sqlite/pack_supply.rs::chunk_supply_seeks_the_locations_of_one_chunk_without_sorting	-> src/db/sqlite/pack_supply.rs::chunk_supply_seeks_the_locations_of_one_chunk
+
+# Current-format admission
+tests/release_05.rs::the_binary_refuses_release_05_catalogs_and_publications	Release-specific compatibility was retired in favor of synthetic format refusals.
+src/db/sqlite.rs::catalogs_of_release_05_are_refused_without_changes	-> src/db/sqlite.rs::unsupported_catalog_is_refused_without_changes
+src/db/sqlite/admission/tests.rs::recovery_reads_a_clean_release_05_wal_identity_without_sidecars	-> src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone
+src/db/sqlite/probe.rs::immutable_probe_cannot_distinguish_release_05_wal_from_delete	-> src/db/sqlite.rs::refused_database_keeps_its_write_ahead_log
+src/engine/create.rs::new_and_edit_refuse_a_release_05_destination	-> src/engine/create.rs::new_and_edit_refuse_an_unsupported_marker
+src/engine/create.rs::new_enrolls_another_namespace_in_a_bucket_with_a_release_05_backup	-> src/engine/create.rs::new_enrolls_another_namespace_beside_an_unsupported_marker
+src/engine/recover.rs::earlier_catalogs_beside_a_recovery_are_told_by_their_key	-> src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone
+src/engine/recover.rs::recovery_preserves_the_fetched_image_beside_an_older_peer	-> src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone

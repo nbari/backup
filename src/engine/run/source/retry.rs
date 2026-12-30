@@ -401,7 +401,7 @@ impl SourceScan {
             return Ok(Outcome::Again(file));
         }
 
-        read.racy = false;
+        read.racy = read.observed.signature.has_saturated_time();
         let mut scanned = self.scanned(file.path, Some(packing), read)?;
         scanned.cache_tag = file.tag.is_some();
         scanned.attrs.stage(Some(files))?;

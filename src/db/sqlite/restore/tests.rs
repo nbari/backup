@@ -46,7 +46,7 @@ fn restore_scope_seeks_both_indexes_without_scans_or_sorts() -> Result<()> {
                 paths |= detail.starts_with("SEARCH Paths")
                     && detail.contains("sqlite_autoindex_Paths_1");
                 entries |= detail.starts_with("SEARCH Entries")
-                    && detail.contains("idx_entries_path_history")
+                    && detail.contains("sqlite_autoindex_Entries_1")
                     // One name is looked up by it, not among all of its directory.
                     && (!matches!(scope, Scope::Exact(..))
                         || detail.contains("(path_id=? AND name=?"));
@@ -71,8 +71,8 @@ fn query_plan(conn: &Connection, sql: &str) -> Result<Vec<String>> {
 
 fn tree(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-            VALUES (1, 1, 2, 1), (2, 3, 4, 2);
+        "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+            VALUES (1, 1, 2, 2, 1), (2, 3, 4, 4, 2);
          INSERT INTO LinkGroups (link_group, first_version) VALUES (1, 1);
          INSERT INTO Contents (content_id, hash, size, chunks)
             VALUES (1, zeroblob(32), 0, 0);",
@@ -130,9 +130,10 @@ fn tree(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "UPDATE Entries SET link_group = 1 WHERE name IN (x'66696c65', x'68617264')
             AND path_id = (SELECT path_id FROM Paths WHERE path = x'2f61');
-         UPDATE Entries SET last_version = 1 WHERE name = x'73616d65';
+         INSERT INTO Ends (entry_id, last_version) SELECT entry_id, 1 FROM Entries WHERE name = x'73616d65';
          UPDATE Entries SET first_version = 2 WHERE name = x'70697065';
-         UPDATE Entries SET last_version = 1 WHERE name = CAST('retargeted' AS BLOB)
+         INSERT INTO Ends (entry_id, last_version) SELECT entry_id, 1 FROM Entries
+         WHERE name = CAST('retargeted' AS BLOB)
             OR (name = x'' AND path_id = (
                 SELECT path_id FROM Paths WHERE path = CAST('/a/into-parent' AS BLOB)
             ));
@@ -147,9 +148,9 @@ fn entry(conn: &Connection, parent: &[u8], name: &[u8], kind: &str) -> Result<()
     conn.execute("INSERT OR IGNORE INTO Paths (path) VALUES (?1)", [parent])?;
     conn.execute(
         "INSERT INTO Entries (path_id, name, kind, content_id, target,
-                              first_version, mode, uid, gid, mtime_sec, mtime_nsec, torn)
+                              first_version, mode, uid, gid, mtime_sec, mtime_nsec, state, size)
          VALUES ((SELECT path_id FROM Paths WHERE path = ?1), ?2, ?3, ?4, ?5, 1,
-                 448, 1000, 1000, 12, 34, 0)",
+                 448, 1000, 1000, 12, 34, 0, (SELECT size FROM Contents WHERE content_id = ?4))",
         params![
             parent,
             name,

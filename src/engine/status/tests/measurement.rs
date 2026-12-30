@@ -17,8 +17,8 @@ fn large_catalog(cfg: &Path) -> Result<()> {
              (1, 'filesystem', '/mnt/a', randomblob(16), 2, zeroblob(32), 2, zeroblob(32)),
              (2, 'filesystem', '/mnt/b', randomblob(16), 2, zeroblob(32), 2, zeroblob(32));
          UPDATE Generations SET catalog_gen = 2, copies_changed_gen = 1;
-         INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-             VALUES (1, 1700000000, 1700000000, 1);
+         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+             VALUES (1, 1700000000, 1700000000, 1700000000, 1);
          INSERT INTO Paths (path_id, path) VALUES (1, CAST('/src' AS BLOB));
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ENTRIES})
          INSERT INTO Chunks (chunk_id, hash, size) SELECT i, randomblob(32), 1000 FROM n;
@@ -26,9 +26,9 @@ fn large_catalog(cfg: &Path) -> Result<()> {
              SELECT chunk_id, randomblob(32), 1000, 1 FROM Chunks;
          INSERT INTO ContentChunks (content_id, seq, chunk_id, offset)
              SELECT chunk_id, 0, chunk_id, 0 FROM Chunks;
-         INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version, mode,
-                              uid, gid, mtime_sec, mtime_nsec, torn)
-             SELECT 1, CAST(chunk_id AS BLOB), 'file', chunk_id, 1, NULL, 420, 0, 0, 0, 0, 0
+         INSERT INTO Entries (path_id, name, kind, content_id, first_version, size, mode,
+                              uid, gid, mtime_sec, mtime_nsec, state)
+             SELECT 1, CAST(chunk_id AS BLOB), 'file', chunk_id, 1, size, 420, 0, 0, 0, 0, 0
              FROM Chunks;
          WITH RECURSIVE n(i) AS (
              SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ENTRIES} / {PER_PACK})

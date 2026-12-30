@@ -5,11 +5,11 @@ use rusqlite::{Transaction, params};
 const CHILD_PAGE: u16 = 4096;
 
 const EXPIRED_CHILDREN: &[&str] = &[
-    "DELETE FROM UnreadRoots WHERE rowid IN (
-         SELECT rowid FROM UnreadRoots WHERE version_id = ?1 LIMIT ?2
+    "DELETE FROM UnreadRoots WHERE version_id = ?1 AND path IN (
+         SELECT path FROM UnreadRoots WHERE version_id = ?1 LIMIT ?2
      )",
-    "DELETE FROM MountPoints WHERE rowid IN (
-         SELECT rowid FROM MountPoints WHERE version_id = ?1 LIMIT ?2
+    "DELETE FROM MountPoints WHERE version_id = ?1 AND path IN (
+         SELECT path FROM MountPoints WHERE version_id = ?1 LIMIT ?2
      )",
     "DELETE FROM HeldVersions WHERE version_id = ?1 AND dest_id IN (
          SELECT dest_id FROM HeldVersions WHERE version_id = ?1 LIMIT ?2
@@ -26,8 +26,15 @@ const DELETE_WRAPS: &str = "DELETE FROM KeyWraps WHERE key_id = ?1 AND recipient
 
 pub(super) fn history(tx: &Transaction<'_>) -> Result<bool> {
     let mut changed = false;
+    let mut remember = tx.prepare(
+        "INSERT INTO PrunedVersions (version_id, needs_gen)
+         SELECT version_id, needs_gen FROM Versions
+         WHERE version_id IN (
+             SELECT version_id FROM mark.Expired WHERE version_id BETWEEN ?1 AND ?2
+         )",
+    )?;
     let mut expire = tx.prepare(
-        "UPDATE Versions SET completed_at = NULL, pruned = 1
+        "DELETE FROM Versions
          WHERE version_id IN (
              SELECT version_id FROM mark.Expired WHERE version_id BETWEEN ?1 AND ?2
          )",
@@ -36,6 +43,7 @@ pub(super) fn history(tx: &Transaction<'_>) -> Result<bool> {
         changed |= delete_children(tx, "SELECT version_id FROM mark.Expired", sql)?;
     }
     pages(tx, "mark.Expired", "version_id", |first, last| {
+        remember.execute(params![first, last])?;
         changed |= expire.execute(params![first, last])? != 0;
         Ok(())
     })?;
@@ -80,6 +88,13 @@ pub(super) fn unreferenced(tx: &Transaction<'_>) -> Result<bool> {
             Ok(())
         })?;
     }
+    changed |= tx.execute(
+        "DELETE FROM Names WHERE name_id NOT IN (
+             SELECT user_name_id FROM Entries WHERE user_name_id IS NOT NULL
+             UNION SELECT group_name_id FROM Entries WHERE group_name_id IS NOT NULL
+         )",
+        [],
+    )? != 0;
     changed |= delete_children(tx, "SELECT key_id FROM Keys WHERE retired", DELETE_WRAPS)?;
     Ok(changed)
 }

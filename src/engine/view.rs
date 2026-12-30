@@ -22,6 +22,7 @@ use std::{
 pub struct Snapshot {
     pub version: i64,
     pub timestamp: Option<i64>,
+    pub history: Option<crate::db::sqlite::VersionDetails>,
     pub entries: Vec<ViewEntry>,
     /// For each configured destination, whether it holds this version in full.
     pub seals: Vec<DestinationSeal>,
@@ -185,12 +186,16 @@ pub(crate) fn snapshot_in(
         })
         .transpose()?;
     let entries = catalog.view_entries(version, root.as_deref())?;
-    let timestamp = catalog.version_timestamp(version)?;
+    let history = catalog.version_details(version)?;
+    let timestamp = history
+        .as_ref()
+        .map(|row| row.as_of.unwrap_or(row.completed_at));
     let seals = catalog.version_seals(version)?;
 
     Ok(Snapshot {
         version,
         timestamp,
+        history,
         entries,
         seals,
         root,
@@ -520,6 +525,8 @@ mod tests {
             .iter()
             .map(|(id, path)| ViewEntry {
                 torn: false,
+                state: 0,
+                size: 0,
                 id: *id,
                 path: PathBuf::from(path),
             })
@@ -562,22 +569,30 @@ mod tests {
         let entries = [
             ViewEntry {
                 torn: false,
+                state: 0,
+                size: 0,
                 id: 1,
                 path: raw(b"/r/a\xFE"),
             },
             ViewEntry {
                 torn: false,
+                state: 0,
+                size: 0,
                 id: 2,
                 path: raw(b"/r/a\xFF"),
             },
             // What both would have been stored as by a lossy conversion.
             ViewEntry {
                 torn: false,
+                state: 0,
+                size: 0,
                 id: 3,
                 path: PathBuf::from("/r/a\u{FFFD}"),
             },
             ViewEntry {
                 torn: false,
+                state: 0,
+                size: 0,
                 id: 4,
                 path: raw(b"/r/d\xFF/sub/in.txt"),
             },
@@ -585,11 +600,15 @@ mod tests {
             // break in it.
             ViewEntry {
                 torn: false,
+                state: 0,
+                size: 0,
                 id: 5,
                 path: PathBuf::from("/r/a\\xFF"),
             },
             ViewEntry {
                 torn: false,
+                state: 0,
+                size: 0,
                 id: 6,
                 path: PathBuf::from("/r/two\nlines"),
             },

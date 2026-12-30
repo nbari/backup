@@ -6,10 +6,7 @@ use super::{
     version_seals_in,
 };
 use crate::{
-    engine::{
-        verify::Sample,
-        walk::{VANISHED_REASON, recorded_missing_mount},
-    },
+    engine::verify::Sample,
     storage::{DestinationKind, retention::Retention},
 };
 use anyhow::{Result, anyhow};
@@ -177,6 +174,7 @@ pub struct CatalogStatus {
     pub completed: u64,
     pub pruned: u64,
     pub latest: Option<LatestVersion>,
+    pub history: Option<super::VersionDetails>,
     pub oldest_restorable: Option<i64>,
     pub(crate) unreadable: UnreadPaths,
     pub(crate) torn: Sample<PathBuf>,
@@ -188,24 +186,40 @@ pub struct CatalogStatus {
 pub(crate) struct UnreadPaths {
     pub(crate) other: Sample<PathBuf>,
     pub(crate) missing_mounts: Sample<PathBuf>,
+    pub(crate) vanished: Sample<PathBuf>,
+    pub(crate) reasons: Vec<UnreadDiagnostic>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct UnreadDiagnostic {
+    path: String,
+    subtree: bool,
+    reason_code: i64,
+    detail: Option<String>,
 }
 
 fn unreadable(conn: &Connection, version: i64) -> Result<UnreadPaths> {
-    let mut stmt =
-        conn.prepare("SELECT reason, path FROM UnreadRoots WHERE version_id = ?1 ORDER BY path")?;
+    let mut stmt = conn.prepare(
+        "SELECT unread_kind, path, subtree, reason_code, detail
+         FROM UnreadRoots WHERE version_id = ?1 ORDER BY path",
+    )?;
     let mut rows = stmt.query([version])?;
     let mut unread = UnreadPaths::default();
     while let Some(row) = rows.next()? {
-        let reason = row.get_ref(0)?.as_str()?;
-        if reason == VANISHED_REASON {
-            continue;
+        use super::UnreadKind;
+        let path = PathBuf::from(OsString::from_vec(row.get(1)?));
+        if unread.reasons.len() < 4 {
+            unread.reasons.push(UnreadDiagnostic {
+                path: crate::utils::format::escaped_path(&path),
+                subtree: row.get(2)?,
+                reason_code: row.get(3)?,
+                detail: row.get(4)?,
+            });
         }
-        let path = OsString::from_vec(row.get(1)?).into();
-        // The catalog stores the reason as text, with the same spelling across releases.
-        if recorded_missing_mount(reason).is_some() {
-            unread.missing_mounts.push(path);
-        } else {
-            unread.other.push(path);
+        match UnreadKind::from_row(row, 0)? {
+            UnreadKind::Vanished => unread.vanished.push(path),
+            UnreadKind::Mount => unread.missing_mounts.push(path),
+            UnreadKind::Other => unread.other.push(path),
         }
     }
     Ok(unread)
@@ -215,7 +229,7 @@ fn latest_torn_paths(conn: &Connection) -> Result<Sample<PathBuf>> {
     let mut stmt = conn.prepare(
         "SELECT Paths.path, Entries.name FROM Entries INDEXED BY idx_entries_one_active
          JOIN Paths ON Paths.path_id = Entries.path_id
-         WHERE Entries.torn = 1 AND Entries.last_version IS NULL",
+         WHERE Entries.state IN (1, 3) AND Entries.is_active = 1",
     )?;
     let mut rows = stmt.query([])?;
     let mut paths = Sample::default();
@@ -331,15 +345,18 @@ const RECENT_GROWTH: &str = "SELECT max(bytes) FROM (
     FROM PackCopies AS pc JOIN Packs AS p USING (pack_id)
     WHERE pc.dest_id = ?1 AND pc.state != 'deleted' AND pc.uploaded_at IS NOT NULL
       AND pc.recorded_gen > (
-          SELECT needs_gen FROM Versions
-          WHERE completed_at IS NOT NULL OR pruned = 1 ORDER BY version_id LIMIT 1
+          SELECT needs_gen FROM (
+              SELECT needs_gen, version_id FROM Versions WHERE completed_at IS NOT NULL
+              UNION ALL SELECT needs_gen, version_id FROM PrunedVersions
+          ) ORDER BY version_id LIMIT 1
       )
       AND pc.recorded_gen > (
           SELECT min(recorded_gen) FROM PackCopies
           WHERE dest_id = ?1 AND uploaded_at IS NOT NULL
       )
       AND pc.recorded_gen IN (
-          SELECT needs_gen FROM Versions WHERE completed_at IS NOT NULL OR pruned = 1
+          SELECT needs_gen FROM Versions WHERE completed_at IS NOT NULL
+          UNION ALL SELECT needs_gen FROM PrunedVersions
       )
     GROUP BY pc.recorded_gen ORDER BY pc.recorded_gen DESC LIMIT 10
 )";
@@ -383,7 +400,7 @@ fn latest_sealed_in(conn: &Connection, dest_id: i64) -> Result<Option<LatestVers
 }
 
 pub(super) const VERSION_COUNTS: &str =
-    "SELECT count(completed_at), coalesce(sum(pruned), 0) FROM Versions";
+    "SELECT count(completed_at), (SELECT count(*) FROM PrunedVersions) FROM Versions";
 
 pub(super) const LATEST: &str = "SELECT version_id, completed_at FROM Versions
     WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1";
@@ -473,7 +490,7 @@ pub(super) const COVERAGE: &str = "SELECT count(*), coalesce(sum(size), 0),
             SELECT 1 FROM ContentChunks AS cc INDEXED BY idx_contentchunks_chunk
             CROSS JOIN Entries AS e INDEXED BY idx_entries_active_content
               ON e.content_id = cc.content_id
-            WHERE cc.chunk_id = c.chunk_id AND e.last_version IS NULL
+            WHERE cc.chunk_id = c.chunk_id AND e.is_active = 1
         )
         LIMIT -1
     )";
@@ -592,6 +609,10 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
         completed: u64::try_from(completed)?,
         pruned: u64::try_from(pruned)?,
         latest,
+        history: latest
+            .map(|row| super::history::version_details(conn, row.version))
+            .transpose()?
+            .flatten(),
         oldest_restorable: conn.query_row(
             "SELECT min(s.version_id) FROM VersionSeals AS s
              JOIN Versions AS v ON v.version_id = s.version_id

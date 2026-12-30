@@ -77,11 +77,14 @@ credit stays on a distrusted catalog until `verify --repair`, and every call
 says so until a fresh publication is acknowledged), the version is not dated
 more than `CLOCK_TOLERANCE` ahead of the clock, and it is not older than
 `--max-age`, and it has no unread roots other than entries that vanished
-between listing and lookup. Status counts and samples the other unread
-roots, retaining a separate reason for missing mounts.
-The latest version's active entries must also be free of torn files.
-Status counts and samples their paths from `Entries.torn`, including any
-torn entries carried from an earlier version.
+between listing and lookup. The unread count and the JSON path sample
+include those vanished paths, one per distinct unread root. Missing
+mounts retain a separate health reason. The latest version's torn count
+and path sample include both files that changed during this run's read
+(state 1) and files carried from a torn read (state 3). The metadata
+omission count covers entries in state 0 or 1 with an unavailable
+optional observation. On Linux that includes every entry in those two
+states because the writer leaves file flags out.
 `--allow-behind` leaves these reasons in place. An ok backup exits 0.
 Otherwise status reports the reasons and exits 1. A floor
 with no credit and no retained head, in a catalog with a recovered
@@ -90,3 +93,11 @@ withdrawn credit. Text output escapes control characters
 (`utils::format::escaped_text`). `--json` is a versioned interface
 (`JSON_SCHEMA` 3) compared whole in a test. Count timed, overdue, held and
 other pending deletes locally; canary waits appear only in prune.
+
+The catalog check reads one transaction and validates the version and
+entry relations, end ordering, entry sizes, resolved paths, hard-link
+contents, name kinds and allocation marks. It also checks attribute sets,
+wraps and pack extents, and asks SQLite to check row constraints and
+foreign references. Verification and catalog recovery use the same check.
+The status report includes the latest version's scan counters and a small
+sample of unread roots with their native error numbers.

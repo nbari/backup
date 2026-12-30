@@ -2,8 +2,12 @@
 //! stat signature that a later scan compares to tell whether the file has to be
 //! read again.
 
-use rustix::fd::OwnedFd;
+use rustix::{
+    fd::{BorrowedFd, OwnedFd},
+    fs::{self, AtFlags, FileType},
+};
 use std::{
+    ffi::OsStr,
     fs::Metadata,
     io,
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -34,6 +38,8 @@ pub struct Attributes {
     /// 2262 does not fit in nanoseconds alone).
     pub mtime_sec: i64,
     pub mtime_nsec: u32,
+    pub birth_time: Option<(i64, u32)>,
+    pub flags: Option<u64>,
 }
 
 impl Attributes {
@@ -110,23 +116,23 @@ impl Special {
         stat: &rustix::fs::Stat,
         read_link: impl FnOnce() -> io::Result<PathBuf>,
     ) -> io::Result<Option<Self>> {
-        use rustix::fs::{FileType, major, minor};
-        #[allow(clippy::useless_conversion)]
-        let rdev = rustix::fs::Dev::from(stat.st_rdev);
-        Ok(Some(match FileType::from_raw_mode(stat.st_mode) {
+        let stat = EntryStat::from_stat(stat);
+        Self::of_kind(stat.kind, stat.rdev, read_link)
+    }
+
+    pub(crate) fn of_kind(
+        kind: FileType,
+        (major, minor): (u32, u32),
+        read_link: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<Option<Self>> {
+        Ok(Some(match kind {
             FileType::RegularFile => return Ok(None),
             FileType::Directory => Self::Directory,
             FileType::Symlink => Self::Symlink(read_link()?),
             FileType::Fifo => Self::Fifo,
             FileType::Socket => Self::Socket,
-            FileType::CharacterDevice => Self::CharDevice {
-                major: major(rdev),
-                minor: minor(rdev),
-            },
-            FileType::BlockDevice => Self::BlockDevice {
-                major: major(rdev),
-                minor: minor(rdev),
-            },
+            FileType::CharacterDevice => Self::CharDevice { major, minor },
+            FileType::BlockDevice => Self::BlockDevice { major, minor },
             FileType::Unknown => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -167,6 +173,12 @@ pub struct Signature {
 }
 
 impl Signature {
+    pub(crate) fn has_saturated_time(&self) -> bool {
+        [self.mtime_ns, self.ctime_ns]
+            .into_iter()
+            .any(|time| matches!(time, i64::MIN | i64::MAX))
+    }
+
     /// Whether a file with this signature is the file seen with `cached`.
     #[must_use]
     pub fn matches(&self, cached: &Self) -> bool {
@@ -255,7 +267,12 @@ impl Observed {
                 uid: metadata.uid(),
                 gid: metadata.gid(),
                 mtime_sec: metadata.mtime(),
-                mtime_nsec: u32::try_from(metadata.mtime_nsec()).unwrap_or_default(),
+                mtime_nsec: timestamp_fraction(metadata.mtime_nsec()).unwrap_or_default(),
+                birth_time: metadata_birth_time(metadata),
+                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                flags: Some(metadata_flags(metadata)),
+                #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+                flags: None,
             },
             signature: Signature {
                 size: metadata.size(),
@@ -286,7 +303,19 @@ impl Observed {
                 uid: stat.st_uid,
                 gid: stat.st_gid,
                 mtime_sec: mtime,
-                mtime_nsec: u32::try_from(mtime_nsec).unwrap_or_default(),
+                mtime_nsec: timestamp_fraction(mtime_nsec).unwrap_or_default(),
+                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                birth_time: birth_time(
+                    stat.st_birthtime as i64,
+                    stat.st_birthtime_nsec as i64,
+                    true,
+                ),
+                #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+                birth_time: None,
+                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                flags: Some(u64::from(stat.st_flags)),
+                #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+                flags: None,
             },
             signature: Signature {
                 size: stat.st_size as u64,
@@ -310,15 +339,219 @@ impl Observed {
             .unwrap_or_default()
             .saturating_sub(RACY_MARGIN);
         let bound = i64::try_from(clock.as_nanos()).unwrap_or(i64::MAX);
-        self.signature.mtime_ns >= bound || self.signature.ctime_ns >= bound
+        self.signature.has_saturated_time()
+            || self.signature.mtime_ns >= bound
+            || self.signature.ctime_ns >= bound
+    }
+}
+
+pub(crate) fn unix_time(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => (
+            i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
+            after.subsec_nanos(),
+        ),
+        Err(before) => {
+            let before = before.duration();
+            let sec = i64::try_from(before.as_secs())
+                .unwrap_or(i64::MAX)
+                .saturating_neg();
+            let nsec = before.subsec_nanos();
+            if nsec == 0 {
+                (sec, 0)
+            } else {
+                (sec.saturating_sub(1), 1_000_000_000 - nsec)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn metadata_flags(metadata: &Metadata) -> u64 {
+    use std::os::macos::fs::MetadataExt as _;
+    u64::from(metadata.st_flags())
+}
+
+#[cfg(target_os = "freebsd")]
+fn metadata_flags(metadata: &Metadata) -> u64 {
+    use std::os::freebsd::fs::MetadataExt as _;
+    u64::from(metadata.st_flags())
+}
+
+fn timestamp_fraction(nanoseconds: i64) -> Option<u32> {
+    u32::try_from(nanoseconds)
+        .ok()
+        .filter(|&ns| ns < 1_000_000_000)
+}
+
+fn birth_time(seconds: i64, nanoseconds: i64, native_sentinels: bool) -> Option<(i64, u32)> {
+    let fraction = timestamp_fraction(nanoseconds)?;
+    if native_sentinels && fraction == 0 && matches!(seconds, -1 | 0) {
+        return None;
+    }
+    Some((seconds, fraction))
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn metadata_birth_time(metadata: &Metadata) -> Option<(i64, u32)> {
+    #[cfg(target_os = "freebsd")]
+    use std::os::freebsd::fs::MetadataExt as _;
+    #[cfg(target_os = "macos")]
+    use std::os::macos::fs::MetadataExt as _;
+    birth_time(metadata.st_birthtime(), metadata.st_birthtime_nsec(), true)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+fn metadata_birth_time(metadata: &Metadata) -> Option<(i64, u32)> {
+    let (seconds, nanoseconds) = unix_time(metadata.created().ok()?);
+    birth_time(seconds, i64::from(nanoseconds), false)
+}
+
+/// Type and metadata from a single native observation.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryStat {
+    pub kind: FileType,
+    pub observed: Observed,
+    pub rdev: (u32, u32),
+    pub mount_id: Option<u64>,
+    #[cfg(target_os = "linux")]
+    pub mount_root: Option<bool>,
+}
+
+impl EntryStat {
+    pub(crate) fn at(directory: BorrowedFd<'_>, name: &OsStr) -> rustix::io::Result<Self> {
+        let fallback = || {
+            fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|stat| Self::from_stat(&stat))
+        };
+        #[cfg(target_os = "linux")]
+        return Self::linux(directory, name, AtFlags::SYMLINK_NOFOLLOW, fallback);
+        #[cfg(not(target_os = "linux"))]
+        fallback()
+    }
+
+    pub(crate) fn held(fd: BorrowedFd<'_>) -> rustix::io::Result<Self> {
+        let fallback = || fs::fstat(fd).map(|stat| Self::from_stat(&stat));
+        #[cfg(target_os = "linux")]
+        return Self::linux(fd, OsStr::new(""), AtFlags::EMPTY_PATH, fallback);
+        #[cfg(not(target_os = "linux"))]
+        fallback()
+    }
+
+    fn from_stat(stat: &fs::Stat) -> Self {
+        #[allow(clippy::useless_conversion)]
+        let rdev = fs::Dev::from(stat.st_rdev);
+        Self {
+            kind: FileType::from_raw_mode(stat.st_mode),
+            observed: Observed::of_stat(stat),
+            rdev: (fs::major(rdev), fs::minor(rdev)),
+            mount_id: None,
+            #[cfg(target_os = "linux")]
+            mount_root: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux(
+        fd: BorrowedFd<'_>,
+        name: &OsStr,
+        flags: AtFlags,
+        fallback: impl FnOnce() -> rustix::io::Result<Self>,
+    ) -> rustix::io::Result<Self> {
+        use fs::StatxFlags;
+        Self::statx_or(
+            &fs::statx(
+                fd,
+                name,
+                flags | AtFlags::STATX_SYNC_AS_STAT,
+                StatxFlags::BASIC_STATS | StatxFlags::BTIME | StatxFlags::MNT_ID,
+            ),
+            fallback,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn statx_or(
+        result: &rustix::io::Result<fs::Statx>,
+        fallback: impl FnOnce() -> rustix::io::Result<Self>,
+    ) -> rustix::io::Result<Self> {
+        match statx_if_available(result)? {
+            Some(stat) => Ok(Self::from_statx(stat)),
+            None => fallback(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn from_statx(stat: &fs::Statx) -> Self {
+        use fs::{StatxAttributes, StatxFlags, makedev};
+        let mask = StatxFlags::from_bits_retain(stat.stx_mask);
+        let mtime = stat.stx_mtime;
+        let ctime = stat.stx_ctime;
+        let birth = stat.stx_btime;
+        Self {
+            kind: FileType::from_raw_mode(u32::from(stat.stx_mode)),
+            observed: Observed {
+                attributes: Attributes {
+                    mode: u32::from(stat.stx_mode) & 0o7777,
+                    uid: stat.stx_uid,
+                    gid: stat.stx_gid,
+                    mtime_sec: mtime.tv_sec,
+                    mtime_nsec: timestamp_fraction(i64::from(mtime.tv_nsec)).unwrap_or_default(),
+                    birth_time: mask
+                        .contains(StatxFlags::BTIME)
+                        .then(|| birth_time(birth.tv_sec, i64::from(birth.tv_nsec), false))
+                        .flatten(),
+                    flags: None,
+                },
+                signature: Signature {
+                    size: stat.stx_size,
+                    mtime_ns: nanos(mtime.tv_sec, i64::from(mtime.tv_nsec)),
+                    ctime_ns: nanos(ctime.tv_sec, i64::from(ctime.tv_nsec)),
+                    ino: stat.stx_ino,
+                    dev: makedev(stat.stx_dev_major, stat.stx_dev_minor),
+                    nlink: u64::from(stat.stx_nlink),
+                },
+            },
+            rdev: (stat.stx_rdev_major, stat.stx_rdev_minor),
+            mount_id: mask.contains(StatxFlags::MNT_ID).then_some(stat.stx_mnt_id),
+            mount_root: stat
+                .stx_attributes_mask
+                .contains(StatxAttributes::MOUNT_ROOT)
+                .then(|| stat.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_self))]
+    pub(crate) fn is_mount_root(self, fd: &OwnedFd, path: &Path) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (fd, path);
+            self.mount_root
+        }
+        #[cfg(not(target_os = "linux"))]
+        is_mount_root(fd, path)
+    }
+}
+
+/// A missing syscall or a sandbox policy leaves the extra fields unavailable.
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_if_available(
+    result: &rustix::io::Result<fs::Statx>,
+) -> rustix::io::Result<Option<&fs::Statx>> {
+    match result {
+        Ok(stat) => Ok(Some(stat)),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => Ok(None),
+        Err(err) => Err(*err),
     }
 }
 
 /// Seconds and nanoseconds as nanoseconds since the epoch, saturated.
 fn nanos(seconds: i64, nanoseconds: i64) -> i64 {
-    seconds
-        .saturating_mul(1_000_000_000)
-        .saturating_add(nanoseconds)
+    let Some(fraction) = timestamp_fraction(nanoseconds) else {
+        return i64::MIN;
+    };
+    let nanos = i128::from(seconds) * 1_000_000_000 + i128::from(fraction);
+    i64::try_from(nanos).unwrap_or(if nanos < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// Whether the directory `fd` (at `path`) is the root of a mount, where
@@ -483,8 +716,65 @@ pub const fn from_stored(stored: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn birth_times_distinguish_native_sentinels_from_valid_fractions() {
+        for (sec, nsec, native, expected) in [
+            (0, 0, false, Some((0, 0))),
+            (0, 0, true, None),
+            (-1, 0, true, None),
+            (-1, -1, true, None),
+            (-2, 750_000_000, true, Some((-2, 750_000_000))),
+            (5, 1_000_000_000, false, None),
+            (5, 1_000_000_000, true, None),
+        ] {
+            assert_eq!(birth_time(sec, nsec, native), expected);
+        }
+    }
     use anyhow::Result;
     use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_denial_uses_the_native_stat_fallback_and_its_error() -> Result<()> {
+        use rustix::{fd::AsFd as _, io::Errno};
+
+        let file = tempfile::NamedTempFile::new()?;
+        let at = || {
+            fs::statat(fs::CWD, file.path(), AtFlags::SYMLINK_NOFOLLOW)
+                .map(|stat| EntryStat::from_stat(&stat))
+        };
+        let held = || fs::fstat(file.as_fd()).map(|stat| EntryStat::from_stat(&stat));
+        for blocked in [Errno::PERM, Errno::NOSYS] {
+            let by_name = EntryStat::statx_or(&Err(blocked), at)?;
+            let by_fd = EntryStat::statx_or(&Err(blocked), held)?;
+            assert_eq!(by_name.kind, FileType::RegularFile);
+            assert_eq!(by_name.observed, by_fd.observed);
+            assert_eq!(by_name.mount_id, None);
+            assert_eq!(
+                EntryStat::statx_or(&Err(blocked), || Err(Errno::NOENT)).err(),
+                Some(Errno::NOENT)
+            );
+        }
+        assert_eq!(
+            EntryStat::statx_or(&Err(Errno::ACCESS), held).err(),
+            Some(Errno::ACCESS)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timestamps_that_do_not_fit_a_signature_are_still_racy() {
+        assert_eq!(
+            nanos(-9_223_372_037, 999_999_999),
+            -9_223_372_036_000_000_001
+        );
+        assert_eq!(nanos(i64::MIN, 123), i64::MIN);
+        assert_eq!(nanos(i64::MAX, 123), i64::MAX);
+        let mut observed = Observed::default();
+        observed.signature.ctime_ns = nanos(i64::MIN, 123);
+        assert!(observed.is_racy(SystemTime::now()));
+    }
 
     /// Where only the mount root flag tells (Linux), no answer is an error:
     /// the device of the directory above says nothing of a bind mount, so it

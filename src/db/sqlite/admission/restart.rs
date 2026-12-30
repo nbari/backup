@@ -109,9 +109,8 @@ fn commit_state(dir: &Path, state: &str) -> Result<()> {
     let conn = Connection::open(dir.join("t.db"))?;
     match state {
         "current" => {}
-        "release05" => conn.pragma_update(None, "user_version", 49)?,
         "newer" => conn.pragma_update(None, "user_version", CATALOG_FORMAT + 1)?,
-        "below" => conn.pragma_update(None, "user_version", 44)?,
+        "below" => conn.pragma_update(None, "user_version", 31)?,
         "foreign" => conn.pragma_update(None, "application_id", 0x0bad_f00d)?,
         "unmarked" => conn.pragma_update(None, "application_id", 0)?,
         "legacy" => {

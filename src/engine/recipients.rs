@@ -199,7 +199,7 @@ pub struct Added {
 fn locked(config_dir: &Path, name: &str) -> Result<(CatalogLock, SqliteCatalog, PathBuf)> {
     let config_dir = std::path::absolute(config_dir)?;
     let db_path = config_dir.join(format!("{name}.db"));
-    admission::refuse_release05_if_known(&db_path)?;
+    admission::refuse_unsupported_if_known(&db_path)?;
     let lock = CatalogLock::try_acquire_existing(&config_dir, name)?;
     admission::admit_writer(&db_path, &lock)?;
     let catalog = SqliteCatalog::open(&db_path)?;

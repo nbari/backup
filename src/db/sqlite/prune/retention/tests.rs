@@ -13,23 +13,25 @@ const FIXTURE: &str = "
     VALUES (1, 'filesystem', '/one', randomblob(16), 5, zeroblob(32), 5, zeroblob(32)),
            (2, 'filesystem', '/two', randomblob(16), 5, zeroblob(32), 5, zeroblob(32));
 
-    INSERT INTO Versions (version_id, completed_at, needs_gen)
-    VALUES (1, 30, 1), (2, 100, 2), (3, 40, 2), (4, NULL, 3),
-           (5, 50, 4), (6, 10, 5), (7, NULL, 6);
-    INSERT INTO UnreadRoots VALUES (2, x'2f61ff', 1, 'unread'), (3, x'2f62ff', 0, 'unread');
+    INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen)
+    VALUES (1, 30, 30, 1), (2, 100, 100, 2), (3, 40, 40, 2), (4, NULL, NULL, 3),
+           (5, 50, 50, 4), (6, 10, 10, 5), (7, NULL, NULL, 6);
+    INSERT INTO UnreadRoots (version_id, path, subtree, reason_code, detail)
+    VALUES (2, x'2f61ff', 1, 0, 'unread'), (3, x'2f62ff', 0, 0, 'unread');
     INSERT INTO MountPoints VALUES (3, x'2f62ff', 1, 2, NULL), (6, x'2f61ff', 2, 3, 10);
     INSERT INTO Paths VALUES (1, x'2f61ff'), (2, x'2f62ff');
     INSERT INTO LinkGroups VALUES (1, 1), (2, 3);
     INSERT INTO Contents (content_id, hash, size, chunks) VALUES
        (1, randomblob(32), 1, 1), (2, randomblob(32), 1, 1),
        (3, randomblob(32), 0, 0), (4, randomblob(32), 1, 1);
-    INSERT INTO Entries (entry_id, path_id, name, kind, content_id, first_version, last_version,
-                         mode, uid, gid, mtime_sec, mtime_nsec, torn, link_group) VALUES
-       (1, 1, x'ff', 'file', 1, 1, 2,    420, 1, 1, 0, 0, 0, 1),
-       (2, 2, x'61', 'file', 2, 3, 5,    420, 1, 1, 0, 0, 0, 2),
-       (3, 1, x'61', 'file', 1, 5, 6,    420, 1, 1, 0, 0, 0, NULL),
-       (4, 1, x'62', 'file', 3, 6, NULL, 420, 1, 1, 0, 0, 0, NULL),
-       (5, 1, x'63', 'file', 1, 1, NULL, 420, 1, 1, 0, 0, 0, 1);
+    INSERT INTO Entries (entry_id, path_id, name, kind, content_id, first_version, size,
+                         mode, uid, gid, mtime_sec, mtime_nsec, state, link_group) VALUES
+       (1, 1, x'ff', 'file', 1, 1, 1, 420, 1, 1, 0, 0, 0, 1),
+       (2, 2, x'61', 'file', 2, 3, 1, 420, 1, 1, 0, 0, 0, 2),
+       (3, 1, x'61', 'file', 1, 5, 1, 420, 1, 1, 0, 0, 0, NULL),
+       (4, 1, x'62', 'file', 3, 6, 0, 420, 1, 1, 0, 0, 0, NULL),
+       (5, 1, x'63', 'file', 1, 1, 1, 420, 1, 1, 0, 0, 0, 1);
+    INSERT INTO Ends VALUES (1, 2), (2, 5), (3, 6);
     INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
     VALUES (4, 0, 0, 0, 1, 1, 1, 0, 0), (5, 1, 0, 0, 2, 1, 1, 0, 0);
 
@@ -79,13 +81,14 @@ fn integers(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
 fn last_whole_reading_uses_completed_ids_inside_the_entry_interval() -> Result<()> {
     let (dir, catalog) = fixture()?;
     catalog.pool.get()?.execute_batch(
-        "UPDATE Entries SET torn = 1 WHERE entry_id = 4;
-         INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version,
-                              mode, uid, gid, mtime_sec, mtime_nsec, torn) VALUES
-           (1, x'62', 'file', 3, 1, 2,    420, 1, 1, 0, 0, 1),
-           (1, x'62', 'file', 3, 3, 4,    420, 1, 1, 0, 0, 0),
-           (1, x'64', 'file', 3, 4, 4,    420, 1, 1, 0, 0, 0),
-           (1, x'64', 'file', 3, 6, NULL, 420, 1, 1, 0, 0, 1);",
+        "UPDATE Entries SET state = 1 WHERE entry_id = 4;
+         INSERT INTO Entries (entry_id, path_id, name, kind, content_id, first_version, size,
+                              mode, uid, gid, mtime_sec, mtime_nsec, state, is_active) VALUES
+           (6, 1, x'62', 'file', 3, 1, 0, 420, 1, 1, 0, 0, 1, 0),
+           (7, 1, x'62', 'file', 3, 3, 0, 420, 1, 1, 0, 0, 0, 0),
+           (8, 1, x'64', 'file', 3, 4, 0, 420, 1, 1, 0, 0, 0, 0),
+           (9, 1, x'64', 'file', 3, 6, 0, 420, 1, 1, 0, 0, 1, 1);
+         INSERT INTO Ends VALUES (6, 2), (7, 4), (8, 4);",
     )?;
     let (_scratch, mark) = plan(dir.path(), &catalog)?;
     let readings = super::super::last_whole_readings(&mark.conn)?;
@@ -130,7 +133,7 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
     let db = catalog.pool.get()?;
     for (sql, expected) in [
         (
-            "SELECT version_id FROM Versions WHERE pruned ORDER BY 1",
+            "SELECT version_id FROM PrunedVersions ORDER BY 1",
             &[1, 3, 5][..],
         ),
         ("SELECT entry_id FROM Entries ORDER BY 1", &[1, 3, 4, 5]),
@@ -138,10 +141,7 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
             "SELECT first_version FROM Entries ORDER BY entry_id",
             &[1, 5, 6, 1],
         ),
-        (
-            "SELECT last_version FROM Entries WHERE last_version IS NOT NULL ORDER BY entry_id",
-            &[2, 6],
-        ),
+        ("SELECT last_version FROM Ends ORDER BY entry_id", &[2, 6]),
         ("SELECT version_id FROM UnreadRoots", &[2]),
         ("SELECT version_id FROM MountPoints", &[6]),
         ("SELECT entry_id FROM StatCache ORDER BY 1", &[4, 5]),
@@ -207,12 +207,12 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
         )?,
         [2, 6]
     );
-    assert!(
+    assert_eq!(
         db.execute(
             "UPDATE Versions SET completed_at = 1 WHERE version_id = 3",
             []
-        )
-        .is_err()
+        )?,
+        0
     );
     catalog.check()
 }
@@ -230,7 +230,7 @@ fn retention_sweeps_only_unreferenced_attribute_sets() -> Result<()> {
             params![id, blake3::hash(data).as_bytes(), data],
         )?;
         db.execute(
-            "UPDATE Entries SET attrs_id = ?1, attrs_state = 1, access_acl = 1, attrs_system = 1
+            "UPDATE Entries SET attrs_id = ?1, attrs_state = 1, acl_state = 0, attrs_capture = 1, access_acl = 1, attrs_system = 1
              WHERE entry_id = ?2",
             params![id, if id == 1 { 2 } else { 5 }],
         )?;
@@ -256,10 +256,7 @@ fn retention_uses_only_checked_counted_witnesses_at_each_marker() -> Result<()> 
     assert!(err.to_string().contains("/two. Run verify --deep --repair"));
     let db = catalog.pool.get()?;
     assert_eq!(integers(&db, "SELECT count(*) FROM HeldVersions")?, [0]);
-    assert_eq!(
-        integers(&db, "SELECT count(*) FROM Versions WHERE pruned")?,
-        [0]
-    );
+    assert_eq!(integers(&db, "SELECT count(*) FROM PrunedVersions")?, [0]);
     Ok(())
 }
 
@@ -416,10 +413,7 @@ fn retention_refuses_a_catalog_change_before_checking_witnesses() -> Result<()> 
         .context("stale mark reached witness checking")?;
     assert!(err.to_string().contains("Catalog changed"));
     assert_eq!(checks, 0);
-    assert_eq!(
-        integers(&db, "SELECT count(*) FROM Versions WHERE pruned")?,
-        [0]
-    );
+    assert_eq!(integers(&db, "SELECT count(*) FROM PrunedVersions")?, [0]);
     Ok(())
 }
 
@@ -442,10 +436,7 @@ fn retention_checks_generation_capacity_against_the_counter_and_the_floor() -> R
             err.to_string()
                 .contains("Prune needs two catalog generations")
         );
-        assert_eq!(
-            integers(&db, "SELECT count(*) FROM Versions WHERE pruned")?,
-            [0]
-        );
+        assert_eq!(integers(&db, "SELECT count(*) FROM PrunedVersions")?, [0]);
         assert_eq!(integers(&db, "SELECT count(*) FROM HeldVersions")?, [0]);
     }
     Ok(())
@@ -604,16 +595,17 @@ fn retention_does_not_reuse_a_swept_entry_id() -> Result<()> {
     let (dir, catalog) = fixture()?;
     let db = catalog.pool.get()?;
     db.execute(
-        "INSERT INTO Entries (entry_id, path_id, name, kind, first_version, last_version,
-                              mode, uid, gid, mtime_sec, mtime_nsec, torn)
-         VALUES (6, 2, x'64', 'dir', 3, 3, 493, 1, 1, 0, 0, 0)",
+        "INSERT INTO Entries (entry_id, path_id, name, kind, first_version,
+                              mode, uid, gid, mtime_sec, mtime_nsec, state)
+         VALUES (6, 2, x'64', 'dir', 3, 493, 1, 1, 0, 0, 0)",
         [],
     )?;
+    db.execute("INSERT INTO Ends VALUES (6, 3)", [])?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
     marked.check_witnesses(|_, _, _| Ok(true))?.commit()?;
     db.execute(
         "INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
-                              mtime_sec, mtime_nsec, torn)
+                              mtime_sec, mtime_nsec, state)
          VALUES (1, x'64', 'dir', 6, 493, 1, 1, 0, 0, 0)",
         [],
     )?;
@@ -627,8 +619,8 @@ fn retention_removes_all_pages_of_an_expired_versions_unread_roots_and_mounts() 
     let db = catalog.pool.get()?;
     db.execute_batch(
         "WITH RECURSIVE paths(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM paths WHERE n < 9000)
-         INSERT INTO UnreadRoots
-         SELECT 3, CAST('/unread/' || n AS BLOB), 0, 'unread' FROM paths;
+         INSERT INTO UnreadRoots (version_id, path, subtree, reason_code, detail)
+         SELECT 3, CAST('/unread/' || n AS BLOB), 0, 0, 'unread' FROM paths;
          INSERT INTO MountPoints
          SELECT 3, path, 1, 2, NULL FROM UnreadRoots WHERE version_id = 3 AND subtree = 0
          AND path != x'2f62ff';",

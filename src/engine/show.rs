@@ -89,6 +89,7 @@ pub struct BackupDefinition {
     pub destinations: Vec<String>,
     /// How many recipients it has, the founding one included.
     pub recipients: usize,
+    pub latest: Option<crate::db::sqlite::VersionDetails>,
 }
 
 /// List configured backups in a config directory. A backup whose catalog is
@@ -124,6 +125,7 @@ pub fn list(config_dir: &Path) -> Result<Vec<BackupDefinition>> {
                     files: Vec::new(),
                     destinations: Vec::new(),
                     recipients: 0,
+                    latest: None,
                 });
                 continue;
             }
@@ -150,6 +152,7 @@ fn definition(name: String, catalog: &SqliteCatalog) -> Result<BackupDefinition>
             .map(crate::db::sqlite::Destination::described)
             .collect(),
         recipients: catalog.recipients()?.len(),
+        latest: catalog.latest_details()?,
     })
 }
 
@@ -229,9 +232,9 @@ mod tests {
             })?;
         }
         let old = dir.path().join("old.db");
-        rusqlite::Connection::open(&old)?.pragma_update(None, "user_version", 45)?;
+        rusqlite::Connection::open(&old)?.pragma_update(None, "user_version", 97)?;
         let Err(refusal) = SqliteCatalog::open_to_read(&old) else {
-            return Err(anyhow!("opened a catalog of format 45"));
+            return Err(anyhow!("opened a catalog of format 97"));
         };
 
         let backups = list(dir.path())?;

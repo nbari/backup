@@ -111,18 +111,12 @@ fn hot_trial_writer() -> Result<()> {
             assert_eq!(committed, CATALOG_FORMAT);
             String::new()
         }
-        "release05" => {
-            assert_eq!(committed, 49);
-            crate::RELEASE_05_ADVICE.to_owned()
+        "newer" | "below" => {
+            format!("Catalog format {committed} is not supported by this release of backup.")
         }
-        "newer" => {
-            assert_eq!(committed, CATALOG_FORMAT + 1);
-            format!("Catalog format {committed} needs a newer release")
-        }
-        "below" => format!("unsupported catalog of format {committed}"),
         "foreign" => "a foreign database".to_owned(),
         "unmarked" => "an unmarked database".to_owned(),
-        "legacy" => "an unmarked legacy catalog".to_owned(),
+        "legacy" => "This catalog format is not supported by this release of backup.".to_owned(),
         _ => anyhow::bail!("unexpected fixture state {state}"),
     };
     if recoverable {
@@ -150,10 +144,14 @@ fn hot_trial_writer() -> Result<()> {
         let err = refusal(result)?;
         let message = format!("{err:#}");
         assert!(message.contains(&expected), "{state}: {message}");
-        assert!(
-            message.contains(&escaped_path(&main)) && message.contains("sidecars together"),
-            "{message}"
-        );
+        if matches!(state.as_str(), "newer" | "below" | "legacy") {
+            assert_eq!(message, expected);
+        } else {
+            assert!(
+                message.contains(&escaped_path(&main)) && message.contains("sidecars together"),
+                "{message}"
+            );
+        }
         assert_eq!(exit::status(&err), 1);
         assert_eq!(opens::take(), (2, 0));
         ensure!(pair(dir, "t.db")? == original, "{state}: changed live pair");
@@ -210,15 +208,7 @@ fn fresh(dir: &Path, state: &str, old: Option<&Path>) -> Result<()> {
 
 #[tokio::test]
 async fn hot_pair_trial_outcomes() -> Result<()> {
-    for state in [
-        "release05",
-        "current",
-        "newer",
-        "below",
-        "unmarked",
-        "foreign",
-        "legacy",
-    ] {
+    for state in ["current", "newer", "below", "unmarked", "foreign", "legacy"] {
         let home = testing::TempRoot::new()?;
         interrupt_test(WRITER, home.path(), "delete", "spill", Some(state)).await?;
         if state == "newer" {

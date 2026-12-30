@@ -164,3 +164,45 @@ and directory identity. A live run also excludes the identities of the open
 namespaces it admitted. These exclusions count in the scan summary separately
 from cache exclusions and skipped or unreadable entries.
 Progress is shown by default. `-q` suppresses progress and scan summaries.
+
+## Working history
+
+A completed run records the start, scan and completion times in Unix
+seconds. The scan and completion times each clamp to the preceding time
+when the clock goes backward. Version IDs determine version order.
+An effective date, when present as `as_of`, supplies the date for viewing
+and retention. The version row and its entries, coverage and completion
+are committed together. An unfinished row selects no history and cannot
+put a system boundary inside an entry's interval.
+
+`Entries` records the byte path key, size, ownership and file metadata of
+each observed state. `Names` interns the byte names returned by the system
+for users and groups. The numeric IDs still govern restore. A changed state
+gets a new entry. The transaction inserts an `Ends` row before inserting
+the successor. The end is inclusive and the trigger clears the working
+active bit. Historical readers seek by the unique directory, name and
+starting version key and look up the end by entry ID. The cache and
+the partial active indexes serve the latest version.
+
+State 0 records a whole observation, including one supported by the stat
+cache. State 1 records a file that changed while it was read. An unread
+file or tree carries earlier entries in state 2 for a whole reading and
+state 3 for a torn reading. A same-system carry preserves the stat cache
+observation, so an unchanged file on a returning mount can start a whole
+entry without a content read. A file left out after scanning is marked
+racy and must be read next time.
+The unread root stores the native error number when a system call failed
+and zero for a decision such as a missing mount inferred from the walk.
+An internal disposition drives missing-mount and vanished-path reporting.
+The detail is for display.
+
+The metadata state columns distinguish observed absence (0), capture
+(1), unsupported (2), unreadable (3) and left out by rule (4). Ignored or
+unlisted attributes and fields the scanner does not inspect are left out
+by rule. The birth-time pair is NULL where the system supplied no usable
+observation. Linux obtains the birth time and the cache signature from the
+same stat observation. After an owner or group lookup error, a name on
+the active entry can be reused if its numeric ID is unchanged. The version's system identifies the
+metadata's origin. A change of system starts new entry states. Carried
+entries across that boundary retain portable metadata and their content,
+and record platform-specific metadata as omitted.

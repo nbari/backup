@@ -204,6 +204,8 @@ pub struct RunBackupResult {
     pub(crate) supplied: bool,
     pub(crate) stop_reason: &'static str,
     pub(crate) completed_at: Option<i64>,
+    started_at: i64,
+    pub(crate) history: Option<crate::db::sqlite::VersionDetails>,
     pub(crate) changes: ScanChanges,
     pub(crate) scanned_bytes: u128,
     pub(crate) read_bytes: u128,
@@ -216,8 +218,8 @@ pub struct RunBackupResult {
     /// found as the last scan saw them (see `--rehash`). Reads to seal a
     /// content for a destination are not counted.
     pub read_files: usize,
-    /// How many of them changed while they were read: each is recorded as it
-    /// was read, named in the skipped-files log, and read again next run.
+    /// How many stored files changed while they were read, including ones
+    /// carried from earlier versions. A fresh torn read is logged and retried.
     pub torn_files: usize,
     pub(crate) torn_paths: Sample<PathBuf>,
     pub excluded_caches: usize,
@@ -343,7 +345,7 @@ struct UploadOutcome {
     warnings: crate::engine::verify::Sample,
     /// The scanned files left out because they changed or could not be read
     /// when their content was to be stored: the next run reads them.
-    read_again: Vec<PathBuf>,
+    read_again: Vec<UnreadRoot>,
 }
 
 type ScanTask = tokio::task::JoinHandle<Result<Result<Scanned, ScanUnread>>>;
@@ -365,6 +367,8 @@ impl ScanUnread {
     fn into_root(self) -> UnreadRoot {
         UnreadRoot {
             reason: self.reason.recorded(&self.path),
+            reason_code: i64::from(self.reason.code()),
+            kind: self.reason.kind(),
             path: self.path,
             subtree: self.subtree,
         }
@@ -475,7 +479,7 @@ impl QueuedScan {
         self.unread(
             path.to_path_buf(),
             subtree,
-            UnreadReason::Other(reason.clone()),
+            UnreadReason::CarriedMount(reason.clone()),
         );
         self.mounts
             .extend(gone.into_iter().map(|gone| volumes.not_mounted(gone)));
@@ -622,6 +626,7 @@ async fn run_inner(
         .lock
         .ensure_covers(&request.config_dir, &request.name)?;
 
+    let started_at = crate::db::sqlite::history::unix_seconds(std::time::SystemTime::now());
     let skipped_files_log = request
         .config_dir
         .join(format!("{}-skipped_files.log", request.name));
@@ -698,6 +703,7 @@ async fn run_inner(
     };
     let report = report.insert(RunBackupResult {
         details,
+        started_at,
         scratch_warnings,
         skipped_files_log: skipped_files_log.clone(),
         skipped_entries: nothing_to_let_go.len(),
@@ -781,7 +787,10 @@ async fn scan_and_store(
     let writers = packs.start_scan(stop).map_err(unrecorded)?;
     ctx.packing = Some(writers.files());
     report.stop_reason = "Source scan did not finish";
+    let scan_start = std::time::Instant::now();
     let scanned = scan(ctx, Some(&files)).await;
+    debug!("Scanned the sources in {:?}", scan_start.elapsed());
+    let scanned_at = crate::db::sqlite::history::unix_seconds(std::time::SystemTime::now());
     writers.finish().await.map_err(unrecorded)?;
     let (mut scan, reported) = scanned.map_err(|err| {
         if err.is::<MissingSource>() {
@@ -799,6 +808,7 @@ async fn scan_and_store(
     let unread: Vec<_> = scan.unread.into_iter().map(ScanUnread::into_root).collect();
     store_and_record(
         UploadCtx {
+            scanned_at,
             files,
             file_count: scan.file_count,
             has_links: scan.has_links,
@@ -1408,6 +1418,7 @@ impl std::ops::Deref for ScanWork {
 
 /// Inputs to [`store_and_record`].
 struct UploadCtx<'a> {
+    scanned_at: i64,
     files: Arc<ScanWork>,
     file_count: usize,
     all_cached: bool,
@@ -1454,7 +1465,9 @@ async fn store_and_record(
     report.destination_count = holding.len();
     report.skipped_entries += upload_skipped;
     report.warnings = upload.warnings;
-    report.unread.extend(upload.read_again.iter().cloned());
+    report
+        .unread
+        .extend(upload.read_again.iter().map(|root| root.path.clone()));
     if report.details {
         ready.snapshot(catalog, &ready.destinations, &upload.copies, None, report);
     }
@@ -1480,23 +1493,33 @@ async fn store_and_record(
         progress,
         ctx.meter.cloned(),
         ScanRecordOwned {
+            started_at: report.started_at,
+            scanned_at: ctx.scanned_at,
+            files_read: report.read_files,
             files: ctx.files,
             file_count: ctx.file_count - upload_skipped,
             has_links: ctx.has_links,
             others: ctx.others,
-            unread: ctx.unread.to_vec(),
+            read_again: upload
+                .read_again
+                .iter()
+                .map(|root| root.path.clone())
+                .collect(),
+            unread: ctx
+                .unread
+                .iter()
+                .cloned()
+                .chain(upload.read_again)
+                .collect(),
             mounts: ctx.mounts.to_vec(),
             let_go: ctx.let_go.to_vec(),
-            read_again: upload.read_again,
             admitted: holding.clone(),
         },
     )
     .await
     .map_err(unrecorded)?;
 
-    report.version = version;
-    report.completed_at = Some(completed_at);
-    report.changes = changes;
+    report.recorded(catalog, version, completed_at, changes)?;
     report.warnings.extend(scratch_warning);
 
     // The version is on record: the catalog that has it is published at the
@@ -1507,7 +1530,10 @@ async fn store_and_record(
         meter.start(Phase::Publish, None, None);
     }
     report.stop_reason = "Catalog publication did not finish";
-    match publish(publisher, &outlets(&ready.targets, &ready.admitted)).await {
+    let publish_start = std::time::Instant::now();
+    let publication = publish(publisher, &outlets(&ready.targets, &ready.admitted)).await;
+    debug!("Published the catalog in {:?}", publish_start.elapsed());
+    match publication {
         Ok(outcome) => {
             note_troubles(
                 &ready.targets,
@@ -1699,6 +1725,9 @@ fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
 
 /// What [`record_version`] records: a [`ScanRecord`] that owns what it has.
 struct ScanRecordOwned {
+    started_at: i64,
+    scanned_at: i64,
+    files_read: usize,
     files: Arc<ScanWork>,
     file_count: usize,
     has_links: bool,
@@ -1730,11 +1759,10 @@ async fn record_version(
             }
         };
 
-        let version = catalog.create_version()?;
         let started = std::time::Instant::now();
         let recorded = catalog.record_scan_files(
             &ScanRecord {
-                version,
+                version: 0,
                 scanned_files: &[],
                 others: &record.others,
                 unread: &record.unread,
@@ -1743,20 +1771,24 @@ async fn record_version(
                 read_again: &record.read_again,
                 admitted: Some(&record.admitted),
             },
+            Some(crate::db::sqlite::history::ScanStart {
+                started: record.started_at,
+                scanned: record.scanned_at,
+                system: std::env::consts::OS,
+            }),
             &record.files,
-            record.file_count,
-            record.has_links,
+            crate::db::sqlite::ScanCounts {
+                files: record.file_count,
+                read: record.files_read,
+                has_links: record.has_links,
+            },
             progress
                 .as_ref()
                 .map(|_| &progress_callback as &dyn Fn(usize)),
             meter.as_deref(),
         );
-        debug!(
-            "recorded the scan of version {} in {:?}",
-            version,
-            started.elapsed()
-        );
-        let recorded = recorded?;
+        debug!("Recorded the scan in {:?}", started.elapsed());
+        let (version, recorded) = recorded?;
         let scratch_warning = Arc::into_inner(record.files).and_then(ScanWork::finish);
         Ok((version, recorded, scratch_warning))
     })
@@ -2181,9 +2213,12 @@ impl ScanSpawner {
                     })
                 });
                 let reason = if directory_now {
-                    UnreadReason::Other("it changed into a directory as it was read".to_owned())
+                    UnreadReason::Failed(
+                        reason.code(),
+                        "it changed into a directory as it was read".to_owned(),
+                    )
                 } else if !from_walk && matches!(reason, UnreadReason::Vanished) {
-                    UnreadReason::Other("it could not be read".to_owned())
+                    UnreadReason::Failed(reason.code(), "it could not be read".to_owned())
                 } else {
                     reason
                 };
@@ -2373,11 +2408,11 @@ async fn queue_configured_file(
             queued.reported_entries += 1;
         }
         ConfiguredFile::Special(parent) => {
-            record_other(file, Some(parent), false, skipped_files_log, queued).await?;
+            record_other(file, parent, false, skipped_files_log, queued).await?;
         }
-        ConfiguredFile::Unknown(message) => {
-            log_skipped_entry(skipped_files_log, &message).await?;
-            queued.unread(file.to_path_buf(), false, UnreadReason::Other(message));
+        ConfiguredFile::Unknown(reason) => {
+            log_skipped_entry(skipped_files_log, &reason.recorded(file)).await?;
+            queued.unread(file.to_path_buf(), false, reason);
         }
     }
     Ok(())
@@ -2469,7 +2504,7 @@ async fn walk_source(
                 path, directory, ..
             }) => {
                 pending_files.remove(path.as_path());
-                record_other(&path, Some(directory), true, skipped_files_log, queued).await?;
+                record_other(&path, directory, true, skipped_files_log, queued).await?;
             }
             Walked::File(listed) => {
                 let file_path = &listed.path;
@@ -2539,7 +2574,7 @@ async fn queue_listed_file(
 /// filesystem has no name to record.
 async fn record_other(
     path: &Path,
-    directory: Option<Arc<OwnedFd>>,
+    directory: Arc<OwnedFd>,
     from_walk: bool,
     skipped_files_log: Option<&Path>,
     queued: &mut QueuedScan,
@@ -2547,17 +2582,29 @@ async fn record_other(
     let Some(name) = path.file_name().map(std::ffi::OsStr::to_os_string) else {
         return Ok(());
     };
-    let looked = path.to_path_buf();
-    let listed = directory.is_some();
-    let found = tokio::task::spawn_blocking(move || match &directory {
-        Some(directory) => observe_other_at(directory.as_fd(), &name),
-        None => observe_other(&looked),
+    #[cfg(test)]
+    let empty_target = pack_testing::HOOKS
+        .try_with(|hooks| hooks.empty_link_target.as_deref() == Some(path))
+        .unwrap_or_default();
+    let found = tokio::task::spawn_blocking(move || {
+        use std::os::unix::ffi::OsStringExt;
+
+        let directory = directory.as_fd();
+        observe_other_at(directory, &name, || {
+            #[cfg(test)]
+            if empty_target {
+                return Ok(PathBuf::new());
+            }
+            rustix::fs::readlinkat(directory, &name, Vec::new())
+                .map(|target| PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes())))
+                .map_err(io::Error::from)
+        })
     })
     .await?;
     match found {
         // Listed as something else, a directory by the look at it: what is
         // below it was not listed, nor told absent.
-        Ok(Some((Special::Directory, _))) if listed => {
+        Ok(Some((Special::Directory, _))) => {
             let message = format!("Changed during backup, skipped: {}", escaped_path(path));
             log_skipped_entry(skipped_files_log, &message).await?;
             let reason = UnreadReason::Other("it changed as it was looked at".to_owned());
@@ -2585,72 +2632,54 @@ async fn record_other(
             let reason = if from_walk && err.raw_os_error() == Some(libc::ENOENT) {
                 UnreadReason::Vanished
             } else {
-                UnreadReason::Other(err.to_string())
+                UnreadReason::Failed(err.raw_os_error().unwrap_or_default(), err.to_string())
             };
-            queued.unread(path.to_path_buf(), listed, reason);
+            queued.unread(path.to_path_buf(), true, reason);
         }
     }
     Ok(())
 }
 
-/// What the entry at `path` is, with its attributes, all of one
-/// observation: a link's bytes are read between two looks at it that agree
-/// (the same file, unchanged), so they are not those of a link that took its
-/// place. `None` for a regular file.
-fn observe_other(path: &Path) -> io::Result<Option<(Special, crate::utils::stat::Attributes)>> {
-    use std::os::unix::fs::MetadataExt;
-
-    let identity = |metadata: &std::fs::Metadata| {
-        (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-            metadata.size(),
-        )
-    };
-    for _ in 0..OBSERVATIONS_OF_A_LINK {
-        let metadata = std::fs::symlink_metadata(path)?;
-        let special = Special::of(path, &metadata)?;
-        if !matches!(special, Some(Special::Symlink(_))) {
-            return Ok(special.map(|special| (special, Observed::of(&metadata).attributes)));
-        }
-        let after = std::fs::symlink_metadata(path)?;
-        if identity(&after) == identity(&metadata) {
-            return Ok(special.map(|special| (special, Observed::of(&after).attributes)));
-        }
-    }
-    Err(io::Error::other("the link changed each time it was read"))
-}
-
-/// What the entry `name` of the open `directory` is, as [`observe_other`]
-/// tells one at a path: looked at from the directory, never through a link.
+/// What `name` in the open `directory` is. Read a link's bytes between two
+/// matching looks at the link itself. `None` for a regular file.
 fn observe_other_at(
     directory: BorrowedFd<'_>,
     name: &std::ffi::OsStr,
+    read_link: impl Fn() -> io::Result<PathBuf>,
 ) -> io::Result<Option<(Special, crate::utils::stat::Attributes)>> {
-    use rustix::fs::{AtFlags, readlinkat, statat};
-    use std::os::unix::ffi::OsStringExt;
+    use crate::utils::stat::EntryStat;
 
-    let look = || statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from);
-    let identity = |stat: &rustix::fs::Stat| {
-        let observed = Observed::of_stat(stat).signature;
+    let look = || EntryStat::at(directory, name).map_err(io::Error::from);
+    let identity = |stat: EntryStat| {
+        let observed = stat.observed.signature;
         (observed.dev, observed.ino, observed.ctime_ns, observed.size)
     };
-    let read_link = || {
-        readlinkat(directory, name, Vec::new())
-            .map(|target| PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes())))
-            .map_err(io::Error::from)
+    let target = || {
+        let target = read_link()?;
+        let bytes = target.as_os_str().as_encoded_bytes();
+        if bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink has an empty target",
+            ));
+        }
+        if bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink target contains a NUL byte",
+            ));
+        }
+        Ok(target)
     };
     for _ in 0..OBSERVATIONS_OF_A_LINK {
         let stat = look()?;
-        let special = Special::of_stat(&stat, read_link)?;
+        let special = Special::of_kind(stat.kind, stat.rdev, target)?;
         if !matches!(special, Some(Special::Symlink(_))) {
-            return Ok(special.map(|special| (special, Observed::of_stat(&stat).attributes)));
+            return Ok(special.map(|special| (special, stat.observed.attributes)));
         }
         let after = look()?;
-        if identity(&after) == identity(&stat) {
-            return Ok(special.map(|special| (special, Observed::of_stat(&after).attributes)));
+        if identity(after) == identity(stat) {
+            return Ok(special.map(|special| (special, after.observed.attributes)));
         }
     }
     Err(io::Error::other("the link changed each time it was read"))
@@ -2852,7 +2881,7 @@ async fn not_looked_at(
     let reason = if gone {
         UnreadReason::Vanished
     } else {
-        UnreadReason::Other(err.to_string())
+        UnreadReason::Failed(err.raw_os_error(), err.to_string())
     };
     queued.unread(path, !gone, reason);
     Ok(())
@@ -2994,7 +3023,7 @@ enum ConfiguredFile {
     Deleted,
     /// It cannot be scanned and cannot be told to be deleted either; the message
     /// goes to the skipped log.
-    Unknown(String),
+    Unknown(UnreadReason),
 }
 
 /// Look at a configured file, without following a symlink.
@@ -3008,19 +3037,22 @@ enum ConfiguredFile {
 /// hold, names a different file in every working directory and is never looked up.
 async fn configured_file_state(file: &Path, mount: Option<MountIdentity>) -> ConfiguredFile {
     if !file.is_absolute() {
-        return ConfiguredFile::Unknown(format!(
-            "Relative configured file skipped, add it again with `edit -f`: {}",
-            escaped_path(file)
-        ));
+        return configured_unread(
+            0,
+            format!(
+                "Relative configured file skipped, add it again with `edit -f`: {}",
+                escaped_path(file)
+            ),
+        );
     }
     let owned = file.to_path_buf();
     tokio::task::spawn_blocking(move || configured_file_at(&owned, mount))
         .await
         .unwrap_or_else(|err| {
-            ConfiguredFile::Unknown(format!(
-                "Cannot read configured file {}: {err}",
-                escaped_path(file)
-            ))
+            configured_unread(
+                0,
+                format!("Cannot read configured file {}: {err}", escaped_path(file)),
+            )
         })
 }
 
@@ -3028,43 +3060,49 @@ async fn configured_file_state(file: &Path, mount: Option<MountIdentity>) -> Con
 /// `file` opened the way its path reads (see [`open_plainly`]), on the mount
 /// `mount` it was on when its volumes were looked at.
 fn configured_file_at(file: &Path, mount: Option<MountIdentity>) -> ConfiguredFile {
-    let unreachable = || {
-        ConfiguredFile::Unknown(format!(
-            "Configured file not reachable: {}",
-            escaped_path(file)
-        ))
+    let unreachable = |code| {
+        configured_unread(
+            code,
+            format!("Configured file not reachable: {}", escaped_path(file)),
+        )
     };
     // Nothing is concluded about the file, least of all that it was deleted,
     // unless its directory is there, reached the way its path reads.
     let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
-        return unreachable();
+        return unreachable(0);
     };
     let directory = match open_plainly(parent, false) {
         Ok(directory) => Arc::new(directory),
         // A link on the way: what is there is not the configured file.
-        Err(_)
+        Err(err)
             if parent.ancestors().any(|on_the_way| {
                 std::fs::symlink_metadata(on_the_way).is_ok_and(|found| found.is_symlink())
             }) =>
         {
-            return ConfiguredFile::Unknown(format!(
-                "Configured file is reached through a symlink, add it again with `edit -f`: {}",
-                escaped_path(file)
-            ));
+            return configured_unread(
+                err.raw_os_error().unwrap_or_default(),
+                format!(
+                    "Configured file is reached through a symlink, add it again with `edit -f`: {}",
+                    escaped_path(file)
+                ),
+            );
         }
         Err(err) if err.raw_os_error() == Some(Errno::NOTDIR.raw_os_error()) => {
-            return ConfiguredFile::Unknown(format!(
-                "Cannot read configured file {}: {err}",
-                escaped_path(file)
-            ));
+            return configured_unread(
+                err.raw_os_error().unwrap_or_default(),
+                format!("Cannot read configured file {}: {err}", escaped_path(file)),
+            );
         }
-        Err(_) => return unreachable(),
+        Err(err) => return unreachable(err.raw_os_error().unwrap_or_default()),
     };
     if mount.is_some_and(|mount| !mount.is_that_of(&directory)) {
-        return ConfiguredFile::Unknown(format!(
-            "Configured file {}: the volume it is on changed as it was read",
-            escaped_path(file)
-        ));
+        return configured_unread(
+            0,
+            format!(
+                "Configured file {}: the volume it is on changed as it was read",
+                escaped_path(file)
+            ),
+        );
     }
     if let Some(state) = found_configured_file(&directory, name, file) {
         return state;
@@ -3072,8 +3110,8 @@ fn configured_file_at(file: &Path, mount: Option<MountIdentity>) -> ConfiguredFi
     // Not found by its name. That alone does not tell a deleted file from a
     // directory that was away for a moment, so ask the directory itself.
     let (entries, incomplete) = listing(&directory);
-    if incomplete.is_some() {
-        return unreachable();
+    if let Some(err) = incomplete {
+        return unreachable(err.raw_os_error());
     }
     let listed = entries.iter().any(|(entry, _)| entry == name);
     // Look the name up once more: the filesystem, not the byte comparison of
@@ -3082,7 +3120,7 @@ fn configured_file_at(file: &Path, mount: Option<MountIdentity>) -> ConfiguredFi
     match found_configured_file(&directory, name, file) {
         Some(state) => state,
         // Listed, yet not found: the directory changed again.
-        None if listed => unreachable(),
+        None if listed => unreachable(libc::ENOENT),
         None => ConfiguredFile::Deleted,
     }
 }
@@ -3100,16 +3138,20 @@ fn found_configured_file(
         Ok(stat) => Some(match FileType::from_raw_mode(stat.st_mode) {
             FileType::RegularFile => ConfiguredFile::Regular(directory.clone()),
             FileType::Directory => {
-                ConfiguredFile::Unknown(format!("Not a regular file: {}", escaped_path(file)))
+                configured_unread(0, format!("Not a regular file: {}", escaped_path(file)))
             }
             _ => ConfiguredFile::Special(directory.clone()),
         }),
         Err(Errno::NOENT) => None,
-        Err(err) => Some(ConfiguredFile::Unknown(format!(
-            "Cannot read configured file {}: {err}",
-            escaped_path(file)
-        ))),
+        Err(err) => Some(configured_unread(
+            err.raw_os_error(),
+            format!("Cannot read configured file {}: {err}", escaped_path(file)),
+        )),
     }
+}
+
+fn configured_unread(code: i32, detail: String) -> ConfiguredFile {
+    ConfiguredFile::Unknown(UnreadReason::Failed(code, detail))
 }
 
 impl RunBackupResult {
@@ -3186,6 +3228,31 @@ impl RunBackupResult {
         }
     }
 
+    fn recorded(
+        &mut self,
+        catalog: &SqliteCatalog,
+        version: i64,
+        completed_at: i64,
+        mut changes: ScanChanges,
+    ) -> Result<()> {
+        self.version = version;
+        self.completed_at = Some(completed_at);
+        self.torn_paths = std::mem::take(&mut changes.torn_paths);
+        self.torn_files = self.torn_paths.len();
+        self.changes = changes;
+        self.history = catalog.version_details(version)?;
+        if !self.unread.is_empty() {
+            self.unread = Sample::default();
+            self.unread.extend(
+                catalog
+                    .unread_roots(version)?
+                    .into_iter()
+                    .map(|root| root.path),
+            );
+        }
+        Ok(())
+    }
+
     fn scan(&mut self, scan: &mut ScanResults, reported: usize) {
         self.scanned = true;
         self.scanned_files = scan.file_count;
@@ -3198,12 +3265,12 @@ impl RunBackupResult {
         self.scanned_bytes = scan.scanned_bytes;
         self.read_bytes = scan.read_bytes;
         self.skipped_entries += scan.skipped_entries + reported;
-        self.unread.extend(
-            scan.unread
-                .iter()
-                .filter(|root| !matches!(root.reason, UnreadReason::Vanished))
-                .map(|root| root.path.clone()),
-        );
+        let mut seen = HashSet::new();
+        for root in &scan.unread {
+            if seen.insert(root.path.as_path()) {
+                self.unread.push(root.path.clone());
+            }
+        }
         self.mount_warnings.extend(scan.unmounted.warnings());
     }
 }
@@ -3585,24 +3652,28 @@ impl StatCacheReader {
                 .unwrap_or_else(PoisonError::into_inner);
             directories.tick += 1;
             let tick = directories.tick;
-            if !directories.by_path.contains_key(directory)
-                && directories.by_path.len() >= CACHED_DIRECTORIES
-            {
-                let oldest = directories
-                    .by_path
-                    .iter()
-                    .min_by_key(|(_, (_, used))| *used)
-                    .map(|(path, _)| path.clone());
-                if let Some(oldest) = oldest {
+            if let Some((slot, used)) = directories.by_path.get_mut(directory) {
+                *used = tick;
+                if let Some(cached) = slot.get() {
+                    return cached.clone().context("the stat cache could not be read");
+                }
+                slot.clone()
+            } else {
+                if directories.by_path.len() >= CACHED_DIRECTORIES
+                    && let Some(oldest) = directories
+                        .by_path
+                        .iter()
+                        .min_by_key(|(_, (_, used))| *used)
+                        .map(|(path, _)| path.clone())
+                {
                     directories.by_path.remove(&oldest);
                 }
+                let slot = Arc::default();
+                directories
+                    .by_path
+                    .insert(directory.to_path_buf(), (Arc::clone(&slot), tick));
+                slot
             }
-            let (slot, used) = directories
-                .by_path
-                .entry(directory.to_path_buf())
-                .or_default();
-            *used = tick;
-            slot.clone()
         };
         slot.get_or_init(|| match self.catalog.cached_directory(directory) {
             Ok(files) => Some(Arc::new(files)),
@@ -4851,7 +4922,7 @@ mod tests {
             let bits: u8 = rusqlite::Connection::open(self.cfg.join("t.db"))?.query_row(
                 "SELECT StatCache.weak FROM StatCache
                  JOIN Entries ON Entries.entry_id = StatCache.entry_id
-                 WHERE Entries.name = ?1 AND Entries.last_version IS NULL",
+                 WHERE Entries.name = ?1 AND Entries.is_active = 1",
                 [name.as_bytes()],
                 |row| row.get(0),
             )?;
@@ -5334,6 +5405,201 @@ mod tests {
 
         assert!(backup.restores_from(&second, b"in the directory").await?);
         Ok(())
+    }
+
+    async fn publish_history_after_stop(backup: &FileBackup, version: i64) -> Result<()> {
+        let request = backup.request(None)?;
+        let lock = Arc::new(request.lock);
+        let catalog = backup.catalog()?;
+        catalog.check()?;
+        assert_eq!(catalog.latest_version()?, Some(version));
+        let dest = catalog
+            .destinations()?
+            .into_iter()
+            .next()
+            .context("missing destination")?;
+        let public_key = catalog.public_key()?;
+        let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
+            .context("missing store")?
+            .for_owner(rustix::process::geteuid().as_raw())
+            .holding(lock.clone())
+            .pinned()
+            .await?;
+        catalog.require_fresh_publication(dest.id)?;
+        let recorder = Recorder::new(catalog.clone(), lock);
+        let scratch = scratch_of(backup.tmp.path(), false)?;
+        let outcome = publish(
+            &Publisher {
+                recorder: &recorder,
+                config_dir: &backup.cfg,
+                name: "t",
+                key: &request.catalog_key,
+                public_key,
+                scratch: &scratch,
+            },
+            &[Outlet {
+                dest_id: dest.id,
+                name: "disk",
+                store: &store,
+                ident: dest.ident.context("missing destination identity")?,
+                seen: dest.heads.floor.map_or(0, |(generation, _)| generation),
+            }],
+        )
+        .await?;
+        assert_eq!(outcome.reached, [dest.id], "{outcome:?}");
+        assert!(outcome.troubles.is_empty(), "{outcome:?}");
+        catalog.check()
+    }
+
+    fn stop_history_writer(cfg: &Path) -> Result<()> {
+        let system = std::env::var("BACKUP_TEST_HISTORY_SYSTEM")?;
+        let point = std::env::var("BACKUP_TEST_HISTORY_POINT")?;
+        let _lock = CatalogLock::try_acquire(cfg, "t")?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        if point == "reserved" {
+            // An unfinished row left by a writer that reserved its number before recording.
+            let db = rusqlite::Connection::open(catalog.db_path())?;
+            db.execute(
+                "INSERT INTO Versions(system, needs_gen)
+                 SELECT ?1, catalog_gen + 1 FROM Generations",
+                [&system],
+            )?;
+        } else {
+            let key = wkey::cached_naming_key(cfg, "t")?.context("missing naming key")?;
+            let file = ScannedFile::of("/src/file", blake3_keyed_bytes(b"in the directory", &key));
+            let files = ScanFiles::of_slice(&[file])?;
+            let stop = |_| {
+                if point == "recording" {
+                    std::process::exit(77);
+                }
+            };
+            catalog.record_scan_files(
+                &ScanRecord {
+                    version: 0,
+                    scanned_files: &[],
+                    others: &[],
+                    unread: &[],
+                    mounts: &[],
+                    let_go: &[],
+                    read_again: &[],
+                    admitted: None,
+                },
+                Some(crate::db::sqlite::history::ScanStart {
+                    started: 10,
+                    scanned: 20,
+                    system: &system,
+                }),
+                &files,
+                crate::db::sqlite::ScanCounts {
+                    files: 1,
+                    read: 1,
+                    has_links: false,
+                },
+                Some(&stop),
+                None,
+            )?;
+        }
+        std::process::exit(77);
+    }
+
+    #[tokio::test]
+    async fn stopped_scans_never_block_catalog_publication() -> Result<()> {
+        const CHILD: &str = "BACKUP_TEST_HISTORY_CONFIG";
+        if let Some(cfg) = std::env::var_os(CHILD) {
+            return stop_history_writer(Path::new(&cfg));
+        }
+
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?.version;
+        let db = rusqlite::Connection::open(backup.cfg.join("t.db"))?;
+        db.execute(
+            "UPDATE Versions SET system = 'linux' WHERE version_id = ?1",
+            [first],
+        )?;
+        publish_history_after_stop(&backup, first).await?;
+
+        for (system, point, latest, rows) in [
+            ("freebsd", "reserved", 1, 2),
+            ("freebsd", "recording", 1, 2),
+            ("freebsd", "committed", 3, 3),
+            ("freebsd", "recording", 3, 3),
+            ("freebsd", "reserved", 3, 4),
+            ("freebsd", "committed", 5, 5),
+            ("macos", "recording", 5, 5),
+            ("macos", "committed", 6, 6),
+        ] {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "engine::run::tests::stopped_scans_never_block_catalog_publication",
+                ])
+                .env(CHILD, &backup.cfg)
+                .env("BACKUP_TEST_HISTORY_SYSTEM", system)
+                .env("BACKUP_TEST_HISTORY_POINT", point)
+                .output()?;
+            assert_eq!(child.status.code(), Some(77), "{system} {point}: {child:?}");
+            let count: i64 = db.query_row("SELECT count(*) FROM Versions", [], |row| row.get(0))?;
+            assert_eq!(count, rows);
+            publish_history_after_stop(&backup, latest).await?;
+        }
+
+        let mut history = db.prepare(
+            "SELECT first_version, last_version FROM Entries LEFT JOIN Ends USING (entry_id)
+             WHERE name = x'66696C65' ORDER BY first_version",
+        )?;
+        assert_eq!(
+            history
+                .query_map([], |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?
+                )))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            [(3, Some(5)), (6, None)],
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_returning_mount_keeps_cached_file_contents() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let mount = backup.src.join("mount");
+        let parked = backup.tmp.path().join("parked");
+        fs::create_dir(&mount)?;
+        fs::write(mount.join("one"), b"one")?;
+        fs::write(mount.join("two"), b"two")?;
+        tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
+            .await;
+        let first = backup.run().await?;
+        assert_eq!(first.read_files, 4);
+        let identity = Observed::of(&fs::metadata(&mount)?).signature;
+        rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
+            "INSERT INTO MountPoints (version_id, path, dev, ino) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                first.version,
+                mount.as_os_str().as_encoded_bytes(),
+                i64::from_ne_bytes(identity.dev.to_ne_bytes()),
+                i64::from_ne_bytes(identity.ino.to_ne_bytes()),
+            ],
+        )?;
+
+        fs::rename(&mount, &parked)?;
+        fs::create_dir(&mount)?;
+        let away = backup.run().await?;
+        assert_eq!(away.read_files, 0);
+        assert_eq!(away.history.context("missing history")?.files_carried, 2);
+        backup.catalog()?.check()?;
+
+        fs::remove_dir(&mount)?;
+        fs::rename(&parked, &mount)?;
+        let back = backup.run().await?;
+        assert_eq!((back.scanned_files, back.read_files), (4, 0));
+        let history = back.history.context("missing history")?;
+        assert_eq!((history.files_read, history.files_carried), (0, 0));
+        assert_eq!(
+            backup.restored_paths(back.version)?,
+            backup.restored_paths(first.version)?
+        );
+        backup.catalog()?.check()
     }
 
     /// A backup named "t" with one source directory holding `a.txt`, one configured
@@ -8185,8 +8451,13 @@ mod tests {
             }
             let next = next?;
             let expected: Vec<_> = denied.then(|| locked.clone()).into_iter().collect();
-            assert_eq!(next.unread.as_slice(), &expected);
-            assert_eq!(next.skipped_entries, 2 + expected.len());
+            let count = 2 + expected.len();
+            assert_eq!(next.unread.len(), count);
+            assert_eq!(
+                next.history.context("missing history")?.files_unread,
+                i64::try_from(count)?
+            );
+            assert_eq!(next.skipped_entries, count);
             assert_eq!(backup.restored_paths(next.version)?, original);
             let log = fs::read_to_string(&next.skipped_files_log)?;
             assert!(log.contains(&escaped_path(&file)));
@@ -8209,6 +8480,19 @@ mod tests {
             )?;
             assert_eq!(status.ok(), !denied, "{:?}", status.reasons);
             assert_eq!(status.catalog.unreadable.other.as_slice(), &expected);
+            assert_eq!(status.catalog.unreadable.vanished.len(), 2);
+            let json: serde_json::Value = serde_json::from_str(&status.json()?)?;
+            assert_eq!(
+                json.get("unreadable_paths")
+                    .and_then(|paths| paths.get("count"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(u64::try_from(count)?)
+            );
+            let mut printed = Vec::new();
+            status.write_text(&mut printed)?;
+            assert!(String::from_utf8(printed)?.lines().any(|line| {
+                line.starts_with("Unread paths:") && line.ends_with(&count.to_string())
+            }));
             assert_eq!(status.reasons.len(), expected.len());
         }
         Ok(())
@@ -9107,6 +9391,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_configured_file_replaces_a_nested_source_under_an_unread_parent() -> Result<()> {
+        use crate::engine::edit::edit;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let backup = FileBackup::new()?;
+        let nested = backup.src.join("nested");
+        let child = nested.join("old-child");
+        fs::create_dir(&nested)?;
+        fs::write(&child, b"old child")?;
+        let mut request = source_edit_request(&backup);
+        request.add_directories.push(nested.clone());
+        edit(request)?;
+        let before = backup.run().await?;
+        let catalog = backup.catalog()?;
+        catalog.check()?;
+        assert!(backup.restored_paths(before.version)?.contains(&child));
+
+        let mut request = source_edit_request(&backup);
+        request.remove_directories.push(nested.clone());
+        edit(request)?;
+        fs::remove_dir_all(&nested)?;
+        fs::write(&nested, b"new file at the old source root")?;
+        let mut request = source_edit_request(&backup);
+        request.add_files.push(nested.clone());
+        edit(request)?;
+
+        fs::set_permissions(&backup.src, fs::Permissions::from_mode(0o311))?;
+        let rules = backup.src.join(BACKUP_IGNORE_FILE);
+        // A privileged test can still list the directory. Broken rules give
+        // it the same unread subtree while the configured file stays readable.
+        if fs::read_dir(&backup.src).is_ok() {
+            fs::write(rules, b"[z-a]\n")?;
+        }
+        let after = backup.run().await;
+        fs::set_permissions(&backup.src, fs::Permissions::from_mode(0o755))?;
+        let after = after?;
+        catalog.check()?;
+        assert!(
+            catalog
+                .unread_roots(after.version)?
+                .iter()
+                .any(|root| { root.path == backup.src && root.subtree })
+        );
+        let kept = backup.restored_paths(after.version)?;
+        assert!(kept.contains(&nested));
+        assert!(!kept.contains(&child));
+        assert!(
+            catalog
+                .other_entries(after.version)?
+                .iter()
+                .all(|entry| entry.path != nested)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accepted_scans_of_changing_small_trees_always_pass_the_catalog_check() -> Result<()> {
+        use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
+        use std::os::unix::fs::symlink;
+
+        for seed in [17, 81, 293] {
+            let mut random = StdRng::seed_from_u64(seed);
+            let backup = FileBackup::new()?;
+            let catalog = backup.catalog()?;
+            let pivot = backup.src.join("pivot");
+            let mount = backup.src.join("mount");
+            let rules = backup.src.join(BACKUP_IGNORE_FILE);
+            fs::create_dir(&pivot)?;
+            fs::create_dir(&mount)?;
+            fs::write(pivot.join("old"), b"nested source")?;
+            fs::write(mount.join("old"), b"mounted file")?;
+            let mut branches = Vec::new();
+            for index in 0..random.random_range(2..5) {
+                branches.push(backup.src.join(format!("branch-{index}")));
+            }
+            for step in 0..7 {
+                let mut directories = vec![backup.src.clone()];
+                let mut files = vec![backup.configured_file.clone()];
+                if step == 0 {
+                    directories.push(pivot.clone());
+                } else {
+                    files.push(pivot.clone());
+                }
+                if step == 1 {
+                    fs::remove_dir_all(&pivot)?;
+                    fs::write(&pivot, b"replacement")?;
+                    fs::remove_dir_all(&mount)?;
+                }
+                fs::write(&rules, if step == 1 { "[z-a]\n" } else { "" })?;
+
+                for branch in &branches {
+                    if let Ok(metadata) = fs::symlink_metadata(branch) {
+                        if metadata.is_dir() {
+                            fs::remove_dir_all(branch)?;
+                        } else {
+                            fs::remove_file(branch)?;
+                        }
+                    }
+                    match random.random_range(0..5) {
+                        0 => {}
+                        1 => fs::write(branch, random.random::<[u8; 8]>())?,
+                        2 => symlink("missing-target", branch)?,
+                        kind => {
+                            let deep = branch.join("deep");
+                            fs::create_dir_all(&deep)?;
+                            fs::write(deep.join("file"), random.random::<[u8; 8]>())?;
+                            if kind == 4 {
+                                fs::write(branch.join(BACKUP_IGNORE_FILE), b"[z-a]\n")?;
+                            }
+                            if random.random() {
+                                directories.push(branch.clone());
+                            }
+                            if random.random() {
+                                directories.push(deep.clone());
+                            }
+                            if random.random() {
+                                files.push(deep.join("file"));
+                            }
+                            continue;
+                        }
+                    }
+                    if random.random() {
+                        files.push(branch.clone());
+                    }
+                }
+                catalog.set_directories(&directories)?;
+                catalog.set_files(&files)?;
+                let mut request = backup.request(None)?;
+                if step == 3 {
+                    request.accept_unmounted.push(mount.clone());
+                }
+                let result = run(request)
+                    .await
+                    .with_context(|| format!("seed {seed}, step {step}"))?;
+                catalog
+                    .check()
+                    .with_context(|| format!("seed {seed}, step {step}"))?;
+                if step == 0 {
+                    record_mount_point(&backup, result.version, &mount)?;
+                }
+                if step == 2 {
+                    assert!(
+                        catalog
+                            .unread_roots(result.version)?
+                            .iter()
+                            .any(|root| root.path == mount)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn overlapping_sources_keep_their_files_when_the_parent_is_added_or_removed() -> Result<()>
     {
         use crate::engine::{edit::edit, show};
@@ -9333,6 +9771,45 @@ mod tests {
         let paths = backup.restored_paths(after.version)?;
         assert!(paths.contains(&backup.src.join("other-disk/ordinary")));
         assert!(paths.iter().all(|path| !path.starts_with(&other)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_link_target_is_unread_and_the_run_completes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let backup = FileBackup::new()?;
+        let link = backup.src.join("link");
+        symlink("old-target", &link)?;
+        backup.run().await?;
+
+        let neighbor = backup.src.join("new-file");
+        fs::write(&neighbor, b"read despite the bad link")?;
+        let simulated = pack_testing::Hooks {
+            empty_link_target: Some(link.clone()),
+            ..pack_testing::Hooks::default()
+        };
+        let after = pack_testing::HOOKS.scope(simulated, backup.run()).await?;
+        let catalog = backup.catalog()?;
+        let check = |version| -> Result<()> {
+            catalog.check()?;
+            let unread = catalog.unread_roots(version)?;
+            assert!(matches!(unread.as_slice(), [root]
+                if root.path == link && root.reason.contains("symlink has an empty target")));
+            assert_eq!(
+                backup.links(version)?,
+                [(link.clone(), PathBuf::from("old-target"))]
+            );
+            assert!(backup.restored_paths(version)?.contains(&neighbor));
+            Ok(())
+        };
+        check(after.version)?;
+
+        // Exercise the native call as well on filesystems that accept it.
+        fs::remove_file(&link)?;
+        if symlink("", &link).is_ok() {
+            check(backup.run().await?.version)?;
+        }
         Ok(())
     }
 

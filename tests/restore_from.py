@@ -299,7 +299,7 @@ def exercise(binary, root):
     subprocess.run(cmd("run", "t"), capture_output=True, check=True)
     with sqlite3.connect(config / "t.db") as catalog:
         assert catalog.execute(
-            "UPDATE Entries SET torn = 1 WHERE name = ? AND first_version = 4",
+            "UPDATE Entries SET state = 1 WHERE name = ? AND first_version = 4",
             (os.fsencode(path.name),),
         ).rowcount == 1
     stdout, err = read(("-q", *stream), cfg=config)

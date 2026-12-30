@@ -515,8 +515,7 @@ async fn live_prune_rolls_back_failed_mark_after_writing_replacements() -> Resul
     let admin = backup.admin()?;
     let conn = backup.db()?;
     conn.execute_batch(
-        "CREATE TRIGGER fail_mark BEFORE UPDATE OF pruned ON Versions
-         WHEN NEW.pruned = 1 BEGIN SELECT RAISE(ABORT, 'mark interrupted'); END;",
+        "CREATE TRIGGER fail_mark BEFORE INSERT ON PrunedVersions BEGIN SELECT RAISE(ABORT, 'mark interrupted'); END;",
     )?;
     let before = Arc::new(std::sync::Mutex::new(None));
     let snapshot = before.clone();
@@ -1768,8 +1767,8 @@ async fn live_prune_rebuilds_a_prepared_mark_after_a_catalog_commit() -> Result<
         let db = backup.catalog()?.db_path().to_path_buf();
         let commit = move || -> Result<()> {
             Connection::open(&db)?.execute(
-                "INSERT INTO Versions (version_id, completed_at, needs_gen)
-                 SELECT 4, completed_at, needs_gen FROM Versions WHERE version_id = 3",
+                "INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen)
+                 SELECT 4, scanned_at, completed_at, needs_gen FROM Versions WHERE version_id = 3",
                 [],
             )?;
             Ok(())

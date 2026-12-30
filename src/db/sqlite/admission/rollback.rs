@@ -137,7 +137,7 @@ impl Input {
     }
 }
 
-// Bundled SQLite 3.54.1, readJournalHdr/setSectorSize: the initial
+// Bundled SQLite 3.55.0, readJournalHdr/setSectorSize: the initial
 // header uses 512 (Unix VFS with POWERSAFE_OVERWRITE); only then does
 // the pager read the recorded geometry. We require a recognizable first
 // batch, not a complete last batch. Only the pager interprets records.

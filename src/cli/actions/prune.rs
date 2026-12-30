@@ -706,8 +706,8 @@ mod tests {
         let writer = rusqlite::Connection::open(&db)?;
         writer.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-             INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-             VALUES (1, 100, 100, 1), (2, 200, 200, 1);",
+             INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+             VALUES (1, 100, 100, 100, 1), (2, 200, 200, 200, 1);",
         )?;
         fs::write(cfg.path().join("t.wkey"), "key cache bytes")?;
         let _lock = CatalogLock::try_acquire(cfg.path(), "t")?;

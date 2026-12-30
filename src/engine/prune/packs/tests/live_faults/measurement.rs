@@ -18,16 +18,18 @@ fn expand_entries(conn: &Connection) -> Result<()> {
     )?;
     let count: i64 = conn.query_row("SELECT count(*) FROM Entries", [], |row| row.get(0))?;
     let mut insert = conn.prepare(
-        "INSERT INTO Entries (path_id, name, kind, content_id, first_version, last_version,
-                             mode, uid, gid, mtime_sec, mtime_nsec, torn)
-         VALUES (?1, ?2, 'file', ?3, 1, 1, 384, 0, 0, 0, 0, 0)",
+        "INSERT INTO Entries (path_id, name, kind, content_id, first_version, size,
+                             mode, uid, gid, mtime_sec, mtime_nsec, state)
+         VALUES (?1, ?2, 'file', ?3, 1, (SELECT size FROM Contents WHERE content_id = ?3), 384, 0, 0, 0, 0, 0)",
     )?;
+    let mut end = conn.prepare("INSERT INTO Ends VALUES (?1, 1)")?;
     for entry in count..ENTRIES {
         insert.execute(params![
             path,
             format!("expired-{entry:07}").as_bytes(),
             content
         ])?;
+        end.execute([conn.last_insert_rowid()])?;
     }
     Ok(())
 }

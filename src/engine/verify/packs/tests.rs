@@ -521,8 +521,9 @@ async fn overlapping_entry_histories_fail_on_packs() -> Result<()> {
     backup.catalog()?.check()?;
     assert_eq!(
         backup.raw()?.execute(
-            "UPDATE Entries SET last_version = ?1
-                 WHERE kind = 'file' AND first_version = ?2",
+            "UPDATE Ends SET last_version = ?1 WHERE entry_id IN (
+                 SELECT entry_id FROM Entries WHERE kind = 'file' AND first_version = ?2
+             )",
             params![second.version, first.version],
         )?,
         1

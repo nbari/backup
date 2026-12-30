@@ -30,6 +30,7 @@ mod attributes;
 mod check;
 mod contents;
 mod delete_intents;
+pub(crate) mod history;
 mod holding;
 mod pack_supply;
 mod packs;
@@ -42,6 +43,7 @@ mod status;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use delete_intents::{DeleteIntent, DeleteMode, DeleteWait};
+pub use history::{UnreadKind, VersionDetails};
 pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
@@ -52,6 +54,7 @@ pub(crate) use prune::{
 pub(crate) use prune::{PruneRecord, SelectionSummary};
 pub use recipients::{Begun, Recipient, RecipientState, Unwrapped};
 pub(crate) use scan_files::{AttributeLook, SCAN_BATCH, ScanFile, ScanFiles};
+pub(crate) use status::UnreadDiagnostic;
 pub use status::{
     CatalogStatus, Coverage, Deletes, DestinationStatus, LatestVersion, Publication,
     REFUSALS_SHOWN, Tally,
@@ -59,7 +62,6 @@ pub use status::{
 
 /// The only working catalog format this release opens.
 pub(crate) const CATALOG_FORMAT: i64 = 60;
-const RELEASE_05_FORMATS: std::ops::RangeInclusive<i64> = 45..=59;
 
 /// The highest generation a catalog allocates. A threshold one above it
 /// (`needs_gen`, `seal_gen`, `copies_changed_gen`) is never reached by any
@@ -107,14 +109,30 @@ impl CachedFiles {
         signature: &Signature,
         unchecked: Unchecked,
     ) -> Option<(ContentId, Unchecked)> {
-        let (id, cached, _) = self.files.get(name)?;
+        self.unchanged_with_attributes(name, signature, unchecked)
+            .map(|(id, weak, _, _)| (id, weak))
+    }
+
+    pub(crate) fn unchanged_with_attributes(
+        &self,
+        name: &OsStr,
+        signature: &Signature,
+        unchecked: Unchecked,
+    ) -> Option<(ContentId, Unchecked, bool, bool)> {
+        let (id, cached, attrs_seen) = self.files.get(name)?;
         let weak = if self.weak.is_empty() {
             Unchecked::NONE
         } else {
             self.weak.get(name).copied().unwrap_or(Unchecked::NONE)
         };
-        (unchecked.has(weak) && signature.matches_but(cached, unchecked))
-            .then(|| (*id, weak.with(signature.differing(cached, unchecked))))
+        (unchecked.has(weak) && signature.matches_but(cached, unchecked)).then(|| {
+            (
+                *id,
+                weak.with(signature.differing(cached, unchecked)),
+                cached == signature,
+                *attrs_seen,
+            )
+        })
     }
 
     pub(crate) fn attribute_evidence(&self, name: &OsStr, signature: &Signature) -> (bool, bool) {
@@ -476,6 +494,13 @@ pub struct ScanRecord<'a> {
     pub admitted: Option<&'a [i64]>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ScanCounts {
+    pub files: usize,
+    pub read: usize,
+    pub has_links: bool,
+}
+
 /// A directory a volume is mounted on, as a scan found it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MountPoint {
@@ -499,6 +524,8 @@ pub struct UnreadRoot {
     pub path: PathBuf,
     pub subtree: bool,
     pub reason: String,
+    pub reason_code: i64,
+    pub kind: UnreadKind,
 }
 
 impl UnreadRoot {
@@ -618,6 +645,7 @@ pub struct RestoreEntry {
     /// Whether the bytes may mix several states of the source file.
     pub torn: bool,
     pub(crate) extended: RestoreAttributes,
+    pub(crate) state: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -647,6 +675,8 @@ pub struct ViewEntry {
     pub id: i64,
     pub path: PathBuf,
     pub torn: bool,
+    pub state: u8,
+    pub size: i64,
 }
 
 #[derive(Clone)]
@@ -763,10 +793,11 @@ impl SqliteCatalog {
         use crate::engine::lock::{reader_lock, unchanging_reader_lock};
 
         let path = catalog_file(db_path)?;
-        // A foreign database or 0.5.x catalog needs no new reader lock.
+        // An unsupported catalog needs no new reader lock.
         // Reopen after locking so even an immutable connection starts with
         // the protected catalog.
-        let (reading, ()) = read_probe(&path, probe::open, check_reader_candidate)?;
+        let (reading, ()) =
+            read_probe(&path, probe::open, |conn| classify(conn)?.require_current())?;
         let reader = if let Some(gate) = gate {
             Some(gate)
         } else {
@@ -1989,7 +2020,9 @@ impl SqliteCatalog {
         // What is sealed opens as a catalog: one that a recovery would refuse
         // is never published.
         check_catalog_format(&snapshot, path)?;
+        let started = std::time::Instant::now();
         check::catalog(&snapshot)?;
+        tracing::debug!("Checked the catalog snapshot in {:?}", started.elapsed());
         snapshot
             .close()
             .map_err(|(_, err)| anyhow!("The copy of the catalog cannot be closed: {err}"))?;
@@ -2081,15 +2114,12 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the version cannot be stored.
     pub fn create_version(&self) -> Result<i64> {
+        self.create_scanned_version(history::unix_seconds(std::time::SystemTime::now()), None)
+    }
+
+    pub(crate) fn create_scanned_version(&self, started: i64, scanned: Option<i64>) -> Result<i64> {
         let conn = self.pool.get()?;
-
-        conn.execute(
-            "INSERT INTO Versions (timestamp, needs_gen)
-             SELECT unixepoch(), catalog_gen + 1 FROM Generations",
-            [],
-        )?;
-
-        Ok(conn.last_insert_rowid())
+        history::start(&conn, started, scanned, std::env::consts::OS)
     }
 
     /// Record the files of a completed scan and which admitted destinations
@@ -2109,9 +2139,13 @@ impl SqliteCatalog {
         let files = ScanFiles::of_slice(record.scanned_files)?;
         self.record_scan_files(
             record,
+            None,
             &files,
-            record.scanned_files.len(),
-            record.scanned_files.iter().any(ScannedFile::link_candidate),
+            ScanCounts {
+                files: record.scanned_files.len(),
+                read: record.scanned_files.len(),
+                has_links: record.scanned_files.iter().any(ScannedFile::link_candidate),
+            },
             progress,
             None,
         )
@@ -2121,12 +2155,12 @@ impl SqliteCatalog {
     pub(crate) fn record_scan_files(
         &self,
         record: &ScanRecord<'_>,
+        start: Option<history::ScanStart<'_>>,
         files: &ScanFiles,
-        scanned_file_count: usize,
-        has_links: bool,
+        counts: ScanCounts,
         progress: Option<&dyn Fn(usize)>,
         meter: Option<&crate::engine::progress::Progress>,
-    ) -> Result<(ScanChanges, i64)> {
+    ) -> Result<(i64, (ScanChanges, i64))> {
         let ScanRecord {
             version,
             scanned_files: _,
@@ -2141,7 +2175,13 @@ impl SqliteCatalog {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        check_open_scan_version(&tx, version)?;
+        let version = if let Some(start) = start {
+            history::start(&tx, start.started, Some(start.scanned), start.system)?
+        } else {
+            check_open_scan_version(&tx, version)?;
+            version
+        };
+        let same_system = history::same_system(&tx, version)?;
 
         // A file left out of the version was not read either.
         let left_out: Vec<UnreadRoot> = read_again
@@ -2150,14 +2190,16 @@ impl SqliteCatalog {
                 path: path.clone(),
                 subtree: false,
                 reason: "left out: it was not the content scanned".to_string(),
+                reason_code: 0,
+                kind: UnreadKind::Other,
             })
             .collect();
         let carried = Carried::new(unread.iter().chain(&left_out), others);
         // The directories the scan was given: each one's own entry is keyed
         // by its own path (see [`entry_key`]).
         let roots: HashSet<PathBuf> = configured_directories(&tx)?.into_iter().collect();
-        let found = found_others(others, &roots)?;
-        let linked = if has_links {
+        let found = found_others(others, &roots, &files)?;
+        let linked = if counts.has_links {
             ScanFiles::linked(&files)?
         } else {
             Vec::new()
@@ -2170,6 +2212,8 @@ impl SqliteCatalog {
             conn: &tx,
             version,
             groups,
+            owners: history::Owners::default(),
+            same_system,
             carried: &carried,
             scan_files: &files,
             attribute_sets: attributes::Sets::default(),
@@ -2183,7 +2227,7 @@ impl SqliteCatalog {
             visited: HashSet::new(),
             written: 0,
             changes: ScanChanges::default(),
-            files: scanned_file_count,
+            files: counts.files,
             progress,
             meter,
         };
@@ -2202,7 +2246,7 @@ impl SqliteCatalog {
                      SELECT Entries.entry_id FROM Entries
                      JOIN Paths ON Paths.path_id = Entries.path_id
                      WHERE Paths.path = ?1 AND Entries.name = ?2
-                       AND Entries.last_version IS NULL
+                       AND Entries.is_active = 1
                  )",
             )?
             .execute(params![path_bytes(parent), name.as_bytes()])?;
@@ -2211,18 +2255,13 @@ impl SqliteCatalog {
         // Mark the version complete in the same transaction as its metadata:
         // "complete" means the file set is committed. Holding and sealing
         // are tracked for each destination. Interrupted runs never reach here.
-        let completed_at = tx.query_row(
-            "UPDATE Versions SET completed_at = unixepoch() WHERE version_id = ?1
-             RETURNING completed_at",
-            params![version],
-            |row| row.get(0),
-        )?;
+        let completed_at = history::complete(&tx, version, counts.read, &changes)?;
 
         holding::hold_version_by_chunks(&tx, version, admitted)?;
 
         tx.commit()?;
 
-        Ok((changes, completed_at))
+        Ok((version, (changes, completed_at)))
     }
 
     /// The mount points of the latest completed version, with the device
@@ -2287,16 +2326,21 @@ impl SqliteCatalog {
     pub fn unread_roots(&self, version: i64) -> Result<Vec<UnreadRoot>> {
         let conn = self.pool.get()?;
         let mut statement = conn.prepare(
-            "SELECT path, subtree, reason FROM UnreadRoots
+            "SELECT path, subtree, reason_code, detail, unread_kind FROM UnreadRoots
              WHERE version_id = ?1 ORDER BY path",
         )?;
         let roots = statement
             .query_map(params![version], |row| {
                 let path: Vec<u8> = row.get(0)?;
+                let reason_code = row.get(2)?;
                 Ok(UnreadRoot {
                     path: PathBuf::from(OsString::from_vec(path)),
                     subtree: row.get(1)?,
-                    reason: row.get(2)?,
+                    reason_code,
+                    reason: row
+                        .get::<_, Option<String>>(3)?
+                        .unwrap_or_else(|| format!("Reason code {reason_code}")),
+                    kind: UnreadKind::from_row(row, 4)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -2343,25 +2387,30 @@ impl SqliteCatalog {
              JOIN StatCache ON StatCache.entry_id = Entries.entry_id
              JOIN Contents ON Contents.content_id = Entries.content_id
              WHERE Paths.path = ?1
-               AND Entries.last_version IS NULL
-               AND Entries.torn = 0 AND StatCache.racy = 0",
+               AND Entries.is_active = 1
+               AND Entries.state IN (0, 2) AND StatCache.racy = 0
+               AND (SELECT system FROM Versions WHERE completed_at IS NOT NULL
+                    ORDER BY version_id DESC LIMIT 1) = ?2",
         )?;
-        let rows = stmt.query_map(params![path_bytes(directory)], |row| {
-            Ok((
-                OsString::from_vec(row.get(0)?),
-                row.get(1)?,
-                Signature {
-                    size: from_stored(row.get(2)?),
-                    mtime_ns: row.get(3)?,
-                    ctime_ns: row.get(4)?,
-                    ino: from_stored(row.get(5)?),
-                    dev: from_stored(row.get(6)?),
-                    nlink: from_stored(row.get(7)?),
-                },
-                Unchecked::from_bits(row.get(8)?),
-                row.get(9)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![path_bytes(directory), std::env::consts::OS],
+            |row| {
+                Ok((
+                    OsString::from_vec(row.get(0)?),
+                    row.get(1)?,
+                    Signature {
+                        size: from_stored(row.get(2)?),
+                        mtime_ns: row.get(3)?,
+                        ctime_ns: row.get(4)?,
+                        ino: from_stored(row.get(5)?),
+                        dev: from_stored(row.get(6)?),
+                        nlink: from_stored(row.get(7)?),
+                    },
+                    Unchecked::from_bits(row.get(8)?),
+                    row.get(9)?,
+                ))
+            },
+        )?;
         let mut cached = CachedFiles::default();
         for row in rows {
             let (name, id, signature, weak, attrs_seen) = row?;
@@ -2386,7 +2435,7 @@ impl SqliteCatalog {
     pub(crate) fn current_missing_attributes(&self) -> Result<u64> {
         let count: i64 = self.pool.get()?.query_row(
             "SELECT count(*) FROM Entries INDEXED BY idx_entries_attrs_missing
-             WHERE last_version IS NULL AND attrs_missing != 0",
+             WHERE is_active = 1 AND attrs_missing != 0",
             [],
             |row| row.get(0),
         )?;
@@ -2441,14 +2490,16 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let row = conn
             .query_row(
-                "SELECT Entries.entry_id, Paths.path, Entries.name, Entries.torn
+                "SELECT Entries.entry_id, Paths.path, Entries.name, (Entries.state IN (1, 3)),
+                    Entries.state, Entries.size
                  FROM Entries
                  JOIN Paths ON Paths.path_id = Entries.path_id
+                 LEFT JOIN Ends USING (entry_id)
                  WHERE Entries.entry_id = ?1
                    AND Entries.kind = 'file'
-                   AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?2 AND pruned = 1)
+                   AND EXISTS (SELECT 1 FROM Versions WHERE version_id = ?2 AND completed_at IS NOT NULL)
                    AND Entries.first_version <= ?2
-                   AND (Entries.last_version IS NULL OR Entries.last_version >= ?2)",
+                   AND (Ends.last_version IS NULL OR Ends.last_version >= ?2)",
                 params![entry_id, version],
                 view_entry,
             )
@@ -2560,7 +2611,7 @@ impl SqliteCatalog {
 
         let timestamp = conn
             .query_row(
-                "SELECT timestamp FROM Versions WHERE version_id = ?1 AND pruned = 0",
+                "SELECT started_at FROM Versions WHERE version_id = ?1",
                 params![version],
                 |row| row.get::<_, Option<i64>>(0),
             )
@@ -2627,7 +2678,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
 
         Ok(conn.query_row(
-            "SELECT COUNT(*) FROM Entries WHERE last_version IS NULL AND kind = 'file'",
+            "SELECT COUNT(*) FROM Entries WHERE is_active = 1 AND kind = 'file'",
             [],
             |row| row.get(0),
         )?)
@@ -2709,33 +2760,40 @@ const STAT_CACHE_SCHEMA: &str = "
 /// The ways `Entries` is looked up.
 const ENTRY_INDEXES: &str = "
     CREATE INDEX idx_entries_version
-        ON Entries(first_version, last_version);
+        ON Entries(first_version);
 
     CREATE UNIQUE INDEX idx_entries_one_active
         ON Entries(path_id, name)
-        WHERE last_version IS NULL;
+        WHERE is_active = 1;
 
-    CREATE INDEX idx_entries_path_history
-        ON Entries(path_id, name, first_version, last_version);
+    CREATE INDEX idx_ends_version ON Ends(last_version);
+
+    CREATE TRIGGER ends_close_entry AFTER INSERT ON Ends
+    BEGIN
+        SELECT CASE WHEN NEW.last_version <
+            (SELECT first_version FROM Entries WHERE entry_id = NEW.entry_id)
+        THEN RAISE(ABORT, 'entry ends before it starts') END;
+        UPDATE Entries SET is_active = 0 WHERE entry_id = NEW.entry_id;
+    END;
 
     -- Find the entries of a content across all versions.
     CREATE INDEX idx_entries_content
         ON Entries(content_id);
 
     CREATE INDEX idx_entries_active_content
-        ON Entries(content_id) WHERE last_version IS NULL AND content_id IS NOT NULL;
+        ON Entries(content_id) WHERE is_active = 1 AND content_id IS NOT NULL;
 ";
 
 const LINK_SCHEMA: &str = "
     CREATE TABLE LinkGroups (
         link_group INTEGER PRIMARY KEY AUTOINCREMENT,
-        first_version INTEGER NOT NULL
+        first_version INTEGER NOT NULL CHECK (first_version > 0)
     ) STRICT;
 
     -- The names a set has now, asked for each set a scan finds.
     CREATE INDEX idx_entries_link_group
         ON Entries(link_group)
-        WHERE link_group IS NOT NULL AND last_version IS NULL;
+        WHERE link_group IS NOT NULL AND is_active = 1;
 
     -- Retention can release a group only after its last historical name.
     CREATE INDEX idx_entries_link_group_history
@@ -2750,9 +2808,11 @@ const UNREAD_SCHEMA: &str = "
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
             path BLOB NOT NULL,
             subtree INTEGER NOT NULL CHECK (subtree IN (0, 1)),
-            reason TEXT NOT NULL,
+            reason_code INTEGER NOT NULL CHECK (reason_code >= 0),
+            detail TEXT,
+            unread_kind INTEGER NOT NULL DEFAULT 0 CHECK (unread_kind BETWEEN 0 AND 2),
             PRIMARY KEY (version_id, path)
-        ) STRICT;
+        ) STRICT, WITHOUT ROWID;
 
         -- The mount points of a version: the directories that a volume
         -- was mounted on, with the device and the file number of the root
@@ -2766,7 +2826,7 @@ const UNREAD_SCHEMA: &str = "
             ino INTEGER NOT NULL,
             volume_id INTEGER,
             PRIMARY KEY (version_id, path)
-        ) STRICT;";
+        ) STRICT, WITHOUT ROWID;";
 
 /// The tables that say where the packs and the catalogs are: the
 /// destinations, the pack copies a destination holds, the versions
@@ -3021,8 +3081,15 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Contents (
         ) STRICT;
 
         CREATE TABLE Paths (
-            path_id INTEGER PRIMARY KEY,
+            path_id INTEGER PRIMARY KEY AUTOINCREMENT,
             path BLOB NOT NULL UNIQUE
+        ) STRICT;
+
+        CREATE TABLE Names (
+            name_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL CHECK (kind IN ('user', 'group')),
+            name BLOB NOT NULL,
+            UNIQUE (kind, name)
         ) STRICT;
 
         -- A name in a directory over the versions that have it as it is:
@@ -3040,48 +3107,87 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Contents (
             kind TEXT NOT NULL
                 CHECK (kind IN ('file', 'dir', 'symlink', 'fifo', 'socket', 'char', 'block')),
             content_id INTEGER,
+            size INTEGER,
             target BLOB,
             rdev_major INTEGER,
             rdev_minor INTEGER,
-            first_version INTEGER NOT NULL,
-            last_version INTEGER,
+            first_version INTEGER NOT NULL CHECK (first_version > 0),
             mode INTEGER NOT NULL CHECK (mode BETWEEN 0 AND 4095),
-            uid INTEGER NOT NULL,
-            gid INTEGER NOT NULL,
+            uid INTEGER NOT NULL CHECK (uid BETWEEN 0 AND 4294967295),
+            gid INTEGER NOT NULL CHECK (gid BETWEEN 0 AND 4294967295),
+            user_name_id INTEGER REFERENCES Names(name_id),
+            group_name_id INTEGER REFERENCES Names(name_id),
             mtime_sec INTEGER NOT NULL,
             mtime_nsec INTEGER NOT NULL CHECK (mtime_nsec BETWEEN 0 AND 999999999),
-            torn INTEGER NOT NULL CHECK (torn IN (0, 1)),
+            btime_sec INTEGER,
+            btime_nsec INTEGER CHECK (btime_nsec BETWEEN 0 AND 999999999),
+            flags INTEGER,
+            state INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),
             link_group INTEGER,
+            attrs_id INTEGER REFERENCES AttributeSets(set_id),
+            attrs_state INTEGER NOT NULL DEFAULT 4 CHECK (attrs_state BETWEEN 0 AND 4),
+            acl_state INTEGER NOT NULL DEFAULT 4 CHECK (acl_state BETWEEN 0 AND 4),
+            flags_state INTEGER NOT NULL DEFAULT 4 CHECK (flags_state BETWEEN 0 AND 4),
+            is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
 
             FOREIGN KEY (path_id) REFERENCES Paths(path_id),
             FOREIGN KEY (content_id) REFERENCES Contents(content_id),
             FOREIGN KEY (link_group) REFERENCES LinkGroups(link_group),
-            CHECK(last_version IS NULL OR last_version >= first_version),
             CHECK ((kind = 'file') = (content_id IS NOT NULL)),
+            CHECK ((kind = 'file') = (size IS NOT NULL) AND coalesce(size, 0) >= 0),
             CHECK ((kind = 'symlink') = (target IS NOT NULL)),
+            CHECK (target IS NULL OR (length(target) > 0 AND instr(target, x'00') = 0)),
             CHECK ((kind IN ('char', 'block')) = (rdev_major IS NOT NULL)),
             CHECK ((rdev_major IS NULL) = (rdev_minor IS NULL)),
-            CHECK (torn = 0 OR kind = 'file'),
+            CHECK (rdev_major BETWEEN 0 AND 4294967295 AND rdev_minor BETWEEN 0 AND 4294967295),
+            CHECK ((btime_sec IS NULL) = (btime_nsec IS NULL)),
+            CHECK ((flags IS NOT NULL) = (flags_state = 1)),
+            CHECK (attrs_id IS NULL OR attrs_state = 1 OR acl_state = 1),
+            CHECK (state NOT IN (1, 3) OR kind = 'file'),
             CHECK (link_group IS NULL OR kind = 'file'),
             CHECK (name <> x'' OR kind = 'dir'),
 
             UNIQUE(path_id, name, first_version)
         ) STRICT;
 
-        -- timestamp and completed_at are Unix seconds. needs_gen is the
-        -- first generation of the catalog that has the version.
-        CREATE TABLE Versions (
-            version_id INTEGER PRIMARY KEY,
-            timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
-            completed_at INTEGER,
-            needs_gen INTEGER NOT NULL
-                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905),
-            pruned INTEGER NOT NULL DEFAULT 0 CHECK (pruned IN (0, 1)),
-            CHECK (pruned = 0 OR completed_at IS NULL)
+        CREATE TABLE Ends (
+            entry_id INTEGER PRIMARY KEY REFERENCES Entries(entry_id) ON DELETE CASCADE,
+            last_version INTEGER NOT NULL CHECK (last_version > 0)
         ) STRICT;
 
+        -- needs_gen is the first publication that includes the version.
+        CREATE TABLE Versions (
+            version_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            scanned_at INTEGER,
+            completed_at INTEGER,
+            as_of INTEGER,
+            label TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+            system TEXT NOT NULL DEFAULT 'linux' CHECK (system IN ('linux', 'freebsd', 'macos')),
+            files_read INTEGER NOT NULL DEFAULT 0 CHECK (files_read >= 0),
+            files_carried INTEGER NOT NULL DEFAULT 0 CHECK (files_carried >= 0),
+            files_unread INTEGER NOT NULL DEFAULT 0 CHECK (files_unread >= 0),
+            files_torn INTEGER NOT NULL DEFAULT 0 CHECK (files_torn >= 0),
+            meta_omitted INTEGER NOT NULL DEFAULT 0 CHECK (meta_omitted >= 0),
+            needs_gen INTEGER NOT NULL
+                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905),
+            CHECK (completed_at IS NULL OR scanned_at IS NOT NULL)
+        ) STRICT;
+
+        -- Local evidence for diagnostics and the destination-growth estimate.
+        CREATE TABLE PrunedVersions (
+            version_id INTEGER PRIMARY KEY CHECK (version_id > 0),
+            needs_gen INTEGER NOT NULL
+                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905)
+        ) STRICT;
+
+        CREATE INDEX idx_versions_kept ON Versions(version_id) WHERE completed_at IS NOT NULL;
+
+        CREATE UNIQUE INDEX idx_versions_label ON Versions(label) WHERE label IS NOT NULL;
+
         CREATE INDEX idx_versions_completed
-            ON Versions(completed_at DESC, version_id DESC)
+            ON Versions(coalesce(as_of, completed_at) DESC, version_id DESC)
             WHERE completed_at IS NOT NULL;
 
         CREATE TABLE config_directories (
@@ -3123,7 +3229,6 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool> {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum CatalogFormat {
     Current,
-    Release05,
     TooOld(i64),
     Newer(i64),
     Legacy,
@@ -3140,13 +3245,7 @@ fn classify(conn: &Connection) -> Result<CatalogFormat> {
     if application_id(conn)? != APPLICATION_ID {
         return unmarked_format(conn);
     }
-    let format = format_number(conn)?;
-    Ok(match format {
-        n if n == CATALOG_FORMAT => CatalogFormat::Current,
-        n if n > CATALOG_FORMAT => CatalogFormat::Newer(n),
-        n if RELEASE_05_FORMATS.contains(&n) => CatalogFormat::Release05,
-        n => CatalogFormat::TooOld(n),
-    })
+    Ok(CatalogFormat::marked(format_number(conn)?))
 }
 
 fn unmarked_format(conn: &Connection) -> Result<CatalogFormat> {
@@ -3157,16 +3256,8 @@ fn unmarked_format(conn: &Connection) -> Result<CatalogFormat> {
     })
 }
 
-fn check_reader_candidate(conn: &Connection) -> Result<()> {
-    match classify(conn)? {
-        CatalogFormat::Current | CatalogFormat::Newer(_) | CatalogFormat::TooOld(_) => Ok(()),
-        other => other.require_current(),
-    }
-}
-
-/// The refusal of a catalog this release does not open because of its
-/// format: one of an earlier release (0.1.x included) or of a later one.
-/// Typed so that `show` can list the backup with these words and go on.
+/// A catalog whose format this release does not support. Typed so that
+/// `show` can list the refusal beside the other backups.
 #[derive(Debug)]
 pub(crate) struct UnsupportedFormat(String);
 
@@ -3179,21 +3270,26 @@ impl std::fmt::Display for UnsupportedFormat {
 impl std::error::Error for UnsupportedFormat {}
 
 impl CatalogFormat {
+    fn marked(format: i64) -> Self {
+        match format.cmp(&CATALOG_FORMAT) {
+            std::cmp::Ordering::Equal => Self::Current,
+            std::cmp::Ordering::Less => Self::TooOld(format),
+            std::cmp::Ordering::Greater => Self::Newer(format),
+        }
+    }
+
     fn require_current(self) -> Result<()> {
         match self {
             Self::Current => Ok(()),
-            Self::Release05 => Err(UnsupportedFormat(crate::RELEASE_05_ADVICE.to_owned()).into()),
-            Self::TooOld(format) => Err(UnsupportedFormat(format!(
+            Self::TooOld(format) | Self::Newer(format) => Err(UnsupportedFormat(format!(
                 "Catalog format {format} is not supported by this release of backup."
-            )).into()),
-            Self::Newer(format) => Err(UnsupportedFormat(format!(
-                "Catalog format {format} needs a newer release of backup."
-            )).into()),
+            ))
+            .into()),
             Self::Legacy => Err(UnsupportedFormat(
-                "This backup was created by an earlier version of backup (0.1.x). Use the release that wrote it to read it.".to_owned(),
+                "This catalog format is not supported by this release of backup.".to_owned(),
             )
             .into()),
-            Self::Foreign => Err(anyhow!("Not a backup catalog")),
+            Self::Foreign => Err(anyhow!("Not a backup catalog.")),
         }
     }
 }
@@ -3215,37 +3311,19 @@ pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
     public_key_in(&conn).map_err(|err| read_error(db_path, err))
 }
 
-/// The first catalog format whose mark, `Config(name, value)` table and
-/// base64 `public_key` row are as they are today (format 45, 0.5.0). They are
-/// kept fixed from it on, so the backup a catalog of such a format belongs to
-/// can be told even when this release cannot open that format:
-/// recovery must not stop at an unrelated catalog of an earlier release, nor
-/// install a second catalog of a backup whose earlier catalog is there.
-const IDENTITY_FORMAT: i64 = 45;
-
-// Read only for the backup a catalog belongs to, from IDENTITY_FORMAT on (a
-// later format included). Take the format and key from the same SQLite
-// snapshot.
-const RECOVERY_PUBLIC_KEY: &str = "SELECT value FROM main.Config WHERE name = 'public_key'
-    AND (SELECT application_id FROM pragma_application_id) = ?1
-    AND (SELECT user_version FROM pragma_user_version) >= ?2";
-
-fn recovery_public_key_in(conn: &Connection) -> Result<PublicKey> {
-    let key: String = conn.query_row(
-        RECOVERY_PUBLIC_KEY,
-        params![APPLICATION_ID, IDENTITY_FORMAT],
-        |row| row.get(0),
-    )?;
-    decode_public_key(&key)
-}
-
-pub(crate) fn recovery_public_key(path: &Path) -> Result<PublicKey> {
-    Ok(read_probe(
-        &catalog_file(path)?,
-        probe::open_identity,
-        recovery_public_key_in,
-    )?
-    .1)
+// Take the format and key from the same SQLite snapshot. Catalogs in
+// other formats cannot establish identity for this recovery.
+pub(crate) fn recovery_public_key(path: &Path) -> Result<Option<PublicKey>> {
+    let result = read_probe(&catalog_file(path)?, probe::open, |conn| {
+        let _read = conn.unchecked_transaction()?;
+        classify(conn)?.require_current()?;
+        public_key_in(conn)
+    });
+    match result {
+        Ok((_, key)) => Ok(Some(key)),
+        Err(err) if err.is::<UnsupportedFormat>() => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// The public key that a catalog holds.
@@ -3622,8 +3700,8 @@ fn joined_path(directory: Vec<u8>, name: Vec<u8>) -> PathBuf {
 /// name, so that `/`, which has no directory nor name, has one, and a
 /// source's own entry is apart from those of the directory it is in.
 /// `None` for any other path without a name.
-fn entry_key<'a>(path: &'a Path, roots: &HashSet<PathBuf>) -> Option<(&'a [u8], &'a [u8])> {
-    if roots.contains(path) {
+fn entry_key(path: &Path, own_root: bool) -> Option<(&[u8], &[u8])> {
+    if own_root {
         return Some((path_bytes(path), b""));
     }
     Some((path_bytes(path.parent()?), path.file_name()?.as_bytes()))
@@ -4310,10 +4388,10 @@ impl NamesOf {
     /// The condition on `Entries`; [`NamesOf::At`] binds its version as `?1`.
     const fn condition(self) -> &'static str {
         match self {
-            Self::Latest => "Entries.last_version IS NULL",
+            Self::Latest => "Entries.is_active = 1",
             Self::At(_) => {
                 "Entries.first_version <= ?1
-                 AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)"
+                 AND (Ends.last_version IS NULL OR Ends.last_version >= ?1)"
             }
         }
     }
@@ -4330,6 +4408,13 @@ impl NamesOf {
     }
 
     /// The version to bind as `?1`, if the condition has it.
+    const fn ends(self) -> &'static str {
+        match self {
+            Self::Latest => "",
+            Self::At(_) => "LEFT JOIN Ends USING (entry_id)",
+        }
+    }
+
     const fn version(self) -> Option<i64> {
         match self {
             Self::Latest => None,
@@ -4340,17 +4425,18 @@ impl NamesOf {
 
 const OTHER_COLUMNS: &str = "Paths.path, Entries.name, Entries.kind, Entries.target,
     Entries.rdev_major, Entries.rdev_minor, Entries.mode, Entries.uid, Entries.gid,
-    Entries.mtime_sec, Entries.mtime_nsec";
+    Entries.mtime_sec, Entries.mtime_nsec, Entries.btime_sec, Entries.btime_nsec, Entries.flags, Entries.flags_state";
 
 fn other_entries(conn: &Connection, version: i64) -> Result<Vec<ScannedEntry>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {OTHER_COLUMNS}
              FROM Entries
              JOIN Paths ON Paths.path_id = Entries.path_id
+             LEFT JOIN Ends USING (entry_id)
              WHERE Entries.kind <> 'file'
-               AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)
+               AND EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND completed_at IS NOT NULL)
                AND Entries.first_version <= ?1
-               AND (Entries.last_version IS NULL OR Entries.last_version >= ?1)",
+               AND (Ends.last_version IS NULL OR Ends.last_version >= ?1)",
     ))?;
     let mut entries = stmt
         .query_map(params![version], other_entry)?
@@ -4392,13 +4478,16 @@ fn other_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScannedEntry> {
             gid: row.get(8)?,
             mtime_sec: row.get(9)?,
             mtime_nsec: row.get(10)?,
+            birth_time: history::birth_time(row, 11)?,
+            flags: history::flags(row, 13)?,
         },
     })
 }
 
 const RESTORE_COLUMNS: &str = "Paths.path, Entries.name, Contents.hash,
     Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec, Entries.mtime_nsec,
-    Entries.link_group, Contents.size, Entries.torn";
+    Entries.link_group, Entries.size, (Entries.state IN (1, 3)),
+    Entries.state, Entries.btime_sec, Entries.btime_nsec, Entries.flags, Entries.flags_state";
 
 /// The files of `version`, sorted, with their content ids. Through the
 /// versions that span it, for the latest one too: the names no version has
@@ -4419,11 +4508,12 @@ fn restore_entries_with(
          FROM Entries
          JOIN Paths ON Paths.path_id = Entries.path_id
          JOIN Contents ON Contents.content_id = Entries.content_id
+         LEFT JOIN Ends USING (entry_id)
          WHERE Entries.first_version <= ?1
-           AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)
+           AND EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND completed_at IS NOT NULL)
            AND (
-               Entries.last_version IS NULL
-               OR Entries.last_version >= ?1
+               Ends.last_version IS NULL
+               OR Ends.last_version >= ?1
            )",
     ))?;
 
@@ -4450,11 +4540,14 @@ fn restore_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RestoreEntry> {
             gid: row.get(5)?,
             mtime_sec: row.get(6)?,
             mtime_nsec: row.get(7)?,
+            birth_time: history::birth_time(row, 12)?,
+            flags: history::flags(row, 14)?,
         },
         link_group: row.get(8)?,
         torn: row.get(10)?,
-        extended: if row.as_ref().column_count() > 11 {
-            RestoreAttributes::from_row(row, 11)?
+        state: row.get(11)?,
+        extended: if row.as_ref().column_count() > 16 {
+            RestoreAttributes::from_row(row, 16)?
         } else {
             RestoreAttributes::default()
         },
@@ -4481,13 +4574,15 @@ fn view_sql(names: NamesOf, scoped: bool) -> String {
     };
     let retained = match names {
         NamesOf::At(_) => {
-            "AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND pruned = 1)"
+            "AND EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1 AND completed_at IS NOT NULL)"
         }
         NamesOf::Latest => "",
     };
     format!(
-        "SELECT Entries.entry_id, Paths.path, Entries.name, Entries.torn
+        "SELECT Entries.entry_id, Paths.path, Entries.name, (Entries.state IN (1, 3)),
+                    Entries.state, Entries.size
          FROM {}
+         {}
          JOIN Paths ON Paths.path_id = Entries.path_id
          WHERE {}
            AND Entries.kind = 'file'
@@ -4495,6 +4590,7 @@ fn view_sql(names: NamesOf, scoped: bool) -> String {
            {scope_sql}
          ORDER BY Paths.path, Entries.name",
         names.table(),
+        names.ends(),
         names.condition()
     )
 }
@@ -4504,6 +4600,8 @@ fn view_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<ViewEntry> {
         id: row.get(0)?,
         path: joined_path(row.get(1)?, row.get(2)?),
         torn: row.get(3)?,
+        state: row.get(4)?,
+        size: row.get(5)?,
     })
 }
 
@@ -4576,12 +4674,23 @@ enum FoundEntry<'a> {
 fn found_others<'a>(
     others: &'a [ScannedEntry],
     roots: &HashSet<PathBuf>,
+    files: &Connection,
 ) -> Result<Vec<Found<'a>>> {
     let mut found = Vec::with_capacity(others.len());
+    let mut seen_roots = HashSet::new();
     for other in others {
-        let Some((directory, name)) = entry_key(&other.path, roots) else {
+        let configured_root = roots.contains(&other.path);
+        let own_root = configured_root && other.special == Special::Directory;
+        let Some((directory, name)) = entry_key(&other.path, own_root) else {
             return Err(anyhow!("{} names no entry", escaped_path(&other.path)));
         };
+        // Only a source directory has two possible keys for its own path.
+        anyhow::ensure!(
+            !configured_root
+                || (seen_roots.insert(&other.path) && !scan_files::contains(files, &other.path)?),
+            "{} is held by two entries of one scan",
+            escaped_path(&other.path)
+        );
         found.push(Found {
             directory,
             name,
@@ -4611,6 +4720,8 @@ pub(crate) struct ScanChanges {
     pub changed: usize,
     pub deleted: usize,
     pub carried: usize,
+    pub(crate) torn_paths: crate::engine::verify::Sample<PathBuf>,
+    meta_omitted: usize,
 }
 
 /// What one version's recording holds while it compares what a scan saw with
@@ -4622,6 +4733,8 @@ struct Recording<'a> {
     version: i64,
     /// The set of names each file of more than one name is in.
     groups: HashMap<&'a Path, i64>,
+    owners: history::Owners,
+    same_system: bool,
     carried: &'a Carried,
     scan_files: &'a Connection,
     attribute_sets: attributes::Sets,
@@ -4687,7 +4800,7 @@ impl Recording<'_> {
                         cmp::Ordering::Greater => break,
                     }
                 }
-                let attrs = attributes::Metadata::staged(file, 20)?
+                let attrs = attributes::Metadata::staged(file, 20, 33)?
                     .map(|attrs| {
                         self.attribute_sets
                             .transfer(self.conn, self.scan_files, attrs)
@@ -4734,10 +4847,16 @@ impl Recording<'_> {
         match entry.entry {
             FoundEntry::File(file, attrs_seen, attrs) => {
                 let group = self.groups.get(file.path.as_path()).copied();
-                let same_file = active.same_file(file, group);
+                let names = self
+                    .owners
+                    .ids(self.conn, file.observed.attributes, Some(active))?;
+                let same_file =
+                    self.same_system && active.same_file(file, group) && active.names == names;
                 let (attrs, attrs_seen) = match attrs {
                     Some(attrs) => (attrs, attrs_seen),
-                    None if active.kind != "file" => (attributes::Metadata::default(), false),
+                    None if active.kind != "file" || !self.same_system => {
+                        (attributes::Metadata::default(), false)
+                    }
                     None if !same_file
                         && !active.attributes.same_access(file.observed.attributes) =>
                     {
@@ -4745,8 +4864,12 @@ impl Recording<'_> {
                     }
                     None => (active.attrs, attrs_seen),
                 };
+                if file.torn {
+                    self.changes.torn_paths.push(file.path.clone());
+                }
+                self.count_omitted(file.observed.attributes, attrs);
                 let cache = CacheRow::of(file, attrs_seen);
-                if same_file && active.attrs.same(attrs) {
+                if same_file && (active.attrs == attrs) {
                     // A file seen as it was: its cache row is written only
                     // when what was seen of it changed.
                     if active.cache != Some(cache) {
@@ -4760,14 +4883,17 @@ impl Recording<'_> {
                         self.changes.new += 1;
                     }
                     self.close(active.entry_id)?;
-                    self.start_file(path_id, entry, file, group, (cache, attrs))?;
+                    self.start_file(path_id, entry, file, group, (cache, attrs), names)?;
                 }
                 self.recorded();
             }
             FoundEntry::Other(other) => {
                 let attrs = match self.other_attributes(other)? {
                     Some(attrs) => attrs,
-                    None if other.special == Special::Directory && active.kind == "dir" => {
+                    None if self.same_system
+                        && other.special == Special::Directory
+                        && active.kind == "dir" =>
+                    {
                         if active.attributes.same_access(other.attributes) {
                             active.attrs
                         } else {
@@ -4776,11 +4902,17 @@ impl Recording<'_> {
                     }
                     None => attributes::Metadata::default(),
                 };
-                if !active.same_other(other) || !active.attrs.same(attrs) {
+                self.count_omitted(other.attributes, attrs);
+                let names = self.owners.ids(self.conn, other.attributes, Some(active))?;
+                if !self.same_system
+                    || active.names != names
+                    || !active.same_other(other)
+                    || !(active.attrs == attrs)
+                {
                     self.changes.any = true;
                     self.changes.deleted += usize::from(active.kind == "file");
                     self.close(active.entry_id)?;
-                    self.start_other(path_id, entry, other, attrs)?;
+                    self.start_other(path_id, entry, other, attrs, names)?;
                 }
             }
         }
@@ -4793,22 +4925,37 @@ impl Recording<'_> {
         match entry.entry {
             FoundEntry::File(file, attrs_seen, attrs) => {
                 self.changes.new += 1;
+                if file.torn {
+                    self.changes.torn_paths.push(file.path.clone());
+                }
+                let attrs = attrs.unwrap_or_default();
+                self.count_omitted(file.observed.attributes, attrs);
                 let group = self.groups.get(file.path.as_path()).copied();
+                let names = self.owners.ids(self.conn, file.observed.attributes, None)?;
                 self.start_file(
                     path_id,
                     entry,
                     file,
                     group,
-                    (CacheRow::of(file, attrs_seen), attrs.unwrap_or_default()),
+                    (CacheRow::of(file, attrs_seen), attrs),
+                    names,
                 )?;
                 self.recorded();
             }
             FoundEntry::Other(other) => {
                 let attrs = self.other_attributes(other)?.unwrap_or_default();
-                self.start_other(path_id, entry, other, attrs)?;
+                self.count_omitted(other.attributes, attrs);
+                let names = self.owners.ids(self.conn, other.attributes, None)?;
+                self.start_other(path_id, entry, other, attrs, names)?;
             }
         }
         Ok(())
+    }
+
+    fn count_omitted(&mut self, observed: Attributes, attrs: attributes::Metadata) {
+        self.changes.meta_omitted += usize::from(
+            observed.flags.is_none() || observed.birth_time.is_none() || attrs.omitted(),
+        );
     }
 
     /// Start the entry of the file the scan saw at `entry`: its content is on
@@ -4821,6 +4968,7 @@ impl Recording<'_> {
         file: &ScannedFile,
         group: Option<i64>,
         (cache, attrs): (CacheRow, attributes::Metadata),
+        names: history::NameIds,
     ) -> Result<()> {
         let path_id = directory_id(self.conn, path_id, entry.directory)?;
         let content_id = self
@@ -4837,6 +4985,7 @@ impl Recording<'_> {
             self.version,
             file,
         )?;
+        history::Owners::write(self.conn, entry_id, file.observed.attributes, names)?;
         attrs.write(self.conn, entry_id, &mut self.attribute_sets)?;
         observe(self.conn, entry_id, cache)
     }
@@ -4861,6 +5010,7 @@ impl Recording<'_> {
         entry: &Found<'_>,
         other: &ScannedEntry,
         attrs: attributes::Metadata,
+        names: history::NameIds,
     ) -> Result<()> {
         let path_id = directory_id(self.conn, path_id, entry.directory)?;
         let attributes = other.attributes;
@@ -4868,7 +5018,7 @@ impl Recording<'_> {
             .prepare_cached(
                 "INSERT INTO Entries
                  (path_id, name, kind, target, rdev_major, rdev_minor, first_version,
-                  mode, uid, gid, mtime_sec, mtime_nsec, torn)
+                  mode, uid, gid, mtime_sec, mtime_nsec, state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
             )?
             .execute(params![
@@ -4885,18 +5035,16 @@ impl Recording<'_> {
                 attributes.mtime_sec,
                 attributes.mtime_nsec,
             ])?;
-        attrs.write(
-            self.conn,
-            self.conn.last_insert_rowid(),
-            &mut self.attribute_sets,
-        )
+        let entry_id = self.conn.last_insert_rowid();
+        history::Owners::write(self.conn, entry_id, attributes, names)?;
+        attrs.write(self.conn, entry_id, &mut self.attribute_sets)
     }
 
     /// End the entry of a name that is not there any more: it takes its cache
     /// row with it.
     fn close(&self, entry_id: i64) -> Result<()> {
         self.conn
-            .prepare_cached("UPDATE Entries SET last_version = ?1 - 1 WHERE entry_id = ?2")?
+            .prepare_cached("INSERT INTO Ends (entry_id, last_version) VALUES (?2, ?1 - 1)")?
             .execute(params![self.version, entry_id])?;
         self.conn
             .prepare_cached("DELETE FROM StatCache WHERE entry_id = ?1")?
@@ -4916,9 +5064,22 @@ impl Recording<'_> {
                     self.scan_files,
                     &mut self.carried_parent,
                 )?
+                && !scan_files::contains(self.scan_files, &path)?
             {
                 self.changes.carried += usize::from(active.kind == "file");
-                return Ok(());
+                if matches!(active.state, 1 | 3) {
+                    self.changes.torn_paths.push(path);
+                }
+                if self.same_system && active.state >= 2 {
+                    return Ok(());
+                }
+                self.changes.any = true;
+                return history::carry_entry(
+                    self.conn,
+                    self.version,
+                    active.entry_id,
+                    self.same_system,
+                );
             }
         }
         self.changes.any = true;
@@ -5017,7 +5178,8 @@ struct Active {
     target: Option<Vec<u8>>,
     device: Option<(u32, u32)>,
     attributes: Attributes,
-    torn: bool,
+    state: u8,
+    names: history::NameIds,
     link_group: Option<i64>,
     cache: Option<CacheRow>,
     attrs: attributes::Metadata,
@@ -5030,7 +5192,7 @@ impl Active {
         self.kind == "file"
             && self.hash == Some(file.hash)
             && self.attributes == file.observed.attributes
-            && self.torn == file.torn
+            && self.state == u8::from(file.torn)
             && self.link_group == group
     }
 
@@ -5038,7 +5200,8 @@ impl Active {
     /// regular file: its kind, the bytes of a link or the numbers of a
     /// device, and what a restore applies to it are the same.
     fn same_other(&self, scanned: &ScannedEntry) -> bool {
-        self.kind == scanned.special.kind()
+        self.state == 0
+            && self.kind == scanned.special.kind()
             && self.target.as_deref() == link_target(&scanned.special)
             && self.device == device_numbers(&scanned.special)
             && self.attributes == scanned.attributes
@@ -5103,16 +5266,18 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
         "SELECT Entries.path_id, Entries.entry_id, Entries.name, Entries.kind,
                 Contents.hash, Entries.target, Entries.rdev_major, Entries.rdev_minor,
                 Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec,
-                Entries.mtime_nsec, Entries.torn, Entries.link_group, StatCache.entry_id,
+                Entries.mtime_nsec, Entries.state, Entries.link_group, StatCache.entry_id,
                 StatCache.size, StatCache.mtime_ns, StatCache.ctime_ns, StatCache.ino,
                 StatCache.dev, StatCache.nlink, StatCache.racy, StatCache.weak,
-                StatCache.attrs_seen, Entries.attrs_id, Entries.attrs_state,
-                Entries.access_acl, Entries.default_acl, Entries.attrs_missing, Entries.attrs_system
+                StatCache.attrs_seen, Entries.attrs_id, Entries.attrs_capture,
+                Entries.access_acl, Entries.default_acl, Entries.attrs_missing, Entries.attrs_system,
+                Entries.user_name_id, Entries.group_name_id, Entries.btime_sec, Entries.btime_nsec, Entries.flags, Entries.flags_state,
+                Entries.attrs_state, Entries.acl_state
          FROM Paths
          JOIN Entries ON Entries.path_id = Paths.path_id
          LEFT JOIN Contents ON Contents.content_id = Entries.content_id
          LEFT JOIN StatCache ON StatCache.entry_id = Entries.entry_id
-         WHERE Paths.path = ?1 AND Entries.last_version IS NULL
+         WHERE Paths.path = ?1 AND Entries.is_active = 1
          ORDER BY Entries.name",
     )?;
     let rows = stmt.query_map(params![directory], |row| {
@@ -5151,8 +5316,11 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
                 gid: row.get(10)?,
                 mtime_sec: row.get(11)?,
                 mtime_nsec: row.get(12)?,
+                birth_time: history::birth_time(row, 33)?,
+                flags: history::flags(row, 35)?,
             },
-            torn: row.get(13)?,
+            state: row.get(13)?,
+            names: (row.get(31)?, row.get(32)?),
             link_group: row.get(14)?,
             cache,
             attrs: attributes::Metadata {
@@ -5162,6 +5330,8 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
                 default: row.get(28)?,
                 missing: row.get(29)?,
                 system: row.get(30)?,
+                attrs_state: row.get(37)?,
+                acl_state: row.get(38)?,
             },
         })
     })?;
@@ -5174,11 +5344,11 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
 fn active_directories(conn: &Connection) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(
         "WITH RECURSIVE directories(path_id) AS (
-             SELECT MIN(path_id) FROM Entries WHERE last_version IS NULL
+             SELECT MIN(path_id) FROM Entries WHERE is_active = 1
              UNION ALL
              SELECT (
                  SELECT MIN(path_id) FROM Entries
-                 WHERE last_version IS NULL AND path_id > directories.path_id
+                 WHERE is_active = 1 AND path_id > directories.path_id
              )
              FROM directories
              WHERE directories.path_id IS NOT NULL
@@ -5230,14 +5400,13 @@ fn observe(conn: &Connection, entry_id: i64, seen: CacheRow) -> Result<()> {
 }
 
 fn get_or_insert_path(conn: &Connection, path: &[u8]) -> Result<i64> {
-    conn.execute(
-        "INSERT OR IGNORE INTO Paths (path) VALUES (?1)",
-        params![path],
-    )?;
-
-    let mut stmt = conn.prepare("SELECT path_id FROM Paths WHERE path = ?1")?;
-
-    Ok(stmt.query_row(params![path], |row| row.get(0))?)
+    let mut stmt = conn.prepare_cached("SELECT path_id FROM Paths WHERE path = ?1")?;
+    if let Some(id) = stmt.query_row([path], |row| row.get(0)).optional()? {
+        return Ok(id);
+    }
+    conn.prepare_cached("INSERT INTO Paths (path) VALUES (?1)")?
+        .execute([path])?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn insert_entry(
@@ -5252,8 +5421,9 @@ fn insert_entry(
     conn.prepare_cached(
         "INSERT INTO Entries
              (path_id, name, kind, content_id, first_version, mode, uid, gid, mtime_sec,
-              mtime_nsec, torn, link_group)
-         VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              mtime_nsec, state, link_group, size)
+         VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                 (SELECT size FROM Contents WHERE content_id = ?3))",
     )?
     .execute(params![
         path_id,
@@ -5303,11 +5473,11 @@ fn link_groups<'a>(
         );
         sets.entry(key).or_default().push(file.path.as_path());
     }
-    let mut sets: Vec<((u64, u64), Vec<&Path>)> = sets
+    let mut sets: Vec<_> = sets
         .into_iter()
-        .map(|((dev, ino, ..), mut set)| {
+        .map(|((dev, ino, hash, _), mut set)| {
             set.sort_unstable();
-            ((dev, ino), set)
+            ((dev, ino, hash), set)
         })
         .collect();
     sets.sort_unstable_by(|a, b| a.1.cmp(&b.1));
@@ -5361,7 +5531,7 @@ fn previous_groups(conn: &Connection, set: &[&Path]) -> Result<Vec<(usize, i64)>
                 "SELECT Entries.link_group FROM Entries
                  JOIN Paths ON Paths.path_id = Entries.path_id
                  WHERE Paths.path = ?1 AND Entries.name = ?2
-                   AND Entries.last_version IS NULL",
+                   AND Entries.is_active = 1",
             )?
             .query_row(params![path_bytes(parent), name.as_bytes()], |row| {
                 row.get(0)
@@ -5386,27 +5556,34 @@ fn previous_groups(conn: &Connection, set: &[&Path]) -> Result<Vec<(usize, i64)>
 fn carried_names(
     conn: &Connection,
     group: i64,
-    file: (u64, u64),
+    file: (u64, u64, ContentId),
     carried: &Carried,
     files: &Connection,
     last_parent: &mut Option<(PathBuf, bool)>,
 ) -> Result<Option<usize>> {
     // Where each name is, and the device and file number it was last seen as.
-    type Seen = (Vec<u8>, Vec<u8>, Option<i64>, Option<i64>);
+    type Seen = (Vec<u8>, Vec<u8>, Option<i64>, Option<i64>, ContentId);
     let names: Vec<Seen> = conn
         .prepare_cached(
-            "SELECT Paths.path, Entries.name, StatCache.dev, StatCache.ino
+            "SELECT Paths.path, Entries.name, StatCache.dev, StatCache.ino, Contents.hash
              FROM Entries
              JOIN Paths ON Paths.path_id = Entries.path_id
+             JOIN Contents ON Contents.content_id = Entries.content_id
              LEFT JOIN StatCache ON StatCache.entry_id = Entries.entry_id
-             WHERE Entries.link_group = ?1 AND Entries.last_version IS NULL",
+             WHERE Entries.link_group = ?1 AND Entries.is_active = 1",
         )?
         .query_map(params![group], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut count = 0;
-    for (parent, name, dev, ino) in names {
+    for (parent, name, dev, ino, hash) in names {
         // The names of `set` were read as well.
         if scan_files::has_name(files, &parent, &name)? {
             continue;
@@ -5416,7 +5593,9 @@ fn carried_names(
             continue;
         }
         match (dev, ino) {
-            (Some(dev), Some(ino)) if (from_stored(dev), from_stored(ino)) == file => count += 1,
+            (Some(dev), Some(ino)) if (from_stored(dev), from_stored(ino), hash) == file => {
+                count += 1;
+            }
             _ => return Ok(None),
         }
     }
@@ -5431,7 +5610,6 @@ fn check_open_scan_version(conn: &Connection, version: i64) -> Result<()> {
              SELECT 1 FROM Versions
              WHERE version_id = ?1
                AND completed_at IS NULL
-               AND pruned = 0
                AND version_id > (
                    SELECT COALESCE(MAX(version_id), 0) FROM Versions
                    WHERE completed_at IS NOT NULL
@@ -5520,16 +5698,24 @@ fn record_unread<'a>(
 ) -> Result<()> {
     for root in unread {
         conn.prepare_cached(
-            "INSERT INTO UnreadRoots (version_id, path, subtree, reason)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (version_id, path) DO UPDATE
-             SET subtree = MAX(subtree, excluded.subtree)",
+            "INSERT INTO UnreadRoots (version_id, path, subtree, reason_code, detail, unread_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (version_id, path) DO UPDATE SET
+               subtree = max(subtree, excluded.subtree),
+               (reason_code, detail, unread_kind) = (
+                   SELECT code, detail, kind FROM (
+                       SELECT reason_code AS code, detail, unread_kind AS kind, 0 AS fallback
+                       UNION ALL SELECT excluded.reason_code, excluded.detail, excluded.unread_kind, 1
+                   ) ORDER BY (kind = 2) DESC, (kind != 1) DESC, (code != 0) DESC, fallback LIMIT 1
+               )",
         )?
         .execute(params![
             version,
             path_bytes(&root.path),
             root.subtree,
-            root.reason
+            root.reason_code,
+            root.reason,
+            root.kind as u8
         ])?;
     }
     Ok(())
@@ -5605,8 +5791,8 @@ const BARRIER_PENDING: &str = "(d.prune_barrier_gen > 0 AND NOT EXISTS (
 
 /// Whether the version `?1` was completed, and whether it was removed by
 /// prune (which keeps its row): one row by its key.
-const VERSION_STATE: &str =
-    "SELECT completed_at IS NOT NULL, pruned FROM Versions WHERE version_id = ?1";
+const VERSION_STATE: &str = "SELECT completed_at IS NOT NULL, 0 FROM Versions WHERE version_id = ?1
+     UNION ALL SELECT 0, 1 FROM PrunedVersions WHERE version_id = ?1";
 
 /// The version `version` of the backup `name` when a run completed it, or
 /// why it cannot be used: prune removed it (its row stays, so that the
@@ -5674,6 +5860,7 @@ mod retention_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use std::ffi::OsStr;
     use x25519_dalek::StaticSecret;
 
@@ -6738,7 +6925,7 @@ mod tests {
         )?;
         let raw = Connection::open(&other)?;
         raw.pragma_update(None, "wal_autocheckpoint", 0)?;
-        raw.pragma_update(None, "user_version", IDENTITY_FORMAT - 1)?;
+        raw.pragma_update(None, "user_version", 31)?;
         drop(catalog);
         let log = dir.path().join("other-wal");
         let before = (std::fs::read(&other)?, std::fs::read(&log)?);
@@ -7092,7 +7279,7 @@ mod tests {
         let tx = conn.transaction()?;
         {
             let mut version = tx.prepare(
-                "INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (?1, 1, 1)",
+                "INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen) VALUES (?1, 1, 1, 1)",
             )?;
             let mut path = tx.prepare("INSERT INTO Paths (path_id, path) VALUES (?1, ?2)")?;
             let mut file = tx.prepare(
@@ -7101,12 +7288,14 @@ mod tests {
             )?;
             let mut name = tx.prepare(
                 "INSERT INTO Entries (path_id, name, kind, content_id, first_version,
-                                      mode, uid, gid, mtime_sec, mtime_nsec, torn)
-                 VALUES (?1, ?2, 'file', ?3, ?4, 0, 0, 0, 0, 0, 0)",
+                                      mode, uid, gid, mtime_sec, mtime_nsec, state, size)
+                 VALUES (?1, ?2, 'file', ?3, ?4, 0, 0, 0, 0, 0, 0,
+                         (SELECT size FROM Contents WHERE content_id = ?3))",
             )?;
             let mut end = tx.prepare(
-                "UPDATE Entries SET last_version = ?3
-                 WHERE path_id = ?1 AND name = ?2 AND last_version IS NULL",
+                "INSERT INTO Ends (entry_id, last_version)
+                 SELECT entry_id, ?3 FROM Entries
+                 WHERE path_id = ?1 AND name = ?2 AND is_active = 1",
             )?;
             for directory in 0..1000_i64 {
                 path.execute(params![
@@ -7370,7 +7559,7 @@ mod tests {
             "INSERT INTO Paths (path) VALUES ('/text')",
             "UPDATE Paths SET path = '/text'",
             "INSERT INTO Entries (path_id, name, kind, content_id, first_version,
-                                  mode, uid, gid, mtime_sec, mtime_nsec, torn)
+                                  mode, uid, gid, mtime_sec, mtime_nsec, state)
              VALUES (1, 'text', 'file', 1, 9, 0, 0, 0, 0, 0, 0)",
             "UPDATE Entries SET name = 'text'",
             "INSERT INTO config_directories (path) VALUES ('/text')",
@@ -7507,6 +7696,8 @@ mod tests {
             path: PathBuf::from(path),
             subtree,
             reason: String::new(),
+            reason_code: 0,
+            kind: crate::db::sqlite::UnreadKind::Other,
         };
         let covers = |root: &UnreadRoot, path: &str| root.covers(Path::new(path));
         assert!(covers(&root("/a/b", false), "/a/b"));
@@ -7526,11 +7717,15 @@ mod tests {
                 path: PathBuf::from("/src"),
                 subtree: true,
                 reason: String::new(),
+                reason_code: 0,
+                kind: crate::db::sqlite::UnreadKind::Other,
             },
             UnreadRoot {
                 path: PathBuf::from("/other/file"),
                 subtree: false,
                 reason: String::new(),
+                reason_code: 0,
+                kind: crate::db::sqlite::UnreadKind::Other,
             },
         ];
         let files = [ScannedFile::of(PathBuf::from("/src/now-a-file"), id("h"))];
@@ -7569,13 +7764,13 @@ mod tests {
             ("/a", "/", "a"),
         ] {
             assert_eq!(
-                entry_key(Path::new(path), &roots),
+                entry_key(Path::new(path), roots.contains(Path::new(path))),
                 Some((directory.as_bytes(), name.as_bytes())),
                 "{path}"
             );
         }
         // Not a source: `/` has nothing to be keyed by.
-        assert_eq!(entry_key(Path::new("/"), &HashSet::new()), None);
+        assert_eq!(entry_key(Path::new("/"), false), None);
     }
 
     /// An entry that is not a regular file as a scan finds it, with `mode`
@@ -7590,6 +7785,8 @@ mod tests {
                 gid: 2,
                 mtime_sec: 1_700_000_000,
                 mtime_nsec: 5,
+                birth_time: None,
+                flags: None,
             },
         }
     }
@@ -7608,7 +7805,7 @@ mod tests {
         let conn = catalog.pool.get()?;
         let rows = conn
             .prepare(
-                "SELECT Paths.path, Entries.name, Entries.mode, Entries.last_version IS NULL
+                "SELECT Paths.path, Entries.name, Entries.mode, Entries.is_active = 1
                  FROM Entries JOIN Paths ON Paths.path_id = Entries.path_id
                  WHERE Entries.kind = 'dir'
                  ORDER BY Paths.path, Entries.name, Entries.first_version",
@@ -7710,6 +7907,8 @@ mod tests {
             path: raw(b"/a/y"),
             subtree: true,
             reason: "not read".to_string(),
+            reason_code: 0,
+            kind: crate::db::sqlite::UnreadKind::Other,
         }];
         let v3 = scan_entries(
             &catalog,
@@ -7741,6 +7940,7 @@ mod tests {
                 (b"/a/x".to_vec(), Vec::new(), 0o750, false),
                 (b"/a/x".to_vec(), Vec::new(), 0o755, true),
                 (b"/a/y".to_vec(), Vec::new(), 0o700, false),
+                (b"/a/y".to_vec(), Vec::new(), 0o700, false),
             ]
         );
         Ok(())
@@ -7769,6 +7969,8 @@ mod tests {
             path: raw(b"/"),
             subtree: true,
             reason: "not read".to_string(),
+            reason_code: 0,
+            kind: crate::db::sqlite::UnreadKind::Other,
         }];
         let v2 = scan_entries(&catalog, &[], &[], &everything)?;
         for version in [v1, v2] {
@@ -7788,10 +7990,11 @@ mod tests {
         let conn = catalog.pool.get()?;
         let mut stmt = conn.prepare(
             "SELECT Paths.path, Entries.name, Entries.entry_id, Entries.first_version,
-                    Entries.last_version, Entries.kind, Entries.content_id, Entries.target,
-                    Entries.rdev_major, Entries.link_group, Entries.torn, StatCache.size,
+                    Ends.last_version, Entries.kind, Entries.content_id, Entries.target,
+                    Entries.rdev_major, Entries.link_group, (Entries.state IN (1, 3)), StatCache.size,
                     StatCache.mtime_ns, StatCache.racy, StatCache.weak
              FROM Entries JOIN Paths ON Paths.path_id = Entries.path_id
+             LEFT JOIN Ends USING (entry_id)
              LEFT JOIN StatCache ON StatCache.entry_id = Entries.entry_id
              ORDER BY Paths.path, Entries.name, Entries.first_version",
         )?;
@@ -7901,6 +8104,8 @@ mod tests {
             path: raw(b"/a"),
             subtree: true,
             reason: "it could not be listed".to_string(),
+            reason_code: 0,
+            kind: crate::db::sqlite::UnreadKind::Other,
         }];
         let v2 = scan_entries(&catalog, &[], &[(b"/b/f", "h3")], &unread)?;
         // /a is carried with everything under it, and /b/g is gone.
@@ -7947,6 +8152,8 @@ mod tests {
             path: raw(b"/a/b"),
             subtree: true,
             reason: "it could not be listed".to_string(),
+            reason_code: 0,
+            kind: crate::db::sqlite::UnreadKind::Other,
         }];
         let v2 = scan_entries(
             &catalog,
@@ -7991,6 +8198,8 @@ mod tests {
                 path: PathBuf::from("/"),
                 subtree: true,
                 reason: "not read".to_string(),
+                reason_code: 0,
+                kind: crate::db::sqlite::UnreadKind::Other,
             }];
             let unread: &[UnreadRoot] = if close { &[] } else { &everything };
             let version = catalog.create_version()?;
@@ -8157,8 +8366,7 @@ mod tests {
                  CREATE TABLE Versions (version_id INTEGER PRIMARY KEY, timestamp INTEGER) STRICT;
                  CREATE TABLE config_destinations (id INTEGER PRIMARY KEY, target TEXT) STRICT;
                  PRAGMA application_id = {APPLICATION_ID};
-                 PRAGMA user_version = {};",
-                IDENTITY_FORMAT - 1
+                 PRAGMA user_version = 31;"
             ),
         )?;
         // Databases that are not catalogs, whatever they carry: nothing, a format
@@ -8187,17 +8395,11 @@ mod tests {
 
         let (open, initialize): (Open, Open) = (SqliteCatalog::open, SqliteCatalog::initialize);
         let unsupported = |format: i64| format!("Catalog format {format} is not supported");
-        let (too_new, too_old) = (
-            format!(
-                "Catalog format {} needs a newer release",
-                CATALOG_FORMAT + 1
-            ),
-            unsupported(IDENTITY_FORMAT - 1),
-        );
+        let (too_new, too_old) = (unsupported(CATALOG_FORMAT + 1), unsupported(31));
         for (db_path, message, attempts) in [
             (
                 &earlier,
-                "created by an earlier version",
+                "catalog format is not supported",
                 vec![open, initialize],
             ),
             (&later, too_new.as_str(), vec![open, initialize]),
@@ -8232,29 +8434,43 @@ mod tests {
     }
 
     #[test]
-    fn catalogs_of_release_05_are_refused_without_changes() -> Result<()> {
+    fn unsupported_catalog_is_refused_without_changes() -> Result<()> {
         let dir = crate::engine::testing::temp_config()?;
         let db_path = dir.path().join("t.db");
-        create_metadata_schema(&db_path)?;
-        let lock = crate::engine::lock::CatalogLock::try_acquire(dir.path(), "t")?;
-        for format in RELEASE_05_FORMATS {
-            Connection::open(&db_path)?.pragma_update(None, "user_version", format)?;
-            let before = std::fs::read(&db_path)?;
-            let errors = [
-                SqliteCatalog::open(&db_path).err(),
-                SqliteCatalog::open_to_read(&db_path).err(),
-                SqliteCatalog::initialize(&db_path).err(),
-                admission::admit_writer(&db_path, &lock).err(),
-            ];
-            for error in errors {
-                let error = error.ok_or_else(|| anyhow!("catalog format {format} opened"))?;
-                assert_eq!(error.to_string(), crate::RELEASE_05_ADVICE, "{error:#}");
-                assert_eq!(std::fs::read(&db_path)?, before);
+        let mut conn = Connection::open(&db_path)?;
+        conn.execute_batch(&format!(
+            "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = 97;"
+        ))?;
+        for mode in ["delete", "persist"] {
+            let actual: String =
+                conn.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(actual, mode);
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS sample (value INTEGER);")?;
+            let tx = conn.transaction()?;
+            tx.execute("INSERT INTO sample VALUES (1)", [])?;
+            tx.commit()?;
+            let journal = dir.path().join("t.db-journal");
+            assert_eq!(journal.try_exists()?, mode == "persist");
+            let before = crate::engine::testing::tree(dir.path())?;
+            for attempt in [
+                SqliteCatalog::open as Open,
+                SqliteCatalog::open_to_read,
+                SqliteCatalog::initialize,
+            ] {
+                let error = attempt(&db_path).err().context("opened format 97")?;
+                assert_eq!(
+                    format!("{error:#}"),
+                    "Catalog format 97 is not supported by this release of backup."
+                );
+                assert_eq!(crate::engine::testing::tree(dir.path())?, before);
             }
-        }
-        assert!(!db_path.with_extension("read").exists());
-        for suffix in ["-journal", "-wal", "-shm"] {
-            assert!(!dir.path().join(format!("t.db{suffix}")).exists());
+            let error = admission::refuse_unsupported_if_known(&db_path)
+                .err()
+                .context("accepted format 97")?;
+            assert!(error.is::<UnsupportedFormat>());
+            assert_eq!(crate::engine::testing::tree(dir.path())?, before);
         }
         Ok(())
     }
@@ -8561,31 +8777,40 @@ mod tests {
 
     #[test]
     fn refused_database_keeps_its_write_ahead_log() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let db_path = dir.path().join("earlier.db");
-        let wal_path = dir.path().join("earlier.db-wal");
+        let dir = crate::engine::testing::temp_config()?;
+        let original = dir.path().join("original.db");
+        let writer = Connection::open(&original)?;
+        writer.execute_batch(&format!(
+            "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = 97;
+             PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE pending (value INTEGER); INSERT INTO pending VALUES (1);"
+        ))?;
+        let refused = dir.path().join("refused");
+        std::fs::create_dir(&refused)?;
+        let db_path = refused.join("t.db");
+        let wal_path = refused.join("t.db-wal");
+        std::fs::copy(&original, &db_path)?;
+        assert!(std::fs::copy(dir.path().join("original.db-wal"), &wal_path)? > 0);
+        let before = crate::engine::testing::tree(&refused)?;
 
-        // A 0.1.x catalog with a committed row that is still only in its log.
-        let writer = Connection::open(&db_path)?;
-        writer.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA wal_autocheckpoint = 0;
-             CREATE TABLE BackupVersions (version_id INTEGER PRIMARY KEY);
-             INSERT INTO BackupVersions DEFAULT VALUES;",
-        )?;
-        let (database, log) = (std::fs::read(&db_path)?, std::fs::read(&wal_path)?);
-        assert_ne!(log, Vec::<u8>::new());
-
-        for attempt in [SqliteCatalog::open as Open, SqliteCatalog::initialize] {
-            let error = attempt(&db_path)
-                .err()
-                .ok_or_else(|| anyhow!("an earlier catalog was opened"))?;
-            assert!(error.to_string().contains("created by an earlier version"));
-            assert_eq!(std::fs::read(&db_path)?, database);
-            assert_eq!(std::fs::read(&wal_path)?, log);
+        for attempt in [
+            SqliteCatalog::open as Open,
+            SqliteCatalog::open_to_read,
+            SqliteCatalog::initialize,
+        ] {
+            let error = attempt(&db_path).err().context("opened format 97")?;
+            assert_eq!(
+                format!("{error:#}"),
+                "Catalog format 97 is not supported by this release of backup."
+            );
+            assert_eq!(crate::engine::testing::tree(&refused)?, before);
         }
+        let error = admission::refuse_unsupported_if_known(&db_path)
+            .err()
+            .context("accepted format 97")?;
+        assert!(error.is::<UnsupportedFormat>());
+        assert_eq!(crate::engine::testing::tree(&refused)?, before);
         drop(writer);
-
         Ok(())
     }
 

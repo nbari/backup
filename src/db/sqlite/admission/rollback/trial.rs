@@ -84,7 +84,6 @@ fn playback(path: &Path, site: &str) -> Result<i64> {
 fn classification(found: &CatalogFormat) -> String {
     match found {
         CatalogFormat::Current => "Current".to_owned(),
-        CatalogFormat::Release05 => "Release05".to_owned(),
         CatalogFormat::TooOld(n) => format!("TooOld({n})"),
         CatalogFormat::Newer(n) => format!("Newer({n})"),
         CatalogFormat::Legacy => "Legacy".to_owned(),
@@ -127,22 +126,13 @@ pub(super) fn check_recovered_catalog(path: &Path) -> Result<()> {
         .map_err(|err| failure("Cannot classify catalog after private rollback", &err));
     match super::scratch::after(found, close(fresh, "Cannot close private classification"))? {
         CatalogFormat::Current => (),
-        CatalogFormat::Release05 => anyhow::bail!(crate::RELEASE_05_ADVICE),
-        CatalogFormat::Newer(n) => {
-            anyhow::bail!("Catalog format {n} needs a newer release of backup.")
-        }
-        CatalogFormat::TooOld(n) => {
-            anyhow::bail!("Private rollback gives an unsupported catalog of format {n}")
-        }
-        CatalogFormat::Legacy => {
-            anyhow::bail!("Private rollback gives an unmarked legacy catalog")
-        }
         CatalogFormat::Foreign if mark == 0 => {
             anyhow::bail!("Private rollback gives an unmarked database (not a backup catalog)")
         }
         CatalogFormat::Foreign => {
             anyhow::bail!("Private rollback gives a foreign database (not a backup catalog)")
         }
+        other => return other.require_current(),
     }
     anyhow::ensure!(
         mark == sqlite::APPLICATION_ID,

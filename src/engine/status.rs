@@ -192,13 +192,16 @@ impl Report {
                 pruned: self.catalog.pruned,
             },
             latest,
+            history: self.catalog.history.as_ref(),
             oldest_restorable_version: self.catalog.oldest_restorable,
             unreadable_paths: has_latest.then(|| {
                 let mut paths = self.catalog.unreadable.other.clone();
                 paths.merge(self.catalog.unreadable.missing_mounts.clone());
+                paths.merge(self.catalog.unreadable.vanished.clone());
                 json_paths(&paths)
             }),
             torn_paths: has_latest.then(|| json_paths(&self.catalog.torn)),
+            unread_reasons: has_latest.then_some(&self.catalog.unreadable.reasons),
             destinations: self
                 .catalog
                 .destinations
@@ -241,6 +244,11 @@ impl Report {
             _ => "none".to_owned(),
         };
         field(out, "Latest version", &latest)?;
+        if let Some(history) = &self.catalog.history {
+            field(out, "Files read", &history.files_read.to_string())?;
+            field(out, "Files carried", &history.files_carried.to_string())?;
+            field(out, "Unread paths", &history.files_unread.to_string())?;
+        }
         field(
             out,
             "Oldest restorable",
@@ -725,9 +733,11 @@ struct JsonReport<'a> {
     catalog_format: i64,
     versions: JsonVersions,
     latest: Option<JsonLatest>,
+    history: Option<&'a crate::db::sqlite::VersionDetails>,
     oldest_restorable_version: Option<i64>,
     unreadable_paths: Option<JsonPaths>,
     torn_paths: Option<JsonPaths>,
+    unread_reasons: Option<&'a [crate::db::sqlite::UnreadDiagnostic]>,
     destinations: Vec<JsonDestination<'a>>,
 }
 

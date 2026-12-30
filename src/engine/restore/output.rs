@@ -3725,6 +3725,8 @@ mod tests {
             gid,
             mtime_sec: 1_600_000_000,
             mtime_nsec: 5,
+            birth_time: None,
+            flags: None,
         }
     }
 

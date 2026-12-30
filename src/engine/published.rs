@@ -9,9 +9,6 @@ pub const MARKER_LEN: usize = 57;
 const MARKER_MAGIC: &[u8; 8] = b"backupd\0";
 const FORMAT: u8 = 2;
 const TAG_LEN: usize = 32;
-pub(super) const RELEASE_05_DESTINATION: &str = "This destination holds a backup made with 0.5.x. \
-    Recover or restore it with 0.5.x. The destination was left as it is. \
-    Use another prefix or directory for a new backup.";
 
 /// The marker of the destination `destination`.
 #[must_use]
@@ -44,7 +41,6 @@ pub(crate) fn marker_identity(bytes: &[u8]) -> Result<[u8; 16]> {
     reader.array()
 }
 
-// Format 1 is identified only to refuse it before enrollment or recovery.
 pub(crate) fn check_marker_format(bytes: &[u8]) -> Result<()> {
     marker_fields(bytes).map(|_| ())
 }
@@ -57,8 +53,9 @@ fn marker_fields(bytes: &[u8]) -> Result<Fields<'_>> {
     let [format] = reader.array::<1>()?;
     match format {
         FORMAT => Ok(reader),
-        1 => Err(anyhow!(RELEASE_05_DESTINATION)),
-        _ => Err(anyhow!("a marker of format {format}, not {FORMAT}")),
+        _ => Err(anyhow!(
+            "Destination marker format {format} is not supported."
+        )),
     }
 }
 

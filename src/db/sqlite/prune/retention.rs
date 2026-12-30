@@ -40,11 +40,12 @@ const SCHEMA: &str = "
 // may name pruned or incomplete versions and are kept as recorded.
 const LIVE: &str = "
     INSERT OR IGNORE INTO mark.LiveEntries
-    SELECT e.entry_id, e.torn FROM Entries AS e
+    SELECT e.entry_id, (e.state IN (1, 3))
+    FROM Entries AS e LEFT JOIN Ends AS x USING (entry_id)
     WHERE (
         SELECT k.version_id FROM mark.Kept AS k
         WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1
-    ) <= coalesce(e.last_version, 9223372036854775807);
+    ) <= coalesce(x.last_version, 9223372036854775807);
     INSERT OR IGNORE INTO mark.LiveContents
     SELECT e.content_id FROM mark.LiveEntries AS live
     CROSS JOIN Entries AS e USING (entry_id) WHERE e.kind = 'file';

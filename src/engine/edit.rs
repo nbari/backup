@@ -81,7 +81,7 @@ fn lock_for_edit(request: &EditBackupRequest, db_path: &Path) -> Result<Option<C
         && request.remove_destination_ids.is_empty()
         && request.retention.is_empty());
     if changes {
-        crate::db::sqlite::admission::refuse_release05_if_known(db_path)?;
+        crate::db::sqlite::admission::refuse_unsupported_if_known(db_path)?;
         let lock = CatalogLock::try_acquire_existing(&request.config_dir, &request.name)?;
         crate::db::sqlite::admission::admit_writer(db_path, &lock)?;
         Ok(Some(lock))

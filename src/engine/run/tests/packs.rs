@@ -984,7 +984,11 @@ async fn recovery_gets_the_latest_catalog_from_a_holder_that_lost_an_old_pack() 
     let recovered_catalog = SqliteCatalog::open_to_read(&recovered.db_path)?;
     assert_eq!(recovered_catalog.restore_entries(v2.version)?, old);
     let entries = recovered_catalog.restore_entries(v3.version)?;
-    assert!(old.iter().all(|entry| entries.contains(entry)));
+    assert!(old.iter().all(|entry| {
+        let mut carried = entry.clone();
+        carried.state = 2;
+        entries.contains(&carried)
+    }));
     assert_eq!(entries.len(), old.len() + 1);
     let hash = entries
         .iter()
@@ -1049,7 +1053,11 @@ async fn complementary_holders_supply_carried_files_after_one_pack_read_fails() 
     assert_resalted_packs(&original, &store.list_packs().await?);
     let catalog = backup.catalog()?;
     let entries = catalog.restore_entries(result.version)?;
-    assert_eq!(entries, catalog.restore_entries(v2.version)?);
+    let mut carried = catalog.restore_entries(v2.version)?;
+    for entry in &mut carried {
+        entry.state = 2;
+    }
+    assert_eq!(entries, carried);
     let dest = catalog
         .destinations()?
         .last()
@@ -2106,7 +2114,7 @@ async fn a_carried_subtree_spanning_pages_is_backfilled_and_restorable() -> Resu
     }
     let first = backup.run().await?;
     let catalog = backup.catalog()?;
-    let original = catalog.restore_entries(first.version)?;
+    let mut original = catalog.restore_entries(first.version)?;
     assert_eq!(original.len(), 390);
     assert_eq!(count(&backup.raw()?, "Contents")?, 260);
     backup.raw()?.execute(
@@ -2118,6 +2126,9 @@ async fn a_carried_subtree_spanning_pages_is_backfilled_and_restorable() -> Resu
     let target = backup.add_destination()?;
 
     let result = backup.run().await?;
+    for entry in &mut original {
+        entry.state = 2;
+    }
     assert_eq!(catalog.restore_entries(result.version)?, original);
     assert!(
         result
@@ -2485,7 +2496,14 @@ async fn a_reused_inode_keeps_the_previous_files_reading() -> Result<()> {
         reading.observed = Observed::of(&original);
         reading.racy = reading.observed.is_racy(clock);
         let now = Observed::of(&replacement);
-        assert_eq!(reading.observed.attributes, now.attributes);
+        assert!(reading.observed.attributes.same_access(now.attributes));
+        assert_eq!(
+            (
+                reading.observed.attributes.mtime_sec,
+                reading.observed.attributes.mtime_nsec
+            ),
+            (now.attributes.mtime_sec, now.attributes.mtime_nsec),
+        );
         assert!(
             now.signature
                 .matches_but(&reading.observed.signature, Unchecked::CTIME)

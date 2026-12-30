@@ -194,8 +194,7 @@ async fn live_override_admits_and_prunes_with_the_denied_canary_still_journaled(
 
 pub(super) fn kept_versions(fx: &Fixture) -> Result<Vec<i64>> {
     let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
-    let mut versions =
-        db.prepare("SELECT version_id FROM Versions WHERE pruned = 0 ORDER BY version_id")?;
+    let mut versions = db.prepare("SELECT version_id FROM Versions ORDER BY version_id")?;
     let kept = versions
         .query_map([], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

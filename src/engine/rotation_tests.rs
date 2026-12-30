@@ -821,7 +821,7 @@ async fn a_prune_while_a_rotated_disk_is_away() -> Result<()> {
     );
     eprintln!(
         "versions pruned: {}",
-        rig.count("SELECT count(*) FROM Versions WHERE pruned = 1")?
+        rig.count("SELECT count(*) FROM PrunedVersions")?
     );
     let Err(refused) = away else {
         return Err(anyhow!("a prune with B away went on"));
@@ -837,23 +837,17 @@ async fn a_prune_while_a_rotated_disk_is_away() -> Result<()> {
         rig.held("b")?
     );
     assert_eq!(both, Err("Prune has work pending.".to_string()));
-    assert_eq!(
-        rig.count("SELECT count(*) FROM Versions WHERE pruned = 1")?,
-        0
-    );
+    assert_eq!(rig.count("SELECT count(*) FROM PrunedVersions")?, 0);
     let repaired = rig.verify(true, Depth::Size).await?;
     assert!(repaired.troubles.is_empty(), "{:?}", repaired.troubles);
     prune().await?;
     eprintln!(
         "prune after the repair: pruned {}; A holds {:?}, B holds {:?}",
-        rig.count("SELECT count(*) FROM Versions WHERE pruned = 1")?,
+        rig.count("SELECT count(*) FROM PrunedVersions")?,
         rig.held("a")?,
         rig.held("b")?
     );
-    assert_eq!(
-        rig.count("SELECT count(*) FROM Versions WHERE pruned = 1")?,
-        2
-    );
+    assert_eq!(rig.count("SELECT count(*) FROM PrunedVersions")?, 2);
     rig.write("a.txt", b"four, after the prune")?;
     rig.away("a")?;
     let (_, reports) = rig.run().await?;

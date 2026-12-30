@@ -287,8 +287,9 @@ impl PlannedPrune {
              SELECT k.version_id, p.path, e.name
              FROM missing CROSS JOIN Entries AS e USING (content_id)
              CROSS JOIN Paths AS p USING (path_id)
+             LEFT JOIN Ends AS x USING (entry_id)
              CROSS JOIN mark.Kept AS k
-             WHERE k.version_id BETWEEN e.first_version AND coalesce(e.last_version, 9223372036854775807)
+             WHERE k.version_id BETWEEN e.first_version AND coalesce(x.last_version, 9223372036854775807)
              LIMIT 101"
         ))?;
         Ok(stmt

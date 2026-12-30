@@ -214,7 +214,6 @@ impl Recovery {
             )
         })?;
         let db_path = config_dir.join(format!("{name}.db"));
-        crate::db::sqlite::admission::refuse_release05_if_known(&db_path)?;
         let lock = CatalogLock::try_acquire(&config_dir, name)?;
         Staging::remove_left(&config_dir, name)?;
         ensure_names_free(
@@ -1492,7 +1491,7 @@ fn catalog_of(config_dir: &Path, keys: &Identity) -> Result<Option<String>> {
                      is this one"
             )
         })?;
-        if key.as_bytes() == keys.public_key.as_bytes() {
+        if key.is_some_and(|key| key.as_bytes() == keys.public_key.as_bytes()) {
             return Ok(Some(name.to_string()));
         }
     }
@@ -3174,72 +3173,30 @@ mod tests {
         nothing_in(&cfg)
     }
 
-    /// The backup a catalog in the configuration directory belongs to is told
-    /// from format 45 (0.5.0) on, which this release does not open: an
-    /// unrelated one is passed by, one of this backup stops the recovery (two
-    /// catalogs of one backup), and one whose backup cannot be told (older,
-    /// or without the catalog mark) stops it, as it did before.
     #[tokio::test]
-    async fn earlier_catalogs_beside_a_recovery_are_told_by_their_key() -> Result<()> {
+    async fn recovery_leaves_a_destination_with_an_unsupported_marker_alone() -> Result<()> {
         let fx = fixture().await?;
         let from = fx.dest(0)?;
-        let cfg = fx.other_host("earlier-catalogs")?;
-        let stamp = |path: &Path, format: i64| -> Result<()> {
-            rusqlite::Connection::open(path)?.pragma_update(None, "user_version", format)?;
-            Ok(())
-        };
-        let refused = |result: Result<Recovered>, why: &str| match result {
-            Ok(_) => Err(anyhow!("recovered, expected: {why}")),
-            Err(err) if format!("{err:#}").contains(why) && !cfg.join("t.db").exists() => Ok(()),
-            Err(err) => Err(anyhow!("{err:#}, expected: {why}")),
-        };
-
-        let same = cfg.join("old.db");
-        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.paged_snapshot_into(&same)?;
-        stamp(&same, 45)?;
-        rusqlite::Connection::open(&same)?.pragma_update(None, "journal_mode", "wal")?;
-        let saved = fs::read(&same)?;
-        refused(
-            fx.recover(&cfg, from, None, &fx.phrase).await,
-            &format!(
-                "The backup \"old\" in {} is this backup. Rerun `recover` with `--config` \
-                 pointing to a new, empty directory",
-                escaped_path(&cfg)
-            ),
-        )?;
-        assert_eq!(fs::read(&same)?, saved);
-        for sidecar in ["old.db-shm", "old.db-wal", "old.db-journal"] {
-            assert!(!cfg.join(sidecar).try_exists()?, "{sidecar}");
-        }
-        stamp(&same, 44)?;
-        refused(
-            fx.recover(&cfg, from, None, &fx.phrase).await,
-            "Cannot tell whether the backup \"old\" in this configuration directory",
-        )?;
-        fs::remove_file(&same)?;
-        let unmarked = cfg.join("notes.db");
-        rusqlite::Connection::open(&unmarked)?
-            .execute_batch("CREATE TABLE Config (name TEXT, value TEXT);")?;
-        refused(
-            fx.recover(&cfg, from, None, &fx.phrase).await,
-            "Cannot tell whether the backup \"notes\" in this configuration directory",
-        )?;
-        fs::remove_file(&unmarked)?;
-
-        let unrelated = cfg.join("other.db");
-        let other = SqliteCatalog::initialize(&unrelated)?;
-        other.save_public_key(&x25519_dalek::PublicKey::from([42; 32]))?;
-        drop(other);
-        SqliteCatalog::fold_into_file(&unrelated)?;
-        stamp(&unrelated, 45)?;
-        let kept = fs::read(&unrelated)?;
-        fx.recover(&cfg, from, None, &fx.phrase).await?;
-        assert_eq!(
-            SqliteCatalog::open_to_read(&cfg.join("t.db"))?.format()?,
-            crate::db::sqlite::CATALOG_FORMAT
+        let cfg = fx.other_host("new-host")?;
+        let path = namespace_dir(from)?.join("destination");
+        let mut marker = fs::read(&path)?;
+        *marker
+            .get_mut(b"backupd\0".len())
+            .context("marker format")? = 97;
+        overwrite(&path, &marker)?;
+        let before = crate::engine::testing::tree(from)?;
+        let err = fx
+            .recover(&cfg, from, None, &fx.phrase)
+            .await
+            .err()
+            .context("recovered from an unsupported marker")?;
+        assert!(
+            err.to_string()
+                .ends_with("Destination marker format 97 is not supported."),
+            "{err:#}"
         );
-        assert_eq!(fs::read(&unrelated)?, kept);
-        Ok(())
+        assert_eq!(crate::engine::testing::tree(from)?, before);
+        nothing_in(&cfg)
     }
 
     #[test]
@@ -3393,25 +3350,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_preserves_the_fetched_image_beside_an_older_peer() -> Result<()> {
+    async fn recovery_leaves_an_unsupported_peer_and_its_wal_alone() -> Result<()> {
         use crate::{
             db::sqlite::CATALOG_FORMAT,
-            engine::{catalog_pages::testing as pages, lock::reader_lock, testing::tree},
+            engine::{catalog_pages::testing as pages, testing::tree},
         };
         let fx = fixture().await?;
         let cfg = fx.other_host("recovery-with-peer")?;
         let peer = cfg.join("peer.db");
-        let other = SqliteCatalog::initialize(&peer)?;
-        let peer_key = x25519_dalek::PublicKey::from([42; 32]);
-        other.save_public_key(&peer_key)?;
-        drop(other);
-        SqliteCatalog::fold_into_file(&peer)?;
-        let _peer_lock = reader_lock(&peer, true)?;
-        rusqlite::Connection::open(&peer)?.pragma_update(
-            None,
-            "user_version",
-            CATALOG_FORMAT - 1,
+        let peer_wal = cfg.join("peer.db-wal");
+        let original = fx.tmp.path().join("peer-original.db");
+        pages::snapshot(&fx.cfg, &original)?;
+        let writer = rusqlite::Connection::open(&original)?;
+        writer.execute_batch(
+            "PRAGMA user_version = 97; PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0; CREATE TABLE pending (value INTEGER);",
         )?;
+        fs::copy(&original, &peer)?;
+        fs::copy(original.with_file_name("peer-original.db-wal"), &peer_wal)?;
+        let saved = (fs::read(&peer)?, fs::read(&peer_wal)?);
 
         let snapshot = fx.tmp.path().join("published-image");
         pages::snapshot(&fx.cfg, &snapshot)?;
@@ -3424,10 +3381,11 @@ mod tests {
         let ident = read_marker(&keys.catalog_key, &marker)?;
         let (head, _) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
         let before = tree(from)?;
-        assert_eq!(recovery_public_key(&peer)?, peer_key);
         let recovered = fx.recover(&cfg, from, Some(2), &fx.phrase).await?;
         assert_eq!((recovered.generation, recovered.version), (2, 1));
         assert_eq!(tree(from)?, before);
+        assert_eq!((fs::read(&peer)?, fs::read(&peer_wal)?), saved);
+        assert!(!cfg.join("peer.db-shm").try_exists()?);
         let local = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
         assert_eq!(local.format()?, CATALOG_FORMAT);
         let source = local

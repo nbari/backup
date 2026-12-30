@@ -59,7 +59,7 @@ pub(crate) async fn lock_backup(
     name: &str,
     wait: bool,
 ) -> Result<CatalogLock> {
-    crate::db::sqlite::admission::refuse_release05_if_known(
+    crate::db::sqlite::admission::refuse_unsupported_if_known(
         &globals.home.join(format!("{name}.db")),
     )?;
     CatalogLock::acquire(&globals.home, name, wait, |busy| {

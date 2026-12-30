@@ -24,6 +24,7 @@ fn private_backup() -> Result<FileBackup> {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn missing_attribute_observations_are_refreshed_without_reading_content() -> Result<()> {
     let backup = private_backup()?;
     let path = backup.src.join("a.txt");
@@ -41,7 +42,7 @@ async fn missing_attribute_observations_are_refreshed_without_reading_content() 
     let db_path = backup.cfg.join("t.db");
     let db = Connection::open(&db_path)?;
     db.execute_batch(
-        "UPDATE Entries SET attrs_id = NULL, attrs_state = 0, attrs_system = NULL,
+        "UPDATE Entries SET attrs_id = NULL, attrs_capture = 0, attrs_state = 4, acl_state = 4, attrs_system = NULL,
             access_acl = 0, default_acl = 0, attrs_missing = 0;
          UPDATE StatCache SET attrs_seen = 0;
          DELETE FROM AttributeSets;",
@@ -62,8 +63,8 @@ async fn missing_attribute_observations_are_refreshed_without_reading_content() 
     assert_eq!((refreshed.read_files, refreshed.stored_packs), (0, 0));
     let rows = db
         .prepare(
-            "SELECT kind, attrs_state, first_version, attrs_seen
-         FROM Entries LEFT JOIN StatCache USING (entry_id) WHERE last_version IS NULL
+            "SELECT kind, attrs_capture, first_version, attrs_seen
+         FROM Entries LEFT JOIN StatCache USING (entry_id) WHERE is_active = 1
          ORDER BY kind, name",
         )?
         .query_map([], |row| {
@@ -80,9 +81,23 @@ async fn missing_attribute_observations_are_refreshed_without_reading_content() 
         [
             ("dir".to_owned(), 1, refreshed.version, None),
             ("file".to_owned(), 1, refreshed.version, Some(true)),
-            ("file".to_owned(), 0, initial.version, Some(true)),
+            ("file".to_owned(), 1, refreshed.version, Some(true)),
         ]
     );
+    let states = db
+        .prepare(
+            "SELECT first_version, attrs_state, acl_state FROM Entries
+         WHERE name = x'612e747874' ORDER BY first_version",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(states, [(initial.version, 4, 4), (refreshed.version, 1, 0)]);
     let sets = || -> Result<i64> {
         Ok(db.query_row("SELECT count(*) FROM AttributeSets", [], |row| row.get(0))?)
     };
@@ -99,6 +114,7 @@ async fn missing_attribute_observations_are_refreshed_without_reading_content() 
     );
     let history = db.prepare(
         "SELECT first_version, last_version, data FROM Entries JOIN AttributeSets ON set_id = attrs_id
+         LEFT JOIN Ends USING (entry_id)
          WHERE name = x'612e747874' ORDER BY first_version",
     )?.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Vec<u8>>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -244,7 +260,7 @@ async fn a_weak_content_hit_cannot_assert_a_new_acl() -> Result<()> {
         Ok(db.query_row(
             "SELECT access_acl, attrs_id IS NOT NULL, attrs_seen
              FROM Entries JOIN StatCache USING (entry_id)
-             WHERE name = x'612e747874' AND last_version IS NULL",
+             WHERE name = x'612e747874' AND is_active = 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?)
@@ -267,7 +283,7 @@ async fn a_weak_content_hit_cannot_assert_a_new_acl() -> Result<()> {
     }
     assert_eq!(
         db.query_row(
-            "SELECT default_acl FROM Entries WHERE kind='dir' AND last_version IS NULL",
+            "SELECT default_acl FROM Entries WHERE kind='dir' AND is_active = 1",
             [],
             |row| row.get::<_, i64>(0)
         )?,
@@ -350,7 +366,7 @@ async fn torn_content_retains_a_stable_attribute_look_without_cache_credit() -> 
         HOOKS.scope(hooks.clone(), backup.run()).await?;
         for (name, access, has_acl) in cases {
             let current = db.query_row(
-                "SELECT torn, attrs_state, access_acl, attrs_seen, data
+                "SELECT state = 1, attrs_capture, access_acl, attrs_seen, data
                  FROM Entries JOIN StatCache USING (entry_id)
                  LEFT JOIN AttributeSets ON set_id = attrs_id WHERE name = ?1",
                 [name.as_bytes()],
@@ -489,7 +505,7 @@ async fn missing_attribute_entries_are_reported_even_when_the_look_is_cached() -
 
 #[tokio::test]
 async fn a_refused_attribute_open_keeps_content_and_only_current_metadata() -> Result<()> {
-    use crate::utils::stat::Unchecked;
+    use crate::utils::stat::{Observed, Unchecked};
     let backup = private_backup()?;
     let file = File::open(backup.src.join("a.txt"))?;
     fsetxattr(&file, "user.keep", b"first", XattrFlags::empty())?;
@@ -498,8 +514,8 @@ async fn a_refused_attribute_open_keeps_content_and_only_current_metadata() -> R
     let db = Connection::open(backup.cfg.join("t.db"))?;
     db.execute_batch(
         "UPDATE StatCache SET attrs_seen = 0;
-         UPDATE Entries SET attrs_state = 0, attrs_system = NULL, access_acl = 0
-         WHERE kind = 'file' AND name != x'612e747874' AND last_version IS NULL;",
+         UPDATE Entries SET attrs_capture = 0, attrs_state = 4, acl_state = 4, attrs_system = NULL, access_acl = 0
+         WHERE kind = 'file' AND name != x'612e747874' AND is_active = 1;",
     )?;
     let hooks = Hooks {
         attribute_open: Some(Arc::new(|_| {
@@ -509,9 +525,9 @@ async fn a_refused_attribute_open_keeps_content_and_only_current_metadata() -> R
     };
     let current = || -> Result<(i64, i64, i64, i64, bool)> {
         Ok(db.query_row(
-            "SELECT first_version, attrs_state, attrs_missing, access_acl, attrs_seen
+            "SELECT first_version, attrs_capture, attrs_missing, access_acl, attrs_seen
              FROM Entries JOIN StatCache USING (entry_id)
-             WHERE name = x'612e747874' AND last_version IS NULL",
+             WHERE name = x'612e747874' AND is_active = 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?)
@@ -523,18 +539,34 @@ async fn a_refused_attribute_open_keeps_content_and_only_current_metadata() -> R
     assert_eq!(current()?, (initial.version, 1, 0, 1, false));
     assert_eq!(
         db.query_row(
-            "SELECT count(*) FROM Entries WHERE attrs_state = 0 AND last_version IS NULL",
+            "SELECT count(*) FROM Entries WHERE attrs_capture = 0 AND is_active = 1",
             [],
             |r| r.get::<_, i64>(0),
         )?,
         1
     );
     fsetxattr(&file, "user.keep", b"second", XattrFlags::empty())?;
+    // Exercise a weak hit even on volumes that do not identify themselves.
+    // The scanner refuses to ignore ctime on those volumes.
+    let actual = Observed::of(&file.metadata()?).signature;
+    db.execute(
+        "UPDATE StatCache SET ctime_ns = ?1, ino = ~ino WHERE entry_id IN (
+             SELECT entry_id FROM Entries WHERE name = x'612e747874' AND is_active = 1
+         )",
+        [actual.ctime_ns],
+    )?;
     let mut request = backup.request(None)?;
-    request.unchecked = Unchecked::CTIME;
+    request.unchecked = Unchecked::INO;
     let changed = HOOKS.scope(hooks, run(request)).await?;
     assert_eq!((changed.read_files, changed.stored_packs), (0, 0));
     assert_eq!(current()?, (changed.version, 2, 2, 3, false));
+    let states: (u8, u8, u8) = db.query_row(
+        "SELECT attrs_state, acl_state, flags_state FROM Entries
+         WHERE name = x'612e747874' AND is_active = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(states, (3, 3, 4));
     backup.catalog()?.check()?;
     Ok(())
 }

@@ -260,7 +260,7 @@ Every command takes `-c DIR` for another configuration directory than
 | Is it up to date? Monitoring | [Where a backup stands](docs/monitoring.md) |
 | Run it every night | [Schedules](docs/schedules.md) |
 | Share the list of files | [Exporting the history](docs/exporting.md) |
-| New releases | [Catalog format and upgrades](docs/upgrading.md) |
+| A catalog that needs rollback | [Interrupted catalog writes](docs/recovery.md#interrupted-catalog-writes) |
 | Keys and what they open | [Security model](docs/security.md) |
 | Build, test and release | [Development](docs/development.md) |
 

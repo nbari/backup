@@ -401,6 +401,69 @@ backup is handed off again or pruned:
 /usr/local/bin/backup -c "{CONFIG}" verify "{NAME}"
 ```
 
+## Interrupted catalog writes
+
+**If SQLite says the catalog needs rollback processing**, leave the
+catalog and its sidecars (including `NAME.db-journal`) together. The owner
+can try `backup run NAME` in a writable configuration. An interrupted
+transaction in DELETE mode can leave a hot rollback journal. A writer
+retries the read-only probe while
+holding both backup locks. Before opening either lock file for writing,
+it refuses a lock that names the catalog or its rollback journal. Readers
+and writers check the journal name without following links before probing:
+if present it must be a regular file. A reader can still open a catalog
+whose journal name is too long to exist in its directory. Other lookup
+errors are not treated as absence. When run as root they also require
+the journal to match the catalog's owner and group, with neither set-user-ID
+nor set-group-ID set. This keeps a read-only probe from changing the journal's
+ownership or permissions. The check and the open are separate: the
+configuration directory and its ancestors must be trusted not to replace
+the checked names in between.
+A hot DELETE journal can hide the committed format. The writer can
+determine it on a private copy under both locks. An unsupported format
+found in that trial leaves the live catalog and journal intact.
+
+If SQLite still asks for rollback, the writer
+looks for an isolated pair: a nonempty catalog with no other hard link
+and a distinct rollback journal, both regular files owned by the caller.
+There must be no `-wal` or `-shm` entry, even an empty file or dangling
+link. The journal must have a recognizable first header, supported page
+and sector sizes, a plausible original size, and no trailer that could
+name a super-journal.
+
+For a pair on the configuration filesystem that passes these checks, the
+writer first tries rollback on a private copy under both locks. It
+needs space in the configuration directory for both files, possible growth
+of the recovered catalog and filesystem overhead. It reports the input
+size and available space when known, even if closing an input fails; this is
+not a reservation. Only a complete, successful trial yields a format eligible
+for live recovery: the copy must reproduce the same read-only rollback error,
+roll back on a writable page-one read, close, and classify as a marked
+catalog of the current format on a fresh read-only connection. A trusted
+link above the configuration directory is allowed. Cleanup tries each
+owned file independently and reports any remaining entries it can identify. A failed trial is not reused.
+If the process is killed, its private `.backup-scratch-rollback-*`
+directory may remain; a later trial reports it and starts afresh.
+
+Before writing, the owner’s command checks that both spellings of the
+configuration directory still name the directory it holds. It checks the catalog
+and journal names without following links against the open files and their
+original identities, ownership, modes, link counts, lengths and nanosecond
+modification and change times. It again requires both `-wal` and `-shm` to be
+absent. A failed check or input close stops before a writable live open.
+
+The writer then opens the original catalog name once for rollback, without
+creating it, following a link or switching modes. It reads page one, closes,
+and classifies the live catalog afresh, read-only. Only exact agreement with
+the trial permits the command’s ordinary work while both locks stay held. If this live attempt fails, **the catalog may already
+have been rolled back**. Keep it and its sidecars together. The command does not
+retry playback or reinstall a copy. Readers only give advice; they never try
+rollback, including `run --dry-run` and an `edit` that changes nothing.
+
+This identifies the pager’s recovered state of an undisturbed, correctly paired
+marked current catalog. Keep the files together for offline recovery if
+their origin is uncertain.
+
 ## Rehearse recovery at a shared S3 bucket
 
 The recovery drill is not a backup command. Start an AWS or R2 drill only

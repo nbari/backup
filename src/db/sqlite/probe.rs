@@ -17,53 +17,34 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     open_at(fs::CWD, &resolved, &resolved)
 }
 
-pub(super) fn open_identity(path: &Path) -> Result<Connection> {
-    let resolved = path.canonicalize()?;
-    let conn = checked_open(fs::CWD, &resolved, &resolved)?;
-    if release05_mode(&conn) == Some(Release05Mode::Wal) {
-        let mut wal = resolved.as_os_str().to_owned();
-        wal.push("-wal");
-        let no_pending_wal = match std::fs::symlink_metadata(wal) {
-            Ok(stat) => stat.is_file() && stat.len() == 0,
-            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
-        };
-        if no_pending_wal {
-            return Ok(Connection::open_with_flags(
-                super::unchanging(&resolved),
-                super::READ_UNCHANGING,
-            )?);
-        }
-    }
-    Ok(conn)
-}
-
 pub(super) fn open_at(directory: impl AsFd, entry: &Path, path: &Path) -> Result<Connection> {
     let conn = checked_open(directory, entry, path)?;
-    if release05_mode(&conn) == Some(Release05Mode::Wal) {
-        super::CatalogFormat::Release05.require_current()?;
+    if let Some((JournalMode::Wal, format)) = header_format(&conn) {
+        format.require_current()?;
     }
     Ok(conn)
 }
 
-/// Refuse an old catalog before a writer touches its locks. An inconclusive
-/// look leaves admission, including a possible private rollback trial, to
-/// the writer holding the locks.
-pub(crate) fn refuse_release05_if_known(path: &Path) -> Result<()> {
-    let mode = (|| {
+/// Refuse a recognizable incompatible catalog before touching the writer locks.
+/// A hot rollback journal can hide the committed format. Leave that case to
+/// the private rollback trial under the existing admission locks.
+pub(crate) fn refuse_unsupported_if_known(path: &Path) -> Result<()> {
+    let classification = (|| {
         let path = path.canonicalize().ok()?;
         if !std::fs::metadata(&path).ok()?.is_file() {
             return None;
         }
         let conn = checked_open(fs::CWD, &path, &path).ok()?;
-        match release05_mode(&conn)? {
-            Release05Mode::Wal => Some(super::CatalogFormat::Release05),
-            Release05Mode::Delete => super::classify(&conn).ok(),
+        match header_format(&conn)? {
+            (JournalMode::Wal, format) => Some(format),
+            (
+                JournalMode::Delete,
+                super::CatalogFormat::TooOld(_) | super::CatalogFormat::Newer(_),
+            ) => super::classify(&conn).ok(),
+            _ => None,
         }
     })();
-    if mode == Some(super::CatalogFormat::Release05) {
-        super::CatalogFormat::Release05.require_current()?;
-    }
-    Ok(())
+    classification.map_or(Ok(()), super::CatalogFormat::require_current)
 }
 
 fn checked_open(directory: impl AsFd, entry: &Path, path: &Path) -> Result<Connection> {
@@ -114,19 +95,16 @@ fn check_journal(directory: impl AsFd, entry: &Path, path: &Path) -> Result<()> 
     Ok(())
 }
 
-// A WAL reader can write shared memory even on a read-only connection.
-// A 0.5.x WAL catalog was stamped before it entered WAL mode. There is
-// no transition across the release boundary, so refuse its main header
-// before SQLite can touch the sidecars. An immutable open reports DELETE
-// even for a WAL file and ignores hot journals. A DELETE file still needs
-// the pager and possibly a rollback trial because page one may be uncommitted.
-#[derive(Debug, PartialEq, Eq)]
-enum Release05Mode {
+// SQLite can change shared memory even on a read-only WAL connection.
+// Check the main header before the pager runs. The catalog format is set
+// at creation and backup never changes it in place. A rollback-mode file
+// still needs the pager because its main header may be uncommitted.
+enum JournalMode {
     Wal,
     Delete,
 }
 
-fn release05_mode(conn: &Connection) -> Option<Release05Mode> {
+fn header_format(conn: &Connection) -> Option<(JournalMode, super::CatalogFormat)> {
     const HEADER_LEN: i32 = 72;
     let mut file = std::ptr::null_mut::<ffi::sqlite3_file>();
     // SAFETY: this opcode writes one sqlite3_file pointer into the supplied
@@ -157,17 +135,20 @@ fn release05_mode(conn: &Connection) -> Option<Release05Mode> {
     }
     let version = i64::from(i32::from_be_bytes(header.get(60..64)?.try_into().ok()?));
     let mark = i64::from(i32::from_be_bytes(header.get(68..72)?.try_into().ok()?));
-    if !header.starts_with(b"SQLite format 3\0")
-        || mark != super::APPLICATION_ID
-        || !super::RELEASE_05_FORMATS.contains(&version)
-    {
+    if !header.starts_with(b"SQLite format 3\0") {
         return None;
     }
-    match header.get(18..20)? {
-        [2, 2] => Some(Release05Mode::Wal),
-        [1, 1] => Some(Release05Mode::Delete),
-        _ => None,
-    }
+    let mode = match header.get(18..20)? {
+        [2, 2] => JournalMode::Wal,
+        [1, 1] => JournalMode::Delete,
+        _ => return None,
+    };
+    let format = if mark == super::APPLICATION_ID {
+        super::CatalogFormat::marked(version)
+    } else {
+        super::CatalogFormat::Foreign
+    };
+    Some((mode, format))
 }
 
 pub(super) fn impossible_journal(err: Errno, directory: impl AsFd, journal: &Path) -> bool {
@@ -259,61 +240,6 @@ mod tests {
             let (_, conn) =
                 sqlite::unchanging_connection(&path, anyhow::anyhow!("plain probe refused"))?;
             assert_eq!(sqlite::format_number(&conn)?, sqlite::CATALOG_FORMAT);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn immutable_probe_cannot_distinguish_release_05_wal_from_delete() -> Result<()> {
-        let home = crate::engine::testing::temp_config()?;
-        let path = home.path().join("t.db");
-        let plain = || Connection::open_with_flags(&path, super::super::READ_ONLY);
-        let immutable = || {
-            Connection::open_with_flags(
-                super::super::unchanging(&path),
-                super::super::READ_UNCHANGING,
-            )
-        };
-        for (bytes, empty) in [(&b""[..], true), (&b"SQLite format 3\0"[..], false)] {
-            std::fs::write(&path, bytes)?;
-            assert_eq!(release05_mode(&plain()?), None);
-            let classification = super::super::classify(&immutable()?);
-            if empty {
-                assert_eq!(classification?, super::super::CatalogFormat::Foreign);
-            } else {
-                assert!(classification.is_err());
-            }
-            assert_eq!(std::fs::read(&path)?, bytes);
-            assert_eq!(std::fs::read_dir(home.path())?.count(), 1);
-        }
-        std::fs::remove_file(&path)?;
-        let conn = Connection::open(&path)?;
-        conn.execute_batch("CREATE TABLE example(value INTEGER); PRAGMA user_version = 49;")?;
-        assert_eq!(release05_mode(&plain()?), None);
-        assert_eq!(
-            super::super::classify(&immutable()?)?,
-            super::super::CatalogFormat::Foreign
-        );
-        conn.pragma_update(None, "application_id", super::super::APPLICATION_ID)?;
-        conn.close().map_err(|(_, err)| err)?;
-
-        for mode in [Release05Mode::Delete, Release05Mode::Wal] {
-            if mode == Release05Mode::Wal {
-                Connection::open(&path)?.pragma_update(None, "journal_mode", "wal")?;
-            }
-            let before = std::fs::read(&path)?;
-            assert_eq!(release05_mode(&plain()?), Some(mode));
-            let conn = immutable()?;
-            assert_eq!(
-                super::super::classify(&conn)?,
-                super::super::CatalogFormat::Release05
-            );
-            assert_eq!(
-                conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?,
-                "delete"
-            );
-            assert_eq!(std::fs::read(&path)?, before);
-            assert_eq!(std::fs::read_dir(home.path())?.count(), 1);
         }
         Ok(())
     }

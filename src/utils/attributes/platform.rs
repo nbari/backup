@@ -21,6 +21,10 @@ pub(super) fn no_data(err: &io::Error) -> bool {
     err.raw_os_error() == Some(NO_DATA)
 }
 
+pub(super) fn unsupported(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported || err.raw_os_error() == Some(libc::ENOSYS)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) const SYSTEM: u8 = super::policy::LINUX;
 #[cfg(target_os = "macos")]

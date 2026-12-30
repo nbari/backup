@@ -16,9 +16,10 @@ fn growth_uses_recent_nonempty_generations_and_leaves_out_the_first_full_run() -
         "INSERT INTO Destinations (dest_id, kind, target, ident) VALUES
             (1, 'filesystem', '/a', randomblob(16)), (2, 'filesystem', '/b', randomblob(16));
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<15)
-         INSERT INTO Versions (version_id, timestamp, completed_at, needs_gen)
-         SELECT i, i, i, i FROM n;
-         UPDATE Versions SET completed_at = NULL, pruned = 1 WHERE version_id = 1;
+         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
+         SELECT i, i, i, i, i FROM n;
+         INSERT INTO PrunedVersions (version_id, needs_gen) SELECT version_id, needs_gen FROM Versions WHERE version_id = 1;
+         DELETE FROM Versions WHERE version_id = 1;
          INSERT INTO Packs (pack_id, hash, len) VALUES
             (1, randomblob(32), 10000), (2, randomblob(32), 5000),
             (3, randomblob(32), 100), (4, randomblob(32), 99), (5, randomblob(32), 80),
@@ -69,7 +70,12 @@ const HELD_PATH: &[&str] = &["d", "Destinations", "Versions", "Generations"];
 /// through whole.
 fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
     vec![
-        ("version counts", VERSION_COUNTS.to_owned(), true, HELD_PATH),
+        (
+            "version counts",
+            VERSION_COUNTS.to_owned(),
+            true,
+            &["Versions", "PrunedVersions"],
+        ),
         ("latest version", LATEST.to_owned(), true, HELD_PATH),
         ("version seals", VERSION_SEALS.to_owned(), true, HELD_PATH),
         (
@@ -159,8 +165,9 @@ fn counted(conn: &Connection, dest: i64, version: i64) -> Result<Coverage> {
             "SELECT cc.chunk_id, c.size FROM Entries AS e
              JOIN ContentChunks AS cc ON cc.content_id = e.content_id
              JOIN Chunks AS c ON c.chunk_id = cc.chunk_id
+             LEFT JOIN Ends AS x USING (entry_id)
              WHERE e.kind = 'file' AND e.first_version <= ?1
-               AND (e.last_version IS NULL OR e.last_version >= ?1)",
+               AND (x.last_version IS NULL OR x.last_version >= ?1)",
         )?
         .query_map([version], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;

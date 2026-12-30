@@ -94,6 +94,10 @@ impl Selection {
         self.files.len() + self.others.len() + self.above.len()
     }
 
+    pub(crate) fn carried_files(&self) -> usize {
+        self.files.iter().filter(|file| file.state >= 2).count()
+    }
+
     pub(crate) fn torn_paths(&self) -> crate::engine::verify::Sample<PathBuf> {
         self.files
             .iter()
@@ -2850,6 +2854,8 @@ mod tests {
                     path: PathBuf::from("/src"),
                     subtree: true,
                     reason: "not read".to_string(),
+                    reason_code: 0,
+                    kind: crate::db::sqlite::UnreadKind::Other,
                 }],
                 mounts: &[],
                 let_go: &[],
@@ -3066,7 +3072,7 @@ mod tests {
             let rows = conn
                 .prepare(
                     "SELECT name, entry_id, link_group FROM Entries
-                     WHERE last_version IS NULL AND kind = 'file' ORDER BY name",
+                     WHERE is_active = 1 AND kind = 'file' ORDER BY name",
                 )?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3170,7 +3176,7 @@ mod tests {
             let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
             Ok(conn.query_row(
                 "SELECT entry_id, link_group FROM Entries
-                 WHERE name = ?1 AND last_version IS NULL",
+                 WHERE name = ?1 AND is_active = 1",
                 [name.as_bytes()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?)
@@ -3222,7 +3228,7 @@ mod tests {
         conn.execute("INSERT OR IGNORE INTO Paths (path) VALUES (x'2f')", [])?;
         conn.execute(
             "INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
-                                  mtime_sec, mtime_nsec, torn)
+                                  mtime_sec, mtime_nsec, state)
              SELECT path_id, x'', 'dir', ?1, ?2, ?3, ?4, 1700000000, 0, 0
              FROM Paths WHERE path = x'2f'",
             rusqlite::params![

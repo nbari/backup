@@ -99,21 +99,23 @@ const LAST_WHOLE_READINGS: &str = "
     ), whole AS MATERIALIZED (
         SELECT t.path_id, t.name, (
             SELECT max((
-                SELECT x.version_id FROM mark.Expired AS x
-                WHERE x.version_id BETWEEN e.first_version
-                      AND coalesce(e.last_version, 9223372036854775807)
-                ORDER BY x.version_id DESC LIMIT 1
+                SELECT expired.version_id FROM mark.Expired AS expired
+                WHERE expired.version_id BETWEEN e.first_version
+                      AND coalesce(x.last_version, 9223372036854775807)
+                ORDER BY expired.version_id DESC LIMIT 1
             ))
-            FROM Entries AS e INDEXED BY idx_entries_path_history
-            WHERE e.path_id = t.path_id AND e.name = t.name AND e.kind = 'file' AND e.torn = 0
+            FROM Entries AS e INDEXED BY sqlite_autoindex_Entries_1
+            LEFT JOIN Ends AS x USING (entry_id)
+            WHERE e.path_id = t.path_id AND e.name = t.name AND e.kind = 'file' AND e.state NOT IN (1, 3)
         ) AS version
         FROM torn_paths AS t
         WHERE NOT EXISTS (
-            SELECT 1 FROM Entries AS e INDEXED BY idx_entries_path_history
-            WHERE e.path_id = t.path_id AND e.name = t.name AND e.kind = 'file' AND e.torn = 0
+            SELECT 1 FROM Entries AS e INDEXED BY sqlite_autoindex_Entries_1
+            LEFT JOIN Ends AS x USING (entry_id)
+            WHERE e.path_id = t.path_id AND e.name = t.name AND e.kind = 'file' AND e.state NOT IN (1, 3)
               AND (SELECT k.version_id FROM mark.Kept AS k
                    WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1)
-                  <= coalesce(e.last_version, 9223372036854775807)
+                  <= coalesce(x.last_version, 9223372036854775807)
         )
     )
     SELECT p.path, w.name, w.version FROM whole AS w
@@ -219,10 +221,10 @@ fn plan_data_version(conn: &Connection) -> Result<i64> {
 const LATEST_COMPLETED: &str =
     "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL";
 
-const VERSIONS_BY_COMPLETION: &str = "SELECT version_id, completed_at
+const VERSIONS_BY_COMPLETION: &str = "SELECT version_id, coalesce(as_of, completed_at)
     FROM Versions INDEXED BY idx_versions_completed
     WHERE completed_at IS NOT NULL
-    ORDER BY completed_at DESC, version_id DESC";
+    ORDER BY coalesce(as_of, completed_at) DESC, version_id DESC";
 
 // A recorded credit names an exact acknowledged head. Showing it
 // here needs no reads of the closure at the destination.
@@ -267,7 +269,8 @@ const ONLY_DATED_WAITS: &str = "SELECT count(*) > 0
     WHERE i.ident = ?2 AND i.active = 1 AND i.state = 'pending'";
 
 const NO_HISTORY_OR_HEADS: &str = "SELECT
-    NOT EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL OR pruned = 1)
+    NOT EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL
+                UNION ALL SELECT 1 FROM PrunedVersions)
     AND NOT EXISTS (SELECT 1 FROM Destinations WHERE floor_gen > 0)
     AND NOT EXISTS (SELECT 1 FROM PublicationHeads)";
 
@@ -737,7 +740,7 @@ mod tests {
         let writer = SqliteCatalog::initialize(&path)?;
         let conn = Connection::open(&path)?;
         conn.execute_batch(
-            "INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (1, 10, 1), (2, 15, 1);
+            "INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen) VALUES (1, 10, 10, 1), (2, 15, 15, 1);
              INSERT INTO Destinations (dest_id, kind, target, ident)
              VALUES (1, 'filesystem', '/one', zeroblob(16));
              INSERT INTO Packs (pack_id, hash, len) VALUES (1, zeroblob(32), 1000);
@@ -764,7 +767,7 @@ mod tests {
                         ..
                     } => conn.execute_batch(
                         "BEGIN;
-                     INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (3, 20, 1);
+                     INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen) VALUES (3, 20, 20, 1);
                      INSERT INTO Destinations (kind, target, ident)
                      VALUES ('filesystem', '/two', randomblob(16));
                      UPDATE WriteIntents SET state = 'conflict';
