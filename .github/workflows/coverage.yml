@@ -36,9 +36,31 @@ jobs:
       - name: Install grcov
         run: if [[ ! -e ~/.cargo/bin/grcov ]]; then cargo install grcov --version 0.10.9 --locked; fi
 
+      # Tests kill the program at chosen points, and one profile cut short by that makes
+      # the merge of all of them fail. Many damaged profiles have another cause.
+      - name: Leave out damaged profiles
+        run: |
+          set -o pipefail
+          tool="$(rustc --print target-libdir)/../bin/llvm-profdata"
+          test -x "$tool"
+          total=$(find . -name '*.profraw' -print0 | tr -cd '\0' | wc -c)
+          # Merging each alone refuses what the merge of all would refuse.
+          find . -name '*.profraw' -print0 |
+            TOOL="$tool" xargs -0 -r -P 4 -n 1 sh -c '"$TOOL" merge --failure-mode=any --sparse -o /dev/null "$1" > /dev/null 2>&1 || printf "%s\0" "$1"' sh > "$RUNNER_TEMP/damaged"
+          damaged=$(tr -cd '\0' < "$RUNNER_TEMP/damaged" | wc -c)
+          echo "$damaged of $total profiles are damaged and left out"
+          [ $((damaged * 50)) -le "$total" ]
+          xargs -0 -r rm -- < "$RUNNER_TEMP/damaged"
+
+      # grcov ends well without a report too, and the job then showed nothing wrong.
       - name: Run grcov
-        run: grcov . --binary-path target/debug/ -s . -t lcov --branch --ignore-not-existing
-          --ignore '../**' --ignore '/*' -o coverage.lcov
+        run: |
+          grcov . --binary-path target/debug/ -s . -t lcov --branch --ignore-not-existing \
+            --ignore '../**' --ignore '/*' -o coverage.lcov
+          awk -F'[:,]' '/^DA:/ { all++; if ($3 > 0) hit++ }
+            END { if (!all) { print "the report has no lines"; exit 1 }
+                  printf "%.2f %% of %d lines covered\n", 100 * hit / all, all
+                  if (100 * hit / all < 90) { print "at least 90 % is the rule"; exit 1 } }' coverage.lcov
 
       - name: Upload to codecov.io
         if: env.CODECOV_TOKEN != ''
