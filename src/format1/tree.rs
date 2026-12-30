@@ -507,7 +507,7 @@ impl CommitmentKey {
 macro_rules! sealing_material {
     ($key:ident) => {
         impl $key {
-            /// Borrow the key for the corresponding sealed object.
+            /// Borrow the bytes of the key.
             #[must_use]
             pub fn expose_secret(&self) -> &[u8] {
                 self.bytes()

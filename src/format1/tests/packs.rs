@@ -201,9 +201,18 @@ fn a_full_pack_streams_in_bounded_memory() -> TestResult {
     }
 
     let encoding = vec![7; MAX_ENCODING_LEN];
+    let scratch = tempfile::tempdir()?;
+    #[cfg(target_os = "linux")]
+    let start = peak_rss_kib()?;
+    // Load the code, and the counters of a coverage build, before measuring.
+    let mut warm = PackWriter::new(BoundedIo(tempfile::tempfile_in(scratch.path())?))?;
+    let entry = warm.append(&[7; 1024])?;
+    let (mut file, digest) = warm.finish()?;
+    digest.extent.check_encodings([entry])?;
+    file.0.rewind()?;
+    digest.verify(file)?;
     #[cfg(target_os = "linux")]
     let before = peak_rss_kib()?;
-    let scratch = tempfile::tempdir()?;
     let mut pack = PackWriter::new(BoundedIo(tempfile::tempfile_in(scratch.path())?))?;
     let mut entries = Vec::new();
     while !pack.is_full() {
@@ -227,6 +236,10 @@ fn a_full_pack_streams_in_bounded_memory() -> TestResult {
             increase <= 12 * 1024,
             "{increase} KiB beyond caller's encoding buffer"
         );
+        // The small pack must not have filled a buffer the size of a full one.
+        let total = after.saturating_sub(start);
+        println!("peak RSS increase with the small pack {total} KiB");
+        assert!(total <= 24 * 1024, "{total} KiB with the small pack");
     }
     Ok(())
 }
