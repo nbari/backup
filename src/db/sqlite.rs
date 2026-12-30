@@ -12,7 +12,7 @@ use r2d2::{ManageConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-    types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef},
+    types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef},
 };
 use scheduled_thread_pool::{OnPoolDropBehavior, ScheduledThreadPool};
 use std::{
@@ -173,8 +173,8 @@ impl ScannedFile {
 /// A content id is bound and read as its 32 bytes, the one place the catalog
 /// converts it; a value of another length is refused.
 impl ToSql for ContentId {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_bytes())))
+    fn to_sql(&self, column: Assign) -> rusqlite::Result<()> {
+        self.as_bytes().to_sql(column)
     }
 }
 
@@ -3402,7 +3402,7 @@ fn needs_rollback(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<rusqlite::Error>(),
         Some(rusqlite::Error::SqliteFailure(failure, _))
-            if failure.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+            if failure.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
     )
 }
 
@@ -3525,7 +3525,7 @@ fn wants_to_recover(err: &anyhow::Error) -> bool {
         err.downcast_ref::<rusqlite::Error>(),
         Some(rusqlite::Error::SqliteFailure(failure, _))
             if matches!(
-                failure.extended_code,
+                failure.extended_code.get(),
                 rusqlite::ffi::SQLITE_READONLY_ROLLBACK | rusqlite::ffi::SQLITE_READONLY_RECOVERY
             )
     )

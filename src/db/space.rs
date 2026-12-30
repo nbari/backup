@@ -47,7 +47,7 @@ fn sqlite_full(cause: &(dyn std::error::Error + 'static)) -> bool {
 fn sqlite_shmsize(cause: &(dyn std::error::Error + 'static)) -> bool {
     matches!(cause.downcast_ref::<rusqlite::Error>(),
             Some(rusqlite::Error::SqliteFailure(failure, _))
-                if failure.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE)
+                if failure.extended_code.get() == rusqlite::ffi::SQLITE_IOERR_SHMSIZE)
 }
 
 fn full(err: &Error) -> bool {

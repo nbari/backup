@@ -157,7 +157,7 @@ fn retries(hot: &Hot<'_>, dir: &Path, main: &[u8], journal: &[u8]) -> Result<()>
             None => {
                 let err = refusal(result)?;
                 assert!(
-                    matches!(err.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if f.extended_code == ffi::SQLITE_NOTADB),
+                    matches!(err.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if f.extended_code.get() == ffi::SQLITE_NOTADB),
                     "{err:#}"
                 );
             }
@@ -273,7 +273,7 @@ fn ordinary_probes(hot: &Hot<'_>, dir: &Path, journal_len: usize) -> Result<()> 
     fs::write(hot.path, [0x5a; 512])?;
     let err = refusal(hot.admit())?;
     assert!(
-        matches!(err.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if f.extended_code == ffi::SQLITE_NOTADB),
+        matches!(err.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if f.extended_code.get() == ffi::SQLITE_NOTADB),
         "{err:#}"
     );
     assert_eq!(opens::take(), (1, 0));

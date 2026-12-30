@@ -9,7 +9,7 @@
 
 use crate::{db::sqlite::SqliteCatalog, utils::format::escaped_path};
 use anyhow::Result;
-use rusqlite::{Connection, Row, params, types::ToSqlOutput};
+use rusqlite::{Connection, Row, params, types::ValueRef};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 /// The number of the export format, in `PRAGMA user_version` and in
@@ -270,8 +270,8 @@ pub(super) fn shown(bytes: &[u8]) -> Option<String> {
 }
 
 /// A column of `row`, bound as it is.
-fn value<'r>(row: &'r Row<'_>, index: usize) -> rusqlite::Result<ToSqlOutput<'r>> {
-    Ok(ToSqlOutput::Borrowed(row.get_ref(index)?))
+fn value<'r>(row: &'r Row<'_>, index: usize) -> rusqlite::Result<ValueRef<'r>> {
+    row.get_ref(index)
 }
 
 /// The spelling of a column of bytes that may be NULL.

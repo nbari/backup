@@ -86,7 +86,9 @@ pub(super) fn interrupt(cfg: &Path, kind: &str) -> Result<()> {
     }
     let ro = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let probe = ro.query_row("PRAGMA main.application_id", [], |row| row.get::<_, i32>(0));
-    assert!(matches!(probe, Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code == 776));
+    assert!(
+        matches!(probe, Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code.get() == 776)
+    );
     Ok(())
 }
 
