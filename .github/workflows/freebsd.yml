@@ -40,6 +40,10 @@ jobs:
             mkdir -p /usr/local/etc/pkg/repos
             sed 's|/quarterly|/latest|' /etc/pkg/FreeBSD.conf > /usr/local/etc/pkg/repos/FreeBSD.conf
             env ASSUME_ALWAYS_YES=yes pkg install -y rust cmake-core perl5 python3 git bash
+            # The sqlite3 module of Python is a package of its own here, named after the version.
+            sqlite=$(python3 -c 'import sys; print("py%d%d-sqlite3" % sys.version_info[:2])')
+            env ASSUME_ALWAYS_YES=yes pkg install -y "$sqlite"
+            python3 -c 'import sqlite3'
             pw useradd ci -m -s /bin/sh
           # As a normal user: root reads files that the tests make unreadable.
           run: |
