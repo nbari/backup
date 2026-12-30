@@ -1,22 +1,39 @@
 # Packs and Copies
 
-Each regular file names a row in `Contents`. Its ordered `ContentChunks`
-manifest covers its size with dense sequence numbers and contiguous offsets.
+Each regular file and each indirect attribute value names a row in
+`Contents`. Form 0 has no digest or chunks. Form 1 points directly to its
+only chunk and uses that chunk's digest. Form 2 has a separate whole-content
+digest and an ordered `ContentChunks` manifest with dense sequence numbers
+and contiguous offsets. Lookups are scoped to the chunking profile.
+`ContentMap` supplies the logical chunk sequence for both nonempty forms.
 `Chunks` deduplicates by keyed hash. A chunk can have several `Encodings`,
 each with its own encoding digest, pack key and sequence number. `PackEntries`
 maps each encoding to its byte range in every pack that contains it. Reclaiming
 a pack preserves the encodings and wraps that another pack still uses. The
-catalog checks manifests, pack extents and key wraps before verification or
-publication.
+catalog checks manifests, coverage through `Packs.body_len` and key wraps
+before verification or publication. A present pack keeps every encoding in
+its map. Coverage-only encodings can outlive their chunk or key. Writable
+admission and pack and content writes check allocation floors against the
+numbers still named by pack maps and encodings. Reclamation checks those
+floors before removing the references. Recovery and scan preparation
+drop expired chunk identities that could revive unusable locations. If those
+bytes return, they get a fresh chunk number and a usable encoding while the
+old pack map still covers its physical bytes.
+
+Run checks pack locations before committing a version. Each newly live chunk
+needs a confirmed copy. An incomplete write can leave its intent and manifest
+for a retry. `run --metadata-only` applies the same check and can record a
+version with already stored data or empty files.
 
 A destination holds only what the catalog records. A chunk is held when at
 least one pack containing an encoding has a counted `PackCopies` row there.
 A version is held in `HeldVersions` once
-every distinct chunk of its file contents is covered. A run checks new
+every distinct chunk of its files and indirect attributes is covered. A run checks new
 entries against the preceding version's holding when it can and checks full
 coverage when it cannot. A new copy or a skipped destination marks holdings
 for a history check when that destination is next admitted. Repair also
-checks earlier versions.
+checks earlier versions. A history check calculates requirements once per
+chunk and propagates them through entry intervals to the retained versions.
 `VersionSeals` requires `acked_gen >= seal_gen`. The threshold covers the
 version's `needs_gen` and, for each chunk, the earliest generation that records
 a usable copy there. An incremental calculation can conservatively raise
@@ -61,6 +78,9 @@ Repair records late losses in scratch and revisits packs that could cover
 the affected destination. An uncertain read excludes that holder from
 new holdings for the repair. A planned write can confirm identical bytes
 already at its intended name.
+Repair deduplicates content candidates across missing chunks and destinations
+before checking their live references. The current-source pass seeks the
+active file and attribute indexes.
 After counted reads and late-loss revisits, repair visits each retiring pack
 once for live chunks an active destination still lacks and has not already
 batched. It tries retiring holders in destination order until a whole pack
@@ -76,11 +96,17 @@ map pinned by an intent or conflict, supplies only live missing chunks in
 fresh-salted packs. Repair leaves its old object and map as fallback and
 finishes checked replacements before probing another object. Only exact
 write-intent reconciliation counts a found pack by its old name.
+When the only copy was lost, source repair also checks recorded indirect
+attribute values on files and directories. It verifies the complete native
+value against the recorded manifest before resealing any of its chunks.
 A conflicting object stays in place and on record, and the same
 encodings are proposed again under a fresh pack name. `verify --repair` searches for pack objects with neither a counted copy nor
 a write intent, such as packs left on a destination that was removed and
 added again. Prune inventories objects for known orphan maps when it applies
-a retention rule.
+a retention rule. Repair preserves the last map and its key for a live chunk
+unless its loss was accepted. That map counts as a location for publication
+and can supply the chunk when the original destination returns. Once another
+map exists or the chunk's last version is pruned, repair can reclaim the orphan.
 Verification pages through pack copies and owed chunks. The size check reads
 a mismatched object before treating the length as damage.
 `--deep` hashes the whole pack. A sink error or an uncertain read preserves

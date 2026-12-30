@@ -133,6 +133,7 @@ impl Backup {
     async fn run(&self) -> Result<i64> {
         let keys = self.keys()?;
         Ok(run(RunBackupRequest {
+            label: None,
             name: "t".into(),
             config_dir: self.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -379,7 +380,7 @@ fn dest(catalog: &SqliteCatalog) -> Result<Destination> {
 
 fn barrier(catalog: &SqliteCatalog) -> Result<i64> {
     Ok(Connection::open(catalog.db_path())?.query_row(
-        "SELECT coalesce(max(prune_barrier_gen), 0) FROM Destinations",
+        "SELECT coalesce(max(prune_barrier_gen), 0) FROM DestinationState",
         [],
         |r| r.get(0),
     )?)

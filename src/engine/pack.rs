@@ -7,7 +7,8 @@ use crate::{
         spool::{Scratch, Spool, Spooled},
     },
     utils::chunk::{
-        ChunkHash, MAX_CHUNK_LEN, MIN_ENCODING_LEN, Sealer, framed_len, matches_header,
+        ChunkHash, MAX_CHUNK_LEN, MIN_ENCODING_LEN, PACK_MAX_ENCODINGS, Sealer, framed_len,
+        matches_header,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -20,7 +21,6 @@ pub(crate) mod repack;
 
 const SALT_LEN: usize = 16;
 const PACK_TARGET: usize = 32 << 20;
-const PACK_MAX_ENCODINGS: usize = 65_536;
 const PACK_MAX: usize = PACK_TARGET + framed_len(MAX_CHUNK_LEN);
 const CHECK_BUFFER: usize = 64 << 10;
 

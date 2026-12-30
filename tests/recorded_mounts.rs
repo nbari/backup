@@ -114,6 +114,7 @@ impl Backup {
         let keys = wkey::load_keys(&self.cfg, NAME, &self.catalog()?.public_key()?)?
             .context("missing cache")?;
         Ok(RunBackupRequest {
+            label: None,
             name: name.into(),
             config_dir: self.cfg.clone(),
             ignore_rules: IgnoreRules::none(),
@@ -783,7 +784,7 @@ async fn a_version_that_was_never_completed_does_not_end_the_guard() -> Result<(
     let backup = Backup::recovered().await?;
     backup.record_mount(&backup.source, (7, 2))?;
     rusqlite::Connection::open(backup.cfg.join(format!("{NAME}.db")))?.execute(
-        "INSERT INTO Versions (version_id, completed_at, needs_gen) VALUES (2, NULL, 1)",
+        "INSERT INTO Versions (version_id, completed_at, created_gen, needs_gen, system) VALUES (2, NULL, 1, 1, 'linux')",
         [],
     )?;
     let error = refused(backup.cli(&["run", NAME])?)?;

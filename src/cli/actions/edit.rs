@@ -29,6 +29,8 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         remove_files,
         remove_destinations,
         remove_destination_ids,
+        size_limits,
+        version_edits,
         retention,
         add_recipient,
         remove_recipient,
@@ -66,6 +68,8 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             remove_files,
             remove_destinations,
             remove_destination_ids,
+            size_limits,
+            version_edits,
             retention,
             ask_phrase: Some(Box::new(ask_phrase(&globals.home, &name))),
         })?;

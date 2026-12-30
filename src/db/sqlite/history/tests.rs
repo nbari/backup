@@ -18,7 +18,7 @@ fn catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
 }
 
 fn content(catalog: &SqliteCatalog, text: &str) -> Result<ContentId> {
-    let id = ContentId::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
+    let id = ContentId::One(ChunkHash::of(text.as_bytes(), &[0; 32]));
     let size = u64::try_from(text.len())?;
     catalog.record_content(
         &id,
@@ -31,6 +31,467 @@ fn content(catalog: &SqliteCatalog, text: &str) -> Result<ContentId> {
         })],
     )?;
     Ok(id)
+}
+
+#[test]
+fn the_checker_refuses_a_missing_destination_attempt() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    let db = Connection::open(catalog.db_path())?;
+    db.execute(
+        "INSERT INTO Destinations (kind, target) VALUES ('s3', 's3://bucket')",
+        [],
+    )?;
+    catalog.check()?;
+    db.execute("DELETE FROM DestinationAttempts", [])?;
+    let error = catalog
+        .check()
+        .err()
+        .context("missing destination attempt")?;
+    assert!(format!("{error:#}").contains("Invalid destination publication state"));
+    Ok(())
+}
+
+#[test]
+fn the_checker_refuses_malformed_utf8_in_a_destination_target() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    let db = catalog.pool.get()?;
+    db.execute(
+        "INSERT INTO Destinations (kind, target) VALUES ('s3', 'opaque spelling')",
+        [],
+    )?;
+    catalog.check()?;
+    db.execute("UPDATE Destinations SET target = CAST(x'2fff' AS TEXT)", [])?;
+    let error = catalog
+        .check()
+        .err()
+        .context("Malformed target was admitted")?;
+    assert!(format!("{error:#}").contains("Invalid destination target"));
+    Ok(())
+}
+
+#[test]
+fn the_checker_refuses_a_chunk_sequence_below_its_extant_number() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    content(&catalog, "data")?;
+    catalog.check()?;
+    let db = Connection::open(catalog.db_path())?;
+    db.execute(
+        "UPDATE sqlite_sequence SET seq = 0 WHERE name = 'Chunks'",
+        [],
+    )?;
+    let error = catalog.check().err().context("reduced chunk sequence")?;
+    assert!(format!("{error:#}").contains("below its highest allocated identifier"));
+    Ok(())
+}
+
+#[test]
+fn malformed_and_duplicate_allocation_counters_are_refused() -> Result<()> {
+    for corruption in [
+        "UPDATE sqlite_sequence SET seq = '0' WHERE name = 'Chunks'",
+        "UPDATE sqlite_sequence SET seq = 2.5 WHERE name = 'Chunks'",
+        "INSERT INTO sqlite_sequence VALUES ('Chunks', 1)",
+        "INSERT INTO sqlite_sequence VALUES ('Sources', -1)",
+    ] {
+        let (_dir, catalog) = catalog()?;
+        let db = catalog.pool.get()?;
+        db.execute(
+            "INSERT INTO Chunks (hash, size) VALUES (zeroblob(32), 1)",
+            [],
+        )?;
+        db.execute_batch(corruption)?;
+        let error = catalog
+            .check()
+            .err()
+            .with_context(|| format!("accepted {corruption}"))?;
+        assert!(format!("{error:#}").contains("allocation counter"));
+        assert!(
+            SqliteCatalog::open(catalog.db_path()).is_err(),
+            "writer accepted {corruption}"
+        );
+        let tx = db.unchecked_transaction()?;
+        assert!(
+            super::super::check::pack_and_content_counters(&tx).is_err(),
+            "reclamation accepted {corruption}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn expired_manifest_slots_reserve_their_missing_content_number() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    content(&catalog, "data")?;
+    let db = Connection::open(catalog.db_path())?;
+    db.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO ContentChunks VALUES (2, 0, 1, 0);
+         UPDATE sqlite_sequence SET seq = 2 WHERE name = 'Contents';",
+    )?;
+    catalog.check()?;
+    db.execute(
+        "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'Contents'",
+        [],
+    )?;
+    let error = catalog
+        .record_content(&ContentId::Empty, 0, [])
+        .err()
+        .context("Reassigned the content number of an expired manifest")?;
+    assert!(format!("{error:#}").contains("Contents catalog sequence"));
+    db.execute(
+        "UPDATE sqlite_sequence SET seq = 2 WHERE name = 'Contents'",
+        [],
+    )?;
+    catalog.record_content(&ContentId::Empty, 0, [])?;
+    let id: i64 = db.query_one(
+        "SELECT content_id FROM Contents WHERE form = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(id, 3);
+    catalog.check()
+}
+
+#[test]
+fn only_completed_versions_inside_an_overlap_make_it_invalid() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(
+        "INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
+         VALUES (1, 1, 1, 1, 1, 'linux'), (3, 3, 3, 3, 3, 'linux');
+         INSERT INTO Paths VALUES (1, x'2f');
+         INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid, mtime_sec, mtime_nsec)
+         VALUES (1, x'64', 'dir', 1, 448, 1, 1, 0, 0);
+         INSERT INTO Ends VALUES (1, 2);
+         INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid, mtime_sec, mtime_nsec)
+         VALUES (1, x'64', 'dir', 2, 448, 1, 1, 0, 0);",
+    )?;
+    catalog.check()?;
+    db.execute(
+        "INSERT INTO Versions (version_id, scanned_at, created_gen, needs_gen, system)
+         VALUES (2, 2, 2, 2, 'linux')",
+        [],
+    )?;
+    catalog.check()?;
+    db.execute(
+        "UPDATE Versions SET completed_at = 2 WHERE version_id = 2",
+        [],
+    )?;
+    let error = catalog
+        .check()
+        .err()
+        .context("overlap includes version 2")?;
+    assert!(format!("{error:#}").contains("overlapping version intervals"));
+
+    db.execute_batch(
+        "DELETE FROM Versions WHERE version_id = 2;
+         INSERT INTO Ends VALUES (2, 2);
+         UPDATE Ends SET last_version = 3 WHERE entry_id = 1;
+         INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid, mtime_sec, mtime_nsec)
+         VALUES (1, x'64', 'dir', 3, 448, 1, 1, 0, 0);",
+    )?;
+    let error = catalog
+        .check()
+        .err()
+        .context("overlap includes version 3 across a nested interval")?;
+    assert!(format!("{error:#}").contains("overlapping version intervals"));
+    Ok(())
+}
+
+#[test]
+fn dangling_references_are_checked_only_for_live_rows() -> Result<()> {
+    for (damage, repaired, problem) in [
+        (
+            "DELETE FROM Chunks",
+            "INSERT INTO Chunks VALUES (1, zeroblob(32), 1)",
+            "missing extent",
+        ),
+        (
+            "DELETE FROM Paths",
+            "INSERT INTO Paths VALUES (1, x'2f')",
+            "missing path",
+        ),
+        (
+            "DELETE FROM Names",
+            "INSERT INTO Names VALUES (1, 'user', x'75')",
+            "wrong name kind",
+        ),
+        (
+            "DELETE FROM LinkGroups",
+            "INSERT INTO LinkGroups VALUES (1, 1)",
+            "missing link group",
+        ),
+    ] {
+        let (_dir, catalog) = catalog()?;
+        let db = Connection::open(catalog.db_path())?;
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1, 1, 1, 1, 'linux'), (2, 2, 2, 2, 2, 'linux');
+             INSERT INTO Paths VALUES (1, x'2f');
+             INSERT INTO Names VALUES (1, 'user', x'75');
+             INSERT INTO LinkGroups VALUES (1, 1);
+             INSERT INTO Chunks VALUES (1, zeroblob(32), 1);
+             INSERT INTO Contents (form, chunk_id, size, chunks, profile) VALUES (1, 1, 1, 1, 1);
+             INSERT INTO Entries (path_id, name, kind, content_id, size, first_version,
+                                  mode, uid, gid, user_name_id, mtime_sec, mtime_nsec, link_group)
+             VALUES (1, x'66', 'file', 1, 1, 1, 448, 1, 1, 1, 0, 0, 1);
+             INSERT INTO Ends VALUES (1, 1);
+             UPDATE Versions SET completed_at = NULL WHERE version_id = 1;",
+        )?;
+        db.execute_batch(damage)?;
+        catalog
+            .check()
+            .with_context(|| format!("Expired row: {problem}"))?;
+        db.execute(
+            "UPDATE Versions SET completed_at = 1 WHERE version_id = 1",
+            [],
+        )?;
+        assert!(catalog.check().is_err(), "Live row: {problem}");
+        db.execute_batch(repaired)?;
+        catalog.check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_checker_bounds_each_historical_version_reference() -> Result<()> {
+    for (baseline, corrupt) in [
+        ("SELECT 1", "UPDATE Entries SET first_version = 100"),
+        (
+            "INSERT INTO Ends SELECT entry_id, 2 FROM Entries",
+            "UPDATE Ends SET last_version = 100",
+        ),
+        (
+            "INSERT INTO LinkGroups(first_version) VALUES (1);
+             UPDATE Entries SET link_group = (SELECT max(link_group) FROM LinkGroups)",
+            "UPDATE LinkGroups SET first_version = 100",
+        ),
+        (
+            "INSERT INTO Publications (gen, image_commitment, latest_version, state)
+             VALUES (1, zeroblob(32), 2, 'published')",
+            "UPDATE Publications SET latest_version = 100",
+        ),
+    ] {
+        let (_dir, catalog) = catalog()?;
+        let hash = content(&catalog, "data")?;
+        scan(
+            &catalog,
+            catalog.create_version()?,
+            &[ScannedFile::of("/file", hash)],
+            &[],
+        )?;
+        assert_eq!(catalog.create_version()?, 2);
+        let db = catalog.pool.get()?;
+        db.execute(
+            "UPDATE Versions SET system = 'linux', scanned_at = coalesce(scanned_at, started_at),
+                completed_at = coalesce(scanned_at, started_at)",
+            [],
+        )?;
+        db.execute_batch(baseline)?;
+        catalog.check()?;
+        db.execute(corrupt, [])?;
+        let error = catalog
+            .check()
+            .err()
+            .with_context(|| format!("Admitted {corrupt}"))?;
+        assert!(
+            format!("{error:#}").contains("below its highest allocated identifier"),
+            "{corrupt}: {error:#}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_checker_refuses_overlapping_catalog_object_ranges() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    let db = Connection::open(catalog.db_path())?;
+    db.execute_batch(
+        "INSERT INTO Destinations (kind, target) VALUES ('s3', 's3://bucket');
+         INSERT INTO CatalogObjects VALUES (1, 'piece', zeroblob(32), 1, 1, 2);",
+    )?;
+    catalog.check()?;
+    db.execute(
+        "INSERT INTO CatalogObjects VALUES (1, 'piece', zeroblob(32), 1, 2, 3)",
+        [],
+    )?;
+    let error = catalog.check().err().context("overlapping ranges")?;
+    assert!(format!("{error:#}").contains("Catalog object generation ranges overlap"));
+    Ok(())
+}
+
+#[test]
+fn the_checker_limits_resolved_paths_and_symlink_targets_in_bytes() -> Result<()> {
+    use crate::db::sqlite::MAX_PATH_BYTES;
+    let (_dir, catalog) = catalog()?;
+    let hash = content(&catalog, "data")?;
+    scan(
+        &catalog,
+        catalog.create_version()?,
+        &[ScannedFile::of("/file", hash)],
+        &[],
+    )?;
+    let db = catalog.pool.get()?;
+    let name = vec![0xff; MAX_PATH_BYTES - 1];
+    db.execute("UPDATE Entries SET name = ?1", [&name])?;
+    catalog.check()?; // joining to slash adds no second separator
+    db.execute("UPDATE Paths SET path = x'2F61'", [])?;
+    let error = catalog
+        .check()
+        .err()
+        .context("oversized resolved path was admitted")?;
+    assert!(format!("{error:#}").contains("exceeds the catalog byte limit"));
+
+    db.execute(
+        "UPDATE Entries SET name = x'6c', kind = 'symlink', content_id = NULL, size = NULL, target = ?1",
+        [vec![0xff; MAX_PATH_BYTES]],
+    )?;
+    catalog.check()?;
+    db.execute(
+        "UPDATE Entries SET target = CAST(target || x'ff' AS BLOB)",
+        [],
+    )?;
+    let error = catalog
+        .check()
+        .err()
+        .context("oversized symlink target was admitted")?;
+    assert!(format!("{error:#}").contains("exceeds the catalog byte limit"));
+    Ok(())
+}
+
+#[test]
+fn expired_entries_keep_their_byte_limits_without_resolving_paths() -> Result<()> {
+    use crate::db::sqlite::MAX_PATH_BYTES;
+    let (_dir, catalog) = catalog()?;
+    let db = Connection::open(catalog.db_path())?;
+    db.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO Versions (scanned_at, created_gen, needs_gen, system) VALUES (1, 1, 1, 'linux');
+         INSERT INTO Paths (path) VALUES (x'2f61');
+         INSERT INTO Entries (path_id, name, kind, target, first_version, mode, uid, gid, mtime_sec, mtime_nsec)
+         VALUES (1, x'66', 'symlink', x'74', 1, 448, 1, 1, 0, 0);
+         INSERT INTO Ends VALUES (1, 1);",
+    )?;
+    db.execute(
+        "UPDATE Entries SET name = ?1",
+        [vec![0xff; MAX_PATH_BYTES - 1]],
+    )?;
+    catalog.check()?;
+    db.execute("UPDATE Versions SET completed_at = 1", [])?;
+    let err = catalog
+        .check()
+        .err()
+        .context("Accepted oversized live path")?;
+    assert!(format!("{err:#}").contains("exceeds the catalog byte limit"));
+
+    db.execute_batch("UPDATE Versions SET completed_at = NULL; DELETE FROM Paths;")?;
+    db.execute(
+        "UPDATE Entries SET target = ?1",
+        [vec![0xff; MAX_PATH_BYTES + 1]],
+    )?;
+    let err = catalog
+        .check()
+        .err()
+        .context("Accepted oversized expired target")?;
+    assert!(format!("{err:#}").contains("exceeds the catalog byte limit"));
+    Ok(())
+}
+
+#[test]
+fn an_overlong_configured_source_cannot_enter_the_catalog() -> Result<()> {
+    use crate::db::sqlite::MAX_PATH_BYTES;
+    let (_dir, catalog) = catalog()?;
+    let at_limit = PathBuf::from(format!("/{}", "a".repeat(MAX_PATH_BYTES - 1)));
+    let oversized = at_limit.join("child");
+    let db = catalog.pool.get()?;
+    super::super::add_sources(&db, "dir", std::slice::from_ref(&at_limit))?;
+    let error = super::super::add_sources(&db, "dir", &[oversized])
+        .err()
+        .context("oversized source was stored")?;
+    assert!(
+        error
+            .to_string()
+            .contains("Source path exceeds the catalog byte limit")
+    );
+    catalog.check()?;
+    Ok(())
+}
+
+#[test]
+fn unread_details_fit_the_catalog_byte_limit() -> Result<()> {
+    use crate::db::sqlite::{MAX_PATH_BYTES, UnreadKind};
+    let (_dir, catalog) = catalog()?;
+    let at_limit = "é".repeat(MAX_PATH_BYTES / 2);
+    let version = catalog.create_version()?;
+    scan(
+        &catalog,
+        version,
+        &[],
+        &[
+            UnreadRoot {
+                path: "/within".into(),
+                subtree: true,
+                reason_code: 0,
+                reason: at_limit.clone(),
+                kind: UnreadKind::Other,
+            },
+            UnreadRoot {
+                path: "/overlong".into(),
+                subtree: true,
+                reason_code: 0,
+                reason: format!("{at_limit}a"),
+                kind: UnreadKind::Mount,
+            },
+        ],
+    )?;
+    catalog.check()?;
+    let unread = catalog.unread_roots(version)?;
+    assert!(
+        unread
+            .iter()
+            .any(|root| root.path == Path::new("/within") && root.reason == at_limit)
+    );
+    assert!(unread.iter().any(|root| root.path == Path::new("/overlong")
+        && root.kind == UnreadKind::Mount
+        && root.reason == "See the skipped files log for details"));
+
+    let db = catalog.pool.get()?;
+    db.execute(
+        "UPDATE UnreadRoots SET detail = ?1 WHERE path = CAST('/overlong' AS BLOB)",
+        [format!("{at_limit}a")],
+    )?;
+    let error = catalog
+        .check()
+        .err()
+        .context("oversized unread detail was admitted")?;
+    assert!(format!("{error:#}").contains("Unread root detail exceeds"));
+    Ok(())
+}
+
+#[test]
+fn the_checker_refuses_malformed_utf8_in_unread_details() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    let version = catalog.create_version()?;
+    scan(
+        &catalog,
+        version,
+        &[],
+        &[UnreadRoot {
+            path: "/tracked".into(),
+            subtree: false,
+            reason_code: 0,
+            reason: "Could not read".into(),
+            kind: super::super::UnreadKind::Other,
+        }],
+    )?;
+    let db = catalog.pool.get()?;
+    db.execute("UPDATE UnreadRoots SET detail = CAST(x'ff' AS TEXT)", [])?;
+    let error = catalog
+        .check()
+        .err()
+        .context("Malformed unread detail was admitted")?;
+    assert!(format!("{error:#}").contains("Invalid unread root detail"));
+    Ok(())
 }
 
 fn scan(
@@ -387,18 +848,20 @@ fn history_rows_survive_changes_renames_and_a_middle_prune() -> Result<()> {
 
     catalog.pool.get()?.execute_batch(
         "UPDATE Generations SET catalog_gen = 10;
-         INSERT INTO Destinations (dest_id, kind, target, ident, acked_gen, acked_state_digest,
-                                   floor_gen, floor_head)
-         VALUES (1, 'filesystem', '/disk', randomblob(16), 10, zeroblob(32), 10, zeroblob(32));
+         INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
+             (1, 'filesystem', '/disk', randomblob(16), 10, zeroblob(32));
+         UPDATE DestinationAttempts SET acked_gen = 10, acked_state_digest = zeroblob(32) WHERE dest_id = 1;
          INSERT INTO Keys (key_id, ident, kind) VALUES (1, randomblob(16), 'pack');
          INSERT INTO KeyWraps SELECT key_id, recipient_id, zeroblob(32), zeroblob(61)
          FROM Keys CROSS JOIN Recipients;
          INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
-         SELECT chunk_id, chunk_id, 1, chunk_id, 0, 21, randomblob(32) FROM Chunks;
-         INSERT INTO Packs (pack_id, hash, len)
-         SELECT 1, randomblob(32), 16 + 21 * count(*) FROM Encodings;
+         SELECT chunk_id, chunk_id, 1, chunk_id, 0, 18 + size, randomblob(32) FROM Chunks;
+         INSERT INTO Packs (pack_id, hash, len, body_len)
+         SELECT 1, randomblob(32), 16 + sum(enc_len), 16 + sum(enc_len) FROM Encodings;
          INSERT INTO PackEntries
-         SELECT 1, 16 + 21 * (enc_id - 1), enc_id FROM Encodings;
+         SELECT 1, 16 + coalesce(sum(enc_len) OVER (
+             ORDER BY enc_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+         ), 0), enc_id FROM Encodings;
          INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
          VALUES (1, 1, 'verified', 1);",
     )?;
@@ -639,7 +1102,7 @@ fn account_errors_preserve_only_names_for_the_same_numeric_ids() -> Result<()> {
 }
 
 #[test]
-fn a_large_link_group_allows_changes_between_versions_and_rejects_overlap() -> Result<()> {
+fn a_large_link_group_allows_different_content_for_a_carried_name() -> Result<()> {
     let (_dir, catalog) = catalog()?;
     let old = content(&catalog, "one")?;
     let new = content(&catalog, "two")?;
@@ -670,16 +1133,11 @@ fn a_large_link_group_allows_changes_between_versions_and_rejects_overlap() -> R
     )?;
     catalog.check()?;
     conn.execute(
-        "UPDATE Entries SET content_id = (SELECT min(content_id) FROM Contents)
+        "UPDATE Entries SET content_id = (SELECT min(content_id) FROM Contents), state = 2
          WHERE name = CAST('link-20000' AS BLOB)",
         [],
     )?;
-    let err = catalog
-        .check()
-        .err()
-        .context("overlapping link contents passed")?;
-    assert!(format!("{err:#}").contains("Hard-link entries disagree"));
-    Ok(())
+    catalog.check()
 }
 
 #[test]

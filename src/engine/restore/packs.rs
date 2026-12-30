@@ -275,6 +275,15 @@ impl<'a, 'b> Reads<'a, 'b> {
         }
     }
 
+    pub(super) fn sync_down(&mut self) -> Result<()> {
+        for id in self.context.source_health.down() {
+            if self.down.insert(id) {
+                self.plan.reader_down(id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn prefetch(&mut self, source: &Source, request: Request) {
         let store = source.store.clone();
         let scratch = self.scratch.clone();
@@ -605,6 +614,7 @@ impl<'a, 'b> Reads<'a, 'b> {
         retry: bool,
         consume: &mut impl FnMut(i64, &[u8], bool) -> Result<()>,
     ) -> Result<bool> {
+        self.context.source_health.answered(source.0.id);
         tracing::debug!(key = %request.key, range = ?request.range, prefetch = self.ahead.is_some(), "decoding restore bytes");
         #[cfg(test)]
         notify(Event::Decoding, &request.key);
@@ -647,7 +657,10 @@ impl<'a, 'b> Reads<'a, 'b> {
                     let end = start + encoding.digest.len;
                     let exact = Request::new(pack, source, start..end, false);
                     match exact.fetch(&source.store, self.scratch, None).await {
-                        Ok(blob) => opened = Some(open(self.context, &blob, start, &encoding)),
+                        Ok(blob) => {
+                            self.context.source_health.answered(source.id);
+                            opened = Some(open(self.context, &blob, start, &encoding));
+                        }
                         Err(err) if connection_failed(&err) => {
                             down = self.record_failure(pack, source, start..end, priority, &err)?;
                             if bulk.is_none() {
@@ -691,15 +704,18 @@ impl<'a, 'b> Reads<'a, 'b> {
         // A connection failure ends this source's attempt for the pack.
         let range = if down { 0..pack.len } else { range };
         self.plan.range_error(pack.id, range, priority, &reason)?;
-        if down && self.down.insert(source.id) {
-            tracing::debug!(destination = %source.name, %reason, "deprioritizing restore source after a connection failure");
-            self.plan.reader_down(source.id)?;
+        if down {
+            self.context.source_health.mark_down(source.id);
+            if self.down.insert(source.id) {
+                tracing::debug!(destination = %source.name, %reason, "deprioritizing restore source after a connection failure");
+                self.plan.reader_down(source.id)?;
+            }
         }
         Ok(down)
     }
 }
 
-fn s3_kind(err: &anyhow::Error) -> Option<Kind> {
+pub(super) fn s3_kind(err: &anyhow::Error) -> Option<Kind> {
     err.chain()
         .find_map(|cause| cause.downcast_ref::<S3Error>().map(|error| error.kind))
 }
@@ -712,7 +728,7 @@ fn retry_extents(err: &anyhow::Error) -> bool {
         )
 }
 
-fn connection_failed(err: &anyhow::Error) -> bool {
+pub(super) fn connection_failed(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<S3Error>(),

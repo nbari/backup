@@ -33,7 +33,7 @@ pub(super) const SYSTEM: u8 = super::policy::MACOS;
 pub(super) const SYSTEM: u8 = super::policy::FREEBSD;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn list(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
+fn list(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
     Ok(rustix::fs::flistxattr(fd, buf)?)
 }
 
@@ -101,7 +101,7 @@ pub(super) fn remove(fd: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(target_os = "freebsd")]
-pub(super) fn list(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
+fn list(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: a borrowed descriptor and null output with length zero ask
     // for the length without writing to userspace.
     let size = unsafe {
@@ -178,7 +178,36 @@ fn filled(got: isize, capacity: usize) -> io::Result<usize> {
     Ok(got)
 }
 
-pub(super) fn names(mut buf: &[u8]) -> Option<Vec<&[u8]>> {
+pub(super) fn with_names<T>(
+    fd: BorrowedFd<'_>,
+    use_names: impl FnOnce(Vec<&[u8]>) -> T,
+) -> io::Result<T> {
+    use super::encoding::NAME_LIST;
+    let decode = |buf: &[u8], n| {
+        buf.get(..n)
+            .and_then(names)
+            .map(use_names)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    };
+    let mut small = [0; 512];
+    match list(fd, &mut small) {
+        Ok(n) => return decode(&small, n),
+        Err(err) if err.raw_os_error() == Some(libc::ERANGE) => (),
+        Err(err) => return Err(err),
+    }
+    let mut buf = vec![0; 4096];
+    loop {
+        match list(fd, &mut buf) {
+            Ok(n) => return decode(&buf, n),
+            Err(err) if err.raw_os_error() == Some(libc::ERANGE) && buf.len() <= NAME_LIST => {
+                buf.resize((buf.len() * 2).min(NAME_LIST + 1), 0);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn names(mut buf: &[u8]) -> Option<Vec<&[u8]>> {
     let mut names = Vec::new();
     while !buf.is_empty() {
         let (name, rest) = if SYSTEM == super::policy::FREEBSD {

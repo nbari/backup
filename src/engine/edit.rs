@@ -8,11 +8,11 @@
 //! An edit with nothing to add or remove shares the reader lock.
 
 use crate::{
-    db::sqlite::SqliteCatalog,
+    db::sqlite::{DefinitionSettings, SqliteCatalog, history::VersionEdit, validate_source},
     engine::{
         create::{
-            ensure_absolute_destinations, ensure_absolute_sources, make_destination_directories,
-            open_s3_destinations, source_destination_warnings, stored_retention, stored_targets,
+            ensure_absolute_destinations, make_destination_directories, open_s3_destinations,
+            source_destination_warnings, stored_retention, stored_targets,
         },
         destination,
         lock::CatalogLock,
@@ -51,6 +51,8 @@ pub struct EditBackupRequest {
     /// The explicit retention to set (`Some`) or to clear (`None`, back to the
     /// bucket default) at S3 destinations of the result, by target.
     pub retention: Vec<(String, Option<Retention>)>,
+    pub size_limits: Vec<(i64, Option<u64>)>,
+    pub version_edits: Vec<VersionEdit>,
     /// Asks for the recovery phrase when enrollment or a retention change
     /// needs the catalog key and the key cache is not there. `None` where
     /// nothing can be asked: the cache is needed then.
@@ -79,12 +81,15 @@ fn lock_for_edit(request: &EditBackupRequest, db_path: &Path) -> Result<Option<C
         && request.remove_files.is_empty()
         && request.remove_destinations.is_empty()
         && request.remove_destination_ids.is_empty()
-        && request.retention.is_empty());
+        && request.retention.is_empty()
+        && request.size_limits.is_empty()
+        && request.version_edits.is_empty());
     if changes {
         super::ownership::writer(&request.config_dir, &request.name)?;
         crate::db::sqlite::admission::refuse_unsupported_if_known(db_path)?;
         let lock = CatalogLock::try_acquire_existing(&request.config_dir, &request.name)?;
         crate::db::sqlite::admission::admit_writer(db_path, &lock)?;
+        crate::db::sqlite::pack_reads::ingest(db_path);
         Ok(Some(lock))
     } else {
         super::ownership::writer(&request.config_dir, &request.name)?;
@@ -100,12 +105,18 @@ fn lock_for_edit(request: &EditBackupRequest, db_path: &Path) -> Result<Option<C
 /// Apply edits to a backup's configuration and return the resulting sets.
 ///
 /// # Errors
-/// Returns an error if an added source path is relative, if the backup database
+/// Returns an error if an added source path is invalid, if the backup database
 /// is missing or cannot be updated, or
 /// [`CatalogBusy`](crate::engine::lock::CatalogBusy) if the request changes
 /// something while another command is at work on the backup.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validate and apply the edit in one ordered operation"
+)]
 pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
-    ensure_absolute_sources(request.add_directories.iter().chain(&request.add_files))?;
+    for path in request.add_directories.iter().chain(&request.add_files) {
+        validate_source(path)?;
+    }
     request.add_destinations = stored_targets(std::mem::take(&mut request.add_destinations))?;
     ensure_absolute_destinations(&request.add_destinations)?;
     request.retention = stored_retention(std::mem::take(&mut request.retention))?;
@@ -182,6 +193,16 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         .filter(|target| !existing.contains(target))
         .collect();
     ensure_retention_targets(&request.retention, &destinations)?;
+    if !request.size_limits.is_empty() {
+        let configured = catalog.destinations()?;
+        for &(id, _) in &request.size_limits {
+            anyhow::ensure!(
+                configured.iter().any(|destination| destination.id == id
+                    && destinations.contains(&destination.target)),
+                "No configured destination {id}"
+            );
+        }
+    }
 
     // The recorder keeps the lock through the final read of the labels.
     let recorder;
@@ -201,7 +222,11 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
             &files,
             &destinations,
             &enrolled.idents,
-            &request.retention,
+            DefinitionSettings {
+                retention: &request.retention,
+                size_limits: &request.size_limits,
+                versions: &request.version_edits,
+            },
         )?;
         warnings = enrolled.warnings;
         warnings.extend(source_destination_warnings(
@@ -631,6 +656,8 @@ mod tests {
             remove_files: rm_files.iter().map(PathBuf::from).collect(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         }
     }
@@ -661,6 +688,81 @@ mod tests {
         // Removing it leaves what is there alone.
         assert!(disk.is_dir());
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_size_limit_is_set_and_cleared_without_changing_the_destination() -> Result<()> {
+        let (config, name) = setup(&[], &[])?;
+        let root = config.path();
+        let disk = root.join("storage");
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![
+            disk.to_str()
+                .ok_or_else(|| anyhow!("Test path is not UTF-8"))?
+                .to_owned(),
+        ];
+        edit(req)?;
+        let catalog = SqliteCatalog::open(&root.join(format!("{name}.db")))?;
+        let before = catalog.destinations()?;
+        let [destination] = before.as_slice() else {
+            bail!("Expected one test destination");
+        };
+
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.size_limits = vec![(destination.id, Some(1024))];
+        edit(req)?;
+        assert_eq!(catalog.size_limits()?, [(destination.id, 1024)]);
+        assert_eq!(catalog.destinations()?, before);
+
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.size_limits = vec![(destination.id, None)];
+        edit(req)?;
+        assert_eq!(catalog.size_limits()?, [] as [(i64, u64); 0]);
+        assert_eq!(catalog.destinations()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn labels_and_pins_are_saved_as_one_edit() -> Result<()> {
+        let (config, name) = setup(&[], &[])?;
+        let root = config.path();
+        let path = root.join(format!("{name}.db"));
+        let catalog = SqliteCatalog::open(&path)?;
+        let (one, two) = (catalog.create_version()?, catalog.create_version()?);
+        rusqlite::Connection::open(path)?
+            .execute("UPDATE Versions SET scanned_at = 10, completed_at = 10", [])?;
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.version_edits = vec![
+            VersionEdit::Label(one, "First run".to_owned()),
+            VersionEdit::Pin(one, true),
+        ];
+        edit(req)?;
+        let first = catalog
+            .version_details(one)?
+            .ok_or_else(|| anyhow!("Missing first version"))?;
+        assert_eq!(first.label.as_deref(), Some("First run"));
+        assert!(first.pinned);
+
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.version_edits = vec![
+            VersionEdit::Pin(one, false),
+            VersionEdit::Label(two, "First run".to_owned()),
+        ];
+        assert!(edit(req).is_err());
+        assert_eq!(catalog.version_details(one)?, Some(first));
+
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.version_edits = vec![
+            VersionEdit::Label(one, String::new()),
+            VersionEdit::Pin(one, false),
+        ];
+        edit(req)?;
+        let first = catalog
+            .version_details(one)?
+            .ok_or_else(|| anyhow!("Missing first version"))?;
+        assert_eq!(first.label, None);
+        assert!(!first.pinned);
         Ok(())
     }
 
@@ -1238,7 +1340,9 @@ mod tests {
             [legacy.to_string_lossy().as_ref(), disk_target.as_str()],
         )?;
         if pack_copy {
-            raw.execute_batch("INSERT INTO Packs (hash, len) VALUES (zeroblob(32), 22)")?;
+            raw.execute_batch(
+                "INSERT INTO Packs (hash, len, body_len) VALUES (zeroblob(32), 22, 22)",
+            )?;
             raw.execute(
                 "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
                  SELECT pack_id, dest_id, 'uploaded', 1 FROM Packs CROSS JOIN Destinations
@@ -1586,6 +1690,35 @@ mod tests {
         assert_eq!(result.directories, vec![PathBuf::from("/data")]);
         assert_eq!(result.files, Vec::<PathBuf>::new());
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noncanonical_source_bytes_are_refused_on_creation_and_edit() -> Result<()> {
+        let (temp_dir, name) = setup(&["/data"], &[])?;
+        for invalid in [
+            "/data/",
+            "//extra",
+            "/new/./child",
+            "/new/../child",
+            "/a\0b",
+        ] {
+            let error = edit(request(
+                temp_dir.path(),
+                &name,
+                &["/valid", invalid],
+                &[],
+                &[],
+                &[],
+            ))
+            .err()
+            .ok_or_else(|| anyhow!("Accepted invalid source bytes"))?;
+            assert!(error.to_string().contains("Source path"), "{error:#}");
+            assert!(setup(&[invalid], &[]).is_err(), "accepted {invalid:?}");
+        }
+        let result = edit(request(temp_dir.path(), &name, &[], &[], &[], &[]))?;
+        assert_eq!(result.directories, [PathBuf::from("/data")]);
         Ok(())
     }
 

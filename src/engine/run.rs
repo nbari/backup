@@ -10,7 +10,7 @@ use crate::{
     db::sqlite::{
         AttributeLook, CachedFiles, Carried, Destination, DestinationSeal, LatestVersion,
         MountPoint, SCAN_BATCH, ScanChanges, ScanFile, ScanFiles, ScanRecord, ScannedEntry,
-        ScannedFile, SqliteCatalog, UnreadRoot,
+        ScannedFile, SqliteCatalog, UnreadKind, UnreadRoot,
     },
     engine::{
         destination,
@@ -40,7 +40,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use rustix::io::Errno;
 use std::{
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
@@ -96,6 +96,7 @@ pub struct CarryUnmounted;
 
 pub struct RunBackupRequest {
     pub name: String,
+    pub label: Option<String>,
     pub config_dir: PathBuf,
     pub ignore_rules: IgnoreRules,
     pub dry_run: bool,
@@ -375,6 +376,20 @@ impl ScanUnread {
     }
 }
 
+fn oversized_unread(parents: BTreeSet<PathBuf>) -> Vec<UnreadRoot> {
+    parents
+        .into_iter()
+        .map(|path| UnreadRoot {
+            path,
+            subtree: true,
+            reason: "A descendant path exceeds the catalog byte limit. See the skipped files log."
+                .to_owned(),
+            reason_code: crate::db::sqlite::PATH_LIMIT_REPORT,
+            kind: UnreadKind::Other,
+        })
+        .collect()
+}
+
 pub(crate) fn unread_hint(name: &str) -> String {
     format!(
         "Fix the permissions or add an exclusion pattern to a readable parent's .backupignore. \
@@ -409,6 +424,8 @@ struct QueuedScan {
     skipped_entries: usize,
     /// What could not be read, nor told absent.
     unread: Vec<ScanUnread>,
+    oversized_paths: Sample<PathBuf>,
+    oversized_roots: BTreeSet<PathBuf>,
     unmounted: unmounted::CarriedMounts,
     /// The mount points found, with the device mounted on each.
     mounts: Vec<MountPoint>,
@@ -453,7 +470,18 @@ impl QueuedScan {
             reason.recorded(&path)
         );
         log_skipped_entry(log, &message).await?;
-        self.unread(path, subtree, reason);
+        // The ancestor is reportable, but its other descendants were scanned.
+        if path.as_os_str().as_encoded_bytes().len() > crate::db::sqlite::MAX_PATH_BYTES {
+            if let Some(ancestor) = path.ancestors().skip(1).find(|parent| {
+                parent.as_os_str().as_encoded_bytes().len() <= crate::db::sqlite::MAX_PATH_BYTES
+            }) {
+                self.oversized_roots.insert(ancestor.to_path_buf());
+            }
+            self.skipped_entries += 1;
+            self.oversized_paths.push(path);
+        } else {
+            self.unread(path, subtree, reason);
+        }
         Ok(())
     }
 
@@ -498,6 +526,8 @@ struct ScanResults {
     skipped_entries: usize,
     /// What could not be read, nor told absent.
     unread: Vec<ScanUnread>,
+    oversized_paths: Sample<PathBuf>,
+    oversized_roots: BTreeSet<PathBuf>,
     unmounted: unmounted::CarriedMounts,
     /// The mount points found, with the device mounted on each.
     mounts: Vec<MountPoint>,
@@ -633,13 +663,7 @@ async fn run_inner(
     debug!("Skipped files log: {}", escaped_path(&skipped_files_log));
 
     let db_file = request.config_dir.join(format!("{}.db", request.name));
-    anyhow::ensure!(
-        db_file.exists(),
-        "No backup named \"{}\" found. Create a new backup first.",
-        request.name
-    );
-    let preview = request.lock.read_catalog().map_err(space::unrecorded)?;
-    check_destination_mode(&preview, &request.name, request.dry_run, metadata_only)?;
+    let preview = prepare_run_catalog(&request, &db_file, metadata_only)?;
     let (accepted, nothing_to_let_go) = let_go(&preview, &request.accept_unmounted)?;
     let directories = preview.configured_directories()?;
     let files = preview.configured_files()?;
@@ -674,6 +698,7 @@ async fn run_inner(
     let stop = Stop::default();
     let ctx = ScanCtx {
         catalog: &catalog,
+        label: request.label.as_deref(),
         rehash: request.rehash,
         unchecked: request.unchecked,
         accept_unmounted: &accepted,
@@ -689,6 +714,7 @@ async fn run_inner(
         excluded_destinations,
         naming_key: &request.naming_key,
         packing: None,
+        supply_indirect: false,
         stop: &stop,
         lock: &lock,
     };
@@ -729,6 +755,30 @@ async fn run_inner(
     Ok(())
 }
 
+fn prepare_run_catalog(
+    request: &RunBackupRequest,
+    db_file: &Path,
+    metadata_only: bool,
+) -> Result<SqliteCatalog> {
+    anyhow::ensure!(
+        db_file.exists(),
+        "No backup named \"{}\" found. Create a new backup first.",
+        request.name
+    );
+    let preview = request
+        .lock
+        .read_catalog()
+        .map_err(crate::db::space::unrecorded)?;
+    preview.check_excludes()?;
+    preview.check_new_label(request.label.as_deref())?;
+    check_destination_mode(&preview, &request.name, request.dry_run, metadata_only)?;
+    Ok(preview)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scan and pack handoff follow the writer's transaction order"
+)]
 async fn scan_and_store(
     mut ctx: ScanCtx<'_>,
     publisher: &Publisher<'_>,
@@ -746,6 +796,7 @@ async fn scan_and_store(
 
     let ScanCtx {
         catalog,
+        label,
         lock,
         naming_key,
         accept_unmounted,
@@ -777,6 +828,7 @@ async fn scan_and_store(
     )
     .await
     .map_err(unrecorded)?;
+    catalog.prepare_chunk_reuse().map_err(unrecorded)?;
     let skipped_files_log = skipped_files_log.context("Missing live skipped-files log path")?;
     start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go)
         .await
@@ -784,6 +836,10 @@ async fn scan_and_store(
     let files = ScanWork::open(temp, lock.clone()).map_err(unrecorded)?;
     ctx.live_scratch = files.directory_identity;
     let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
+    ctx.supply_indirect = !catalog
+        .latest_unheld(&ready.admitted)
+        .map_err(unrecorded)?
+        .is_empty();
     let writers = packs.start_scan(stop).map_err(unrecorded)?;
     ctx.packing = Some(writers.files());
     report.stop_reason = "Source scan did not finish";
@@ -809,12 +865,14 @@ async fn scan_and_store(
     store_and_record(
         UploadCtx {
             scanned_at,
+            label,
             files,
             file_count: scan.file_count,
             has_links: scan.has_links,
             all_cached: scan.cached_files == scan.file_count,
             others: std::mem::take(&mut scan.others),
             unread: &unread,
+            report_only: oversized_unread(scan.oversized_roots),
             mounts: &scan.mounts,
             let_go: accept_unmounted,
             skipped_files_log,
@@ -1040,6 +1098,7 @@ fn nothing_to_let_go_at(path: &Path) -> String {
 struct ScanCtx<'a> {
     /// What the last scan saw of each file, so as not to read it again.
     catalog: &'a SqliteCatalog,
+    label: Option<&'a str>,
     rehash: bool,
     /// What a file is not compared on with the stat cache, on any volume.
     unchecked: Unchecked,
@@ -1058,6 +1117,7 @@ struct ScanCtx<'a> {
     excluded_destinations: DiskNamespaces,
     naming_key: &'a NamingKey,
     packing: Option<Arc<packs::ScanPacking>>,
+    supply_indirect: bool,
     stop: &'a Stop,
     lock: &'a LockShare,
 }
@@ -1203,6 +1263,8 @@ async fn scan_sources(
     scan.excluded_destination_dirs = queued.excluded_destination_dirs.len();
     scan.warnings = queued.warnings;
     scan.unread.extend(queued.unread);
+    scan.oversized_paths = queued.oversized_paths;
+    scan.oversized_roots = queued.oversized_roots;
     scan.unmounted = queued.unmounted;
     scan.others = queued.others;
     scan.mounts = queued.mounts;
@@ -1217,12 +1279,20 @@ struct ScanQueue<'a> {
 }
 
 impl ScanQueue<'_> {
-    fn directory(
+    async fn directory(
         &mut self,
         spawner: &ScanSpawner,
         held: &Listed,
         observed: Observed,
     ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(wait) = packs::testing::HOOKS
+            .try_with(|hooks| hooks.before_directory_attributes.clone())
+            .ok()
+            .flatten()
+        {
+            wait(&held.path).await;
+        }
         let look =
             spawner
                 .sources
@@ -1231,7 +1301,16 @@ impl ScanQueue<'_> {
             results.count_attributes(Some(&look));
         }
         if let Some(files) = self.work {
-            files.append_directory(&held.path, &look)?;
+            let files = files.clone();
+            let path = held.path.clone();
+            spawner
+                .sources
+                .stage_attributes(move |packing, stop| {
+                    files.append_directory(&path, &look, |value| {
+                        packing.store_attribute(value, stop)
+                    })
+                })
+                .await?;
         }
         Ok(())
     }
@@ -1419,6 +1498,7 @@ impl std::ops::Deref for ScanWork {
 /// Inputs to [`store_and_record`].
 struct UploadCtx<'a> {
     scanned_at: i64,
+    label: Option<&'a str>,
     files: Arc<ScanWork>,
     file_count: usize,
     all_cached: bool,
@@ -1426,6 +1506,7 @@ struct UploadCtx<'a> {
     others: Vec<ScannedEntry>,
     /// What the scan could not read.
     unread: &'a [UnreadRoot],
+    report_only: Vec<UnreadRoot>,
     /// The mount points the scan found.
     mounts: &'a [MountPoint],
     /// The mount points let go in this run.
@@ -1442,8 +1523,8 @@ struct UploadCtx<'a> {
 /// Each copy is recorded as soon as it is at a destination. A run that stops
 /// keeps what it stored, so the next one can store the rest and record the version.
 ///
-/// A destination that fails does not stop the run: the others are still
-/// supplied, the version is recorded, and it is held where it is complete.
+/// A destination that fails leaves the others available for supply. The
+/// version can commit once its newly live chunks have confirmed pack copies.
 async fn store_and_record(
     ctx: UploadCtx<'_>,
     publisher: &Publisher<'_>,
@@ -1495,6 +1576,7 @@ async fn store_and_record(
         ScanRecordOwned {
             started_at: report.started_at,
             scanned_at: ctx.scanned_at,
+            label: ctx.label.map(str::to_owned),
             files_read: report.read_files,
             files: ctx.files,
             file_count: ctx.file_count - upload_skipped,
@@ -1511,13 +1593,14 @@ async fn store_and_record(
                 .cloned()
                 .chain(upload.read_again)
                 .collect(),
+            report_only: ctx.report_only,
             mounts: ctx.mounts.to_vec(),
             let_go: ctx.let_go.to_vec(),
             admitted: holding.clone(),
         },
     )
     .await
-    .map_err(unrecorded)?;
+    .map_err(|error| ready.recording_error(error, catalog, &upload.copies, report))?;
 
     report.recorded(catalog, version, completed_at, changes)?;
     report.warnings.extend(scratch_warning);
@@ -1667,8 +1750,25 @@ fn stopped(
     destinations: &[Destination],
     failures: &Failures,
 ) -> anyhow::Error {
+    let refused = destination_failure_details(targets, unopened, destinations, failures);
+    anyhow!(
+        "No destination could be written, and one at least holds a catalog head this catalog \
+         did not publish, so the run stopped before its scan: nothing was scanned, no version \
+         was recorded, and no pack or catalog was published at any destination. What ran \
+         before the stop: the command's setup (its lock, the key cache) and an attempt to \
+         admit each destination, which, as far as it got there, read its marker and newest \
+         head and, at S3, made the create-only probe.{refused}"
+    )
+}
+
+fn destination_failure_details(
+    targets: &[Target],
+    unopened: &[(i64, String)],
+    destinations: &[Destination],
+    failures: &Failures,
+) -> String {
     let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
-    let refused = targets
+    targets
         .iter()
         .enumerate()
         .filter_map(|(index, target)| {
@@ -1681,15 +1781,7 @@ fn stopped(
             let destination = destinations.iter().find(|known| known.id == *id)?;
             Some(format!("\n  {}: {why}", destination.display_label()))
         }))
-        .collect::<String>();
-    anyhow!(
-        "No destination could be written, and one at least holds a catalog head this catalog \
-         did not publish, so the run stopped before its scan: nothing was scanned, no version \
-         was recorded, and no pack or catalog was published at any destination. What ran \
-         before the stop: the command's setup (its lock, the key cache) and an attempt to \
-         admit each destination, which, as far as it got there, read its marker and newest \
-         head and, at S3, made the create-only probe.{refused}"
-    )
+        .collect()
 }
 
 /// The admitted targets, as a publication reaches them.
@@ -1727,12 +1819,14 @@ fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
 struct ScanRecordOwned {
     started_at: i64,
     scanned_at: i64,
+    label: Option<String>,
     files_read: usize,
     files: Arc<ScanWork>,
     file_count: usize,
     has_links: bool,
     others: Vec<ScannedEntry>,
     unread: Vec<UnreadRoot>,
+    report_only: Vec<UnreadRoot>,
     mounts: Vec<MountPoint>,
     let_go: Vec<PathBuf>,
     read_again: Vec<PathBuf>,
@@ -1775,12 +1869,14 @@ async fn record_version(
                 started: record.started_at,
                 scanned: record.scanned_at,
                 system: std::env::consts::OS,
+                label: record.label.as_deref(),
             }),
             &record.files,
             crate::db::sqlite::ScanCounts {
                 files: record.file_count,
                 read: record.files_read,
                 has_links: record.has_links,
+                report_only: &record.report_only,
             },
             progress
                 .as_ref()
@@ -1861,6 +1957,28 @@ impl PreparedTargets {
             }
         }
         Ok(())
+    }
+
+    fn recording_error(
+        &self,
+        error: anyhow::Error,
+        catalog: &SqliteCatalog,
+        copies: &HashMap<i64, usize>,
+        report: &mut RunBackupResult,
+    ) -> anyhow::Error {
+        if !error.is::<crate::db::sqlite::contents::UnlocatedScanChunk>() {
+            return crate::db::space::unrecorded(error);
+        }
+        if !report.details {
+            self.snapshot(catalog, &self.destinations, copies, None, report);
+        }
+        let refused = destination_failure_details(
+            &self.targets,
+            &self.unopened,
+            &self.destinations,
+            &self.failures,
+        );
+        anyhow!("{error}{refused}")
     }
 
     fn snapshot(
@@ -2135,11 +2253,6 @@ struct ScanSpawner {
     stop: Stop,
 }
 
-// The scratch staging jobs hold at most one encoded set per worker. The
-// directory walk can stage one more without waiting for those workers.
-const ATTRIBUTE_WORKERS: usize =
-    (32 * 1024 * 1024 / crate::utils::attributes::encoding::MAX_ENCODED) - 1;
-
 impl ScanSpawner {
     /// Scan the file at `file_path`, from the directory it was listed in when
     /// the walk found it. A place among the workers is taken first: what is
@@ -2185,16 +2298,21 @@ impl ScanSpawner {
                 Ok(mut scanned) => {
                     // A worker holds its slot until it has dropped its payload.
                     // Task results and the row writer carry only scratch IDs.
-                    if work.is_some() && scanned.attrs.bytes() != 0 {
-                        scanned = tokio::task::spawn_blocking(move || {
-                            scanned
-                                .attrs
-                                .stage(work.as_deref().map(|work| &work.files))?;
-                            Ok::<_, anyhow::Error>(scanned)
-                        })
-                        .await??;
+                    if work.is_some() && scanned.attrs.needs_staging() {
+                        scanned = sources
+                            .stage_attributes(move |packing, stop| {
+                                scanned
+                                    .attrs
+                                    .stage(work.as_deref().map(|work| &work.files), |value| {
+                                        packing.store_attribute(value, stop)
+                                    })?;
+                                Ok::<_, anyhow::Error>(scanned)
+                            })
+                            .await?;
                     } else {
-                        scanned.attrs.stage(None)?;
+                        scanned
+                            .attrs
+                            .stage(None, |_| anyhow::bail!("No attribute staging"))?;
                     }
                     return Ok(Ok(scanned));
                 }
@@ -2284,7 +2402,9 @@ async fn queue_scan_tasks(
             notices.clone(),
         )),
         volumes,
-        semaphore: Arc::new(Semaphore::new(worker_count.min(ATTRIBUTE_WORKERS))),
+        // Each in-flight file can hold one snapshot up to the native
+        // metadata budgets. The walk can hold a directory snapshot as well.
+        semaphore: Arc::new(Semaphore::new(worker_count.min(packs::SEAL_WORKERS))),
         work: tasks.work.cloned(),
         skipped_files_log: skipped_files_log.map(Path::to_path_buf),
         stop: ctx.stop.clone(),
@@ -2491,7 +2611,7 @@ async fn walk_source(
             Walked::Within { dev, parent } => spawner.volumes.within(dev, parent),
             Walked::Directory { held, observed } => {
                 pending_files.remove(held.path.as_path());
-                tasks.directory(spawner, &held, observed)?;
+                tasks.directory(spawner, &held, observed).await?;
                 // The source itself too, `/` included: its entry is keyed by
                 // its own path (see `record_scan`).
                 queued.others.push(ScannedEntry {
@@ -2583,17 +2703,24 @@ async fn record_other(
         return Ok(());
     };
     #[cfg(test)]
-    let empty_target = pack_testing::HOOKS
-        .try_with(|hooks| hooks.empty_link_target.as_deref() == Some(path))
-        .unwrap_or_default();
+    let injected_target = pack_testing::HOOKS
+        .try_with(|hooks| {
+            hooks
+                .link_target
+                .as_ref()
+                .filter(|(link, _)| link == path)
+                .map(|(_, target)| target.clone())
+        })
+        .ok()
+        .flatten();
     let found = tokio::task::spawn_blocking(move || {
         use std::os::unix::ffi::OsStringExt;
 
         let directory = directory.as_fd();
         observe_other_at(directory, &name, || {
             #[cfg(test)]
-            if empty_target {
-                return Ok(PathBuf::new());
+            if let Some(target) = &injected_target {
+                return Ok(target.clone());
             }
             rustix::fs::readlinkat(directory, &name, Vec::new())
                 .map(|target| PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes())))
@@ -2661,6 +2788,12 @@ fn observe_other_at(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "symlink has an empty target",
+            ));
+        }
+        if bytes.len() > crate::db::sqlite::MAX_PATH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink target exceeds the catalog byte limit",
             ));
         }
         if bytes.contains(&0) {
@@ -3159,6 +3292,13 @@ impl RunBackupResult {
         use super::capacity::{self, Capacity, Shortages};
         use crate::storage::DestinationKind;
 
+        match super::capacity::configured_limit_warnings(catalog) {
+            Ok(warnings) => self.warnings.extend(warnings),
+            Err(err) => self.warnings.push(format!(
+                "Could not check configured destination size limits ({err:#})"
+            )),
+        }
+
         if self.destinations.is_empty() && self.disk_probes.is_empty() {
             return;
         }
@@ -3271,6 +3411,7 @@ impl RunBackupResult {
                 self.unread.push(root.path.clone());
             }
         }
+        self.unread.merge(std::mem::take(&mut scan.oversized_paths));
         self.mount_warnings.extend(scan.unmounted.warnings());
     }
 }
@@ -3359,6 +3500,7 @@ const CACHED_DIRECTORIES: usize = 256;
 /// last. Workers that need a directory at once wait for one read of it.
 struct StatCacheReader {
     catalog: SqliteCatalog,
+    lost: OnceLock<Option<crate::db::sqlite::contents::LostReferences>>,
     /// What each volume leaves out of the comparison.
     volumes: Arc<Volumes>,
     directories: Mutex<CachedDirectories>,
@@ -3402,7 +3544,9 @@ impl LinkedReads {
                 }
             }
         } else if self.0.len() < LINKED_READS {
-            let attrs = attrs.filter(|look| self.1 + Self::size(Some(look)) <= 8 * 1024 * 1024);
+            let attrs = attrs.filter(|look| {
+                look.indirect.is_empty() && self.1 + Self::size(Some(look)) <= 8 * 1024 * 1024
+            });
             self.1 += Self::size(attrs);
             self.0
                 .insert(key, (file.observed, file.hash, 1, attrs.cloned()));
@@ -3610,6 +3754,7 @@ impl StatCacheReader {
     fn new(catalog: SqliteCatalog, volumes: Arc<Volumes>) -> Self {
         Self {
             catalog,
+            lost: OnceLock::new(),
             volumes,
             directories: Mutex::new(CachedDirectories::default()),
             linked: Mutex::new(LinkedReads::default()),
@@ -3675,14 +3820,28 @@ impl StatCacheReader {
                 slot
             }
         };
-        slot.get_or_init(|| match self.catalog.cached_directory(directory) {
-            Ok(files) => Some(Arc::new(files)),
-            Err(err) => {
-                debug!(
-                    "the stat cache of {} could not be read: {err:#}",
-                    escaped_path(directory)
-                );
-                None
+        slot.get_or_init(|| {
+            let lost = self
+                .lost
+                .get_or_init(|| match self.catalog.lost_references() {
+                    Ok(lost) => Some(lost),
+                    Err(err) => {
+                        debug!("the scan could not check accepted losses: {err:#}");
+                        None
+                    }
+                });
+            match self
+                .catalog
+                .cached_scan_directory(directory, lost.as_ref()?)
+            {
+                Ok(files) => Some(Arc::new(files)),
+                Err(err) => {
+                    debug!(
+                        "the stat cache of {} could not be read: {err:#}",
+                        escaped_path(directory)
+                    );
+                    None
+                }
             }
         })
         .clone()
@@ -3767,6 +3926,7 @@ mod tests {
         let catalog = SqliteCatalog::initialize(&log.with_extension("db"))?;
         let ctx = ScanCtx {
             catalog: &catalog,
+            label: None,
             rehash: false,
             unchecked: Unchecked::NONE,
             accept_unmounted: &[],
@@ -3782,6 +3942,7 @@ mod tests {
             excluded_destinations: DiskNamespaces::default(),
             naming_key,
             packing: None,
+            supply_indirect: false,
             stop: &Stop::default(),
             lock: &Arc::new(CatalogLock::try_acquire(
                 log.parent().context("no directory for the log")?,
@@ -4060,6 +4221,7 @@ mod tests {
         naming_key: &NamingKey,
     ) -> Result<()> {
         let result = run(RunBackupRequest {
+            label: None,
             name: name.to_string(),
             config_dir: config_dir.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -4754,14 +4916,15 @@ mod tests {
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
             files: Vec::new(),
-            destinations: Vec::new(),
+            destinations: vec![escaped_path(&tmp.path().join("destination"))],
         })?;
         let naming_key: NamingKey =
             Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
         let read = |rehash: bool| {
             let (cfg, naming_key) = (cfg.clone(), naming_key.clone());
             async move {
-                let result = run_metadata_only(RunBackupRequest {
+                let result = run(RunBackupRequest {
+                    label: None,
                     name: "t".to_string(),
                     config_dir: cfg.clone(),
                     ignore_rules: IgnoreRules::backupignore_only(),
@@ -4870,7 +5033,7 @@ mod tests {
                 config_dir: cfg.clone(),
                 directories: vec![src.clone()],
                 files: Vec::new(),
-                destinations: Vec::new(),
+                destinations: vec![escaped_path(&tmp.path().join("destination"))],
             })?;
             let naming_key: NamingKey = Arc::new(
                 wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?,
@@ -4890,7 +5053,8 @@ mod tests {
         /// A run that leaves `unchecked` out, reading every file when
         /// `rehash`.
         async fn read_as(&self, unchecked: Unchecked, rehash: bool) -> Result<(usize, usize)> {
-            let result = run_metadata_only(RunBackupRequest {
+            let result = run(RunBackupRequest {
+                label: None,
                 name: "t".to_string(),
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
@@ -5204,6 +5368,7 @@ mod tests {
             let (cfg, naming_key) = (cfg.clone(), naming_key.clone());
             async move {
                 run(RunBackupRequest {
+                    label: None,
                     name: "t".to_string(),
                     config_dir: cfg.clone(),
                     ignore_rules: IgnoreRules::backupignore_only(),
@@ -5460,8 +5625,8 @@ mod tests {
             // An unfinished row left by a writer that reserved its number before recording.
             let db = rusqlite::Connection::open(catalog.db_path())?;
             db.execute(
-                "INSERT INTO Versions(system, needs_gen)
-                 SELECT ?1, catalog_gen + 1 FROM Generations",
+                "INSERT INTO Versions(system, created_gen, needs_gen)
+                 SELECT ?1, catalog_gen + 1, catalog_gen + 1 FROM Generations",
                 [&system],
             )?;
         } else {
@@ -5488,12 +5653,14 @@ mod tests {
                     started: 10,
                     scanned: 20,
                     system: &system,
+                    label: None,
                 }),
                 &files,
                 crate::db::sqlite::ScanCounts {
                     files: 1,
                     read: 1,
                     has_links: false,
+                    report_only: &[],
                 },
                 Some(&stop),
                 None,
@@ -5669,6 +5836,7 @@ mod tests {
         /// A run of the backup, with the lock taken for it.
         fn request(&self, progress: Option<ProgressCallback>) -> Result<RunBackupRequest> {
             Ok(RunBackupRequest {
+                label: None,
                 name: "t".to_string(),
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
@@ -5752,7 +5920,7 @@ mod tests {
                 crate::engine::testing::namespace_dir(destination)?,
             );
             let keys = backup_keys(&self.mnemonic)?;
-            let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
+            let mut hasher = id.hasher(&self.naming_key);
             let mut next = 0;
             while next < manifest.chunks {
                 let page = catalog.manifest_page(&manifest, next)?;
@@ -5787,11 +5955,13 @@ mod tests {
                             &encoding,
                         )?;
                     assert_eq!(opened.digest, entry.digest);
-                    hasher.update(&opened.plaintext);
+                    if let Some(hasher) = &mut hasher {
+                        hasher.update(&opened.plaintext);
+                    }
                     next += 1;
                 }
             }
-            Ok(ContentId::from_bytes(*hasher.finalize().as_bytes()) == id)
+            Ok(id.matches(hasher.as_ref()))
         }
 
         /// For each configured destination, whether it holds every blob of
@@ -5820,7 +5990,7 @@ mod tests {
             let id = blake3_keyed_bytes(contents, &self.naming_key);
             let raw = rusqlite::Connection::open(self.cfg.join("t.db"))?;
             Ok(raw.query_row(
-                "SELECT EXISTS (SELECT 1 FROM Contents WHERE hash = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM Contents JOIN ContentIdentities USING (content_id) WHERE identity = ?1)",
                 [id],
                 |row| row.get(0),
             )?)
@@ -6298,18 +6468,22 @@ mod tests {
             .await;
         backup.run().await?;
 
-        // Record a third file while the destination is offline, so neither
-        // destination will have its bytes when this file is next a cache hit.
-        let offline = backup.tmp.path().join("offline");
-        fs::rename(&backup.dest, &offline)?;
-        fs::write(
-            backup.src.join("missing.txt"),
-            b"must be read after backfill",
-        )?;
+        // Record a third file, then lose its separate pack. The next run
+        // can backfill the other contents but needs the source for this one.
+        let missing = b"must be read after backfill";
+        fs::write(backup.src.join("missing.txt"), missing)?;
         tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
             .await;
         backup.run().await?;
-        fs::rename(&offline, &backup.dest)?;
+        let pack = backup.pack_for(missing)?.pack;
+        fs::remove_file(pack_path(&backup.dest, pack)?)?;
+        let catalog = backup.catalog()?;
+        let dest = catalog
+            .destinations()?
+            .first()
+            .context("missing destination")?
+            .id;
+        catalog.record_pack_lost(pack, dest)?;
         let second = backup.tmp.path().join("second");
         backup.set_destinations(&[&backup.dest, &second])?;
 
@@ -6396,6 +6570,7 @@ mod tests {
             }
         });
         let running = tokio::spawn(run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: backup.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -6444,6 +6619,7 @@ mod tests {
         let backup = FileBackup::new()?;
 
         let refused = run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: backup.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -6569,70 +6745,29 @@ mod tests {
         Ok(())
     }
 
-    /// The run of the issue: content that was recorded while the backup had no
-    /// destination is stored once it has one.
     #[tokio::test]
-    async fn content_recorded_without_a_destination_is_stored_once_there_is_one() -> Result<()> {
+    async fn metadata_only_does_not_record_unstored_content() -> Result<()> {
         let backup = FileBackup::new()?;
         backup.set_destinations(&[])?;
+        let catalog = backup.catalog()?;
 
+        let error = run_metadata_only(backup.request(None)?)
+            .await
+            .err()
+            .context("recorded a metadata-only version with unstored bytes")?;
+        assert!(
+            error.to_string().contains("no stored pack location"),
+            "{error:#}"
+        );
+        assert_eq!(catalog.latest_version()?, None);
+
+        // A metadata-only version can still record empty files and directories.
+        fs::write(backup.src.join("a.txt"), b"")?;
+        fs::write(&backup.configured_file, b"")?;
         let first = run_metadata_only(backup.request(None)?).await?;
         assert_eq!((first.stored_packs, first.destination_count), (0, 0));
-        assert_eq!(first.destinations, Vec::new());
-        // Nothing but what enrollment made: the marker and the directory its
-        // temporary file was in.
-        let namespace = crate::engine::testing::namespace_dir(&backup.dest)?;
-        let mut names = fs::read_dir(namespace)?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        names.sort();
-        assert_eq!(names, [".tmp", "destination"]);
-
-        backup.set_destinations(&[&backup.dest])?;
-        let second = backup.run().await?;
-        assert!(second.stored_packs > 0);
-        assert_eq!(second.stored_packs, backup.recorded_packs()?.len());
-        assert_eq!(second.destination_count, 1);
-        let code = second
-            .destinations
-            .first()
-            .and_then(|site| site.catalog_code)
-            .context("no confirmed code")?;
-        assert_eq!(code.generation().get(), 1);
-        assert_eq!(
-            second.destinations,
-            vec![DestinationReport {
-                capacity: second
-                    .destinations
-                    .first()
-                    .and_then(|site| site.capacity.clone()),
-                catalog_code: Some(code),
-                id: 1,
-                kind: crate::storage::DestinationKind::Filesystem,
-                work: DestinationWork::CoverageKnown,
-                target: backup.dest.to_string_lossy().into_owned(),
-                stored: second.stored_packs,
-                held: true,
-                sealed: true,
-                generation: Some(1),
-                reason: None,
-                latest_sealed: Some(second.version),
-                outcome: DestinationOutcome::Supplied,
-            }]
-        );
-        for contents in [&b"in the directory"[..], b"only by file"] {
-            assert!(backup.restores_from(&backup.dest, contents).await?);
-        }
-        // The earlier version has the same files: it is restorable from there too.
-        assert_eq!(backup.held(first.version)?, vec![true]);
-        assert_eq!(backup.held(second.version)?, vec![true]);
-
-        // Nothing is left to store.
-        let third = backup.run().await?;
-        assert_eq!(third.stored_packs, 0);
-        assert_eq!(backup.held(third.version)?, vec![true]);
-
-        Ok(())
+        assert_eq!(catalog.latest_version()?, Some(first.version));
+        catalog.check()
     }
 
     /// A destination that is added later gets, on the next run, every blob of
@@ -6783,12 +6918,14 @@ mod tests {
         // A file of that name elsewhere is an ordinary file; a hard link to a
         // cache, whatever its name, is the cache.
         fs::write(src.join("elsewhere.wkey"), b"not a cache")?;
+        fs::write(cfg.join("t.reads"), b"pack read journal")?;
         fs::create_dir(src.join("sub"))?;
         fs::hard_link(cfg.join("t.wkey"), src.join("sub").join("keys"))?;
 
         let naming_key: NamingKey =
             Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
         let result = run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -6815,6 +6952,7 @@ mod tests {
         assert!(stored.contains(&src.join("a.txt")), "{stored:?}");
         assert!(stored.contains(&src.join("elsewhere.wkey")), "{stored:?}");
         assert!(stored.contains(&cfg.join("t.db")), "{stored:?}");
+        assert!(!stored.contains(&cfg.join("t.reads")), "{stored:?}");
         for cache in ["t.wkey", "other.wkey"] {
             assert!(!stored.contains(&cfg.join(cache)), "{stored:?}");
             assert!(!stored.contains(&linked.join(cache)), "{stored:?}");
@@ -6871,12 +7009,13 @@ mod tests {
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
             files: Vec::new(),
-            destinations: Vec::new(),
+            destinations: vec![escaped_path(&tmp.path().join("destination"))],
         })?;
         SqliteCatalog::open(&cfg.join("t.db"))?.set_files(&[work.join("plan.sqlite")])?;
         let run_backup = || async {
             let keys = wkey::cached_keys(&cfg, "t")?;
-            run_metadata_only(RunBackupRequest {
+            run(RunBackupRequest {
+                label: None,
                 name: "t".to_string(),
                 config_dir: cfg.clone(),
                 ignore_rules: IgnoreRules::none(),
@@ -6971,13 +7110,14 @@ mod tests {
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
             files: Vec::new(),
-            destinations: Vec::new(),
+            destinations: vec![escaped_path(&tmp.path().join("destination"))],
         })?;
 
         SqliteCatalog::open(&cfg.join("t.db"))?.set_files(&[publishing.join("snapshot")])?;
         let run_backup = || async {
             let keys = wkey::cached_keys(&cfg, "t")?;
-            run_metadata_only(RunBackupRequest {
+            run(RunBackupRequest {
+                label: None,
                 name: "t".to_string(),
                 config_dir: cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
@@ -7623,42 +7763,44 @@ mod tests {
         Ok(())
     }
 
-    /// When the only destination fails, the version is still recorded, sealed
-    /// nowhere, and the next run stores what it could not: under a key the
-    /// catalog holds.
     #[tokio::test]
-    async fn content_that_reached_no_destination_is_stored_by_the_next_run() -> Result<()> {
+    async fn an_offline_scan_cannot_strand_history_if_the_source_disappears() -> Result<()> {
         let backup = FileBackup::new()?;
-        // The disk is taken away, and a file is where its directory was.
+        let first = backup.run().await?;
         let away = backup.tmp.path().join("away");
         fs::rename(&backup.dest, &away)?;
-        fs::write(&backup.dest, "in the way")?;
+        let transient = backup.src.join("transient");
+        fs::write(
+            &transient,
+            b"bytes present only while the destination was offline",
+        )?;
 
-        let first = backup.run().await?;
-        assert_eq!(first.stored_packs, 0);
-        assert!(matches!(
-            first
-                .destinations
-                .first()
-                .map(|destination| &destination.outcome),
-            Some(DestinationOutcome::Failed(_))
-        ));
-        assert_eq!(backup.held(first.version)?, vec![false]);
-        assert_eq!(backup.catalog()?.latest_version()?, Some(first.version));
+        let error = backup
+            .run()
+            .await
+            .err()
+            .context("recorded a version without a location")?;
+        assert!(
+            error.to_string().contains("no stored pack location"),
+            "{error:#}"
+        );
+        let catalog = backup.catalog()?;
+        assert_eq!(catalog.latest_version()?, Some(first.version));
+        let conn = rusqlite::Connection::open(catalog.db_path())?;
+        let versions: i64 =
+            conn.query_one("SELECT count(*) FROM Versions", [], |row| row.get(0))?;
+        assert_eq!(versions, 1);
 
-        // The disk is back.
-        fs::remove_file(&backup.dest)?;
-        fs::rename(&away, &backup.dest)?;
-        let second = backup.run().await?;
-        assert!(second.stored_packs > 0);
-        assert_eq!(second.stored_packs, backup.recorded_packs()?.len());
-        assert_eq!(backup.held(first.version)?, vec![true]);
-        assert_eq!(backup.held(second.version)?, vec![true]);
-        for contents in [&b"in the directory"[..], b"only by file"] {
-            assert!(backup.restores_from(&backup.dest, contents).await?);
-        }
-
-        Ok(())
+        fs::remove_file(transient)?;
+        fs::rename(away, &backup.dest)?;
+        let next = backup.run().await?;
+        assert_eq!(next.version, first.version + 1);
+        assert!(matches!(next.destinations.as_slice(), [dest] if dest.held && dest.sealed));
+        assert_eq!(
+            backup.restored_paths(next.version)?,
+            backup.restored_paths(first.version)?
+        );
+        catalog.check()
     }
 
     /// A file that could not be read stays in the version as it was. Its blob is
@@ -7701,35 +7843,34 @@ mod tests {
         Ok(())
     }
 
-    /// Many blobs are sealed again at once, on several threads, and each key is
-    /// recorded with its copies: content that was recorded without a
-    /// destination is stored in full by one run.
+    /// Many blobs left by a stopped scan are supplied in parallel on retry.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn content_recorded_without_a_destination_is_stored_in_parallel() -> Result<()> {
+    async fn a_stopped_scan_supplies_its_manifests_in_parallel_on_retry() -> Result<()> {
         let backup = FileBackup::new()?;
-        backup.set_destinations(&[])?;
+        let away = backup.tmp.path().join("away");
+        fs::rename(&backup.dest, &away)?;
         for index in 0..300 {
             fs::write(
                 backup.src.join(format!("f{index}.txt")),
                 format!("content {index}"),
             )?;
         }
-        let first = run_metadata_only(backup.request(None)?).await?;
-        assert_eq!(first.stored_packs, 0);
-
-        backup.set_destinations(&[&backup.dest])?;
-        let second = backup.run().await?;
-        assert!(second.stored_packs > 0);
-        assert_eq!(second.stored_packs, backup.recorded_packs()?.len());
-        assert_eq!(
-            second
-                .destinations
-                .first()
-                .map(|destination| &destination.outcome),
-            Some(&DestinationOutcome::Supplied)
+        let error = backup
+            .run()
+            .await
+            .err()
+            .context("recorded a version while offline")?;
+        assert!(
+            error.to_string().contains("no stored pack location"),
+            "{error:#}"
         );
-        assert_eq!(backup.held(first.version)?, vec![true]);
-        assert_eq!(backup.held(second.version)?, vec![true]);
+        assert_eq!(backup.catalog()?.latest_version()?, None);
+
+        fs::rename(away, &backup.dest)?;
+        let next = backup.run().await?;
+        assert!(next.stored_packs > 0);
+        assert_eq!(next.stored_packs, backup.recorded_packs()?.len());
+        assert_eq!(backup.held(next.version)?, [true]);
         for index in [0, 150, 299] {
             let contents = format!("content {index}");
             assert!(
@@ -7738,39 +7879,6 @@ mod tests {
                     .await?
             );
         }
-
-        Ok(())
-    }
-
-    /// A file that could not be read stays in the version, but its content was
-    /// never stored and there is nothing to store it from: the destination is
-    /// reported as not complete, and the run as not having supplied it.
-    #[tokio::test]
-    async fn a_kept_file_that_was_never_stored_leaves_the_destination_incomplete() -> Result<()> {
-        let backup = FileBackup::new()?;
-        backup.set_destinations(&[])?;
-        run_metadata_only(backup.request(None)?).await?;
-
-        backup.set_destinations(&[&backup.dest])?;
-        fs::remove_file(&backup.configured_file)?;
-        fs::create_dir(&backup.configured_file)?;
-
-        let result = backup.run().await?;
-        assert_eq!(result.skipped_entries, 1);
-        let [destination] = result.destinations.as_slice() else {
-            return Err(anyhow!("expected one destination"));
-        };
-        assert_eq!((destination.stored, destination.held), (1, false));
-        let DestinationOutcome::Failed(reason) = &destination.outcome else {
-            return Err(anyhow!("the incomplete destination was not reported"));
-        };
-        assert!(reason.contains("missing chunks"), "{reason}");
-        assert!(
-            backup
-                .restores_from(&backup.dest, b"in the directory")
-                .await?
-        );
-
         Ok(())
     }
 
@@ -9545,6 +9653,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stored_exclude_pattern_stops_run_before_recording_a_version() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let first = backup.run().await?;
+        let catalog = backup.catalog()?;
+        let db = rusqlite::Connection::open(catalog.db_path())?;
+        db.execute(
+            "INSERT INTO Excludes (pattern) VALUES (?1)",
+            [b"*.log".as_slice()],
+        )?;
+        let error = backup.run().await.err().context("uninterpreted exclude")?;
+        assert!(
+            format!("{error:#}").contains("cannot interpret the catalog's stored exclude patterns")
+        );
+        assert_eq!(catalog.latest_version()?, Some(first.version));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn overlapping_sources_keep_their_files_when_the_parent_is_added_or_removed() -> Result<()>
     {
         use crate::engine::{edit::edit, show};
@@ -9632,6 +9758,8 @@ mod tests {
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             retention: Vec::new(),
             ask_phrase: None,
         }
@@ -9774,6 +9902,173 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn linked_reads_keep_content_without_retaining_fork_descriptors() -> Result<()> {
+        use crate::utils::attributes::{encoding::test_snapshot, resource};
+
+        let tmp = TempRoot::new()?;
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+        let mut linked = LinkedReads::default();
+        let mut last = None;
+        let value = vec![5; 65_537];
+        for name in 0..32 {
+            let path = tmp.path().join(name.to_string());
+            fs::write(&path, b"")?;
+            fs::hard_link(&path, outside.join(name.to_string()))?;
+            let mut file = ScannedFile::of(&path, ContentId::Empty);
+            file.observed = Observed::of(&fs::metadata(&path)?);
+            file.racy = false;
+            let mut attrs = test_snapshot(b"user.note", b"inline");
+            attrs.indirect.insert(
+                resource::NAME.to_vec(),
+                resource::Staged::capture(
+                    tempfile::tempfile_in(tmp.path())?,
+                    value.as_slice(),
+                    value.len() as u64,
+                )?,
+            );
+            linked.remember(&file, Some(&attrs));
+            // The other name has not been visited. Dropping this snapshot
+            // must close its scratch descriptor even while the identity is cached.
+            assert!(
+                !attrs
+                    .indirect
+                    .get(resource::NAME)
+                    .context("Scratch fork")?
+                    .is_shared()
+            );
+            last = Some(file.observed);
+        }
+        assert_eq!(linked.0.len(), 32);
+        let (id, attrs) = linked
+            .content_of(&last.context("Last linked file")?)
+            .context("Missing cached content identity")?;
+        assert_eq!(id, ContentId::Empty);
+        assert!(attrs.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_oversized_walk_path_is_logged_without_carrying_a_deleted_sibling() -> Result<()> {
+        let (tmp, catalog) = test_catalog()?;
+        let log = tmp.path().join("skipped");
+        let parent = PathBuf::from(format!(
+            "/{}",
+            "a".repeat(crate::db::sqlite::MAX_PATH_BYTES - 7)
+        ));
+        let deleted = ScannedFile::of(parent.join("a"), ContentId::named("old"));
+        record_test_contents(&catalog, std::slice::from_ref(&deleted))?;
+        let record = |files: &[ScannedFile], unread: &[UnreadRoot], report_only: &[UnreadRoot]| {
+            catalog.record_scan_files(
+                &ScanRecord {
+                    version: catalog.create_version()?,
+                    scanned_files: files,
+                    others: &[],
+                    unread,
+                    mounts: &[],
+                    let_go: &[],
+                    read_again: &[],
+                    admitted: None,
+                },
+                None,
+                &ScanFiles::of_slice(files)?,
+                crate::db::sqlite::ScanCounts {
+                    files: files.len(),
+                    read: files.len(),
+                    has_links: false,
+                    report_only,
+                },
+                None,
+                None,
+            )
+        };
+        record(std::slice::from_ref(&deleted), &[], &[])?;
+
+        let path = parent.join("too-long").join("child");
+        let mut queued = QueuedScan::default();
+        queued
+            .walk_error(
+                path.clone(),
+                true,
+                UnreadReason::Other("path exceeds the catalog byte limit".into()),
+                Some(&log),
+            )
+            .await?;
+        let unread: Vec<_> = queued
+            .unread
+            .into_iter()
+            .map(ScanUnread::into_root)
+            .collect();
+        let reports = oversized_unread(queued.oversized_roots);
+        record(&[], &unread, &reports)?;
+        let latest = catalog
+            .latest_version()?
+            .context("Missing completed scan")?;
+        assert_eq!(catalog.restore_entries(latest)?.len(), 0);
+        assert_eq!(catalog.restore_entries(latest - 1)?.len(), 1);
+        let [unread] = catalog
+            .unread_roots(latest)?
+            .try_into()
+            .map_err(|_| anyhow!("expected one reported ancestor"))?;
+        assert_eq!(unread.path, parent);
+        assert!(unread.subtree);
+        assert!(fs::read_to_string(log)?.contains(&escaped_path(&path)));
+        assert_eq!(queued.oversized_paths.as_slice(), [path]);
+        assert_eq!(queued.skipped_entries, 1);
+
+        let failure = UnreadRoot {
+            path: parent.clone(),
+            subtree: false,
+            reason: "the filesystem refused this path".to_owned(),
+            reason_code: i64::from(libc::ENAMETOOLONG),
+            kind: UnreadKind::Other,
+        };
+        record(&[], std::slice::from_ref(&failure), &reports)?;
+        assert_eq!(catalog.unread_roots(latest + 1)?, [failure]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_symlink_target_over_the_byte_limit_is_unread_and_carried() -> Result<()> {
+        use crate::db::sqlite::MAX_PATH_BYTES;
+
+        let backup = FileBackup::new()?;
+        let link = backup.src.join("link");
+        std::os::unix::fs::symlink("original", &link)?;
+        let target = PathBuf::from("a".repeat(MAX_PATH_BYTES));
+        let run = |target: PathBuf| {
+            pack_testing::HOOKS.scope(
+                pack_testing::Hooks {
+                    link_target: Some((link.clone(), target)),
+                    ..pack_testing::Hooks::default()
+                },
+                backup.run(),
+            )
+        };
+        let at_limit = run(target.clone()).await?;
+        assert_eq!(
+            backup.links(at_limit.version)?,
+            [(link.clone(), target.clone())]
+        );
+
+        let neighbor = backup.src.join("neighbor");
+        fs::write(&neighbor, b"new file")?;
+        let oversized = run(PathBuf::from("a".repeat(MAX_PATH_BYTES + 1))).await?;
+        let catalog = backup.catalog()?;
+        let unread = catalog.unread_roots(oversized.version)?;
+        assert!(matches!(unread.as_slice(), [root]
+            if root.path == link && root.reason.contains("symlink target exceeds")));
+        assert_eq!(backup.links(oversized.version)?, [(link, target)]);
+        assert!(
+            backup
+                .restored_paths(oversized.version)?
+                .contains(&neighbor)
+        );
+        catalog.check()?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_empty_link_target_is_unread_and_the_run_completes() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -9786,7 +10081,7 @@ mod tests {
         let neighbor = backup.src.join("new-file");
         fs::write(&neighbor, b"read despite the bad link")?;
         let simulated = pack_testing::Hooks {
-            empty_link_target: Some(link.clone()),
+            link_target: Some((link.clone(), PathBuf::new())),
             ..pack_testing::Hooks::default()
         };
         let after = pack_testing::HOOKS.scope(simulated, backup.run()).await?;

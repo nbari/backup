@@ -8,35 +8,35 @@ mod randomized;
 
 const FIXTURE: &str = "
     UPDATE Generations SET catalog_gen = 5;
-    INSERT INTO Destinations (dest_id, kind, target, ident, acked_gen, acked_state_digest,
-                              floor_gen, floor_head)
-    VALUES (1, 'filesystem', '/one', randomblob(16), 5, zeroblob(32), 5, zeroblob(32)),
-           (2, 'filesystem', '/two', randomblob(16), 5, zeroblob(32), 5, zeroblob(32));
+    INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
+        (1, 'filesystem', '/one', randomblob(16), 5, zeroblob(32)),
+        (2, 'filesystem', '/two', randomblob(16), 5, zeroblob(32));
+    UPDATE DestinationAttempts SET acked_gen = 5, acked_state_digest = zeroblob(32) WHERE dest_id IN (1, 2);
 
-    INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen)
-    VALUES (1, 30, 30, 1), (2, 100, 100, 2), (3, 40, 40, 2), (4, NULL, NULL, 3),
-           (5, 50, 50, 4), (6, 10, 10, 5), (7, NULL, NULL, 6);
+    INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
+    VALUES (1, 30, 30, 1, 1, 'linux'), (2, 100, 100, 2, 2, 'linux'),
+           (3, 40, 40, 2, 2, 'linux'), (4, NULL, NULL, 3, 3, 'linux'),
+           (5, 50, 50, 4, 4, 'linux'), (6, 10, 10, 5, 5, 'linux'), (7, NULL, NULL, 6, 6, 'linux');
     INSERT INTO UnreadRoots (version_id, path, subtree, reason_code, detail)
     VALUES (2, x'2f61ff', 1, 0, 'unread'), (3, x'2f62ff', 0, 0, 'unread');
     INSERT INTO MountPoints VALUES (3, x'2f62ff', 1, 2, NULL), (6, x'2f61ff', 2, 3, 10);
     INSERT INTO Paths VALUES (1, x'2f61ff'), (2, x'2f62ff');
     INSERT INTO LinkGroups VALUES (1, 1), (2, 3);
-    INSERT INTO Contents (content_id, hash, size, chunks) VALUES
-       (1, randomblob(32), 1, 1), (2, randomblob(32), 1, 1),
-       (3, randomblob(32), 0, 0), (4, randomblob(32), 1, 1);
+    INSERT INTO Chunks SELECT value, randomblob(32), 3 FROM json_each('[1,2,3,4,5]');
+    INSERT INTO Contents (content_id, form, chunk_id, size, chunks, profile) VALUES
+       (1, 1, 1, 3, 1, 1), (2, 1, 2, 3, 1, 1),
+       (3, 0, NULL, 0, 0, 1), (4, 1, 4, 3, 1, 1);
     INSERT INTO Entries (entry_id, path_id, name, kind, content_id, first_version, size,
                          mode, uid, gid, mtime_sec, mtime_nsec, state, link_group) VALUES
-       (1, 1, x'ff', 'file', 1, 1, 1, 420, 1, 1, 0, 0, 0, 1),
-       (2, 2, x'61', 'file', 2, 3, 1, 420, 1, 1, 0, 0, 0, 2),
-       (3, 1, x'61', 'file', 1, 5, 1, 420, 1, 1, 0, 0, 0, NULL),
+       (1, 1, x'ff', 'file', 1, 1, 3, 420, 1, 1, 0, 0, 0, 1),
+       (2, 2, x'61', 'file', 2, 3, 3, 420, 1, 1, 0, 0, 0, 2),
+       (3, 1, x'61', 'file', 1, 5, 3, 420, 1, 1, 0, 0, 0, NULL),
        (4, 1, x'62', 'file', 3, 6, 0, 420, 1, 1, 0, 0, 0, NULL),
-       (5, 1, x'63', 'file', 1, 1, 1, 420, 1, 1, 0, 0, 0, 1);
+       (5, 1, x'63', 'file', 1, 1, 3, 420, 1, 1, 0, 0, 0, 1);
     INSERT INTO Ends VALUES (1, 2), (2, 5), (3, 6);
     INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
-    VALUES (4, 0, 0, 0, 1, 1, 1, 0, 0), (5, 1, 0, 0, 2, 1, 1, 0, 0);
+    VALUES (4, 0, 0, 0, 1, 1, 1, 0, 0), (5, 3, 0, 0, 2, 1, 1, 0, 0);
 
-    INSERT INTO Chunks SELECT value, randomblob(32), 1 FROM json_each('[1,2,3,4,5]');
-    INSERT INTO ContentChunks VALUES (1, 0, 1, 0), (2, 0, 2, 0), (4, 0, 4, 0);
     INSERT INTO Keys (key_id, ident, kind)
     SELECT value, randomblob(16), 'pack' FROM json_each('[1,2,3,4]');
     INSERT INTO KeyWraps SELECT key_id, recipient_id, zeroblob(32), zeroblob(61)
@@ -45,9 +45,9 @@ const FIXTURE: &str = "
        (1, 1, 1, 0, 0, 21, randomblob(32)), (2, 2, 1, 1, 0, 21, randomblob(32)),
        (3, 3, 2, 0, 0, 21, randomblob(32)), (4, 1, 3, 0, 0, 21, randomblob(32)),
        (5, 5, 4, 0, 0, 21, randomblob(32));
-    INSERT INTO Packs (pack_id, hash, len) VALUES
-       (1, randomblob(32), 58), (2, randomblob(32), 58), (3, randomblob(32), 37),
-       (4, randomblob(32), 37);
+    INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
+       (1, randomblob(32), 58, 58), (2, randomblob(32), 58, 58), (3, randomblob(32), 37, 37),
+       (4, randomblob(32), 37, 37);
     INSERT INTO PackEntries VALUES
        (1, 16, 1), (1, 37, 2), (2, 16, 2), (2, 37, 3), (3, 16, 4), (4, 16, 3);
     INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen) VALUES
@@ -64,6 +64,20 @@ fn fixture() -> Result<(tempfile::TempDir, SqliteCatalog)> {
     Ok((dir, catalog))
 }
 
+#[test]
+fn the_checker_refuses_a_holding_for_an_unfinished_version() -> Result<()> {
+    let (_dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute(
+        "INSERT INTO HeldVersions (version_id, dest_id, seal_gen) VALUES (4, 1, 3)",
+        [],
+    )?;
+    assert!(catalog.check().is_err());
+    db.execute("UPDATE HeldVersions SET version_id = 3", [])?;
+    catalog.check()?;
+    Ok(())
+}
+
 fn plan(dir: &Path, catalog: &SqliteCatalog) -> Result<(NamedTempFile, RetentionMark)> {
     let scratch = NamedTempFile::new_in(dir)?;
     let marked = catalog.mark_retention(scratch.path(), |_, time, _| Ok(time == 100))?;
@@ -75,6 +89,652 @@ fn integers(conn: &Connection, sql: &str) -> Result<Vec<i64>> {
         .prepare(sql)?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+fn use_chunk_only_through_attribute(catalog: &SqliteCatalog) -> Result<()> {
+    use crate::db::sqlite::attributes::{Binding, intern};
+    use crate::utils::{
+        attributes::encoding::{
+            INLINE,
+            catalog::{Item, write},
+        },
+        chunk::ChunkHash,
+        hash::ContentId,
+    };
+
+    let db = catalog.pool.get()?;
+    let size = i64::try_from(INLINE + 1)?;
+    db.execute("UPDATE Chunks SET size = ?1 WHERE chunk_id = 1", [size])?;
+    db.execute("UPDATE Contents SET size = ?1 WHERE content_id = 1", [size])?;
+    let length = i64::try_from(crate::utils::chunk::framed_len(usize::try_from(size)?))?;
+    db.execute(
+        "UPDATE Encodings SET enc_len = ?1 WHERE chunk_id = 1",
+        [length],
+    )?;
+    db.execute(
+        "UPDATE PackEntries SET offset = 16 + ?1 WHERE pack_id = 1 AND enc_id = 2",
+        [length],
+    )?;
+    db.execute(
+        "UPDATE Packs SET len = 37 + ?1, body_len = 37 + ?1 WHERE pack_id = 1",
+        [length],
+    )?;
+    db.execute(
+        "UPDATE Packs SET len = 16 + ?1, body_len = 16 + ?1 WHERE pack_id = 3",
+        [length],
+    )?;
+    let digest = db.query_one("SELECT hash FROM Chunks WHERE chunk_id = 1", [], |row| {
+        row.get(0)
+    })?;
+    let data = write(&[Item {
+        kind: 1,
+        name: b"user.large",
+        size: u64::try_from(size)?,
+        value: None,
+    }])?;
+    let binding = Binding {
+        item: 0,
+        content: 1,
+        identity: ContentId::One(ChunkHash::from_bytes(digest)),
+    };
+    let set = intern(&db, &data, &[binding])?;
+    db.execute(
+        "UPDATE Entries SET content_id = 3, size = 0, attrs_id = ?1,
+            attrs_capture = 1, attrs_system = 1, access_acl = 1, attrs_state = 1
+         WHERE content_id = 1",
+        [set],
+    )?;
+    catalog.check()
+}
+
+#[test]
+fn catalog_check_refuses_a_raw_encoding_with_a_contiguous_but_wrong_length() -> Result<()> {
+    let (_dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute("UPDATE Encodings SET enc_len = 20 WHERE enc_id = 4", [])?;
+    db.execute(
+        "UPDATE Packs SET len = 36, body_len = 36 WHERE pack_id = 3",
+        [],
+    )?;
+    let error = catalog
+        .check()
+        .err()
+        .context("accepted an impossible raw encoding")?;
+    assert!(format!("{error:#}").contains("Live encoding 4 has an invalid length"));
+    Ok(())
+}
+
+#[test]
+fn prune_keeps_packs_used_only_by_single_chunk_contents() -> Result<()> {
+    for attribute in [false, true] {
+        let (dir, catalog) = fixture()?;
+        if attribute {
+            use_chunk_only_through_attribute(&catalog)?;
+        }
+        let (_scratch, marked) = plan(dir.path(), &catalog)?;
+        let marked = marked.check_witnesses(|_, _, _| Ok(true))?;
+        marked.commit()?;
+        let db = catalog.pool.get()?;
+        assert_eq!(
+            integers(
+                &db,
+                "SELECT pack_id FROM PackCopies WHERE state = 'retiring'"
+            )?,
+            [2],
+            "attribute={attribute}"
+        );
+        assert_eq!(integers(&db, "SELECT chunk_id FROM ContentMap")?, [1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn giving_up_a_chunk_does_not_authorize_a_pack_delete() -> Result<()> {
+    for attribute in [false, true] {
+        let (dir, catalog) = fixture()?;
+        if attribute {
+            use_chunk_only_through_attribute(&catalog)?;
+        }
+        let db = catalog.pool.get()?;
+        crate::db::sqlite::contents::accept_loss(&db, 1, 123)?;
+        let (_scratch, marked) = plan(dir.path(), &catalog)?;
+        let err = marked
+            .check_witnesses(|destination, _, pack| Ok((destination, pack.id) != (2, 3)))?
+            .commit()
+            .err()
+            .context("loss stood in for the only witness")?;
+        assert!(format!("{err:#}").contains("lack checked pack coverage"));
+        assert_eq!(
+            integers(&db, "SELECT version_id FROM Versions ORDER BY version_id")?,
+            [1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            integers(
+                &db,
+                "SELECT pack_id FROM PackCopies WHERE state IN ('uploaded', 'verified') ORDER BY pack_id"
+            )?,
+            [1, 2, 3]
+        );
+        assert_eq!(
+            integers(&db, "SELECT intent_id FROM DeleteIntents")?,
+            [] as [i64; 0]
+        );
+
+        let (_scratch, marked) = plan(dir.path(), &catalog)?;
+        marked.check_witnesses(|_, _, _| Ok(true))?.commit()?;
+        assert_eq!(
+            integers(
+                &db,
+                "SELECT pack_id FROM PackCopies WHERE state = 'retiring'"
+            )?,
+            [2]
+        );
+        assert_eq!(integers(&db, "SELECT chunk_id FROM LostChunks")?, [1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn retention_refuses_a_destination_without_attempt_state() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(
+        "DELETE FROM PackCopies WHERE dest_id = 2;
+                      DELETE FROM DestinationAttempts WHERE dest_id = 2;",
+    )?;
+    let scratch = NamedTempFile::new_in(dir.path())?;
+    let result = catalog
+        .mark_retention(scratch.path(), |_, time, _| Ok(time == 100))
+        .and_then(|mark| mark.check_witnesses(|_, _, _| Ok(true)))
+        .and_then(RetentionMark::commit);
+    let err = result
+        .err()
+        .context("missing bookkeeping removed a destination from proof")?;
+    assert!(format!("{err:#}").contains("publication attempt state"));
+    assert_eq!(
+        integers(&db, "SELECT version_id FROM Versions ORDER BY version_id")?,
+        [1, 2, 3, 4, 5, 6, 7]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_given_up_chunk_invalidates_reuse_until_a_copy_is_recorded() -> Result<()> {
+    use crate::utils::stat::Signature;
+    let (_dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute("UPDATE Versions SET system = ?1", [std::env::consts::OS])?;
+    let source = Path::new(std::ffi::OsStr::from_bytes(b"/a\xff/c"));
+    let signature = Signature {
+        size: 3,
+        ino: 2,
+        dev: 1,
+        nlink: 1,
+        ..Signature::default()
+    };
+    let cached = || catalog.unchanged_content(source, &signature);
+    let before = cached()?.context("Missing cached source")?;
+    crate::db::sqlite::contents::accept_loss(&db, 1, 123)?;
+    assert!(cached()?.is_none());
+    let first = db.query_one("SELECT hash FROM Packs WHERE pack_id = 1", [], |row| {
+        row.get(0)
+    })?;
+    let pack = PackHash::from_bytes(first);
+    assert!(catalog.record_pack_copy(pack, 2, 0).is_err());
+    assert_eq!(integers(&db, "SELECT chunk_id FROM LostChunks")?, [1]);
+    let attempt = catalog.intend_pack_write(pack, 2)?;
+    catalog.record_pack_copy(pack, 2, attempt)?;
+    assert_eq!(cached()?, Some(before));
+    assert_eq!(
+        integers(&db, "SELECT chunk_id FROM LostChunks")?,
+        [] as [i64; 0]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pin_added_after_the_proof_wins_in_the_retention_transaction() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    let mut marked = marked.check_witnesses(|_, _, _| Ok(true))?;
+    marked.finish_proof()?;
+    let db = catalog.pool.get()?;
+    db.execute("UPDATE Versions SET pinned = 1 WHERE version_id = 1", [])?;
+    let error = marked
+        .apply()
+        .err()
+        .context("Removed a version that was pinned")?;
+    assert!(error.to_string().contains("pinned during retention"));
+    assert_eq!(
+        integers(&db, "SELECT version_id FROM Versions WHERE pinned")?,
+        [1]
+    );
+    assert_eq!(
+        integers(&db, "SELECT version_id FROM PrunedVersions")?,
+        [] as [i64; 0]
+    );
+    assert_eq!(
+        integers(
+            &db,
+            "SELECT pack_id FROM PackCopies WHERE state = 'retiring'"
+        )?,
+        [] as [i64; 0]
+    );
+    let (_scratch, marked) = plan(dir.path(), &catalog)?;
+    marked.check_witnesses(|_, _, _| Ok(true))?.commit()?;
+    assert_eq!(
+        integers(&db, "SELECT version_id FROM Versions WHERE pinned")?,
+        [1]
+    );
+    Ok(())
+}
+
+#[test]
+fn holdings_and_seals_follow_single_chunk_contents_and_their_copy() -> Result<()> {
+    for attribute in [false, true] {
+        let (_dir, catalog) = fixture()?;
+        if attribute {
+            use_chunk_only_through_attribute(&catalog)?;
+        }
+        catalog.hold_complete_versions(&[1, 2])?;
+        let db = catalog.pool.get()?;
+        assert_eq!(
+            integers(
+                &db,
+                "SELECT dest_id FROM HeldVersions WHERE version_id = 2 ORDER BY 1"
+            )?,
+            [1, 2]
+        );
+        assert_eq!(
+            integers(
+                &db,
+                "SELECT dest_id FROM VersionSeals WHERE version_id = 2 ORDER BY 1"
+            )?,
+            [1, 2]
+        );
+        let hash = db.query_one("SELECT hash FROM Packs WHERE pack_id = 3", [], |row| {
+            row.get(0)
+        })?;
+        catalog.record_pack_lost(PackHash::from_bytes(hash), 2)?;
+        assert_eq!(
+            integers(
+                &db,
+                "SELECT dest_id FROM HeldVersions WHERE version_id = 2 ORDER BY 1"
+            )?,
+            [1]
+        );
+        assert_eq!(
+            integers(
+                &db,
+                "SELECT dest_id FROM VersionSeals WHERE version_id = 2 ORDER BY 1"
+            )?,
+            [1]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_present_pack_covers_expired_encodings_even_when_their_keys_and_chunks_are_gone() -> Result<()>
+{
+    let (_dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    // Chunk 3 is in two present packs and has no entry that uses its bytes.
+    db.execute("DELETE FROM Chunks WHERE chunk_id = 3", [])?;
+    db.execute("DELETE FROM KeyWraps WHERE key_id = 2", [])?;
+    db.execute("DELETE FROM Keys WHERE key_id = 2", [])?;
+    catalog.check()?;
+    db.execute_batch(
+        "UPDATE Encodings SET key_id = 9 WHERE enc_id = 1;
+         UPDATE sqlite_sequence SET seq = 9 WHERE name = 'Keys';",
+    )?;
+    let error = catalog
+        .check()
+        .err()
+        .context("Accepted a missing live key")?;
+    assert!(format!("{error:#}").contains("live pack encoding"));
+    Ok(())
+}
+
+#[test]
+fn a_scan_does_not_revive_an_expired_encoding_with_a_missing_key() -> Result<()> {
+    scan_reuses_bytes_without_reviving_the_expired_encoding(
+        "DELETE FROM KeyWraps WHERE key_id = 2;
+         DELETE FROM Keys WHERE key_id = 2;",
+    )
+}
+
+const EXPIRED_SHORT_ENCODING: &str = "UPDATE Encodings SET enc_len = 20 WHERE enc_id = 3;
+     UPDATE Packs SET len = len - 1, body_len = body_len - 1 WHERE pack_id IN (2, 4);";
+
+#[test]
+fn verification_and_repair_ignore_chunks_selected_only_by_an_unfinished_version() -> Result<()> {
+    use crate::db::sqlite::{
+        attributes::{Binding, intern},
+        pack_supply::Supply,
+    };
+    use crate::utils::{
+        attributes::encoding::{
+            INLINE,
+            catalog::{Item, write},
+        },
+        chunk::{ChunkHash, framed_len},
+        hash::ContentId,
+    };
+
+    for through_attribute in [false, true] {
+        let (_dir, catalog) = fixture()?;
+        let db = catalog.pool.get()?;
+        let hash = ChunkHash::from_bytes(db.query_one(
+            "SELECT hash FROM Chunks WHERE chunk_id = 3",
+            [],
+            |row| row.get(0),
+        )?);
+        db.execute_batch(
+            "INSERT INTO Contents VALUES (5, 1, NULL, 3, 3, 1, 1);
+             INSERT INTO Entries (entry_id, path_id, name, kind, content_id, first_version,
+                                  size, mode, uid, gid, mtime_sec, mtime_nsec)
+             VALUES (6, 1, x'64', 'file', 5, 4, 3, 420, 1, 1, 0, 0);
+             INSERT INTO Ends VALUES (6, 4);",
+        )?;
+        if through_attribute {
+            let size = INLINE + 1;
+            let size_sql = i64::try_from(size)?;
+            db.execute("UPDATE Chunks SET size = ?1 WHERE chunk_id = 3", [size_sql])?;
+            db.execute(
+                "UPDATE Contents SET size = ?1 WHERE content_id = 5",
+                [size_sql],
+            )?;
+            db.execute(
+                "UPDATE Encodings SET enc_len = ?1 WHERE enc_id = 3",
+                [i64::try_from(framed_len(size))?],
+            )?;
+            db.execute_batch(
+                "UPDATE Packs SET len = body_len - 21 + (SELECT enc_len FROM Encodings WHERE enc_id = 3),
+                    body_len = body_len - 21 + (SELECT enc_len FROM Encodings WHERE enc_id = 3)
+                 WHERE pack_id IN (2, 4);",
+            )?;
+            let data = write(&[Item {
+                kind: 1,
+                name: b"user.attr",
+                size: size as u64,
+                value: None,
+            }])?;
+            let set = intern(
+                &db,
+                &data,
+                &[Binding {
+                    item: 0,
+                    content: 5,
+                    identity: ContentId::One(hash),
+                }],
+            )?;
+            db.execute(
+                "UPDATE Entries SET content_id = 3, size = 0, attrs_id = ?1, attrs_capture = 1,
+                    attrs_system = 1, access_acl = 1, attrs_state = 1 WHERE entry_id = 6",
+                [set],
+            )?;
+        }
+        catalog.check()?;
+        assert_eq!(catalog.missing_chunks_page(2, 0, 8)?, [2]);
+        assert!(!catalog.repair_chunk_needed(hash, &[2])?);
+        assert_eq!(
+            catalog.plan_pack_copy(4, &[2], &[2])?.lacking,
+            [] as [i64; 0]
+        );
+        let expired_pack = catalog.pack_entries(4, 2, Supply::All)?;
+        assert_eq!(
+            catalog.repair_pack_destinations(&expired_pack, vec![2])?,
+            [] as [i64; 0]
+        );
+        let entries = catalog.pack_entries(2, 2, Supply::Repair(None))?;
+        assert_eq!(entries.len(), 1);
+        assert_ne!(
+            entries.first().context("missing live encoding")?.chunk,
+            hash
+        );
+
+        db.execute("UPDATE Ends SET last_version = 5 WHERE entry_id = 6", [])?;
+        catalog.check()?;
+        assert_eq!(catalog.missing_chunks_page(2, 0, 8)?, [2, 3]);
+        assert!(catalog.repair_chunk_needed(hash, &[2])?);
+        assert_eq!(catalog.plan_pack_copy(4, &[2], &[2])?.lacking, [2]);
+        assert_eq!(
+            catalog.repair_pack_destinations(&expired_pack, vec![2])?,
+            [2]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scan_does_not_revive_an_expired_encoding_with_an_incompatible_length() -> Result<()> {
+    scan_reuses_bytes_without_reviving_the_expired_encoding(EXPIRED_SHORT_ENCODING)
+}
+
+fn scan_reuses_bytes_without_reviving_the_expired_encoding(damage: &str) -> Result<()> {
+    use crate::{
+        db::sqlite::{PackEntry, PackProposal},
+        utils::{
+            chunk::ChunkHash,
+            hash::{BlobDigest, ContentId},
+        },
+    };
+
+    let (_dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(damage)?;
+    db.execute_batch(
+        "INSERT INTO Contents VALUES (5, 1, NULL, 3, 3, 1, 1);
+         INSERT INTO Entries (entry_id, path_id, name, kind, content_id, first_version, size,
+                              mode, uid, gid, mtime_sec, mtime_nsec, is_active)
+         VALUES (6, 1, x'64', 'file', 5, 4, 3, 420, 1, 1, 0, 0, 0);
+         INSERT INTO Ends VALUES (6, 4);",
+    )?;
+    catalog.check()?;
+    let hash = ChunkHash::from_bytes(db.query_one(
+        "SELECT hash FROM Chunks WHERE chunk_id = 3",
+        [],
+        |row| row.get(0),
+    )?);
+    // Only destination 1 is available. Its old copy would have satisfied
+    // supply if the expired chunk number were still looked up by hash.
+    catalog.prepare_chunk_reuse()?;
+    let (lacking, source) = catalog.chunk_supply(hash, (i64::MIN, 0), &[1], &[1])?;
+    assert_eq!(lacking, [1]);
+    assert!(source.is_none());
+    let pack = PackHash::from_bytes([9; 32]);
+    let key = db.query_one("SELECT ident FROM Keys WHERE key_id = 4", [], |row| {
+        row.get(0)
+    })?;
+    let intents = catalog.propose_pack(
+        &PackProposal {
+            hash: pack,
+            len: 37,
+            entries: vec![PackEntry {
+                chunk: hash,
+                size: 3,
+                key,
+                seq: 1,
+                codec: 0,
+                offset: 16,
+                digest: BlobDigest::of(&[0; 21]),
+            }],
+            wraps: vec![],
+        },
+        &lacking,
+    )?;
+    catalog.record_pack_copy(pack, 1, intents.first().context("missing intent")?.attempt)?;
+    catalog.record_content(
+        &ContentId::One(hash),
+        3,
+        [Ok(crate::db::sqlite::ManifestChunk {
+            seq: 0,
+            offset: 0,
+            hash,
+            size: 3,
+        })],
+    )?;
+    let fresh = db.query_one(
+        "SELECT chunk_id FROM Chunks WHERE hash = ?1",
+        [hash.as_bytes().as_slice()],
+        |row| row.get::<_, i64>(0),
+    )?;
+    assert!(fresh > 5);
+    assert_eq!(
+        integers(
+            &db,
+            "SELECT pack_id FROM PackEntries WHERE enc_id = 3 ORDER BY 1"
+        )?,
+        [2, 4]
+    );
+    assert_eq!(
+        integers(&db, "SELECT chunk_id FROM Encodings WHERE enc_id = 3")?,
+        [3]
+    );
+    db.execute(
+        "INSERT INTO Entries (path_id, name, kind, content_id, first_version, size,
+                              mode, uid, gid, mtime_sec, mtime_nsec)
+         SELECT 1, x'6e6577', 'file', content_id, 6, 3, 420, 1, 1, 0, 0
+         FROM Contents WHERE chunk_id = ?1",
+        [fresh],
+    )?;
+    catalog.check()?;
+    catalog.check_publication_locations()
+}
+
+#[test]
+fn recovery_discards_an_expired_identity_with_an_incompatible_encoding_length() -> Result<()> {
+    use crate::{db::sqlite::RecoveredFrom, utils::hash::BlobDigest};
+
+    let (_dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(EXPIRED_SHORT_ENCODING)?;
+    catalog.check()?;
+    let ident = db.query_one(
+        "SELECT ident FROM Destinations WHERE dest_id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    catalog.adopt_recovered(
+        &RecoveredFrom {
+            ident,
+            target: "/one",
+            aliases: &[],
+            generation: 6,
+            head_digest: [1; 32],
+            manifest: BlobDigest::of(b"manifest"),
+            image_commitment: [2; 32],
+            latest_version: 6,
+        },
+        std::iter::empty(),
+    )?;
+    assert_eq!(
+        integers(&db, "SELECT chunk_id FROM Chunks WHERE chunk_id = 3")?,
+        [] as [i64; 0],
+    );
+    assert_eq!(
+        integers(&db, "SELECT enc_len FROM Encodings WHERE enc_id = 3")?,
+        [20]
+    );
+    assert_eq!(
+        integers(
+            &db,
+            "SELECT pack_id FROM PackEntries WHERE enc_id = 3 ORDER BY 1"
+        )?,
+        [2, 4]
+    );
+    catalog.check()
+}
+
+#[test]
+fn the_retention_sweep_preserves_numbers_from_unreferenced_encodings() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute(
+        "INSERT INTO Encodings VALUES (6, 13, 11, 0, 0, 21, zeroblob(32))",
+        [],
+    )?;
+    let scratch = NamedTempFile::new_in(dir.path())?;
+    prepare_mark(&db, scratch.path())?;
+    let tx = db.unchecked_transaction()?;
+    mark_all(&tx)?;
+    assert!(sweep::unreferenced(&tx).is_err());
+    tx.execute_batch(
+        "UPDATE sqlite_sequence SET seq = 13 WHERE name = 'Chunks';
+         UPDATE sqlite_sequence SET seq = 11 WHERE name = 'Keys';",
+    )?;
+    sweep::unreferenced(&tx)?;
+    tx.commit()?;
+    assert_eq!(
+        integers(&db, "SELECT enc_id FROM Encodings WHERE enc_id = 6")?,
+        [] as [i64; 0],
+    );
+    assert_eq!(
+        integers(
+            &db,
+            "SELECT seq FROM sqlite_sequence WHERE name IN ('Chunks', 'Keys') ORDER BY name"
+        )?,
+        [13, 11],
+    );
+    catalog.check()
+}
+
+#[test]
+fn end_of_pack_coverage_checks_the_body_extent() -> Result<()> {
+    let (_dir, catalog) = fixture()?;
+    let db = catalog.pool.get()?;
+    db.execute("UPDATE Packs SET len = len + 1 WHERE pack_id = 1", [])?;
+    catalog.check()?;
+    db.execute("UPDATE Packs SET body_len = len WHERE pack_id = 1", [])?;
+    let error = catalog
+        .check()
+        .err()
+        .context("Accepted a gap at the end of a pack")?;
+    assert!(format!("{error:#}").contains("Pack 1 extents end at"));
+    Ok(())
+}
+
+#[test]
+fn swept_working_numbers_are_never_given_out_again() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+    let db = catalog.pool.get()?;
+    for (table, column, values) in [
+        ("Paths", "path_id", "(path) VALUES (x'2f66')"),
+        (
+            "AttributeSets",
+            "set_id",
+            "(hash, data) VALUES (zeroblob(32), x'00')",
+        ),
+        (
+            "Contents",
+            "content_id",
+            "(form, size, chunks, profile) VALUES (0, 0, 0, 1)",
+        ),
+        (
+            "Chunks",
+            "chunk_id",
+            "(hash, size) VALUES (zeroblob(32), 1)",
+        ),
+        (
+            "Encodings",
+            "enc_id",
+            "(chunk_id, key_id, seq, codec, enc_len, enc_hash) VALUES (1, 1, 0, 0, 21, zeroblob(32))",
+        ),
+        (
+            "Packs",
+            "pack_id",
+            "(hash, len, body_len) VALUES (zeroblob(32), 37, 37)",
+        ),
+    ] {
+        let insert = format!("INSERT INTO {table} {values} RETURNING {column}");
+        let first: i64 = db.query_one(&insert, [], |row| row.get(0))?;
+        db.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [first])?;
+        let next: i64 = db.query_one(&insert, [], |row| row.get(0))?;
+        assert!(next > first, "{table}: {next} <= {first}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -148,7 +808,7 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
         ("SELECT path_id FROM Paths", &[1]),
         ("SELECT link_group FROM LinkGroups", &[1]),
         ("SELECT content_id FROM Contents ORDER BY 1", &[1, 3]),
-        ("SELECT content_id FROM ContentChunks", &[1]),
+        ("SELECT content_id FROM ContentMap", &[1]),
         ("SELECT chunk_id FROM Chunks ORDER BY 1", &[1, 2, 3]),
         ("SELECT enc_id FROM Encodings ORDER BY 1", &[1, 2, 3, 4]),
         ("SELECT key_id FROM KeyWraps ORDER BY 1", &[1, 2, 3]),
@@ -163,7 +823,7 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
             &[6, 6, 4, 5],
         ),
         (
-            "SELECT prune_barrier_gen FROM Destinations ORDER BY dest_id",
+            "SELECT prune_barrier_gen FROM DestinationState ORDER BY dest_id",
             &[6, 6],
         ),
         ("SELECT losses FROM Generations", &[0]),
@@ -221,13 +881,17 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
 fn retention_sweeps_only_unreferenced_attribute_sets() -> Result<()> {
     let (dir, catalog) = fixture()?;
     let db = catalog.pool.get()?;
-    for (id, data) in [
-        (1, b"\x01\x01\x06\x01\0\0\0user.xa"),
-        (2, b"\x01\x01\x06\x01\0\0\0user.xb"),
-    ] {
+    for (id, value) in [(1, b"a"), (2, b"b")] {
+        use crate::utils::attributes::encoding::catalog::{Item, write};
+        let data = write(&[Item {
+            kind: 1,
+            name: b"user.x",
+            size: 1,
+            value: Some(value),
+        }])?;
         db.execute(
             "INSERT INTO AttributeSets VALUES (?1, ?2, ?3)",
-            params![id, blake3::hash(data).as_bytes(), data],
+            params![id, blake3::hash(&data).as_bytes(), data],
         )?;
         db.execute(
             "UPDATE Entries SET attrs_id = ?1, attrs_state = 1, acl_state = 0, attrs_capture = 1, access_acl = 1, attrs_system = 1
@@ -268,7 +932,7 @@ fn retention_rolls_back_catalog_writes_if_sqlite_commit_fails() -> Result<()> {
         "CREATE TABLE UnmetParent(id INTEGER PRIMARY KEY);
          CREATE TABLE DeferredFailure(id INTEGER REFERENCES UnmetParent(id)
              DEFERRABLE INITIALLY DEFERRED);
-         CREATE TRIGGER fail_commit AFTER UPDATE OF prune_barrier_gen ON Destinations
+         CREATE TRIGGER fail_commit AFTER UPDATE OF prune_barrier_gen ON DestinationAttempts
          WHEN NEW.prune_barrier_gen > OLD.prune_barrier_gen
          BEGIN INSERT INTO DeferredFailure VALUES (1); END;",
     )?;
@@ -317,7 +981,7 @@ fn retention_rejects_a_stale_mark_and_publishes_metadata_only_changes() -> Resul
     assert_eq!(
         integers(
             &db,
-            "SELECT prune_barrier_gen FROM Destinations ORDER BY dest_id"
+            "SELECT prune_barrier_gen FROM DestinationState ORDER BY dest_id"
         )?,
         [6, 6]
     );
@@ -359,8 +1023,8 @@ fn retention_waits_for_a_stopped_first_write_and_retires_it_without_a_head_barri
          DELETE FROM StatCache;
          DELETE FROM Entries;
          UPDATE Versions SET completed_at = NULL;
-         UPDATE Destinations SET acked_gen = 0, acked_state_digest = NULL,
-             floor_gen = 0, floor_head = NULL;
+         UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL;
+         UPDATE Destinations SET floor_gen = 0, floor_head = NULL;
          DELETE FROM PackCopies WHERE pack_id = 2;
          INSERT INTO WriteIntents (pack_id, dest_id, state, attempt) VALUES (2, 1, 'intended', 2);",
     )?;
@@ -384,7 +1048,7 @@ fn retention_waits_for_a_stopped_first_write_and_retires_it_without_a_head_barri
     assert_eq!(
         integers(
             &db,
-            "SELECT prune_barrier_gen FROM Destinations ORDER BY dest_id"
+            "SELECT prune_barrier_gen FROM DestinationState ORDER BY dest_id"
         )?,
         [0, 0]
     );
@@ -443,6 +1107,10 @@ fn retention_checks_generation_capacity_against_the_counter_and_the_floor() -> R
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The test follows holding and publication state across several runs"
+)]
 fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Result<()> {
     use crate::db::sqlite::ScanRecord;
     use crate::utils::hash::BlobDigest;
@@ -482,7 +1150,7 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
         &publications,
     )?;
     for id in [a, b] {
-        catalog.acknowledge(1, id, &[1; 32])?;
+        catalog.acknowledge(1, id, &[1; 32], std::iter::empty())?;
     }
     catalog.settle_publications()?;
     let db = catalog.pool.get()?;
@@ -515,7 +1183,10 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
         [a, b]
     );
     assert_eq!(
-        integers(&db, "SELECT prune_barrier_gen FROM Destinations ORDER BY 1")?,
+        integers(
+            &db,
+            "SELECT prune_barrier_gen FROM DestinationState ORDER BY 1"
+        )?,
         [2, 2]
     );
     assert_eq!(catalog.owed_publication(&[a, b])?, [a, b]);
@@ -530,7 +1201,7 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
         &publications,
     )?;
     for id in [a, b] {
-        catalog.acknowledge(2, id, &[1; 32])?;
+        catalog.acknowledge(2, id, &[1; 32], std::iter::empty())?;
     }
     catalog.settle_publications()?;
     assert_eq!(catalog.owed_publication(&[a, b])?, [a, b]);
@@ -540,7 +1211,10 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
     marked.commit()?;
     assert_eq!(catalog.owed_publication(&[a, b])?, [] as [i64; 0]);
     assert_eq!(
-        integers(&db, "SELECT prune_barrier_gen FROM Destinations ORDER BY 1")?,
+        integers(
+            &db,
+            "SELECT prune_barrier_gen FROM DestinationState ORDER BY 1"
+        )?,
         [2, 2]
     );
     Ok(())
@@ -563,7 +1237,7 @@ fn acknowledge_generation(
         publications,
     )?;
     for id in destinations {
-        catalog.acknowledge(generation, id, &[1; 32])?;
+        catalog.acknowledge(generation, id, &[1; 32], std::iter::empty())?;
     }
     catalog.settle_publications()?;
     Ok(())
@@ -639,8 +1313,8 @@ fn prune_repack_charges_one_ordered_allowance_across_markers() -> Result<()> {
     db.execute_batch(
         "UPDATE Destinations SET ident = CASE dest_id WHEN 1 THEN randomblob(16) ELSE zeroblob(16) END;
          UPDATE Packs SET hash = zeroblob(32) WHERE pack_id = 1;
-         INSERT INTO Packs (pack_id, hash, len) VALUES
-             (5, randomblob(32), 79), (6, randomblob(32), 79), (7, randomblob(32), 58);
+         INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
+             (5, randomblob(32), 79, 79), (6, randomblob(32), 79, 79), (7, randomblob(32), 58, 58);
          INSERT INTO PackEntries VALUES
              (5, 16, 1), (5, 37, 4), (5, 58, 3),
              (6, 16, 1), (6, 37, 2), (6, 58, 3),
@@ -670,6 +1344,38 @@ fn prune_repack_charges_one_ordered_allowance_across_markers() -> Result<()> {
             )?,
             expected,
             "allowance {allowance}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn repack_dead_share_excludes_padding_but_the_allowance_charges_it() -> Result<()> {
+    let (dir, catalog) = fixture()?;
+    catalog.pool.get()?.execute_batch(
+        "UPDATE Packs SET len = 158 WHERE pack_id IN (1, 2);
+         INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (5, randomblob(32), 179, 79);
+         INSERT INTO PackEntries VALUES (5, 16, 1), (5, 37, 2), (5, 58, 3);
+         INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
+            VALUES (5, 1, 'uploaded', 4);",
+    )?;
+    for (threshold, allowance, expected) in [
+        (50, 0, &[5][..]),
+        (80, 178, &[1][..]),
+        (80, 179, &[5][..]),
+        (80, 337, &[1, 5][..]),
+    ] {
+        let (_scratch, mut mark) = plan(dir.path(), &catalog)?;
+        mark.select_repack(&RepackLimits {
+            min_dead_percent: threshold,
+            max_repack: allowance,
+        })?;
+        assert_eq!(
+            integers(
+                &mark.conn,
+                "SELECT pack_id FROM mark.Retire WHERE pack_id != 2 ORDER BY 1"
+            )?,
+            expected,
         );
     }
     Ok(())

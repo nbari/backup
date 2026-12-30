@@ -38,6 +38,8 @@ async fn new_and_edit_keep_other_destinations_out_of_the_temporary_prefix() -> R
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             retention: Vec::new(),
             ask_phrase: None,
         })

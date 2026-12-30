@@ -65,14 +65,15 @@ fn compare_history(seed: u64) -> Result<()> {
 fn populate_history(db: &Connection, rng: &mut StdRng, latest: i64) -> Result<Vec<(i64, i64)>> {
     db.execute_batch(
         "UPDATE Generations SET catalog_gen = 10;
-         INSERT INTO Destinations (dest_id, kind, target, ident, acked_gen, acked_state_digest,
-                                   floor_gen, floor_head)
-         VALUES (1, 'filesystem', '/one', randomblob(16), 10, zeroblob(32), 10, zeroblob(32)),
-                (2, 'filesystem', '/two', randomblob(16), 10, zeroblob(32), 10, zeroblob(32));
+         INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
+             (1, 'filesystem', '/one', randomblob(16), 10, zeroblob(32)),
+             (2, 'filesystem', '/two', randomblob(16), 10, zeroblob(32));
+         UPDATE DestinationAttempts SET acked_gen = 10, acked_state_digest = zeroblob(32) WHERE dest_id IN (1, 2);
          INSERT INTO Paths VALUES (1, x'2f61'), (2, x'2f62ff'), (3, x'2f63');
          INSERT INTO LinkGroups VALUES (1, 1);
-         INSERT INTO Contents (content_id, hash, size, chunks)
-         SELECT value, randomblob(32), 0, 0 FROM json_each('[1,2,3,4,5,6]');",
+         INSERT INTO Contents (content_id, form, size, chunks, profile) VALUES (1, 0, 0, 0, 1);
+         INSERT INTO Contents (content_id, form, hash, size, chunks, profile)
+         SELECT value, 2, randomblob(32), 2, 2, 1 FROM json_each('[2,3,4,5,6]');",
     )?;
     let mut completed = Vec::new();
     for version in 1..=latest + 1 {
@@ -80,7 +81,7 @@ fn populate_history(db: &Connection, rng: &mut StdRng, latest: i64) -> Result<Ve
             .then(|| rng.random_range(1_i64..=10));
         let needs = rng.random_range(1..=10);
         db.execute(
-            "INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen) VALUES (?1, ?2, ?2, ?3)",
+            "INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system) VALUES (?1, ?2, ?2, ?3, ?3, 'linux')",
             params![version, time, needs],
         )?;
         if let Some(time) = time {
@@ -160,7 +161,7 @@ fn populate_packs(db: &Connection, rng: &mut StdRng) -> Result<()> {
          FROM Keys CROSS JOIN Recipients;",
     )?;
     for content in 2..=6 {
-        let size = rng.random_range(1..=3);
+        let size = rng.random_range(2..=3);
         db.execute(
             "UPDATE Contents SET size = ?2, chunks = ?2 WHERE content_id = ?1",
             params![content, size],
@@ -184,7 +185,7 @@ fn populate_packs(db: &Connection, rng: &mut StdRng) -> Result<()> {
             let key = rng.random_range(1..=3);
             let enc = chunk * 2 + seq;
             db.execute(
-                "INSERT INTO Encodings VALUES (?1, ?2, ?3, ?1, 0, 21, randomblob(32))",
+                "INSERT INTO Encodings VALUES (?1, ?2, ?3, ?1, 0, 19, randomblob(32))",
                 params![enc, chunk, key],
             )?;
             // Each chunk starts with one copy at both markers. Other packs
@@ -214,13 +215,13 @@ fn add_pack(
     both: bool,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO Packs (pack_id, hash, len) VALUES (?1, randomblob(32), ?2)",
-        params![pack, 16 + 21 * i64::try_from(encodings.len())?],
+        "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, randomblob(32), ?2, ?2)",
+        params![pack, 16 + 19 * i64::try_from(encodings.len())?],
     )?;
     for (seq, enc) in encodings.iter().enumerate() {
         db.execute(
             "INSERT INTO PackEntries VALUES (?1, ?2, ?3)",
-            params![pack, 16 + 21 * i64::try_from(seq)?, enc],
+            params![pack, 16 + 19 * i64::try_from(seq)?, enc],
         )?;
     }
     for dest in [1, 2] {
@@ -281,7 +282,7 @@ fn check_coverage(db: &Connection) -> Result<()> {
             )
         )
         UNION ALL
-        SELECT 6 FROM Destinations WHERE prune_barrier_gen != 11
+        SELECT 6 FROM DestinationAttempts WHERE prune_barrier_gen != 11
           AND (EXISTS (SELECT 1 FROM PrunedVersions)
                OR EXISTS (SELECT 1 FROM PackCopies WHERE state = 'retiring'));
     ",

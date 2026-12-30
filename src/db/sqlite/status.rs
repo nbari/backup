@@ -82,6 +82,8 @@ pub struct DestinationStatus {
     /// object at the name of the pack.
     pub unconfirmed_writes: Tally,
     pub conflicts: Tally,
+    pub oldest_full_read: Option<i64>,
+    pub packs_never_read: u64,
     pub publication: Publication,
     pub deletes: Deletes,
     /// The explicit Object Lock retention recorded for an S3 destination;
@@ -113,6 +115,93 @@ impl DestinationStatus {
     pub fn can_hold_records(&self) -> bool {
         self.enrolled && self.kind != DestinationKind::Detached
     }
+}
+
+fn read_destinations(
+    conn: &Connection,
+    now: i64,
+    latest: Option<LatestVersion>,
+) -> Result<Vec<DestinationStatus>> {
+    let seals = match latest {
+        Some(latest) => version_seals_in(conn, latest.version)?,
+        None => Vec::new(),
+    };
+    let owed = owed_publication_in(conn)?;
+    // A scan of `Destinations` with keyed lookups of the head and the
+    // publication of each credit, as `verify` asks it.
+    let inconsistent = SqliteCatalog::credited_in(conn)?.inconsistent;
+
+    let mut destinations = Vec::new();
+    let mut stmt = conn.prepare(&destinations_sql())?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(1)?;
+        let kind = DestinationKind::from_tag(&kind)
+            .ok_or_else(|| anyhow!("Unknown destination kind in the catalog: {kind}"))?;
+        let ident: Option<Vec<u8>> = row.get(3)?;
+        let dest_id: i64 = row.get(0)?;
+        let seal = seals.iter().find(|seal| seal.dest_id == dest_id);
+        let holds_latest = seal.is_some_and(|seal| seal.held_at.is_some());
+        let (packs, retiring) = tallies(conn, COPIES, dest_id)?;
+        let (oldest_full_read, never): (Option<i64>, i64) = conn
+            .prepare_cached(
+                "SELECT min(r.read_at), count(*) FILTER (WHERE r.read_at IS NULL)
+                 FROM PackCopies AS pc
+                 LEFT JOIN PackReads AS r ON r.dest_id = pc.dest_id AND r.pack_id = pc.pack_id
+                   AND r.read_at <= ?2
+                 WHERE pc.dest_id = ?1 AND pc.state != 'deleted'",
+            )?
+            .query_one(params![dest_id, now], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let (unconfirmed_writes, conflicts) = tallies(conn, WRITES, dest_id)?;
+        let deletes = match &ident {
+            Some(ident) => deletes(conn, ident, now)?,
+            None => Deletes::default(),
+        };
+        let mut publication = publication(conn, row, owed.contains(&dest_id))?;
+        publication.credit_without_evidence = inconsistent
+            .iter()
+            .find(|(id, _)| *id == dest_id)
+            .map(|(_, generation)| *generation);
+        let mut destination = DestinationStatus {
+            dest_id,
+            kind,
+            target: row.get(2)?,
+            enrolled: ident.is_some(),
+            ident: row.get(3)?,
+            known_s3_bytes: (kind == DestinationKind::S3)
+                .then(|| s3_bytes(conn, dest_id, ident.is_some(), packs, retiring).ok())
+                .flatten(),
+            growth_bytes: recent_growth(conn, dest_id).ok().flatten(),
+            latest_held: row.get(8)?,
+            latest_sealed: latest_sealed_in(conn, dest_id)?,
+            holds_latest,
+            sealed_latest: seal.is_some_and(|seal| seal.sealed),
+            coverage: None,
+            packs,
+            retiring,
+            unconfirmed_writes,
+            conflicts,
+            oldest_full_read,
+            packs_never_read: u64::try_from(never)?,
+            publication,
+            deletes,
+            retention: row
+                .get::<_, Option<String>>(11)?
+                .zip(row.get::<_, Option<i64>>(12)?)
+                .map(|(mode, days)| Retention::from_record(&mode, days))
+                .transpose()?,
+        };
+        // The chunks are counted only where the version is not on record as
+        // held and the destination can hold records: one that holds it, is
+        // detached or was never enrolled costs no scan, as the count could
+        // not change what is told of it.
+        if latest.is_some() && !holds_latest && destination.can_hold_records() {
+            destination.coverage = Some(coverage(conn, dest_id)?);
+        }
+        destinations.push(destination);
+    }
+
+    Ok(destinations)
 }
 
 /// The published catalog at a destination.
@@ -185,6 +274,7 @@ pub struct CatalogStatus {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct UnreadPaths {
     pub(crate) other: Sample<PathBuf>,
+    pub(crate) path_limits: Sample<PathBuf>,
     pub(crate) missing_mounts: Sample<PathBuf>,
     pub(crate) vanished: Sample<PathBuf>,
     pub(crate) reasons: Vec<UnreadDiagnostic>,
@@ -208,13 +298,18 @@ fn unreadable(conn: &Connection, version: i64) -> Result<UnreadPaths> {
     while let Some(row) = rows.next()? {
         use super::UnreadKind;
         let path = PathBuf::from(OsString::from_vec(row.get(1)?));
+        let reason_code = row.get(3)?;
         if unread.reasons.len() < 4 {
             unread.reasons.push(UnreadDiagnostic {
                 path: crate::utils::format::escaped_path(&path),
                 subtree: row.get(2)?,
-                reason_code: row.get(3)?,
+                reason_code,
                 detail: row.get(4)?,
             });
+        }
+        if reason_code == super::PATH_LIMIT_REPORT {
+            unread.path_limits.push(path);
+            continue;
         }
         match UnreadKind::from_row(row, 0)? {
             UnreadKind::Vanished => unread.vanished.push(path),
@@ -345,9 +440,9 @@ const RECENT_GROWTH: &str = "SELECT max(bytes) FROM (
     FROM PackCopies AS pc JOIN Packs AS p USING (pack_id)
     WHERE pc.dest_id = ?1 AND pc.state != 'deleted' AND pc.uploaded_at IS NOT NULL
       AND pc.recorded_gen > (
-          SELECT needs_gen FROM (
-              SELECT needs_gen, version_id FROM Versions WHERE completed_at IS NOT NULL
-              UNION ALL SELECT needs_gen, version_id FROM PrunedVersions
+          SELECT created_gen FROM (
+              SELECT created_gen, version_id FROM Versions WHERE completed_at IS NOT NULL
+              UNION ALL SELECT created_gen, version_id FROM PrunedVersions
           ) ORDER BY version_id LIMIT 1
       )
       AND pc.recorded_gen > (
@@ -355,8 +450,8 @@ const RECENT_GROWTH: &str = "SELECT max(bytes) FROM (
           WHERE dest_id = ?1 AND uploaded_at IS NOT NULL
       )
       AND pc.recorded_gen IN (
-          SELECT needs_gen FROM Versions WHERE completed_at IS NOT NULL
-          UNION ALL SELECT needs_gen FROM PrunedVersions
+          SELECT created_gen FROM Versions WHERE completed_at IS NOT NULL
+          UNION ALL SELECT created_gen FROM PrunedVersions
       )
     GROUP BY pc.recorded_gen ORDER BY pc.recorded_gen DESC LIMIT 10
 )";
@@ -375,7 +470,7 @@ pub(super) const SINCE_RECOVERY: &str = "SELECT d.acked_gen = 0
         AND NOT EXISTS (SELECT 1 FROM PublicationHeads AS r
                         INDEXED BY idx_publicationheads_retained
                         WHERE r.dest_id = d.dest_id AND r.retained = 1)
-    FROM Destinations AS d WHERE d.dest_id = ?1";
+    FROM DestinationState AS d WHERE d.dest_id = ?1";
 
 /// The newest completed version sealed at the destination `?1` (by the rule
 /// of the `VersionSeals` view), with its completion time. It goes down the
@@ -424,7 +519,7 @@ pub(super) fn destinations_sql() -> String {
                         INDEXED BY idx_publicationheads_retained
                         WHERE r.dest_id = d.dest_id AND r.retained = 1),
                 d.s3_retention_mode, d.s3_retention_days
-         FROM Destinations AS d
+         FROM DestinationState AS d
          ORDER BY d.dest_id"
     )
 }
@@ -469,13 +564,16 @@ pub(super) const REFUSALS: &str = "SELECT kind, reason, wait_kind, attempt, name
       AND wait_kind IS NOT 'timed' AND wait_kind IS NOT 'hold'
     ORDER BY intent_id LIMIT ?2";
 
-/// The distinct chunks of the latest completed version, whose names are
-/// those no version has ended (`NamesOf::Latest`), and which of them have a
-/// counted copy at `?1`. It goes through `Chunks` once, so a chunk named
-/// twice is counted once with no sort and no table of its own; the subquery
-/// keeps its `LIMIT` so it is not merged into the aggregate, which would ask
-/// for the copy twice.
-pub(super) const COVERAGE: &str = "SELECT count(*), coalesce(sum(size), 0),
+/// The distinct chunks of the latest completed version and which have a
+/// counted copy at `?1`. Deduplicate active contents before expanding their
+/// manifests. Keep the aggregate from asking for the copy twice.
+pub(super) const COVERAGE: &str = concat!(
+    "WITH needed_contents AS MATERIALIZED (",
+    super::contents::active_contents!(),
+    "), needed_chunks AS (",
+    super::contents::reached_chunks!(),
+    ")
+    SELECT count(*), coalesce(sum(size), 0),
         coalesce(sum(held), 0), coalesce(sum(size * held), 0)
     FROM (
         SELECT c.size AS size, EXISTS (
@@ -485,15 +583,10 @@ pub(super) const COVERAGE: &str = "SELECT count(*), coalesce(sum(size), 0),
             WHERE enc.chunk_id = c.chunk_id AND pc.dest_id = ?1
               AND pc.state IN ('uploaded', 'verified')
         ) AS held
-        FROM Chunks AS c
-        WHERE EXISTS (
-            SELECT 1 FROM ContentChunks AS cc INDEXED BY idx_contentchunks_chunk
-            CROSS JOIN Entries AS e INDEXED BY idx_entries_active_content
-              ON e.content_id = cc.content_id
-            WHERE cc.chunk_id = c.chunk_id AND e.is_active = 1
-        )
+        FROM needed_chunks CROSS JOIN Chunks AS c USING (chunk_id)
         LIMIT -1
-    )";
+    )",
+);
 
 fn s3_bytes(
     conn: &Connection,
@@ -511,10 +604,20 @@ fn s3_bytes(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let head_min = crate::engine::catalog_pages::head::head_len(0) as u64;
+    let mut pieces = conn.prepare_cached(
+        "SELECT max(len) FROM CatalogObjects
+         WHERE dest_id = ?1 AND kind = 'piece' GROUP BY hash",
+    )?;
+    let mut rows = pieces.query([dest_id])?;
+    let mut piece_bytes = 0_u64;
+    while let Some(row) = rows.next()? {
+        piece_bytes = piece_bytes.saturating_add(u64::try_from(row.get::<_, i64>(0)?)?);
+    }
     Ok(packs
         .bytes
         .saturating_add(retiring.bytes)
         .saturating_add(u64::try_from(manifests)?)
+        .saturating_add(piece_bytes)
         .saturating_add(u64::try_from(heads)?.saturating_mul(head_min))
         .saturating_add(if enrolled {
             crate::engine::published::MARKER_LEN as u64
@@ -536,74 +639,6 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
             })
         })
         .optional()?;
-    let seals = match latest {
-        Some(latest) => version_seals_in(conn, latest.version)?,
-        None => Vec::new(),
-    };
-    let owed = owed_publication_in(conn)?;
-    // A scan of `Destinations` with keyed lookups of the head and the
-    // publication of each credit, as `verify` asks it.
-    let inconsistent = SqliteCatalog::credited_in(conn)?.inconsistent;
-
-    let mut destinations = Vec::new();
-    let mut stmt = conn.prepare(&destinations_sql())?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let kind: String = row.get(1)?;
-        let kind = DestinationKind::from_tag(&kind)
-            .ok_or_else(|| anyhow!("Unknown destination kind in the catalog: {kind}"))?;
-        let ident: Option<Vec<u8>> = row.get(3)?;
-        let dest_id: i64 = row.get(0)?;
-        let seal = seals.iter().find(|seal| seal.dest_id == dest_id);
-        let holds_latest = seal.is_some_and(|seal| seal.held_at.is_some());
-        let (packs, retiring) = tallies(conn, COPIES, dest_id)?;
-        let (unconfirmed_writes, conflicts) = tallies(conn, WRITES, dest_id)?;
-        let deletes = match &ident {
-            Some(ident) => deletes(conn, ident, now)?,
-            None => Deletes::default(),
-        };
-        let mut publication = publication(conn, row, owed.contains(&dest_id))?;
-        publication.credit_without_evidence = inconsistent
-            .iter()
-            .find(|(id, _)| *id == dest_id)
-            .map(|(_, generation)| *generation);
-        let mut destination = DestinationStatus {
-            dest_id,
-            kind,
-            target: row.get(2)?,
-            enrolled: ident.is_some(),
-            ident: row.get(3)?,
-            known_s3_bytes: (kind == DestinationKind::S3)
-                .then(|| s3_bytes(conn, dest_id, ident.is_some(), packs, retiring).ok())
-                .flatten(),
-            growth_bytes: recent_growth(conn, dest_id).ok().flatten(),
-            latest_held: row.get(8)?,
-            latest_sealed: latest_sealed_in(conn, dest_id)?,
-            holds_latest,
-            sealed_latest: seal.is_some_and(|seal| seal.sealed),
-            coverage: None,
-            packs,
-            retiring,
-            unconfirmed_writes,
-            conflicts,
-            publication,
-            deletes,
-            retention: row
-                .get::<_, Option<String>>(11)?
-                .zip(row.get::<_, Option<i64>>(12)?)
-                .map(|(mode, days)| Retention::from_record(&mode, days))
-                .transpose()?,
-        };
-        // The chunks are counted only where the version is not on record as
-        // held and the destination can hold records: one that holds it, is
-        // detached or was never enrolled costs no scan, as the count could
-        // not change what is told of it.
-        if latest.is_some() && !holds_latest && destination.can_hold_records() {
-            destination.coverage = Some(coverage(conn, dest_id)?);
-        }
-        destinations.push(destination);
-    }
-
     Ok(CatalogStatus {
         format,
         completed: u64::try_from(completed)?,
@@ -630,7 +665,7 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
         } else {
             Sample::default()
         },
-        destinations,
+        destinations: read_destinations(conn, now, latest)?,
     })
 }
 
@@ -638,18 +673,20 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
 /// [`destinations_sql`]). The generation the catalog was recovered from is
 /// asked only for a destination with a floor, no credit and no retained head.
 fn publication(conn: &Connection, row: &rusqlite::Row<'_>, owed: bool) -> Result<Publication> {
-    let credited_gen = generation(row.get(4)?)?;
+    let credit: Option<i64> = row.get(4)?;
+    let credited_gen = generation(credit.unwrap_or(0))?;
     let floor_gen = generation(row.get(5)?)?;
     let retained: bool = row.get(10)?;
-    let recovered_gen = if credited_gen.is_none() && floor_gen.is_some() && !retained {
-        conn.prepare_cached(RECOVERED)?
-            .query_row([], |row| row.get::<_, i64>(0))
-            .optional()?
-            .map(u64::try_from)
-            .transpose()?
-    } else {
-        None
-    };
+    let recovered_gen =
+        if credit.is_some() && credited_gen.is_none() && floor_gen.is_some() && !retained {
+            conn.prepare_cached(RECOVERED)?
+                .query_row([], |row| row.get::<_, i64>(0))
+                .optional()?
+                .map(u64::try_from)
+                .transpose()?
+        } else {
+            None
+        };
     Ok(Publication {
         credited_gen,
         floor_gen,
@@ -657,7 +694,7 @@ fn publication(conn: &Connection, row: &rusqlite::Row<'_>, owed: bool) -> Result
             .get::<_, Option<i64>>(9)?
             .map(u64::try_from)
             .transpose()?,
-        fresh_required: row.get(6)?,
+        fresh_required: row.get::<_, Option<bool>>(6)?.unwrap_or(true),
         owed,
         prune_barrier_pending: row.get(7)?,
         recovered_gen,

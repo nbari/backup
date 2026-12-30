@@ -7,8 +7,8 @@ use crate::{
     engine::{
         recipients::parse_phrase,
         restore::{
-            RestoreOptions, RestoreReport, Selection, restore_from_publication, restore_reporting,
-            restore_to_writer, select_as, select_in,
+            AttributeFailure, RestoreOptions, RestoreReport, Selection, restore_from_publication,
+            restore_reporting, restore_to_writer, select_as, select_in,
         },
         view::Reading,
     },
@@ -224,25 +224,47 @@ fn conclude(report: &RestoreReport) -> Result<()> {
             )),
         };
         let unrestored = report.selected - report.restored;
-        Err(match (others, unrestored, left) {
+        let entries = match (others, unrestored, left) {
+            (0, 0, None) if report.has_unread_attributes() => String::new(),
             (0, 0, Some(left)) if report.existing.is_empty() => {
                 let every = if report.left_out.is_empty() {
                     "Every entry"
                 } else {
                     "Every entry that is restored"
                 };
-                anyhow!("{every} is in place, but {left}.")
+                format!("{every} is in place, but {left}.")
             }
-            (0, _, left) => anyhow!(
+            (0, _, left) => format!(
                 "{files} were not restored.{}",
                 left.map_or_else(String::new, |left| format!(" Also, {left}."))
             ),
-            (_, _, left) => anyhow!(
+            (_, _, left) => format!(
                 "{files} and {others} of {} other entries were not restored.{}",
                 report.others_selected,
                 left.map_or_else(String::new, |left| format!(" Also, {left}."))
             ),
-        })
+        };
+        let unread = report.unread_attribute_count();
+        if report.has_unread_attributes() || report.files_with_accepted_loss {
+            let mut messages = Vec::new();
+            if !entries.is_empty() {
+                messages.push(entries);
+            }
+            let sets = report.unread_attribute_sets.len();
+            if sets > 0 {
+                messages.push(format!(
+                    "{sets} stored attribute set(s) could not be restored."
+                ));
+            }
+            if unread > 0 {
+                messages.push(format!(
+                    "{unread} stored attribute value(s) could not be restored."
+                ));
+            }
+            Err(crate::cli::exit::IncompleteRestore(messages.join(" ")).into())
+        } else {
+            Err(anyhow!(entries))
+        }
     }
 }
 
@@ -334,11 +356,38 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
     }
 
     lines.extend(report.metadata_warnings.iter().cloned());
-    for (path, reason) in problems.iter().take(FAILURES_SHOWN) {
+    for path in &report.unread_attribute_sets {
+        lines.push(format!(
+            "Attribute set not restored: {}",
+            escaped_path(path)
+        ));
+    }
+    for (path, kind, name, failure) in &report.unread_attribute_values {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = escaped_path(Path::new(std::ffi::OsStr::from_bytes(name)));
+        let reason = match failure {
+            AttributeFailure::Missing => "",
+            AttributeFailure::AcceptedLoss => " (accepted loss)",
+            AttributeFailure::AcceptedLossAndMissing => " (accepted loss and newly missing data)",
+            AttributeFailure::Unapplied | AttributeFailure::InlineUnapplied => {
+                " (could not apply or verify the stored value)"
+            }
+        };
+        lines.push(format!(
+            "Attribute not restored: {}: type {kind}, {name:?}{reason}",
+            escaped_path(path)
+        ));
+    }
+    let limit = if report.files_with_accepted_loss {
+        report.failed.len().max(FAILURES_SHOWN)
+    } else {
+        FAILURES_SHOWN
+    };
+    for (path, reason) in problems.iter().take(limit) {
         let reason = reason.unwrap_or("exists and was left alone (see --overwrite)");
         lines.push(format!("Not restored: {}: {reason}", escaped_path(path)));
     }
-    let more = problems.len().saturating_sub(FAILURES_SHOWN);
+    let more = problems.len().saturating_sub(limit);
     if more > 0 {
         lines.push(format!("(and {more} more that were not restored)"));
     }
@@ -442,6 +491,107 @@ mod tests {
     use super::*;
     use crate::engine::restore::restore;
     use std::path::PathBuf;
+
+    #[test]
+    fn unreadable_attribute_sets_are_reported_with_exit_four() -> Result<()> {
+        let report = RestoreReport {
+            others_selected: 1,
+            others_made: 1,
+            unread_attribute_sets: vec![PathBuf::from("/directory")],
+            ..RestoreReport::default()
+        };
+        let mut errors = Vec::new();
+        let Err(status) = write_result(&report, true, &mut io::sink(), &mut errors) else {
+            anyhow::bail!("Incomplete restore succeeded");
+        };
+        assert_eq!(crate::cli::exit::status(&status), 4);
+        assert_eq!(
+            status.to_string(),
+            "1 stored attribute set(s) could not be restored."
+        );
+        assert_eq!(
+            String::from_utf8(errors)?,
+            "Attribute set not restored: /directory
+"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_attributes_report_every_item_and_have_their_own_status() -> Result<()> {
+        let report = RestoreReport {
+            selected: 5,
+            restored: 5,
+            unread_attribute_values: (0..5)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("/path-{i}")),
+                        1,
+                        format!("user.item-{i}").into_bytes(),
+                        match i {
+                            0 => AttributeFailure::AcceptedLoss,
+                            1 => AttributeFailure::AcceptedLossAndMissing,
+                            2 => AttributeFailure::Unapplied,
+                            _ => AttributeFailure::Missing,
+                        },
+                    )
+                })
+                .collect(),
+            ..RestoreReport::default()
+        };
+        let mut errors = Vec::new();
+        let Err(status) = write_result(&report, true, &mut io::sink(), &mut errors) else {
+            anyhow::bail!("Incomplete restore succeeded");
+        };
+        assert_eq!(crate::cli::exit::status(&status), 4);
+        assert_eq!(
+            status.to_string(),
+            "5 stored attribute value(s) could not be restored."
+        );
+        let errors = String::from_utf8(errors)?;
+        let suffixes = [
+            " (accepted loss)",
+            " (accepted loss and newly missing data)",
+            " (could not apply or verify the stored value)",
+            "",
+            "",
+        ];
+        for (i, suffix) in suffixes.into_iter().enumerate() {
+            assert!(errors.contains(&format!(
+                "Attribute not restored: /path-{i}: type 1, \"user.item-{i}\"{suffix}\n"
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_attribute_refusal_reports_each_name_with_success_status() -> Result<()> {
+        let report = RestoreReport {
+            selected: 5,
+            restored: 5,
+            unread_attribute_values: (0..5)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("/path-{i}")),
+                        1,
+                        format!("user.item-{i}").into_bytes(),
+                        AttributeFailure::InlineUnapplied,
+                    )
+                })
+                .collect(),
+            ..RestoreReport::default()
+        };
+        let mut errors = Vec::new();
+        write_result(&report, true, &mut io::sink(), &mut errors)?;
+        let errors = String::from_utf8(errors)?;
+        assert_eq!(errors.lines().count(), 5);
+        for i in 0..5 {
+            assert!(errors.contains(&format!(
+                "Attribute not restored: /path-{i}: type 1, \"user.item-{i}\""
+            )));
+        }
+        Ok(())
+    }
 
     /// A pipe whose reader is gone, as after `| head -1`.
     struct Closed;
@@ -561,6 +711,7 @@ mod tests {
         let globals = GlobalArgs::new(&cfg, true);
         run::handle(
             Action::Run {
+                label: None,
                 strict: false,
                 s3_limits: Vec::new(),
                 json: false,

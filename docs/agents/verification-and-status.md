@@ -54,6 +54,25 @@ admission. `without_latest_catalog` checks the latest version by the seal rule.
 
 ## Status
 
+The oldest full pack read and the count of packs never read in full come
+from `PackReads` for the destination's counted and retiring copies. Only a
+complete read with the expected pack hash earns a date. Read-only verify
+appends hints to the locked `NAME.reads` file. Its complete header is prepared
+in a private file and installed without replacement. The header identifies the
+backup. A check that reads more packs
+than the journal can hold favors packs with no recorded date and then packs
+with the oldest recorded dates across all destinations. Verify reports how
+many dates it could not queue. The journal must be a regular file owned by the
+effective user. An interrupted hard-link installation can leave a second link
+to that same private file under its staging name. The next admitted writer
+imports bounded valid records in one transaction before clearing the records
+and keeping the header. The writer moves a journal with an unrecognized
+header into a private directory beside the catalog and warns with its path.
+An append marks an unterminated record invalid so it remains invalid at import.
+Prune imports readings after its preflight accepts the operation. A preflight
+refusal leaves the queued hints for a later writer. Replaying old records keeps
+the latest timestamp.
+
 `status` (`engine::status`, `SqliteCatalog::status`) reads a catalog snapshot
 under the readers' lock, and releases it before the concurrent disk space
 checks. The checks share a two-second deadline and an overdue check can
@@ -64,8 +83,9 @@ side files). Per
 destination it reports holding and the seal by the
 `VersionSeals` rule, unconfirmed writes, conflicts, publication credit and
 pending prune deletes. It counts owed chunks only at an enrolled destination
-that is not detached and does not hold the latest version, in one indexed
-aggregate over `Chunks`; at a destination that is detached or was never
+that is not detached and does not hold the latest version, by collecting
+distinct active file and attribute contents and expanding each manifest
+once. At a destination that is detached or was never
 enrolled all four coverage numbers are null in JSON, also where it holds the
 version on record (`DestinationStatus::can_hold_records`). Ok means at least
 one destination is configured, the latest completed version is sealed at

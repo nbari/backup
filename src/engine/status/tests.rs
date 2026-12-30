@@ -61,6 +61,7 @@ impl Backup {
     async fn run(&self) -> Result<RunBackupResult> {
         let keys = wkey::cached_keys(&self.cfg, "t")?;
         run(RunBackupRequest {
+            label: None,
             name: "t".into(),
             config_dir: self.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -154,19 +155,25 @@ async fn a_run_can_finish_and_release_its_lock_with_a_disk_probe_still_blocked()
     let (release, blocked) = mpsc::channel::<()>();
     let blocked = Mutex::new(blocked);
     let (send, started_probes) = mpsc::channel();
-    let started = Instant::now();
     let report = capacity::TEST_PROBE
         .scope(
-            Arc::new(move |id| {
-                let _ = send.send(id);
+            Arc::new(move |_| {
+                let _ = send.send(Instant::now());
                 let _ = blocked.lock().ok()?.recv();
                 None
             }),
             backup.run(),
         )
         .await?;
-    assert!(started.elapsed() < Duration::from_millis(3900));
-    assert_eq!(started_probes.try_iter().count(), 2);
+    let finished = Instant::now();
+    let starts: Vec<_> = started_probes.try_iter().collect();
+    let [first, second] = starts.as_slice() else {
+        anyhow::bail!("expected two disk probes, got {}", starts.len());
+    };
+    // The shared deadline bounds the probe wait. Scan and publication precede it.
+    assert!(*first.max(second) <= finished);
+    let wait = finished.duration_since(*first.min(second));
+    assert!(wait < Duration::from_millis(3900), "probe wait: {wait:?}");
     assert_eq!(report.destinations.len(), 2);
     assert!(report.destinations.iter().all(|site| {
         site.sealed
@@ -560,7 +567,7 @@ async fn a_credit_without_its_evidence_is_not_ok() -> Result<()> {
         let dest = conn.query_row("SELECT dest_id FROM Destinations", [], |row| row.get(0))?;
         let removed = conn.execute(
             "DELETE FROM PublicationHeads WHERE dest_id = ?1 AND state = 'acknowledged'
-               AND gen = (SELECT acked_gen FROM Destinations WHERE dest_id = ?1)",
+               AND gen = (SELECT acked_gen FROM DestinationState WHERE dest_id = ?1)",
             [dest],
         )?;
         assert_eq!(removed, 1);
@@ -619,13 +626,15 @@ async fn a_detached_destination_that_holds_the_latest_counts_nothing() -> Result
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         conn.execute(
-            "UPDATE Destinations SET kind = 'detached', target = ?1, acked_gen = 0,
-                 acked_state_digest = NULL
-             WHERE dest_id = ?2",
+            "UPDATE Destinations SET kind = 'detached', target = ?1 WHERE dest_id = ?2",
             params![
                 DestinationKind::detached_target(ident.as_slice().try_into()?),
                 dest
             ],
+        )?;
+        conn.execute(
+            "UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL WHERE dest_id = ?1",
+            [dest],
         )?;
         dest
     };
@@ -658,26 +667,25 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
     drop(SqliteCatalog::initialize(&cfg.join("t.db"))?);
     let conn = Connection::open(cfg.join("t.db"))?;
     conn.execute_batch(
-        "INSERT INTO Destinations (dest_id, kind, target, ident, acked_gen, acked_state_digest,
-                                   floor_gen, floor_head) VALUES
-             (1, 'filesystem', '/mnt/a', x'01010101010101010101010101010101', 3, zeroblob(32),
-              3, zeroblob(32)),
-             (2, 'filesystem', '/mnt/b', x'02020202020202020202020202020202', 2, zeroblob(32),
-              2, zeroblob(32));
+        "INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
+            (1, 'filesystem', '/mnt/a', x'01010101010101010101010101010101', 3, zeroblob(32)),
+            (2, 'filesystem', '/mnt/b', x'02020202020202020202020202020202', 2, zeroblob(32));
+        UPDATE DestinationAttempts SET acked_gen = 3, acked_state_digest = zeroblob(32) WHERE dest_id = 1;
+        UPDATE DestinationAttempts SET acked_gen = 2, acked_state_digest = zeroblob(32) WHERE dest_id = 2;
          INSERT INTO Destinations (dest_id, kind, target, s3_retention_mode, s3_retention_days)
              VALUES (3, 's3', 's3://host/bucket/p', 'COMPLIANCE', 30);
          UPDATE Generations SET catalog_gen = 4, copies_changed_gen = 3;
-         INSERT INTO PrunedVersions (version_id, needs_gen) VALUES (1, 1);
-         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen) VALUES
-             (2, 1700000000, 1700000000, 1700000000, 2),
-             (3, 1700172800, 1700172800, 1700172800, 3);
+         INSERT INTO PrunedVersions (version_id, created_gen) VALUES (1, 1);
+         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system) VALUES
+             (2, 1700000000, 1700000000, 1700000000, 2, 2, 'linux'),
+             (3, 1700172800, 1700172800, 1700172800, 3, 3, 'linux');
          INSERT INTO Paths (path_id, path) VALUES (1, CAST('/src' AS BLOB));
          INSERT INTO Chunks (chunk_id, hash, size) VALUES
              (1, randomblob(32), 200), (2, randomblob(32), 100), (3, randomblob(32), 100);
-         INSERT INTO Contents (content_id, hash, size, chunks) VALUES
-             (1, randomblob(32), 300, 2), (2, randomblob(32), 100, 1);
+         INSERT INTO Contents (content_id, form, hash, chunk_id, size, chunks, profile) VALUES
+             (1, 2, randomblob(32), NULL, 300, 2, 1), (2, 1, NULL, 3, 100, 1, 1);
          INSERT INTO ContentChunks (content_id, seq, chunk_id, offset) VALUES
-             (1, 0, 1, 0), (1, 1, 2, 200), (2, 0, 3, 0);
+             (1, 0, 1, 0), (1, 1, 2, 200);
          INSERT INTO Entries (path_id, name, kind, content_id, first_version, size, mode,
                               uid, gid, mtime_sec, mtime_nsec, state) VALUES
              (1, CAST('one' AS BLOB), 'file', 1, 2, 300, 420, 0, 0, 0, 0, 0),
@@ -687,9 +695,9 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
          INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash) VALUES
              (1, 1, 1, 0, 0, 10, zeroblob(32)), (2, 2, 1, 1, 0, 10, zeroblob(32)),
              (3, 3, 1, 2, 0, 10, zeroblob(32));
-         INSERT INTO Packs (pack_id, hash, len) VALUES
-             (1, randomblob(32), 1000), (2, randomblob(32), 500), (3, randomblob(32), 700),
-             (4, randomblob(32), 300);
+         INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
+             (1, randomblob(32), 1000, 1000), (2, randomblob(32), 500, 500), (3, randomblob(32), 700, 700),
+             (4, randomblob(32), 300, 300);
          INSERT INTO PackEntries (pack_id, offset, enc_id) VALUES (1, 0, 1), (1, 10, 2), (2, 0, 3);
          INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, retired_gen) VALUES
              (1, 1, 'uploaded', 1, NULL), (2, 1, 'verified', 1, NULL),
@@ -837,16 +845,17 @@ fn expected_json() -> Result<Value> {
     object.insert("unreadable_paths".into(), empty.clone());
     object.insert("torn_paths".into(), empty);
     object.insert("oldest_restorable_version".into(), json!(2));
-    expected_capacity(object)?;
+    expected_destination_details(object)?;
     Ok(report)
 }
 
-fn expected_capacity(object: &mut serde_json::Map<String, Value>) -> Result<()> {
+fn expected_destination_details(object: &mut serde_json::Map<String, Value>) -> Result<()> {
     let destinations = object
         .get_mut("destinations")
         .and_then(Value::as_array_mut)
         .context("destinations")?;
-    for dest in destinations {
+    assert_eq!(destinations.len(), 3);
+    for (dest, packs_never_read) in destinations.iter_mut().zip([3, 1, 0]) {
         let dest = dest.as_object_mut().context("destination")?;
         let capacity = if dest.get("kind") == Some(&json!("s3")) {
             crate::engine::capacity::Capacity::s3(Some(0), None, None)
@@ -854,6 +863,8 @@ fn expected_capacity(object: &mut serde_json::Map<String, Value>) -> Result<()> 
             crate::engine::capacity::Capacity::disk(None, None, None)
         };
         dest.insert("capacity".into(), serde_json::to_value(capacity)?);
+        dest.insert("oldest_full_read_unix".into(), Value::Null);
+        dest.insert("packs_never_read".into(), json!(packs_never_read));
     }
     Ok(())
 }
@@ -1005,8 +1016,8 @@ fn a_backup_without_a_destination_is_not_ok() -> Result<()> {
     let root = TempRoot::new()?;
     drop(SqliteCatalog::initialize(&root.path().join("t.db"))?);
     Connection::open(root.path().join("t.db"))?.execute_batch(
-        "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
-         VALUES (1, 1700000000, 1700000000, 1700000000, 1);",
+        "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
+         VALUES (1, 1700000000, 1700000000, 1700000000, 1, 1, 'linux');",
     )?;
     let report = status(root.path(), "t", 1_700_000_060, None, None)?;
     assert!(!report.ok());
@@ -1124,19 +1135,22 @@ async fn a_recovered_catalog_is_told_from_a_withdrawn_credit() -> Result<()> {
         .reserve_paged_generation(0)?
         .context("a generation")?
         .generation();
-    catalog.adopt_recovered(&RecoveredFrom {
-        ident: ident.as_slice().try_into()?,
-        target: &target,
-        aliases: &[],
-        generation,
-        head_digest: [4; 32],
-        manifest: BlobDigest {
-            len: 512,
-            hash: [4; 32],
+    catalog.adopt_recovered(
+        &RecoveredFrom {
+            ident: ident.as_slice().try_into()?,
+            target: &target,
+            aliases: &[],
+            generation,
+            head_digest: [4; 32],
+            manifest: BlobDigest {
+                len: 512,
+                hash: [4; 32],
+            },
+            image_commitment: [9; 32],
+            latest_version: latest,
         },
-        image_commitment: [9; 32],
-        latest_version: latest,
-    })?;
+        std::iter::empty(),
+    )?;
     told(
         "this catalog was recovered and has not published there yet (the next run or `verify \
          --repair` publishes there once it admits the destination; `backup verify t` tells \
@@ -1165,7 +1179,7 @@ async fn a_recovered_catalog_is_told_from_a_withdrawn_credit() -> Result<()> {
             base: None,
         }],
     )?;
-    catalog.acknowledge(published, dest, &[5; 32])?;
+    catalog.acknowledge(published, dest, &[5; 32], std::iter::empty())?;
     let sealed = backup.status(backup.completed_at()?, None)?;
     assert!(sealed.ok(), "{:?}", sealed.reasons);
     catalog.withdraw_credit(dest, published, &[])?;
@@ -1242,9 +1256,8 @@ fn a_missing_backup_is_an_error() -> Result<()> {
     Ok(())
 }
 
-/// A backup of two disks whose second one was away for the second run (the
-/// version is recorded and sealed at the first one alone), with the version
-/// sealed at both before that and when each run completed it.
+/// A backup of two disks that both seal the first version. The second run
+/// records a new version while either the second disk or both are away.
 async fn rotated(both_away: bool) -> Result<(Backup, i64, i64, i64)> {
     let backup = Backup::new(2)?;
     fs::write(backup.src.join("a"), b"one")?;
@@ -1259,7 +1272,12 @@ async fn rotated(both_away: bool) -> Result<(Backup, i64, i64, i64)> {
     for (disk, moved) in &away {
         fs::rename(disk, moved)?;
     }
-    fs::write(backup.src.join("a"), b"two, longer")?;
+    if both_away {
+        // An offline run can record a rename because the file bytes are already stored.
+        fs::rename(backup.src.join("a"), backup.src.join("b"))?;
+    } else {
+        fs::write(backup.src.join("a"), b"two, longer")?;
+    }
     let second = backup.run().await;
     for (disk, moved) in &away {
         fs::rename(moved, disk)?;
@@ -1344,6 +1362,10 @@ async fn allow_behind_needs_one_destination_that_seals_the_latest() -> Result<()
         None,
         Some(Duration::from_hours(24)),
     )?;
+    assert_eq!(
+        report.catalog.latest.map(|latest| latest.version),
+        Some(first + 1)
+    );
     assert!(!report.ok());
     assert_eq!(report.reasons.len(), 2, "{:?}", report.reasons);
     for reason in &report.reasons {
@@ -1476,7 +1498,7 @@ async fn allow_behind_waives_no_other_reason_of_a_destination() -> Result<()> {
             _ => {
                 let removed = Connection::open(backup.cfg.join("t.db"))?.execute(
                     "DELETE FROM PublicationHeads WHERE dest_id = ?1 AND state = 'acknowledged'
-                       AND gen = (SELECT acked_gen FROM Destinations WHERE dest_id = ?1)",
+                       AND gen = (SELECT acked_gen FROM DestinationState WHERE dest_id = ?1)",
                     [dest],
                 )?;
                 assert_eq!(removed, 1, "{case}");

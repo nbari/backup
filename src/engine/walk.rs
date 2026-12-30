@@ -1082,7 +1082,7 @@ impl Walk<'_> {
             self.out.push_back(Walked::Within { dev, parent });
         }
         let mut tag = None;
-        let listed = self.rules.exclude_caches.then(|| {
+        let listed = (self.rules.exclude_caches && path_fits(&path.join(CACHE_TAG))).then(|| {
             let mut checked = false;
             listing_before(&fd, |name, kind| {
                 if checked
@@ -1239,6 +1239,13 @@ impl Walk<'_> {
         if frame.rules.excludes(&path, is_dir) {
             return;
         }
+        if !path_fits(&path) {
+            return self.unread(
+                &path,
+                true,
+                "path exceeds the catalog byte limit".to_owned(),
+            );
+        }
         match (kind, stat) {
             (FileType::RegularFile, _) => {
                 let directory = frame.fd.clone();
@@ -1253,21 +1260,7 @@ impl Walk<'_> {
                     tag,
                 }));
             }
-            (FileType::Directory, Some(stat)) => {
-                match open_checked(frame.fd.as_fd(), Path::new(name), &path, &stat) {
-                    Ok(opened) => {
-                        let (rules, parent) = (frame.rules.clone(), frame.dev);
-                        self.enter(opened, &path, Some(parent), rules);
-                    }
-                    Err(UnreadReason::Vanished) if self.guarded.contains(&path) => {
-                        self.unread_directory(
-                            &path,
-                            UnreadReason::MissingMount(MissingMount::Below, libc::ENOENT),
-                        );
-                    }
-                    Err(reason) => self.unread_directory(&path, reason),
-                }
-            }
+            (FileType::Directory, Some(stat)) => self.enter_listed(name, &path, &stat),
             _ => {
                 let directory = frame.fd.clone();
                 self.out.push_back(Walked::Other(Listed {
@@ -1276,6 +1269,22 @@ impl Walk<'_> {
                     tag: None,
                 }));
             }
+        }
+    }
+
+    fn enter_listed(&mut self, name: &OsStr, path: &Path, stat: &Stat) {
+        let Some(frame) = self.stack.last() else {
+            return;
+        };
+        match open_checked(frame.fd.as_fd(), Path::new(name), path, stat) {
+            Ok(opened) => self.enter(opened, path, Some(frame.dev), frame.rules.clone()),
+            Err(UnreadReason::Vanished) if self.guarded.contains(path) => {
+                self.unread_directory(
+                    path,
+                    UnreadReason::MissingMount(MissingMount::Below, libc::ENOENT),
+                );
+            }
+            Err(reason) => self.unread_directory(path, reason),
         }
     }
 
@@ -1318,6 +1327,10 @@ impl Walk<'_> {
 
 /// Only a regular file can be a tag. Check the name before opening a file
 /// for reading, and use the scanner's nonblocking, no-follow open.
+fn path_fits(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().len() <= crate::db::sqlite::MAX_PATH_BYTES
+}
+
 fn read_cache_tag(
     directory: BorrowedFd<'_>,
     before_recheck: impl FnOnce() -> io::Result<()>,
@@ -1621,6 +1634,91 @@ mod tests {
         .collect();
         found.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         found
+    }
+
+    #[test]
+    fn descriptor_walk_stops_at_the_path_byte_limit() -> Result<()> {
+        use crate::db::sqlite::MAX_PATH_BYTES;
+
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        fs::write(tmp.path().join("a"), b"within the limit")?;
+        fs::create_dir(tmp.path().join("bb"))?;
+        fs::write(tmp.path().join("bb/never-visited"), b"outside the limit")?;
+        let mut walker = walk(
+            tmp.path(),
+            IgnoreRules::none(),
+            Mounts::default(),
+            &|_| None,
+            WalkExclusions::default(),
+        );
+        walker.out.clear();
+        // Model a deep descriptor-relative walk without relying on the
+        // filesystem's maximum depth or the test process's descriptor limit.
+        let frame = walker
+            .stack
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("Missing walk frame"))?;
+        let path = deep_path(MAX_PATH_BYTES - 2);
+        frame.path = path.clone();
+
+        let entries: Vec<_> = walker.collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| matches!(entry,
+            Walked::File(listed) if listed.path == path.join("a")
+                && listed.path.as_os_str().len() == MAX_PATH_BYTES)));
+        assert!(entries.iter().any(|entry| matches!(entry,
+            Walked::Unread { path: unread, subtree: true, reason: UnreadReason::Other(why) }
+                if *unread == path.join("bb") && why.contains("byte limit"))));
+        Ok(())
+    }
+
+    fn deep_path(len: usize) -> PathBuf {
+        let mut path = PathBuf::from("/");
+        while path.as_os_str().len() + 256 < len {
+            path.push("x".repeat(255));
+        }
+        path.push("x".repeat(len - 1 - path.as_os_str().len()));
+        path
+    }
+
+    #[test]
+    fn an_oversized_cache_tag_cannot_exclude_representable_entries() -> Result<()> {
+        use crate::db::sqlite::MAX_PATH_BYTES;
+
+        let tmp = crate::engine::testing::TempRoot::new()?;
+        fs::write(tmp.path().join("a"), b"keep this file")?;
+        fs::write(tmp.path().join(CACHE_TAG), CACHE_SIGNATURE)?;
+        let mut walker = walk(
+            tmp.path(),
+            IgnoreRules::none(),
+            Mounts::default(),
+            &|_| None,
+            WalkExclusions::default(),
+        );
+        walker.stack.clear();
+        walker.out.clear();
+        walker.rules.exclude_caches = true;
+
+        let fd = open_plainly(tmp.path(), true)?;
+        let stat = EntryStat::held(fd.as_fd())?;
+        let path = deep_path(MAX_PATH_BYTES - 2);
+        walker.enter(
+            (fd, stat),
+            &path,
+            Some(stat.observed.signature.dev),
+            Arc::default(),
+        );
+        let entries: Vec<_> = walker.collect();
+        assert!(entries.iter().any(|entry| matches!(entry,
+            Walked::File(listed) if listed.path == path.join("a"))));
+        assert!(entries.iter().any(|entry| matches!(entry,
+            Walked::Unread { path: unread, .. } if *unread == path.join(CACHE_TAG))));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !matches!(entry, Walked::CacheExcluded(_)))
+        );
+        Ok(())
     }
 
     #[test]

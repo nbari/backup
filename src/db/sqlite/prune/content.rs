@@ -280,12 +280,13 @@ impl PlannedPrune {
         let mut stmt = self.conn.prepare(&format!(
             "WITH missing AS MATERIALIZED (
                  SELECT live.content_id FROM mark.LiveContents AS live WHERE EXISTS (
-                     SELECT 1 FROM ContentChunks AS cc WHERE cc.content_id = live.content_id
+                     SELECT 1 FROM ContentMap AS cc WHERE cc.content_id = live.content_id
                      AND NOT ({WITNESSES})
                  )
              )
              SELECT k.version_id, p.path, e.name
-             FROM missing CROSS JOIN Entries AS e USING (content_id)
+             FROM missing CROSS JOIN EntryContents AS ec USING (content_id)
+             CROSS JOIN Entries AS e USING (entry_id)
              CROSS JOIN Paths AS p USING (path_id)
              LEFT JOIN Ends AS x USING (entry_id)
              CROSS JOIN mark.Kept AS k

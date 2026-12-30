@@ -54,9 +54,10 @@ pub(super) const PUBLISHED_TO: &str =
 pub(super) const WITH_HEADS: &str = "SELECT dest_id FROM Destinations WHERE ident IS NOT NULL";
 const CANCEL_PENDING: &str = "UPDATE PublicationHeads SET state = 'cancelled'
     WHERE dest_id = ?1 AND state = 'pending'";
-const REQUIRE_FRESH: &str = "UPDATE Destinations SET publication_fresh = 1 WHERE dest_id = ?1";
+const REQUIRE_FRESH: &str =
+    "UPDATE DestinationAttempts SET publication_fresh = 1 WHERE dest_id = ?1";
 const CREDITED_CLOSURE_INVALID: &str = "UPDATE PublicationHeads SET closure_valid = 0
-    WHERE dest_id = ?1 AND gen = (SELECT acked_gen FROM Destinations WHERE dest_id = ?1)";
+    WHERE dest_id = ?1 AND gen = (SELECT acked_gen FROM DestinationState WHERE dest_id = ?1)";
 
 /// Where a recipient is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -203,6 +203,7 @@ fn locked(config_dir: &Path, name: &str) -> Result<(CatalogLock, SqliteCatalog, 
     admission::refuse_unsupported_if_known(&db_path)?;
     let lock = CatalogLock::try_acquire_existing(&config_dir, name)?;
     admission::admit_writer(&db_path, &lock)?;
+    crate::db::sqlite::pack_reads::ingest(&db_path);
     let catalog = SqliteCatalog::open(&db_path)?;
     Ok((lock, catalog, config_dir))
 }

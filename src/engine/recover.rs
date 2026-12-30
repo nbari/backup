@@ -32,6 +32,7 @@ use crate::{
     engine::{
         catalog_pages::{
             head::{Head, head_lengths, unauthenticated_slots},
+            manifest::Manifest,
             recovery::{assemble, assemble_reporting},
             slot::Slot,
         },
@@ -52,6 +53,7 @@ use crate::{
         catalog_code::CatalogCode,
         crypto::{BackupKeys, Identity, backup_keys, content_keypair},
         format::escaped_path,
+        hash::BlobDigest,
         recipient::Reference,
     },
 };
@@ -566,7 +568,7 @@ impl StageAt<'_> {
             let (mut staging, path) = CatalogStage::start(self)?;
             let install = matches!(self, Self::Install { .. });
             let staged = async {
-                let on_record = async {
+                let (on_record, manifest) = async {
                     let (file, scratch) = staging.open_files(&path)?;
                     found
                         .open_into((&path, file), keys, &scratch, progress, install)
@@ -581,7 +583,14 @@ impl StageAt<'_> {
                 })?;
 
                 let probed = found.probe(&on_record, keys).await;
-                let staged = found.adopt(&path, from, &on_record, &probed, install)?;
+                let staged = found.adopt(
+                    &path,
+                    from,
+                    &on_record,
+                    &probed,
+                    install,
+                    manifest.pieces().map(|piece| Ok(piece?.sealed)),
+                )?;
                 found.reopen(&staged, keys, &on_record, &probed).await?;
                 Ok::<_, anyhow::Error>(staged)
             }
@@ -1591,6 +1600,15 @@ fn check_catalog_code(exactly: Option<CatalogCode>, head: &Head) -> Result<()> {
 const READER_IMAGE_FILE: &str = "reader-catalog.sqlite";
 pub(in crate::engine) const MAX_READER_ADVANCES: u8 = 3;
 
+#[derive(Debug)]
+pub(in crate::engine) struct ReaderScratchFailure;
+
+impl std::fmt::Display for ReaderScratchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot stage reader catalog in scratch")
+    }
+}
+
 pub(in crate::engine) struct ReaderImage {
     pub(in crate::engine) directory: ScratchDirectory,
     pub(in crate::engine) catalog: SqliteCatalog,
@@ -1646,6 +1664,11 @@ impl Drop for ReaderStaging {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::engine) static FAIL_READER_SCRATCH: std::cell::Cell<usize>;
+}
+
 /// Stage a newer authenticated image for a reader that still needs content:
 /// the catalog is opened with the private key of the recipient it was
 /// recovered as.
@@ -1658,11 +1681,19 @@ pub(in crate::engine) async fn stage_reader_image(
     head: Head,
     format: i64,
 ) -> Result<ReaderImage> {
-    let (directory, scratch) = temp_dir.scratch()?;
+    #[cfg(test)]
+    if FAIL_READER_SCRATCH
+        .try_with(|attempts| attempts.set(attempts.get() + 1))
+        .is_ok()
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(ReaderScratchFailure);
+    }
+    let (directory, scratch) = temp_dir.scratch().context(ReaderScratchFailure)?;
     let mut staging = ReaderStaging(Some(directory));
     staging
         .directory()?
-        .create_database_file(READER_IMAGE_FILE)?;
+        .create_database_file(READER_IMAGE_FILE)
+        .context(ReaderScratchFailure)?;
     let prepared = async {
         let file = assemble(
             store,
@@ -1670,10 +1701,13 @@ pub(in crate::engine) async fn stage_reader_image(
             keys,
             private_key,
             &scratch,
-            staging.directory()?.database_file()?,
+            staging
+                .directory()?
+                .database_file()
+                .context(ReaderScratchFailure)?,
         )
         .await?;
-        file.sync_all()?;
+        file.sync_all().context(ReaderScratchFailure)?;
         drop(file);
         let catalog = SqliteCatalog::open_private_image(
             &staging.directory()?.path().join(READER_IMAGE_FILE),
@@ -1940,8 +1974,8 @@ impl Found {
         scratch: &Scratch,
         progress: Option<&Progress>,
         install: bool,
-    ) -> Result<Vec<Destination>> {
-        let file = assemble_reporting(
+    ) -> Result<(Vec<Destination>, Manifest)> {
+        let (file, manifest) = assemble_reporting(
             &self.store,
             self.head,
             &keys.identity,
@@ -1984,7 +2018,7 @@ impl Found {
             ensure_recipient_is_active(&row, &opened, keys)?;
         }
         catalog.check()?;
-        catalog.destinations()
+        Ok((catalog.destinations()?, manifest))
     }
 
     /// What the marker at each other S3 destination on record says, when the
@@ -2108,6 +2142,7 @@ impl Found {
         on_record: &[Destination],
         probed: &[(i64, Probed)],
         install: bool,
+        pieces: impl Iterator<Item = Result<BlobDigest>>,
     ) -> Result<Staged> {
         let catalog = if install {
             SqliteCatalog::open(path)?
@@ -2124,16 +2159,19 @@ impl Found {
                 (at, Vec::new(), aliases, unread)
             }
         };
-        let rebound = catalog.adopt_recovered(&RecoveredFrom {
-            ident: self.ident,
-            target: &at,
-            aliases: &aliases,
-            generation: self.head.generation.get(),
-            head_digest: self.head_digest,
-            manifest: self.head.manifest,
-            image_commitment: self.head.image_commitment,
-            latest_version: self.head.version,
-        })?;
+        let rebound = catalog.adopt_recovered(
+            &RecoveredFrom {
+                ident: self.ident,
+                target: &at,
+                aliases: &aliases,
+                generation: self.head.generation.get(),
+                head_digest: self.head_digest,
+                manifest: self.head.manifest,
+                image_commitment: self.head.image_commitment,
+                latest_version: self.head.version,
+            },
+            pieces,
+        )?;
         let destinations = catalog.destinations()?;
         let (completed_at, completed_versions) =
             catalog.completion(i64::try_from(self.head.version)?)?;
@@ -2472,6 +2510,7 @@ mod tests {
     async fn run_in(cfg: &Path) -> Result<()> {
         let keys = wkey::cached_keys(cfg, "t")?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -3592,6 +3631,8 @@ mod tests {
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         })?;
         Ok(edited.destinations)

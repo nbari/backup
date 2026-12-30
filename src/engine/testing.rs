@@ -148,6 +148,8 @@ pub(crate) fn set_destinations(config_dir: &Path, name: &str, targets: &[&Path])
             .cloned()
             .collect(),
         remove_destination_ids: Vec::new(),
+        size_limits: Vec::new(),
+        version_edits: Vec::new(),
         ask_phrase: None,
     })?;
     Ok(())
@@ -317,19 +319,38 @@ pub(crate) fn record_test_contents(
     catalog: &crate::db::sqlite::SqliteCatalog,
     files: &[crate::db::sqlite::ScannedFile],
 ) -> Result<()> {
-    use crate::{db::sqlite::ManifestChunk, utils::chunk::ChunkHash};
+    use crate::{
+        db::sqlite::ManifestChunk,
+        utils::{chunk::ChunkHash, hash::ContentId},
+    };
 
     for file in files {
-        let size = file.observed.signature.size;
-        let chunk = (size > 0).then(|| {
-            Ok(ManifestChunk {
-                seq: 0,
-                offset: 0,
-                size,
-                hash: ChunkHash::from_bytes(*file.hash.as_bytes()),
-            })
-        });
-        catalog.record_content(&file.hash, size, chunk)?;
+        let mut size = file.observed.signature.size;
+        let entries = match file.hash {
+            ContentId::Empty => Vec::new(),
+            ContentId::One(hash) => {
+                size = size.max(1);
+                vec![Ok(ManifestChunk {
+                    seq: 0,
+                    offset: 0,
+                    size,
+                    hash,
+                })]
+            }
+            ContentId::Many(_) => {
+                size = size.max(2);
+                let make = |seq, offset, len| {
+                    Ok(ManifestChunk {
+                        seq,
+                        offset,
+                        size: len,
+                        hash: ChunkHash::of(&[u8::from(seq > 0)], &[0; 32]),
+                    })
+                };
+                vec![make(0, 0, 1), make(1, 1, size - 1)]
+            }
+        };
+        catalog.record_content(&file.hash, size, entries)?;
     }
     Ok(())
 }

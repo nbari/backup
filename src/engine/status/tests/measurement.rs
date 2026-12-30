@@ -12,18 +12,18 @@ fn large_catalog(cfg: &Path) -> Result<()> {
     let mut conn = Connection::open(cfg.join("t.db"))?;
     let tx = conn.transaction()?;
     tx.execute_batch(&format!(
-        "INSERT INTO Destinations (dest_id, kind, target, ident, acked_gen, acked_state_digest,
-                                   floor_gen, floor_head) VALUES
-             (1, 'filesystem', '/mnt/a', randomblob(16), 2, zeroblob(32), 2, zeroblob(32)),
-             (2, 'filesystem', '/mnt/b', randomblob(16), 2, zeroblob(32), 2, zeroblob(32));
+        "INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
+            (1, 'filesystem', '/mnt/a', randomblob(16), 2, zeroblob(32)),
+            (2, 'filesystem', '/mnt/b', randomblob(16), 2, zeroblob(32));
+        UPDATE DestinationAttempts SET acked_gen = 2, acked_state_digest = zeroblob(32) WHERE dest_id IN (1, 2);
          UPDATE Generations SET catalog_gen = 2, copies_changed_gen = 1;
-         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
-             VALUES (1, 1700000000, 1700000000, 1700000000, 1);
+         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1700000000, 1700000000, 1700000000, 1, 1, 'linux');
          INSERT INTO Paths (path_id, path) VALUES (1, CAST('/src' AS BLOB));
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ENTRIES})
          INSERT INTO Chunks (chunk_id, hash, size) SELECT i, randomblob(32), 1000 FROM n;
-         INSERT INTO Contents (content_id, hash, size, chunks)
-             SELECT chunk_id, randomblob(32), 1000, 1 FROM Chunks;
+         INSERT INTO Contents (content_id, form, chunk_id, size, chunks, profile)
+             SELECT chunk_id, 1, chunk_id, 1000, 1, 1 FROM Chunks;
          INSERT INTO ContentChunks (content_id, seq, chunk_id, offset)
              SELECT chunk_id, 0, chunk_id, 0 FROM Chunks;
          INSERT INTO Entries (path_id, name, kind, content_id, first_version, size, mode,
@@ -33,7 +33,7 @@ fn large_catalog(cfg: &Path) -> Result<()> {
          WITH RECURSIVE n(i) AS (
              SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ENTRIES} / {PER_PACK})
          INSERT INTO Keys (key_id, ident, kind) SELECT i, randomblob(16), 'pack' FROM n;
-         INSERT INTO Packs (pack_id, hash, len) SELECT key_id, randomblob(32), 1000000 FROM Keys;
+         INSERT INTO Packs (pack_id, hash, len, body_len) SELECT key_id, randomblob(32), 1000000, 1000000 FROM Keys;
          INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
              SELECT chunk_id, chunk_id, (chunk_id - 1) / {PER_PACK} + 1,
                     (chunk_id - 1) % {PER_PACK}, 0, 1000, zeroblob(32)

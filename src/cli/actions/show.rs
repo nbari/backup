@@ -69,6 +69,15 @@ pub fn handle(globals: &GlobalArgs, name: Option<&str>) -> Result<()> {
                     crate::utils::format::utc(latest.as_of.unwrap_or(latest.completed_at)),
                     latest.system
                 ));
+                if let Some(label) = &latest.label {
+                    out.line(format_args!(
+                        "  Label {}",
+                        crate::utils::format::escaped_text(label)
+                    ));
+                }
+                if latest.pinned {
+                    out.line(format_args!("  Pinned"));
+                }
             }
         }
         if mounts.is_some() {

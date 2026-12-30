@@ -29,6 +29,7 @@ mod stop;
 use crate::{
     db::sqlite::{
         Destination, DestinationSeal, RestoreAttributes, RestoreEntry, ScannedEntry, SqliteCatalog,
+        contents::ContentLoss,
     },
     engine::{
         progress::{Phase, Progress},
@@ -56,8 +57,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
-    sync::Arc,
-    sync::Mutex,
+    sync::{Arc, Mutex, PoisonError},
 };
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroizing;
@@ -77,7 +77,7 @@ pub struct Selection {
     /// checked, with what is selected, and only then.
     above: Vec<ScannedEntry>,
     directory_attributes: HashMap<PathBuf, RestoreAttributes>,
-    attribute_hashes: HashMap<i64, ContentId>,
+    attribute_hashes: HashMap<i64, [u8; 32]>,
 }
 
 impl Selection {
@@ -240,8 +240,8 @@ pub struct RestoreReport {
     pub restored: usize,
     /// Those of them that were there already: a file as a restore leaves it
     /// (its length, attributes and names), whose content was read and found
-    /// to be the content on record. Nothing was fetched or written for them,
-    /// and they were left as they are.
+    /// to be the content on record. Their bodies are read locally. Comparing
+    /// their attributes can fetch stored values. They were left as they are.
     pub already: usize,
     /// The bytes read to compare those files with the backup.
     pub checked: u64,
@@ -279,6 +279,12 @@ pub struct RestoreReport {
     pub not_owned: Vec<(PathBuf, String)>,
     /// Bounded summaries of metadata not given or found different.
     pub metadata_warnings: Vec<String>,
+    /// Paths whose stored attribute set could not be loaded.
+    pub unread_attribute_sets: Vec<PathBuf>,
+    /// Every unavailable or unapplied stored attribute, with its path, type and raw name.
+    pub unread_attribute_values: Vec<(PathBuf, u8, Vec<u8>, AttributeFailure)>,
+    /// Unrestored contents that include a chunk whose loss was accepted.
+    pub files_with_accepted_loss: bool,
     /// The entries in place with more access than on record: the volume
     /// restored into did not keep the mode they were given (one without
     /// modes, such as FAT).
@@ -302,7 +308,28 @@ pub struct RestoreReport {
     pub unread: Vec<String>,
 }
 
+/// Why a stored attribute value could not be restored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttributeFailure {
+    Missing,
+    AcceptedLoss,
+    AcceptedLossAndMissing,
+    Unapplied,
+    InlineUnapplied,
+}
+
 impl RestoreReport {
+    pub(crate) fn has_unread_attributes(&self) -> bool {
+        !self.unread_attribute_sets.is_empty() || self.unread_attribute_count() != 0
+    }
+
+    pub(crate) fn unread_attribute_count(&self) -> usize {
+        self.unread_attribute_values
+            .iter()
+            .filter(|(_, _, _, failure)| *failure != AttributeFailure::InlineUnapplied)
+            .count()
+    }
+
     fn sort_paths(&mut self) {
         self.existing.sort();
         self.failed.sort();
@@ -315,7 +342,10 @@ impl RestoreReport {
     /// Whether every selected entry is in place, but those left out.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.existing.is_empty() && self.failed.is_empty() && self.left_behind.is_empty()
+        self.existing.is_empty()
+            && self.failed.is_empty()
+            && self.left_behind.is_empty()
+            && !self.has_unread_attributes()
     }
 }
 
@@ -326,13 +356,60 @@ struct Source {
     store: Store,
 }
 
+#[derive(Default)]
+struct SourceHealth {
+    /// Down sources and whether they have had their ordinary retries since answering.
+    down: Mutex<HashMap<i64, bool>>,
+}
+
+impl SourceHealth {
+    fn down(&self) -> HashSet<i64> {
+        self.down
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    fn mark_down(&self, id: i64) {
+        self.down
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id)
+            .or_insert(false);
+    }
+
+    fn answered(&self, id: i64) {
+        self.down
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    fn take_patient_round(&self, id: i64) -> bool {
+        self.down
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&id)
+            .is_some_and(|tried| !std::mem::replace(tried, true))
+    }
+}
+
 /// What restoring a content needs.
 struct Context<'a> {
     catalog: Mutex<SqliteCatalog>,
     metadata_catalog: SqliteCatalog,
+    metadata_keys: packs::PackKeys,
+    advance: tokio::sync::Mutex<planned::Advance>,
+    reader_generation: u64,
+    source_destinations: Vec<crate::db::sqlite::Destination>,
+    version: i64,
     directory_attributes: HashMap<PathBuf, RestoreAttributes>,
-    attribute_hashes: HashMap<i64, ContentId>,
+    attribute_hashes: HashMap<i64, [u8; 32]>,
     notices: metadata::Notices,
+    source_health: SourceHealth,
+    directory_scratch: stream::SharedAttributeScratch,
     /// The backup's identity, and the recipient's own private key: the
     /// phrase may be any active recipient's.
     identity: Arc<Identity>,
@@ -353,23 +430,78 @@ struct Context<'a> {
     progress: Option<&'a Progress>,
 }
 
+struct MetadataReplacement {
+    image: crate::engine::recover::ReaderImage,
+    bindings: Vec<(i64, i64)>,
+    keys: packs::PackKeys,
+}
+
 impl Context<'_> {
-    fn metadata(&self, record: RestoreAttributes, attrs: &Attributes) -> metadata::Metadata {
+    async fn metadata(
+        &self,
+        path: &Path,
+        record: RestoreAttributes,
+        attrs: &Attributes,
+    ) -> Result<metadata::Metadata> {
+        self.load_metadata(path, record, attrs, None, None).await
+    }
+
+    async fn existing_metadata(
+        &self,
+        entry: &RestoreEntry,
+        file: &std::fs::File,
+    ) -> Result<metadata::Metadata> {
+        self.load_metadata(
+            &entry.path,
+            entry.extended,
+            &entry.attributes,
+            None,
+            Some(file),
+        )
+        .await
+    }
+
+    async fn load_metadata(
+        &self,
+        path: &Path,
+        record: RestoreAttributes,
+        attrs: &Attributes,
+        scratch: Option<&stream::SharedAttributeScratch>,
+        existing: Option<&std::fs::File>,
+    ) -> Result<metadata::Metadata> {
         let hash = record
             .id
             .and_then(|id| self.attribute_hashes.get(&id))
             .copied();
-        metadata::Metadata::load(record, &self.metadata_catalog, hash, attrs.mode)
+        let reader = stream::ChunkReader {
+            catalog: &self.metadata_catalog,
+            key_material: (&self.private_key, &self.naming_key),
+            sources: self.sources,
+            unread: &[],
+            keys: &self.metadata_keys,
+            bindings: None,
+            scratch: Some((&self.temp_dir, scratch)),
+            health: &self.source_health,
+            existing,
+        };
+        let metadata =
+            metadata::Metadata::load(record, &reader, Some(self), hash, attrs.mode).await?;
+        self.notices.note_unread(path, &metadata);
+        Ok(metadata)
     }
 
-    fn directory_metadata(&self, directory: &ScannedEntry) -> metadata::Metadata {
-        self.metadata(
+    async fn directory_metadata(&self, directory: &ScannedEntry) -> Result<metadata::Metadata> {
+        self.load_metadata(
+            &directory.path,
             self.directory_attributes
                 .get(&directory.path)
                 .copied()
                 .unwrap_or_default(),
             &directory.attributes,
+            Some(&self.directory_scratch),
+            None,
         )
+        .await
     }
 }
 
@@ -387,6 +519,7 @@ struct ContentOutcome {
     existing: Vec<PathBuf>,
     failed: Vec<(PathBuf, String)>,
     unrecorded: bool,
+    accepted_loss: bool,
 }
 
 impl RestoreReport {
@@ -543,13 +676,7 @@ async fn restore_selected(
     report.unread = unread;
     let destinations = catalog.destinations()?;
     if sources.is_empty() {
-        // Each file is told, like one whose content no destination gives;
-        // the other entries need none. Nothing is made for a restore that
-        // makes nothing.
-        report.failed = std::mem::take(&mut files)
-            .into_iter()
-            .map(|file| (file.path, NO_DESTINATION.to_string()))
-            .collect();
+        keep_files_without_pack_reads(&catalog, &mut files, &mut report);
     }
     let Some(above_paths) = with_the_directories_above(&files, &mut others, above, &mut report)
     else {
@@ -590,10 +717,17 @@ async fn restore_selected(
 
     let context = Context {
         metadata_catalog: catalog.clone(),
+        metadata_keys: packs::PackKeys::new(own),
+        advance: tokio::sync::Mutex::default(),
+        reader_generation: catalog.catalog_generation()?,
+        source_destinations: destinations,
+        version,
         catalog: Mutex::new(catalog),
         directory_attributes,
         attribute_hashes,
         notices: metadata::Notices::default(),
+        source_health: SourceHealth::default(),
+        directory_scratch: stream::SharedAttributeScratch::default(),
         identity,
         temp_dir,
         private_key,
@@ -609,8 +743,42 @@ async fn restore_selected(
     };
     restore_selection(&context, files, others, &above_paths, scratch, &mut report).await?;
     report.metadata_warnings = context.notices.warnings();
+    context.notices.report_unread(&mut report);
     report.sort_paths();
     Ok(report)
+}
+
+fn keep_files_without_pack_reads(
+    catalog: &SqliteCatalog,
+    files: &mut Vec<RestoreEntry>,
+    report: &mut RestoreReport,
+) {
+    // Empty bodies and other entries need no packs. Keep them in the
+    // selection so restore can write them and report missing attributes.
+    let mut losses = HashMap::new();
+    files.retain(|file| {
+        if file.hash == ContentId::Empty {
+            return true;
+        }
+        let loss = losses.entry(file.hash).or_insert_with(|| {
+            catalog.content_loss(&file.hash).unwrap_or_else(|error| {
+                tracing::warn!(%error, "Could not check for accepted loss");
+                ContentLoss::Unaccepted
+            })
+        });
+        let reason = match loss {
+            ContentLoss::Accepted => format!("{NO_DESTINATION} (accepted loss)"),
+            ContentLoss::Mixed => {
+                format!("{NO_DESTINATION} (accepted loss and newly missing data)")
+            }
+            ContentLoss::Unaccepted => NO_DESTINATION.to_owned(),
+        };
+        report.failed.push((file.path.clone(), reason));
+        false
+    });
+    report.files_with_accepted_loss |= losses
+        .values()
+        .any(|loss| matches!(loss, ContentLoss::Accepted));
 }
 
 type RestoreScratch = (
@@ -684,6 +852,10 @@ async fn restore_selection(
 
     #[cfg(test)]
     stop::before_settle().await;
+    #[cfg(test)]
+    if let Ok(result) = tests::BEFORE_SETTLE.try_with(|resume| resume()) {
+        result?;
+    }
     make_specials(context, &specials, report).await;
     // Remove staging names before syncing the directories that held them.
     for (so_far, why) in context.output.remove_stagings() {
@@ -869,6 +1041,7 @@ async fn make_directories<'a>(
             report.others_made += 1;
             continue;
         }
+        let mut metadata_failure = None;
         let made = match directory_names_of(&directory.path)
             .and_then(|names| checked_place(context, names))
         {
@@ -876,13 +1049,27 @@ async fn make_directories<'a>(
                 let (output, attributes) = (context.output.clone(), directory.attributes);
                 let next = above.get(&directory.path).cloned();
                 let selected = next.is_none();
-                let metadata = context.directory_metadata(directory);
-                match tokio::task::spawn_blocking(move || {
-                    output.prepare_directory(&names, &attributes, next.as_deref(), &metadata)
+                let metadata = match context.directory_metadata(directory).await {
+                    Ok(metadata) => Some(metadata),
+                    Err(err) => {
+                        metadata_failure = Some(format!("{err:#}"));
+                        None
+                    }
+                };
+                let prepared = tokio::task::spawn_blocking(move || {
+                    output.prepare_directory(
+                        &names,
+                        &attributes,
+                        next.as_deref(),
+                        metadata.as_ref(),
+                    )
                 })
-                .await
-                {
+                .await;
+                match prepared {
                     Ok(Ok((inode, Found::Existing { wider, opened }))) if !selected => {
+                        if let Some(reason) = metadata_failure {
+                            report.failed.push((directory.path.clone(), reason));
+                        }
                         if let Some(taken) = wider {
                             report.tally(
                                 &directory.path,
@@ -906,7 +1093,10 @@ async fn make_directories<'a>(
             Err(err) => Err(format!("{err:#}")),
         };
         match made {
-            Ok(inode) => prepared.push((directory, inode)),
+            Ok(inode) => match metadata_failure {
+                Some(reason) => report.failed.push((directory.path.clone(), reason)),
+                None => prepared.push((directory, inode)),
+            },
             Err(reason) => {
                 unprepared.insert(
                     directory.path.clone(),
@@ -915,6 +1105,12 @@ async fn make_directories<'a>(
                         escaped_path(&directory.path)
                     ),
                 );
+                let reason = match metadata_failure {
+                    Some(failure) => {
+                        format!("{failure} (and the directory could not be prepared: {reason})")
+                    }
+                    None => reason,
+                };
                 report.failed.push((directory.path.clone(), reason));
             }
         }
@@ -1082,6 +1278,16 @@ async fn settle_directories(
     let Directories {
         prepared, opened, ..
     } = made;
+    // Prepare the anonymous scratch file before final directory timestamps
+    // are applied, even when an earlier metadata read could not use it.
+    if prepared.iter().any(|(directory, _)| {
+        context
+            .directory_attributes
+            .get(&directory.path)
+            .is_some_and(|record| record.id.is_some())
+    }) {
+        let _ = context.directory_scratch.prepare(&context.temp_dir);
+    }
     for (directory, made) in prepared.into_iter().rev() {
         let names = match directory_names_of(&directory.path) {
             Ok(names) => names,
@@ -1094,14 +1300,38 @@ async fn settle_directories(
         };
         let output = context.output.clone();
         let (attributes, owner) = (directory.attributes, context.owner);
-        let metadata = context.directory_metadata(directory);
+        let metadata = match context.directory_metadata(directory).await {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                let private = tokio::task::spawn_blocking(move || {
+                    output.keep_directory_private(&names, made)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(std::convert::identity);
+                let reason = match private {
+                    Ok(()) => format!("{err:#}"),
+                    Err(private) => {
+                        format!("{err:#} (and it could not be made private: {private:#})")
+                    }
+                };
+                report.failed.push((directory.path.clone(), reason));
+                continue;
+            }
+        };
         let settled = tokio::task::spawn_blocking(move || {
-            output.settle_directory_metadata(&names, made, &attributes, owner, &metadata)
+            let settled =
+                output.settle_directory_metadata(&names, made, &attributes, owner, &metadata);
+            settled.map(|result| {
+                let unapplied = metadata.unapplied(result.2);
+                (result, unapplied)
+            })
         })
         .await;
         match settled {
-            Ok(Ok((settled, stale, problems))) => {
+            Ok(Ok(((settled, stale, problems), unapplied))) => {
                 context.notices.note(&directory.path, problems);
+                context.notices.note_unapplied(&directory.path, unapplied);
                 if !stale.is_empty() {
                     let mut at = context.root.to_path_buf();
                     at.extend(directory.path.iter().skip(1));
@@ -1405,12 +1635,16 @@ async fn unavailable(
     context: &Context<'_>,
     paths: &[RestoreEntry],
     reason: &str,
+    accepted_loss: bool,
 ) -> ContentOutcome {
     let mut outcome = ContentOutcome::default();
     for RestoreEntry { path, .. } in paths {
         match taken(context, path).await {
             Ok(true) => outcome.existing.push(path.clone()),
-            Ok(false) => outcome.failed.push((path.clone(), reason.to_owned())),
+            Ok(false) => {
+                outcome.failed.push((path.clone(), reason.to_owned()));
+                outcome.accepted_loss |= accepted_loss;
+            }
             Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         }
     }
@@ -1493,7 +1727,14 @@ async fn publish(
         .link_group
         .and_then(|_| staged.origin().ok().map(Arc::new));
     let (attributes, owner) = (entry.attributes, context.owner);
-    let metadata = context.metadata(entry.extended, &attributes);
+    let metadata = match context.metadata(path, entry.extended, &attributes).await {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            let reason = discarded(staged, format!("{err:#}")).await;
+            outcome.failed.push((path.clone(), reason));
+            return;
+        }
+    };
     let published = tokio::task::spawn_blocking(move || {
         let applied = staged.apply_metadata(&attributes, owner, &metadata);
         let (given, problems) = match applied {
@@ -1505,20 +1746,28 @@ async fn publish(
                 });
             }
         };
-        Ok::<_, anyhow::Error>((staged.publish(len)?, given, problems))
+        Ok::<_, anyhow::Error>((
+            staged.publish(len)?,
+            given,
+            problems,
+            metadata.unapplied(problems),
+        ))
     });
     match published.await {
-        Ok(Ok((Written::Restored(bytes), given, problems))) => {
+        Ok(Ok((Written::Restored(bytes), given, problems, unapplied))) => {
             outcome.placed(context.progress, 0);
             outcome.bytes += bytes;
             outcome.tally(path, given, &attributes);
             context.notices.note(path, problems);
+            context.notices.note_unapplied(path, unapplied);
             if let Some(origin) = origin.filter(|_| !problems.set_unavailable()) {
                 placed.retain(|placed| {
                     placed.origin.device() != origin.device() || !placed.matches(entry)
                 });
                 placed.push(Placed {
                     origin,
+                    path: path.clone(),
+                    extended: entry.extended,
                     attributes,
                     metadata: metadata::link_metadata(entry),
                     given,
@@ -1528,7 +1777,7 @@ async fn publish(
             #[cfg(test)]
             stop::after_placed().await;
         }
-        Ok(Ok((Written::Exists, _, _))) => outcome.existing.push(path.clone()),
+        Ok(Ok((Written::Exists, _, _, _))) => outcome.existing.push(path.clone()),
         Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
     }
@@ -1537,6 +1786,8 @@ async fn publish(
 /// A file in place that the other names of its file are given.
 struct Placed {
     origin: Arc<Origin>,
+    path: PathBuf,
+    extended: RestoreAttributes,
     attributes: Attributes,
     metadata: metadata::InodeMetadata,
     given: Given,
@@ -1576,6 +1827,16 @@ async fn another_name(
     outcome: &mut ContentOutcome,
 ) -> bool {
     let path = &entry.path;
+    let same_set =
+        (entry.extended.id, entry.extended.system) == (placed.extended.id, placed.extended.system);
+    if !same_set
+        && let Err(err) = context
+            .metadata(path, entry.extended, &entry.attributes)
+            .await
+    {
+        outcome.failed.push((path.clone(), format!("{err:#}")));
+        return true;
+    }
     let linked = match place_of(context, path) {
         Ok(names) => {
             let (output, origin) = (context.output.clone(), placed.origin.clone());
@@ -1591,7 +1852,12 @@ async fn another_name(
             outcome.placed(context.progress, entry.size);
             outcome.linked += 1;
             outcome.tally(path, placed.given, &placed.attributes);
-            context.notices.note(path, placed.problems);
+            context
+                .notices
+                .note(path, placed.problems.with_capture(entry.extended));
+            if same_set {
+                context.notices.copy_unread(&placed.path, path);
+            }
         }
         Ok(Linked::Exists) => outcome.existing.push(path.clone()),
         Ok(Linked::Apart(_)) => return false,
@@ -1692,7 +1958,7 @@ fn copy_content(
     naming_key: &[u8; 32],
     extents: impl FnOnce(&mut dyn FnMut(std::ops::Range<u64>) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
-    let mut hasher = blake3::Hasher::new_keyed(naming_key);
+    let mut hasher = id.hasher(naming_key);
     let mut buffer = Zeroizing::new(vec![0; COPY_LEN]);
     let mut read = 0;
     to.set_len(len)?;
@@ -1703,7 +1969,9 @@ fn copy_content(
             from.read_exact_at(part, read).map_err(|err| {
                 anyhow!("the file it is a copy of was changed during the restore: {err}")
             })?;
-            hasher.update(part);
+            if let Some(hasher) = &mut hasher {
+                hasher.update(part);
+            }
             if copy {
                 to.write_all_at(part, read)?;
             } else {
@@ -1722,8 +1990,7 @@ fn copy_content(
     })?;
     scan(len, false)?;
     anyhow::ensure!(
-        from.metadata()?.len() == len
-            && ContentId::from_bytes(*hasher.finalize().as_bytes()) == *id,
+        from.metadata()?.len() == len && id.matches(hasher.as_ref()),
         "the file it is a copy of was changed during the restore"
     );
     Ok(())
@@ -1731,12 +1998,14 @@ fn copy_content(
 
 /// Check the length and keyed digest in one sequential pass.
 fn check_content(from: &File, len: u64, id: &ContentId, naming_key: &[u8; 32]) -> Result<bool> {
-    let mut hasher = blake3::Hasher::new_keyed(naming_key);
+    let mut hasher = id.hasher(naming_key);
     let exact = read_staged(from, len, |_, part| {
-        hasher.update(part);
+        if let Some(hasher) = &mut hasher {
+            hasher.update(part);
+        }
         Ok(())
     })?;
-    Ok(exact && ContentId::from_bytes(*hasher.finalize().as_bytes()) == *id)
+    Ok(exact && id.matches(hasher.as_ref()))
 }
 
 fn read_staged(
@@ -1776,7 +2045,7 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, created},
             lock::CatalogLock,
-            run::{IgnoreRules, NamingKey, RunBackupRequest, run, run_metadata_only},
+            run::{IgnoreRules, NamingKey, RunBackupRequest, run},
             testing::TempRoot,
             wkey,
         },
@@ -1792,6 +2061,10 @@ mod tests {
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
 
+    tokio::task_local! {
+        pub(super) static BEFORE_SETTLE: Box<dyn Fn() -> Result<()> + Send>;
+    }
+
     pub(super) struct Fixture {
         tmp: TempRoot,
         cfg: PathBuf,
@@ -1799,6 +2072,7 @@ mod tests {
         dests: Vec<PathBuf>,
         mnemonic: Mnemonic,
         naming_key: NamingKey,
+        pack_manifests: std::sync::Mutex<std::collections::BTreeMap<PathBuf, ContentId>>,
     }
 
     /// A backup of the directory `src` with `dest_count` directories as
@@ -1835,6 +2109,7 @@ mod tests {
             dests,
             mnemonic,
             naming_key,
+            pack_manifests: std::sync::Mutex::default(),
         })
     }
 
@@ -1847,6 +2122,1320 @@ mod tests {
         }
         fx.run().await?;
         Ok(fx)
+    }
+
+    #[tokio::test]
+    async fn streaming_restore_skips_a_page_of_absent_packs() -> Result<()> {
+        let content = b"the only readable copy";
+        let fx = backed_up(&[("file", content)], 1).await?;
+        let catalog = fx.catalog()?;
+        let db = rusqlite::Connection::open(catalog.db_path())?;
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             UPDATE Packs SET pack_id = 17;
+             UPDATE PackCopies SET pack_id = 17;
+             UPDATE PackEntries SET pack_id = 17;
+             UPDATE sqlite_sequence SET seq = 17 WHERE name = 'Packs';
+             WITH RECURSIVE expired(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM expired WHERE id < 16)
+             INSERT INTO PackEntries
+             SELECT id, offset, enc_id FROM expired CROSS JOIN PackEntries WHERE pack_id = 17;",
+        )?;
+        catalog.check()?;
+        let path = fx.src.join("file");
+        let selection =
+            select(&fx.cfg, "t", Some(path.as_os_str()), Some(1))?.context("selected file")?;
+        assert_eq!(
+            restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new()).await?,
+            content,
+        );
+        Ok(())
+    }
+
+    fn disconnected_source() -> anyhow::Error {
+        use crate::storage::s3::error::{Kind, Op, S3Error};
+        S3Error {
+            op: Op::Get,
+            kind: Kind::Unreachable,
+            destination: "temporarily unreachable".into(),
+            object: String::new(),
+            clock_skew: None,
+            clock_refused: false,
+            admin: false,
+        }
+        .into()
+    }
+
+    #[tokio::test]
+    async fn streaming_restore_tries_a_disconnected_source_once_before_using_a_healthy_copy()
+    -> Result<()> {
+        let fx = backup(2)?;
+        let mut content = vec![0; crate::utils::chunk::MAX_CHUNK_LEN + 1];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut content);
+        fx.put("stream", &content)?;
+        fx.run().await?;
+        assert!(fx.catalog()?.content_manifest(&fx.id(&content))?.chunks > 1);
+        let first = *fx.destination_ids()?.first().context("First destination")?;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let path = fx.src.join("stream");
+        let selection =
+            select(&fx.cfg, "t", Some(path.as_os_str()), None)?.context("Missing file")?;
+        let output = stream::BEFORE_CHUNK_READ
+            .scope(
+                Box::new(move |id| {
+                    if id == first {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(disconnected_source());
+                    }
+                    Ok(())
+                }),
+                restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new()),
+            )
+            .await?;
+        assert_eq!(output, content);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_attribute_reads_share_source_health_and_retry_a_reachable_fallback()
+    -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{SYSTEM, encoding::test_snapshot};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fx = backup(2)?;
+        for name in ["a", "b"] {
+            fs::create_dir(fx.src.join(name))?;
+        }
+        let value = vec![0x46; 65_537];
+        let name: &[u8] = if SYSTEM == 3 { b"note" } else { b"user.note" };
+        let snapshot = test_snapshot(name, &value);
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        matches!(path.file_name().and_then(OsStr::to_str), Some("a" | "b"))
+                            .then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+        let first = *fx.destination_ids()?.first().context("First destination")?;
+        let fallback = fx.pack(1, &value)?;
+        let settling = Arc::new(AtomicBool::new(false));
+        let prep_attempts = Arc::new(AtomicUsize::new(0));
+        let fallback_attempts = Arc::new(AtomicUsize::new(0));
+        let before = {
+            let (settling, prep, fallback) = (
+                settling.clone(),
+                prep_attempts.clone(),
+                fallback_attempts.clone(),
+            );
+            move |id| {
+                if id == first {
+                    if !settling.load(Ordering::Relaxed) {
+                        prep.fetch_add(1, Ordering::Relaxed);
+                        return Err(disconnected_source());
+                    }
+                    fallback.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        };
+        let settle = move || {
+            settling.store(true, Ordering::Relaxed);
+            fs::remove_file(&fallback)?;
+            Ok(())
+        };
+        let out = fx.out("attribute-source-order");
+        let report = stream::BEFORE_CHUNK_READ
+            .scope(
+                Box::new(before),
+                BEFORE_SETTLE.scope(Box::new(settle), fx.restore_all(&out)),
+            )
+            .await?;
+        assert_eq!(prep_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(fallback_attempts.load(Ordering::Relaxed), 2);
+        assert!(
+            report
+                .unread_attribute_values
+                .iter()
+                .all(|(_, _, _, failure)| *failure == AttributeFailure::Unapplied),
+            "{report:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_restore_reports_accepted_loss_and_preserves_output_errors() -> Result<()> {
+        struct ClosedOutput;
+        impl std::io::Write for ClosedOutput {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let fx = backup(1)?;
+        let content = b"original file";
+        fx.put("file", content)?;
+        fx.run().await?;
+        let path = fx.src.join("file");
+        let pick = || select(&fx.cfg, "t", Some(path.as_os_str()), Some(1));
+        let selection = pick()?.context("selected file")?;
+        let catalog = fx.catalog()?;
+        let db = rusqlite::Connection::open(catalog.db_path())?;
+        db.execute("INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks", [])?;
+        assert_eq!(
+            restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new()).await?,
+            content,
+        );
+        let output_error = restore_to_writer(&selection, Some(&fx.mnemonic), None, ClosedOutput)
+            .await
+            .err()
+            .context("closed output was accepted")?;
+        assert_eq!(crate::cli::exit::status(&output_error), 1);
+        fs::remove_file(fx.pack(0, content)?)?;
+        let lost = restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new())
+            .await
+            .err()
+            .context("lost chunk was read")?;
+        assert_eq!(crate::cli::exit::status(&lost), 4, "{lost:#}");
+        db.execute("DELETE FROM LostChunks", [])?;
+        let gap = restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new())
+            .await
+            .err()
+            .context("missing chunk was read")?;
+        assert_eq!(crate::cli::exit::status(&gap), 1, "{gap:#}");
+        drop(selection);
+
+        let encoding = packs::encoding(&fx, content, 0)?;
+        let dest = *fx.destination_ids()?.first().context("destination id")?;
+        catalog.record_pack_lost(encoding.pack, dest)?;
+        db.execute("INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks", [])?;
+        fs::remove_file(&path)?;
+        fx.run().await?;
+        let read = crate::engine::recover::ReadFrom {
+            destination: escaped_path(fx.dests.first().context("destination path")?),
+            selection: crate::engine::recover::Selection::default(),
+            reference: None,
+        }
+        .read(
+            &fx.cfg,
+            Some(fx.tmp.path()),
+            None,
+            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            async |_| Ok(true),
+            |_| {},
+        )
+        .await?;
+        let selected = select_in(
+            read.catalog.clone(),
+            &fx.cfg,
+            "t",
+            Some(path.as_os_str()),
+            Some(1),
+            Reading::from_literal(false),
+        )?
+        .context("published version")?;
+        let lost = restore_to_writer(&selected, None, Some(&read), Vec::new())
+            .await
+            .err()
+            .context("published accepted loss was read")?;
+        assert_eq!(crate::cli::exit::status(&lost), 4, "{lost:#}");
+        drop(selected);
+        read.finish(Ok(()))?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_stages_a_snapshot_with_only_an_indirect_value() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{SYSTEM, encoding, resource};
+
+        let fx = backup(1)?;
+        fx.put("file", b"body")?;
+        let value = vec![5; 65_537];
+        let (name, catalog_name): (&[u8], &[u8]) = if SYSTEM == 3 {
+            (b"large", b"user.large")
+        } else if SYSTEM == 2 {
+            (resource::NAME, resource::NAME)
+        } else {
+            (b"user.large", b"user.large")
+        };
+        let mut snapshot = encoding::test_snapshot(name, b"");
+        snapshot.data = None;
+        snapshot.indirect.insert(
+            name.to_vec(),
+            resource::Staged::capture(
+                tempfile::tempfile_in(fx.tmp.path())?,
+                value.as_slice(),
+                value.len() as u64,
+            )?,
+        );
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        (path.file_name()? == "file").then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+
+        let selected = select(&fx.cfg, "t", None, None)?.context("Selected version")?;
+        selected.catalog.check()?;
+        let id = selected
+            .files
+            .first()
+            .and_then(|file| file.extended.id)
+            .context("Missing indirect set")?;
+        let hash = *selected.attribute_hashes.get(&id).context("Set hash")?;
+        let set = selected.catalog.restore_attribute_set(id, hash)?;
+        let items = encoding::catalog::read(&set.data)?;
+        assert!(
+            matches!(items.as_slice(), [item] if item.name == catalog_name
+            && item.size == value.len() as u64 && item.value.is_none())
+        );
+        assert_eq!(set.bindings.len(), 1);
+        assert!(fx.pack(0, &value)?.is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stored_set_missing_after_selection_makes_file_restore_incomplete() -> Result<()> {
+        file_restore_with_damaged_set(false).await
+    }
+
+    #[tokio::test]
+    async fn a_wrong_binding_hash_makes_file_restore_incomplete() -> Result<()> {
+        file_restore_with_damaged_set(true).await
+    }
+
+    async fn file_restore_with_damaged_set(binding: bool) -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("file", b"body")?;
+        let value = vec![0x46; 65_537];
+        capture_indirect_attribute(&fx, "file", &value).await?;
+        let selection = select(&fx.cfg, "t", None, None)?.context("Selected version")?;
+        let db = rusqlite::Connection::open(selection.catalog.db_path())?;
+        if binding {
+            db.execute_batch(
+                "UPDATE Chunks SET hash = zeroblob(32)
+                 WHERE chunk_id IN (SELECT chunk_id FROM Contents JOIN AttributeContents USING (content_id));
+                 UPDATE Contents SET hash = zeroblob(32)
+                 WHERE form = 2 AND content_id IN (SELECT content_id FROM AttributeContents);",
+            )?;
+            let (&id, &hash) = selection
+                .attribute_hashes
+                .iter()
+                .next()
+                .context("Attribute hash")?;
+            let error = selection
+                .catalog
+                .restore_attribute_set(id, hash)
+                .err()
+                .context("Invalid binding accepted")?;
+            assert!(format!("{error:#}").contains("Wrong attribute set hash"));
+        } else {
+            assert_eq!(
+                db.execute("UPDATE AttributeSets SET hash = zeroblob(32)", [])?,
+                1
+            );
+        }
+
+        let out = fx.out("damaged-set");
+        let report = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                into: out.clone(),
+                temp_dir: None,
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert_eq!(fs::read(fx.restored(&out, "file"))?, b"body");
+        assert!(!report.is_complete(), "{report:?}");
+        assert_eq!(report.unread_attribute_sets, [fx.src.join("file")]);
+        assert_eq!(
+            report.unread_attribute_values,
+            [] as [(PathBuf, u8, Vec<u8>, AttributeFailure); 0]
+        );
+        Ok(())
+    }
+
+    async fn capture_indirect_attribute(
+        fx: &Fixture,
+        entry: &str,
+        value: &[u8],
+    ) -> Result<Vec<u8>> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{ABSENT, SYSTEM, encoding::test_snapshot};
+
+        let source = fx.src.join(entry);
+        let name: &[u8] = if SYSTEM == 3 { b"note" } else { b"user.note" };
+        let mut snapshot = test_snapshot(name, value);
+        snapshot.default = ABSENT;
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        (path == source).then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+        Ok(b"user.note".to_vec())
+    }
+
+    #[tokio::test]
+    async fn linked_names_share_an_inode_and_each_reports_the_missing_value() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{SYSTEM, encoding::test_snapshot};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let fx = backup(1)?;
+        fx.put("a", b"linked body")?;
+        fs::hard_link(fx.src.join("a"), fx.src.join("b"))?;
+        let value = vec![0x66; 65_537];
+        packs::pack_chunks(&fx, &[&value]).await?;
+        let name: &[u8] = if SYSTEM == 3 { b"note" } else { b"user.note" };
+        let snapshot = test_snapshot(name, &value);
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        matches!(path.file_name().and_then(OsStr::to_str), Some("a" | "b"))
+                            .then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+        fs::remove_file(fx.pack(0, &value)?)?;
+        let out = fx.out("missing-linked-value");
+        for repeat in [false, true] {
+            if repeat {
+                fs::remove_file(fx.restored(&out, "b"))?;
+            }
+            let report = fx.restore_all(&out).await?;
+            assert_eq!(report.failed, [], "{report:?}");
+            assert_eq!(report.linked, 1, "{report:?}");
+            assert_eq!(
+                fx.restored(&out, "a").metadata()?.ino(),
+                fx.restored(&out, "b").metadata()?.ino()
+            );
+            assert_eq!(
+                report.unread_attribute_values,
+                ["a", "b"].map(|name| (
+                    fx.src.join(name),
+                    1,
+                    b"user.note".to_vec(),
+                    AttributeFailure::Missing
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scratch_write_failure_does_not_replace_an_existing_file() -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let fx = backup(1)?;
+        fx.put("file", b"backup body")?;
+        capture_indirect_attribute(&fx, "file", &vec![0x46; 65_537]).await?;
+        let out = fx.out("attribute-scratch-full");
+        let target = fx.restored(&out, "file");
+        fs::create_dir_all(target.parent().context("restore parent")?)?;
+        fs::write(&target, b"previous file")?;
+        let inode = target.metadata()?.ino();
+        let report = stream::FAIL_ATTRIBUTE_SCRATCH_WRITE
+            .scope((), fx.restore(&out, None, None, true))
+            .await?;
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&target)?, b"previous file");
+        assert!(report.unread_attribute_values.is_empty(), "{report:?}");
+        assert!(matches!(report.failed.as_slice(), [(path, why)]
+            if path == &fx.src.join("file") && why.contains("cannot write attribute scratch")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_directory_scratch_failure_restores_children_and_the_next_directory_retries()
+    -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{ABSENT, SYSTEM, encoding::test_snapshot};
+
+        let fx = backup(1)?;
+        for dir in ["a", "b"] {
+            fs::create_dir(fx.src.join(dir))?;
+            fs::set_permissions(fx.src.join(dir), fs::Permissions::from_mode(0o755))?;
+            fx.put(
+                &format!("{dir}/child"),
+                b"child survives the directory metadata failure",
+            )?;
+        }
+        let name: &[u8] = if SYSTEM == 3 { b"note" } else { b"user.note" };
+        let mut snapshot = test_snapshot(name, &vec![0x46; 65_537]);
+        snapshot.default = ABSENT;
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        matches!(path.file_name().and_then(OsStr::to_str), Some("a" | "b"))
+                            .then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+
+        for preexisting in [false, true] {
+            let out = fx.out(&format!("directory-without-scratch-{preexisting}"));
+            let first = fx.restored(&out, "a");
+            if preexisting {
+                fs::create_dir_all(&first)?;
+                fs::set_permissions(&first, fs::Permissions::from_mode(0o755))?;
+            }
+            let report = stream::FAIL_FIRST_ATTRIBUTE_SCRATCH_CREATE
+                .scope(
+                    std::cell::Cell::new(false),
+                    fx.restore(&out, None, None, true),
+                )
+                .await?;
+            assert!(
+                matches!(report.failed.as_slice(), [(path, reason)]
+                if path == &fx.src.join("a") && reason.contains("cannot create attribute scratch")),
+                "{report:?}"
+            );
+            assert_eq!(first.metadata()?.permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fx.restored(&out, "b").metadata()?.permissions().mode() & 0o777,
+                0o755
+            );
+            for dir in ["a", "b"] {
+                assert_eq!(
+                    fs::read(fx.restored(&out, &format!("{dir}/child")))?,
+                    b"child survives the directory metadata failure"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn foreign_large_attributes_are_reported_without_opening_a_pack() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("file", b"")?;
+        let value = vec![0x51; 65_537];
+        let name = capture_indirect_attribute(&fx, "file", &value).await?;
+        let mut selection = select(&fx.cfg, "t", None, None)?.context("Missing selection")?;
+        selection
+            .files
+            .first_mut()
+            .context("Missing file")?
+            .extended
+            .system = if crate::utils::attributes::SYSTEM == 1 {
+            2
+        } else {
+            1
+        };
+        fs::remove_file(fx.pack(0, &value)?)?;
+        let report = stream::BEFORE_CHUNK_READ
+            .scope(
+                Box::new(|_| anyhow::bail!("unexpected pack read")),
+                restore(
+                    selection,
+                    &fx.mnemonic,
+                    &RestoreOptions {
+                        into: fx.out("foreign-value"),
+                        temp_dir: None,
+                        overwrite: false,
+                        wider_modes: false,
+                    },
+                ),
+            )
+            .await?;
+        assert_eq!(
+            report.unread_attribute_values,
+            [(fx.src.join("file"), 1, name, AttributeFailure::Unapplied)]
+        );
+        assert!(
+            report
+                .metadata_warnings
+                .iter()
+                .all(|line| !line.contains("source recorded incomplete"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_attribute_scratch_does_not_change_a_settled_directory_time() -> Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let fx = backup(1)?;
+        fs::create_dir(fx.src.join("a"))?;
+        fs::create_dir(fx.src.join("z"))?;
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        fs::File::open(fx.src.join("z"))?.set_modified(old)?;
+        capture_indirect_attribute(&fx, "a", &vec![0x51; 65_537]).await?;
+        let out = fx.out("scratch-in-directory");
+        let scratch = fx.restored(&out, "z");
+        fs::create_dir_all(&scratch)?;
+        let selection = select(&fx.cfg, "t", None, None)?.context("Missing selection")?;
+        // Confirm overwrite gives this directory its recorded final time.
+        let report = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                into: out,
+                temp_dir: Some(scratch.clone()),
+                overwrite: true,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(scratch.metadata()?.modified()?, old);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_different_existing_indirect_value_is_left_alone_without_refusal() -> Result<()> {
+        use crate::utils::attributes::{SYSTEM, read_native, test_set_native};
+        use std::io::Read as _;
+        use std::os::fd::AsFd as _;
+
+        let fx = backup(1)?;
+        fs::create_dir(fx.src.join("directory"))?;
+        let value = vec![0x27; 65_537];
+        capture_indirect_attribute(&fx, "directory", &value).await?;
+        let out = fx.out("local-directory-value");
+        let directory = fx.restored(&out, "directory");
+        fs::create_dir_all(&directory)?;
+        let handle = fs::File::open(&directory)?;
+        let name: &[u8] = if SYSTEM == 3 { b"note" } else { b"user.note" };
+        test_set_native(handle.as_fd(), name, b"local")?;
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert!(
+            report
+                .metadata_warnings
+                .iter()
+                .any(|line| line.contains("existing plain attributes left alone")),
+            "{report:?}"
+        );
+        let mut local = Vec::new();
+        read_native(handle.as_fd(), name, 5)?.read_to_end(&mut local)?;
+        assert_eq!(local, b"local");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_inline_attributes_report_every_path_and_name_without_failing_restore()
+    -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{
+            SYSTEM, encoding::test_snapshot, restore::REFUSE_INLINE_WRITE,
+        };
+
+        let fx = backup(1)?;
+        let name: &[u8] = if SYSTEM == 3 { b"note" } else { b"user.note" };
+        let snapshot = test_snapshot(name, b"inline");
+        for i in 0..5 {
+            fx.put(&format!("file-{i}"), b"body")?;
+        }
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        path.file_name()
+                            .and_then(OsStr::to_str)
+                            .is_some_and(|name| name.starts_with("file-"))
+                            .then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+        let report = REFUSE_INLINE_WRITE
+            .scope((), fx.restore_all(&fx.out("refused-inline")))
+            .await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(
+            report.unread_attribute_values,
+            (0..5)
+                .map(|i| (
+                    fx.src.join(format!("file-{i}")),
+                    1,
+                    b"user.note".to_vec(),
+                    AttributeFailure::InlineUnapplied
+                ))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn repeat_restore_checks_the_local_fork_when_its_pack_is_gone() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::resource;
+
+        let fx = backup(1)?;
+        fx.put("file", b"body")?;
+        let value = vec![0x46; 65_537];
+        packs::pack_chunks(&fx, &[&value]).await?;
+        let file = fs::File::open(fx.src.join("file"))?;
+        rustix::fs::fsetxattr(
+            &file,
+            resource::NAME,
+            &value,
+            rustix::fs::XattrFlags::empty(),
+        )?;
+        HOOKS
+            .scope(
+                Hooks {
+                    trust_attributes: true,
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+        let out = fx.out("repeat-fork");
+        assert!(fx.restore_all(&out).await?.is_complete());
+        fs::remove_file(fx.pack(0, &value)?)?;
+        let report = fx.restore_all(&out).await?;
+        assert_eq!(report.already, 1, "{report:?}");
+        assert!(report.is_complete(), "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cache_only_scan_flushes_the_partial_pack_for_a_returning_directory_attribute()
+    -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("file", b"stable contents")?;
+        let directory = fx.src.join("directory");
+        fs::create_dir(&directory)?;
+        let value = vec![0x76; 65_537];
+        let mut unused = vec![0; 64 * 1024];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut unused);
+        packs::pack_chunks(&fx, &[&value, &unused]).await?;
+        tokio::time::sleep(RACY_MARGIN + std::time::Duration::from_millis(50)).await;
+        capture_indirect_attribute(&fx, "directory", &value).await?;
+        fx.run().await?;
+        let a = fx.dests.first().context("Missing first destination")?;
+        let b = fx.tmp.path().join("second");
+        crate::engine::testing::set_destinations(&fx.cfg, "t", &[a, &b])?;
+        fx.run().await?;
+        let catalog = fx.catalog()?;
+        let previous = catalog
+            .latest_version()?
+            .context("Missing previous version")?;
+        assert!(
+            catalog
+                .version_seals(previous)?
+                .iter()
+                .all(|seal| seal.sealed)
+        );
+        assert_eq!(
+            packs::encoding(&fx, &value, 0)?.holders,
+            [*fx.destination_ids()?
+                .first()
+                .context("Missing source of the old value")?]
+        );
+
+        capture_indirect_attribute(&fx, "directory", &value).await?;
+        let latest = catalog
+            .latest_version()?
+            .context("Missing latest version")?;
+        assert_eq!(latest, previous + 1);
+        let conn = rusqlite::Connection::open(catalog.db_path())?;
+        assert_eq!(
+            conn.query_one(
+                "SELECT files_read FROM Versions WHERE version_id = ?1",
+                [latest],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        assert!(
+            catalog
+                .version_seals(latest)?
+                .iter()
+                .all(|seal| seal.sealed)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_partial_fork_write_or_failed_read_back_makes_restore_incomplete() -> Result<()> {
+        use crate::utils::attributes::{
+            resource::BLOCK,
+            restore::{TEST_FORK, TestFork},
+        };
+        use std::sync::{
+            Mutex, PoisonError,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let fx = backup(1)?;
+        fx.put("file", b"body")?;
+        let value = vec![0x46; BLOCK + 1];
+        let name = capture_indirect_attribute(&fx, "file", &value).await?;
+        for expect_write_failure in [true, false] {
+            let fork = Arc::new(TestFork {
+                expect_write_failure,
+                fail_cleanup: false,
+                short_write: false,
+                bytes: Mutex::default(),
+                written: AtomicUsize::default(),
+            });
+            let out = fx.out(&format!("fork-write-fails-{expect_write_failure}"));
+            let report = TEST_FORK.scope(fork.clone(), fx.restore_all(&out)).await?;
+            assert_eq!(fs::read(fx.restored(&out, "file"))?, b"body");
+            assert_eq!(
+                fork.written.load(Ordering::Relaxed),
+                if expect_write_failure {
+                    BLOCK
+                } else {
+                    value.len()
+                }
+            );
+            assert!(
+                fork.bytes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty()
+            );
+            assert!(!report.is_complete(), "{report:?}");
+            assert_eq!(
+                report.unread_attribute_values,
+                [(
+                    fx.src.join("file"),
+                    1,
+                    name.clone(),
+                    AttributeFailure::Unapplied
+                )]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_fork_cleanup_keeps_the_existing_file() -> Result<()> {
+        use crate::utils::attributes::{
+            resource::BLOCK,
+            restore::{TEST_FORK, TestFork},
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let fx = backup(1)?;
+        fx.put("file", b"body")?;
+        capture_indirect_attribute(&fx, "file", &vec![0x46; BLOCK + 1]).await?;
+        for expect_write_failure in [true, false] {
+            let fork = Arc::new(TestFork {
+                expect_write_failure,
+                fail_cleanup: true,
+                short_write: false,
+                bytes: Mutex::default(),
+                written: AtomicUsize::default(),
+            });
+            let out = fx.out(&format!("fork-cleanup-fails-{expect_write_failure}"));
+            let target = fx.restored(&out, "file");
+            fs::create_dir_all(target.parent().context("restore parent")?)?;
+            fs::write(&target, b"previous file")?;
+            let report = TEST_FORK
+                .scope(fork.clone(), fx.restore(&out, None, None, true))
+                .await?;
+            assert_eq!(
+                fork.written.load(Ordering::Relaxed),
+                if expect_write_failure {
+                    BLOCK
+                } else {
+                    BLOCK + 1
+                }
+            );
+            assert_eq!(fs::read(target)?, b"previous file");
+            assert!(!report.is_complete());
+            assert!(
+                report.failed.iter().any(
+                    |(path, err)| path == &fx.src.join("file") && err.contains("cannot remove")
+                ),
+                "{report:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn short_attribute_write_requires_cleanup_before_publishing() -> Result<()> {
+        use crate::utils::attributes::restore::{TEST_FORK, TestFork};
+        use std::sync::{
+            Mutex, PoisonError,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let fx = backup(1)?;
+        fx.put("file", b"body")?;
+        let value = vec![0x46; 65_537];
+        let name = capture_indirect_attribute(&fx, "file", &value).await?;
+        for fail_cleanup in [false, true] {
+            let fork = Arc::new(TestFork {
+                expect_write_failure: false,
+                fail_cleanup,
+                short_write: true,
+                bytes: Mutex::default(),
+                written: AtomicUsize::default(),
+            });
+            let out = fx.out(&format!("short-write-cleanup-{fail_cleanup}"));
+            let target = fx.restored(&out, "file");
+            fs::create_dir_all(target.parent().context("restore parent")?)?;
+            fs::write(&target, b"previous file")?;
+            let report = TEST_FORK
+                .scope(fork.clone(), fx.restore(&out, None, None, true))
+                .await?;
+            assert_eq!(fork.written.load(Ordering::Relaxed), value.len() / 2);
+            assert!(!report.is_complete());
+            if fail_cleanup {
+                assert_eq!(fs::read(&target)?, b"previous file");
+                assert!(report.failed.iter().any(
+                    |(path, err)| path == &fx.src.join("file") && err.contains("cannot remove")
+                ));
+            } else {
+                assert_eq!(fs::read(&target)?, b"body");
+                assert!(
+                    fork.bytes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_empty()
+                );
+                assert_eq!(
+                    report.unread_attribute_values,
+                    [(
+                        fx.src.join("file"),
+                        1,
+                        name.clone(),
+                        AttributeFailure::Unapplied
+                    )]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_directory_settlement_preserves_earlier_attribute_failures() -> Result<()> {
+        let fx = backup(1)?;
+        let source = fx.src.join("directory");
+        fs::create_dir(&source)?;
+        let value = vec![0x46; 65_537];
+        let name = capture_indirect_attribute(&fx, "directory", &value).await?;
+        fs::remove_file(fx.pack(0, &value)?)?;
+        let catalog = fx.cfg.join("t.db");
+        let out = fx.out("damaged-directory-set");
+        let restored = fx.restored(&out, "directory");
+        let damage_set = move || {
+            assert!(restored.is_dir());
+            let db = rusqlite::Connection::open(&catalog)?;
+            assert_eq!(
+                db.execute("UPDATE AttributeSets SET hash = zeroblob(32)", [])?,
+                1
+            );
+            Ok(())
+        };
+        let report = BEFORE_SETTLE
+            .scope(Box::new(damage_set), fx.restore_all(&out))
+            .await?;
+        assert!(!report.is_complete(), "{report:?}");
+        assert_eq!(report.unread_attribute_sets, std::slice::from_ref(&source));
+        assert_eq!(
+            report.unread_attribute_values,
+            [(source, 1, name, AttributeFailure::Missing)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_settlement_clears_an_indirect_attribute_read_failure() -> Result<()> {
+        let fx = backup(1)?;
+        fs::create_dir(fx.src.join("directory"))?;
+        let value = vec![0x46; 70 * 1024];
+        let name = capture_indirect_attribute(&fx, "directory", &value).await?;
+
+        let pack = fx.pack(0, &value)?;
+        let hidden = fx.tmp.path().join("offline-pack");
+        fs::rename(&pack, &hidden)?;
+        let out = fx.out("retry-attributes");
+        let restored = fx.restored(&out, "directory");
+        let make_available = move || {
+            assert!(
+                restored.is_dir(),
+                "Directory preparation must have finished"
+            );
+            fs::rename(&hidden, &pack)?;
+            Ok(())
+        };
+        let report = BEFORE_SETTLE
+            .scope(Box::new(make_available), fx.restore_all(&out))
+            .await?;
+        if report.is_complete() {
+            assert!(report.unread_attribute_values.is_empty(), "{report:?}");
+        } else {
+            assert_eq!(
+                report.unread_attribute_values,
+                [(
+                    fx.src.join("directory"),
+                    1,
+                    name,
+                    AttributeFailure::Unapplied
+                )]
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn large_native_resource_fork_round_trips() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{read_native, resource};
+        use std::io::Read as _;
+        use std::os::fd::AsFd as _;
+
+        let fx = backup(1)?;
+        fx.put("file", b"body")?;
+        let source = fs::File::open(fx.src.join("file"))?;
+        let mut expected = vec![0; 9 * 1024 * 1024 + 7];
+        for (i, bytes) in expected.chunks_mut(resource::BLOCK).enumerate() {
+            bytes.fill(u8::try_from(i)?);
+        }
+        rustix::fs::fsetxattr(
+            &source,
+            resource::NAME,
+            &expected,
+            rustix::fs::XattrFlags::empty(),
+        )?;
+        HOOKS
+            .scope(
+                Hooks {
+                    trust_attributes: true,
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+
+        let selection = select(&fx.cfg, "t", None, None)?.context("selected version")?;
+        let file = selection.files.first().context("selected file")?;
+        let id = file.extended.id.context("resource fork was omitted")?;
+        let hash = *selection.attribute_hashes.get(&id).context("set hash")?;
+        let set = selection.catalog.restore_attribute_set(id, hash)?;
+        assert_eq!(set.bindings.len(), 1);
+        assert!(set.data.len() < 64);
+
+        let out = fx.out("large-resource-fork");
+        let report = fx.restore_all(&out).await?;
+        assert!(
+            report.is_complete() && report.metadata_warnings.is_empty(),
+            "{report:?}"
+        );
+        let restored = fs::File::open(fx.restored(&out, "file"))?;
+        let mut read = Vec::new();
+        read_native(restored.as_fd(), resource::NAME, expected.len() as u64)?
+            .read_to_end(&mut read)?;
+        assert!(read == expected);
+        drop(selection);
+        rustix::fs::fremovexattr(&source, resource::NAME)?;
+        let shorter = b"short replacement fork";
+        rustix::fs::fsetxattr(
+            &source,
+            resource::NAME,
+            shorter,
+            rustix::fs::XattrFlags::empty(),
+        )?;
+        HOOKS
+            .scope(
+                Hooks {
+                    trust_attributes: true,
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+        let selection = select(&fx.cfg, "t", None, None)?.context("selected newer version")?;
+        let report = restore(
+            selection,
+            &fx.mnemonic,
+            &RestoreOptions {
+                temp_dir: None,
+                into: out.clone(),
+                overwrite: true,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert!(
+            report.is_complete() && report.metadata_warnings.is_empty(),
+            "{report:?}"
+        );
+        let restored = fs::File::open(fx.restored(&out, "file"))?;
+        read.clear();
+        read_native(restored.as_fd(), resource::NAME, shorter.len() as u64)?
+            .read_to_end(&mut read)?;
+        assert_eq!(read, shorter);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn equal_framing_reads_each_large_attribute_value_from_its_own_content() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{SYSTEM, read_native, test_capture_values, test_set_native};
+        use std::{io::Read, os::fd::AsFd};
+
+        let mut left = vec![0; 5 * 1024 * 1024];
+        left.push(1);
+        let mut right = left.clone();
+        *right.last_mut().context("Missing test byte")? = 2;
+        let shared = vec![7; 5 * 1024 * 1024];
+        let (name, shared_name): (&[u8], &[u8]) = if SYSTEM == 3 {
+            (b"large", b"shared")
+        } else {
+            (b"user.large", b"user.shared")
+        };
+
+        let fx = backup(1)?;
+        fx.put("a", b"")?;
+        fx.put("b", b"")?;
+        let probe = tempfile::tempfile_in(&fx.src)?;
+        let native = test_set_native(probe.as_fd(), name, &left)
+            .and_then(|()| test_set_native(probe.as_fd(), shared_name, &shared))
+            .is_ok();
+        drop(probe);
+        if native {
+            for (filename, bytes) in [("a", &left), ("b", &right)] {
+                let file = fs::File::open(fx.src.join(filename))?;
+                test_set_native(file.as_fd(), name, bytes)?;
+                test_set_native(file.as_fd(), shared_name, &shared)?;
+            }
+            fx.run().await?;
+        } else {
+            let snapshot =
+                |bytes: &[u8]| test_capture_values(&[(name, bytes), (shared_name, &shared)]);
+            let (left_set, right_set) = (snapshot(&left), snapshot(&right));
+            assert_eq!(left_set.missing, 0);
+            assert_eq!(right_set.missing, 0);
+            let hooks = Hooks {
+                attribute_capture: Some(Arc::new(move |path| {
+                    match path.file_name()?.to_str()? {
+                        "a" => Some(left_set.clone()),
+                        "b" => Some(right_set.clone()),
+                        _ => None,
+                    }
+                })),
+                ..Hooks::default()
+            };
+            HOOKS.scope(hooks, fx.run()).await?;
+        }
+
+        assert_distinct_large_values(
+            &fx,
+            name,
+            shared_name,
+            [("a", &left), ("b", &right)],
+            &shared,
+        )
+        .await?;
+        let out = fx.out("both-large-values");
+        let report = fx.restore_all(&out).await?;
+        if native {
+            assert!(report.is_complete(), "{report:?}");
+            for (filename, expected) in [("a", &left), ("b", &right)] {
+                let file = fs::File::open(fx.restored(&out, filename))?;
+                for (name, value) in [(name, expected), (shared_name, &shared)] {
+                    let mut actual = Vec::new();
+                    read_native(file.as_fd(), name, value.len() as u64)?
+                        .read_to_end(&mut actual)?;
+                    assert!(actual == *value, "Wrong restored value for {filename}");
+                }
+            }
+        } else {
+            assert!(!report.is_complete(), "{report:?}");
+            for filename in ["a", "b"] {
+                assert!(
+                    report
+                        .unread_attribute_values
+                        .iter()
+                        .any(|(path, _, _, failure)| {
+                            *path == fx.src.join(filename)
+                                && *failure == AttributeFailure::Unapplied
+                        }),
+                    "{report:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn assert_distinct_large_values(
+        fx: &Fixture,
+        name: &[u8],
+        shared_name: &[u8],
+        expected: [(&str, &[u8]); 2],
+        shared: &[u8],
+    ) -> Result<()> {
+        let selection = select(&fx.cfg, "t", None, None)?.context("Missing selection")?;
+        let catalog = &selection.catalog;
+        let (identity, private, own) = keys_of(catalog, &fx.mnemonic, "t")?;
+        let (sources, unread) = restore_sources(catalog, &identity, None)?;
+        let keys = super::packs::PackKeys::new(own);
+        let scratch = crate::engine::ownership::reader_base(catalog.db_path(), None)?;
+        let reader = stream::ChunkReader {
+            catalog,
+            key_material: (&private, &identity.naming_key),
+            sources: &sources,
+            unread: &unread,
+            keys: &keys,
+            bindings: None,
+            scratch: Some((&scratch, None)),
+            health: &SourceHealth::default(),
+            existing: None,
+        };
+        assert_eq!(selection.attribute_hashes.len(), 2);
+        for (filename, expected) in expected {
+            let file = selection
+                .files
+                .iter()
+                .find(|file| file.path == fx.src.join(filename))
+                .context("Missing selected file")?;
+            assert_eq!(file.hash, ContentId::Empty);
+            let hash = file
+                .extended
+                .id
+                .and_then(|id| selection.attribute_hashes.get(&id))
+                .copied();
+            let loaded =
+                metadata::Metadata::load(file.extended, &reader, None, hash, file.attributes.mode)
+                    .await?;
+            assert_eq!(
+                loaded.indirect_unread,
+                [] as [(u8, Vec<u8>, AttributeFailure); 0]
+            );
+            anyhow::ensure!(
+                loaded.test_native_value(name).as_deref() == Some(expected),
+                "Wrong distinct attribute value for {filename}"
+            );
+            anyhow::ensure!(
+                loaded.test_native_value(shared_name).as_deref() == Some(shared),
+                "Wrong shared attribute value for {filename}"
+            );
+        }
+        catalog.check()
+    }
+
+    #[tokio::test]
+    async fn restore_lists_every_path_and_name_of_an_unreadable_attribute() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{SYSTEM, encoding::test_snapshot};
+
+        let value = vec![0x46; 70 * 1024];
+        let name: &[u8] = if SYSTEM == 3 {
+            b"resource"
+        } else {
+            b"user.resource"
+        };
+        let snapshot = test_snapshot(name, &value);
+        let fx = backup(1)?;
+        let names = ["a", "b", "c", "d", "e"];
+        for name in names {
+            fx.put(name, b"")?;
+        }
+        let hooks = Hooks {
+            attribute_capture: Some(Arc::new(move |path| {
+                names
+                    .iter()
+                    .any(|name| path.file_name().is_some_and(|file| file == *name))
+                    .then(|| snapshot.clone())
+            })),
+            ..Hooks::default()
+        };
+        HOOKS.scope(hooks, fx.run()).await?;
+        let path = fx.pack(0, &value)?;
+        fs::remove_file(path)?;
+        let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
+        for (folder, failure) in [
+            ("newly-missing-attributes", AttributeFailure::Missing),
+            ("accepted-attribute-loss", AttributeFailure::AcceptedLoss),
+        ] {
+            if failure == AttributeFailure::AcceptedLoss {
+                db.execute(
+                    "INSERT INTO LostChunks SELECT chunk_id, 1 FROM Contents WHERE form = 1",
+                    [],
+                )?;
+            }
+            let out = fx.out(folder);
+            let report = fx.restore_all(&out).await?;
+            assert_eq!(
+                (report.restored, report.selected),
+                (names.len(), names.len())
+            );
+            assert!(!report.is_complete());
+            assert_eq!(
+                report.unread_attribute_values,
+                names.map(|file| (fx.src.join(file), 1, b"user.resource".to_vec(), failure))
+            );
+            for name in names {
+                assert!(fx.restored(&out, name).is_file());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_reports_both_kinds_of_gap_in_one_attribute() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("file", b"")?;
+        let value = vec![0x46; crate::utils::chunk::MAX_CHUNK_LEN + 1];
+        let name = capture_indirect_attribute(&fx, "file", &value).await?;
+        fs::remove_file(fx.pack(0, &value)?)?;
+        let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
+        db.execute(
+            "INSERT INTO LostChunks SELECT chunk_id, 1 FROM ContentChunks WHERE seq = 0",
+            [],
+        )?;
+        let report = fx.restore_all(&fx.out("mixed-attribute-gaps")).await?;
+        assert_eq!(report.restored, 1);
+        assert_eq!(
+            report.unread_attribute_values,
+            [(
+                fx.src.join("file"),
+                1,
+                name,
+                AttributeFailure::AcceptedLossAndMissing
+            )]
+        );
+        Ok(())
     }
 
     // A run per file lets a test remove a whole pack while keeping other files.
@@ -1901,6 +3490,7 @@ mod tests {
         /// stat cache.
         async fn run_leaving_out(&self, unchecked: Unchecked) -> Result<()> {
             let request = RunBackupRequest {
+                label: None,
                 name: "t".to_string(),
                 config_dir: self.cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),
@@ -1916,11 +3506,7 @@ mod tests {
                 catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
             };
-            if self.dests.is_empty() {
-                run_metadata_only(request).await?;
-            } else {
-                run(request).await?;
-            }
+            run(request).await?;
             Ok(())
         }
 
@@ -2891,7 +4477,21 @@ mod tests {
     /// file is told, and nothing is made.
     #[tokio::test]
     async fn a_backup_without_a_destination_fails_each_file() -> Result<()> {
-        let fx = backed_up(&[("a.txt", b"hello world"), ("sub/b.txt", b"second")], 0).await?;
+        let fx = backed_up(&[("a.txt", b"hello world"), ("sub/b.txt", b"second")], 1).await?;
+        let catalog = fx.catalog()?;
+        let dest = catalog
+            .destinations()?
+            .pop()
+            .context("missing destination")?;
+        let ident = dest.ident.context("missing destination identity")?;
+        let conn = rusqlite::Connection::open(catalog.db_path())?;
+        conn.execute(
+            "UPDATE Destinations SET kind = 'detached', target = ?1 WHERE dest_id = ?2",
+            rusqlite::params![
+                DestinationKind::detached_target_of(dest.kind, &ident),
+                dest.id
+            ],
+        )?;
 
         let out = fx.out("out");
         let report = fx.restore_all(&out).await?;
@@ -3050,6 +4650,38 @@ mod tests {
             assert_eq!(fs::metadata(fx.restored(&out, "one"))?.nlink(), 3);
             no_temporary_names(&[&fx.restored(&out, ""), &fx.restored(&out, "sub")])?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_carried_link_name_restores_its_older_content_on_a_separate_inode() -> Result<()> {
+        let fx = backup(1)?;
+        fx.put("old", b"old")?;
+        fs::hard_link(fx.src.join("old"), fx.src.join("new"))?;
+        fx.run().await?;
+        fs::remove_file(fx.src.join("new"))?;
+        fx.put("new", b"new")?;
+        fx.run().await?;
+
+        // Model a name carried from the first version of the original group.
+        let catalog = fx.catalog()?;
+        let conn = rusqlite::Connection::open(catalog.db_path())?;
+        conn.execute_batch(
+            "UPDATE Entries SET link_group = (SELECT min(link_group) FROM LinkGroups),
+                 state = CASE WHEN name = x'6f6c64' THEN 2 ELSE 0 END
+             WHERE is_active = 1 AND kind = 'file';",
+        )?;
+        catalog.check()?;
+
+        let out = fx.out("carried-hard-link");
+        let report = fx.restore_all(&out).await?;
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!((report.restored, report.linked), (2, 0));
+        let old = fx.restored(&out, "old");
+        let new = fx.restored(&out, "new");
+        assert_eq!(fs::read(&old)?, b"old");
+        assert_eq!(fs::read(&new)?, b"new");
+        assert_ne!(fs::metadata(old)?.ino(), fs::metadata(new)?.ino());
         Ok(())
     }
 

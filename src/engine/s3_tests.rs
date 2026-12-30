@@ -258,6 +258,8 @@ async fn new_edit_run_and_repair_accept_ignored_but_not_unknown_completion() -> 
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         })
     };
@@ -477,6 +479,7 @@ async fn run_and_repair_leave_archival_delete_intents_alone() -> Result<()> {
     });
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".into(),
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -620,6 +623,7 @@ async fn a_backup_is_kept_at_an_s3_destination_with_empty_heads_delimiter() -> R
     let empty_delimiter = add_empty_heads_delimiter(&prefix);
     let request = || -> Result<RunBackupRequest> {
         Ok(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -709,6 +713,8 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         })
     };
@@ -794,6 +800,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     let keys = wkey::cached_keys(&cfg, "t")?;
     let request = |cfg: &PathBuf| -> Result<RunBackupRequest> {
         Ok(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -893,6 +900,7 @@ async fn a_recovery_at_s3_tells_another_phrase_from_a_missing_marker() -> Result
     .recovery_phrase;
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -1079,6 +1087,7 @@ async fn retired_head_during_recovery(explicit: bool) -> Result<()> {
     .recovery_phrase;
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -1168,6 +1177,7 @@ async fn final_head_check_failure(forbidden: bool) -> Result<()> {
     .recovery_phrase;
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg,
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -1264,6 +1274,7 @@ async fn cancelling_recovery_removes_its_staged_catalog() -> Result<()> {
     .recovery_phrase;
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -1351,6 +1362,7 @@ async fn a_failed_final_head_list_removes_recovery_staging() -> Result<()> {
     .recovery_phrase;
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -1428,6 +1440,7 @@ async fn a_refused_fourth_recovery_advance_removes_staging() -> Result<()> {
     for _ in 0..5 {
         let keys = wkey::cached_keys(&cfg, "t")?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -1588,6 +1601,7 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
     .recovery_phrase;
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -1693,6 +1707,7 @@ async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<
     let keys = wkey::cached_keys(&cfg, "t")?;
     let request = || -> Result<RunBackupRequest> {
         Ok(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -1879,6 +1894,8 @@ fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<(
             remove_files: Vec::new(),
             remove_destinations: removed,
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         })
     };
@@ -1902,6 +1919,7 @@ type Names = std::collections::BTreeSet<String>;
 fn run_request(cfg: &std::path::Path) -> Result<RunBackupRequest> {
     let keys = wkey::cached_keys(cfg, "t")?;
     Ok(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg.to_path_buf(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -2313,6 +2331,8 @@ fn add_destination(cfg: &std::path::Path, target: &str) -> Result<()> {
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             add_recipient: None,
             remove_recipient: None,
         },
@@ -2431,6 +2451,7 @@ async fn a_recipient_added_to_a_backup_in_a_bucket_recovers_it() -> Result<()> {
     let keys = wkey::cached_keys(&cfg, "t")?;
     let request = || -> Result<RunBackupRequest> {
         Ok(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -2659,6 +2680,7 @@ async fn an_s3_destination_witnesses_a_recovery_from_a_disk() -> Result<()> {
     let keys = wkey::cached_keys(&cfg, "t")?;
     let run_once = || -> Result<_> {
         Ok(run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -2764,6 +2786,7 @@ async fn a_head_published_during_the_marker_read_after_the_answer_is_seen() -> R
     for payload in [b"one", b"two"] {
         std::fs::write(src.join("a"), payload)?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -2864,6 +2887,7 @@ async fn a_recovery_reads_the_source_marker_without_a_head_request() -> Result<(
     .recovery_phrase;
     let keys = wkey::cached_keys(&cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".into(),
         config_dir: cfg.clone(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -3073,6 +3097,8 @@ fn retention_edit(
         remove_files: Vec::new(),
         remove_destinations: Vec::new(),
         remove_destination_ids: Vec::new(),
+        size_limits: Vec::new(),
+        version_edits: Vec::new(),
         ask_phrase: None,
     })
 }
@@ -3225,6 +3251,8 @@ fn moving_a_retained_destination_checks_its_new_bucket_before_writing() -> Resul
             remove_files: Vec::new(),
             remove_destinations: vec![from.clone()],
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         })
     };
@@ -3505,7 +3533,7 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
     }
     assert_eq!(publication_owed(&db)?, [false, false]);
     let newest: i64 = rusqlite::Connection::open(&db)?.query_row(
-        "SELECT acked_gen FROM Destinations WHERE dest_id = ?1",
+        "SELECT acked_gen FROM DestinationState WHERE dest_id = ?1",
         [a.id],
         |row| row.get(0),
     )?;
@@ -3814,8 +3842,10 @@ async fn s3_capacity_uses_catalog_sizes_and_keeps_earlier_objects() -> Result<()
             let warning = measure
                 .warning("t", &site.target, site.kind)
                 .ok_or_else(|| anyhow!("missing warning"))?;
+            assert!(warning.contains("backup prune t --dry-run"), "{warning}");
             assert!(
-                warning.contains("backup prune t --dry-run") && warning.contains("Catalog pieces")
+                warning.contains("and recorded catalog pieces once per object"),
+                "{warning}"
             );
         }
     }

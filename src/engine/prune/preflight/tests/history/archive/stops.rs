@@ -59,7 +59,7 @@ async fn interrupted(
         };
         let name = store.object_name(&row.key);
         let retirement: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM PackCopies c JOIN Destinations d USING(dest_id)
+            "SELECT EXISTS(SELECT 1 FROM PackCopies c JOIN DestinationState d USING(dest_id)
                 JOIN Packs p USING(pack_id) JOIN PackEntries e USING(pack_id)
                 WHERE d.dest_id=?1 AND c.state='retiring' AND d.prune_barrier_gen>=c.retired_gen)",
             [dest.id],
@@ -92,7 +92,7 @@ async fn interrupted(
         .catalog()?
         .delete_intents_page(ident, "settled", true, 0, 1000)?;
     let cleared: bool = db.query_row(
-        "SELECT prune_barrier_gen=0 FROM Destinations WHERE dest_id=?",
+        "SELECT prune_barrier_gen=0 FROM DestinationState WHERE dest_id=?",
         [dest.id],
         |r| r.get(0),
     )?;

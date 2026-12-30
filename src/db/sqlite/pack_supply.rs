@@ -1,5 +1,6 @@
 //! Read the recorded pack copies that can supply a run.
 
+use super::contents::{chunk_reached, content_reached, live_entry};
 use super::{CatalogConnection, PackEntry, SqliteCatalog, joined_path};
 use crate::{
     storage::PackHash,
@@ -8,7 +9,7 @@ use crate::{
         hash::{BlobDigest, ContentId},
     },
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::{
     iter,
@@ -49,6 +50,13 @@ pub(crate) struct ActiveFile {
     pub hash: ContentId,
 }
 
+pub(crate) struct RepairAttribute {
+    pub cursor: (i64, u32, i64),
+    pub path: PathBuf,
+    pub directory: bool,
+    pub system: u8,
+}
+
 fn destination_ids(at: &[i64]) -> String {
     let ids = at.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     format!("[{ids}]")
@@ -78,8 +86,9 @@ macro_rules! missing {
 // reader with a matching pack. Within each reader, seek by chunk and copy.
 const CHUNK_SUPPLY: &str = concat!(
     "WITH chunk(id) AS MATERIALIZED (SELECT chunk_id FROM Chunks WHERE hash = ?1),
+          lost AS MATERIALIZED (SELECT 1 FROM LostChunks WHERE chunk_id = (SELECT id FROM chunk)),
           lacking(dest_id) AS MATERIALIZED (
-              SELECT d.value FROM json_each(?4) AS d WHERE ",
+              SELECT d.value FROM json_each(?4) AS d WHERE EXISTS (SELECT 1 FROM lost) OR ",
     missing!("(SELECT id FROM chunk)", "d.value"),
     "
           ), source AS MATERIALIZED (
@@ -94,6 +103,7 @@ const CHUNK_SUPPLY: &str = concat!(
               )
               WHERE EXISTS (SELECT 1 FROM lacking) AND d.dest_id >= ?2
                 AND d.dest_id IN (SELECT value FROM json_each(?5))
+                AND NOT EXISTS (SELECT 1 FROM lost)
               ORDER BY d.dest_id LIMIT 1
           )
      SELECT dest_id, pack_id, reader, hash, len FROM lacking LEFT JOIN source ON 1"
@@ -107,10 +117,9 @@ macro_rules! owed_counted_pack {
                   AND state IN ('uploaded', 'verified')
             ) AND EXISTS (
                 SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
-                WHERE pe.pack_id = p.pack_id AND EXISTS (
-                    SELECT 1 FROM ContentChunks AS c CROSS JOIN Entries AS f
-                    ON f.content_id = c.content_id WHERE c.chunk_id = e.chunk_id
-                ) AND ",
+                WHERE pe.pack_id = p.pack_id AND ",
+            chunk_reached!("", "e.chunk_id", live_entry!("")),
+            " AND ",
             missing!("e.chunk_id", "d.value"),
             "))"
         )
@@ -199,6 +208,31 @@ fn pack_source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackSource> {
     })
 }
 
+// Page the indexed physical manifest before combining it with the synthetic slot.
+const COPYABLE_CHUNKS: &str = concat!(
+    "WITH page AS MATERIALIZED (
+                 SELECT chunk_id FROM Contents
+                 WHERE content_id = ?1 AND form = 1 AND chunk_id > ?2
+                 UNION ALL
+                 SELECT chunk_id FROM (
+                     SELECT DISTINCT chunk_id FROM ContentChunks
+                     WHERE content_id = ?1 AND chunk_id > ?2 ORDER BY chunk_id LIMIT ?4
+                 )
+             )
+             SELECT c.chunk_id, CASE WHEN EXISTS (
+                SELECT 1 FROM json_each(?3) AS d WHERE ",
+    missing!("c.chunk_id", "d.value"),
+    ") AND EXISTS (
+                SELECT 1 FROM Encodings AS e
+                CROSS JOIN PackEntries AS pe USING (enc_id)
+                CROSS JOIN PackCopies AS pc USING (pack_id)
+                WHERE e.chunk_id = c.chunk_id AND pc.state IN ('uploaded', 'verified')
+                  AND pc.dest_id IN (SELECT value FROM json_each(?5))
+             ) THEN h.hash END
+             FROM page AS c CROSS JOIN Chunks AS h USING (chunk_id)
+             ORDER BY c.chunk_id"
+);
+
 impl SqliteCatalog {
     /// Look up a batch of distinct contents. A missing row needs a manifest
     /// even when there is no destination to write to.
@@ -212,10 +246,11 @@ impl SqliteCatalog {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "WITH wanted(hash) AS (VALUES {values}),
+            "WITH input(hash) AS (VALUES {values}),
+                  wanted AS MATERIALIZED (SELECT hash, {number} AS content_id FROM input),
                   at(dest_id) AS MATERIALIZED (SELECT value FROM json_each(?)),
                   unheld(dest_id) AS MATERIALIZED (SELECT value FROM json_each(?))
-             SELECT wanted.hash, f.content_id FROM wanted LEFT JOIN Contents AS f USING (hash)
+             SELECT f.hash, f.content_id FROM wanted AS f
              WHERE CASE
                  WHEN f.content_id IS NULL THEN 1
                  WHEN NOT EXISTS (SELECT 1 FROM at) THEN 0
@@ -224,15 +259,16 @@ impl SqliteCatalog {
                      SELECT 1 FROM Entries AS e
                      WHERE e.content_id = f.content_id AND e.is_active = 1
                  ) THEN EXISTS (
-                     SELECT 1 FROM unheld AS d CROSS JOIN ContentChunks AS c
+                     SELECT 1 FROM unheld AS d CROSS JOIN ContentMap AS c
                      WHERE c.content_id = f.content_id AND {missing}
                  )
                  ELSE EXISTS (
-                     SELECT 1 FROM ContentChunks AS c CROSS JOIN at AS d
+                     SELECT 1 FROM ContentMap AS c CROSS JOIN at AS d
                      WHERE c.content_id = f.content_id AND {missing}
                  )
              END",
-            missing = missing!("c.chunk_id", "d.dest_id")
+            missing = missing!("c.chunk_id", "d.dest_id"),
+            number = super::contents::content_number!("input.hash")
         );
         let destinations = destination_ids(at);
         let unheld = destination_ids(previously_unheld);
@@ -283,11 +319,11 @@ impl SqliteCatalog {
              ), page AS (
                  SELECT * FROM same_content UNION ALL SELECT * FROM later_contents
              )
-             SELECT page.content_id, page.entry_id, p.path, e.name, f.hash
+             SELECT page.content_id, page.entry_id, p.path, e.name, f.identity
              FROM page
              CROSS JOIN Entries AS e USING (entry_id)
              CROSS JOIN Paths AS p USING (path_id)
-             CROSS JOIN Contents AS f ON f.content_id = page.content_id",
+             CROSS JOIN ContentIdentities AS f ON f.content_id = page.content_id",
         )?;
         let rows = query.query_map(params![after.0, after.1, PAGE], |row| {
             Ok(ActiveFile {
@@ -302,6 +338,38 @@ impl SqliteCatalog {
         let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         page.sort_unstable_by_key(|file| (file.content, file.entry));
         Ok(page)
+    }
+
+    pub(crate) fn active_indirect_page(
+        &self,
+        after: (i64, i64),
+    ) -> Result<Vec<(i64, i64, PathBuf, ContentId)>> {
+        let conn = self.pool.get()?;
+        let mut query = conn.prepare_cached(
+            "WITH page AS MATERIALIZED (
+                 SELECT e.entry_id, e.path_id, e.name, ac.item, ac.content_id
+                 FROM Entries AS e
+                 CROSS JOIN AttributeContents AS ac ON ac.set_id = e.attrs_id
+                 WHERE e.entry_id >= ?1 AND e.is_active = 1 AND e.attrs_id IS NOT NULL
+                   AND ac.item > CASE WHEN e.entry_id = ?1 THEN ?2 ELSE -1 END
+                 ORDER BY e.entry_id, ac.item LIMIT ?3
+             )
+             SELECT page.entry_id, page.item, p.path, page.name, f.identity
+             FROM page
+             CROSS JOIN Paths AS p USING (path_id)
+             CROSS JOIN ContentIdentities AS f USING (content_id)
+             ORDER BY page.entry_id, page.item",
+        )?;
+        Ok(query
+            .query_map(params![after.0, after.1, PAGE], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    joined_path(row.get(2)?, row.get(3)?),
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Page the current names of one content, seeking by entry id.
@@ -324,9 +392,9 @@ impl SqliteCatalog {
              )"
         };
         let mut query = conn.prepare_cached(&format!(
-            "SELECT e.entry_id, p.path, e.name, f.hash FROM Entries AS e
+            "SELECT e.entry_id, p.path, e.name, f.identity FROM Entries AS e
              CROSS JOIN Paths AS p USING (path_id)
-             JOIN Contents AS f ON f.content_id = e.content_id
+             JOIN ContentIdentities AS f ON f.content_id = e.content_id
              WHERE e.content_id = ?1 AND e.entry_id > ?2 AND e.kind = 'file' {entries}
              ORDER BY e.entry_id LIMIT ?3"
         ))?;
@@ -341,6 +409,37 @@ impl SqliteCatalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Find indirect values on files and directories that still have a source path.
+    pub(crate) fn attributes_for_repair(
+        &self,
+        content: i64,
+        after: (i64, u32, i64),
+        latest: bool,
+    ) -> Result<Vec<RepairAttribute>> {
+        let conn = self.pool.get()?;
+        repair_attributes_page(&conn, content, after, latest)
+    }
+
+    pub(crate) fn repair_attribute_item(
+        &self,
+        at: &RepairAttribute,
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        use crate::utils::attributes::{SYSTEM, encoding::catalog};
+        if at.system != SYSTEM {
+            return Ok(None);
+        }
+        let conn = self.pool.get()?;
+        let data = super::attributes::set_bytes(&conn, at.cursor.0)?;
+        let items = catalog::read(&data)?;
+        let item = items
+            .get(at.cursor.1 as usize)
+            .context("Missing repair attribute item")?;
+        Ok((item.kind == 1)
+            .then(|| catalog::native_name(item, at.system))
+            .flatten()
+            .map(|name| (name.to_vec(), item.size)))
+    }
+
     /// Page distinct chunks before checking coverage. The cursor advances
     /// even when none of the chunks in the page have a copy to pass on.
     pub(crate) fn copyable_chunks(
@@ -351,24 +450,7 @@ impl SqliteCatalog {
         readers: &[i64],
     ) -> Result<Vec<(i64, Option<ChunkHash>)>> {
         let conn = self.pool.get()?;
-        let mut query = conn.prepare_cached(concat!(
-            "WITH page AS MATERIALIZED (
-                 SELECT DISTINCT chunk_id FROM ContentChunks
-                 WHERE content_id = ?1 AND chunk_id > ?2 ORDER BY chunk_id LIMIT ?4
-             )
-             SELECT c.chunk_id, CASE WHEN EXISTS (
-                SELECT 1 FROM json_each(?3) AS d WHERE ",
-            missing!("c.chunk_id", "d.value"),
-            ") AND EXISTS (
-                SELECT 1 FROM Encodings AS e
-                CROSS JOIN PackEntries AS pe USING (enc_id)
-                CROSS JOIN PackCopies AS pc USING (pack_id)
-                WHERE e.chunk_id = c.chunk_id AND pc.state IN ('uploaded', 'verified')
-                  AND pc.dest_id IN (SELECT value FROM json_each(?5))
-             ) THEN h.hash END
-             FROM page AS c CROSS JOIN Chunks AS h USING (chunk_id)
-             ORDER BY c.chunk_id"
-        ))?;
+        let mut query = conn.prepare_cached(COPYABLE_CHUNKS)?;
         let rows = query.query_map(
             params![
                 content,
@@ -393,7 +475,9 @@ impl SqliteCatalog {
         Ok(conn
             .prepare_cached(concat!(
                 "SELECT EXISTS (
-                SELECT 1 FROM json_each(?2) AS d WHERE ",
+                SELECT 1 FROM json_each(?2) AS d WHERE EXISTS (
+                    SELECT 1 FROM Chunks AS h CROSS JOIN LostChunks USING (chunk_id) WHERE h.hash = ?1
+                ) OR ",
                 missing!("(SELECT chunk_id FROM Chunks WHERE hash = ?1)", "d.value"),
                 ")"
             ))?
@@ -407,7 +491,7 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let mut query = conn.prepare_cached(concat!(
             "SELECT d.value FROM json_each(?2) AS d WHERE EXISTS (
-                SELECT 1 FROM ContentChunks AS c WHERE c.content_id = ?1 AND ",
+                SELECT 1 FROM ContentMap AS c WHERE c.content_id = ?1 AND ",
             missing!("c.chunk_id", "d.value"),
             ")"
         ))?;
@@ -416,7 +500,7 @@ impl SqliteCatalog {
     }
 
     /// A changed source can still supply a chunk owed to a version. Ignore
-    /// bytes that are absent from every recorded version. Leave chunks in
+    /// bytes that are absent from every completed version. Leave chunks in
     /// pending writes to reconciliation while their packs might still be found.
     pub(crate) fn repair_chunk_needed(&self, hash: ChunkHash, at: &[i64]) -> Result<bool> {
         let conn = self.pool.get()?;
@@ -424,12 +508,9 @@ impl SqliteCatalog {
             .prepare_cached(concat!(
                 "SELECT EXISTS (
                     SELECT 1 FROM Chunks AS h WHERE h.hash = ?1
-                      AND EXISTS (
-                          SELECT 1 FROM ContentChunks AS c
-                          CROSS JOIN Entries AS e ON e.content_id = c.content_id
-                          WHERE c.chunk_id = h.chunk_id
-                      )
-                      AND NOT EXISTS (
+                      AND ",
+                chunk_reached!("", "h.chunk_id", live_entry!("")),
+                " AND NOT EXISTS (
                           SELECT 1 FROM Encodings AS enc
                           CROSS JOIN PackEntries AS pe USING (enc_id)
                           CROSS JOIN WriteIntents AS pi USING (pack_id)
@@ -464,8 +545,9 @@ impl SqliteCatalog {
             let sql = format!(
                 "WITH wanted(hash) AS (VALUES {values})
                  SELECT d.value FROM json_each(?) AS d WHERE EXISTS (
-                     SELECT 1 FROM wanted CROSS JOIN Chunks AS h USING (hash) WHERE {}
+                     SELECT 1 FROM wanted CROSS JOIN Chunks AS h USING (hash) WHERE {} AND {}
                  )",
+                chunk_reached!("", "h.chunk_id", live_entry!("")),
                 missing!("h.chunk_id", "d.value")
             );
             let destinations = destination_ids(&at);
@@ -632,10 +714,11 @@ impl SqliteCatalog {
         let filter = concat!(
             "CASE WHEN ?3 THEN 1 ELSE ",
             missing!("e.chunk_id", "?2"),
-            " AND (c.hash = ?5 OR EXISTS (
-                 SELECT 1 FROM ContentChunks AS cc WHERE cc.chunk_id = e.chunk_id
-                   AND (?4 OR EXISTS (SELECT 1 FROM Entries AS f WHERE f.content_id = cc.content_id))
-             )) END"
+            " AND (c.hash = ?5 OR CASE WHEN ?4 THEN EXISTS (
+                 SELECT 1 FROM ContentMap AS cc WHERE cc.chunk_id = e.chunk_id
+             ) ELSE ",
+            chunk_reached!("", "e.chunk_id", live_entry!("")),
+            " END) END"
         );
         pack_entries(&conn, filter, params![pack, dest, all, scan, chunk])
     }
@@ -660,6 +743,7 @@ impl SqliteCatalog {
              ) WITHOUT ROWID;
              CREATE INDEX repair_pending_losses ON repair_late_losses (pack_id, dest_id)
                  WHERE pending = 1;
+             CREATE TABLE absent_orphans (pack_id INTEGER PRIMARY KEY);
              CREATE TABLE repair_contents (content_id INTEGER PRIMARY KEY);",
         )?;
         Ok(PackWork(conn))
@@ -698,11 +782,9 @@ impl SqliteCatalog {
                    AND state IN ('uploaded', 'verified')
              ) AND EXISTS (
                  SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
-                 WHERE pe.pack_id = ?1 AND EXISTS (
-                     SELECT 1 FROM ContentChunks AS c
-                     CROSS JOIN Entries AS f ON f.content_id = c.content_id
-                     WHERE c.chunk_id = e.chunk_id
-                 ) AND ",
+                 WHERE pe.pack_id = ?1 AND ",
+            chunk_reached!("", "e.chunk_id", live_entry!("")),
+            " AND ",
             missing!("e.chunk_id", "d.value"),
             ") FROM json_each(?3) AS d ORDER BY d.key"
         ))?;
@@ -806,23 +888,35 @@ const PACK_HOLDERS: &str = "SELECT d.value, EXISTS (
           AND pc.state IN ('uploaded', 'verified')
     ) ORDER BY d.key";
 const CLEAR_CONTENTS: &str = "DELETE FROM repair_contents";
-const COLLECT_CONTENTS: &str = "INSERT OR IGNORE INTO repair_contents
-    SELECT c.content_id FROM json_each(?1) AS chunk
-    CROSS JOIN catalog.ContentChunks AS c ON c.chunk_id = chunk.value
-    WHERE EXISTS (
-        SELECT 1 FROM catalog.Entries AS e
-        WHERE e.content_id = c.content_id AND (NOT ?2 OR e.is_active = 1)
-    )";
-const CONTENT_PAGE: &str = "SELECT c.content_id, f.hash FROM repair_contents AS c
-    CROSS JOIN catalog.Contents AS f ON f.content_id = c.content_id
+const COLLECT_ONE_CHUNK: &str = "INSERT OR IGNORE INTO repair_contents
+     SELECT member.content_id FROM json_each(?1) AS chunk
+     CROSS JOIN catalog.Contents AS member ON member.chunk_id = chunk.value
+     WHERE member.form = 1";
+const COLLECT_MANY_CHUNKS: &str = "INSERT OR IGNORE INTO repair_contents
+     SELECT member.content_id FROM json_each(?1) AS chunk
+     CROSS JOIN catalog.ContentChunks AS member ON member.chunk_id = chunk.value";
+const KEEP_CURRENT_CONTENTS: &str = concat!(
+    "DELETE FROM repair_contents WHERE NOT ",
+    content_reached!(
+        "catalog.",
+        "repair_contents.content_id",
+        concat!(" AND origin.is_active = 1", live_entry!("catalog."))
+    )
+);
+const KEEP_LIVE_CONTENTS: &str = concat!(
+    "DELETE FROM repair_contents WHERE NOT ",
+    content_reached!(
+        "catalog.",
+        "repair_contents.content_id",
+        live_entry!("catalog.")
+    )
+);
+const CONTENT_PAGE: &str = "SELECT c.content_id, f.identity FROM repair_contents AS c
+    CROSS JOIN catalog.ContentIdentities AS f ON f.content_id = c.content_id
     WHERE c.content_id > ?1 ORDER BY c.content_id LIMIT ?2";
 macro_rules! live_encoding {
     () => {
-        "EXISTS (
-             SELECT 1 FROM catalog.ContentChunks AS cc
-             WHERE cc.chunk_id = e.chunk_id
-               AND EXISTS (SELECT 1 FROM catalog.Entries AS f WHERE f.content_id = cc.content_id)
-         )"
+        chunk_reached!("catalog.", "e.chunk_id", live_entry!("catalog."))
     };
 }
 
@@ -992,19 +1086,32 @@ impl PackWork {
         latest: bool,
     ) -> Result<()> {
         self.0.execute(CLEAR_CONTENTS, [])?;
-        let mut insert = self.0.prepare_cached(COLLECT_CONTENTS)?;
+        let mut one = self.0.prepare_cached(COLLECT_ONE_CHUNK)?;
+        let mut many = self.0.prepare_cached(COLLECT_MANY_CHUNKS)?;
         for &destination in at {
             let mut first = i64::MIN;
             loop {
-                let page = catalog.missing_chunks_page(destination, first, PAGE.try_into()?)?;
+                let page =
+                    catalog.chunks_without_copy(destination, first, PAGE.try_into()?, false)?;
                 let Some(last) = page.last() else { break };
-                insert.execute(params![destination_ids(&page), latest])?;
+                let chunks = destination_ids(&page);
+                one.execute([&chunks])?;
+                many.execute([&chunks])?;
                 let Some(next) = last.checked_add(1) else {
                     break;
                 };
                 first = next;
             }
         }
+        // One indirect value can supply many missing chunks and be shared by
+        // many historical entries. Test reachability once per content.
+        self.0
+            .prepare_cached(if latest {
+                KEEP_CURRENT_CONTENTS
+            } else {
+                KEEP_LIVE_CONTENTS
+            })?
+            .execute([])?;
         Ok(())
     }
 
@@ -1013,10 +1120,322 @@ impl PackWork {
         let rows = query.query_map(params![after, PAGE], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    pub(crate) fn remember_absent_orphan(&self, pack: i64) -> Result<()> {
+        self.0
+            .prepare_cached("INSERT INTO absent_orphans VALUES (?1)")?
+            .execute([pack])?;
+        Ok(())
+    }
+
+    pub(crate) fn absent_orphans_page(&self, through: i64) -> Result<Vec<i64>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT pack_id FROM absent_orphans WHERE pack_id <= ?1 ORDER BY pack_id DESC LIMIT ?2",
+        )?;
+        let rows = query.query_map(params![through, PAGE], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
+const NEXT_REPAIR_BINDING: &str =
+    "SELECT set_id, item FROM AttributeContents INDEXED BY idx_attributecontents_content
+     WHERE content_id = ?1 AND (set_id, item) > (?2, ?3)
+     ORDER BY set_id, item LIMIT 1";
+
+macro_rules! repair_attribute_entries {
+    ($index:literal, $scope:literal) => {
+        concat!(
+            "SELECT e.entry_id, p.path, e.name, e.kind = 'dir', e.attrs_system
+             FROM Entries AS e INDEXED BY ",
+            $index,
+            " CROSS JOIN Paths AS p USING (path_id)
+             WHERE e.attrs_id = ?1 AND e.entry_id > ?2
+               AND e.kind IN ('file', 'dir') AND e.attrs_system IS NOT NULL AND ",
+            $scope,
+            " ORDER BY e.entry_id LIMIT ?3"
+        )
+    };
+}
+
+const REPAIR_CURRENT_ATTRIBUTE_ENTRIES: &str =
+    repair_attribute_entries!("idx_entries_active_attr_set", "e.is_active = 1");
+const REPAIR_ATTRIBUTE_ENTRIES: &str = repair_attribute_entries!(
+    "idx_entries_attrs",
+    "(e.is_active = 1 OR EXISTS (
+        SELECT 1 FROM Entries AS current
+        WHERE current.path_id = e.path_id AND current.name = e.name
+          AND current.kind = e.kind AND current.is_active = 1
+    ))"
+);
+
+fn repair_attributes_page(
+    conn: &Connection,
+    content: i64,
+    mut after: (i64, u32, i64),
+    latest: bool,
+) -> Result<Vec<RepairAttribute>> {
+    // In this WITHOUT ROWID table the content index ends with (set_id, item).
+    // Seek it separately from the entry index so each page resumes both
+    // ranges, even when one binding has many entries.
+    let mut next_binding = conn.prepare_cached(NEXT_REPAIR_BINDING)?;
+    let mut entries = conn.prepare_cached(if latest {
+        REPAIR_CURRENT_ATTRIBUTE_ENTRIES
+    } else {
+        REPAIR_ATTRIBUTE_ENTRIES
+    })?;
+    let mut page = Vec::new();
+    loop {
+        let (set, item, entry) = after;
+        let left = PAGE - i64::try_from(page.len())?;
+        let rows = entries.query_map(params![set, entry, left], |row| {
+            Ok(RepairAttribute {
+                cursor: (set, item, row.get(0)?),
+                path: joined_path(row.get(1)?, row.get(2)?),
+                directory: row.get(3)?,
+                system: row.get(4)?,
+            })
+        })?;
+        for row in rows {
+            page.push(row?);
+        }
+        if i64::try_from(page.len())? == PAGE {
+            return Ok(page);
+        }
+        let binding = next_binding
+            .query_row(params![content, set, item], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let Some((set, item)) = binding else {
+            return Ok(page);
+        };
+        after = (set, item, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collecting_repair_contents_checks_shared_history_in_linear_work() -> Result<()> {
+        use rusqlite::StatementStatus::VmStep;
+
+        fn steps(size: i64) -> Result<i32> {
+            let dir = tempfile::tempdir()?;
+            let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+            let conn = catalog.pool.get()?;
+            conn.execute_batch(
+                "INSERT INTO Paths (path) VALUES (x'2f');
+                 INSERT INTO AttributeSets (hash, data) VALUES (zeroblob(32), x'');
+                 INSERT INTO Destinations (kind, target, ident) VALUES ('filesystem', '/disk', zeroblob(16));",
+            )?;
+            conn.execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < ?1)
+                 INSERT INTO Chunks (hash, size) SELECT CAST(printf('%032d', n) AS BLOB), 512 FROM ids",
+                [size],
+            )?;
+            conn.execute(
+                "INSERT INTO Contents (form, hash, size, chunks, profile)
+                 VALUES (2, zeroblob(32), ?1 * 512, ?1, 1)",
+                [size],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO ContentChunks SELECT 1, chunk_id - 1, chunk_id, (chunk_id - 1) * 512 FROM Chunks;
+                 INSERT INTO AttributeContents VALUES (1, 0, 1);
+                 INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
+                 SELECT chunk_id, 1, 1, 1, 1, 'linux' FROM Chunks;
+                 INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
+                 VALUES (1, 1, 1, 1, 'linux');
+                 INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                      mtime_sec, mtime_nsec, attrs_id, attrs_state)
+                 SELECT 1, CAST(chunk_id AS BLOB), 'dir', chunk_id, 448, 1, 1, 0, 0, 1, 1 FROM Chunks;
+                 INSERT INTO Ends SELECT entry_id, first_version FROM Entries;",
+            )?;
+            let path = dir.path().join("work.db");
+            std::fs::File::create_new(&path)?;
+            let work = catalog.pack_work(&path)?;
+            work.collect_contents(&catalog, &[1], true)?;
+            assert_eq!(work.content_page(0)?, [] as [(i64, ContentId); 0]);
+            let steps = work.0.prepare_cached(COLLECT_ONE_CHUNK)?.get_status(VmStep)
+                + work
+                    .0
+                    .prepare_cached(COLLECT_MANY_CHUNKS)?
+                    .get_status(VmStep)
+                + work
+                    .0
+                    .prepare_cached(KEEP_CURRENT_CONTENTS)?
+                    .get_status(VmStep);
+            work.collect_contents(&catalog, &[1], false)?;
+            assert_eq!(work.content_page(0)?.len(), 1);
+            Ok(steps)
+        }
+
+        let (small, large) = (steps(128)?, steps(512)?);
+        assert!(
+            small > 0 && large <= 5 * small,
+            "collection grew from {small} to {large} instructions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn current_attribute_repair_skips_closed_entries_of_the_same_set() -> Result<()> {
+        use rusqlite::StatementStatus::VmStep;
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+        let conn = catalog.pool.get()?;
+        conn.execute_batch(
+            "INSERT INTO Paths (path) VALUES (x'2f');
+             INSERT INTO AttributeSets (hash, data) VALUES (zeroblob(32), x'');
+             INSERT INTO Contents (form, size, chunks, profile) VALUES (0, 0, 0, 1);
+             INSERT INTO AttributeContents VALUES (1, 0, 1);
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 1024)
+             INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                  mtime_sec, mtime_nsec, attrs_id, attrs_state, attrs_system)
+             SELECT 1, CAST(n AS BLOB), 'dir', 1, 448, 1, 1, 0, 0, 1, 1, 1 FROM ids;
+             INSERT INTO Ends SELECT entry_id, 1 FROM Entries;",
+        )?;
+        assert_eq!(repair_attributes_page(&conn, 1, (0, 0, 0), true)?.len(), 0);
+        let steps = conn
+            .prepare_cached(REPAIR_CURRENT_ATTRIBUTE_ENTRIES)?
+            .get_status(VmStep);
+        assert!(
+            (1..128).contains(&steps),
+            "read {steps} SQLite instructions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsuccessful_attribute_repair_candidates_take_linear_sqlite_work() -> Result<()> {
+        use rusqlite::StatementStatus::VmStep;
+
+        fn steps(size: i64) -> Result<i32> {
+            let dir = tempfile::tempdir()?;
+            let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+            let conn = catalog.pool.get()?;
+            let source = dir.path().join("gone");
+            conn.execute(
+                "INSERT INTO Paths (path) VALUES (?1)",
+                [super::super::path_bytes(&source)],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO Chunks (hash, size) VALUES (zeroblob(32), 65537);
+                 INSERT INTO Contents (form, chunk_id, size, chunks, profile) VALUES (1, 1, 65537, 1, 1);",
+            )?;
+            conn.execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < ?1)
+                 INSERT INTO AttributeSets (set_id, hash, data)
+                 SELECT n, CAST(printf('%032d', n) AS BLOB), x'' FROM ids",
+                [size],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO AttributeContents SELECT set_id, 0, 1 FROM AttributeSets;
+                 INSERT INTO AttributeContents VALUES (1, 1, 1);
+                 INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                      mtime_sec, mtime_nsec, state, attrs_id, attrs_system, is_active, attrs_state)
+                 SELECT 1, CAST(set_id AS BLOB), 'dir', 1, 448, 1, 1, 0, 0, 0,
+                        (SELECT max(set_id) FROM AttributeSets) + 1 - set_id, 1, 1, 1
+                 FROM AttributeSets ORDER BY set_id;",
+            )?;
+            // One binding itself spans pages, and the insertion order of the
+            // other entries runs opposite to the order of their bindings.
+            conn.execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < ?1)
+                 INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                      mtime_sec, mtime_nsec, state, attrs_id, attrs_system, is_active, attrs_state)
+                 SELECT 1, CAST('missing-' || n AS BLOB), 'dir', 1, 448, 1, 1, 0, 0, 0, 1, 1, 1, 1
+                 FROM ids",
+                [size / 2],
+            )?;
+            let mut after = (0, 0, 0);
+            let mut attempted = 0;
+            loop {
+                let page = repair_attributes_page(&conn, 1, after, true)?;
+                if page.is_empty() {
+                    break;
+                }
+                for candidate in page {
+                    assert!(candidate.cursor > after);
+                    assert!(!candidate.path.try_exists()?);
+                    after = candidate.cursor;
+                    attempted += 1;
+                }
+            }
+            assert_eq!(attempted, 2 * size + 1);
+            Ok(conn.prepare_cached(NEXT_REPAIR_BINDING)?.get_status(VmStep)
+                + conn
+                    .prepare_cached(REPAIR_CURRENT_ATTRIBUTE_ENTRIES)?
+                    .get_status(VmStep))
+        }
+        let small = steps(1024)?;
+        let large = steps(4096)?;
+        assert!(
+            small > 0 && large < 5 * small,
+            "SQLite instructions grew from {small} to {large}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_pages_distinct_chunks_in_linear_steps() -> Result<()> {
+        fn steps(size: i64) -> Result<i32> {
+            let dir = tempfile::tempdir()?;
+            let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+            let conn = catalog.pool.get()?;
+            conn.execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < ?1)
+                 INSERT INTO Chunks(chunk_id, hash, size)
+                 SELECT n, CAST(printf('%032d', n) AS BLOB), 1 FROM ids",
+                [size],
+            )?;
+            conn.execute(
+                "INSERT INTO Contents(content_id, form, hash, chunk_id, size, chunks, profile)
+                 VALUES (1, 2, zeroblob(32), NULL, ?1 * 2, ?1 * 2, 1),
+                        (2, 1, NULL, ?1, 1, 1, 1),
+                        (3, 0, NULL, NULL, 0, 0, 1)",
+                [size],
+            )?;
+            conn.execute(
+                "INSERT INTO ContentChunks
+                 SELECT 1, chunk_id - 1, chunk_id, chunk_id - 1 FROM Chunks
+                 UNION ALL
+                 SELECT 1, ?1 + chunk_id - 1, chunk_id, ?1 + chunk_id - 1 FROM Chunks",
+                [size],
+            )?;
+            assert_eq!(catalog.copyable_chunks(2, 0, &[], &[])?, [(size, None)]);
+            assert_eq!(
+                catalog.copyable_chunks(2, size, &[], &[])?,
+                [] as [(i64, Option<ChunkHash>); 0]
+            );
+            assert_eq!(
+                catalog.copyable_chunks(3, 0, &[], &[])?,
+                [] as [(i64, Option<ChunkHash>); 0]
+            );
+            let mut query = conn.prepare(COPYABLE_CHUNKS)?;
+            let mut after = 0;
+            loop {
+                let mut rows = query.query(params![1, after, "[]", PAGE, "[]"])?;
+                let before = after;
+                while let Some(row) = rows.next()? {
+                    after += 1;
+                    assert_eq!(row.get::<_, i64>(0)?, after);
+                }
+                if after == before {
+                    break;
+                }
+            }
+            assert_eq!(after, size);
+            Ok(query.get_status(rusqlite::StatementStatus::VmStep))
+        }
+        let small = steps(2048)?;
+        let large = steps(8192)?;
+        assert!(
+            large < 5 * small,
+            "SQLite instructions grew from {small} to {large}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn every_pack_plan_query_uses_persistent_indexes() -> Result<()> {
@@ -1059,7 +1478,8 @@ mod tests {
                 ("first loss", FIRST_LOSS),
                 ("finish loss", FINISH_LOSS),
                 ("clear contents", CLEAR_CONTENTS),
-                ("collect contents", COLLECT_CONTENTS),
+                ("collect one-chunk contents", COLLECT_ONE_CHUNK),
+                ("collect many-chunk contents", COLLECT_MANY_CHUNKS),
                 ("content page", CONTENT_PAGE),
                 ("salvage entries", &pack_entries_sql(SALVAGE_FILTER)),
             ],
@@ -1104,7 +1524,7 @@ mod tests {
         use crate::{
             db::sqlite::{
                 ManifestChunk,
-                tests::{id, idents_of, scan},
+                tests::{idents_of, scan},
             },
             utils::chunk::ChunkHash,
         };
@@ -1114,7 +1534,7 @@ mod tests {
         catalog.save_destinations(&targets, &idents_of(&targets))?;
         let chunk = |byte: u16| ChunkHash::of(&byte.to_be_bytes(), &[0; 32]);
         catalog.record_content(
-            &id("file"),
+            &ContentId::from_bytes([1; 32]),
             u64::from(entries),
             (0..entries).map(|byte| {
                 Ok(ManifestChunk {
@@ -1127,6 +1547,11 @@ mod tests {
         )?;
         scan(&catalog, &[(b"/file", "file")])?;
         let mut conn = catalog.pool.get()?;
+        conn.execute(
+            "UPDATE Entries SET content_id = (SELECT content_id FROM Contents WHERE form = 2),
+             size = ?1",
+            [entries],
+        )?;
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO Keys (key_id, ident, kind) VALUES (1, zeroblob(16), 'pack')",
@@ -1134,7 +1559,7 @@ mod tests {
         )?;
         for (pack, dest) in [(1_i64, 2_i64), (2, 1)] {
             tx.execute(
-                "INSERT INTO Packs (pack_id, hash, len) VALUES (?1, ?2, 100000)",
+                "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, ?2, 100000, 100000)",
                 params![pack, [u8::try_from(pack)?; 32].as_slice()],
             )?;
             tx.execute(
@@ -1252,8 +1677,8 @@ mod tests {
              INSERT INTO Chunks VALUES (1, zeroblob(32), 1);
              INSERT INTO Keys (key_id, ident, kind) VALUES (1, zeroblob(16), 'pack');
              INSERT INTO Encodings VALUES (1, 1, 1, 0, 0, 21, zeroblob(32));
-             INSERT INTO Packs (pack_id, hash, len) VALUES
-                (1, zeroblob(32), 100), (2, CAST(printf('%032d', 2) AS BLOB), 100);
+             INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
+                (1, zeroblob(32), 100, 100), (2, CAST(printf('%032d', 2) AS BLOB), 100, 100);
              INSERT INTO PackEntries VALUES (1, 16, 1), (2, 16, 1);
              INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
                 SELECT CASE WHEN dest_id = 1 THEN 2 ELSE 1 END, dest_id, 'uploaded', 1

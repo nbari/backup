@@ -1,8 +1,12 @@
 //! Intern a checked set and keep only its identity in entry history.
 
-use crate::utils::attributes::{
-    ACL_KIND, CAPABILITY, INCOMPLETE, LIMIT, RECORDED, REFUSED, SYSTEM, State, UNKNOWN, UNSTABLE,
-    encoding,
+use crate::utils::{
+    attributes::{
+        ACL_KIND, CAPABILITY, INCOMPLETE, LIMIT, RECORDED, REFUSED, SYSTEM, State, UNKNOWN,
+        UNSTABLE,
+        encoding::{self, catalog},
+    },
+    hash::ContentId,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -10,10 +14,18 @@ use std::collections::{HashMap, hash_map::Entry};
 
 pub(super) const SCHEMA: &str = "
     CREATE TABLE AttributeSets (
-        set_id INTEGER PRIMARY KEY,
-        hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+        set_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (set_id > 0),
+        hash BLOB NOT NULL CHECK (length(hash) = 32),
         data BLOB NOT NULL
     ) STRICT;
+    CREATE TABLE AttributeContents (
+        set_id INTEGER NOT NULL REFERENCES AttributeSets(set_id) ON DELETE CASCADE,
+        item INTEGER NOT NULL CHECK (item BETWEEN 0 AND 4294967295),
+        content_id INTEGER NOT NULL REFERENCES Contents(content_id),
+        PRIMARY KEY (set_id, item)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX idx_attributecontents_content ON AttributeContents(content_id);
+    CREATE UNIQUE INDEX idx_attrs_hash ON AttributeSets(hash);
     ALTER TABLE Entries ADD COLUMN attrs_capture INTEGER NOT NULL DEFAULT 0 CHECK (attrs_capture BETWEEN 0 AND 2);
     ALTER TABLE Entries ADD COLUMN access_acl INTEGER NOT NULL DEFAULT 0 CHECK (access_acl BETWEEN 0 AND 3);
     ALTER TABLE Entries ADD COLUMN default_acl INTEGER NOT NULL DEFAULT 0 CHECK (default_acl BETWEEN 0 AND 3);
@@ -21,6 +33,10 @@ pub(super) const SCHEMA: &str = "
     ALTER TABLE Entries ADD COLUMN attrs_system INTEGER CHECK (attrs_system BETWEEN 1 AND 3);
     ALTER TABLE StatCache ADD COLUMN attrs_seen INTEGER NOT NULL DEFAULT 0 CHECK (attrs_seen IN (0, 1));
     CREATE INDEX idx_entries_attrs ON Entries(attrs_id) WHERE attrs_id IS NOT NULL;
+    CREATE INDEX idx_entries_active_attrs ON Entries(entry_id)
+        WHERE is_active = 1 AND attrs_id IS NOT NULL;
+    CREATE INDEX idx_entries_active_attr_set ON Entries(attrs_id)
+        WHERE is_active = 1 AND attrs_id IS NOT NULL;
     CREATE INDEX idx_entries_attrs_missing ON Entries(entry_id)
         WHERE is_active = 1 AND attrs_missing != 0;
 ";
@@ -75,10 +91,29 @@ impl Metadata {
 
     pub(super) fn access_unconfirmed(mut self, conn: &Connection, directory: bool) -> Result<Self> {
         if self.access == RECORDED {
-            let data = set_bytes(conn, self.id.context("Recorded access ACL has no set")?)?;
-            self.id = encoding::without_access(&data)?
-                .map(|data| intern(conn, &data))
-                .transpose()?;
+            let id = self.id.context("Recorded access ACL has no set")?;
+            let data = set_bytes(conn, id)?;
+            let mut items = catalog::read(&data)?;
+            let old_index = items
+                .iter()
+                .position(|item| item.kind == 2)
+                .context("Attribute set has no access ACL to remove")?;
+            items.remove(old_index);
+            self.id = if items.is_empty() {
+                None
+            } else {
+                let mut references = bindings(conn, id)?;
+                for reference in &mut references {
+                    if reference.item >= u32::try_from(old_index)? {
+                        ensure!(
+                            reference.item != u32::try_from(old_index)?,
+                            "Indirect access ACL"
+                        );
+                        reference.item -= 1;
+                    }
+                }
+                Some(intern(conn, &catalog::write(&items)?, &references)?)
+            };
         }
         self.access = UNKNOWN;
         self.acl_state = if self.default == RECORDED {
@@ -152,7 +187,8 @@ impl Sets {
                 Entry::Vacant(entry) => {
                     let data = set_bytes(scratch, id)?;
                     let observed = ObservedSet::read(&data)?;
-                    let catalog_id = intern(conn, &data)?;
+                    let bindings = staged_bindings(scratch, id)?;
+                    let catalog_id = intern(conn, &data, &bindings)?;
                     self.observed.insert(catalog_id, observed);
                     *entry.insert(catalog_id)
                 }
@@ -176,19 +212,44 @@ struct ObservedSet {
 
 impl ObservedSet {
     fn read(data: &[u8]) -> Result<Self> {
-        let (_, access, _) = encoding::check(data)?;
+        let access = catalog::access_mode(&catalog::read(data)?);
         Ok(Self { access })
     }
 }
 
-fn set_bytes(conn: &Connection, id: i64) -> Result<Vec<u8>> {
+pub(super) fn set_bytes(conn: &Connection, id: i64) -> Result<Vec<u8>> {
     Ok(conn.prepare_cached(
         "SELECT CASE WHEN length(data) <= ?2 THEN data END FROM AttributeSets WHERE set_id = ?1",
     )?.query_row(params![id, i64::try_from(encoding::MAX_ENCODED)?], |row| row.get(0))?)
 }
 
-pub(super) fn intern(conn: &Connection, data: &[u8]) -> Result<i64> {
-    let hash = blake3::hash(data);
+#[derive(Clone, Copy)]
+pub(super) struct Binding {
+    pub item: u32,
+    pub content: i64,
+    pub identity: ContentId,
+}
+
+#[cfg(test)]
+fn prepare_set(
+    data: &[u8],
+    mut store: impl FnMut(&[u8]) -> Result<(i64, ContentId)>,
+) -> Result<(Vec<u8>, Vec<Binding>)> {
+    let mut references = Vec::new();
+    let data = catalog::captured(data, |item, bytes| {
+        let (content, identity) = store(bytes)?;
+        references.push(Binding {
+            item,
+            content,
+            identity,
+        });
+        Ok(())
+    })?;
+    Ok((data, references))
+}
+
+pub(super) fn intern(conn: &Connection, data: &[u8], bindings: &[Binding]) -> Result<i64> {
+    let hash = set_hash(data, bindings)?;
     let exists = conn
         .prepare_cached(
             "SELECT set_id, CASE WHEN length(data) = ?2 THEN data END
@@ -205,7 +266,132 @@ pub(super) fn intern(conn: &Connection, data: &[u8]) -> Result<i64> {
     }
     conn.prepare_cached("INSERT INTO AttributeSets(hash, data) VALUES (?1, ?2)")?
         .execute(params![hash.as_bytes(), data])?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO AttributeContents(set_id, item, content_id) VALUES (?1, ?2, ?3)",
+    )?;
+    for binding in bindings {
+        insert.execute(params![id, binding.item, binding.content])?;
+    }
+    Ok(id)
+}
+
+pub(super) fn stage(
+    conn: &Connection,
+    look: &crate::utils::attributes::Snapshot,
+    mut store: impl FnMut(&mut dyn std::io::Read) -> Result<(i64, ContentId)>,
+) -> Result<Option<i64>> {
+    let data = look.data.as_deref().map(Vec::as_slice);
+    if data.is_none() && look.indirect.is_empty() {
+        return Ok(None);
+    }
+    let mut bindings = Vec::new();
+    let data =
+        catalog::captured_items(look.system, data, &look.indirect, |item, bytes, staged| {
+            let (content, identity) = if let Some(mut bytes) = bytes {
+                store(&mut bytes)?
+            } else {
+                store(&mut staged.context("Missing captured value")?.reader())?
+            };
+            bindings.push(Binding {
+                item,
+                content,
+                identity,
+            });
+            Ok(())
+        })?;
+    let id = intern(conn, &data, &bindings)?;
+    let mut insert = conn
+        .prepare_cached("INSERT OR REPLACE INTO StagedAttributeContents VALUES (?1, ?2, ?3, ?4)")?;
+    for binding in bindings {
+        insert.execute(params![id, binding.item, binding.content, binding.identity])?;
+    }
+    Ok(Some(id))
+}
+
+fn set_hash(data: &[u8], references: &[Binding]) -> Result<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(data);
+    for binding in references {
+        hash.update(&binding.item.to_be_bytes());
+        hash.update(&[binding.identity.form()]);
+        hash.update(
+            binding
+                .identity
+                .digest()
+                .context("Empty indirect attribute")?,
+        );
+    }
+    Ok(hash.finalize())
+}
+
+fn staged_bindings(conn: &Connection, set: i64) -> Result<Vec<Binding>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT item, content_id, identity FROM StagedAttributeContents
+         WHERE set_id = ?1 ORDER BY item",
+    )?;
+    Ok(stmt
+        .query_map([set], read_binding)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_binding(row: &Row<'_>) -> rusqlite::Result<Binding> {
+    Ok(Binding {
+        item: row.get(0)?,
+        content: row.get(1)?,
+        identity: row.get(2)?,
+    })
+}
+
+fn bindings(conn: &Connection, set: i64) -> Result<Vec<Binding>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT ac.item, ac.content_id, ci.identity FROM AttributeContents AS ac
+         CROSS JOIN ContentIdentities AS ci USING (content_id)
+         WHERE ac.set_id = ?1 ORDER BY ac.item",
+    )?;
+    Ok(stmt
+        .query_map([set], read_binding)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn checked_bindings(
+    conn: &Connection,
+    id: i64,
+    data: &[u8],
+    items: &[catalog::Item<'_>],
+    hash: &[u8],
+) -> Result<Vec<Binding>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT ac.item, ac.content_id, ci.identity, f.size FROM AttributeContents AS ac
+         CROSS JOIN Contents AS f USING (content_id)
+         CROSS JOIN ContentIdentities AS ci USING (content_id)
+         WHERE ac.set_id = ?1 ORDER BY ac.item",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut references = Vec::new();
+    for (index, item) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.value.is_none())
+    {
+        let row = rows.next()?.context("Indirect attribute has no content")?;
+        let binding = read_binding(row)?;
+        ensure!(
+            usize::try_from(binding.item)? == index
+                && u64::try_from(row.get::<_, i64>(3)?)? == item.size,
+            "Indirect attribute has the wrong content"
+        );
+        references.push(binding);
+    }
+    ensure!(
+        rows.next()?.is_none(),
+        "Unexpected indirect attribute binding"
+    );
+    ensure!(
+        set_hash(data, &references)?.as_bytes() == hash,
+        "Wrong attribute set hash"
+    );
+    Ok(references)
 }
 
 pub(super) fn check(conn: &Connection) -> Result<()> {
@@ -216,21 +402,22 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
     )?;
     let mut rows = sets.query([i64::try_from(encoding::MAX_ENCODED)?])?;
     let mut users = conn.prepare(
-        "SELECT EXISTS (SELECT 1 FROM Entries WHERE attrs_id = ?1
-            AND ((access_acl = 2) != (?2 IS NOT NULL) OR (default_acl = 2) != ?3
-                 OR attrs_system IS NOT ?4 OR (?2 IS NOT NULL AND (mode & 511) != ?2)))",
+        "SELECT EXISTS (SELECT 1 FROM Entries AS e CROSS JOIN LiveEntries USING (entry_id)
+            WHERE e.attrs_id = ?1
+              AND ((e.access_acl = 2) != ?2 OR (e.default_acl = 2) != ?3
+                   OR (e.acl_state = 1 AND NOT ?4)))",
     )?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let hash = row.get_ref(1)?.as_blob()?;
         let data = row.get_ref(2)?.as_blob()?;
-        let (system, access, default) = encoding::check(data)?;
-        ensure!(
-            blake3::hash(data).as_bytes() == hash,
-            "Attribute set {id} has the wrong hash"
-        );
-        let invalid: bool =
-            users.query_row(params![id, access, default, system], |row| row.get(0))?;
+        let items = catalog::read(data)?;
+        let access = items.iter().any(|item| item.kind == 2);
+        let default = items.iter().any(|item| item.kind == 3);
+        let acl = items.iter().any(|item| (2..=5).contains(&item.kind));
+        checked_bindings(conn, id, data, &items, hash)
+            .with_context(|| format!("Invalid attribute set {id}"))?;
+        let invalid: bool = users.query_row(params![id, access, default, acl], |row| row.get(0))?;
         ensure!(
             !invalid,
             "Attribute set {id} disagrees with its entries' platform, ACL states or mode"
@@ -258,7 +445,8 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
              OR (attrs_id IS NULL AND (attrs_state = 1 OR acl_state = 1))
              OR (acl_state != 1 AND (access_acl = 2 OR default_acl = 2))
              OR (attrs_id IS NOT NULL AND (attrs_capture NOT IN (1, 2)
-                 OR NOT EXISTS (SELECT 1 FROM AttributeSets WHERE set_id = e.attrs_id))))",
+                 OR (EXISTS (SELECT 1 FROM LiveEntries WHERE entry_id = e.entry_id)
+                     AND NOT EXISTS (SELECT 1 FROM AttributeSets WHERE set_id = e.attrs_id)))))",
         params![
             REFUSED | UNSTABLE | ACL_KIND,
             UNSTABLE | ACL_KIND,
@@ -268,6 +456,27 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(!invalid, "Invalid entry attribute or link group metadata");
+    // The history checker proves that an interval cannot span completed
+    // versions of different systems. Seek to its first kept version, which
+    // can be later than first_version when history was pruned.
+    let wrong_system: bool = conn.query_one(
+        "SELECT EXISTS (
+             SELECT 1 FROM Entries AS e LEFT JOIN Ends USING (entry_id)
+             WHERE attrs_system IS NOT NULL AND attrs_system != (
+                 SELECT CASE system WHEN 'linux' THEN 1 WHEN 'macos' THEN 2 WHEN 'freebsd' THEN 3 END
+                 FROM Versions INDEXED BY idx_versions_kept
+                 WHERE completed_at IS NOT NULL AND version_id >= e.first_version
+                   AND version_id <= coalesce(Ends.last_version, 9223372036854775807)
+                 ORDER BY version_id LIMIT 1
+             )
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !wrong_system,
+        "Entry attribute capture system disagrees with its version"
+    );
     Ok(())
 }
 
@@ -278,14 +487,42 @@ mod tests {
     use crate::utils::attributes::{ABSENT, COMPLETE};
 
     #[test]
+    fn format_one_attribute_bytes_and_indirect_index() -> Result<()> {
+        // Two type-1 items, one inline and one 65,537-byte value.
+        let data = b"\0\0\0\x02\x01\0\0\0\x06\0\0\0\0\0\0\0\x01user.ax\x01\0\0\0\x06\0\0\0\0\0\x01\0\x01user.b";
+        let items = catalog::read(data)?;
+        let [inline, indirect] = items.as_slice() else {
+            anyhow::bail!("expected two attribute items");
+        };
+        assert_eq!(inline.value, Some(b"x".as_slice()));
+        assert_eq!(
+            (indirect.name, indirect.size, indirect.value),
+            (b"user.b".as_slice(), 65_537, None)
+        );
+        assert_eq!(catalog::write(&items)?, data);
+        let identity = [0x5a; 32];
+        let binding = Binding {
+            item: 1,
+            content: 7,
+            identity: ContentId::One(crate::utils::chunk::ChunkHash::from_bytes(identity)),
+        };
+        let mut preimage = data.to_vec();
+        preimage.extend([0, 0, 0, 1, 1]);
+        preimage.extend(identity);
+        assert_eq!(set_hash(data, &[binding])?, blake3::hash(&preimage));
+        Ok(())
+    }
+
+    #[test]
     fn catalog_checker_rejects_a_hashed_but_truncated_set() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("t.db");
         let catalog = SqliteCatalog::initialize(&path)?;
         let db = catalog.pool.get()?;
         let data = b"\x01\x01\x06\x01\0\0\0user.xa";
-        let id = intern(&db, data)?;
-        assert_eq!(intern(&db, data)?, id);
+        let (data, refs) = prepare_set(data, |_| anyhow::bail!("Unexpected indirect value"))?;
+        let id = intern(&db, &data, &refs)?;
+        assert_eq!(intern(&db, &data, &refs)?, id);
         check(&db)?;
         let truncated = b"\x01\x01\x06\x01\0\0\0user.x";
         db.execute(
@@ -293,6 +530,77 @@ mod tests {
             params![blake3::hash(truncated).as_bytes(), truncated],
         )?;
         assert!(check(&db).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_set_must_agree_with_the_metadata_states_of_live_entries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+        let db = catalog.pool.get()?;
+        let data = b"             user.xa";
+        let set = intern(&db, data, &[])?;
+        db.execute_batch(
+            "INSERT INTO Paths (path) VALUES (x'2f');
+             INSERT INTO Versions (started_at, scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1, 1, 1, 1, 'linux');",
+        )?;
+        db.execute(
+            "INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                  mtime_sec, mtime_nsec, attrs_id, attrs_capture, attrs_system,
+                                  access_acl, default_acl, attrs_state, acl_state)
+             VALUES (1, x'61', 'dir', 1, 448, 1, 1, 0, 0, ?1, 1, 1, 1, 1, 1, 1)",
+            [set],
+        )?;
+        db.execute("INSERT INTO Ends VALUES (1, 1)", [])?;
+        let error = check(&db)
+            .err()
+            .context("Accepted a live entry with an absent ACL")?;
+        assert!(
+            error.to_string().contains("disagrees with its entries"),
+            "{error:#}"
+        );
+        db.execute("DELETE FROM Versions WHERE version_id = 1", [])?;
+        check(&db)?;
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_capture_system_must_match_the_first_kept_version() -> Result<()> {
+        for (version_system, capture_system, wrong_system) in
+            [("linux", 1, 2), ("macos", 2, 3), ("freebsd", 3, 1)]
+        {
+            let temp = tempfile::tempdir()?;
+            let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+            let db = catalog.pool.get()?;
+            let data = b"\0\0\0\x01\x01\0\0\0\x06\0\0\0\0\0\0\0\x01user.xa";
+            let id = intern(&db, data, &[])?;
+            db.execute_batch(
+                "INSERT INTO Paths (path_id, path) VALUES (1, x'2f');
+                 INSERT INTO Versions (version_id, started_at, system, created_gen, needs_gen) VALUES (2, 0, 'linux', 1, 1);",
+            )?;
+            db.execute(
+                "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, system, created_gen, needs_gen)
+                 VALUES (3, 0, 0, 0, ?1, 1, 1)",
+                [version_system],
+            )?;
+            db.execute(
+                "INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                      mtime_sec, mtime_nsec, state, attrs_id, attrs_capture,
+                                      attrs_system, access_acl, default_acl, attrs_state)
+                 VALUES (1, x'61', 'dir', 1, 448, 1, 1, 0, 0, 0, ?1, 1, ?2, 1, 1, 1)",
+                params![id, capture_system],
+            )?;
+            check(&db)?;
+            db.execute("UPDATE Entries SET attrs_system = ?1", [wrong_system])?;
+            let error = check(&db)
+                .err()
+                .context("Admitted a mismatched capture system")?;
+            assert!(
+                format!("{error:#}").contains("capture system disagrees"),
+                "{version_system}: {error:#}"
+            );
+        }
         Ok(())
     }
 
@@ -307,7 +615,8 @@ mod tests {
             data.extend(perm.to_le_bytes());
             data.extend(u32::MAX.to_le_bytes());
         }
-        let id = intern(&db, &data)?;
+        let (data, refs) = prepare_set(&data, |_| anyhow::bail!("Unexpected indirect value"))?;
+        let id = intern(&db, &data, &refs)?;
         db.execute("INSERT INTO Paths (path_id,path) VALUES (1,x'2f')", [])?;
         db.execute(
             "INSERT INTO Entries (path_id,name,kind,first_version,mode,uid,gid,mtime_sec,mtime_nsec,
@@ -344,7 +653,6 @@ mod tests {
         wrong.rollback()?;
         check(&db)?;
         for mutation in [
-            "mode = 448",
             "attrs_system = 2",
             "attrs_missing = 1",
             "attrs_system = NULL",
@@ -357,6 +665,18 @@ mod tests {
             assert!(check(&save).is_err(), "{mutation}");
             save.rollback()?;
         }
+        let original = set_bytes(&db, id)?;
+        let mut unsupported = original.clone();
+        // The catalog item header is intact. Change only the ACL payload version.
+        let version = unsupported.get_mut(17).context("ACL version byte")?;
+        assert_eq!(*version, 2);
+        *version = 3;
+        db.execute(
+            "UPDATE AttributeSets SET hash = ?1, data = ?2",
+            params![blake3::hash(&unsupported).as_bytes(), unsupported],
+        )?;
+        check(&db)?;
+        assert_eq!(set_bytes(&db, id)?, unsupported);
         let malformed = b"\x01\x01\x17\0\0\0\0system.posix_acl_access";
         db.execute(
             "UPDATE AttributeSets SET hash = ?1, data = ?2",
@@ -388,15 +708,47 @@ mod tests {
     }
 
     #[test]
+    fn only_live_entries_require_their_attribute_set_to_exist() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("t.db");
+        let catalog = SqliteCatalog::initialize(&path)?;
+        catalog.save_public_key(&super::super::tests::public_key())?;
+        let db = Connection::open(&path)?;
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1, 1, 1, 'linux'), (2, 2, 2, 2, 'linux');
+             INSERT INTO Paths (path) VALUES (x'2f');
+             INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid, mtime_sec,
+                                  mtime_nsec, attrs_id, attrs_state, attrs_capture, attrs_system, access_acl, default_acl)
+             VALUES (1, x'66', 'dir', 1, 448, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1);
+             INSERT INTO Ends VALUES (1, 1);",
+        )?;
+        let error = catalog
+            .check()
+            .err()
+            .context("Live entry lost its attribute set")?;
+        assert!(format!("{error:#}").contains("Invalid entry attribute"));
+        db.execute(
+            "UPDATE Versions SET completed_at = NULL WHERE version_id = 1",
+            [],
+        )?;
+        catalog.check()?;
+        Ok(())
+    }
+
+    #[test]
     fn a_shared_staged_set_does_not_need_its_bytes_again() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
         let conn = catalog.pool.get()?;
         let scratch = Connection::open_in_memory()?;
         scratch
-            .execute_batch("CREATE TABLE AttributeSets (set_id INTEGER PRIMARY KEY, data BLOB);")?;
+            .execute_batch("CREATE TABLE AttributeSets (set_id INTEGER PRIMARY KEY, data BLOB);
+                CREATE TABLE StagedAttributeContents(set_id INTEGER, item INTEGER, content_id INTEGER, identity BLOB);")?;
         let data = b"\x01\x01\x06\x01\0\0\0user.xa";
-        scratch.execute("INSERT INTO AttributeSets VALUES (42, ?1)", [data])?;
+        let (data, _) = prepare_set(data, |_| anyhow::bail!("Unexpected indirect value"))?;
+        scratch.execute("INSERT INTO AttributeSets VALUES (42, ?1)", [&data])?;
         let mut sets = Sets::default();
         let staged = Metadata {
             id: Some(42),
@@ -421,6 +773,68 @@ mod tests {
             set_bytes(&conn, file.id.context("missing catalog set")?)?,
             data
         );
+        Ok(())
+    }
+
+    #[test]
+    fn large_attribute_values_with_the_same_framing_keep_distinct_bindings() -> Result<()> {
+        use crate::{
+            db::sqlite::ManifestChunk,
+            utils::{attributes::encoding::INLINE, chunk::ChunkHash},
+        };
+
+        let temp = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+        let db = catalog.pool.get()?;
+        let mut sets = Vec::new();
+        for last in [1, 2] {
+            let mut value = vec![0; INLINE];
+            value.push(last);
+            let hash = ChunkHash::of(&value, &[2; 32]);
+            let identity = ContentId::One(hash);
+            let size = u64::try_from(value.len())?;
+            catalog.record_content(
+                &identity,
+                size,
+                [Ok(ManifestChunk {
+                    seq: 0,
+                    offset: 0,
+                    hash,
+                    size,
+                })],
+            )?;
+            let data = catalog::write(&[catalog::Item {
+                kind: 1,
+                name: b"user.large",
+                size,
+                value: None,
+            }])?;
+            let references = [Binding {
+                item: 0,
+                content: catalog.content_number(&identity)?,
+                identity,
+            }];
+            let set = intern(&db, &data, &references)?;
+            let stored =
+                catalog.restore_attribute_set(set, *set_hash(&data, &references)?.as_bytes())?;
+            assert_eq!(stored.data, data);
+            assert_eq!(stored.bindings, [(0, identity)]);
+            sets.push((set, references[0].content, data));
+        }
+        let [(first, _, first_data), (second, replacement, second_data)] = sets.as_slice() else {
+            anyhow::bail!("Missing test sets");
+        };
+        assert_ne!(first, second);
+        assert_eq!(first_data, second_data);
+        check(&db)?;
+        db.execute(
+            "UPDATE AttributeContents SET content_id = ?1 WHERE set_id = ?2",
+            params![replacement, first],
+        )?;
+        let error = check(&db)
+            .err()
+            .context("Accepted mismatched attribute bindings")?;
+        assert!(format!("{error:#}").contains("Wrong attribute set hash"));
         Ok(())
     }
 }

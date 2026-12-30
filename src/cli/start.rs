@@ -316,6 +316,7 @@ mod tests {
         })?;
         let keys = crate::engine::wkey::cached_keys(&cfg, "t")?;
         crate::engine::run::run(crate::engine::run::RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: crate::engine::run::IgnoreRules::backupignore_only(),

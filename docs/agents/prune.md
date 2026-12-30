@@ -68,6 +68,18 @@ confirmed, even on resume. Retiring work can block new retention. Repair is unch
 
 ## Retention and Settlement
 
+Pinned versions are kept regardless of the retention rule. Dry runs name
+them. The writer checks pins again inside the transaction that applies
+retention and records retirement. If a pin invalidates the plan, that
+transaction aborts before it can prepare a deletion.
+
+Every configured destination needs local publication attempt state before
+retention can proceed. A missing row supplies no credit for deletion.
+
+An accepted loss changes source reuse and publication admission. It never
+allows prune to waive a kept version's coverage or delete a pack that might
+hold the given-up chunk.
+
 Under the writer lock, use a single time and the same version ordering as
 the mark to count removals. Before testing deletion, refuse a missing or
 mismatched `--allow-large` for any warning, and refuse any explicitly
@@ -202,10 +214,12 @@ confirmed loss leaves the retiring bytes and map for repair, which refills
 holdings when it restores coverage. Uncertain reads leave the evidence and
 bytes in place. A stopped pack intent needs the same proof again, and one
 that fails the gate is given up with its reason. Pack dispatch sends the
-proved intents by name. A settled copy is deleted on record and pins
-nothing: once no other copy and no write of the pack is left, its map goes in
-that transaction with the encodings and wraps nothing else uses. The barrier clears after the last retiring copy and pending
-pack intent are settled. Run and repair do not send archival deletes.
+proved intents by name. A settled copy is deleted on record. Once its last
+copy and write intent are gone, a pack can be reclaimed when each live
+chunk in it has another map or an accepted loss. Reclamation also drops
+encodings and wraps nothing else uses. The barrier clears after the last
+retiring copy and pending pack intent are settled. Prune alone dispatches
+archival deletes.
 
 ## Dry Run and Reporting
 

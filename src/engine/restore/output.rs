@@ -1085,7 +1085,7 @@ impl Output {
         attributes: &Attributes,
         above: Option<&OsStr>,
     ) -> Result<(Inode, Found)> {
-        self.prepare_directory(names, attributes, above, &Metadata::default())
+        self.prepare_directory(names, attributes, above, Some(&Metadata::default()))
     }
 
     pub(super) fn prepare_directory(
@@ -1093,24 +1093,32 @@ impl Output {
         names: &[OsString],
         attributes: &Attributes,
         above: Option<&OsStr>,
-        metadata: &Metadata,
+        metadata: Option<&Metadata>,
     ) -> Result<(Inode, Found)> {
         let selected = above.is_none();
         let (directory, _) = self.open_parents(names)?;
         let stat = fstat(&directory)?;
         let inode = inode_of(&stat);
         if self.files().made.contains(&inode) {
+            if metadata.is_none() {
+                private_directory(&directory, &stat)?;
+            }
             return Ok((inode, Found::Made));
         }
         let now = permissions_of(&stat);
-        let recorded = mode_for(attributes, stat.st_uid, stat.st_gid);
+        let mut recorded = mode_for(attributes, stat.st_uid, stat.st_gid);
+        if selected && metadata.is_none() {
+            recorded &= 0o700;
+        }
         let taken = selected && (self.overwrite || is_own(&stat, attributes));
         if !taken {
             // Kept as it is, it has to keep what is restored into it from
             // those it was kept from.
             // Above what is selected, with `wider_modes`, it is taken as it
             // is, and told.
-            let wider_acl = metadata.wider_access_acl(directory.as_fd(), attributes, &stat);
+            let wider_acl = metadata.is_some_and(|metadata| {
+                metadata.wider_access_acl(directory.as_fd(), attributes, &stat)
+            });
             let wider = gives_more(now, recorded) || wider_acl;
             if wider && (selected || !self.wider_modes) {
                 let remedy = if selected {
@@ -1155,13 +1163,19 @@ impl Output {
         if !root {
             mode |= 0o700;
         }
-        if gives_more(now, mode) || (!root && now & 0o700 != 0o700) {
+        if metadata.is_none() {
+            mode &= 0o700;
+        }
+        if gives_more(now, mode)
+            || (!root && now & 0o700 != 0o700)
+            || (metadata.is_none() && now != mode)
+        {
             rustix::fs::fchmod(&directory, as_mode(mode))
                 .map_err(|err| anyhow!("cannot write in it: {err}"))?;
             let taken = permissions_of(&fstat(&directory)?);
             // With `wider_modes`, a volume that keeps no modes is taken as it
             // is: the settle tells the directory as wider.
-            if gives_more(taken, mode) && !self.wider_modes {
+            if gives_more(taken, mode) && (!self.wider_modes || metadata.is_none()) {
                 return Err(anyhow!(
                     "it keeps a wider mode ({taken:04o}) than it was given ({mode:04o}), so \
                      nothing is restored into it"
@@ -1182,6 +1196,24 @@ impl Output {
                 opened: None,
             },
         ))
+    }
+
+    pub(super) fn keep_directory_private(&self, names: &[OsString], made: Inode) -> Result<()> {
+        let (directory, path) = self.walk(names, false)?;
+        let stat = fstat(&directory)?;
+        anyhow::ensure!(
+            inode_of(&stat) == made,
+            "the directory changed during restore"
+        );
+        let files = self.files();
+        if files.made.contains(&made) || files.taken.contains_key(&made) {
+            drop(files);
+            let result = private_directory(&directory, &stat);
+            self.directories
+                .sync_metadata(File::from(directory), self.root_path.join(path));
+            result?;
+        }
+        Ok(())
     }
 
     /// The directory files that are put in `directory` (at `so_far` below
@@ -2511,6 +2543,18 @@ fn gives_more(now: u32, wanted: u32) -> bool {
     now & 0o077 & !wanted != 0 || (wanted & 0o1000 != 0 && now & 0o1000 == 0 && now & 0o022 != 0)
 }
 
+fn private_directory(directory: &OwnedFd, stat: &rustix::fs::Stat) -> Result<()> {
+    let mode = permissions_of(stat);
+    if mode & !0o700 != 0 {
+        rustix::fs::fchmod(directory, as_mode(mode & 0o700))?;
+        anyhow::ensure!(
+            permissions_of(&fstat(directory)?) & !0o700 == 0,
+            "the directory kept a wider mode"
+        );
+    }
+    Ok(())
+}
+
 /// The name of a link or a pipe in its [`Private`] directory.
 const PRIVATE_ENTRY: &str = "entry";
 
@@ -3125,7 +3169,7 @@ fn apply_extended(
     let mut problems = if preserve {
         Problems::default()
     } else {
-        metadata.write_plain(file.as_fd(), directory == Some(DirectoryWrite::Replace))
+        metadata.write_plain(file.as_fd(), directory == Some(DirectoryWrite::Replace))?
     };
     let mut stat = fstat(file)?;
     let time_already = as_restored(&stat, attributes, owner, false);
@@ -3141,7 +3185,7 @@ fn apply_extended(
         }
     }
     if directory.is_some() && !preserve {
-        metadata.write_default(file.as_fd(), &mut problems);
+        metadata.write_default(file.as_fd(), &mut problems)?;
     }
     let mut added = false;
     let mode = if FileType::from_raw_mode(stat.st_mode) == FileType::Fifo

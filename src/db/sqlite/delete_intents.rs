@@ -155,11 +155,12 @@ fn refuse_in(db: &rusqlite::Connection, row: &DeleteIntent, reason: &str) -> Res
     Ok(true)
 }
 
-const CLEAR_PACK_BARRIER: &str = "UPDATE Destinations AS d SET prune_barrier_gen = 0
-    WHERE dest_id = ?1 AND ident = ?2 AND prune_barrier_gen > 0
+const CLEAR_PACK_BARRIER: &str = "UPDATE DestinationAttempts AS d SET prune_barrier_gen = 0
+    WHERE dest_id = ?1 AND prune_barrier_gen > 0
+      AND EXISTS (SELECT 1 FROM DestinationState WHERE dest_id = d.dest_id AND ident = ?2)
       AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE dest_id = d.dest_id AND state = 'retiring')
       AND NOT EXISTS (SELECT 1 FROM DeleteIntents
-          WHERE ident = d.ident AND active = 1 AND state = 'pending' AND kind = 'pack')";
+          WHERE ident = ?2 AND active = 1 AND state = 'pending' AND kind = 'pack')";
 
 impl SqliteCatalog {
     pub(crate) fn pending_pack_deletes(&self, ident: [u8; 16]) -> Result<u64> {
@@ -646,6 +647,14 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
             // is left, the map goes with its unused encodings and wraps.
             super::packs::drop_settled_pack(tx, pack_id)?;
         }
+    } else if kind == "head" {
+        // A head outside the local witness pair can still be present. Its
+        // closure belongs to it until deletion was proved at this destination.
+        super::forget_catalog_generation(tx, dest, generation)?;
+    } else {
+        tx.prepare_cached(
+            "DELETE FROM CatalogObjects WHERE dest_id = ?1 AND kind = ?2 AND hash = ?3 AND len = ?4",
+        )?.execute(params![dest, kind, hash.as_slice(), len])?;
     }
     tx.execute(
         "UPDATE DeleteIntents SET state = 'settled', reason = NULL, wait_kind = NULL, retry_at = NULL WHERE intent_id = ?1",
@@ -862,7 +871,7 @@ mod tests {
             [ident.as_slice()],
         )?;
         catalog.pool.get()?.execute(
-            "INSERT INTO Packs (pack_id, hash, len) VALUES (1, ?1, 100)",
+            "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (1, ?1, 100, 100)",
             [hash.as_bytes().as_slice()],
         )?;
         catalog.pool.get()?.execute(

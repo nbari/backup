@@ -1272,6 +1272,8 @@ mod tests {
                 remove_files: Vec::new(),
                 remove_destinations: Vec::new(),
                 remove_destination_ids: Vec::new(),
+                size_limits: Vec::new(),
+                version_edits: Vec::new(),
                 ask_phrase: ask,
             })?;
             Ok(())
@@ -1422,6 +1424,7 @@ mod tests {
         let head = fx.head(1, ident)?;
         let digest = *blake3::hash(&head).as_bytes();
         let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        version_one_was_given(&db)?;
         db.execute(
             "INSERT INTO Publications (gen, image_commitment, latest_version, state)
              VALUES (1, zeroblob(32), 1, 'published')",
@@ -1454,10 +1457,27 @@ mod tests {
         Ok(())
     }
 
+    /// The rows made by hand here name version 1, so the catalog has to know
+    /// that this number has been given out.
+    fn version_one_was_given(db: &rusqlite::Connection) -> Result<()> {
+        let known = db.execute(
+            "UPDATE sqlite_sequence SET seq = max(seq, 1) WHERE name = 'Versions'",
+            [],
+        )?;
+        if known == 0 {
+            db.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('Versions', 1)",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Record a publication of this catalog at `generation` whose head at
     /// `path` is `head`, as a run that made it would.
     fn publication(fx: &Fixture, path: &Path, generation: u64, head: &[u8]) -> Result<()> {
         let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+        version_one_was_given(&db)?;
         db.execute(
             "INSERT INTO Publications (gen, image_commitment, latest_version, state)
              VALUES (?1, zeroblob(32), 1, 'published')",

@@ -22,7 +22,7 @@ use std::{
 pub(crate) const SHORTAGE_SUFFIX: &str = ".shortage";
 pub(super) const PROBE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_PERCENT_THRESHOLD: u64 = 50 * 1024 * 1024 * 1024;
-pub(crate) const S3_SCOPE: &str = "Counts recorded pack copies, acknowledged manifests, minimum head sizes and the marker. Catalog pieces, extra head bytes, unconfirmed and untracked objects, other backups, older S3 object versions and uploads in progress are excluded.";
+pub(crate) const S3_SCOPE: &str = "Counts recorded pack copies, acknowledged manifests and recorded catalog pieces once per object, minimum head sizes and the marker. Extra head bytes, unconfirmed and untracked objects, other backups, older S3 object versions and uploads in progress are excluded.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +187,32 @@ pub(crate) fn limits(
         }
     }
     (limits, warnings)
+}
+
+pub(crate) fn configured_limit_warnings(
+    catalog: &crate::db::sqlite::SqliteCatalog,
+) -> anyhow::Result<Vec<String>> {
+    let limits = catalog.size_limits()?;
+    if limits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let destinations = catalog.destinations()?;
+    let mut warnings = Vec::new();
+    for (id, limit) in limits {
+        let Some(destination) = destinations.iter().find(|site| site.id == id) else {
+            continue;
+        };
+        let used = catalog.known_s3_bytes(id, destination.ident.is_some())?;
+        if used >= limit - limit / 5 {
+            warnings.push(format!(
+                "{} has {} of its {} size limit on record",
+                destination.display_label(),
+                BinaryBytes(used),
+                BinaryBytes(limit),
+            ));
+        }
+    }
+    Ok(warnings)
 }
 
 pub(crate) type DiskSpaces = BTreeMap<i64, DiskSpace>;

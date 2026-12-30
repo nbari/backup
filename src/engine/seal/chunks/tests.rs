@@ -36,7 +36,7 @@ fn a_stop_between_chunks_ends_the_read_without_a_manifest() -> Result<()> {
         &stop,
     )?;
     assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::Interrupted));
-    assert_eq!(file.position(), CHUNK_LEN as u64);
+    assert_eq!(file.position(), CHUNK_LEN as u64 + 1);
     worker.finish()?;
     let pack = packs.try_recv()?;
     assert_eq!(pack.proposal.entries.len(), 1);
@@ -145,7 +145,7 @@ fn a_sealed_manifest_round_trips_through_the_catalog() -> Result<()> {
 
     let conn = Connection::open(&db_path)?;
     let stored: (i64, i64) = conn.query_row(
-        "SELECT size, chunks FROM Contents WHERE hash = ?1",
+        "SELECT size, chunks FROM Contents JOIN ContentIdentities USING (content_id) WHERE identity = ?1",
         [id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -331,7 +331,7 @@ fn a_manifest_comparison_checks_rows_beyond_a_full_page() -> Result<()> {
     let dir = TempRoot::new()?;
     let path = dir.path().join("catalog");
     let catalog = SqliteCatalog::initialize(&path)?;
-    let id = ContentId::named("one page");
+    let id = ContentId::from_bytes([1; 32]);
     let hash = ChunkHash::of(b"x", &[7; 32]);
     let size = u64::from(MANIFEST_PAGE_ROWS);
     let manifest = || {

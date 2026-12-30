@@ -1,7 +1,8 @@
 //! Fill output files in pack order, keeping only a bounded number open.
 
 use super::{
-    ContentOutcome, Context, RestoreReport, Stage, Staged, check_content, copy_extents, discarded,
+    ContentOutcome, Context, MetadataReplacement, RestoreReport, Stage, Staged, check_content,
+    copy_extents, discarded,
     existing::{Met, met},
     packs, place_of,
     plan::{FileState, PLAN_FILE, Plan},
@@ -10,10 +11,13 @@ use super::{
 use crate::{
     db::sqlite::{Destination, RestoreEntry},
     engine::{
-        recover::{MAX_READER_ADVANCES, read_head, stage_reader_image},
+        recover::{MAX_READER_ADVANCES, ReaderScratchFailure, read_head, stage_reader_image},
         scratch::ScratchDirectory,
     },
-    storage::{BlobStore, spool::Scratch},
+    storage::{
+        BlobStore, SinkFailed,
+        spool::{Scratch, ScratchFileError},
+    },
 };
 use anyhow::{Context as _, Result};
 use std::{
@@ -66,16 +70,12 @@ pub(super) async fn restore_files(
         }
     }
     directory.create_database_file(PLAN_FILE)?;
-    let (reader_generation, source_destinations, plan) = {
+    let plan = {
         let catalog = context
             .catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            catalog.catalog_generation()?,
-            catalog.destinations()?,
-            Arc::new(Plan::open(&catalog, directory.path())?),
-        )
+        Arc::new(Plan::open(&catalog, directory.path())?)
     };
     context.output.register_plan(&plan);
     let mut index = 0;
@@ -98,11 +98,7 @@ pub(super) async fn restore_files(
         files: &files,
         plan,
         open: FileCache::default(),
-        newer_image: None,
-        reader_generation,
-        source_destinations,
-        replans: 0,
-        staged_images: HashSet::new(),
+        next_image: 0,
     };
     execution.run(directory, scratch, report).await
 }
@@ -118,6 +114,7 @@ fn merge(report: &mut RestoreReport, outcome: ContentOutcome) {
     report.wider.extend(outcome.wider);
     report.existing.extend(outcome.existing);
     report.failed.extend(outcome.failed);
+    report.files_with_accepted_loss |= outcome.accepted_loss;
     report.unrecorded += usize::from(outcome.unrecorded);
 }
 
@@ -126,11 +123,7 @@ struct Execution<'a, 'b> {
     files: &'a [RestoreEntry],
     plan: Arc<Plan>,
     open: FileCache,
-    newer_image: Option<crate::engine::recover::ReaderImage>,
-    reader_generation: u64,
-    source_destinations: Vec<Destination>,
-    replans: u8,
-    staged_images: HashSet<(u64, [u8; 32])>,
+    next_image: usize,
 }
 
 #[derive(Default)]
@@ -177,6 +170,7 @@ impl Execution<'_, '_> {
     ) -> Result<()> {
         loop {
             self.publish_ready(report).await?;
+            reads.sync_down()?;
             while let Some(pack) = plan.peek_pack()? {
                 #[cfg(test)]
                 super::stop::before_pack().await;
@@ -194,6 +188,7 @@ impl Execution<'_, '_> {
                     })
                     .await?;
                 self.publish_ready(report).await?;
+                reads.sync_down()?;
             }
             if plan.retry_lost_seeds()? {
                 continue;
@@ -201,146 +196,63 @@ impl Execution<'_, '_> {
             let needs_content = !self.context.fixed_publication
                 && plan.pending()?.is_some()
                 && plan.has_pending_content()?;
-            if needs_content && self.replans < MAX_READER_ADVANCES {
-                let current = self
-                    .context
-                    .catalog
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .destinations()?;
-                plan.bindings(&self.source_bindings(&current))?;
-                if let Some(true) = plan.refresh(report.version)? {
-                    self.replans += 1;
-                    continue;
-                }
+            if needs_content && self.refresh_local(plan, report.version).await? {
+                continue;
             }
-            if needs_content
-                && self.replans < MAX_READER_ADVANCES
-                && let Some(true) = self.stage_newer(reads, report.version).await?
-            {
+            if needs_content && self.rebase(reads, report.version).await? {
                 continue;
             }
             break;
         }
+        let staging_failure = self.context.advance.lock().await.failure.clone();
         while let Some(file) = self.plan.pending()? {
             let id = file.id;
-            self.fail(file, report).await?;
+            self.fail(file, staging_failure.as_deref(), report).await?;
             self.plan.forget(id)?;
         }
         Ok(())
     }
 
-    async fn stage_newer(
-        &mut self,
-        reads: &mut packs::Reads<'_, '_>,
-        version: i64,
-    ) -> Result<Option<bool>> {
-        let keys = &self.context.identity;
-        let mut candidates = Vec::new();
-        for source in self.context.sources {
-            #[cfg(test)]
-            let _ = LIST_WATCH
-                .try_with(|watch| watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            match source.store.highest().await {
-                Ok(Some(head)) if head.get() > self.reader_generation => {
-                    let ident = self
-                        .source_destinations
-                        .iter()
-                        .find(|dest| dest.id == source.id)
-                        .and_then(|dest| dest.ident);
-                    if let Some(ident) = ident {
-                        match read_head(&source.store, keys, ident, head).await {
-                            Ok((head, _)) => candidates.push((head, source)),
-                            Err(err) => tracing::debug!(destination = %source.name, error = %err,
-                                "cannot authenticate newer restore catalog"),
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => tracing::debug!(destination = %source.name, error = %err,
-                    "cannot list newer restore catalog"),
-            }
+    async fn refresh_local(&self, plan: &Plan, version: i64) -> Result<bool> {
+        let mut advance = self.context.advance.lock().await;
+        if advance.used >= MAX_READER_ADVANCES {
+            return Ok(false);
         }
-        candidates.sort_by_key(|(head, _)| std::cmp::Reverse(head.generation));
-        let mut staged_any = false;
-        for (head, source) in candidates {
-            if self.replans >= MAX_READER_ADVANCES {
-                break;
-            }
-            let identity = (head.generation.get(), head.image_commitment);
-            if self.staged_images.contains(&identity) {
-                continue;
-            }
-            let found = stage_reader_image(
-                &source.store,
-                keys,
-                &self.context.private_key,
-                &self.context.temp_dir,
-                version,
-                head,
-                self.plan.format,
-            )
-            .await;
-            match found {
-                Ok(image) => {
-                    self.staged_images.insert(identity);
-                    self.replans += 1;
-                    #[cfg(test)]
-                    let _ = STAGE_WATCH.try_with(|watch| {
-                        watch
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push((identity.0, self.replans));
-                    });
-                    staged_any = true;
-                    let current = image.catalog.destinations()?;
-                    let pairs = self.source_bindings(&current);
-                    if pairs.is_empty() {
-                        continue;
-                    }
-                    reads.stop().await;
-                    self.plan.bindings(&pairs)?;
-                    self.context.keys.clear();
-                    let added = self.plan.rebase(&image.catalog, version)?;
-                    *self
-                        .context
-                        .catalog
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = image.catalog.clone();
-                    self.newer_image = Some(image);
-                    if added {
-                        return Ok(Some(true));
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!(destination = %source.name, error = %err, "cannot stage newer restore catalog");
-                }
-            }
+        let current = self
+            .context
+            .catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .destinations()?;
+        plan.bindings(&source_bindings(self.context, &current))?;
+        if let Some(true) = plan.refresh(version)? {
+            advance.used += 1;
+            return Ok(true);
         }
-        Ok(staged_any.then_some(false))
+        Ok(false)
     }
 
-    fn source_bindings(&self, current: &[Destination]) -> Vec<(i64, i64)> {
-        let mut seen = HashSet::new();
-        current
-            .iter()
-            .filter_map(|dest| {
-                let old = self.source_destinations.iter().find(|old| {
-                    old.kind == dest.kind
-                        && match old.ident {
-                            Some(ident) => dest.ident == Some(ident),
-                            None => old.id == dest.id && old.target == dest.target,
-                        }
-                })?;
-                (self
-                    .context
-                    .sources
-                    .iter()
-                    .any(|source| source.id == old.id)
-                    && seen.insert(old.id))
-                .then_some((dest.id, old.id))
-            })
-            .collect()
+    async fn rebase(&mut self, reads: &mut packs::Reads<'_, '_>, version: i64) -> Result<bool> {
+        // A staging failure is remembered for every file whose bytes are still missing.
+        while let Ok(Some(replacement)) =
+            replacement(self.context, self.next_image, ReadFor::Body).await
+        {
+            self.next_image += 1;
+            reads.stop().await;
+            self.plan.bindings(&replacement.bindings)?;
+            self.context.keys.clear();
+            let added = self.plan.rebase(&replacement.image.catalog, version)?;
+            *self
+                .context
+                .catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                replacement.image.catalog.clone();
+            if added {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn publish_ready(&mut self, report: &mut RestoreReport) -> Result<()> {
@@ -399,19 +311,29 @@ impl Execution<'_, '_> {
                     |err| format!("{err:#}"),
                 );
                 let reason = discarded(staged, reason).await;
-                unavailable(self.context, paths, &reason).await
+                unavailable(self.context, paths, &reason, false).await
             }
         };
         merge(report, outcome);
         Ok(true)
     }
 
-    async fn fail(&mut self, file: FileState, report: &mut RestoreReport) -> Result<()> {
+    async fn fail(
+        &mut self,
+        file: FileState,
+        staging_failure: Option<&str>,
+        report: &mut RestoreReport,
+    ) -> Result<()> {
         let paths = content(self.files, file.id)?;
-        let reason = if let Some(error) = file.error {
-            error
+        let (reason, accepted_loss) = if let Some(error) = file.error {
+            (error, false)
         } else {
-            self.plan.missing(file.id)?
+            let (missing, accepted_loss) = self.plan.missing(file.id)?;
+            let reason = match staging_failure {
+                Some(failure) => format!("{missing}; {failure}"),
+                None => missing,
+            };
+            (reason, accepted_loss)
         };
         let reason = if let Some(staged) = self.open.take(file.id) {
             self.plan.take_seed(file.id)?;
@@ -426,9 +348,187 @@ impl Execution<'_, '_> {
         let pending = paths
             .get(file.path_index.unwrap_or(0)..)
             .context("missing staged file path")?;
-        merge(report, unavailable(self.context, pending, &reason).await);
+        merge(
+            report,
+            unavailable(self.context, pending, &reason, accepted_loss).await,
+        );
         Ok(())
     }
+}
+
+/// File bodies and indirect values share one budget and reuse staged images.
+#[derive(Default)]
+pub(super) struct Advance {
+    used: u8,
+    tried: HashSet<(u64, [u8; 32])>,
+    images: Vec<Arc<MetadataReplacement>>,
+    exhausted: [bool; 2],
+    failure: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReadFor {
+    Body,
+    Attribute,
+}
+
+pub(super) async fn replacement(
+    context: &Context<'_>,
+    index: usize,
+    purpose: ReadFor,
+) -> Result<Option<Arc<MetadataReplacement>>> {
+    let mut advance = context.advance.lock().await;
+    if let Some(image) = advance.images.get(index) {
+        return Ok(Some(image.clone()));
+    }
+    if let Some(reason) = &advance.failure {
+        return Err(anyhow::anyhow!("{reason}"));
+    }
+    let [body, attribute] = advance.exhausted;
+    let exhausted = match purpose {
+        ReadFor::Body => body,
+        ReadFor::Attribute => attribute,
+    };
+    if context.fixed_publication || exhausted || advance.used >= MAX_READER_ADVANCES {
+        return Ok(None);
+    }
+    let image = match stage_newer(context, &mut advance).await {
+        Ok(image) => image,
+        Err(err) => {
+            let reason = format!("cannot use a newer catalog: {err:#}");
+            advance.failure = Some(reason.clone());
+            return Err(anyhow::anyhow!(reason));
+        }
+    };
+    if let Some(image) = &image {
+        advance.images.push(image.clone());
+    } else {
+        // File planning may run after an earlier attribute lookup and may
+        // see a head published in the meantime.
+        let [body, attribute] = &mut advance.exhausted;
+        match purpose {
+            ReadFor::Body => *body = true,
+            ReadFor::Attribute => *attribute = true,
+        }
+    }
+    Ok(image)
+}
+
+async fn stage_newer(
+    context: &Context<'_>,
+    advance: &mut Advance,
+) -> Result<Option<Arc<MetadataReplacement>>> {
+    let keys = &context.identity;
+    let mut candidates = Vec::new();
+    for source in context.sources {
+        #[cfg(test)]
+        let _ =
+            LIST_WATCH.try_with(|watch| watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        match source.store.highest().await {
+            Ok(Some(head)) if head.get() > context.reader_generation => {
+                let ident = context
+                    .source_destinations
+                    .iter()
+                    .find(|dest| dest.id == source.id)
+                    .and_then(|dest| dest.ident);
+                if let Some(ident) = ident {
+                    match read_head(&source.store, keys, ident, head).await {
+                        Ok((head, _)) => candidates.push((head, source)),
+                        Err(err) => tracing::debug!(destination = %source.name, error = %err,
+                            "cannot authenticate newer restore catalog"),
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => tracing::debug!(destination = %source.name, error = %err,
+                "cannot list newer restore catalog"),
+        }
+    }
+    candidates.sort_by_key(|(head, _)| std::cmp::Reverse(head.generation));
+    for (head, source) in candidates {
+        let identity = (head.generation.get(), head.image_commitment);
+        if advance.tried.contains(&identity) {
+            continue;
+        }
+        let found = stage_reader_image(
+            &source.store,
+            keys,
+            &context.private_key,
+            &context.temp_dir,
+            context.version,
+            head,
+            crate::db::sqlite::CATALOG_FORMAT,
+        )
+        .await;
+        match found {
+            Ok(image) => {
+                advance.tried.insert(identity);
+                advance.used += 1;
+                #[cfg(test)]
+                let _ = STAGE_WATCH.try_with(|watch| {
+                    watch
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((identity.0, advance.used));
+                });
+                let bindings = source_bindings(context, &image.catalog.destinations()?);
+                if !bindings.is_empty() {
+                    return Ok(Some(Arc::new(MetadataReplacement {
+                        image,
+                        bindings,
+                        keys: packs::PackKeys::new(x25519_dalek::PublicKey::from(
+                            &context.private_key,
+                        )),
+                    })));
+                }
+                if advance.used >= MAX_READER_ADVANCES {
+                    break;
+                }
+            }
+            Err(err)
+                if err.is::<ReaderScratchFailure>()
+                    || err.is::<SinkFailed>()
+                    || local_scratch_error(&err) =>
+            {
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::debug!(destination = %source.name, error = %err, "cannot stage newer restore catalog");
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn local_scratch_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        use rusqlite::ErrorCode::{CannotOpen, DiskFull, SystemIoFailure};
+        matches!(cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(error.code, CannotOpen | DiskFull | SystemIoFailure))
+            || matches!(
+                cause.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref),
+                Some(inner) if inner.is::<ScratchFileError>()
+            )
+    })
+}
+
+fn source_bindings(context: &Context<'_>, current: &[Destination]) -> Vec<(i64, i64)> {
+    let mut seen = HashSet::new();
+    current
+        .iter()
+        .filter_map(|dest| {
+            let old = context.source_destinations.iter().find(|old| {
+                old.kind == dest.kind
+                    && match old.ident {
+                        Some(ident) => dest.ident == Some(ident),
+                        None => old.id == dest.id && old.target == dest.target,
+                    }
+            })?;
+            (context.sources.iter().any(|source| source.id == old.id) && seen.insert(old.id))
+                .then_some((dest.id, old.id))
+        })
+        .collect()
 }
 
 impl Drop for Execution<'_, '_> {

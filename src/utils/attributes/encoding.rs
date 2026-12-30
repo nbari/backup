@@ -4,10 +4,24 @@
 use super::{policy, posix};
 use anyhow::{Context, Result, ensure};
 
+pub(crate) mod catalog;
+
+pub(crate) const INLINE: usize = 64 * 1024;
 pub(crate) const VALUE: usize = 64 * 1024;
-pub(crate) const PLAIN: usize = 256 * 1024;
-pub(crate) const NAMES: usize = 256;
-pub(crate) const MAX_ENCODED: usize = 2 + PLAIN + NAMES * 5 + 2 * (5 + 255 + VALUE);
+pub(crate) const MAX_ENCODED: usize = 8 * 1024 * 1024;
+// Native descriptor APIs transfer a whole attribute at a time. Limit the
+// payload buffers independently of the catalog's encoded size.
+pub(crate) const INDIRECT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_NATIVE: usize = MAX_ENCODED + INDIRECT_BYTES;
+pub(super) const NAME_LIST: usize = MAX_ENCODED;
+pub(super) const ITEM_HEADER: usize = 13;
+
+pub(super) fn item_length(system: u8, name: &[u8], value_len: usize) -> usize {
+    ITEM_HEADER
+        + name.len()
+        + usize::from(system == policy::FREEBSD) * b"user.".len()
+        + if value_len <= INLINE { value_len } else { 0 }
+}
 
 struct Record<'a> {
     name: &'a [u8],
@@ -33,7 +47,10 @@ fn record(data: &[u8]) -> Result<Record<'_>> {
         .split_first_chunk::<4>()
         .context("Missing attribute value length")?;
     let size = usize::try_from(u32::from_le_bytes(*size))?;
-    ensure!(size <= VALUE, "Attribute value exceeds its limit");
+    ensure!(
+        size <= INDIRECT_BYTES,
+        "Attribute value exceeds its native buffer limit"
+    );
     let (name, tail) = tail
         .split_at_checked(usize::from(len))
         .context("Short attribute name")?;
@@ -41,35 +58,6 @@ fn record(data: &[u8]) -> Result<Record<'_>> {
         .split_at_checked(size)
         .context("Short attribute value")?;
     Ok(Record { name, value, rest })
-}
-
-pub(crate) fn without_access(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let (system, access, _) = check(data)?;
-    ensure!(
-        access.is_some(),
-        "Attribute set has no access ACL to remove"
-    );
-    let mut rest = data.get(2..).context("Missing attribute set header")?;
-    while !rest.is_empty() {
-        let Record {
-            name, rest: next, ..
-        } = record(rest)?;
-        if name == posix::ACCESS {
-            let prefix = data
-                .get(2..data.len() - rest.len())
-                .context("Invalid access ACL offset")?;
-            if prefix.is_empty() && next.is_empty() {
-                return Ok(None);
-            }
-            let mut new = Vec::with_capacity(2 + prefix.len() + next.len());
-            new.extend([1, system]);
-            new.extend(prefix);
-            new.extend(next);
-            return Ok(Some(new));
-        }
-        rest = next;
-    }
-    anyhow::bail!("Attribute set has no access ACL to remove")
 }
 
 pub(super) fn encode<'a>(
@@ -100,10 +88,9 @@ pub(crate) fn check(data: &[u8]) -> Result<(u8, Option<u32>, bool)> {
         anyhow::bail!("Unsupported attribute set format");
     };
     ensure!(
-        !rest.is_empty() && data.len() <= MAX_ENCODED,
+        !rest.is_empty() && data.len() <= MAX_NATIVE,
         "Invalid attribute set length"
     );
-    let (mut count, mut bytes) = (0, 0);
     let (mut access, mut default) = (None, false);
     let mut previous: &[u8] = &[];
     while !rest.is_empty() {
@@ -125,14 +112,7 @@ pub(crate) fn check(data: &[u8]) -> Result<(u8, Option<u32>, bool)> {
                 default = true;
             }
             (policy::MACOS | policy::FREEBSD, _)
-            | (policy::LINUX, [b'u', b's', b'e', b'r', b'.', _, ..]) => {
-                count += 1;
-                bytes += name.len() + value.len();
-                ensure!(
-                    count <= NAMES && bytes <= PLAIN,
-                    "Plain attribute set exceeds its limit"
-                );
-            }
+            | (policy::LINUX, [b'u', b's', b'e', b'r', b'.', _, ..]) => (),
             _ => anyhow::bail!("Forbidden name in attribute set"),
         }
     }
@@ -140,8 +120,52 @@ pub(crate) fn check(data: &[u8]) -> Result<(u8, Option<u32>, bool)> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_snapshot(name: &[u8], value: &[u8]) -> super::Snapshot {
+    super::Snapshot {
+        data: encode(super::SYSTEM, std::iter::once((name, value))).map(std::sync::Arc::new),
+        indirect: std::collections::BTreeMap::new(),
+        state: super::COMPLETE,
+        missing: 0,
+        system: super::SYSTEM,
+        access: super::ABSENT,
+        default: 0,
+        attrs_state: super::State::Present,
+        acl_state: super::State::Absent,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_value<'a>(snapshot: &'a super::Snapshot, key: &[u8]) -> Option<&'a [u8]> {
+    members(snapshot.data.as_deref()?).find_map(|(name, value)| (name == key).then_some(value))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_user_guide_matches_the_attribute_storage_limits() {
+        let guide = include_str!("../../../docs/what-is-saved.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for text in [
+            format!("Values up to {} KiB are stored inline", INLINE / 1024),
+            "Larger ordinary values are stored in encrypted packs".into(),
+            format!("{} MiB framing limit", MAX_ENCODED / (1024 * 1024)),
+            format!(
+                "ordinary values up to {} MiB each and Linux ACLs up to {} KiB",
+                INDIRECT_BYTES / (1024 * 1024),
+                VALUE / 1024
+            ),
+            format!(
+                "resource forks larger than {} KiB are streamed",
+                INLINE / 1024
+            ),
+        ] {
+            assert!(guide.contains(&text), "{text}");
+        }
+    }
 
     #[test]
     fn bounded_wire_rejects_noncanonical_and_overlong_records() -> Result<()> {
@@ -154,7 +178,14 @@ mod tests {
         let mut repeated = bytes.clone();
         repeated.extend(bytes.get(2..).context("test record")?);
         assert!(check(&repeated).is_err());
-        assert!(check(&encoded(policy::LINUX, b"user.big", vec![0; VALUE + 1])?).is_err());
+        assert!(
+            check(&encoded(
+                policy::LINUX,
+                b"user.big",
+                vec![0; INDIRECT_BYTES + 1]
+            )?)
+            .is_err()
+        );
         assert_eq!(
             check(&encoded(policy::LINUX, b"user.overlay.test", vec![])?)?,
             (policy::LINUX, None, false)

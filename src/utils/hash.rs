@@ -1,3 +1,7 @@
+use super::{
+    chunk::ChunkHash,
+    cutter::{Cutter, FastCdc, gear_table},
+};
 use crate::utils::stat::{Observed, Signature};
 use anyhow::{Result, anyhow};
 use std::{
@@ -34,36 +38,87 @@ pub fn blake3(file_path: &Path) -> Result<String> {
         .to_string())
 }
 
-/// The id of a content: the keyed BLAKE3 of its bytes, under the backup's
-/// naming key (see [`blake3_keyed`]).
-///
-/// The catalog keeps the 32 bytes. Output uses the lowercase hex spelling
-/// ([`Self::to_hex`], also what `Display` writes).
+/// The identity of a content under the current chunking profile.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ContentId([u8; 32]);
+pub enum ContentId {
+    Empty,
+    One(ChunkHash),
+    Many(ContentHash),
+}
+
+/// The keyed digest of a whole multi-chunk content.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ContentHash([u8; 32]);
+
+impl ContentHash {
+    pub(crate) fn hasher(naming_key: &[u8; 32]) -> blake3::Hasher {
+        let key = Zeroizing::new(blake3::derive_key("backup 1 content id", naming_key));
+        blake3::Hasher::new_keyed(&key)
+    }
+
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 impl ContentId {
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+        Self::Many(ContentHash(bytes))
     }
 
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
+    pub(crate) const fn form(self) -> u8 {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(_) => 2,
+        }
+    }
+
+    pub(crate) const fn digest(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::Empty => None,
+            Self::One(hash) => Some(hash.as_bytes()),
+            Self::Many(hash) => Some(hash.as_bytes()),
+        }
+    }
+
+    pub(crate) fn hasher(self, naming_key: &[u8; 32]) -> Option<blake3::Hasher> {
+        match self {
+            Self::Empty => None,
+            Self::One(_) => Some(blake3::Hasher::new_keyed(naming_key)),
+            Self::Many(_) => Some(ContentHash::hasher(naming_key)),
+        }
+    }
+
+    pub(crate) fn matches(self, hasher: Option<&blake3::Hasher>) -> bool {
+        match (self, hasher) {
+            (Self::Empty, None) => true,
+            (Self::One(expected), Some(hasher)) => {
+                expected == ChunkHash::from_bytes(*hasher.finalize().as_bytes())
+            }
+            (Self::Many(expected), Some(hasher)) => {
+                expected == ContentHash(*hasher.finalize().as_bytes())
+            }
+            _ => false,
+        }
     }
 
     /// The id in 64 lowercase hexadecimal digits.
     #[must_use]
     pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
+        self.digest()
+            .map_or_else(|| "empty".to_owned(), hex::encode)
     }
 
     /// An id for a test to stand for a content: the plain BLAKE3 of `label`.
     #[cfg(test)]
     #[must_use]
     pub fn named(label: &str) -> Self {
-        Self(*blake3::hash(label.as_bytes()).as_bytes())
+        Self::One(ChunkHash::from_bytes(
+            *blake3::hash(label.as_bytes()).as_bytes(),
+        ))
     }
 }
 
@@ -254,7 +309,7 @@ fn is_torn(seen: &Signature, read: u64, after: &Signature, at_path: Option<&Sign
 /// without another disk read.
 #[must_use]
 pub fn blake3_keyed_bytes(bytes: &[u8], key: &[u8; 32]) -> ContentId {
-    ContentId(*blake3::keyed_hash(key, bytes).as_bytes())
+    hash_read(bytes, key).map_or(ContentId::Empty, |(id, _)| id)
 }
 
 /// What tells the copies of a sealed blob from anything else: the length of the
@@ -332,9 +387,22 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<blake3::Ha
 }
 
 pub(crate) fn hash_read(mut file: impl Read, key: &[u8; 32]) -> io::Result<(ContentId, u64)> {
-    let mut hasher = blake3::Hasher::new_keyed(key);
-    let len = hash_from(&mut file, &mut hasher)?;
-    Ok((ContentId(*hasher.finalize().as_bytes()), len))
+    let gear = gear_table(key);
+    let mut cutter = FastCdc::new(&gear);
+    let Some((first, many)) = cutter.first_chunk(&mut file)? else {
+        return Ok((ContentId::Empty, 0));
+    };
+    let mut len = length(first);
+    if !many {
+        return Ok((ContentId::One(ChunkHash::of(first, key)), len));
+    }
+    let mut hasher = ContentHash::hasher(key);
+    hasher.update(first);
+    while let Some(chunk) = cutter.next_chunk(&mut file)? {
+        hasher.update(chunk);
+        len = len.saturating_add(length(chunk));
+    }
+    Ok((ContentId::from_bytes(*hasher.finalize().as_bytes()), len))
 }
 
 /// Feed what `file` has left to `hasher`; the number of bytes read.
@@ -498,8 +566,8 @@ mod tests {
         let hex = blake3::keyed_hash(&key, b"content").to_hex().to_string();
 
         assert_eq!(
-            id.as_bytes(),
-            blake3::keyed_hash(&key, b"content").as_bytes()
+            id.digest(),
+            Some(blake3::keyed_hash(&key, b"content").as_bytes())
         );
         assert_eq!(id.to_hex(), hex);
         assert_eq!(id.to_string(), hex);

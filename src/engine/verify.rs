@@ -115,6 +115,8 @@ pub struct VerifyReport {
     /// The copies concerned are on record as they were; everything else was
     /// checked (and repaired) all the same. A command that has any has failed.
     pub troubles: Sample,
+    /// Full reads whose dates could not be queued for the next writer.
+    pub unqueued_pack_reads: usize,
     /// Scratch directories left in place and any trouble listing them.
     pub scratch_warnings: Vec<String>,
     /// Temporary probes left by repair at locked destinations.
@@ -331,6 +333,7 @@ impl VerifyReport {
             republished: Vec::new(),
             republish_requested: Vec::new(),
             troubles: Sample::default(),
+            unqueued_pack_reads: 0,
             scratch_warnings: Vec::new(),
             probe_warnings: Vec::new(),
             heads: Vec::new(),
@@ -1962,6 +1965,7 @@ mod tests {
 
         before_run(&cfg)?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -2745,6 +2749,7 @@ mod tests {
         temp_dir: Option<PathBuf>,
     ) -> Result<crate::engine::run::RunBackupResult> {
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -3046,6 +3051,7 @@ mod tests {
         assert_eq!(sealed(&fx)?, vec![true, true]);
 
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -3900,18 +3906,28 @@ mod tests {
 
         let report = verify(&fx.cfg, "t", Some(fx.lock()?), Some(fx.keys.clone())).await?;
         assert_eq!(report.unrecoverable, vec![id.to_hex()]);
+        fx.catalog()?.pack_source(lost)?;
         assert_eq!(fx.holders(lost)?, Vec::<i64>::new());
         assert_eq!(fx.copies(&kept)?, vec![true, true]);
         assert_eq!(fx.held()?, vec![false, false]);
 
         fs::write(fx.src.join("a.txt"), b"hello world")?;
         run_again(&fx).await?;
-        assert_eq!(fx.copies(&id)?, vec![true, true]);
+        let ContentId::One(chunk) = id else {
+            anyhow::bail!("expected one chunk for the test file");
+        };
+        let catalog = fx.catalog()?;
         assert!(
-            fx.catalog()?
+            catalog
+                .encoding_sources(chunk, (0, 0))?
+                .iter()
+                .any(|location| { location.pack != lost && location.holders.len() == 2 })
+        );
+        assert!(
+            catalog
                 .version_seals(first)?
                 .iter()
-                .all(|seal| seal.held_at.is_some())
+                .all(|seal| seal.held_at.is_some() && seal.sealed)
         );
         assert_eq!(restore_content(&fx, &id).await?, b"hello world");
         Ok(())
@@ -4542,6 +4558,7 @@ mod tests {
         fs::create_dir_all(source.parent().ok_or_else(|| anyhow!("no parent"))?)?;
         fs::write(&source, b"only under an invalid name")?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: fx.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),

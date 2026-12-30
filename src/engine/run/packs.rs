@@ -40,7 +40,7 @@ mod repair;
 pub(in crate::engine) use repair::{RepairPacks, RepairTarget, repair};
 
 const CONTENT_BATCH: usize = 256;
-const SEAL_WORKERS: usize = 8;
+pub(super) const SEAL_WORKERS: usize = 8;
 const QUEUED_PACKS: usize = 2;
 
 struct ContentPlan {
@@ -138,6 +138,7 @@ impl PackRun {
             // A cache hit has an active entry and manifest. The preceding
             // version already proves coverage at every remaining target.
             if unheld.is_empty() {
+                self.flush_backfills().await?;
                 if let Some(progress) = ctx.progress {
                     progress(RunProgress::StorePhaseStarted(0));
                 }
@@ -535,9 +536,43 @@ impl PackRun {
         let roots = Carried::new(ctx.unread.iter().chain(read_again), &[]);
         self.carried_pass(&roots, &ctx.files, &ctx.others, true)
             .await?;
+        self.carried_attributes(&roots, &ctx.files, &ctx.others, true)
+            .await?;
         self.flush_backfills().await?;
         self.carried_pass(&roots, &ctx.files, &ctx.others, false)
+            .await?;
+        self.carried_attributes(&roots, &ctx.files, &ctx.others, false)
             .await
+    }
+
+    async fn carried_attributes(
+        &self,
+        roots: &Carried,
+        files: &ScanFiles,
+        others: &[ScannedEntry],
+        copy: bool,
+    ) -> Result<()> {
+        let mut after = (0, -1);
+        while !self.active().is_empty() {
+            let page = self
+                .recorder
+                .call(move |catalog| catalog.active_indirect_page(after))
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            let mut hashes = Vec::new();
+            for (entry, item, path, hash) in page {
+                after = (entry, item);
+                if roots.carries(&path) && still_carried(&path, files, others)? {
+                    hashes.push(hash);
+                }
+            }
+            hashes.sort_unstable();
+            hashes.dedup();
+            self.copy_carried(hashes, copy).await?;
+        }
+        Ok(())
     }
 
     async fn carried_pass(
@@ -791,6 +826,20 @@ impl ScanPacking {
         Ok(())
     }
 
+    pub(super) fn scratch(&self) -> &crate::storage::spool::Scratch {
+        &self.run.sealing.scratch
+    }
+
+    pub(super) fn store_attribute(
+        &self,
+        value: &mut dyn std::io::Read,
+        stop: &AtomicBool,
+    ) -> Result<(i64, ContentId)> {
+        let (identity, manifest) = self.chunk_opened(value, stop)??;
+        self.record(identity, manifest)?;
+        Ok((self.run.catalog.content_number(&identity)?, identity))
+    }
+
     #[cfg(test)]
     pub(super) fn source_read(&self, path: &Path) -> Result<()> {
         if let Some(hook) = &self.run.hooks.source_read {
@@ -1019,6 +1068,10 @@ pub(in crate::engine) mod testing {
     type SourceOpened = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
     pub(in crate::engine) type AttributeOpen =
         Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+    pub(in crate::engine) type AttributeCapture =
+        Arc<dyn Fn(&Path) -> Option<crate::utils::attributes::Snapshot> + Send + Sync>;
+    type DirectoryWait =
+        Arc<dyn Fn(&Path) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
     #[derive(Clone, Default)]
     pub(in crate::engine) struct Hooks {
@@ -1032,7 +1085,10 @@ pub(in crate::engine) mod testing {
         pub after_first_scan: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         pub same_source_tick: Option<SourceTick>,
         pub attribute_open: Option<AttributeOpen>,
-        pub empty_link_target: Option<std::path::PathBuf>,
+        pub attribute_capture: Option<AttributeCapture>,
+        pub before_directory_attributes: Option<DirectoryWait>,
+        pub trust_attributes: bool,
+        pub link_target: Option<(std::path::PathBuf, std::path::PathBuf)>,
         pub before_write: Option<BeforeWrite>,
         pub hold_write: Option<HoldWrite>,
         pub before_merge_copy: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,

@@ -2,7 +2,7 @@
 
 use super::{
     ScannedFile,
-    attributes::{Metadata, intern},
+    attributes::{self, Metadata},
     joined_path, path_bytes,
 };
 use crate::utils::{
@@ -73,6 +73,10 @@ impl StagedLook {
 }
 
 impl AttributeLook {
+    pub(crate) fn needs_staging(&self) -> bool {
+        matches!(self, Self::Read(look, _) if look.data.is_some() || !look.indirect.is_empty())
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Self::Read(look, _) => look.data.as_ref().map_or(0, |data| data.len()),
@@ -88,13 +92,16 @@ impl AttributeLook {
         )
     }
 
-    pub(crate) fn stage(&mut self, files: Option<&ScanFiles>) -> Result<()> {
+    pub(crate) fn stage(
+        &mut self,
+        files: Option<&ScanFiles>,
+        store: impl FnMut(&mut dyn std::io::Read) -> Result<(i64, ContentId)>,
+    ) -> Result<()> {
         if let Self::Read(look, seen) = self {
-            let set = match (files, look.data.as_deref()) {
-                (Some(files), Some(data)) => intern(&files.db(), data)
-                    .map(Some)
-                    .map_err(|err| files.full(err))?,
-                _ => None,
+            let set = if let Some(files) = files {
+                attributes::stage(&files.db(), look, store).map_err(|err| files.full(err))?
+            } else {
+                None
             };
             *self = Self::Staged(StagedLook::new(look, set, *seen));
         }
@@ -133,6 +140,14 @@ impl ScanFiles {
              CREATE TABLE AttributeSets (
                  set_id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE, data BLOB NOT NULL
              );
+             CREATE TABLE AttributeContents (
+                 set_id INTEGER NOT NULL, item INTEGER NOT NULL, content_id INTEGER NOT NULL,
+                 PRIMARY KEY (set_id, item)
+             ) WITHOUT ROWID;
+             CREATE TABLE StagedAttributeContents (
+                 set_id INTEGER NOT NULL, item INTEGER NOT NULL, content_id INTEGER NOT NULL,
+                 identity BLOB NOT NULL, PRIMARY KEY (set_id, item)
+             ) WITHOUT ROWID;
              CREATE TABLE files (
                  directory BLOB NOT NULL, name BLOB NOT NULL, hash BLOB NOT NULL,
                  size INTEGER NOT NULL, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL,
@@ -403,14 +418,14 @@ impl ScanFiles {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn append_directory(&self, path: &Path, look: &Snapshot) -> Result<()> {
+    pub(crate) fn append_directory(
+        &self,
+        path: &Path,
+        look: &Snapshot,
+        store: impl FnMut(&mut dyn std::io::Read) -> Result<(i64, ContentId)>,
+    ) -> Result<()> {
         let db = self.db();
-        let id = look
-            .data
-            .as_deref()
-            .map(|data| intern(&db, data))
-            .transpose()
-            .map_err(|err| self.full(err))?;
+        let id = attributes::stage(&db, look, store).map_err(|err| self.full(err))?;
         db.prepare_cached(
             "INSERT OR REPLACE INTO directories VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
@@ -667,9 +682,17 @@ mod tests {
     #[test]
     fn large_sets_are_shared_on_disk_before_file_rows_are_queued() -> Result<()> {
         let scan = ScanFiles::of_slice(&[])?;
-        let data = std::sync::Arc::new(vec![7; 240 * 1024]);
+        let mut data = vec![1, 1];
+        for name in [b"user.a", b"user.b", b"user.c", b"user.d"] {
+            data.push(u8::try_from(name.len())?);
+            data.extend(61_440_u32.to_le_bytes());
+            data.extend(name);
+            data.resize(data.len() + 61_440, 7);
+        }
+        let data = std::sync::Arc::new(data);
         let look = Snapshot {
             data: Some(data.clone()),
+            indirect: std::collections::BTreeMap::new(),
             state: 1,
             missing: 0,
             system: 1,
@@ -681,7 +704,9 @@ mod tests {
         let mut batch = Vec::with_capacity(SCAN_BATCH);
         for i in 0..SCAN_BATCH {
             let mut attrs = AttributeLook::Read(look.clone(), true);
-            attrs.stage(Some(&scan))?;
+            attrs.stage(Some(&scan), |_| {
+                anyhow::bail!("Unexpected indirect attribute")
+            })?;
             assert!(matches!(attrs, AttributeLook::Staged(_)));
             assert_eq!(std::sync::Arc::strong_count(&data), 2);
             batch.push(ScanFile {
@@ -704,7 +729,7 @@ mod tests {
                 [],
                 |r| { Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)) }
             )?,
-            (1, i64::try_from(data.len())?)
+            (1, 4 + 4 * (13 + 6 + 61_440))
         );
         assert_eq!(
             db.query_row(

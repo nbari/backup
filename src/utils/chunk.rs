@@ -17,6 +17,7 @@ use zstd::stream::raw::CParameter;
 
 /// The longest chunk, before compression.
 pub const MAX_CHUNK_LEN: usize = 4 * 1024 * 1024;
+pub(crate) const PACK_MAX_ENCODINGS: usize = 65_536;
 const VERSION: u8 = 3;
 const WINDOW_LOG: u32 = 22;
 const PACK_KEY_LABEL: &[u8] = b"backup pack key v1";
@@ -30,7 +31,7 @@ pub(crate) fn matches_header(header: [u8; HEADER_LEN], codec: u8) -> bool {
 }
 
 /// The keyed digest of a chunk, distinct from a whole-file content id.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ChunkHash([u8; 32]);
 
 impl ChunkHash {
@@ -304,6 +305,29 @@ fn check_size(size: usize) -> Result<()> {
 
 pub(crate) const fn framed_len(payload: usize) -> usize {
     HEADER_LEN + payload + payload.div_ceil(FRAME_LEN) * TAG_LEN
+}
+
+/// Bounds and frame layout that can be checked without the decoded chunk size.
+pub(crate) fn valid_encoding_extent(codec: u8, len: usize) -> bool {
+    let max = match codec {
+        CODEC_RAW => framed_len(MAX_CHUNK_LEN),
+        CODEC_ZSTD => framed_len(MAX_CHUNK_LEN) - 1,
+        _ => return false,
+    };
+    if !(MIN_ENCODING_LEN..=max).contains(&len) {
+        return false;
+    }
+    let sealed = len - HEADER_LEN;
+    let frames = sealed.div_ceil(FRAME_LEN + TAG_LEN);
+    sealed > (frames - 1) * (FRAME_LEN + TAG_LEN) + TAG_LEN
+}
+
+pub(crate) fn valid_encoding_length(codec: u8, size: usize, len: usize) -> bool {
+    match codec {
+        CODEC_RAW => len == framed_len(size),
+        CODEC_ZSTD => len < framed_len(size) && valid_encoding_extent(codec, len),
+        _ => false,
+    }
 }
 
 struct ChunkOutput {

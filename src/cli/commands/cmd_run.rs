@@ -43,11 +43,12 @@ pub fn command() -> Command {
              edit is still at work, this run changes nothing and exits with status \
              75, so a scheduled run that overlaps the previous one can be told from \
              a failed run (status 1). Use --wait to wait for the other one instead.\n\n\
-             A run needs a destination. Use --metadata-only to record a version \
-             without storing data when no destination is attached. With a destination, \
+             A run needs a destination. With none attached, --metadata-only can record \
+             a version whose data is already stored or empty. With a destination, \
              run without --metadata-only. --dry-run works without a destination.\n\n\
-             A destination that cannot be supplied fails the run (status 1), after the \
-             version is recorded and the other destinations are supplied. With \
+             A destination that cannot be supplied fails the run (status 1). Other \
+             destinations can still be supplied. Recording a version requires a stored \
+             copy of every new chunk. With \
              --allow-absent, a disk destination with nothing at its path, or whose \
              directory is an empty mount point (nothing mounted on it, no directory of \
              the backup in it), is reported as absent with the newest version sealed \
@@ -78,7 +79,7 @@ pub fn command() -> Command {
         .arg(
             Arg::new("metadata-only")
                 .long("metadata-only")
-                .help("Record a version without storing data. Requires no attached destination")
+                .help("Record metadata for already stored or empty data with no attached destination")
                 .action(ArgAction::SetTrue),
         )
         .args(cache_args())
@@ -133,8 +134,10 @@ pub fn command() -> Command {
         )
 }
 
-fn reporting_args() -> [Arg; 2] {
+fn reporting_args() -> [Arg; 3] {
     [
+        Arg::new("label").long("label").value_name("TEXT")
+            .help("Give the new version a unique label").conflicts_with("dry-run"),
         Arg::new("strict")
             .long("strict")
             .help("Exit 3 if the completed run had unreadable paths or torn files")

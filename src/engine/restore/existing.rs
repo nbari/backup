@@ -10,7 +10,8 @@
 //! keyed digest a staged file passes before it is published. A restore gives
 //! a file its attributes before it puts it in place, so a file a restore
 //! that was stopped put in place passes. The first name found to be the file
-//! stands in for the destinations: nothing is fetched for it, and each name
+//! stands in for the destinations for its file body. A stored attribute
+//! whose keyed identity matches the native value also needs no pack read. Each name
 //! that is missing is given it, as another name of that file where its set
 //! has it, or as a copy that is checked again.
 
@@ -116,7 +117,7 @@ pub(super) async fn met(context: &Context<'_>, names: &[RestoreEntry]) -> Met {
         return if takes {
             Met::Fetch
         } else {
-            Met::Told(unavailable(context, names, "no file could take this content").await)
+            Met::Told(unavailable(context, names, "no file could take this content", false).await)
         };
     }
     let mut seen = Seen::default();
@@ -165,7 +166,7 @@ async fn look(
         Examined::Other => return Ok(Look::Other),
         Examined::File(existing) => existing,
     };
-    let metadata = context.metadata(entry.extended, &entry.attributes);
+    let metadata = context.existing_metadata(entry, existing.file()).await?;
     let (same, mut problems) =
         existing.compare_metadata(&entry.attributes, context.owner, &metadata);
     if same
@@ -182,6 +183,9 @@ async fn look(
         // One file under two names: as on record only for two names of a
         // set. Files of their own on record are not one file.
         return Ok(if set.is_some() && *set == link_key(entry) {
+            context
+                .notices
+                .note_unapplied(&entry.path, metadata.unapplied(problems));
             Look::File {
                 existing: Arc::from(existing),
                 linked: true,
@@ -210,6 +214,9 @@ async fn look(
     }
     seen.files.insert(existing.inode(), link_key(entry));
     outcome.checked += size;
+    context
+        .notices
+        .note_unapplied(&entry.path, metadata.unapplied(problems));
     Ok(Look::File {
         existing: Arc::from(existing),
         linked: false,
@@ -409,6 +416,8 @@ fn keep(
     } else if let Ok(origin) = existing.origin() {
         placed.push(Placed {
             origin: Arc::new(origin),
+            path: entry.path.clone(),
+            extended: entry.extended,
             attributes: entry.attributes,
             metadata: link_metadata(entry),
             given,

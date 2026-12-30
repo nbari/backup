@@ -3,7 +3,7 @@
 use super::{PruneRecord, visit_versions};
 use crate::db::sqlite::{
     GENERATION_MAX, SqliteCatalog, catalog_cache, catalog_uri, check::pages, check_catalog_format,
-    enable_wal, prune::LATEST_COMPLETED,
+    contents::reached_contents, enable_wal, prune::LATEST_COMPLETED,
 };
 #[cfg(test)]
 use crate::{db::sqlite::PackToCheck, storage::PackHash};
@@ -38,7 +38,8 @@ const SCHEMA: &str = "
 
 // Find the first retained ID in each interval with a single seek. Endpoints
 // may name pruned or incomplete versions and are kept as recorded.
-const LIVE: &str = "
+const LIVE: &str = concat!(
+    "
     INSERT OR IGNORE INTO mark.LiveEntries
     SELECT e.entry_id, (e.state IN (1, 3))
     FROM Entries AS e LEFT JOIN Ends AS x USING (entry_id)
@@ -47,11 +48,16 @@ const LIVE: &str = "
         WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1
     ) <= coalesce(x.last_version, 9223372036854775807);
     INSERT OR IGNORE INTO mark.LiveContents
-    SELECT e.content_id FROM mark.LiveEntries AS live
-    CROSS JOIN Entries AS e USING (entry_id) WHERE e.kind = 'file';
+    ",
+    reached_contents!(
+        "SELECT e.content_id, e.attrs_id FROM mark.LiveEntries AS live
+    CROSS JOIN Entries AS e USING (entry_id)"
+    ),
+    ";
     INSERT OR IGNORE INTO mark.LiveChunks
     SELECT cc.chunk_id FROM mark.LiveContents AS live
-    CROSS JOIN ContentChunks AS cc USING (content_id);";
+    CROSS JOIN ContentMap AS cc USING (content_id);"
+);
 
 pub(super) fn mark_all(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -180,9 +186,10 @@ pub(super) fn fill_mark(
             id,
             completed_at,
             latest,
+            pinned,
         } = record
         {
-            let keep = keep(id, completed_at, latest)? || latest;
+            let keep = keep(id, completed_at, latest)? || latest || pinned;
             (if keep { &mut kept } else { &mut expired }).execute([id])?;
         }
         Ok(())
@@ -193,6 +200,14 @@ pub(super) fn fill_mark(
 }
 
 fn check_ready(conn: &Connection) -> Result<()> {
+    ensure!(
+        !conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM DestinationState WHERE acked_gen IS NULL)",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "Retention requires publication attempt state for every destination"
+    );
     ensure!(
         conn.query_row(
             "SELECT count(*) > 0 AND NOT EXISTS (
@@ -300,6 +315,17 @@ impl RetentionMark {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pinned: bool = tx.query_one(
+            "SELECT EXISTS (
+                SELECT 1 FROM mark.Expired CROSS JOIN Versions USING (version_id) WHERE pinned = 1
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !pinned,
+            "A version selected for removal was pinned during retention"
+        );
         let latest = check_snapshot(&tx, self.data_version)?;
         proof::recheck(&tx)?;
 
@@ -371,8 +397,8 @@ fn apply_barrier(
         }
         if needs_barrier {
             tx.execute(
-                "UPDATE Destinations SET prune_barrier_gen = max(prune_barrier_gen, ?1)
-                 WHERE kind != 'detached'",
+                "UPDATE DestinationAttempts SET prune_barrier_gen = max(prune_barrier_gen, ?1)
+                 WHERE dest_id IN (SELECT dest_id FROM DestinationState WHERE kind != 'detached')",
                 [generation],
             )?;
         }

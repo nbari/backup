@@ -16,6 +16,7 @@ async fn run_and_repair_report_their_own_locked_probe_as_a_warning() -> Result<(
     let lock = || CatalogLock::try_acquire(&fx.config, "t");
     let request = || -> Result<_> {
         Ok(RunBackupRequest {
+            label: None,
             name: "t".into(),
             config_dir: fx.config.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),

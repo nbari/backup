@@ -8,7 +8,7 @@ use crate::{
     utils::{
         chunk::{ChunkHash, MAX_CHUNK_LEN},
         cutter::{Cutter, FastCdc},
-        hash::{ContentId, open_plain_at},
+        hash::{ContentHash, ContentId, open_plain_at},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -58,19 +58,48 @@ impl Sealing {
             Err(err) => return Ok(Resealed::Unread(err)),
         };
         opened()?;
-        self.reseal_opened(file, id, catalog, needed, worker)
+        let mut needed = needed;
+        self.match_opened(file, id, catalog, |hash, bytes| {
+            worker.seal(hash, bytes, &self.naming_key, &mut needed)
+        })
     }
 
-    fn reseal_opened(
+    pub(in crate::engine) fn reseal_attribute(
         &self,
-        mut file: impl Read,
+        mut input: impl Read,
         id: &ContentId,
         catalog: &SqliteCatalog,
         mut needed: impl FnMut(ChunkHash) -> Result<bool>,
         worker: &mut PackWorker,
     ) -> Result<Resealed> {
+        use std::io::{Seek, SeekFrom};
+        let mut scratch = self.scratch.file()?;
+        let matched = self.match_opened(&mut input, id, catalog, |_, bytes| {
+            scratch.write_all(bytes)?;
+            Ok(())
+        })?;
+        if !matches!(matched, Resealed::Matched) {
+            return Ok(matched);
+        }
+        scratch.seek(SeekFrom::Start(0))?;
+        self.match_opened(scratch, id, catalog, |hash, bytes| {
+            worker.seal(hash, bytes, &self.naming_key, &mut needed)
+        })
+    }
+
+    fn match_opened(
+        &self,
+        mut file: impl Read,
+        id: &ContentId,
+        catalog: &SqliteCatalog,
+        mut matched_chunk: impl FnMut(ChunkHash, &[u8]) -> Result<()>,
+    ) -> Result<Resealed> {
         let manifest = catalog.content_manifest(id)?;
-        let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
+        let mut hasher = if matches!(id, ContentId::Many(_)) {
+            id.hasher(&self.naming_key)
+        } else {
+            None
+        };
         let mut buffer = Zeroizing::new(Vec::new());
         let (mut seq, mut offset) = (0, 0_u64);
         let mut matched = true;
@@ -102,9 +131,11 @@ impl Sealing {
                         Resealed::Unread(err)
                     });
                 }
-                hasher.update(&buffer);
+                if let Some(hasher) = &mut hasher {
+                    hasher.update(&buffer);
+                }
                 if ChunkHash::of(&buffer, &self.naming_key) == chunk.hash {
-                    worker.seal(chunk.hash, &buffer, &self.naming_key, &mut needed)?;
+                    matched_chunk(chunk.hash, &buffer)?;
                 } else {
                     matched = false;
                 }
@@ -115,7 +146,7 @@ impl Sealing {
         ensure!(offset == manifest.size, "Incomplete manifest for {id}");
         match file.read_exact(&mut [0]) {
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                if matched && ContentId::from_bytes(*hasher.finalize().as_bytes()) == *id {
+                if matched && (!matches!(id, ContentId::Many(_)) || id.matches(hasher.as_ref())) {
                     Ok(Resealed::Matched)
                 } else {
                     Ok(Resealed::Changed)
@@ -137,16 +168,33 @@ impl Sealing {
         stop: &AtomicBool,
     ) -> Result<io::Result<(ContentId, Manifest)>> {
         let mut spool = self.scratch.bounded_spool(MANIFEST_MEMORY);
-        let mut hasher = blake3::Hasher::new_keyed(&self.naming_key);
         let mut cutter = FastCdc::new(gear);
         let mut size = 0_u64;
+        let mut identity = ContentId::Empty;
+        let mut hasher = None;
+        let mut first = true;
         while !stop.load(Ordering::Relaxed) {
-            let chunk = match cutter.next_chunk(&mut file) {
+            let next = if first {
+                cutter.first_chunk(&mut file)
+            } else {
+                cutter
+                    .next_chunk(&mut file)
+                    .map(|chunk| chunk.map(|bytes| (bytes, true)))
+            };
+            let (chunk, many) = match next {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(err) => return Ok(Err(err)),
             };
-            hasher.update(chunk);
+            if first && many {
+                // The cutter already knows a second chunk follows by read-ahead.
+                // Its first chunk is still in the same buffer, so start the whole
+                // hash here before advancing the cutter and reusing that buffer.
+                hasher = Some(ContentHash::hasher(&self.naming_key));
+            }
+            if let Some(hasher) = &mut hasher {
+                hasher.update(chunk);
+            }
             let hash = ChunkHash::of(chunk, &self.naming_key);
             let len = chunk.len() as u64;
             let mut row = [0; ROW_LEN];
@@ -158,6 +206,11 @@ impl Sealing {
                 .checked_add(len)
                 .context("Source content is too large")?;
             supply(hash, chunk)?;
+            if !many {
+                identity = ContentId::One(hash);
+                break;
+            }
+            first = false;
         }
         if stop.load(Ordering::Relaxed) {
             return Ok(Err(io::Error::new(
@@ -166,7 +219,9 @@ impl Sealing {
             )));
         }
         Ok(Ok((
-            ContentId::from_bytes(*hasher.finalize().as_bytes()),
+            hasher.map_or(identity, |hash| {
+                ContentId::from_bytes(*hash.finalize().as_bytes())
+            }),
             Manifest {
                 rows: spool.finish(),
                 size,

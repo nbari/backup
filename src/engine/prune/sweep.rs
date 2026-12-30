@@ -707,6 +707,7 @@ mod tests {
             fs::write(source.join("file"), bytes)?;
             let keys = wkey::cached_keys(&cfg, "t")?;
             run(RunBackupRequest {
+                label: None,
                 name: "t".into(),
                 config_dir: cfg.clone(),
                 ignore_rules: IgnoreRules::backupignore_only(),

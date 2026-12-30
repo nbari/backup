@@ -13,8 +13,10 @@ and keeps the confirmed image for all pack reads.
 
 `restore --stdout` requires an exact regular-file target. It pages the file's
 manifest in sequence, tries counted copies first, and uses the same encoding
-digest and authenticated chunk opener as directory restore. It checks file
-length and the keyed content digest before emitting the final chunk. A
+digest and authenticated chunk opener as directory restore. Location pages
+for standard output and indirect attributes include only present packs.
+Standard output checks file length and the keyed content digest before
+emitting the final chunk. A
 bounded channel feeds the verified chunks to a writer thread so Ctrl-C can
 release the catalog and scratch while output is blocked. A failed chunk or
 stdout write returns an incomplete-output error. Streaming from a local
@@ -59,6 +61,8 @@ and a temporary file that is not published is removed), which works relative to 
 directory of the backup or replaces a link that leads to one (known by device
 and file number), and never replaces what exists unless `--overwrite` is given
 (then a file, a link, or a pipe where a pipe is recorded, by a rename).
+If a resource fork fails to write or fails read-back, restore requires
+confirmed removal of the fork before placing the staged file.
 Without it, a file, a link or a pipe is put in place by a rename that does
 not replace (`renameat_with` and `NOREPLACE` on Linux and macOS), or by a
 hard link and the removal of the temporary name where the system (FreeBSD)
@@ -82,7 +86,9 @@ content read once from a descriptor opened (by name, without following a
 link, with `O_NONBLOCK`, without taking a terminal) and checked to be the
 regular file looked at, and compared by the keyed digest
 (`Output::examine`, `Output::keep`); it is used for the other names of its
-content, so nothing is fetched for it. Anything else, a file the restorer
+content, so its body is read locally. Restore checks a native large
+attribute against the stored keyed identity before fetching its chunks.
+Anything else, a file the restorer
 may not read included, is left alone and reported. The tree below
 `--into` has to stay as it is while a restore runs: the restore holds
 descriptors, not the way to them, so a directory another user moves
@@ -108,15 +114,34 @@ root of the chosen version, a recorded ACL is not trusted. The authenticated
 recovery reader already checks the sets one at a time in the catalog image,
 and the restore scratch database does not copy them.
 
+An attribute value larger than 64 KiB is stored as content. The set hash
+covers the big-endian item framing and the indirect content identities in
+item order. Restore keeps those bindings across replans. An unread indirect
+value can trigger the same bounded catalog refresh as an unread file body,
+including when the selection has only directories. The catalog set limit is
+8 MiB, with only framing counted for indirect items. Restore verifies each
+indirect value into private scratch and uses bounded positional I/O for macOS
+resource forks. Restore lists unreadable stored sets by path and indirect
+values it could not read, apply or verify by path and item, including when
+the file body was restored. Directory
+settlement replaces the preparation attempt’s list after it successfully
+loads the set. Exit status 4 also applies when the chunks restore could not
+read for a file are all recorded as accepted losses. With `--stdout`, it
+applies when the chunk that stops the stream has an accepted loss.
+Each unreadable indirect value reports whether its unresolved chunks include
+accepted loss, newly missing data, or both.
+
 `restore::metadata` gives ordinary attributes on the source system only.
 Incomplete sets don't prove that other names were absent. On Linux, staging
 and new directories are stripped of inherited POSIX ACLs before use.
 A directory's default ACL is given at settlement. Files receive content,
 ordinary attributes, ownership, and then access ACL and mode, with read-back
-before the modification time. If the access ACL is unknown or cannot be
-given and confirmed with the correct owner, group and mode, the restore tries
-to leave only the recorded owner's permission bits, with no set-id bits.
-The existing wider-mode rule applies. Native macOS and FreeBSD ACLs and
+before the modification time. An unsupported ACL payload is preserved in the
+catalog and reported on restore. When a captured POSIX access ACL cannot be
+applied, plain mode uses the owning-group permissions limited by the mask. A
+value that cannot establish safe group permissions gives the group no access.
+An unknown or unconfirmed capture can require owner-only permissions. The
+existing wider-mode rule applies. Native macOS and FreeBSD ACLs and
 server-enforced permissions are not under this guarantee.
 
 When the record looked, repeat comparisons include the ordinary attributes and
@@ -148,13 +173,15 @@ groups, the owner, the owning group and others, honoring recorded named
 denials. Never-read, unknown and unsupported
 ACLs use only the mode check. A refusal due to ACL grants says so.
 
-A shared inode requires the same metadata to be given, even if it was
-recorded differently (a legacy record and a complete record without
-attributes can match). Names with conflicting metadata can still copy the
+A shared inode requires the same content and metadata to be given. Metadata
+can match even if recorded differently (a legacy record and a complete record
+without attributes can match). Names with conflicting metadata can still copy the
 verified content. Notices distinguish left alone, corrected, could not be
-given, unread after a retry, and invalid. Counts by kind include up to four
-escaped paths and no values; metadata loss alone is nonfatal as for an owner
-that could not be given.
+given, unread after a retry, and invalid. Restore lists each stored
+attribute it could not apply with its escaped path, type and name. Inline
+attribute refusals leave the exit status unchanged. Unread attribute sets
+or unread or unapplied large values make the restore incomplete. The
+summary includes up to four escaped paths per kind of notice.
 
 ## Export
 

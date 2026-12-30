@@ -262,6 +262,7 @@ async fn quiet_repeat(cfg: &Path, src: &Path, prefix: &str, previous: i64) -> Re
     disconnect(Fault::Recovers, prefix, &time);
     let run = actions::run::handle(
         actions::Action::Run {
+            label: None,
             strict: false,
             s3_limits: Vec::new(),
             json: false,

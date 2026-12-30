@@ -104,7 +104,7 @@ async fn a_later_survivor_parks_the_bound_pack_until_both_new_witnesses() -> Res
     let report = clean(&fx, 1).await?;
     let parked = fx.catalog()?.delete_attempt(row.ident, row.attempt)?;
     let barrier: i64 = db.query_row(
-        "SELECT prune_barrier_gen FROM Destinations WHERE dest_id = ?",
+        "SELECT prune_barrier_gen FROM DestinationState WHERE dest_id = ?",
         [dest.id],
         |r| r.get(0),
     )?;
@@ -256,7 +256,7 @@ async fn key_only_never_upgrades_and_abandon_only_cancels_the_attempt() -> Resul
     pass(&fx, |_| {}, ActionAt::Abandon(attempt), clock(1)).await?;
     let cancelled: bool = db.query_row(
         "SELECT NOT i.active AND i.state='cancelled' AND c.state='retiring' AND d.prune_barrier_gen >= c.retired_gen
-         FROM DeleteIntents i JOIN Destinations d USING(ident) JOIN Packs p USING(hash)
+         FROM DeleteIntents i JOIN DestinationState d USING(ident) JOIN Packs p USING(hash)
          JOIN PackCopies c USING(pack_id,dest_id) WHERE i.receipt = ?", [parked.receipt], |r| r.get(0))?;
     let store = open_store(&dest, &fx.namespace, None)?;
     let present = store.head(&key).await?.is_some();

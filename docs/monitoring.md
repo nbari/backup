@@ -324,8 +324,8 @@ backup status mybackup --s3-limit 2 100G --json
 
 The first warning is at 80% and the second at or above 100%. The usage
 figure counts recorded packs including retiring copies, acknowledged
-manifests once per object, the minimum size of each acknowledged head,
-and the marker. Catalog pieces, extra bytes in heads with recipient slots,
+manifests and recorded catalog pieces once per object, the minimum size of
+each acknowledged head, and the marker. Extra bytes in heads with recipient slots,
 unconfirmed and untracked objects, other backups, older object versions and
 unfinished uploads are outside that count. Without a limit, `status` still
 shows recorded S3 usage and estimated growth. An unmatched S3 destination
@@ -336,7 +336,9 @@ among its ten most recent nonempty publication generations associated with
 completed runs. It excludes the first completed run's generation and each
 destination's first recorded generation with pack writes, including a first
 fill by `verify --repair`. Runs waiting on the same publication generation
-share a total. The catalog records when it confirmed copies, so resumed
+share a total. Pin and label edits leave the run's generation for this
+estimate in place, including after a version is pruned. The catalog records
+when it confirmed copies, so resumed
 writes and later backfill can count with the run of that generation. Removed
 copies, catalog objects, filesystem overhead and temporary files are outside
 the growth estimate.

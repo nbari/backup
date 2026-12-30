@@ -216,6 +216,7 @@ impl Fixture {
 pub(crate) async fn run_in(cfg: &Path) -> Result<()> {
     let keys = wkey::cached_keys(cfg, "t")?;
     run(RunBackupRequest {
+        label: None,
         name: "t".to_string(),
         config_dir: cfg.to_path_buf(),
         ignore_rules: IgnoreRules::backupignore_only(),

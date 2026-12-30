@@ -30,6 +30,7 @@ pub struct FastCdc<'a> {
     filled: usize,
     cut: usize,
     eof: bool,
+    lookahead: Option<u8>,
 }
 
 impl<'a> FastCdc<'a> {
@@ -41,7 +42,40 @@ impl<'a> FastCdc<'a> {
             filled: 0,
             cut: 0,
             eof: false,
+            lookahead: None,
         }
+    }
+
+    /// Return the first chunk and whether at least one byte follows it.
+    pub(crate) fn first_chunk(
+        &mut self,
+        reader: &mut dyn Read,
+    ) -> io::Result<Option<(&[u8], bool)>> {
+        self.cut = self.find_cut(reader)?;
+        if self.cut == 0 {
+            return Ok(None);
+        }
+        if self.cut == self.filled && !self.eof {
+            let mut byte = [0];
+            loop {
+                match reader.read(&mut byte) {
+                    Ok(0) => self.eof = true,
+                    Ok(1) => self.lookahead = byte.first().copied(),
+                    Ok(_) => return Err(io::Error::other("Invalid chunk read length")),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+                break;
+            }
+        }
+        let bytes = self
+            .buffer
+            .get(..self.cut)
+            .ok_or_else(|| io::Error::other("Invalid first chunk extent"))?;
+        Ok(Some((
+            bytes,
+            self.cut < self.filled || self.lookahead.is_some(),
+        )))
     }
 
     fn read_more(&mut self, reader: &mut dyn Read) -> io::Result<()> {
@@ -110,6 +144,14 @@ impl Cutter for FastCdc<'_> {
                 self.buffer.copy_within(self.cut..self.filled, 0);
             }
             self.filled -= self.cut;
+        }
+        if let Some(byte) = self.lookahead.take() {
+            let first = self
+                .buffer
+                .first_mut()
+                .ok_or_else(|| io::Error::other("Missing chunk read buffer"))?;
+            *first = byte;
+            self.filled = 1;
         }
         self.cut = self.find_cut(reader)?;
         Ok(self
@@ -185,6 +227,38 @@ mod tests {
         bytes: &'a [u8],
         limit: usize,
         interrupt: bool,
+    }
+
+    #[test]
+    fn first_maximum_chunk_keeps_the_lookahead_in_the_stream() -> io::Result<()> {
+        let key = [11; 32];
+        let gear = gear_table(&key);
+        let fill = uncut_bytes(&key)
+            .next()
+            .ok_or_else(|| io::Error::other("Missing uncut byte"))?;
+        let mut bytes = vec![fill; MAX_CHUNK_LEN];
+        let mut cutter = FastCdc::new(&gear);
+        let mut exactly_one = bytes.as_slice();
+        assert_eq!(
+            cutter
+                .first_chunk(&mut exactly_one)?
+                .map(|(b, more)| (b.len(), more)),
+            Some((MAX_CHUNK_LEN, false))
+        );
+        assert!(cutter.next_chunk(&mut exactly_one)?.is_none());
+
+        bytes.push(9);
+        let mut cutter = FastCdc::new(&gear);
+        let mut with_tail = bytes.as_slice();
+        assert_eq!(
+            cutter
+                .first_chunk(&mut with_tail)?
+                .map(|(b, more)| (b.len(), more)),
+            Some((MAX_CHUNK_LEN, true))
+        );
+        assert_eq!(cutter.next_chunk(&mut with_tail)?, Some(&[9][..]));
+        assert!(cutter.next_chunk(&mut with_tail)?.is_none());
+        Ok(())
     }
 
     impl Read for ShortReads<'_> {

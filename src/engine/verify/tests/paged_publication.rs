@@ -434,7 +434,7 @@ async fn a_prune_publication_proves_its_inherited_pieces_or_starts_afresh() -> R
             let (piece, baseline, dest) = inherited_piece_at(&fx).await?;
             let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
             db.execute(
-                "UPDATE Destinations SET prune_barrier_gen = ?1 WHERE dest_id = ?2",
+                "UPDATE DestinationAttempts SET prune_barrier_gen = ?1 WHERE dest_id = ?2",
                 rusqlite::params![i64::try_from(baseline + 1)?, dest],
             )?;
             // The head of the attempt that inherits the piece is never sent.
@@ -1274,7 +1274,7 @@ async fn resume_after_withdrawal(stale: bool) -> Result<()> {
             // Leave a stale attempt behind to exercise resume's independent credit check.
             let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
             db.execute(
-                "UPDATE Destinations SET acked_gen = 0, acked_state_digest = NULL WHERE dest_id = ?1",
+                "UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL WHERE dest_id = ?1",
                 [id],
             )?;
             assert_eq!(catalog.pending_paged_publications()?, [pending]);

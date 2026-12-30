@@ -1032,6 +1032,7 @@ mod tests {
         .recovery_phrase;
         let keys = wkey::cached_keys(&cfg, "t")?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),

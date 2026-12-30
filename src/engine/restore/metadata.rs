@@ -1,8 +1,11 @@
 //! Restore policy for the catalog's extended metadata, independent of names.
 
-use super::output::{mode_for, permissions_of, set_mode};
+use super::{
+    AttributeFailure,
+    output::{mode_for, permissions_of, set_mode},
+};
 use crate::{
-    db::sqlite::{RestoreAttributes, RestoreEntry, SqliteCatalog},
+    db::sqlite::{RestoreAttributes, RestoreEntry},
     utils::{
         attributes::{
             self,
@@ -12,11 +15,12 @@ use crate::{
         stat::Attributes,
     },
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::{
+    collections::BTreeMap,
     fs::File,
     os::fd::{AsFd, BorrowedFd},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 
@@ -66,13 +70,14 @@ const CORRECTED_PLAIN: u16 = 512;
 const CORRECTED_ACL: u16 = 1024;
 const UNREAD: u16 = 2048;
 const PRIVATE: u16 = 4096;
+const INDIRECT_UNREAD: u16 = 8192;
 
-const KINDS: [(u16, &str); 13] = [
+const KINDS: [(u16, &str); 14] = [
     (PLAIN, "plain attributes could not be given"),
     (ACCESS_LOST, "access ACL could not be given"),
     (
         PRIVATE,
-        "access ACL could not be given: private to its owner",
+        "access ACL could not be given: safe plain permissions used",
     ),
     (DEFAULT_LOST, "default ACL could not be given"),
     (INVALID, "attribute set was invalid"),
@@ -90,6 +95,10 @@ const KINDS: [(u16, &str); 13] = [
     (CORRECTED_PLAIN, "existing plain attributes corrected"),
     (CORRECTED_ACL, "existing ACL corrected"),
     (UNREAD, "attribute set could not be read"),
+    (
+        INDIRECT_UNREAD,
+        "stored attribute values could not be restored",
+    ),
 ];
 
 impl Problems {
@@ -131,17 +140,89 @@ impl Problems {
     pub(super) fn set_unavailable(self) -> bool {
         self.0 & (INVALID | UNREAD) != 0
     }
+
+    pub(super) fn with_capture(self, record: RestoreAttributes) -> Self {
+        Self((self.0 & !INCOMPLETE) | if record.missing != 0 { INCOMPLETE } else { 0 })
+    }
 }
 
+#[derive(Clone, Default)]
+struct UnreadAttributes {
+    set: bool,
+    values: Vec<UnreadValue>,
+}
+
+pub(super) type UnreadValue = (u8, Vec<u8>, AttributeFailure);
+
 #[derive(Default)]
-pub(super) struct Notices(Mutex<[(usize, Vec<String>); KINDS.len()]>);
+pub(super) struct Notices {
+    general: Mutex<[(usize, Vec<String>); KINDS.len()]>,
+    unread: Mutex<BTreeMap<PathBuf, UnreadAttributes>>,
+}
 
 impl Notices {
+    pub(super) fn report_unread(&self, report: &mut super::RestoreReport) {
+        let mut all = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        for (path, failure) in std::mem::take(&mut *all) {
+            report.unread_attribute_values.extend(
+                failure
+                    .values
+                    .into_iter()
+                    .map(|(kind, name, failure)| (path.clone(), kind, name, failure)),
+            );
+            if failure.set {
+                report.unread_attribute_sets.push(path);
+            }
+        }
+    }
+
+    pub(super) fn note_unread(&self, path: &Path, metadata: &Metadata) {
+        let mut all = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        if metadata.record.id.is_some() && metadata.invalid {
+            // A failed lookup or decode cannot settle the previous item failures.
+            all.entry(path.to_path_buf()).or_default().set = true;
+        } else if metadata.indirect_unread.is_empty() && metadata.inline_unapplied.is_empty() {
+            all.remove(path);
+        } else {
+            all.insert(
+                path.to_path_buf(),
+                UnreadAttributes {
+                    set: false,
+                    values: metadata
+                        .indirect_unread
+                        .iter()
+                        .chain(&metadata.inline_unapplied)
+                        .cloned()
+                        .collect(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn note_unapplied(&self, path: &Path, values: Vec<UnreadValue>) {
+        if !values.is_empty() {
+            let mut all = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+            all.entry(path.to_path_buf())
+                .or_default()
+                .values
+                .extend(values);
+        }
+    }
+
+    pub(super) fn copy_unread(&self, from: &Path, to: &Path) {
+        let mut all = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(failure) = all.get(from).cloned() {
+            all.insert(to.to_path_buf(), failure);
+        } else {
+            all.remove(to);
+        }
+    }
+
     pub fn note(&self, path: &Path, problems: Problems) {
         if problems.0 == 0 {
             return;
         }
-        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.general.lock().unwrap_or_else(PoisonError::into_inner);
         for ((bit, _), (count, samples)) in KINDS.into_iter().zip(entries.iter_mut()) {
             if problems.0 & bit != 0 {
                 *count += 1;
@@ -156,7 +237,7 @@ impl Notices {
     }
 
     pub fn warnings(&self) -> Vec<String> {
-        let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = self.general.lock().unwrap_or_else(PoisonError::into_inner);
         KINDS
             .into_iter()
             .zip(entries.iter())
@@ -173,45 +254,107 @@ pub(super) struct Metadata {
     record: RestoreAttributes,
     set: Set,
     invalid: bool,
+    omitted: bool,
     unread: bool,
+    pub(super) indirect_unread: Vec<UnreadValue>,
+    inline_unapplied: Vec<UnreadValue>,
 }
 
 impl Metadata {
-    pub fn load(
+    pub(super) fn unapplied(&self, problems: Problems) -> Vec<UnreadValue> {
+        let mut values: Vec<_> = self
+            .set
+            .refused_indirect()
+            .into_iter()
+            .map(|name| (1, name, AttributeFailure::Unapplied))
+            .chain(
+                self.set
+                    .refused_inline()
+                    .into_iter()
+                    .map(|name| (1, name, AttributeFailure::InlineUnapplied)),
+            )
+            .collect();
+        for (kind, name, bits) in [
+            (2, ACCESS, ACCESS_LOST | PRIVATE),
+            (3, DEFAULT, DEFAULT_LOST),
+        ] {
+            if self.record.system == attributes::SYSTEM
+                && problems.0 & bits != 0
+                && self.set.acl(name).is_some()
+            {
+                values.push((kind, Vec::new(), AttributeFailure::InlineUnapplied));
+            }
+        }
+        values
+    }
+
+    pub async fn load(
         record: RestoreAttributes,
-        catalog: &SqliteCatalog,
-        hash: Option<crate::utils::hash::ContentId>,
+        reader: &super::stream::ChunkReader<'_>,
+        context: Option<&super::Context<'_>>,
+        hash: Option<[u8; 32]>,
         mode: u32,
-    ) -> Self {
+    ) -> Result<Self> {
         let access = i64::from(record.access) == attributes::RECORDED;
         let default = i64::from(record.default) == attributes::RECORDED;
         if record == RestoreAttributes::default() {
-            return Self::default();
+            return Ok(Self::default());
         }
         let mut unread = false;
+        let mut unsupported = false;
+        let mut indirect_unread = Vec::new();
+        let mut inline_unapplied = Vec::new();
         let set = match (record.id, hash) {
             (Some(id), Some(hash)) => {
-                let bytes = catalog.restore_attribute_set(id, hash).or_else(|err| {
+                let catalog = reader.catalog;
+                let stored = catalog.restore_attribute_set(id, hash).or_else(|err| {
                     if invalid_set_read(&err) {
                         Err(err)
                     } else {
                         catalog.restore_attribute_set(id, hash)
                     }
                 });
-                unread = bytes.as_ref().is_err_and(|err| !invalid_set_read(err));
-                bytes.ok().and_then(|bytes| {
-                    Set::checked(bytes, record.system, mode, access, default).ok()
-                })
+                unread = stored.as_ref().is_err_and(|err| !invalid_set_read(err));
+                match stored {
+                    Ok(stored) => {
+                        let loaded = load_items(
+                            reader,
+                            context,
+                            &stored.data,
+                            stored.bindings,
+                            record.system,
+                            mode,
+                        )
+                        .await?;
+                        if let Some(loaded) = loaded {
+                            unsupported = loaded.omitted;
+                            indirect_unread = loaded.indirect_unread;
+                            inline_unapplied = loaded.inline_unapplied;
+                            Some(loaded.set)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                }
             }
             (None, _) if !access && !default => Some(Set::default()),
             _ => None,
         };
-        Self {
+        Ok(Self {
             record,
             invalid: set.is_none(),
+            omitted: unsupported,
             unread,
+            indirect_unread,
+            inline_unapplied,
             set: set.unwrap_or_default(),
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_native_value(&self, name: &[u8]) -> Option<Vec<u8>> {
+        self.set.test_value(name)
     }
 
     fn problems(&self) -> Problems {
@@ -219,7 +362,10 @@ impl Metadata {
         if self.invalid {
             bits |= if self.unread { UNREAD } else { INVALID };
         }
-        if self.set.omitted() {
+        if !self.indirect_unread.is_empty() {
+            bits |= INDIRECT_UNREAD;
+        }
+        if self.omitted || self.set.omitted() {
             bits |= OMITTED;
         }
         if self.record.missing != 0 {
@@ -233,20 +379,24 @@ impl Metadata {
     }
 
     fn complete(&self) -> bool {
-        self.check_plain() && i64::from(self.record.state) == attributes::COMPLETE
+        self.check_plain()
+            && i64::from(self.record.state) == attributes::COMPLETE
+            && !self.omitted
+            && self.indirect_unread.is_empty()
     }
 
-    fn lost(&self, state: u8) -> bool {
+    fn lost(&self, state: u8, name: &[u8]) -> bool {
         !matches!(i64::from(state), 0 | attributes::ABSENT)
             && (i64::from(state) != attributes::RECORDED
                 || self.record.carried
                 || self.invalid
-                || !restore::POSIX)
+                || !restore::POSIX
+                || self.set.acl(name).is_none())
     }
 
     fn access(&self, wanted: &Attributes, stat: &rustix::fs::Stat) -> Access<'_> {
         let state = i64::from(self.record.access);
-        if self.invalid || self.lost(self.record.access) {
+        if self.invalid || self.lost(self.record.access, ACCESS) {
             Access::Private
         } else if state != attributes::RECORDED {
             Access::Mode
@@ -260,9 +410,10 @@ impl Metadata {
     }
 
     fn default_acl(&self) -> Option<&[u8]> {
-        (i64::from(self.record.default) == attributes::RECORDED && !self.lost(self.record.default))
-            .then(|| self.set.acl(DEFAULT))
-            .flatten()
+        (i64::from(self.record.default) == attributes::RECORDED
+            && !self.lost(self.record.default, DEFAULT))
+        .then(|| self.set.acl(DEFAULT))
+        .flatten()
     }
 
     pub fn legacy(&self) -> bool {
@@ -280,7 +431,7 @@ impl Metadata {
             || !restore::POSIX
             || self.record.system != attributes::SYSTEM
             || self.invalid
-            || self.lost(self.record.access)
+            || self.lost(self.record.access, ACCESS)
         {
             return false;
         }
@@ -337,11 +488,11 @@ impl Metadata {
                 if !restore::acl_absent(fd, ACCESS) {
                     problems.0 |= DIFFERENT_ACL;
                 }
-                Some(private_mode(wanted))
+                Some(self.fallback_mode(wanted, stat))
             }
         };
         if directory {
-            if self.lost(self.record.default) {
+            if self.lost(self.record.default, DEFAULT) {
                 problems.0 |= DEFAULT_LOST;
             }
             if !restore::acl_matches(fd, DEFAULT, self.default_acl()) {
@@ -353,7 +504,7 @@ impl Metadata {
 
     pub fn probe_plain(&self, file: BorrowedFd<'_>, stage: BorrowedFd<'_>) -> bool {
         if let Some(value) = self.set.acl(ACCESS)
-            && !self.lost(self.record.access)
+            && !self.lost(self.record.access, ACCESS)
             && !restore::acl_absent(file, ACCESS)
             && !(restore::write_acl(stage, ACCESS, value) && restore::open_acl_to_owner(stage))
         {
@@ -369,30 +520,30 @@ impl Metadata {
         name: &[u8],
         value: &[u8],
         problems: &mut Problems,
-    ) -> bool {
-        let (given, plain) = self.set.write_priority_acl(fd, name, value);
+    ) -> Result<bool> {
+        let (given, plain) = self.set.write_priority_acl(fd, name, value)?;
         if !plain {
             problems.0 |= PLAIN;
         }
-        given
+        Ok(given)
     }
 
-    pub fn write_plain(&self, fd: BorrowedFd<'_>, existing: bool) -> Problems {
+    pub fn write_plain(&self, fd: BorrowedFd<'_>, existing: bool) -> Result<Problems> {
         let mut problems = self.problems();
-        if self.check_plain() && !self.set.write_plain(fd, existing && self.complete()) {
+        if self.check_plain() && !self.set.write_plain(fd, existing && self.complete())? {
             problems.0 |= PLAIN;
         }
-        problems
+        Ok(problems)
     }
 
-    pub fn write_default(&self, fd: BorrowedFd<'_>, problems: &mut Problems) {
+    pub fn write_default(&self, fd: BorrowedFd<'_>, problems: &mut Problems) -> Result<()> {
         if self.legacy() {
-            return;
+            return Ok(());
         }
         let given = match self.default_acl() {
             Some(value) => {
                 if restore::acl_matches(fd, DEFAULT, Some(value))
-                    || (self.give_acl(fd, DEFAULT, value, problems)
+                    || (self.give_acl(fd, DEFAULT, value, problems)?
                         && restore::acl_matches(fd, DEFAULT, Some(value)))
                 {
                     true
@@ -401,11 +552,12 @@ impl Metadata {
                     false
                 }
             }
-            None => restore::clear_acl(fd, DEFAULT) && !self.lost(self.record.default),
+            None => restore::clear_acl(fd, DEFAULT) && !self.lost(self.record.default, DEFAULT),
         };
         if !given {
             problems.0 |= DEFAULT_LOST;
         }
+        Ok(())
     }
 
     pub fn fill_directory(
@@ -419,7 +571,7 @@ impl Metadata {
         let mut problems = self.problems();
         let mut added = false;
         if self.check_plain() {
-            let (new, different, refused) = self.set.fill_plain(fd);
+            let (new, different, refused) = self.set.fill_plain(fd)?;
             added = new;
             if different {
                 problems.0 |= DIFFERENT_PLAIN;
@@ -432,7 +584,7 @@ impl Metadata {
             fd,
             DEFAULT,
             self.default_acl(),
-            self.lost(self.record.default),
+            self.lost(self.record.default, DEFAULT),
         );
         default.note(&mut problems, DEFAULT_LOST);
         added |= default == Fill::Added;
@@ -455,7 +607,12 @@ impl Metadata {
                     (limited & !0o6000, Fill::Refused)
                 }
             }
-            Access::Private if absent => (limited, Fill::Refused),
+            Access::Private if absent => {
+                if self.captured_access() {
+                    limited &= self.fallback_mode(wanted, stat);
+                }
+                (limited, Fill::Refused)
+            }
             Access::Mode | Access::Recorded(_) | Access::Private => (limited, Fill::Local),
         };
         outcome.note(&mut problems, ACCESS_LOST);
@@ -490,6 +647,27 @@ impl Metadata {
         Fill::Refused
     }
 
+    fn captured_access(&self) -> bool {
+        !self.invalid
+            && !self.record.carried
+            && i64::from(self.record.access) == attributes::RECORDED
+    }
+
+    fn fallback_mode(&self, wanted: &Attributes, stat: &rustix::fs::Stat) -> u32 {
+        if self.captured_access() {
+            let mut plain = *wanted;
+            let group = self
+                .set
+                .acl(ACCESS)
+                .and_then(restore::owning_group)
+                .unwrap_or(0);
+            plain.mode = (plain.mode & !0o6070) | group;
+            mode_for(&plain, stat.st_uid, stat.st_gid)
+        } else {
+            private_mode(wanted)
+        }
+    }
+
     pub fn set_access(
         &self,
         file: &File,
@@ -512,7 +690,7 @@ impl Metadata {
                     return Ok(mode);
                 }
                 Access::Recorded(value) => {
-                    if self.give_acl(fd, ACCESS, value, problems)
+                    if self.give_acl(fd, ACCESS, value, problems)?
                         && set_mode(file, mode).is_ok()
                         && restore::acl_matches(fd, ACCESS, Some(value))
                     {
@@ -526,6 +704,14 @@ impl Metadata {
                 }
                 Access::Private => {}
             }
+            // Only widen to the safe plain mode after removing any ACL left
+            // by the failed application.
+            if restore::clear_acl(fd, ACCESS) {
+                let fallback = self.fallback_mode(wanted, stat);
+                set_mode(file, fallback)?;
+                problems.0 |= PRIVATE;
+                return Ok(fallback);
+            }
         }
         problems.0 |= PRIVATE;
         let private = private_mode(wanted);
@@ -537,6 +723,235 @@ impl Metadata {
             rustix::fs::fstat(file)?;
         }
         Ok(private)
+    }
+}
+
+struct LoadedItems {
+    set: Set,
+    omitted: bool,
+    indirect_unread: Vec<UnreadValue>,
+    inline_unapplied: Vec<UnreadValue>,
+}
+
+async fn load_items(
+    reader: &super::stream::ChunkReader<'_>,
+    context: Option<&super::Context<'_>>,
+    data: &[u8],
+    bindings: Vec<(u32, crate::utils::hash::ContentId)>,
+    system: u8,
+    mode: u32,
+) -> Result<Option<LoadedItems>> {
+    use crate::utils::attributes::encoding::catalog;
+    let Ok(items) = catalog::read(data) else {
+        return Ok(None);
+    };
+    let mut unavailable = Vec::new();
+    let mut values = Vec::new();
+    let mut omitted = false;
+    let mut scratch = None;
+    let mut offset = 0_u64;
+    for (index, id) in bindings {
+        let Some(item) = items.get(index as usize) else {
+            return Ok(None);
+        };
+        let Some(name) = catalog::native_name(item, system)
+            .filter(|_| item.kind == 1 && system == attributes::SYSTEM)
+        else {
+            omitted = true;
+            unavailable.push((item.kind, item.name.to_vec(), AttributeFailure::Unapplied));
+            continue;
+        };
+        let end = offset
+            .checked_add(item.size)
+            .context("Attribute scratch offset overflow")?;
+        let file = match &mut scratch {
+            Some(file) => file,
+            none => none.insert(reader.attribute_scratch()?),
+        };
+        let local = match reader.existing {
+            Some(existing) => read_existing_value(
+                existing,
+                name,
+                item.size,
+                id,
+                reader.key_material.1,
+                file,
+                offset,
+            )?,
+            None => false,
+        };
+        let failure = if local {
+            None
+        } else {
+            read_indirect(reader, context, id, item.size, file, offset).await?
+        };
+        if let Some(failure) = failure {
+            unavailable.push((item.kind, item.name.to_vec(), failure));
+        } else {
+            values.push(restore::Indirect::new(
+                name.to_vec(),
+                item.name.to_vec(),
+                offset,
+                item.size,
+            ));
+            offset = end;
+        }
+    }
+    let (bytes, omitted_inline) = catalog::native(&items, system, mode);
+    Ok(Set::supported(bytes, scratch.map(|file| (file, values)))
+        .ok()
+        .map(|set| LoadedItems {
+            set,
+            omitted: omitted || !omitted_inline.is_empty(),
+            indirect_unread: unavailable,
+            inline_unapplied: omitted_inline
+                .into_iter()
+                .map(|(kind, name)| (kind, name, AttributeFailure::InlineUnapplied))
+                .collect(),
+        }))
+}
+
+fn read_existing_value(
+    existing: &File,
+    name: &[u8],
+    size: u64,
+    id: crate::utils::hash::ContentId,
+    naming_key: &[u8; 32],
+    scratch: &mut File,
+    offset: u64,
+) -> Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let Ok(mut input) = attributes::read_native(existing.as_fd(), name, size) else {
+        return Ok(false);
+    };
+    let Some(mut hasher) = id.hasher(naming_key) else {
+        return Ok(false);
+    };
+    scratch
+        .seek(SeekFrom::Start(offset))
+        .context("cannot seek attribute scratch")?;
+    let mut buffer = zeroize::Zeroizing::new(vec![0; crate::utils::attributes::resource::BLOCK]);
+    let mut remaining = size;
+    while remaining != 0 {
+        let count = usize::try_from(remaining.min(buffer.len() as u64))?;
+        let bytes = buffer.split_at_mut(count).0;
+        if input.read_exact(bytes).is_err() {
+            return Ok(false);
+        }
+        hasher.update(bytes);
+        scratch
+            .write_all(bytes)
+            .context("cannot write attribute scratch")?;
+        remaining -= count as u64;
+    }
+    Ok(id.matches(Some(&hasher)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_native_value_is_reused_only_for_its_keyed_identity() -> Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    let existing = tempfile::tempfile()?;
+    let mut scratch = tempfile::tempfile()?;
+    let name: &[u8] = if attributes::SYSTEM == 3 {
+        b"note"
+    } else {
+        b"user.note"
+    };
+    let bytes = b"contents of an existing attribute";
+    let key = [9; 32];
+    let other = [7; 32];
+    attributes::test_set_native(existing.as_fd(), name, bytes)?;
+    let id = crate::utils::hash::blake3_keyed_bytes(bytes, &key);
+    let size = bytes.len() as u64;
+    assert!(read_existing_value(
+        &existing,
+        name,
+        size,
+        id,
+        &key,
+        &mut scratch,
+        0
+    )?);
+    scratch.rewind()?;
+    let mut read = Vec::new();
+    scratch.read_to_end(&mut read)?;
+    assert_eq!(read, bytes);
+    assert!(!read_existing_value(
+        &existing,
+        name,
+        size,
+        id,
+        &other,
+        &mut scratch,
+        0
+    )?);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_restore_value_gap_does_not_report_incomplete_source_capture() {
+    let metadata = Metadata {
+        record: RestoreAttributes {
+            state: 1,
+            system: attributes::SYSTEM,
+            ..RestoreAttributes::default()
+        },
+        indirect_unread: vec![(1, b"user.note".to_vec(), AttributeFailure::Missing)],
+        ..Metadata::default()
+    };
+    assert!(!metadata.complete());
+    assert_eq!(metadata.problems().0, INDIRECT_UNREAD);
+}
+
+async fn read_indirect(
+    reader: &super::stream::ChunkReader<'_>,
+    context: Option<&super::Context<'_>>,
+    id: crate::utils::hash::ContentId,
+    size: u64,
+    file: &mut File,
+    offset: u64,
+) -> Result<Option<AttributeFailure>> {
+    use super::{
+        planned::{ReadFor, local_scratch_error, replacement},
+        stream::ScratchWrite,
+    };
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))
+        .context("cannot seek attribute scratch")?;
+    let mut failure = match reader.attribute(id, size, &mut *file).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(failure)) => failure,
+        Err(err) if err.is::<ScratchWrite>() || local_scratch_error(&err) => return Err(err),
+        Err(_) => AttributeFailure::Missing,
+    };
+    let Some(context) = context else {
+        return Ok(Some(failure));
+    };
+    let mut index = 0;
+    loop {
+        let Some(image) = replacement(context, index, ReadFor::Attribute).await? else {
+            return Ok(Some(failure));
+        };
+        let replacement = super::stream::ChunkReader {
+            catalog: &image.image.catalog,
+            keys: &image.keys,
+            bindings: Some(&image.bindings),
+            ..*reader
+        };
+        file.seek(SeekFrom::Start(offset))
+            .context("cannot seek attribute scratch")?;
+        match replacement.attribute(id, size, &mut *file).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(unread)) => failure = unread,
+            Err(err) if err.is::<ScratchWrite>() || local_scratch_error(&err) => return Err(err),
+            Err(err) => {
+                tracing::debug!(error = %err, "cannot read the attribute from the refreshed catalog");
+            }
+        }
+        index += 1;
     }
 }
 
@@ -658,7 +1073,10 @@ fn a_volume_that_refuses_an_access_acl_gets_an_owner_only_mode() -> Result<()> {
         },
         set: Set::checked(data, 1, wanted.mode, true, false)?,
         invalid: false,
+        omitted: false,
         unread: false,
+        indirect_unread: Vec::new(),
+        inline_unapplied: Vec::new(),
     };
     let mut problems = Problems::default();
     let mode = restore::REFUSE_ACL_WRITE.with(|refuse| {

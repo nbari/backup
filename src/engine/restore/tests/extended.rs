@@ -354,7 +354,10 @@ async fn a_selected_set_id_does_not_adopt_reused_catalog_bytes() -> Result<()> {
     )?;
     fx.run().await?;
     let selection = select(&fx.cfg, "t", None, None)?.context("no selection")?;
-    let replacement = wire(1, b"user.example", b"replacement");
+    let replacement = crate::utils::attributes::encoding::catalog::captured(
+        &wire(1, b"user.example", b"replacement"),
+        |_, _| unreachable!(),
+    )?;
     db(&fx)?.execute(
         "UPDATE AttributeSets SET data=?1, hash=?2",
         rusqlite::params![replacement, blake3::hash(&replacement).as_bytes()],
@@ -372,7 +375,8 @@ async fn a_selected_set_id_does_not_adopt_reused_catalog_bytes() -> Result<()> {
         },
     )
     .await?;
-    assert!(report.is_complete(), "{report:#?}");
+    assert!(!report.is_complete(), "{report:#?}");
+    assert_eq!(report.unread_attribute_sets, [path_of(&fx, "file")]);
     let got = fx.restored(&out, "file");
     assert_eq!(fs::read(&got)?, b"selected contents");
     assert_eq!(mode(&got)?, 0o600);
@@ -451,7 +455,10 @@ async fn unknown_acl_or_invalid_set_does_not_hold_back_content() -> Result<()> {
         "UPDATE Entries SET attrs_id=?1 WHERE name=?2",
         rusqlite::params![conn.last_insert_rowid(), b"malformed"],
     )?;
-    let foreign = wire(2, b"user.foreign", b"not for this system");
+    let foreign = crate::utils::attributes::encoding::catalog::captured(
+        &wire(2, b"user.foreign", b"not for this system"),
+        |_, _| unreachable!(),
+    )?;
     conn.execute(
         "INSERT INTO AttributeSets(hash,data) VALUES (?1,?2)",
         rusqlite::params![blake3::hash(&foreign).as_bytes(), foreign],
@@ -464,7 +471,8 @@ async fn unknown_acl_or_invalid_set_does_not_hold_back_content() -> Result<()> {
 
     let out = fx.out("fallback");
     let report = fx.restore_all(&out).await?;
-    assert!(report.is_complete(), "{report:#?}");
+    assert!(!report.is_complete(), "{report:#?}");
+    assert_eq!(report.unread_attribute_sets, [path_of(&fx, "malformed")]);
     for name in ["unknown", "malformed", "wrong-owner", "foreign"] {
         let path = fx.restored(&out, name);
         assert_eq!(fs::read(&path)?, name.as_bytes());
@@ -635,4 +643,58 @@ fn mapped(path: &str, id: u64) -> Result<bool> {
         };
         id >= start && id - start < count
     }))
+}
+
+#[tokio::test]
+async fn unsupported_acl_payload_leaves_plain_attributes_and_safe_mode() -> Result<()> {
+    use crate::utils::attributes::encoding::catalog::{Item, write};
+    let fx = backup(1)?;
+    fx.put("file", b"contents")?;
+    fx.run().await?;
+    let conn = db(&fx)?;
+    let mut acl = named_acl(6);
+    *acl.first_mut().context("ACL version byte")? = 3;
+    let value = b"kept plain value";
+    let data = write(&[
+        Item {
+            kind: 1,
+            name: b"user.test",
+            size: value.len() as u64,
+            value: Some(value),
+        },
+        Item {
+            kind: 2,
+            name: b"",
+            size: acl.len() as u64,
+            value: Some(&acl),
+        },
+    ])?;
+    conn.execute(
+        "INSERT INTO AttributeSets(hash, data) VALUES (?1, ?2)",
+        rusqlite::params![blake3::hash(&data).as_bytes(), data],
+    )?;
+    conn.execute(
+        "UPDATE Entries SET mode = 423, attrs_id = ?1, attrs_capture = 1, attrs_system = 1,
+                            access_acl = 2, attrs_state = 1, acl_state = 1
+         WHERE name = x'66696c65'",
+        [conn.last_insert_rowid()],
+    )?;
+    fx.catalog()?.check()?;
+    let out = fx.out("unsupported-acl");
+    let report = fx.restore_all(&out).await?;
+    assert_eq!(report.version, 1);
+    assert!(report.is_complete());
+    let restored = fx.restored(&out, "file");
+    assert_eq!(fs::read(&restored)?, b"contents");
+    assert_eq!(mode(&restored)?, 0o607);
+    let mut bytes = [0; 64];
+    let got = fgetxattr(File::open(restored)?, "user.test", &mut bytes)?;
+    assert_eq!(bytes.get(..got), Some(value.as_slice()));
+    assert!(
+        report
+            .metadata_warnings
+            .iter()
+            .any(|warning| warning.contains("access ACL"))
+    );
+    Ok(())
 }

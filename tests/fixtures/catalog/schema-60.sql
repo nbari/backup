@@ -6,15 +6,33 @@ CREATE TABLE ArchivedPublicationHeads (
         PRIMARY KEY (ident, layout, gen)
     ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE AttributeContents (
+        set_id INTEGER NOT NULL REFERENCES AttributeSets(set_id) ON DELETE CASCADE,
+        item INTEGER NOT NULL CHECK (item BETWEEN 0 AND 4294967295),
+        content_id INTEGER NOT NULL REFERENCES Contents(content_id),
+        PRIMARY KEY (set_id, item)
+    ) STRICT, WITHOUT ROWID;
+
 CREATE TABLE AttributeSets (
-        set_id INTEGER PRIMARY KEY,
-        hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+        set_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (set_id > 0),
+        hash BLOB NOT NULL CHECK (length(hash) = 32),
         data BLOB NOT NULL
     ) STRICT;
 
+CREATE TABLE CatalogObjects (
+        dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('manifest', 'piece')),
+        hash BLOB NOT NULL CHECK (length(hash) = 32),
+        len INTEGER NOT NULL CHECK (len > 0),
+        first_gen INTEGER NOT NULL CHECK (first_gen > 0),
+        last_gen INTEGER NOT NULL CHECK (last_gen BETWEEN first_gen AND 4611686018427387904),
+        CHECK (kind != 'manifest' OR first_gen = last_gen),
+        PRIMARY KEY (dest_id, kind, hash, first_gen)
+    ) STRICT, WITHOUT ROWID;
+
 CREATE TABLE Chunks (
-    chunk_id INTEGER PRIMARY KEY,
-    hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (chunk_id > 0),
+    hash BLOB NOT NULL CHECK (length(hash) = 32),
     size INTEGER NOT NULL CHECK (size BETWEEN 1 AND 4194304)
 ) STRICT;
 
@@ -32,11 +50,18 @@ CREATE TABLE ContentChunks (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE Contents (
-            content_id INTEGER PRIMARY KEY,
-            hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+            content_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (content_id > 0),
+            form INTEGER NOT NULL CHECK (form IN (0, 1, 2)),
+            hash BLOB CHECK (length(hash) = 32),
+            chunk_id INTEGER REFERENCES Chunks(chunk_id),
             size INTEGER NOT NULL CHECK (size >= 0),
             chunks INTEGER NOT NULL CHECK (chunks >= 0),
-            CHECK ((size = 0) = (chunks = 0))
+            profile INTEGER NOT NULL CHECK (profile = 1),
+            CHECK (
+                (form = 0 AND hash IS NULL AND chunk_id IS NULL AND size = 0 AND chunks = 0)
+                OR (form = 1 AND hash IS NULL AND chunk_id IS NOT NULL AND size > 0 AND chunks = 1)
+                OR (form = 2 AND hash IS NOT NULL AND chunk_id IS NULL AND size > 0 AND chunks >= 2)
+            )
         ) STRICT;
 
 CREATE TABLE DeleteAttemptCounter (
@@ -73,47 +98,42 @@ CREATE TABLE DeleteIntents (
     CHECK (kind != 'head' OR object_len = 0)
 ) STRICT;
 
-CREATE TABLE Destinations (
-        dest_id INTEGER PRIMARY KEY,
-        kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3', 'detached')),
-        target TEXT NOT NULL UNIQUE,
-        endpoint TEXT,
-        region TEXT,
-        credential_ref TEXT,
-        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-        ident BLOB UNIQUE CHECK (length(ident) = 16),
-        acked_gen INTEGER NOT NULL DEFAULT 0
-            CHECK (acked_gen BETWEEN 0 AND 4611686018427387904),
+CREATE TABLE DestinationAttempts (
+        dest_id INTEGER PRIMARY KEY REFERENCES Destinations(dest_id) ON DELETE CASCADE,
+        acked_gen INTEGER NOT NULL DEFAULT 0 CHECK (acked_gen BETWEEN 0 AND 4611686018427387904),
         acked_state_digest BLOB CHECK (length(acked_state_digest) = 32),
         publication_fresh INTEGER NOT NULL DEFAULT 0 CHECK (publication_fresh IN (0, 1)),
+        pack_hold_dirty INTEGER NOT NULL DEFAULT 1 CHECK (pack_hold_dirty IN (0, 1)),
+        prune_barrier_gen INTEGER NOT NULL DEFAULT 0
+            CHECK (prune_barrier_gen BETWEEN 0 AND 4611686018427387904),
+        CHECK ((acked_gen = 0) = (acked_state_digest IS NULL))
+    ) STRICT;
+
+CREATE TABLE Destinations (
+        dest_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (dest_id > 0),
+        kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3', 'detached')),
+        target TEXT NOT NULL UNIQUE,
+        ident BLOB UNIQUE CHECK (length(ident) = 16),
+        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
         floor_gen INTEGER NOT NULL DEFAULT 0
             CHECK (floor_gen BETWEEN 0 AND 4611686018427387904),
         floor_head BLOB CHECK (length(floor_head) = 32),
-        pack_hold_dirty INTEGER NOT NULL DEFAULT 1 CHECK (pack_hold_dirty IN (0, 1)),
-        -- The earliest publication that includes the pending retention work.
-        prune_barrier_gen INTEGER NOT NULL DEFAULT 0
-            CHECK (prune_barrier_gen BETWEEN 0 AND 4611686018427387904),
-        -- The explicit Object Lock retention of an S3 destination: the mode
-        -- and a whole number of days, both or neither. Unset inherits the
-        -- bucket default.
         s3_retention_mode TEXT CHECK (s3_retention_mode IN ('COMPLIANCE', 'GOVERNANCE')),
         s3_retention_days INTEGER CHECK (s3_retention_days BETWEEN 1 AND 365),
-
+        host_can_delete INTEGER NOT NULL DEFAULT 0 CHECK (host_can_delete IN (0, 1)),
+        term_seen INTEGER NOT NULL DEFAULT 0 CHECK (term_seen >= 0),
+        size_limit INTEGER CHECK (size_limit > 0),
         CHECK ((s3_retention_mode IS NULL) = (s3_retention_days IS NULL)),
         CHECK (s3_retention_mode IS NULL OR kind IN ('s3', 'detached')),
         CHECK ((floor_gen = 0) = (floor_head IS NULL)),
-        -- Credit is had only where a head was confirmed: never above the floor.
-        CHECK (acked_gen <= floor_gen),
-        CHECK ((acked_gen = 0) = (acked_state_digest IS NULL)),
         CHECK (floor_gen = 0 OR ident IS NOT NULL),
-        -- Only a bucket, which is not enrolled yet, is without one.
         CHECK (kind = 's3' OR ident IS NOT NULL)
     ) STRICT;
 
 CREATE TABLE Encodings (
-    enc_id   INTEGER PRIMARY KEY,
-    chunk_id INTEGER NOT NULL REFERENCES Chunks(chunk_id),
-    key_id   INTEGER NOT NULL REFERENCES Keys(key_id),
+    enc_id   INTEGER PRIMARY KEY AUTOINCREMENT CHECK (enc_id > 0),
+    chunk_id INTEGER NOT NULL CHECK (chunk_id > 0),
+    key_id   INTEGER NOT NULL CHECK (key_id > 0),
     seq      INTEGER NOT NULL CHECK (seq >= 0),
     codec    INTEGER NOT NULL CHECK (codec IN (0, 1)),
     enc_len  INTEGER NOT NULL CHECK (enc_len > 0),
@@ -176,6 +196,11 @@ CREATE TABLE Entries (
             UNIQUE(path_id, name, first_version)
         ) STRICT;
 
+CREATE TABLE Excludes (
+            pattern BLOB PRIMARY KEY CHECK (length(pattern) > 0),
+            added_at INTEGER NOT NULL DEFAULT (unixepoch())
+        ) STRICT, WITHOUT ROWID;
+
 CREATE TABLE Generations (
         one INTEGER PRIMARY KEY CHECK (one = 1),
         catalog_gen INTEGER NOT NULL DEFAULT 0
@@ -205,7 +230,7 @@ CREATE TABLE KeyWraps (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE Keys (                -- one per pack key
-    key_id INTEGER PRIMARY KEY,
+    key_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (key_id > 0),
     ident  BLOB NOT NULL UNIQUE CHECK (length(ident) = 16),  -- in the wrap's AAD
     kind   TEXT NOT NULL CHECK (kind IN ('pack', 'catalog')),
     retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
@@ -216,6 +241,11 @@ CREATE TABLE LinkGroups (
         link_group INTEGER PRIMARY KEY AUTOINCREMENT,
         first_version INTEGER NOT NULL CHECK (first_version > 0)
     ) STRICT;
+
+CREATE TABLE LostChunks (
+    chunk_id INTEGER PRIMARY KEY REFERENCES Chunks(chunk_id) ON DELETE CASCADE,
+    accepted_at INTEGER NOT NULL
+) STRICT;
 
 CREATE TABLE MountPoints (
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
@@ -251,10 +281,18 @@ CREATE TABLE PackEntries (
     PRIMARY KEY (pack_id, offset)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE PackReads (
+    dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
+    pack_id INTEGER NOT NULL REFERENCES Packs(pack_id) ON DELETE CASCADE,
+    read_at INTEGER NOT NULL,
+    PRIMARY KEY (dest_id, pack_id)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE Packs (
-    pack_id INTEGER PRIMARY KEY,
-    hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+    pack_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (pack_id > 0),
+    hash BLOB NOT NULL CHECK (length(hash) = 32),
     len  INTEGER NOT NULL CHECK (len > 0 AND len <= 41943040),
+    body_len INTEGER NOT NULL CHECK (body_len BETWEEN 16 AND len),
     orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0, 1))
 ) STRICT;
 
@@ -265,8 +303,8 @@ CREATE TABLE Paths (
 
 CREATE TABLE PrunedVersions (
             version_id INTEGER PRIMARY KEY CHECK (version_id > 0),
-            needs_gen INTEGER NOT NULL
-                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905)
+            created_gen INTEGER NOT NULL
+                CHECK (created_gen BETWEEN 1 AND 4611686018427387905)
         ) STRICT;
 
 CREATE TABLE PublicationHeads (
@@ -307,6 +345,16 @@ CREATE TABLE Recipients (         -- the founding one has no slot
     slot         BLOB CHECK (length(slot) = 186)
 ) STRICT;
 
+CREATE TABLE Sources (
+            source_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (source_id > 0),
+            kind TEXT NOT NULL CHECK (kind IN ('dir', 'file')),
+            path BLOB NOT NULL,
+            explicit INTEGER NOT NULL CHECK (explicit IN (0, 1)),
+            profile INTEGER NOT NULL CHECK (profile = 1),
+            added_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            UNIQUE (kind, path)
+        ) STRICT;
+
 CREATE TABLE StatCache (
             entry_id INTEGER PRIMARY KEY REFERENCES Entries(entry_id),
             size INTEGER NOT NULL,
@@ -323,7 +371,7 @@ CREATE TABLE UnreadRoots (
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
             path BLOB NOT NULL,
             subtree INTEGER NOT NULL CHECK (subtree IN (0, 1)),
-            reason_code INTEGER NOT NULL CHECK (reason_code >= 0),
+            reason_code INTEGER NOT NULL CHECK (reason_code >= 0 OR (reason_code = -1 AND subtree = 1)),
             detail TEXT,
             unread_kind INTEGER NOT NULL DEFAULT 0 CHECK (unread_kind BETWEEN 0 AND 2),
             PRIMARY KEY (version_id, path)
@@ -335,7 +383,7 @@ CREATE TABLE Versions (
             scanned_at INTEGER,
             completed_at INTEGER,
             as_of INTEGER,
-            label TEXT,
+            label TEXT CHECK (length(CAST(label AS BLOB)) BETWEEN 1 AND 200),
             pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
             system TEXT NOT NULL DEFAULT 'linux' CHECK (system IN ('linux', 'freebsd', 'macos')),
             files_read INTEGER NOT NULL DEFAULT 0 CHECK (files_read >= 0),
@@ -343,8 +391,10 @@ CREATE TABLE Versions (
             files_unread INTEGER NOT NULL DEFAULT 0 CHECK (files_unread >= 0),
             files_torn INTEGER NOT NULL DEFAULT 0 CHECK (files_torn >= 0),
             meta_omitted INTEGER NOT NULL DEFAULT 0 CHECK (meta_omitted >= 0),
+            created_gen INTEGER NOT NULL
+                CHECK (created_gen BETWEEN 1 AND 4611686018427387905),
             needs_gen INTEGER NOT NULL
-                CHECK (needs_gen BETWEEN 1 AND 4611686018427387905),
+                CHECK (needs_gen BETWEEN created_gen AND 4611686018427387905),
             CHECK (completed_at IS NULL OR scanned_at IS NOT NULL)
         ) STRICT;
 
@@ -357,19 +407,25 @@ CREATE TABLE WriteIntents (
     PRIMARY KEY (pack_id, dest_id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE config_directories (
-            id INTEGER PRIMARY KEY,
-            path BLOB NOT NULL UNIQUE
-        ) STRICT;
+CREATE INDEX idx_catalog_objects_by_end ON CatalogObjects (dest_id, (max(0, length(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0')) - 1) * 4 + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '1') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '2') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '4') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '8')), (first_gen >> (max(0, length(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0')) - 1) * 4 + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '1') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '2') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '4') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '8'))), last_gen);
+CREATE INDEX idx_catalog_objects_by_start ON CatalogObjects (dest_id, (max(0, length(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0')) - 1) * 4 + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '1') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '2') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '4') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '8')), (first_gen >> (max(0, length(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0')) - 1) * 4 + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '1') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '2') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '4') + (substr(ltrim(printf('%x', (first_gen | last_gen) - (first_gen & last_gen)), '0'), 1, 1) >= '8'))), first_gen);
+CREATE INDEX idx_attributecontents_content ON AttributeContents(content_id);
 
-CREATE TABLE config_files (
-            id INTEGER PRIMARY KEY,
-            path BLOB NOT NULL UNIQUE
-        ) STRICT;
+CREATE UNIQUE INDEX idx_attrs_hash ON AttributeSets(hash);
+
+CREATE UNIQUE INDEX idx_chunks_hash ON Chunks(hash);
 
 CREATE INDEX idx_contentchunks_chunk ON ContentChunks(chunk_id);
 
 CREATE INDEX idx_contentchunks_distinct ON ContentChunks(content_id, chunk_id);
+
+CREATE INDEX idx_contents_chunk ON Contents(chunk_id) WHERE chunk_id IS NOT NULL;
+
+CREATE UNIQUE INDEX idx_contents_empty ON Contents(profile) WHERE form = 0;
+
+CREATE UNIQUE INDEX idx_contents_many ON Contents(hash, profile) WHERE form = 2;
+
+CREATE UNIQUE INDEX idx_contents_one ON Contents(chunk_id, profile) WHERE form = 1;
 
 CREATE INDEX idx_delete_intents_active ON DeleteIntents(active, state, kind, ident);
 
@@ -388,6 +444,12 @@ CREATE INDEX idx_ends_version ON Ends(last_version);
 
 CREATE INDEX idx_entries_active_content
         ON Entries(content_id) WHERE is_active = 1 AND content_id IS NOT NULL;
+
+CREATE INDEX idx_entries_active_attr_set ON Entries(attrs_id)
+        WHERE is_active = 1 AND attrs_id IS NOT NULL;
+
+CREATE INDEX idx_entries_active_attrs ON Entries(entry_id)
+        WHERE is_active = 1 AND attrs_id IS NOT NULL;
 
 CREATE INDEX idx_entries_attrs ON Entries(attrs_id) WHERE attrs_id IS NOT NULL;
 
@@ -419,6 +481,10 @@ CREATE INDEX idx_keywraps_recipient ON KeyWraps(recipient_id);
 CREATE INDEX idx_packcopies_destination ON PackCopies(dest_id, pack_id);
 
 CREATE UNIQUE INDEX idx_packentries_encoding ON PackEntries(enc_id, pack_id);
+
+CREATE INDEX idx_packreads_pack ON PackReads(pack_id);
+
+CREATE UNIQUE INDEX idx_packs_hash ON Packs(hash);
 
 CREATE INDEX idx_packs_orphaned ON Packs(pack_id) WHERE orphaned = 1;
 
@@ -453,6 +519,23 @@ CREATE TRIGGER archive_publication_heads BEFORE DELETE ON Destinations
         FROM PublicationHeads WHERE dest_id = OLD.dest_id;
     END;
 
+CREATE TRIGGER destination_credit_floor BEFORE UPDATE OF acked_gen ON DestinationAttempts
+    WHEN NEW.acked_gen > (SELECT floor_gen FROM Destinations WHERE dest_id = NEW.dest_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'destination credit exceeds the floor');
+    END;
+
+CREATE TRIGGER destination_floor_credit BEFORE UPDATE OF floor_gen ON Destinations
+    WHEN NEW.floor_gen < (SELECT acked_gen FROM DestinationAttempts WHERE dest_id = NEW.dest_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'destination floor is below the credited head');
+    END;
+
+CREATE TRIGGER destination_initial_attempt AFTER INSERT ON Destinations
+    BEGIN
+        INSERT INTO DestinationAttempts(dest_id) VALUES (NEW.dest_id);
+    END;
+
 CREATE TRIGGER ends_close_entry AFTER INSERT ON Ends
     BEGIN
         SELECT CASE WHEN NEW.last_version <
@@ -461,8 +544,54 @@ CREATE TRIGGER ends_close_entry AFTER INSERT ON Ends
         UPDATE Entries SET is_active = 0 WHERE entry_id = NEW.entry_id;
     END;
 
+CREATE VIEW ContentIdentities(content_id, identity) AS
+    SELECT f.content_id, CASE f.form
+        WHEN 0 THEN x'00'
+        WHEN 1 THEN CAST(x'01' || c.hash AS BLOB)
+        WHEN 2 THEN CAST(x'02' || f.hash AS BLOB)
+    END
+    FROM Contents AS f LEFT JOIN Chunks AS c USING (chunk_id);
+
+CREATE VIEW ContentMap(content_id, seq, chunk_id, offset) AS
+    SELECT content_id, seq, chunk_id, offset FROM ContentChunks
+    UNION ALL
+    SELECT content_id, 0, chunk_id, 0 FROM Contents WHERE form = 1;
+
+CREATE VIEW DestinationState AS
+        SELECT d.*, a.acked_gen, a.acked_state_digest, a.publication_fresh,
+               a.pack_hold_dirty, a.prune_barrier_gen
+        FROM Destinations AS d LEFT JOIN DestinationAttempts AS a USING (dest_id);
+
+CREATE VIEW EntryContents(entry_id, content_id) AS
+    SELECT entry_id, content_id FROM Entries WHERE content_id IS NOT NULL
+    UNION ALL
+    SELECT e.entry_id, ac.content_id FROM AttributeContents AS ac
+    JOIN Entries AS e ON e.attrs_id = ac.set_id;
+
+CREATE VIEW LiveChunks(chunk_id) AS
+    WITH needed_contents AS MATERIALIZED (SELECT content_id FROM LiveContents)
+    SELECT f.chunk_id FROM needed_contents
+    CROSS JOIN Contents AS f USING (content_id) WHERE f.form = 1
+    UNION
+    SELECT cc.chunk_id FROM needed_contents CROSS JOIN ContentChunks AS cc USING (content_id);
+
+CREATE VIEW LiveContents(content_id) AS
+    WITH selected AS MATERIALIZED (SELECT e.content_id, e.attrs_id FROM LiveEntries
+    CROSS JOIN Entries AS e USING (entry_id)),
+            sets AS (SELECT DISTINCT attrs_id AS set_id FROM selected WHERE attrs_id IS NOT NULL)
+            SELECT content_id FROM selected WHERE content_id IS NOT NULL
+            UNION
+            SELECT ac.content_id FROM sets CROSS JOIN AttributeContents AS ac USING (set_id);
+
+CREATE VIEW LiveEntries(entry_id) AS
+    SELECT e.entry_id FROM Entries AS e LEFT JOIN Ends AS x USING (entry_id)
+    WHERE (SELECT v.version_id FROM Versions AS v
+                WHERE v.version_id >= e.first_version
+                  AND v.completed_at IS NOT NULL
+                ORDER BY v.version_id LIMIT 1) <= coalesce(x.last_version, 9223372036854775807);
+
 CREATE VIEW VersionSeals AS
         SELECT HeldVersions.version_id, HeldVersions.dest_id
         FROM HeldVersions
-        JOIN Destinations ON Destinations.dest_id = HeldVersions.dest_id
-        WHERE Destinations.acked_gen >= HeldVersions.seal_gen;
+        JOIN DestinationAttempts ON DestinationAttempts.dest_id = HeldVersions.dest_id
+        WHERE DestinationAttempts.acked_gen >= HeldVersions.seal_gen;

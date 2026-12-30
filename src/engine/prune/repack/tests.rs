@@ -109,6 +109,7 @@ impl Backup {
     async fn run(&self) -> Result<i64> {
         let keys = self.keys()?;
         Ok(run(RunBackupRequest {
+            label: None,
             name: "t".into(),
             config_dir: self.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -1362,10 +1363,20 @@ async fn prune_repack_backfill_resalts_a_pack_retired_at_only_one_marker() -> Re
         let winner = by_marker(false)?;
         let moved = by_marker(sort_winner_first)?;
         // Set the destination order before any copies or versions name these rows.
+        db.execute_batch("PRAGMA defer_foreign_keys = ON; BEGIN;")?;
         db.execute(
             "UPDATE Destinations SET dest_id = 3 WHERE dest_id = ?1",
             [moved],
         )?;
+        db.execute(
+            "UPDATE DestinationAttempts SET dest_id = 3 WHERE dest_id = ?1",
+            [moved],
+        )?;
+        db.execute(
+            "UPDATE sqlite_sequence SET seq = 3 WHERE name = 'Destinations'",
+            [],
+        )?;
+        db.execute_batch("COMMIT;")?;
         let retired_dest = if moved == winner { 3 } else { winner };
         let original = backup.seed(&[KEPT, ADDED], 2).await?;
         let original_map = catalog.pack_source(original)?;
@@ -1488,7 +1499,7 @@ async fn prune_repack_uses_checked_survival_at_each_marker_and_retries_a_conflic
     for (dest, hash) in [(a.id, kept), (b.id, replacement)] {
         let witnessed: bool = db.query_row(
             "SELECT pc.recorded_gen <= d.acked_gen FROM PackCopies AS pc
-             JOIN Destinations AS d USING (dest_id) JOIN Packs USING (pack_id)
+             JOIN DestinationState AS d USING (dest_id) JOIN Packs USING (pack_id)
              WHERE d.dest_id = ?1 AND hash = ?2",
             (dest, hash.as_bytes().as_slice()),
             |row| row.get(0),
@@ -1554,7 +1565,7 @@ async fn prune_repack_keeps_confirmed_replacements_if_mark_rolls_back() -> Resul
     for hash in hashes {
         let credited: i64 = db.query_row(
             "SELECT count(*) FROM PackCopies JOIN Packs USING (pack_id)
-             JOIN Destinations USING (dest_id)
+             JOIN DestinationState USING (dest_id)
              WHERE hash = ?1 AND state = 'uploaded' AND recorded_gen <= acked_gen",
             [hash.as_bytes().as_slice()],
             |row| row.get(0),
@@ -1586,7 +1597,7 @@ async fn prune_repack_settles_a_stopped_first_put_before_retiring_its_pack() -> 
     )?;
     assert_eq!(state, ("retiring".to_owned(), 1));
     let barrier: i64 = db.query_row(
-        "SELECT max(prune_barrier_gen) FROM Destinations",
+        "SELECT max(prune_barrier_gen) FROM DestinationState",
         [],
         |row| row.get(0),
     )?;

@@ -110,6 +110,7 @@ impl Rig {
     async fn run_in(cfg: &Path, allow_absent: bool) -> Result<crate::engine::run::RunBackupResult> {
         let keys = wkey::cached_keys(cfg, "t")?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -675,6 +676,184 @@ async fn a_disk_added_again_after_a_repair_elsewhere_is_filled_anew() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn replacing_a_disk_keeps_the_old_map_without_blocking_new_seals() -> Result<()> {
+    let rig = Rig::new(&["a"], &[])?;
+    let (a, b) = (rig.disk("a"), rig.disk("b"));
+    rig.write("file", b"version one on the original disk")?;
+    let original = rig.snapshot()?;
+    let (first, _) = rig.run().await?;
+    assert!(rig.sealed("a")?.contains(&first));
+
+    set_destinations(&rig.cfg, "t", &[&b])?;
+    rig.write("file", b"version two on the replacement disk")?;
+    rig.run().await?;
+    let checked = rig.verify(true, Depth::Bytes).await?;
+    assert_eq!(checked.unrecoverable.len(), 1);
+    rig.write("file", b"version three must seal")?;
+    let (latest, _) = rig.run().await?;
+    assert!(rig.sealed("b")?.contains(&latest));
+
+    let recovered = rig.recover("replacement-host", &b).await?;
+    rig.restores_alone(&recovered, &[], &[(latest, rig.snapshot()?)])
+        .await?;
+    set_destinations(&rig.cfg, "t", &[&b, &a])?;
+    rig.restores_alone(&rig.cfg, &["b"], &[(first, original)])
+        .await?;
+    rig.write(
+        "file",
+        b"the recovered catalog can record and seal a new version",
+    )?;
+    let run = Rig::run_in(&recovered, false).await?;
+    assert_eq!(run.version, latest + 1);
+    assert!(matches!(run.destinations.as_slice(), [destination] if destination.sealed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_reseal_keeps_the_original_disk_map_for_restore() -> Result<()> {
+    use crate::engine::run::pack_testing::{HOOKS, Hooks};
+
+    let rig = Rig::new(&["a"], &[])?;
+    let (a, b) = (rig.disk("a"), rig.disk("b"));
+    rig.write("file", b"version one on the original disk")?;
+    let original = rig.snapshot()?;
+    let (first, _) = rig.run().await?;
+    assert_eq!(first, 1);
+    set_destinations(&rig.cfg, "t", &[&b])?;
+
+    let target = b.clone();
+    let repair = HOOKS
+        .scope(
+            Hooks {
+                before_write: Some(std::sync::Arc::new(move |_, hash| {
+                    let path = crate::engine::testing::pack_path(&target, hash)?;
+                    crate::storage::local::fail_space_write_at(path, rustix::io::Errno::NOSPC);
+                    Ok(())
+                })),
+                ..Hooks::default()
+            },
+            rig.verify(true, Depth::Bytes),
+        )
+        .await?;
+    assert_eq!(repair.repaired_by_reseal, 0);
+    assert_eq!(rig.count("SELECT count(*) FROM WriteIntents")?, 1);
+    assert_eq!(rig.count("SELECT count(*) FROM PackCopies")?, 0);
+
+    rig.write("file", b"new bytes cannot supply version one")?;
+    assert_eq!(rig.verify(true, Depth::Bytes).await?.unrecoverable.len(), 1);
+    set_destinations(&rig.cfg, "t", &[&b, &a])?;
+    rig.restores_alone(&rig.cfg, &["b"], &[(first, original)])
+        .await
+}
+
+#[tokio::test]
+async fn removing_the_first_disk_after_backfill_keeps_the_deleted_files_map() -> Result<()> {
+    let rig = Rig::new(&["a"], &[])?;
+    let (a, b) = (rig.disk("a"), rig.disk("b"));
+    rig.write("gone", b"only in the first version")?;
+    let original = rig.snapshot()?;
+    let (first, _) = rig.run().await?;
+    assert!(rig.sealed("a")?.contains(&first));
+
+    rig.remove("gone")?;
+    rig.write("current", b"first replacement")?;
+    rig.run().await?;
+    set_destinations(&rig.cfg, "t", &[&a, &b])?;
+    let (backfilled, _) = rig.run().await?;
+    assert_eq!(rig.held("b")?, set(&[backfilled - 1, backfilled]));
+    set_destinations(&rig.cfg, "t", &[&b])?;
+    assert_eq!(rig.verify(true, Depth::Bytes).await?.unrecoverable.len(), 1);
+    rig.write("current", b"second replacement must seal")?;
+    let (latest, _) = rig.run().await?;
+    assert!(rig.sealed("b")?.contains(&latest));
+    set_destinations(&rig.cfg, "t", &[&b, &a])?;
+    rig.restores_alone(&rig.cfg, &["b"], &[(first, original)])
+        .await
+}
+
+#[tokio::test]
+async fn a_missing_pack_on_the_only_disk_does_not_block_later_seals() -> Result<()> {
+    let rig = Rig::new(&["a"], &[])?;
+    let (a, b) = (rig.disk("a"), rig.disk("b"));
+    rig.write("file", b"only bytes in the lost pack")?;
+    let original = rig.snapshot()?;
+    let (first, _) = rig.run().await?;
+    assert!(rig.sealed("a")?.contains(&first));
+    let pack = objects(&a)?
+        .into_keys()
+        .find(|path| path.components().any(|part| part.as_os_str() == "packs"))
+        .ok_or_else(|| anyhow!("missing original pack"))?;
+    let path = a.join(pack);
+    let elsewhere = rig.tmp.path().join("missing-pack");
+    fs::rename(&path, &elsewhere)?;
+
+    rig.write("file", b"the old data cannot be resealed from this")?;
+    rig.run().await?;
+    let repair = rig.verify(true, Depth::Bytes).await?;
+    assert_eq!(repair.unrecoverable.len(), 1);
+    rig.write("file", b"another change must seal")?;
+    let (latest, _) = rig.run().await?;
+    assert!(rig.sealed("a")?.contains(&latest));
+    assert!(!rig.sealed("a")?.contains(&first));
+
+    fs::rename(elsewhere, path)?;
+    set_destinations(&rig.cfg, "t", &[&b])?;
+    set_destinations(&rig.cfg, "t", &[&b, &a])?;
+    rig.restores_alone(&rig.cfg, &["b"], &[(first, original)])
+        .await
+}
+
+#[tokio::test]
+async fn pruning_the_last_version_of_an_orphan_releases_the_map_on_repair() -> Result<()> {
+    let rig = Rig::new(&["a"], &[])?;
+    let (a, b) = (rig.disk("a"), rig.disk("b"));
+    rig.write("file", b"kept only in version one")?;
+    rig.run().await?;
+    set_destinations(&rig.cfg, "t", &[&b])?;
+    rig.write("file", b"kept on the replacement disk")?;
+    rig.run().await?;
+    rig.verify(true, Depth::Bytes).await?;
+    assert_eq!(
+        rig.count("SELECT count(*) FROM Packs WHERE orphaned = 1")?,
+        1
+    );
+
+    crate::engine::prune::run(
+        &crate::engine::prune::Request {
+            config: &rig.cfg,
+            name: "t",
+            admin: None,
+            policy: &crate::engine::prune::Retention {
+                last: 1,
+                ..Default::default()
+            },
+            limits: crate::engine::prune::RepackLimits::default(),
+            deep: false,
+            allow_large: None,
+        },
+        std::sync::Arc::new(CatalogLock::try_acquire(&rig.cfg, "t")?),
+        || Err(anyhow!("no phrase needed")),
+        |_| Ok(()),
+    )
+    .await?;
+    assert_eq!(rig.count("SELECT count(*) FROM PrunedVersions")?, 1);
+    rig.verify(true, Depth::Bytes).await?;
+    assert_eq!(
+        rig.count("SELECT count(*) FROM Packs WHERE orphaned = 1")?,
+        0
+    );
+    assert!(
+        objects(&a)?
+            .keys()
+            .any(|path| path.components().any(|part| part.as_os_str() == "packs"))
+    );
+    rig.write("file", b"new after pruning and sweeping")?;
+    let (latest, _) = rig.run().await?;
+    assert!(rig.sealed("b")?.contains(&latest));
+    Ok(())
+}
+
 /// The check before a disk goes off site, with the other disk away: the disk
 /// that is attached is checked in full, and the one that is away is a
 /// trouble (the command fails), its records left as they are.
@@ -1066,7 +1245,7 @@ async fn an_absent_disk_is_told_apart_and_completed_when_it_comes_back() -> Resu
     let b = Rig::dest_id(&rig.cfg, &rig.disk("b"))?;
     let dirty = || {
         rig.count(&format!(
-            "SELECT pack_hold_dirty FROM Destinations WHERE dest_id = {b}"
+            "SELECT pack_hold_dirty FROM DestinationState WHERE dest_id = {b}"
         ))
     };
     assert_eq!(dirty()?, 0);

@@ -1,5 +1,5 @@
 use crate::{
-    db::sqlite::{Destination, SqliteCatalog},
+    db::sqlite::{Destination, SqliteCatalog, validate_source},
     engine::{destination, lock::CatalogLock, wkey},
     storage::{
         DestinationKind, Namespace, Store,
@@ -331,23 +331,6 @@ pub fn check_name(name: &str) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Refuse a relative source: it would name a different file or directory in every
-/// working directory `run` is started from.
-///
-/// # Errors
-/// Returns an error naming the first relative path.
-pub(crate) fn ensure_absolute_sources<'a>(
-    sources: impl IntoIterator<Item = &'a PathBuf>,
-) -> Result<()> {
-    match sources.into_iter().find(|path| !path.is_absolute()) {
-        Some(path) => Err(anyhow!(
-            "Source path must be absolute: {}",
-            escaped_path(path)
-        )),
-        None => Ok(()),
-    }
 }
 
 /// Refuse a relative destination path: it would name a different directory in
@@ -762,7 +745,7 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
 /// staging directory is removed first.
 ///
 /// # Errors
-/// Returns an error if a source or destination path is relative, if another command is at work
+/// Returns an error if a source path is invalid or a destination path is relative, if another command is at work
 /// on a backup of that name ([`CatalogBusy`](crate::engine::lock::CatalogBusy)),
 /// or if the backup database cannot be created or initialized.
 pub fn create(request: CreateBackupRequest) -> Result<Created> {
@@ -787,7 +770,9 @@ fn create_with_mnemonic(
     mnemonic: impl FnOnce() -> Result<Mnemonic>,
 ) -> Result<Created> {
     check_name(&request.name).map_err(|err| anyhow!("{err}"))?;
-    ensure_absolute_sources(request.directories.iter().chain(&request.files))?;
+    for path in request.directories.iter().chain(&request.files) {
+        validate_source(path)?;
+    }
     request.destinations = stored_targets(std::mem::take(&mut request.destinations))?;
     ensure_absolute_destinations(&request.destinations)?;
     request.retention = stored_retention(std::mem::take(&mut request.retention))?;
@@ -1230,7 +1215,7 @@ fn is_absent(path: &Path) -> Result<bool> {
 
 /// What a `new` makes: the catalog, its journal files and the key cache.
 /// None of them is there when it starts.
-fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
+fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 6] {
     let journal = |suffix: &str| {
         let mut path = db_path.as_os_str().to_owned();
         path.push(suffix);
@@ -1241,6 +1226,7 @@ fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
         journal("-journal"),
         journal("-wal"),
         journal("-shm"),
+        crate::db::sqlite::pack_reads::journal_path(db_path),
         wkey_path.to_path_buf(),
     ]
 }
@@ -1249,6 +1235,29 @@ fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 5] {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn new_and_recover_leave_an_occupied_reads_path_in_place() -> Result<()> {
+        let config = crate::engine::testing::temp_config()?;
+        let path = config.path().join("t.reads");
+        let bytes = b"unrelated file\n";
+        fs::write(&path, bytes)?;
+        let new = create(in_namespace(config.path(), Vec::new()))
+            .err()
+            .context("new took the reads path")?;
+        let recover = crate::engine::recover::Recovery::begin(config.path(), "t")
+            .err()
+            .context("recover took the reads path")?;
+        for error in [new, recover] {
+            assert!(
+                error.to_string().contains(&escaped_path(&path)),
+                "{error:#}"
+            );
+        }
+        assert_eq!(fs::read(path)?, bytes);
+        assert!(!config.path().join("t.db").try_exists()?);
+        Ok(())
+    }
 
     const UNSUPPORTED_MARKER: &str = "Destination marker format 97 is not supported.";
 
@@ -1314,6 +1323,8 @@ mod tests {
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             retention: Vec::new(),
             ask_phrase: None,
         });
@@ -1663,6 +1674,7 @@ mod tests {
         assert!(SqliteCatalog::open(&db_path).is_err());
         let keys = backup_keys(&Mnemonic::parse_in_normalized(Language::English, &first)?)?;
         let ran = run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),

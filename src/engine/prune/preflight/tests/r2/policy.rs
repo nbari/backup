@@ -98,7 +98,7 @@ fn pending_retirements(fx: &Fixture) -> Result<Vec<(i64, i64)>> {
     let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
     let mut query = db.prepare(
         "SELECT pc.pack_id, pc.retired_gen, d.prune_barrier_gen
-         FROM Destinations d JOIN PackCopies pc USING (dest_id)
+         FROM DestinationState d JOIN PackCopies pc USING (dest_id)
          JOIN Packs p USING (pack_id)
          JOIN DeleteIntents i ON i.ident = d.ident AND i.hash = p.hash
          WHERE d.target = ?1 AND pc.state = 'retiring' AND i.kind = 'pack'

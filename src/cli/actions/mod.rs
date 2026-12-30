@@ -157,6 +157,7 @@ pub enum Action {
         metadata_only: bool,
         /// Read every file, also one that is as the last scan saw it.
         rehash: bool,
+        label: Option<String>,
         /// Do not compare the inode number with the stat cache.
         ignore_inode: bool,
         /// Do not compare the change time with the stat cache.
@@ -191,6 +192,8 @@ pub enum Action {
         remove_files: Vec<PathBuf>,
         remove_destinations: Vec<String>,
         remove_destination_ids: Vec<i64>,
+        size_limits: Vec<(i64, Option<u64>)>,
+        version_edits: Vec<crate::db::sqlite::history::VersionEdit>,
         /// The retention to set (`Some`) or clear (`None`) at S3 destinations.
         retention: Vec<(String, Option<Retention>)>,
         /// A recipient to add, by its recipient string.

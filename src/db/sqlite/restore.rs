@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     engine::view::{Reading, ViewTarget, path_named},
-    utils::{attributes::encoding, format::escaped_path, hash::ContentId},
+    utils::{attributes::encoding, format::escaped_path},
 };
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -19,6 +19,11 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) struct StoredAttributeSet {
+    pub data: Vec<u8>,
+    pub bindings: Vec<(u32, crate::utils::hash::ContentId)>,
+}
 
 // An unsupported or omitted observation cannot authorize removing
 // attributes that already exist on the restore target.
@@ -69,22 +74,32 @@ impl SqliteCatalog {
         Ok(selected)
     }
 
-    pub(crate) fn restore_attribute_set(&self, id: i64, hash: ContentId) -> Result<Vec<u8>> {
-        let conn = self.pool.get()?;
-        let mut query = conn.prepare_cached(
-            "SELECT CASE WHEN length(data) <= ?2 THEN data END
+    pub(crate) fn restore_attribute_set(
+        &self,
+        id: i64,
+        hash: [u8; 32],
+    ) -> Result<StoredAttributeSet> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        let data: Vec<u8> = tx
+            .prepare_cached(
+                "SELECT CASE WHEN length(data) <= ?2 THEN data END
              FROM AttributeSets WHERE set_id = ?1 AND hash = ?3",
-        )?;
-        Ok(query.query_row(
-            params![id, i64::try_from(encoding::MAX_ENCODED)?, hash],
-            |row| {
-                let data = row.get_ref(0)?.as_blob()?;
-                if blake3::hash(data).as_bytes() != hash.as_bytes() {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                Ok(data.to_vec())
-            },
-        )?)
+            )?
+            .query_one(
+                params![id, i64::try_from(encoding::MAX_ENCODED)?, hash],
+                |row| row.get(0),
+            )?;
+        let items = encoding::catalog::read(&data)?;
+        let bindings = super::attributes::checked_bindings(&tx, id, &data, &items, &hash)?;
+        tx.commit()?;
+        Ok(StoredAttributeSet {
+            data,
+            bindings: bindings
+                .into_iter()
+                .map(|row| (row.item, row.identity))
+                .collect(),
+        })
     }
 }
 
@@ -103,8 +118,10 @@ impl RestoreAttributes {
 }
 
 fn extended_attributes(conn: &Connection, selection: &mut RestoreSnapshot) -> Result<()> {
-    let mut unread = conn.prepare("SELECT path, subtree FROM UnreadRoots WHERE version_id = ?1")?;
-    let mut roots = unread.query([selection.version])?;
+    let mut unread = conn.prepare(
+        "SELECT path, subtree FROM UnreadRoots WHERE version_id = ?1 AND reason_code != ?2",
+    )?;
+    let mut roots = unread.query([selection.version, super::PATH_LIMIT_REPORT])?;
     let (mut exact_roots, mut subtrees) = (HashSet::new(), HashSet::new());
     while let Some(row) = roots.next()? {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
@@ -158,7 +175,7 @@ fn extended_attributes(conn: &Connection, selection: &mut RestoreSnapshot) -> Re
         if let std::collections::hash_map::Entry::Vacant(slot) =
             selection.attribute_hashes.entry(id)
             && let Some(hash) = hash_of
-                .query_row([id], |row| row.get::<_, Option<ContentId>>(0))
+                .query_row([id], |row| row.get::<_, Option<[u8; 32]>>(0))
                 .optional()?
                 .flatten()
         {
@@ -207,7 +224,7 @@ impl Scope<'_> {
             Rows::NonDirectory => (Cow::Borrowed("1"), "", "AND Entries.kind <> 'dir'"),
             Rows::Files => (
                 Cow::Owned(file_columns()),
-                "CROSS JOIN Contents ON Contents.content_id = Entries.content_id",
+                "CROSS JOIN ContentIdentities ON ContentIdentities.content_id = Entries.content_id",
                 "AND Entries.kind = 'file'",
             ),
             Rows::Others => (

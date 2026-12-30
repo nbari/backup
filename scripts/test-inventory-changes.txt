@@ -133,3 +133,25 @@ src/engine/create.rs::new_and_edit_refuse_a_release_05_destination	-> src/engine
 src/engine/create.rs::new_enrolls_another_namespace_in_a_bucket_with_a_release_05_backup	-> src/engine/create.rs::new_enrolls_another_namespace_beside_an_unsupported_marker
 src/engine/recover.rs::earlier_catalogs_beside_a_recovery_are_told_by_their_key	-> src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone
 src/engine/recover.rs::recovery_preserves_the_fetched_image_beside_an_older_peer	-> src/engine/recover.rs::recovery_leaves_an_unsupported_peer_and_its_wal_alone
+
+# Working content forms
+src/db/sqlite/contents/tests.rs::empty_content_has_its_keyed_hash_and_no_chunks	-> src/db/sqlite/contents/tests.rs::empty_content_has_no_identity_digest_or_chunks
+src/db/sqlite/contents/tests.rs::a_content_and_its_chunk_can_have_the_same_hash	-> src/db/sqlite/contents/tests.rs::a_single_chunk_is_the_content_identity
+
+# Refuse versions with unstored new chunks
+src/engine/run.rs::content_recorded_without_a_destination_is_stored_once_there_is_one	-> src/engine/run.rs::metadata_only_does_not_record_unstored_content
+src/engine/run.rs::content_that_reached_no_destination_is_stored_by_the_next_run	-> src/engine/run.rs::an_offline_scan_cannot_strand_history_if_the_source_disappears
+src/engine/run.rs::content_recorded_without_a_destination_is_stored_in_parallel	-> src/engine/run.rs::a_stopped_scan_supplies_its_manifests_in_parallel_on_retry
+src/engine/run.rs::a_kept_file_that_was_never_stored_leaves_the_destination_incomplete	New unstored data cannot enter a version. Carried-file supply and missing-copy reporting remain covered by the ordinary run tests.
+src/engine/run/tests/packs.rs::a_pack_catalog_without_destinations_records_manifests_for_later_backfill	-> src/engine/run/tests/packs.rs::a_stopped_metadata_only_run_leaves_manifests_for_retry
+
+# Allocation and coverage review regressions
+src/db/sqlite/packs/tests.rs::a_malformed_chunk_counter_cannot_reassign_a_coverage_reference	-> src/db/sqlite/packs/tests.rs::a_lowered_chunk_counter_cannot_reassign_a_coverage_reference
+src/db/sqlite/packs/tests.rs::a_missing_chunk_referenced_by_pack_coverage_sets_the_allocation_floor	-> src/db/sqlite/packs/tests.rs::a_lowered_chunk_counter_cannot_reassign_a_coverage_reference
+src/db/sqlite/status/tests.rs::coverage_seeks_active_attribute_references_among_historical_entries	-> src/db/sqlite/status/tests.rs::coverage_expands_shared_attributes_once
+
+# History and attribute fixtures
+src/db/sqlite/history/tests.rs::a_large_link_group_allows_changes_between_versions_and_rejects_overlap	-> src/db/sqlite/history/tests.rs::a_large_link_group_allows_different_content_for_a_carried_name
+src/engine/run/tests/packs.rs::a_missing_manifest_row_leaves_no_version_or_holding	-> src/engine/run/tests/packs.rs::a_scan_replaces_an_incomplete_expired_manifest_and_refuses_a_live_one
+src/utils/attributes/capture/tests.rs::plain_budget_limits_value_calls_even_on_refusals	The encoded-set byte budget replaces the fixed value-call limit. See src/utils/attributes/capture/tests.rs::catalog_budget_leaves_out_the_last_inline_items.
+src/db/sqlite/pack_reads.rs::an_unrecognized_journal_is_neither_ingested_nor_appended	-> src/db/sqlite/pack_reads.rs::a_damaged_read_journal_is_preserved_and_the_next_check_can_queue_dates

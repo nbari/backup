@@ -31,6 +31,8 @@ mod write;
 #[cfg(test)]
 pub(crate) mod mock;
 #[cfg(test)]
+pub(crate) use read::RANGE_UNREACHABLE;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_answers;

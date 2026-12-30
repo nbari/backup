@@ -1,16 +1,373 @@
 //! Attribute I/O on a held restore descriptor, with bounded reads.
 
-use super::{SYSTEM, encoding, platform, policy, posix};
-use std::{io, os::fd::BorrowedFd};
+use super::{SYSTEM, encoding, platform, policy, posix, resource};
+use anyhow::{Result, anyhow};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{self, Read},
+    os::fd::BorrowedFd,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 pub(crate) use super::posix::{ACCESS, DEFAULT};
 pub(crate) const POSIX: bool = SYSTEM == policy::LINUX;
 
 /// A checked wire set, retaining only its original bytes.
 #[derive(Default)]
-pub(crate) struct Set(Vec<u8>);
+pub(crate) struct Set(Vec<u8>, Option<(File, Vec<Indirect>)>, InlineResults);
+
+#[derive(Default)]
+struct InlineResults {
+    refused: Mutex<BTreeSet<Vec<u8>>>,
+    #[cfg(test)]
+    refuse_writes: bool,
+}
+
+pub(crate) struct Indirect {
+    name: Vec<u8>,
+    stored_name: Vec<u8>,
+    offset: u64,
+    size: u64,
+    refused: AtomicBool,
+    #[cfg(test)]
+    test_fork: Option<std::sync::Arc<TestFork>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_FORK: std::sync::Arc<TestFork>;
+    pub(crate) static REFUSE_INLINE_WRITE: ();
+}
+
+/// Portable descriptor substitute for failure injection around positional
+/// writes and read-back. The restore carries it into its blocking worker.
+#[cfg(test)]
+pub(crate) struct TestFork {
+    pub(crate) expect_write_failure: bool,
+    pub(crate) fail_cleanup: bool,
+    pub(crate) short_write: bool,
+    pub(crate) bytes: std::sync::Mutex<Vec<u8>>,
+    pub(crate) written: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl TestFork {
+    fn remove(&self) -> io::Result<()> {
+        let mut bytes = self
+            .bytes
+            .lock()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        if self.fail_cleanup && !bytes.is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        bytes.clear();
+        Ok(())
+    }
+
+    fn write(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+        if self.expect_write_failure && offset > 0 {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        self.bytes
+            .lock()
+            .map_err(|err| io::Error::other(err.to_string()))?
+            .extend(bytes);
+        self.written.fetch_add(bytes.len(), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Plain<'a> {
+    Inline(&'a [u8], &'a InlineResults),
+    Indirect(&'a File, &'a Indirect),
+}
+
+enum WriteError {
+    Refused(io::Error),
+    Unremoved(anyhow::Error),
+}
+
+fn remove_value(remove: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    match remove() {
+        Err(err) if platform::no_data(&err) => Ok(()),
+        result => result,
+    }
+}
+
+impl Plain<'_> {
+    fn applied(self, fd: BorrowedFd<'_>, name: &[u8]) -> Result<bool> {
+        let matches = match self.set(fd, name) {
+            Ok(()) => self.matches_checked(fd, name)?,
+            Err(WriteError::Refused(_)) => {
+                self.note(name, false);
+                return Ok(false);
+            }
+            Err(WriteError::Unremoved(err)) => return Err(err),
+        };
+        if !matches && (matches!(self, Self::Indirect(..)) || resource::native(name)) {
+            let remove = || platform::remove(fd, name);
+            #[cfg(test)]
+            let remove = || {
+                if let Self::Indirect(_, value) = self
+                    && let Some(fork) = &value.test_fork
+                {
+                    return fork.remove();
+                }
+                remove()
+            };
+            remove_value(remove).map_err(|err| {
+                anyhow!("cannot remove an attribute that failed read-back: {err}")
+            })?;
+        }
+        self.note(name, matches);
+        Ok(matches)
+    }
+
+    fn note(self, name: &[u8], given: bool) {
+        match self {
+            Self::Indirect(_, value) => value.refused.store(!given, Ordering::Relaxed),
+            Self::Inline(_, refused) => {
+                let mut refused = refused
+                    .refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if given {
+                    refused.remove(name);
+                } else {
+                    refused.insert(name.to_vec());
+                }
+            }
+        }
+    }
+
+    fn set(self, fd: BorrowedFd<'_>, name: &[u8]) -> Result<(), WriteError> {
+        #[cfg(test)]
+        if let Self::Inline(_, results) = self
+            && results.refuse_writes
+        {
+            return Err(WriteError::Refused(io::Error::from_raw_os_error(
+                libc::ENOSPC,
+            )));
+        }
+        #[cfg(test)]
+        if let Self::Indirect(file, value) = self
+            && let Some(fork) = &value.test_fork
+        {
+            if fork.short_write {
+                let bytes = value.bytes(file).map_err(scratch_read_failed)?;
+                let prefix = bytes.split_at(bytes.len() / 2).0;
+                fork.write(prefix, 0).map_err(WriteError::Refused)?;
+                return finish_plain_write(Err(io::ErrorKind::WriteZero.into()), || fork.remove());
+            }
+            return replace_fork_with(
+                &mut value.reader(file),
+                value.size,
+                || fork.remove(),
+                |bytes, offset| fork.write(bytes, offset),
+            );
+        }
+        match self {
+            Self::Inline(mut bytes, _) if resource::native(name) => {
+                let size = bytes.len() as u64;
+                replace_fork(fd, name, &mut bytes, size)
+            }
+            Self::Inline(bytes, _) => {
+                finish_plain_write(set_plain(fd, name, bytes), || platform::remove(fd, name))
+            }
+            Self::Indirect(file, value) if resource::native(name) => {
+                replace_fork(fd, name, &mut value.reader(file), value.size)
+            }
+            Self::Indirect(file, value) => {
+                let bytes = value.bytes(file).map_err(scratch_read_failed)?;
+                finish_plain_write(set_plain(fd, name, &bytes), || platform::remove(fd, name))
+            }
+        }
+    }
+
+    fn matches(self, fd: BorrowedFd<'_>, name: &[u8]) -> bool {
+        self.matches_checked(fd, name).unwrap_or(false)
+    }
+
+    fn matches_checked(self, fd: BorrowedFd<'_>, name: &[u8]) -> Result<bool> {
+        #[cfg(test)]
+        if let Self::Indirect(_, value) = self
+            && value.test_fork.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(match self {
+            Self::Inline(bytes, _) => matches_value(fd, name, bytes),
+            Self::Indirect(file, value) if resource::native(name) => {
+                if platform::get(fd, name, &mut []).ok().map(|n| n as u64) != Some(value.size) {
+                    return Ok(false);
+                }
+                resource::same(
+                    resource::reader(fd, value.size),
+                    value.reader(file),
+                    value.size,
+                )
+                .map_err(|err| anyhow!("cannot read attribute scratch: {err}"))?
+            }
+            Self::Indirect(file, value) => match value.bytes(file) {
+                Ok(bytes) => matches_value(fd, name, &bytes),
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => false,
+                Err(err) => return Err(anyhow!("cannot read attribute scratch: {err}")),
+            },
+        })
+    }
+}
+
+fn scratch_read_failed(err: io::Error) -> WriteError {
+    if err.kind() == io::ErrorKind::Unsupported {
+        WriteError::Refused(err)
+    } else {
+        WriteError::Unremoved(anyhow!("cannot read attribute scratch: {err}"))
+    }
+}
+
+fn finish_plain_write(
+    result: io::Result<()>,
+    remove: impl FnOnce() -> io::Result<()>,
+) -> Result<(), WriteError> {
+    match result {
+        // FreeBSD's descriptor write can report a short byte count.
+        Err(err) if err.kind() == io::ErrorKind::WriteZero => {
+            Err(discard_failed_write(err, remove))
+        }
+        other => other.map_err(WriteError::Refused),
+    }
+}
+
+fn discard_failed_write(write: io::Error, remove: impl FnOnce() -> io::Result<()>) -> WriteError {
+    match remove_value(remove) {
+        Ok(()) => WriteError::Refused(write),
+        Err(cleanup) => WriteError::Unremoved(anyhow!(
+            "cannot remove an attribute after a failed write ({write}): {cleanup}"
+        )),
+    }
+}
+
+impl Indirect {
+    pub(crate) fn new(name: Vec<u8>, stored_name: Vec<u8>, offset: u64, size: u64) -> Self {
+        Self {
+            name,
+            stored_name,
+            offset,
+            size,
+            refused: AtomicBool::new(false),
+            #[cfg(test)]
+            test_fork: TEST_FORK.try_with(std::sync::Arc::clone).ok(),
+        }
+    }
+
+    fn reader<'a>(&self, file: &'a File) -> resource::At<'a> {
+        resource::At {
+            file,
+            offset: self.offset,
+            remaining: self.size,
+        }
+    }
+
+    fn bytes(&self, file: &File) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+        let size = usize::try_from(self.size).map_err(|_| io::ErrorKind::InvalidData)?;
+        if size > encoding::INDIRECT_BYTES {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let mut buf = zeroize::Zeroizing::new(vec![0; size]);
+        self.reader(file).read_exact(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn replace_fork(
+    fd: BorrowedFd<'_>,
+    name: &[u8],
+    input: &mut impl Read,
+    size: u64,
+) -> Result<(), WriteError> {
+    replace_fork_with(
+        input,
+        size,
+        || platform::remove(fd, name),
+        |bytes, offset| resource::write_at(fd, bytes, offset),
+    )
+}
+
+fn replace_fork_with(
+    input: &mut impl Read,
+    size: u64,
+    mut remove: impl FnMut() -> io::Result<()>,
+    mut write: impl FnMut(&[u8], u64) -> io::Result<()>,
+) -> Result<(), WriteError> {
+    if size > u64::from(u32::MAX) + 1 {
+        return Err(WriteError::Refused(io::ErrorKind::Unsupported.into()));
+    }
+    // A positional write can leave the previous fork's suffix in place.
+    remove_value(&mut remove).map_err(WriteError::Refused)?;
+    if size == 0 {
+        write(&[], 0).map_err(|err| discard_failed_write(err, remove))
+    } else {
+        write_fork(input, size, write, remove)
+    }
+}
+
+fn write_fork(
+    input: &mut impl Read,
+    size: u64,
+    mut write: impl FnMut(&[u8], u64) -> io::Result<()>,
+    mut remove: impl FnMut() -> io::Result<()>,
+) -> Result<(), WriteError> {
+    let mut buffer = zeroize::Zeroizing::new(vec![0; resource::BLOCK]);
+    let mut offset = 0;
+    while offset < size {
+        let chunk = resource::prefix(&mut buffer, size - offset);
+        if let Err(err) = input.read_exact(chunk) {
+            let err = match remove_value(&mut remove) {
+                Ok(()) => anyhow!("cannot read attribute scratch: {err}"),
+                Err(cleanup) => anyhow!(
+                    "cannot read attribute scratch ({err}) or remove its partial value: {cleanup}"
+                ),
+            };
+            return Err(WriteError::Unremoved(err));
+        }
+        write(chunk, offset).map_err(|err| discard_failed_write(err, &mut remove))?;
+        offset += chunk.len() as u64;
+    }
+    Ok(())
+}
 
 impl Set {
+    pub(crate) fn refused_inline(&self) -> Vec<Vec<u8>> {
+        self.2
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|name| {
+                if SYSTEM == policy::FREEBSD {
+                    [b"user.", name.as_slice()].concat()
+                } else {
+                    name.clone()
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn refused_indirect(&self) -> Vec<Vec<u8>> {
+        self.1
+            .iter()
+            .flat_map(|(_, values)| values)
+            .filter(|value| value.refused.load(Ordering::Relaxed))
+            .map(|value| value.stored_name.clone())
+            .collect()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     pub fn checked(
         bytes: Vec<u8>,
         system: u8,
@@ -26,17 +383,59 @@ impl Set {
                 && default_found == default,
             "Attribute set disagrees with its entry"
         );
-        Ok(Self(bytes))
+        Ok(Self(bytes, None, InlineResults::default()))
+    }
+
+    pub(crate) fn supported(
+        bytes: Option<Vec<u8>>,
+        indirect: Option<(File, Vec<Indirect>)>,
+    ) -> anyhow::Result<Self> {
+        if let Some(bytes) = &bytes {
+            encoding::check(bytes)?;
+        }
+        Ok(Self(
+            bytes.unwrap_or_default(),
+            indirect,
+            InlineResults {
+                refused: Mutex::default(),
+                #[cfg(test)]
+                refuse_writes: REFUSE_INLINE_WRITE.try_with(|()| ()).is_ok(),
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_value(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.acl(key) {
+            return Some(bytes.to_vec());
+        }
+        let (file, values) = self.1.as_ref()?;
+        Some(
+            values
+                .iter()
+                .find(|item| item.name == key)?
+                .bytes(file)
+                .ok()?
+                .to_vec(),
+        )
     }
 
     pub fn acl(&self, key: &[u8]) -> Option<&[u8]> {
         encoding::members(&self.0).find_map(|(name, value)| (name == key).then_some(value))
     }
 
-    fn plain(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        encoding::members(&self.0).filter(|(name, _)| {
-            self.0.get(1) == Some(&SYSTEM) && policy::classify(SYSTEM, name) == policy::Name::Plain
-        })
+    fn plain(&self) -> impl Iterator<Item = (&[u8], Plain<'_>)> {
+        encoding::members(&self.0)
+            .filter_map(|(name, value)| {
+                (self.0.get(1) == Some(&SYSTEM)
+                    && policy::classify(SYSTEM, name) == policy::Name::Plain)
+                    .then_some((name, Plain::Inline(value, &self.2)))
+            })
+            .chain(self.1.iter().flat_map(|(file, values)| {
+                values
+                    .iter()
+                    .map(move |value| (value.name.as_slice(), Plain::Indirect(file, value)))
+            }))
     }
 
     pub fn omitted(&self) -> bool {
@@ -52,34 +451,40 @@ impl Set {
         })
     }
 
-    pub fn write_plain(&self, fd: BorrowedFd<'_>, remove_extra: bool) -> bool {
+    pub fn write_plain(&self, fd: BorrowedFd<'_>, remove_extra: bool) -> Result<bool> {
         let mut ok = true;
         for (name, expected) in self.plain() {
-            ok &= set_plain(fd, name, expected).is_ok() && matches_value(fd, name, expected);
+            ok &= expected.applied(fd, name)?;
         }
         if remove_extra {
             ok &= self.extras(fd, |name| platform::remove(fd, name).is_ok());
         }
-        ok
+        Ok(ok)
     }
 
     /// Fill absent names without changing a value or removing an extra name.
-    pub fn fill_plain(&self, fd: BorrowedFd<'_>) -> (bool, bool, bool) {
+    pub fn fill_plain(&self, fd: BorrowedFd<'_>) -> Result<(bool, bool, bool)> {
         let (mut added, mut different, mut refused) = (false, false, false);
         for (name, value) in self.plain() {
             match platform::get(fd, name, &mut []) {
                 Err(err) if platform::no_data(&err) => {
-                    let given =
-                        set_plain(fd, name, value).is_ok() && matches_value(fd, name, value);
+                    let given = value.applied(fd, name)?;
                     added |= given;
                     refused |= !given;
                 }
-                Ok(_) => different |= !matches_value(fd, name, value),
-                Err(_) => refused = true,
+                Ok(_) => {
+                    let same = value.matches_checked(fd, name)?;
+                    value.note(name, true);
+                    different |= !same;
+                }
+                Err(_) => {
+                    value.note(name, false);
+                    refused = true;
+                }
             }
         }
         different |= !self.extras(fd, |_| false);
-        (added, different, refused)
+        Ok((added, different, refused))
     }
 
     pub fn plain_matches(
@@ -90,8 +495,11 @@ impl Set {
     ) -> (bool, bool) {
         let (mut matches, mut refused) = (true, false);
         for (name, value) in self.plain() {
-            let same = matches_value(fd, name, value);
-            let replay = probe.map(|stage| set_plain(stage, name, value));
+            let same = value.matches(fd, name);
+            let replay = probe.map(|stage| value.set(stage, name));
+            if matches!(replay, Some(Err(WriteError::Unremoved(_)))) {
+                return (false, false);
+            }
             let omitted = if same {
                 false
             } else {
@@ -99,17 +507,13 @@ impl Set {
                 let unsupported = read
                     .as_ref()
                     .is_err_and(|err| err.kind() == io::ErrorKind::Unsupported);
-                let write_refused = replay.is_some_and(|set| {
-                    set.is_err_and(|err| {
-                        space_error(&err)
-                            || matches!(
-                                err.kind(),
-                                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-                            )
-                    })
-                });
+                let write_refused = matches!(replay, Some(Err(WriteError::Refused(err)))
+                    if space_error(&err) || matches!(err.kind(), io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied));
                 unsupported || (write_refused && read.is_err_and(|err| platform::no_data(&err)))
             };
+            if same || omitted {
+                value.note(name, same);
+            }
             refused |= omitted;
             matches &= same || omitted;
         }
@@ -124,51 +528,41 @@ impl Set {
         fd: BorrowedFd<'_>,
         name: &[u8],
         value: &[u8],
-    ) -> (bool, bool) {
+    ) -> Result<(bool, bool)> {
         match set_acl(fd, name, value) {
-            Ok(()) => (true, true),
+            Ok(()) => Ok((true, true)),
             Err(err) if space_error(&err) => {
                 let mut removed = true;
-                for (name, _) in self.plain() {
+                for (name, value) in self.plain() {
                     removed &= match platform::remove(fd, name) {
                         Ok(()) => true,
                         Err(err) => platform::no_data(&err),
                     };
+                    value.note(name, false);
                 }
                 let acl = set_acl(fd, name, value).is_ok();
                 let plain = (!acl || name != ACCESS || open_acl_to_owner(fd))
-                    && self.write_plain(fd, false);
-                (acl, plain && removed)
+                    && self.write_plain(fd, false)?;
+                Ok((acl, plain && removed))
             }
-            Err(_) => (false, true),
+            Err(_) => Ok((false, true)),
         }
     }
     fn extras(&self, fd: BorrowedFd<'_>, mut extra: impl FnMut(&[u8]) -> bool) -> bool {
-        let mut small = [0; 512];
-        let mut large;
-        let names = match platform::list(fd, &mut small) {
-            Ok(n) => small.get(..n),
-            Err(err) if err.raw_os_error() == Some(libc::ERANGE) => {
-                large = vec![0; encoding::PLAIN + 1];
-                platform::list(fd, &mut large)
-                    .ok()
-                    .and_then(|n| large.get(..n))
+        match platform::with_names(fd, |names| {
+            let mut ok = true;
+            for name in names {
+                if policy::classify(SYSTEM, name) == policy::Name::Plain
+                    && !self.plain().any(|(kept, _)| kept == name)
+                {
+                    ok &= extra(name);
+                }
             }
-            Err(err) if err.kind() == io::ErrorKind::Unsupported => return true,
-            Err(_) => return false,
-        };
-        let Some(names) = names.and_then(platform::names) else {
-            return false;
-        };
-        let mut ok = true;
-        for name in names {
-            if policy::classify(SYSTEM, name) == policy::Name::Plain
-                && !self.plain().any(|(kept, _)| kept == name)
-            {
-                ok &= extra(name);
-            }
+            ok
+        }) {
+            Ok(result) => result,
+            Err(err) => platform::unsupported(&err),
         }
-        ok
     }
 }
 
@@ -223,6 +617,15 @@ pub(crate) fn acl_matches(fd: BorrowedFd<'_>, name: &[u8], expected: Option<&[u8
 
 pub(crate) fn same_access(fd: BorrowedFd<'_>, expected: &[u8]) -> bool {
     compare_acl(fd, ACCESS, expected, posix::same_access)
+}
+
+pub(crate) fn owning_group(acl: &[u8]) -> Option<u32> {
+    let mode = posix::mode(acl)?;
+    let group = acl.get(4..)?.as_chunks::<8>().0.iter().find_map(|entry| {
+        let [tag_lo, tag_hi, lo, hi, ..] = *entry;
+        (u16::from_le_bytes([tag_lo, tag_hi]) == 4).then(|| u32::from(u16::from_le_bytes([lo, hi])))
+    })?;
+    Some((group << 3) & mode)
 }
 
 pub(crate) fn access_with_mode(acl: &[u8], mode: u32) -> Vec<u8> {

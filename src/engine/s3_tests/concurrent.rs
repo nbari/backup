@@ -228,7 +228,7 @@ async fn first_s3_head_put_waits_for_the_disk_acknowledgment() -> Result<()> {
         let generation: i64 = head.key.rsplit('/').next().context("head name")?.parse()?;
         wait_for("the disk to acknowledge that generation", || {
             let ack: Option<i64> = db.query_row(
-                "SELECT acked_gen FROM Destinations WHERE dest_id = ?1",
+                "SELECT acked_gen FROM DestinationState WHERE dest_id = ?1",
                 [disk],
                 |row| row.get(0),
             )?;
@@ -404,7 +404,7 @@ async fn at_most_four_publications_finish_together() -> Result<()> {
     let (count, fifth) = (first.len(), *fifth);
     let acknowledged = |db: &rusqlite::Connection| -> Result<usize> {
         let settled: i64 = db.query_row(
-            "SELECT count(*) FROM Destinations WHERE acked_gen > 0",
+            "SELECT count(*) FROM DestinationState WHERE acked_gen > 0",
             [],
             |row| row.get(0),
         )?;

@@ -1,6 +1,7 @@
 //! Check catalog invariants that span rows.
 
-use super::{SqliteCatalog, public_key_in};
+use super::{MAX_PATH_BYTES, SqliteCatalog, public_key_in};
+use crate::utils::chunk::PACK_MAX_ENCODINGS;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Rows, params};
 
@@ -23,27 +24,132 @@ pub(super) fn catalog(conn: &Connection) -> Result<()> {
 }
 
 fn check(conn: &Connection) -> Result<()> {
+    allocation_counters(conn)?;
     check_history(conn)?;
     super::attributes::check(conn)?;
     check_recipients(conn)?;
     check_packs(conn)?;
     check_history_rows(conn)?;
+    check_destination_targets(conn)?;
     check_resolved_paths(conn)?;
-    check_link_groups(conn)?;
     let started = std::time::Instant::now();
     let mut structure = conn.prepare("PRAGMA quick_check(1)")?;
     let checked: String = structure.query_row([], |row| row.get(0))?;
     ensure!(checked == "ok", "{checked}");
     tracing::debug!("Checked catalog structure in {:?}", started.elapsed());
     let started = std::time::Instant::now();
-    let mut foreign_keys = conn.prepare("PRAGMA foreign_key_check")?;
-    let mut broken = foreign_keys.query([])?;
-    if let Some(row) = broken.next()? {
-        let table: String = row.get(0)?;
-        let parent: String = row.get(2)?;
+    // These tables can contain expired references. The history and extent
+    // checks cover their live rows and every entry of a present pack.
+    let broken: Option<(String, String)> = conn
+        .query_row(
+            "SELECT t.name, fk.parent FROM sqlite_schema AS t
+         CROSS JOIN pragma_foreign_key_check(t.name) AS fk
+         WHERE t.type = 'table'
+           AND t.name NOT IN ('Entries', 'Ends', 'Contents', 'ContentChunks', 'PackEntries')
+         LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((table, parent)) = broken {
         anyhow::bail!("A {table} reference to {parent} is missing");
     }
     tracing::debug!("Checked catalog foreign keys in {:?}", started.elapsed());
+    Ok(())
+}
+
+fn sequence_counters(conn: &Connection) -> Result<()> {
+    let invalid: bool = conn.query_one(
+        "SELECT EXISTS (
+            SELECT 1 FROM sqlite_sequence GROUP BY name
+            HAVING count(*) != 1 OR typeof(name) != 'text'
+                OR typeof(seq) != 'integer' OR seq < 0
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(!invalid, "Invalid catalog allocation counter");
+    Ok(())
+}
+
+// Expired manifests and maps still reserve the identifiers they refer to.
+macro_rules! pack_and_content_floors {
+    () => {
+        "SELECT 'Chunks' AS name, max(
+            coalesce((SELECT max(chunk_id) FROM Chunks), 0),
+            coalesce((SELECT max(chunk_id) FROM Encodings), 0),
+            coalesce((SELECT max(chunk_id) FROM ContentChunks), 0),
+            coalesce((SELECT max(chunk_id) FROM Contents WHERE chunk_id IS NOT NULL), 0)
+        ) AS highwater
+        UNION ALL SELECT 'Keys', max(
+            coalesce((SELECT max(key_id) FROM Keys), 0),
+            coalesce((SELECT max(key_id) FROM Encodings), 0)
+        )
+        UNION ALL SELECT 'Encodings', max(
+            coalesce((SELECT max(enc_id) FROM Encodings), 0),
+            coalesce((SELECT max(enc_id) FROM PackEntries), 0)
+        )
+        UNION ALL SELECT 'Packs', max(
+            coalesce((SELECT max(pack_id) FROM Packs), 0),
+            coalesce((SELECT max(pack_id) FROM PackEntries), 0)
+        )
+        UNION ALL SELECT 'Contents', max(
+            coalesce((SELECT max(content_id) FROM Contents), 0),
+            coalesce((SELECT max(content_id) FROM ContentChunks), 0),
+            coalesce((SELECT max(content_id) FROM Entries), 0),
+            coalesce((SELECT max(content_id) FROM AttributeContents), 0)
+        )"
+    };
+}
+
+macro_rules! allocation_check {
+    ($($floors:expr),+ $(,)?) => {
+        concat!(
+            "SELECT name FROM (", $($floors),+,
+            ") AS high LEFT JOIN sqlite_sequence AS seq USING (name)
+             WHERE coalesce(seq.seq, 0) < high.highwater LIMIT 1"
+        )
+    };
+}
+
+pub(super) fn allocation_counters(conn: &Connection) -> Result<()> {
+    check_allocation(
+        conn,
+        allocation_check!(
+            pack_and_content_floors!(),
+            " UNION ALL SELECT 'Versions', max(version_id) FROM (
+            SELECT max(version_id) AS version_id FROM Versions
+            UNION ALL SELECT max(version_id) FROM PrunedVersions
+            UNION ALL SELECT max(first_version) FROM Entries
+            UNION ALL SELECT max(last_version) FROM Ends
+            UNION ALL SELECT max(first_version) FROM LinkGroups
+            UNION ALL SELECT max(latest_version) FROM Publications
+        )
+        UNION ALL SELECT 'Paths', max(path_id) FROM Paths
+        UNION ALL SELECT 'Names', max(name_id) FROM Names
+        UNION ALL SELECT 'LinkGroups', max(link_group) FROM LinkGroups
+        UNION ALL SELECT 'Entries', max(entry_id) FROM Entries
+        UNION ALL SELECT 'AttributeSets', max(set_id) FROM AttributeSets
+        UNION ALL SELECT 'Sources', max(source_id) FROM Sources
+        UNION ALL SELECT 'Destinations', max(dest_id) FROM Destinations",
+        ),
+    )
+}
+
+// Also guard the pack and content transactions of an already opened writer.
+pub(super) fn pack_and_content_counters(conn: &Connection) -> Result<()> {
+    check_allocation(conn, allocation_check!(pack_and_content_floors!()))
+}
+
+fn check_allocation(conn: &Connection, sql: &str) -> Result<()> {
+    sequence_counters(conn)?;
+    let lowered: Option<String> = conn
+        .prepare_cached(sql)?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    if let Some(table) = lowered {
+        anyhow::bail!("The {table} catalog sequence is below its highest allocated identifier");
+    }
     Ok(())
 }
 
@@ -55,19 +161,19 @@ pub(super) const RECIPIENT_COUNTS: &str =
 /// The recipient without a slot.
 pub(super) const FOUNDING_RECIPIENT: &str =
     "SELECT public_key, state FROM Recipients WHERE slot IS NULL";
-/// The first live key in a range that is retired with encodings, or that
-/// lacks a wrap for an active recipient.
-pub(super) const INVALID_KEY: &str = "SELECT k.key_id, k.retired FROM Keys AS k
+/// The first current key in a range that lacks a wrap for an active recipient.
+/// LIMIT keeps the recipient scan correlated instead of building an automatic
+/// index over the at most 16 recipients.
+pub(super) const INVALID_KEY: &str = "SELECT k.key_id FROM Keys AS k
     WHERE k.key_id BETWEEN ?1 AND ?2
-      AND CASE WHEN k.retired = 1 THEN EXISTS (
-          SELECT 1 FROM Encodings AS e WHERE e.key_id = k.key_id
-      ) ELSE EXISTS (
+      AND k.retired = 0 AND EXISTS (
           SELECT 1 FROM Recipients AS r
           WHERE r.state = 'active' AND NOT EXISTS (
               SELECT 1 FROM KeyWraps AS w
               WHERE w.key_id = k.key_id AND w.recipient_id = r.recipient_id
           )
-      ) END
+          LIMIT 1
+      )
     ORDER BY k.key_id LIMIT 1";
 
 /// One recipient has no slot: the founding one, whose key is the backup's
@@ -98,6 +204,15 @@ fn check_recipients(conn: &Connection) -> Result<()> {
 }
 
 fn check_history(conn: &Connection) -> Result<()> {
+    let mut labels = conn.prepare("SELECT label FROM Versions WHERE label IS NOT NULL")?;
+    let mut rows = labels.query([])?;
+    while let Some(row) = rows.next()? {
+        let text = row.get_ref(0)?.as_str()?;
+        ensure!(
+            super::history::label(text)?.is_some(),
+            "Empty version label"
+        );
+    }
     let mut systems = conn.prepare(
         "SELECT version_id, system FROM Versions WHERE completed_at IS NOT NULL ORDER BY version_id",
     )?;
@@ -123,16 +238,28 @@ fn check_history(conn: &Connection) -> Result<()> {
          ORDER BY path_id, name, first_version",
     )?;
     let mut rows = stmt.query([])?;
-    let (mut path, mut name, mut first, mut last) = (0, Vec::new(), 0, None);
+    let mut next_kept = conn.prepare(NEXT_KEPT)?;
+    let (mut path, mut name, mut max_end) = (0, Vec::new(), 0);
     while let Some(row) = rows.next()? {
         let next_path: i64 = row.get(0)?;
         let next_name = row.get_ref(1)?.as_blob()?;
         let next_first: i64 = row.get(2)?;
         let next_last: Option<i64> = row.get(3)?;
-        ensure!(
-            path != next_path || name != next_name || last.is_some_and(|end| end < next_first),
-            "Entries for path ID {path} have overlapping version intervals starting at {first} and {next_first}"
-        );
+        let end = next_last.unwrap_or(i64::MAX);
+        if path != next_path || name != next_name {
+            (path, max_end) = (next_path, 0);
+            name.clear();
+            name.extend_from_slice(next_name);
+        }
+        let overlap_end = max_end.min(end);
+        if next_first <= overlap_end {
+            let kept: Option<i64> = next_kept.query_row([next_first], |row| row.get(0))?;
+            ensure!(
+                kept.is_none_or(|version| version > overlap_end),
+                "Entries for path ID {path} have overlapping version intervals in a completed version"
+            );
+        }
+        max_end = max_end.max(end);
         let transition = transitions.partition_point(|&(before, _)| before < next_first);
         ensure!(
             transitions
@@ -140,9 +267,6 @@ fn check_history(conn: &Connection) -> Result<()> {
                 .is_none_or(|&(_, after)| { next_last.is_some_and(|end| end < after) }),
             "An entry spans catalogs scanned on different systems"
         );
-        (path, first, last) = (next_path, next_first, next_last);
-        name.clear();
-        name.extend_from_slice(next_name);
     }
     Ok(())
 }
@@ -155,18 +279,48 @@ fn check_history_rows(conn: &Connection) -> Result<()> {
         ensure!(!invalid, "{problem}");
     }
     let mut paths = conn.prepare(
-        "SELECT path FROM Paths UNION ALL SELECT path FROM UnreadRoots
-         UNION ALL SELECT path FROM MountPoints",
+        "SELECT path, NULL FROM Paths
+         UNION ALL SELECT path, detail FROM UnreadRoots
+         UNION ALL SELECT path, NULL FROM MountPoints
+         UNION ALL SELECT path, NULL FROM Sources",
     )?;
     let mut paths = paths.query([])?;
     while let Some(row) = paths.next()? {
         let path = row.get_ref(0)?.as_blob()?;
         ensure!(
-            path == b"/"
-                || path
-                    .strip_prefix(b"/")
-                    .is_some_and(|tail| tail.split(|byte| *byte == b'/').all(valid_name)),
+            valid_absolute_path(path),
             "Invalid absolute byte path in catalog history"
+        );
+        let detail = row.get_ref(1)?;
+        if detail != rusqlite::types::ValueRef::Null {
+            ensure!(
+                detail.as_str().context("Invalid unread root detail")?.len() <= MAX_PATH_BYTES,
+                "Unread root detail exceeds the catalog byte limit"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn valid_absolute_path(path: &[u8]) -> bool {
+    path.len() <= MAX_PATH_BYTES
+        && (path == b"/"
+            || path
+                .strip_prefix(b"/")
+                .is_some_and(|tail| tail.split(|byte| *byte == b'/').all(valid_name)))
+}
+
+fn check_destination_targets(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT target FROM Destinations")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let target = row
+            .get_ref(0)?
+            .as_str()
+            .context("Invalid destination target")?;
+        ensure!(
+            (1..=MAX_PATH_BYTES).contains(&target.len()) && !target.as_bytes().contains(&0),
+            "Invalid destination target"
         );
     }
     Ok(())
@@ -178,22 +332,66 @@ fn valid_name(bytes: &[u8]) -> bool {
 
 const HISTORY_CHECKS: &[(&str, &str)] = &[
     (
+        "Invalid destination publication state",
+        "SELECT EXISTS (
+            SELECT 1 FROM Destinations AS d LEFT JOIN DestinationAttempts AS a USING (dest_id)
+            WHERE a.dest_id IS NULL OR a.acked_gen > d.floor_gen
+        )",
+    ),
+    (
+        "Invalid exclude pattern",
+        "SELECT EXISTS (SELECT 1 FROM Excludes WHERE length(pattern) NOT BETWEEN 1 AND 65536)",
+    ),
+    (
+        "Catalog object generation ranges overlap",
+        "SELECT EXISTS (
+            SELECT 1 FROM (
+                SELECT first_gen, lag(last_gen) OVER (
+                    PARTITION BY dest_id, kind, hash ORDER BY first_gen
+                ) AS previous_end FROM CatalogObjects
+            ) WHERE first_gen <= previous_end
+        )",
+    ),
+    (
+        "A retained head lacks matching catalog manifest coverage",
+        "SELECT EXISTS (
+            SELECT 1 FROM PublicationHeads AS h
+            WHERE h.retained = 1 AND h.state = 'acknowledged' AND NOT EXISTS (
+                SELECT 1 FROM CatalogObjects AS o
+                WHERE o.dest_id = h.dest_id AND o.kind = 'manifest'
+                  AND o.hash = h.manifest_digest AND o.len = h.manifest_len
+                  AND o.first_gen = h.gen AND o.last_gen = h.gen
+            )
+        )",
+    ),
+    (
         "Invalid entry state, name, size, metadata, or history boundary",
         "SELECT EXISTS (
             SELECT 1 FROM Entries AS e
             LEFT JOIN Ends AS x USING (entry_id)
-            LEFT JOIN Contents AS c ON c.content_id = e.content_id
-            LEFT JOIN Names AS u ON u.name_id = e.user_name_id
-            LEFT JOIN Names AS g ON g.name_id = e.group_name_id
             WHERE e.entry_id <= 0 OR e.path_id <= 0 OR e.first_version <= 0
                OR e.content_id <= 0 OR e.link_group <= 0 OR e.attrs_id <= 0
+               OR e.user_name_id <= 0 OR e.group_name_id <= 0
                OR e.is_active != (x.entry_id IS NULL)
                OR x.last_version < e.first_version
-               OR (e.kind = 'file' AND e.size IS NOT c.size)
-               OR (e.user_name_id IS NOT NULL AND u.kind IS NOT 'user')
-               OR (e.group_name_id IS NOT NULL AND g.kind IS NOT 'group')
                OR instr(e.name, x'00') != 0 OR instr(e.name, x'2F') != 0
                OR e.name IN (x'2E', x'2E2E')
+        )",
+    ),
+    (
+        "Invalid entry state, name, size, or live reference",
+        "SELECT EXISTS (
+            SELECT 1 FROM LiveEntries CROSS JOIN Entries AS e USING (entry_id)
+            LEFT JOIN Paths AS p ON p.path_id = e.path_id
+            LEFT JOIN Contents AS c ON c.content_id = e.content_id
+            LEFT JOIN LinkGroups AS l ON l.link_group = e.link_group
+            LEFT JOIN Names AS u ON u.name_id = e.user_name_id
+            LEFT JOIN Names AS g ON g.name_id = e.group_name_id
+            WHERE p.path_id IS NULL
+               OR (e.kind = 'file' AND e.size IS NOT c.size)
+               OR (e.link_group IS NOT NULL AND l.link_group IS NULL)
+               OR (e.user_name_id IS NOT NULL AND u.kind IS NOT 'user')
+               OR (e.group_name_id IS NOT NULL AND g.kind IS NOT 'group')
         )",
     ),
     (
@@ -203,32 +401,39 @@ const HISTORY_CHECKS: &[(&str, &str)] = &[
               OR (completed_at IS NOT NULL AND scanned_at IS NULL)
             UNION ALL SELECT 1 FROM Paths WHERE path_id <= 0
             UNION ALL SELECT 1 FROM LinkGroups WHERE link_group <= 0 OR first_version <= 0
+            UNION ALL SELECT 1 FROM Ends WHERE entry_id <= 0
+            UNION ALL SELECT 1 FROM Contents WHERE chunk_id <= 0
+            UNION ALL SELECT 1 FROM ContentChunks WHERE content_id <= 0 OR chunk_id <= 0
+            UNION ALL SELECT 1 FROM PackEntries WHERE pack_id <= 0 OR enc_id <= 0
             UNION ALL SELECT 1 FROM Names WHERE name_id <= 0 OR length(name) = 0 OR instr(name, x'00') != 0
             UNION ALL SELECT 1 FROM PrunedVersions JOIN Versions USING (version_id)
             UNION ALL SELECT 1 FROM UnreadRoots AS r JOIN Versions USING (version_id)
               WHERE completed_at IS NULL
             UNION ALL SELECT 1 FROM MountPoints JOIN Versions USING (version_id)
               WHERE completed_at IS NULL
+            UNION ALL SELECT 1 FROM HeldVersions JOIN Versions USING (version_id)
+              WHERE completed_at IS NULL
         )",
     ),
-    (
-        "A history sequence is below its highest allocated identifier",
-        "SELECT EXISTS (SELECT 1 FROM (
-            SELECT 'Versions' AS name, max(version_id) AS highwater FROM (
-                SELECT max(version_id) AS version_id FROM Versions
-                UNION ALL SELECT max(version_id) FROM PrunedVersions
-            )
-            UNION ALL SELECT 'Paths', max(path_id) FROM Paths
-            UNION ALL SELECT 'Names', max(name_id) FROM Names
-            UNION ALL SELECT 'LinkGroups', max(link_group) FROM LinkGroups
-            UNION ALL SELECT 'Entries', max(entry_id) FROM Entries
-        ) AS high LEFT JOIN sqlite_sequence AS seq ON seq.name = high.name
-        WHERE coalesce(seq.seq, 0) < high.highwater)",
-    ),
-
 ];
 
 fn check_resolved_paths(conn: &Connection) -> Result<()> {
+    let too_long: bool = conn.query_one(
+        "SELECT EXISTS (
+            SELECT 1 FROM Entries WHERE length(target) > ?1 OR length(name) > ?1
+            UNION ALL
+            SELECT 1 FROM LiveEntries CROSS JOIN Entries AS e USING (entry_id)
+            CROSS JOIN Paths AS p USING (path_id)
+            WHERE length(p.path) + length(e.name) + (p.path != x'2F' AND e.name != x'') > ?1
+        )",
+        [i64::try_from(MAX_PATH_BYTES)?],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !too_long,
+        "Entry path or symlink target exceeds the catalog byte limit"
+    );
+
     let mut aliases = conn.prepare(
         "SELECT root.path_id, child.first_version, x.last_version, 0 AS own
          FROM Paths AS parent
@@ -277,69 +482,43 @@ fn check_resolved_paths(conn: &Connection) -> Result<()> {
 const NEXT_KEPT: &str = "SELECT min(version_id) FROM Versions
     WHERE completed_at IS NOT NULL AND version_id >= ?1";
 
-fn check_link_groups(conn: &Connection) -> Result<()> {
-    let mut groups = conn.prepare(
-        "WITH mixed AS (
-             SELECT link_group FROM Entries WHERE link_group IS NOT NULL GROUP BY link_group
-             HAVING min(content_id) != max(content_id)
-         )
-         SELECT e.link_group, e.content_id, e.first_version, x.last_version
-         FROM mixed
-         CROSS JOIN Entries AS e ON e.link_group = mixed.link_group
-         LEFT JOIN Ends AS x USING (entry_id)
-         WHERE e.link_group IS NOT NULL
-         ORDER BY e.link_group, e.first_version",
-    )?;
-    let mut rows = groups.query([])?;
-    let mut next_kept = conn.prepare(NEXT_KEPT)?;
-    let (mut group, mut content, mut end) = (0, 0, 0);
-    while let Some(row) = rows.next()? {
-        let first: i64 = row.get(2)?;
-        let last = row.get::<_, Option<i64>>(3)?.unwrap_or(i64::MAX);
-        let kept: Option<i64> = next_kept.query_row([first], |row| row.get(0))?;
-        let Some(kept) = kept.filter(|&kept| kept <= last) else {
-            continue;
-        };
-        let next_group: i64 = row.get(0)?;
-        let next_content: i64 = row.get(1)?;
-        if group == next_group && kept <= end {
-            ensure!(
-                content == next_content,
-                "Hard-link entries disagree about the content of one file"
-            );
-            end = end.max(last);
-        } else {
-            (group, content, end) = (next_group, next_content, last);
-        }
-    }
-    Ok(())
-}
-
 fn check_packs(conn: &Connection) -> Result<()> {
-    pages(conn, "Contents", "content_id", |first, last| {
-        let mut stmt = conn.prepare_cached(
-            "SELECT f.content_id, f.size, f.chunks, cc.seq, cc.offset, c.size
-             FROM Contents AS f
-             LEFT JOIN ContentChunks AS cc ON cc.content_id = f.content_id
-             LEFT JOIN Chunks AS c USING (chunk_id)
-             WHERE f.content_id BETWEEN ?1 AND ?2
-             ORDER BY f.content_id, cc.seq",
-        )?;
-        check_extents(stmt.query(params![first, last])?, "Content", 0)
-    })?;
+    let lost_expired: bool = conn.query_one(
+        "WITH live AS MATERIALIZED (SELECT chunk_id FROM LiveChunks)
+         SELECT EXISTS (
+            SELECT 1 FROM LostChunks AS lost LEFT JOIN live USING (chunk_id)
+            WHERE live.chunk_id IS NULL
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !lost_expired,
+        "A given-up chunk is not used by any completed version"
+    );
+    content_extents(conn, None)?;
+    let mut lengths = conn.prepare("SELECT enc_id, codec, enc_len FROM Encodings")?;
+    let mut rows = lengths.query([])?;
+    while let Some(row) = rows.next()? {
+        let len = usize::try_from(row.get::<_, i64>(2)?)?;
+        ensure!(
+            crate::utils::chunk::valid_encoding_extent(row.get(1)?, len),
+            "Encoding {} has an invalid framed length",
+            row.get::<_, i64>(0)?
+        );
+    }
     pack_extents(conn)?;
 
+    check_live_encodings(conn)?;
+
     pages(conn, "Keys", "key_id", |first, last| {
-        // Encodings keep their key live. Restore can only use keys that have
-        // not been retired, and every live key needs a wrap for each active
-        // recipient (the founding one among them). One being added or
-        // removed is not owed one: a stopped edit still publishes.
-        let invalid: Option<(i64, bool)> = conn
+        // A current key needs a wrap for each active recipient. A key used
+        // only for coverage may be retired or absent.
+        let invalid: Option<i64> = conn
             .prepare_cached(INVALID_KEY)?
-            .query_row(params![first, last], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![first, last], |row| row.get(0))
             .optional()?;
-        if let Some((id, retired)) = invalid {
-            ensure!(!retired, "Retired key {id} still has encodings");
+        if let Some(id) = invalid {
             anyhow::bail!("Live key {id} has no wrap for an active recipient");
         }
         Ok(())
@@ -347,10 +526,73 @@ fn check_packs(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn check_live_encodings(conn: &Connection) -> Result<()> {
+    use crate::utils::chunk::valid_encoding_length;
+    let mut live = conn.prepare(
+        "WITH live AS MATERIALIZED (SELECT chunk_id FROM LiveChunks)
+         SELECT e.enc_id, e.codec, c.size, e.enc_len, k.kind, k.retired FROM live
+         CROSS JOIN Encodings AS e USING (chunk_id)
+         LEFT JOIN Chunks AS c USING (chunk_id)
+         LEFT JOIN Keys AS k USING (key_id)
+         WHERE EXISTS (SELECT 1 FROM PackEntries AS pe
+                       CROSS JOIN Packs USING (pack_id) WHERE pe.enc_id = e.enc_id)",
+    )?;
+    let mut rows = live.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let size: Option<i64> = row.get(2)?;
+        let kind: Option<String> = row.get(4)?;
+        let retired: Option<bool> = row.get(5)?;
+        ensure!(
+            retired != Some(true),
+            "A retired key still has encodings for a live chunk"
+        );
+        let size = size
+            .filter(|_| kind.as_deref() == Some("pack"))
+            .with_context(|| {
+                format!("A live pack encoding has a missing chunk or unusable key (encoding {id})")
+            })?;
+        ensure!(
+            valid_encoding_length(
+                row.get(1)?,
+                usize::try_from(size)?,
+                usize::try_from(row.get::<_, i64>(3)?)?
+            ),
+            "Live encoding {id} has an invalid length"
+        );
+    }
+    Ok(())
+}
+
+/// With no id, only contents reached by a kept version have extents to check.
+pub(super) fn content_extents(conn: &Connection, candidate: Option<i64>) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "WITH selected AS MATERIALIZED (
+            SELECT f.content_id, f.form, f.size, f.chunks, f.chunk_id
+            FROM LiveContents CROSS JOIN Contents AS f USING (content_id)
+            WHERE ?1 IS NULL
+            UNION ALL
+            SELECT content_id, form, size, chunks, chunk_id FROM Contents WHERE content_id = ?1
+         )
+         SELECT f.content_id, f.size, f.chunks, cc.seq, cc.offset, c.size,
+                f.form != 2 AND cc.seq IS NOT NULL
+         FROM selected AS f
+         LEFT JOIN ContentChunks AS cc USING (content_id)
+         LEFT JOIN Chunks AS c ON c.chunk_id = cc.chunk_id
+         WHERE f.form != 1 OR cc.seq IS NOT NULL
+         UNION ALL
+         SELECT f.content_id, f.size, f.chunks, 0, 0, c.size, 0
+         FROM selected AS f LEFT JOIN Chunks AS c USING (chunk_id)
+         WHERE f.form = 1
+         ORDER BY 1, 4",
+    )?;
+    check_extents(stmt.query([candidate])?, "Content", 0)
+}
+
 pub(super) fn pack_extents(conn: &Connection) -> Result<()> {
     pages(conn, "Packs", "pack_id", |first, last| {
         let mut stmt = conn.prepare_cached(
-            "SELECT p.pack_id, p.len, NULL, NULL, pe.offset, e.enc_len
+            "SELECT p.pack_id, p.body_len, NULL, NULL, pe.offset, e.enc_len, 0
              FROM Packs AS p
              LEFT JOIN PackEntries AS pe USING (pack_id)
              LEFT JOIN Encodings AS e USING (enc_id)
@@ -387,6 +629,19 @@ pub(super) fn pages(
     Ok(())
 }
 
+// Only invalid framing authorizes dropping an expired identity. A failed
+// catalog read or a SQL error must propagate to the writer.
+#[derive(Debug)]
+pub(super) struct InvalidExtents(String);
+
+impl std::fmt::Display for InvalidExtents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidExtents {}
+
 struct Extents {
     id: i64,
     end: i64,
@@ -398,17 +653,21 @@ struct Extents {
 impl Extents {
     fn finish(&self, kind: &str) -> Result<()> {
         let id = self.id;
-        ensure!(
-            self.count
-                .map_or(self.seen != 0, |count| self.seen == count),
-            "{kind} {id} has the wrong number of extents"
-        );
-        ensure!(
-            self.offset == self.end,
-            "{kind} {id} extents end at {}, expected {}",
-            self.offset,
-            self.end
-        );
+        if !self.count.map_or_else(
+            || usize::try_from(self.seen).is_ok_and(|n| (1..=PACK_MAX_ENCODINGS).contains(&n)),
+            |count| self.seen == count,
+        ) {
+            return Err(
+                InvalidExtents(format!("{kind} {id} has the wrong number of extents")).into(),
+            );
+        }
+        if self.offset != self.end {
+            return Err(InvalidExtents(format!(
+                "{kind} {id} extents end at {}, expected {}",
+                self.offset, self.end
+            ))
+            .into());
+        }
         Ok(())
     }
 }
@@ -417,7 +676,15 @@ fn check_extents(mut rows: Rows<'_>, kind: &str, start: i64) -> Result<()> {
     let mut current: Option<Extents> = None;
     while let Some(row) = rows.next()? {
         let id = row.get(0)?;
-        if current.as_ref().is_none_or(|extents| extents.id != id) {
+        if row.get(6)? {
+            return Err(
+                InvalidExtents("Only multi-chunk content can have manifest rows".into()).into(),
+            );
+        }
+        if current
+            .as_ref()
+            .is_none_or(|extents: &Extents| extents.id != id)
+        {
             if let Some(extents) = &current {
                 extents.finish(kind)?;
             }
@@ -432,21 +699,27 @@ fn check_extents(mut rows: Rows<'_>, kind: &str, start: i64) -> Result<()> {
         if let (Some(extents), Some(offset)) = (&mut current, row.get::<_, Option<i64>>(4)?) {
             if extents.count.is_some() {
                 let seq: i64 = row.get(3)?;
-                ensure!(
-                    seq == extents.seen,
-                    "{kind} {id} has sequence {seq}, expected {}",
-                    extents.seen
-                );
+                if seq != extents.seen {
+                    return Err(InvalidExtents(format!(
+                        "{kind} {id} has sequence {seq}, expected {}",
+                        extents.seen
+                    ))
+                    .into());
+                }
             }
-            ensure!(
-                offset == extents.offset,
-                "{kind} {id} has extent at {offset}, expected {}",
-                extents.offset
-            );
-            let len: i64 = row
-                .get(5)
-                .with_context(|| format!("{kind} {id} extent length"))?;
-            extents.offset = offset.checked_add(len).context("Extent length overflows")?;
+            if offset != extents.offset {
+                return Err(InvalidExtents(format!(
+                    "{kind} {id} has extent at {offset}, expected {}",
+                    extents.offset
+                ))
+                .into());
+            }
+            let len: Option<i64> = row.get(5)?;
+            let len =
+                len.ok_or_else(|| InvalidExtents(format!("{kind} {id} extent length is missing")))?;
+            extents.offset = offset
+                .checked_add(len)
+                .ok_or_else(|| InvalidExtents("Extent length overflows".into()))?;
             extents.seen += 1;
         }
     }

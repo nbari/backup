@@ -208,6 +208,65 @@ fn check_run_history(report: &mut Value) -> Result<()> {
 }
 
 #[test]
+fn a_full_read_journal_reports_omitted_dates_without_failing_verify() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let journal = fx.config.join("t.reads");
+    status(&fx.run(&["verify", "t", "--deep"])?, 0)?;
+    let mut full = fs::read(&journal)?;
+    full.resize(1024 * 1024, b'x');
+    fs::write(&journal, &full)?;
+    let output = fx.run(&["verify", "t", "--deep", "--json"])?;
+    let report = object(&output, 0)?;
+    assert_eq!(field(&report, "/unqueued_pack_reads")?, 1);
+    assert!(
+        String::from_utf8(output.stderr)?.contains("1 full pack read date(s) could not be queued")
+    );
+    assert_eq!(fs::read(journal)?, full);
+    Ok(())
+}
+
+#[test]
+fn version_settings_and_read_dates_use_the_normal_commands() -> Result<()> {
+    let fx = Backup::new("file".into(), 1)?;
+    let first = object(&fx.run(&["run", "t", "--json", "--label", "first"])?, 0)?;
+    assert_eq!(field(&first, "/history/label")?, "first");
+    assert_eq!(field(&first, "/history/pinned")?, false);
+
+    status(&fx.run(&["verify", "t", "--deep"])?, 0)?;
+    let pending = fs::read(fx.config.join("t.reads"))?;
+    let header_end = pending
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .context("journal header")?
+        + 1;
+    assert!(pending.len() > header_end);
+    status(
+        &fx.run(&["edit", "t", "--pin", "1", "--label", "1", "keep this"])?,
+        0,
+    )?;
+    assert_eq!(
+        fs::read(fx.config.join("t.reads"))?,
+        pending.get(..header_end).context("journal header")?
+    );
+    let view = fx.run(&["view", "t"])?;
+    status(&view, 0)?;
+    let view = String::from_utf8(view.stdout)?;
+    assert!(view.contains("Label: keep this") && view.lines().any(|line| line == "Pinned"));
+    let after = object(&fx.run(&["status", "t", "--json"])?, 1)?;
+    assert_eq!(field(&after, "/history/label")?, "keep this");
+    assert_eq!(field(&after, "/history/pinned")?, true);
+    assert!(field(&after, "/destinations/0/oldest_full_read_unix")?.is_i64());
+    assert_eq!(field(&after, "/destinations/0/packs_never_read")?, 0);
+
+    status(&fx.run(&["run", "t", "--label", "second"])?, 0)?;
+    let prune = fx.run(&["prune", "t", "--dry-run", "--keep-last", "1"])?;
+    status(&prune, 0)?;
+    assert!(String::from_utf8(prune.stdout)?.contains("Would keep version 1 because it is pinned"));
+    Ok(())
+}
+
+#[test]
 fn run_json_golden_and_exit_parity() -> Result<()> {
     let fx = Backup::new("file".into(), 1)?;
     let [disk] = fx.disks.as_slice() else {
@@ -777,6 +836,12 @@ fn prune_with_work_requires_a_terminal_before_reading_packs() -> Result<()> {
     let fx = Backup::new("file".into(), 1)?;
     status(&fx.run(&["run", "t"])?, 0)?;
     status(&fx.run(&["run", "t"])?, 0)?;
+    status(&fx.run(&["verify", "t", "--deep"])?, 0)?;
+    let reads = fx.config.join("t.reads");
+    let pending = fs::read(&reads)?;
+    assert_ne!(pending.as_slice(), b"");
+    let catalog = fx.config.join("t.db");
+    let before = fs::read(&catalog)?;
     let pack = only_pack(fx.disks.first().context("disk")?)?;
     let mut bytes = fs::read(&pack)?;
     *bytes.last_mut().context("empty pack")? ^= 1;
@@ -807,6 +872,8 @@ fn prune_with_work_requires_a_terminal_before_reading_packs() -> Result<()> {
         field(&report, "/summary/content/kept_content_verified")?,
         false
     );
+    assert_eq!(fs::read(catalog)?, before);
+    assert_eq!(fs::read(reads)?, pending);
     Ok(())
 }
 
@@ -1287,6 +1354,17 @@ fn only_an_explicit_metadata_run_records_a_version_without_a_destination() -> Re
         assert_eq!(version()?, before);
         assert_eq!(fs::read(&log)?, b"previous log");
 
+        if disks == 0 {
+            let blocked = object(&fx.run(&["run", "t", "--metadata-only", "--json"])?, 1)?;
+            assert_eq!(field(&blocked, "/version")?, &Value::Null);
+            assert!(
+                !field(&blocked, "/finished")?
+                    .as_bool()
+                    .context("finished flag")?
+            );
+            assert_eq!(version()?, before);
+            fs::write(&fx.source, b"")?;
+        }
         let kept = object(&fx.run(&["run", "t", "--metadata-only", "--json"])?, 0)?;
         assert_eq!(field(&kept, "/packs_stored")?, 0);
         let latest = before.unwrap_or(0) + 1;
@@ -1343,7 +1421,7 @@ fn verify_json_golden() -> Result<()> {
         json!({
             "schema": 1, "name": "t", "ok": true, "finished": true, "reasons": [], "depth": "size",
             "part": null, "partial": false, "repair": false,
-            "troubles": 0, "unrecoverable_contents": null, "unreadable_sources": null,
+            "troubles": 0, "unqueued_pack_reads": 0, "unrecoverable_contents": null, "unreadable_sources": null,
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "refused": false,
                 "state": "stored", "latest_sealed_version": 1,
@@ -1793,7 +1871,7 @@ fn verify_omits_the_code_of_an_unconfirmed_head() -> Result<()> {
     // publication was acknowledged and granted credit.
     let catalog = rusqlite::Connection::open(fx.config.join("t.db"))?;
     catalog.execute_batch(
-        "UPDATE Destinations SET acked_gen = 0, acked_state_digest = NULL;
+        "UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL;
          UPDATE PublicationHeads SET state = 'pending', retained = 0;
          UPDATE Publications SET state = 'pending';",
     )?;
@@ -2061,13 +2139,15 @@ fn repair_counts_each_failed_source_read_across_versions() -> Result<()> {
         field(&report, "/unreadable_sources")?,
         &sample(&[path.clone(), path])
     );
+    // Lost data is owed and reported. It does not stop the catalog.
     assert_eq!(
         field(&report, "/destinations/0/reason")?,
         "Destination is owed chunks"
     );
+    assert_eq!(field(&report, "/destinations/0/owed_chunks")?, 2);
     assert_eq!(
         field(&report, "/reasons")?,
-        &json!(["Destinations are owed chunks"])
+        &json!(["Destinations are owed chunks",])
     );
     Ok(())
 }
@@ -2163,7 +2243,7 @@ async fn verify_distinguishes_recovery_and_retention_gaps() -> Result<()> {
 
     let connection = rusqlite::Connection::open(original.join("t.db"))?;
     connection.execute(
-        "UPDATE Destinations SET prune_barrier_gen = floor_gen + 1",
+        "UPDATE DestinationAttempts SET prune_barrier_gen = (SELECT floor_gen + 1 FROM Destinations AS d WHERE d.dest_id = DestinationAttempts.dest_id)",
         [],
     )?;
     drop(connection);

@@ -12,8 +12,6 @@ const SCHEMA: &str = "
         hash BLOB PRIMARY KEY, pack_id INTEGER NOT NULL, len INTEGER NOT NULL,
         gen INTEGER NOT NULL, pending INTEGER NOT NULL DEFAULT 0
     ) WITHOUT ROWID;
-    CREATE TABLE Kept (version_id INTEGER PRIMARY KEY);
-    CREATE TABLE LiveContents (content_id INTEGER PRIMARY KEY);
     CREATE TABLE Live (chunk_id INTEGER PRIMARY KEY);
     CREATE TABLE Coverage (chunk_id INTEGER PRIMARY KEY, gen INTEGER);
     CREATE TABLE Needed (chunk_id INTEGER PRIMARY KEY);
@@ -31,31 +29,16 @@ const RETIRING: &str = "INSERT INTO Retiring (hash, pack_id, len, gen)
     FROM catalog.PackCopies AS pc CROSS JOIN catalog.Packs AS p USING (pack_id)
     WHERE pc.dest_id = ?1 AND pc.state = 'retiring'";
 
-// The kept versions, apart: an interval then finds its first kept version
-// with one seek, however many pruned versions lie between.
 const STOPPED_OUTSIDE_RETIREMENT: &str = "SELECT count(*)
     FROM catalog.DeleteIntents AS intent
     WHERE intent.ident = ?1 AND intent.active = 1 AND intent.state = 'pending'
       AND intent.kind = 'pack'
       AND NOT EXISTS (SELECT 1 FROM Retiring WHERE hash = intent.hash)";
 
-const KEPT: &str = "INSERT INTO Kept
-    SELECT version_id FROM catalog.Versions WHERE completed_at IS NOT NULL";
-
-const CONTENTS: &str = "INSERT OR IGNORE INTO LiveContents
-    SELECT e.content_id FROM catalog.Entries AS e
-    LEFT JOIN catalog.Ends AS x USING (entry_id)
-    WHERE e.kind = 'file' AND (
-        SELECT k.version_id FROM Kept AS k
-        WHERE k.version_id >= e.first_version ORDER BY k.version_id LIMIT 1
-    ) <= coalesce(x.last_version, 9223372036854775807)";
-
-const LIVE: &str = "INSERT OR IGNORE INTO Live
-    SELECT cc.chunk_id FROM LiveContents AS live
-    CROSS JOIN catalog.ContentChunks AS cc USING (content_id)";
+const LIVE: &str = "INSERT INTO Live SELECT chunk_id FROM catalog.LiveChunks";
 
 const CREDIT: &str = "SELECT coalesce(min(coalesce(p.gen, 0)), 0)
-    FROM catalog.Destinations AS d
+    FROM catalog.DestinationState AS d
     LEFT JOIN catalog.PublicationHeads AS h ON h.dest_id = d.dest_id AND h.gen = d.acked_gen
       AND h.state = 'acknowledged' AND h.state_digest = d.acked_state_digest
       AND h.retained = 1 AND h.closure_valid = 1 AND d.publication_fresh = 0
@@ -238,8 +221,6 @@ impl PackRetirements {
     }
 
     pub(crate) fn coverage(&self, dest: i64) -> Result<(i64, i64)> {
-        self.0.execute(KEPT, [])?;
-        self.0.execute(CONTENTS, [])?;
         self.0.execute(LIVE, [])?;
         self.0.execute(COVERAGE, [dest])?;
         self.pair(COVERAGE_STATUS, [])
@@ -323,14 +304,13 @@ fn retirement_proof_uses_indexed_pages_and_joins() -> Result<()> {
     let file = tempfile::NamedTempFile::new_in(dir.path())?;
     let work = catalog.pack_retirements(file.path(), 1)?;
     let entries = pack_supply::pack_entries_sql(ENTRIES);
+    // LIVE builds the canonical distinct set once. The indexed queries
+    // below use that materialized set for coverage and copy selection.
     super::super::assert_indexed_queries(
         &work.0,
         [
             RETIRING,
             STOPPED_OUTSIDE_RETIREMENT,
-            KEPT,
-            CONTENTS,
-            LIVE,
             CREDIT,
             SEALS,
             COVERAGE,
@@ -348,4 +328,18 @@ fn retirement_proof_uses_indexed_pages_and_joins() -> Result<()> {
         ]
         .map(|sql| (sql, sql)),
     )
+}
+
+#[test]
+fn retirement_uses_the_catalog_live_chunk_view() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+    catalog
+        .pool
+        .get()?
+        .execute_batch("DROP VIEW LiveChunks; CREATE VIEW LiveChunks AS SELECT 42 AS chunk_id;")?;
+    let file = tempfile::NamedTempFile::new_in(dir.path())?;
+    let work = catalog.pack_retirements(file.path(), 1)?;
+    assert_eq!(work.coverage(1)?, (1, 0));
+    Ok(())
 }

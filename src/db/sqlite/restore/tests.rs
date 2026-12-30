@@ -13,10 +13,10 @@ fn restore_scope_seeks_both_indexes_without_scans_or_sorts() -> Result<()> {
     let conn = catalog.pool.get()?;
     tree(&conn)?;
     conn.execute_batch(
-        "INSERT INTO Contents (content_id, hash, size, chunks)
-         SELECT entry_id + 1, CAST(printf('%032d', entry_id) AS BLOB), 0, 0
+        "INSERT INTO Contents (content_id, form, hash, size, chunks, profile)
+         SELECT entry_id + 1, 2, CAST(printf('%032d', entry_id) AS BLOB), 2, 2, 1
          FROM Entries WHERE kind = 'file' AND link_group IS NULL;
-         UPDATE Entries SET content_id = entry_id + 1
+         UPDATE Entries SET content_id = entry_id + 1, size = 2
          WHERE kind = 'file' AND link_group IS NULL;
          ANALYZE",
     )?;
@@ -71,11 +71,11 @@ fn query_plan(conn: &Connection, sql: &str) -> Result<Vec<String>> {
 
 fn tree(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
-            VALUES (1, 1, 2, 2, 1), (2, 3, 4, 4, 2);
+        "INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
+            VALUES (1, 1, 2, 2, 1, 1, 'linux'), (2, 3, 4, 4, 2, 2, 'linux');
          INSERT INTO LinkGroups (link_group, first_version) VALUES (1, 1);
-         INSERT INTO Contents (content_id, hash, size, chunks)
-            VALUES (1, zeroblob(32), 0, 0);",
+         INSERT INTO Contents (content_id, form, size, chunks, profile)
+            VALUES (1, 0, 0, 0, 1);",
     )?;
     for (parent, name, kind) in [
         (b"/".as_slice(), b"".as_slice(), "dir"),

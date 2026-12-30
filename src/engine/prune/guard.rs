@@ -29,11 +29,16 @@ impl Window {
                 id,
                 completed_at,
                 latest,
+                pinned,
             } = record
             {
                 window.total += 1;
                 window.newest = window.newest.max(Some(completed_at));
-                if active && !selection.keep_version(id, completed_at, latest)? && !latest {
+                if active
+                    && !selection.keep_version(id, completed_at, latest)?
+                    && !latest
+                    && !pinned
+                {
                     window.expire(completed_at);
                 }
             }

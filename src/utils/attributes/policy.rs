@@ -56,7 +56,7 @@ pub(super) fn classify(system: u8, name: &[u8]) -> Name {
             _ if name.starts_with(b"com.apple.") => Name::Excluded(super::OTHER),
             _ => Name::Plain,
         },
-        FREEBSD => Name::Plain,
+        FREEBSD if name.len() <= 255 - b"user.".len() => Name::Plain,
         _ => Name::Excluded(super::OTHER),
     }
 }

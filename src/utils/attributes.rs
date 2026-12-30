@@ -6,6 +6,7 @@ mod nfs4;
 mod platform;
 mod policy;
 mod posix;
+pub(crate) mod resource;
 pub(crate) mod restore;
 
 pub(crate) const SYSTEM: u8 = platform::SYSTEM;
@@ -54,6 +55,7 @@ impl State {
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Snapshot {
     pub data: Option<Arc<Vec<u8>>>,
+    pub indirect: BTreeMap<Vec<u8>, resource::Staged>,
     pub state: i64,
     pub missing: u8,
     pub system: u8,
@@ -79,6 +81,7 @@ impl Snapshot {
     pub fn failed(directory: bool, missing: u8) -> Self {
         Self {
             data: None,
+            indirect: BTreeMap::new(),
             state: INCOMPLETE,
             missing,
             system: platform::SYSTEM,
@@ -144,6 +147,7 @@ pub(crate) fn stable(
     expected: Observed,
     directory: bool,
     record_access: bool,
+    scratch: Option<&crate::storage::spool::Scratch>,
 ) -> Snapshot {
     capture::stable(
         || {
@@ -151,11 +155,49 @@ pub(crate) fn stable(
                 .map(|s| Observed::of_stat(&s))
                 .map_err(Into::into)
         },
-        || capture::plain(fd),
+        || capture::plain(fd, scratch),
         || capture::acls(fd, directory),
         || capture::nfs4_acl(fd),
         expected,
         directory,
         record_access,
     )
+}
+
+pub(crate) fn read_native<'a>(
+    fd: BorrowedFd<'a>,
+    name: &[u8],
+    size: u64,
+) -> std::io::Result<Box<dyn std::io::Read + 'a>> {
+    use std::io::{Cursor, ErrorKind};
+    if platform::get(fd, name, &mut [])? as u64 != size {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    if resource::native(name) {
+        return Ok(Box::new(resource::reader(fd, size)));
+    }
+    let size = usize::try_from(size).map_err(|_| ErrorKind::InvalidData)?;
+    if size > encoding::INDIRECT_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; size + 1];
+    if platform::get(fd, name, &mut bytes)? != size {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    bytes.truncate(size);
+    Ok(Box::new(Cursor::new(bytes)))
+}
+
+#[cfg(test)]
+pub(crate) fn test_capture_values(values: &[(&[u8], &[u8])]) -> Snapshot {
+    capture::with_test_values(values)
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_native(
+    fd: BorrowedFd<'_>,
+    name: &[u8],
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    platform::set(fd, name, bytes)
 }

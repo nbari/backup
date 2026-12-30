@@ -217,6 +217,7 @@ impl Fixture {
     async fn run(&self) -> Result<()> {
         actions::run::handle(
             Action::Run {
+                label: None,
                 strict: false,
                 s3_limits: Vec::new(),
                 json: false,

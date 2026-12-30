@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     db::sqlite::{
         PagedPublication,
-        tests::{catalog_with, public_key},
+        tests::{catalog_with, public_key, scan},
     },
     utils::hash::BlobDigest,
 };
@@ -75,13 +75,14 @@ fn rewrap_all(catalog: &SqliteCatalog, adding: i64, limit: usize) -> Result<usiz
 }
 
 fn pending_publication(catalog: &SqliteCatalog, dest_id: i64) -> Result<u64> {
+    let version = u64::try_from(scan(catalog, &[])?)?;
     let reservation = catalog
         .reserve_paged_generation(0)?
         .context("no generation left")?;
     let generation = reservation.generation();
     catalog.record_paged_publication(
         reservation,
-        1,
+        version,
         &[3; 32],
         &[PagedPublication {
             dest_id,
@@ -208,7 +209,7 @@ fn activation_owes_a_fresh_publication_and_gives_up_pending_ones() -> Result<()>
     rewrap_all(&catalog, adding, 2)?;
     let fresh = |dest: i64| -> Result<bool> {
         Ok(catalog.pool.get()?.query_row(
-            "SELECT publication_fresh FROM Destinations WHERE dest_id = ?1",
+            "SELECT publication_fresh FROM DestinationState WHERE dest_id = ?1",
             [dest],
             |row| row.get(0),
         )?)

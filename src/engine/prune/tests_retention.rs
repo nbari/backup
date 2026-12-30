@@ -58,6 +58,7 @@ impl Backup {
         let lock = CatalogLock::try_acquire(&self.cfg, "t")?;
         let keys = wkey::cached_keys(&self.cfg, "t")?;
         run(RunBackupRequest {
+            label: None,
             name: "t".into(),
             config_dir: self.cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -259,7 +260,7 @@ async fn retention_refuses_a_checked_replacement_newer_than_the_credited_head() 
     db.execute("UPDATE Versions SET completed_at = version_id", [])?;
     let generations: (i64, i64, i64) = db.query_row(
         "SELECT d.acked_gen, h.seal_gen, max(pc.recorded_gen)
-         FROM HeldVersions AS h JOIN Destinations AS d USING (dest_id)
+         FROM HeldVersions AS h JOIN DestinationState AS d USING (dest_id)
          JOIN PackCopies AS pc USING (dest_id) WHERE h.version_id = 2",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),

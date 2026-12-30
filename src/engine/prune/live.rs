@@ -208,6 +208,7 @@ pub(crate) async fn abandon(
         .context("Unknown destination number")?;
     ensure!(gate.binding(dest).is_some(), "{} is not versioned", at.name);
     let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
+    crate::db::sqlite::pack_reads::ingest(catalog.db_path());
     let publisher = Publisher {
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: request.config,
@@ -341,6 +342,7 @@ async fn run_locked(
     .await?;
     describe_buckets(&admitted, inspected.as_ref(), clean.is_some(), &mut emit)?;
     if let Some(clean) = clean {
+        crate::db::sqlite::pack_reads::ingest(admitted.catalog.db_path());
         summary.report_selection(admitted.catalog.retained_selection()?, false, &mut emit)?;
         summary.destinations = clean.destinations;
         report_zero_reads(&admitted, &mut summary, &mut emit)?;
@@ -378,9 +380,10 @@ async fn run_locked(
     else {
         return Ok(());
     };
+    // Read dates are advisory. Leave their journal and the catalog alone
+    // until prune has passed the deletion preflight.
     admitted.recheck().await?;
-    let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
-    admitted.persist_floors(&catalog)?;
+    let catalog = admitted.open_for_prune()?;
     let recorder = Recorder::new(catalog.clone(), lock);
     let publisher = Publisher {
         recorder: &recorder,

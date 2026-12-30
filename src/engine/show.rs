@@ -134,10 +134,12 @@ fn listed(path: &Path) -> Result<BackupDefinition> {
 }
 
 fn definition(name: String, catalog: &SqliteCatalog) -> Result<BackupDefinition> {
+    let mut directories = catalog.configured_directories()?;
+    directories.sort();
     Ok(BackupDefinition {
         name,
         note: None,
-        directories: catalog.configured_directories()?,
+        directories,
         files: catalog.configured_files()?,
         // By their labels: a stored target is never printed.
         destinations: catalog

@@ -375,6 +375,7 @@ async fn s3_backup_run_twice() -> Result<(TempRoot, PathBuf, String, Keys)> {
     for change in ["first", "second"] {
         fs::write(src.join("a.txt"), change)?;
         run(RunBackupRequest {
+            label: None,
             name: "t".to_string(),
             config_dir: cfg.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),

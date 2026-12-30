@@ -35,6 +35,7 @@ use std::{
 pub(super) struct SourceScan {
     cache: Arc<StatCacheReader>,
     rehash: bool,
+    supply_indirect: bool,
     key_caches: HashSet<(u64, u64)>,
     naming_key: NamingKey,
     packing: Option<Arc<ScanPacking>>,
@@ -49,6 +50,10 @@ pub(super) struct SourceScan {
     retry_clock: Option<SystemTime>,
     #[cfg(test)]
     attribute_open: Option<super::packs::testing::AttributeOpen>,
+    #[cfg(test)]
+    attribute_capture: Option<super::packs::testing::AttributeCapture>,
+    #[cfg(test)]
+    trust_attributes: bool,
 }
 
 /// Coordinate cache misses for names of the same file.
@@ -162,6 +167,7 @@ impl SourceScan {
         Self {
             cache: Arc::new(StatCacheReader::new(ctx.catalog.clone(), volumes.clone())),
             rehash: ctx.rehash,
+            supply_indirect: ctx.supply_indirect,
             key_caches: ctx.key_caches.files.clone(),
             naming_key: ctx.naming_key.clone(),
             packing: ctx.packing.clone(),
@@ -182,7 +188,51 @@ impl SourceScan {
                 .try_with(|hooks| hooks.attribute_open.clone())
                 .ok()
                 .flatten(),
+            #[cfg(test)]
+            attribute_capture: super::packs::testing::HOOKS
+                .try_with(|hooks| hooks.attribute_capture.clone())
+                .ok()
+                .flatten(),
+            #[cfg(test)]
+            trust_attributes: super::packs::testing::HOOKS
+                .try_with(|hooks| hooks.trust_attributes)
+                .unwrap_or_default(),
         }
+    }
+
+    fn trust_attributes(&self, dev: u64) -> bool {
+        #[cfg(test)]
+        if self.trust_attributes {
+            return true;
+        }
+        self.volumes.trust_attributes(dev)
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn capture_attributes(
+        &self,
+        path: &Path,
+        fd: BorrowedFd<'_>,
+        observed: Observed,
+        directory: bool,
+        access: bool,
+    ) -> Snapshot {
+        #[cfg(test)]
+        if let Some(snapshot) = self
+            .attribute_capture
+            .as_ref()
+            .and_then(|capture| capture(path))
+        {
+            return snapshot;
+        }
+        let _ = path;
+        attributes::stable(
+            fd,
+            observed,
+            directory,
+            access,
+            self.packing.as_deref().map(ScanPacking::scratch),
+        )
     }
 
     pub(super) async fn read(
@@ -263,9 +313,21 @@ impl SourceScan {
         observed: Observed,
         path: &Path,
     ) -> Snapshot {
-        let look = attributes::stable(fd, observed, true, true);
+        let look = self.capture_attributes(path, fd, observed, true, true);
         self.notices.note(look.missing, path);
         look
+    }
+
+    pub(super) async fn stage_attributes<T: Send + 'static>(
+        &self,
+        stage: impl FnOnce(&ScanPacking, &Stop) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let stop = self.stop.clone();
+        self.packing
+            .as_ref()
+            .context("Missing attribute packing")?
+            .read(move |packing| stage(packing, &stop))
+            .await
     }
 
     async fn cached(self: &Arc<Self>, path: &Path, directory: Arc<OwnedFd>) -> Result<CacheLook> {
@@ -292,8 +354,10 @@ impl SourceScan {
                         Ok(files) => files
                             .unchanged_with_attributes(name, &observed.signature, unchecked)
                             .map(|(hash, weak, full, seen)| {
-                                let trust = scan.volumes.trust_attributes(observed.signature.dev);
-                                (hash, weak, trust, full, seen)
+                                let trust = scan.trust_attributes(observed.signature.dev);
+                                let supply =
+                                    scan.supply_indirect && files.has_indirect_attributes(name);
+                                (hash, weak, trust, full, seen, supply)
                             }),
                         Err(err) => {
                             tracing::debug!(
@@ -303,9 +367,9 @@ impl SourceScan {
                         }
                     }
                 });
-            if let Some((hash, weak, trust, full, seen)) = hit {
+            if let Some((hash, weak, trust, full, seen, supply)) = hit {
                 let checked = weak == Unchecked::NONE;
-                let attrs = if trust && full && seen && checked {
+                let attrs = if trust && full && seen && checked && !supply {
                     AttributeLook::Cached
                 } else if scan.is_key_cache(&observed) {
                     AttributeLook::NotSeen
@@ -372,7 +436,8 @@ impl SourceScan {
             {
                 return Err(attributes::UNSTABLE);
             }
-            let snapshot = attributes::stable(file.as_fd(), listed, false, record_access);
+            let snapshot =
+                self.capture_attributes(path, file.as_fd(), listed, false, record_access);
             check_named(path, directory, listed)?;
             Ok(snapshot)
         };
@@ -403,7 +468,7 @@ impl SourceScan {
             && !observed.is_racy(clock)
             && let Some((hash, attrs)) = self.cache.linked_content(&observed)
         {
-            let trust = self.volumes.trust_attributes(observed.signature.dev);
+            let trust = self.trust_attributes(observed.signature.dev);
             let attrs = if let Some(attrs) = attrs.filter(|_| trust).filter(Snapshot::reusable) {
                 self.notices.note(attrs.missing, &path);
                 attrs
@@ -532,7 +597,7 @@ impl SourceScan {
             attrs,
         } = read;
         self.notices.note(attrs.missing, &path);
-        let trust = self.volumes.trust_attributes(observed.signature.dev);
+        let trust = self.trust_attributes(observed.signature.dev);
         let attrs_seen = attrs.reusable() && !racy && !torn && trust;
         let sealed = if let (Some(packing), Some(manifest)) = (packing, manifest) {
             packing.record(hash, manifest)?;
@@ -619,7 +684,7 @@ impl SourceScan {
         if let Some(packing) = packing {
             packing.source_read(path)?;
         }
-        let attrs = attributes::stable(file.as_fd(), observation.observed, false, true);
+        let attrs = self.capture_attributes(path, file.as_fd(), observation.observed, false, true);
         let named = || observe_at(path, directory).ok().map(|now| now.signature);
         #[cfg(test)]
         let checked = if packing.is_some_and(|packing| packing.same_source_tick(path)) {

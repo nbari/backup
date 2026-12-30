@@ -125,6 +125,12 @@ fn print_tree(
             format_timestamp(snapshot.timestamp)
         )?;
         if let Some(history) = &snapshot.history {
+            if let Some(label) = &history.label {
+                writeln!(out, "Label: {}", crate::utils::format::escaped_text(label))?;
+            }
+            if history.pinned {
+                writeln!(out, "Pinned")?;
+            }
             let carried = snapshot
                 .entries
                 .iter()

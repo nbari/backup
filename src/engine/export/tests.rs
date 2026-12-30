@@ -34,6 +34,7 @@ use std::{
 pub(crate) async fn run(cfg: &Path) -> Result<()> {
     let keys = wkey::cached_keys(cfg, "t")?;
     run_backup(RunBackupRequest {
+        label: None,
         name: "t".into(),
         config_dir: cfg.to_path_buf(),
         ignore_rules: IgnoreRules::backupignore_only(),
@@ -321,12 +322,9 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
         ("SELECT ephemeral_public_key FROM KeyWraps", true),
         ("SELECT ident FROM Keys", true),
         ("SELECT target FROM Destinations", true),
-        ("SELECT endpoint FROM Destinations", false),
-        ("SELECT region FROM Destinations", false),
-        ("SELECT credential_ref FROM Destinations", false),
         ("SELECT ident FROM Destinations", true),
         ("SELECT ident FROM ArchivedPublicationHeads", false),
-        ("SELECT hash FROM Contents", true),
+        ("SELECT hash FROM Contents WHERE form = 2", true),
         ("SELECT hash FROM Chunks", true),
         ("SELECT hash FROM Packs", true),
         ("SELECT enc_hash FROM Encodings", true),
@@ -334,7 +332,7 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
         ("SELECT manifest_digest FROM PublicationHeads", true),
         ("SELECT state_digest FROM PublicationHeads", false),
         ("SELECT image_commitment FROM Publications", true),
-        ("SELECT acked_state_digest FROM Destinations", false),
+        ("SELECT acked_state_digest FROM DestinationState", false),
         ("SELECT floor_head FROM Destinations", false),
     ] {
         must_have(sql, required)?;
@@ -362,6 +360,10 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
 async fn no_secret_and_no_pruned_path_is_exported() -> Result<()> {
     let s3 = format!("s3://mock/bucket/t{:016x}", rand::random::<u64>());
     let backup = history(&[s3]).await?;
+    // Keep a multi-chunk digest among the secrets alongside the single chunks.
+    let bytes = vec![0x96; crate::utils::chunk::MAX_CHUNK_LEN + 1];
+    fs::write(backup.src.join("multi.txt"), bytes)?;
+    run(&backup.cfg).await?;
     let plain = backup.export("plain.db", None, Sealing::Plain)?;
     assert!(matches!(plain.sealed, Sealed::Plain));
     let mut given = None;
@@ -393,7 +395,7 @@ async fn no_secret_and_no_pruned_path_is_exported() -> Result<()> {
 
     let conn = export_db(&backup.at("plain.db"))?;
     let versions = values(&conn, "SELECT CAST(version AS TEXT) FROM Versions")?;
-    assert_eq!(versions, [b"1".to_vec(), b"3".to_vec()]);
+    assert_eq!(versions, [b"1".to_vec(), b"3".to_vec(), b"4".to_vec()]);
     Ok(())
 }
 
@@ -956,17 +958,15 @@ fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
         let conn = Connection::open(&db)?;
         conn.execute_batch(
             "BEGIN;
-             INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
-             VALUES (1, 1700000000, 1700000100, 1700000100, 1), (2, 1700086400, 1700086500, 1700086500, 1);
+             INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1700000000, 1700000100, 1700000100, 1, 1, 'linux'), (2, 1700086400, 1700086500, 1700086500, 1, 1, 'linux');
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000)
              INSERT INTO Paths (path_id, path)
              SELECT i, CAST('/srv/data/project-' || (i / 100) || '/dir-' || i AS BLOB) FROM n;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100000)
              INSERT INTO Chunks (chunk_id, hash, size) SELECT i, randomblob(32), 4096 FROM n;
-             INSERT INTO Contents (content_id, hash, size, chunks)
-             SELECT chunk_id, randomblob(32), 4096, 1 FROM Chunks;
-             INSERT INTO ContentChunks (content_id, seq, chunk_id, offset)
-             SELECT content_id, 0, content_id, 0 FROM Contents;
+             INSERT INTO Contents (content_id, form, chunk_id, size, chunks, profile)
+             SELECT chunk_id, 1, chunk_id, 4096, 1, 1 FROM Chunks;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
              INSERT INTO Entries (path_id, name, kind, content_id, first_version, size,
                                   mode, uid, gid, mtime_sec, mtime_nsec, state)
@@ -982,7 +982,7 @@ fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
              INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
              SELECT chunk_id, chunk_id, 1, chunk_id, 1, 4096, randomblob(32) FROM Chunks;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100)
-             INSERT INTO Packs (pack_id, hash, len) SELECT i, randomblob(32), 4096000 FROM n;
+             INSERT INTO Packs (pack_id, hash, len, body_len) SELECT i, randomblob(32), 4096000, 4096000 FROM n;
              INSERT INTO PackEntries (pack_id, offset, enc_id)
              SELECT (enc_id - 1) / 1000 + 1, ((enc_id - 1) % 1000) * 4096, enc_id FROM Encodings;
              INSERT INTO Destinations (dest_id, kind, target, ident)

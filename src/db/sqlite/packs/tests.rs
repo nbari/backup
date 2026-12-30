@@ -3,6 +3,7 @@ use crate::db::sqlite::{
     Idents, Rebound, give_up_place,
     tests::{catalog_with, generations, public_key},
 };
+use crate::utils::chunk::{MIN_ENCODING_LEN, framed_len};
 use crate::utils::chunk::{PackKey, Sealer};
 use rusqlite::params;
 use x25519_dalek::StaticSecret;
@@ -58,6 +59,309 @@ fn setup() -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
     Ok((dir, catalog, a, b))
 }
 
+#[test]
+fn replacing_a_lost_copy_does_not_inherit_its_full_read_date() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    let pack = Proposal::new(1, 1);
+    catalog.propose_pack(&pack.map(), &[a, b])?;
+    for dest in [a, b] {
+        catalog.record_pack_copy(pack.hash, dest, intent(&catalog, dest)?.attempt)?;
+    }
+    for dest in catalog.destinations()? {
+        catalog.record_pack_reads(
+            &[super::super::pack_reads::Reading {
+                destination: dest.ident.context("destination marker")?,
+                pack: pack.hash,
+                at: 50,
+            }],
+            false,
+        )?;
+    }
+    catalog.record_pack_lost(pack.hash, a)?;
+    catalog.check_publication_locations()?;
+    let attempt = catalog.intend_pack_write(pack.hash, a)?;
+    catalog.record_pack_copy(pack.hash, a, attempt)?;
+    let status = catalog.status_at(100)?;
+    assert_eq!(
+        status
+            .destinations
+            .iter()
+            .map(|dest| dest.oldest_full_read)
+            .collect::<Vec<_>>(),
+        [None, Some(50)]
+    );
+    Ok(())
+}
+
+#[test]
+fn settling_the_last_pack_keeps_its_map_until_the_chunk_is_supplied() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    let first = Proposal::new(1, 1);
+    catalog.propose_pack(&first.map(), &[a])?;
+    catalog.record_pack_copy(first.hash, a, intent(&catalog, a)?.attempt)?;
+    let mut conn = catalog.pool.get()?;
+    conn.execute_batch(
+        "INSERT INTO Contents (form, chunk_id, size, chunks, profile) VALUES (1, 1, 4, 1, 1);
+         INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
+            VALUES (2, 2, 2, 2, 'linux');
+         INSERT INTO Paths VALUES (1, x'2f');
+         INSERT INTO Entries (path_id, name, kind, content_id, first_version, size,
+                              mode, uid, gid, mtime_sec, mtime_nsec, state)
+            VALUES (1, x'66', 'file', 1, 1, 4, 420, 1, 1, 0, 0, 0);
+         UPDATE PackCopies SET state = 'deleted', retired_gen = recorded_gen;",
+    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    drop_settled_pack(&tx, 1)?;
+    tx.commit()?;
+    catalog.check_publication_locations()?;
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
+    catalog.reclaim_orphan_pack(1)?;
+    assert!(
+        conn.query_one("SELECT orphaned FROM Packs WHERE pack_id = 1", [], |row| {
+            row.get::<_, bool>(0)
+        })?
+    );
+    let second = Proposal::new(2, 2);
+    catalog.propose_pack(&second.map(), &[b])?;
+    catalog.record_pack_copy(second.hash, b, intent(&catalog, b)?.attempt)?;
+    catalog.reclaim_orphan_pack(1)?;
+    catalog.check_publication_locations()?;
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 2, 1, 1, 1, 0]);
+    Ok(())
+}
+
+fn max_pack_proposal() -> Result<PackProposal> {
+    let mut proposal = Proposal::new(1, 1);
+    let entry = *proposal
+        .entries
+        .first()
+        .context("missing fixture encoding")?;
+    for seq in 1..65_536 {
+        let seq = u64::try_from(seq)?;
+        proposal.entries.push(PackEntry {
+            seq,
+            offset: entry.offset + seq * entry.digest.len,
+            ..entry
+        });
+    }
+    Ok(proposal.map())
+}
+
+#[test]
+fn proposed_pack_maps_allow_at_most_65536_encodings() -> Result<()> {
+    let mut map = max_pack_proposal()?;
+    validate_map(&map)?;
+    let mut extra = *map.entries.last().context("missing final encoding")?;
+    extra.seq += 1;
+    extra.offset = map.len;
+    map.len += extra.digest.len;
+    map.entries.push(extra);
+    let err = validate_map(&map)
+        .err()
+        .context("accepted an oversized proposal")?;
+    assert!(err.to_string().contains("too many encodings"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn stored_pack_maps_allow_at_most_65536_encodings() -> Result<()> {
+    let (_dir, catalog, dest, _) = setup()?;
+    let map = max_pack_proposal()?;
+    catalog.propose_pack(&map, &[dest])?;
+    let conn = catalog.pool.get()?;
+    super::super::check::pack_extents(&conn)?;
+    conn.execute_batch(
+        "INSERT INTO Encodings (chunk_id, key_id, seq, codec, enc_len, enc_hash)
+         SELECT chunk_id, key_id, seq + 1, codec, enc_len, enc_hash
+         FROM Encodings ORDER BY seq DESC LIMIT 1;
+         INSERT INTO PackEntries SELECT pack_id, body_len, last_insert_rowid() FROM Packs;",
+    )?;
+    let len = i64::try_from(
+        map.len
+            + map
+                .entries
+                .first()
+                .context("missing fixture encoding")?
+                .digest
+                .len,
+    )?;
+    conn.execute("UPDATE Packs SET len = ?1, body_len = ?1", [len])?;
+    let err = super::super::check::pack_extents(&conn)
+        .err()
+        .context("accepted an oversized stored map")?;
+    assert!(err.to_string().contains("wrong number of extents"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn a_new_pack_key_keeps_the_number_of_an_expired_key_reserved() -> Result<()> {
+    let (_dir, catalog, dest, _) = setup()?;
+    let db = catalog.pool.get()?;
+    for key in 1..=5 {
+        catalog.propose_pack(&Proposal::new(key, key).map(), &[dest])?;
+    }
+    db.execute_batch(
+        "UPDATE Encodings SET chunk_id = 2 WHERE key_id = 5;
+         DELETE FROM KeyWraps WHERE key_id = 5;
+         DELETE FROM Keys WHERE key_id = 5;
+         UPDATE sqlite_sequence SET seq = 4 WHERE name = 'Keys';
+         UPDATE sqlite_sequence SET seq = 2 WHERE name = 'Chunks';",
+    )?;
+    let error = catalog
+        .check()
+        .err()
+        .context("Accepted a lowered key floor")?;
+    assert!(format!("{error:#}").contains("sequence is below"));
+    assert!(SqliteCatalog::open(catalog.db_path()).is_err());
+    assert!(
+        catalog
+            .propose_pack(&Proposal::new(6, 6).map(), &[dest])
+            .is_err()
+    );
+    db.execute("UPDATE sqlite_sequence SET seq = 5 WHERE name = 'Keys'", [])?;
+    catalog.propose_pack(&Proposal::new(6, 6).map(), &[dest])?;
+    let id: i64 = db.query_one("SELECT key_id FROM Encodings WHERE enc_id = 6", [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(id, 6);
+    catalog.check()?;
+    Ok(())
+}
+
+#[test]
+fn a_lowered_chunk_counter_cannot_reassign_a_coverage_reference() -> Result<()> {
+    let (_dir, catalog, dest, _) = setup()?;
+    catalog.propose_pack(&Proposal::new(1, 1).map(), &[dest])?;
+    let mut proposal = Proposal::new(2, 2);
+    proposal
+        .entries
+        .first_mut()
+        .context("missing encoding")?
+        .chunk = ChunkHash::from_bytes([2; 32]);
+    catalog.propose_pack(&proposal.map(), &[dest])?;
+    let db = catalog.pool.get()?;
+    db.execute("DELETE FROM Chunks WHERE chunk_id = 2", [])?;
+    catalog.check()?;
+    db.execute(
+        "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'Chunks'",
+        [],
+    )?;
+    assert!(catalog.check().is_err());
+    let mut next = Proposal::new(3, 3);
+    let entry = next.entries.first_mut().context("missing encoding")?;
+    let hash = ChunkHash::from_bytes([3; 32]);
+    entry.chunk = hash;
+    let size = entry.size;
+    let admission = SqliteCatalog::open(catalog.db_path())
+        .err()
+        .context("Writer admitted a lowered chunk floor")?;
+    assert!(format!("{admission:#}").contains("Chunks catalog sequence"));
+    let record = catalog
+        .record_content(
+            &crate::utils::hash::ContentId::One(hash),
+            size,
+            [Ok(super::super::ManifestChunk {
+                seq: 0,
+                offset: 0,
+                hash,
+                size,
+            })],
+        )
+        .err()
+        .context("Recording content reused the expired chunk number")?;
+    assert!(format!("{record:#}").contains("Chunks catalog sequence"));
+    let failure = catalog
+        .propose_pack(&next.map(), &[dest])
+        .err()
+        .context("Reused the expired chunk number")?;
+    assert!(format!("{failure:#}").contains("Chunks catalog sequence"));
+    assert_eq!(
+        db.query_one("SELECT chunk_id FROM Encodings WHERE enc_id = 2", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM Chunks WHERE chunk_id = 2", [], |r| {
+            r.get::<_, i64>(0)
+        })?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn reclaim_before_allocation_preserves_coverage_only_numbers() -> Result<()> {
+    let (_dir, catalog, dest, _) = setup()?;
+    catalog.propose_pack(&Proposal::new(1, 1).map(), &[dest])?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(
+        "UPDATE Encodings SET key_id = 5, chunk_id = 7;
+         DELETE FROM WriteIntents;
+         UPDATE Packs SET orphaned = 1;",
+    )?;
+    assert!(catalog.reclaim_orphan_pack(1).is_err());
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM PackEntries", [], |row| row
+            .get::<_, i64>(0))?,
+        1
+    );
+    db.execute_batch(
+        "UPDATE sqlite_sequence SET seq = 5 WHERE name = 'Keys';
+         UPDATE sqlite_sequence SET seq = 7 WHERE name = 'Chunks';",
+    )?;
+    catalog.reclaim_orphan_pack(1)?;
+    assert!(
+        !db.query_one("SELECT EXISTS (SELECT 1 FROM Encodings)", [], |row| {
+            row.get::<_, bool>(0)
+        })?
+    );
+    let mut next = Proposal::new(2, 2);
+    next.entries.first_mut().context("Missing entry")?.chunk = ChunkHash::from_bytes([2; 32]);
+    catalog.propose_pack(&next.map(), &[dest])?;
+    let ids = db.query_one("SELECT key_id, chunk_id FROM Encodings", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    assert_eq!(ids, (6, 8));
+    catalog.check()
+}
+
+#[test]
+fn absent_pack_mappings_keep_their_pack_and_encoding_numbers_reserved() -> Result<()> {
+    let (_dir, catalog, dest, _) = setup()?;
+    catalog.propose_pack(&Proposal::new(1, 1).map(), &[dest])?;
+
+    let db = catalog.pool.get()?;
+    Connection::open(catalog.db_path())?.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO PackEntries VALUES (8, 16, 7);
+         UPDATE sqlite_sequence SET seq = 8 WHERE name = 'Packs';
+         UPDATE sqlite_sequence SET seq = 7 WHERE name = 'Encodings';",
+    )?;
+    for (table, floor) in [("Packs", 8), ("Encodings", 7)] {
+        db.execute(
+            "UPDATE sqlite_sequence SET seq = 1 WHERE name = ?1",
+            [table],
+        )?;
+        let error = SqliteCatalog::open(catalog.db_path())
+            .err()
+            .context("Writer admitted a lowered mapping floor")?;
+        assert!(format!("{error:#}").contains(&format!("{table} catalog sequence")));
+        db.execute(
+            "UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1",
+            params![table, floor],
+        )?;
+    }
+    catalog.check()?;
+    catalog.propose_pack(&Proposal::new(2, 2).map(), &[dest])?;
+    let ids = db.query_one(
+        "SELECT pack_id, enc_id FROM PackEntries WHERE pack_id = 9",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    assert_eq!(ids, (9, 8));
+    catalog.check()?;
+    Ok(())
+}
 #[test]
 fn pack_key_wrap_selects_the_requested_recipient() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
@@ -343,6 +647,87 @@ fn a_repack_requires_existing_encodings_and_keeps_them_findable_after_reclaim() 
     assert_eq!(survivor.holders, [b]);
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
     catalog.check()
+}
+
+#[test]
+fn a_coverage_only_encoding_still_needs_valid_framing() -> Result<()> {
+    use crate::db::sqlite::{ManifestChunk, ScanRecord, ScannedFile};
+    use crate::utils::hash::ContentId;
+    use crate::utils::sealing::FRAME_LEN;
+
+    let (_dir, catalog, a, _) = setup()?;
+    let mut proposal = Proposal::new(1, 1);
+    let mut live = *proposal.entries.first().context("Missing entry")?;
+    live.chunk = ChunkHash::from_bytes([2; 32]);
+    live.seq = 1;
+    live.offset += live.digest.len;
+    proposal.entries.push(live);
+    catalog.propose_pack(&proposal.map(), &[a])?;
+    catalog.record_pack_copy(proposal.hash, a, intent(&catalog, a)?.attempt)?;
+    let content = ContentId::One(live.chunk);
+    catalog.record_content(
+        &content,
+        live.size,
+        [Ok(ManifestChunk {
+            seq: 0,
+            offset: 0,
+            hash: live.chunk,
+            size: live.size,
+        })],
+    )?;
+    catalog.record_scan(
+        &ScanRecord {
+            version: catalog.create_version()?,
+            scanned_files: &[ScannedFile::of("/live", content)],
+            others: &[],
+            unread: &[],
+            mounts: &[],
+            let_go: &[],
+            read_again: &[],
+            admitted: None,
+        },
+        None,
+    )?;
+
+    let conn = catalog.pool.get()?;
+    conn.execute_batch(
+        "UPDATE Encodings SET key_id = 123 WHERE seq = 0;
+         UPDATE sqlite_sequence SET seq = 123 WHERE name = 'Keys';
+         DELETE FROM Chunks WHERE chunk_id = (SELECT chunk_id FROM Encodings WHERE seq = 0);",
+    )?;
+    catalog.check()?;
+    for (codec, invalid) in [
+        (0, 1),
+        (0, framed_len(MAX_CHUNK_LEN) + 1),
+        (0, framed_len(FRAME_LEN) + 16),
+        (1, framed_len(MAX_CHUNK_LEN)),
+    ] {
+        let tx = conn.unchecked_transaction()?;
+        let invalid = i64::try_from(invalid)?;
+        let offset = 16 + invalid;
+        tx.execute(
+            "UPDATE Encodings SET codec = ?1, enc_len = ?2 WHERE seq = 0",
+            params![codec, invalid],
+        )?;
+        tx.execute(
+            "UPDATE PackEntries SET offset = ?1 WHERE offset != 16",
+            [offset],
+        )?;
+        tx.execute(
+            "UPDATE Packs SET body_len = ?1, len = ?1",
+            [offset + i64::try_from(live.digest.len)?],
+        )?;
+        super::super::check::pack_extents(&tx)?;
+        let error = super::super::check::catalog(&tx)
+            .err()
+            .context("Invalid expired encoding was admitted")?;
+        assert!(
+            format!("{error:#}").contains("invalid framed length"),
+            "{invalid}: {error:#}"
+        );
+        tx.rollback()?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -675,15 +1060,16 @@ fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
         tests::{id, restored, scan},
     };
     let (_dir, catalog, a, _) = setup()?;
-    for (label, chunk) in [("same", 1), ("old", 2), ("new", 3)] {
+    for label in ["same", "old", "new"] {
+        let size = u64::try_from(label.len())?;
         catalog.record_content(
             &id(label),
-            4,
+            size,
             [Ok(ManifestChunk {
                 seq: 0,
                 offset: 0,
-                hash: ChunkHash::from_bytes([chunk; 32]),
-                size: 4,
+                hash: ChunkHash::of(label.as_bytes(), &[0; 32]),
+                size,
             })],
         )?;
     }
@@ -882,4 +1268,30 @@ fn recipient_statements_use_no_temporary_btree() -> Result<()> {
             ("invalid key", super::super::check::INVALID_KEY),
         ],
     )
+}
+
+#[test]
+fn reclaiming_chunks_seeks_to_single_chunk_foreign_keys() -> anyhow::Result<()> {
+    fn steps(rows: i64) -> anyhow::Result<i32> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
+        let db = catalog.pool.get()?;
+        db.execute(
+            "WITH RECURSIVE ids(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM ids WHERE id < 2 * ?1)
+             INSERT INTO Chunks SELECT id, randomblob(32), 1 FROM ids",
+            [rows],
+        )?;
+        db.execute(
+            "INSERT INTO Contents(form, chunk_id, size, chunks, profile)
+             SELECT 1, chunk_id, 1, 1, 1 FROM Chunks WHERE chunk_id <= ?1",
+            [rows],
+        )?;
+        let mut reclaim = db.prepare("DELETE FROM Chunks WHERE chunk_id > ?1")?;
+        assert_eq!(i64::try_from(reclaim.execute([rows])?)?, rows);
+        Ok(reclaim.get_status(rusqlite::StatementStatus::VmStep))
+    }
+    let small = steps(256)?;
+    let large = steps(1024)?;
+    assert!(large < 6 * small, "{small} to {large} VM steps");
+    Ok(())
 }

@@ -351,7 +351,7 @@ fn fresh_required(fx: &Fixture, id: i64) -> Result<bool> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?
     .query_row(
-        "SELECT publication_fresh FROM Destinations WHERE dest_id = ?1",
+        "SELECT publication_fresh FROM DestinationState WHERE dest_id = ?1",
         [id],
         |row| row.get(0),
     )?)
@@ -517,9 +517,9 @@ async fn paged_dependencies_inconsistent_credit_cannot_establish_a_loss() -> Res
     let raw = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
     let before = remote_files(disk(&fx)?)?;
     for change in [
-        "UPDATE Destinations SET acked_state_digest = zeroblob(32)",
+        "UPDATE DestinationAttempts SET acked_state_digest = zeroblob(32)",
         "UPDATE PublicationHeads SET state = 'cancelled';
-         UPDATE Destinations SET acked_state_digest = (SELECT state_digest FROM PublicationHeads)",
+         UPDATE DestinationAttempts SET acked_state_digest = (SELECT state_digest FROM PublicationHeads)",
     ] {
         {
             let _lock = fx.lock()?;

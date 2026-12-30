@@ -277,6 +277,7 @@ async fn prepare_run(
     let lock = lock_backup(globals, name, wait).await?;
     if !dry_run {
         admit_backup_writer(globals, name, wait, &lock).await?;
+        crate::db::sqlite::pack_reads::ingest(&globals.home.join(format!("{name}.db")));
     }
     if !dry_run || metadata_only {
         check_destination_mode(&lock.read_catalog()?, name, dry_run, metadata_only)?;
@@ -542,6 +543,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         dry_run,
         metadata_only,
         rehash,
+        label,
         ignore_inode,
         ignore_ctime,
         accept_unmounted,
@@ -585,6 +587,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             },
             dry_run,
             rehash,
+            label,
             unchecked: unchecked(ignore_inode, ignore_ctime),
             accept_unmounted,
             carry_unmounted: carry_unmounted.then_some(CarryUnmounted),
@@ -1150,6 +1153,7 @@ mod tests {
             dry_run: false,
             metadata_only: false,
             rehash: false,
+            label: None,
             ignore_inode: false,
             ignore_ctime: false,
             accept_unmounted: Vec::new(),

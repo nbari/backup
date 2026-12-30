@@ -8,9 +8,13 @@ See the [overview](../README.md) and the [command reference](commands.md).
 Scans record extended attributes of regular files and directories: `user.*`
 except `user.overlay.*` on Linux, ordinary attributes (including resource
 forks) on macOS, and the user namespace on FreeBSD. Linux access and default
-ACLs are also recorded. Each value and ACL is limited to 64 KiB; ordinary
-attributes share a limit of 256 names and 256 KiB per entry. Values are in
-clear in the private local catalog and sealed in catalog publications.
+ACLs are also recorded. Values up to 64 KiB are stored inline in the private
+local catalog and sealed in catalog publications. Larger ordinary values
+are stored in encrypted packs, with a reference in the catalog. Each
+attribute set has an 8 MiB framing limit that includes inline values and
+the names and headers of all items. Native capture reads ordinary values up
+to 8 MiB each and Linux ACLs up to 64 KiB. On macOS, resource forks larger
+than 64 KiB are streamed, subject to native filesystem limits.
 Exports contain neither names nor values. Restore gives ordinary attributes
 on the same kind of system and restores Linux POSIX access and default ACLs.
 

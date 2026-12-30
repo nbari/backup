@@ -47,6 +47,29 @@ const fn to(to: &'static str) -> Disposition {
 
 /// The tables of the working catalog, each with every one of its columns.
 pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
+    (
+        "CatalogObjects",
+        &[
+            ("dest_id", Left(E)),
+            ("kind", Left(E)),
+            ("hash", Left(E)),
+            ("len", Left(E)),
+            ("first_gen", Left(E)),
+            ("last_gen", Left(E)),
+        ],
+    ),
+    (
+        "PackReads",
+        &[
+            ("dest_id", Left(E)),
+            ("pack_id", Left(E)),
+            ("read_at", Left(E)),
+        ],
+    ),
+    (
+        "LostChunks",
+        &[("chunk_id", Left(E)), ("accepted_at", Left(E))],
+    ),
     // Marker identities and head digests of removed destinations.
     (
         "ArchivedPublicationHeads",
@@ -58,6 +81,14 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         ],
     ),
     // Attribute names and values, and evidence of equality between entries.
+    (
+        "AttributeContents",
+        &[
+            ("set_id", Left(S)),
+            ("item", Left(S)),
+            ("content_id", Left(S)),
+        ],
+    ),
     (
         "AttributeSets",
         &[("set_id", Left(S)), ("hash", Left(S)), ("data", Left(S))],
@@ -86,9 +117,12 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         "Contents",
         &[
             ("content_id", Left(S)),
+            ("form", Left(S)),
             ("hash", Left(S)),
+            ("chunk_id", Left(S)),
             ("size", Left(S)),
             ("chunks", Left(S)),
+            ("profile", Left(S)),
         ],
     ),
     (
@@ -121,29 +155,33 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("retry_at", Left(E)),
         ],
     ),
-    // A destination is its number and kind: never where it is or how it is
-    // reached, nor its marker identity, which the store holds in the marker.
-    // `acked_gen` is read to tell whether a version is sealed.
+    // Publication credit is used to derive the seal.
+    (
+        "DestinationAttempts",
+        &[
+            ("dest_id", Left(E)),
+            ("acked_gen", Left(E)),
+            ("acked_state_digest", Left(E)),
+            ("publication_fresh", Left(E)),
+            ("pack_hold_dirty", Left(E)),
+            ("prune_barrier_gen", Left(E)),
+        ],
+    ),
     (
         "Destinations",
         &[
             ("dest_id", to("Destinations.dest")),
             ("kind", to("Destinations.kind")),
             ("target", Left(D)),
-            ("endpoint", Left(D)),
-            ("region", Left(D)),
-            ("credential_ref", Left(D)),
             ("created_at", Left(S)),
             ("ident", Left(S)),
-            ("acked_gen", Left(E)),
-            ("acked_state_digest", Left(E)),
-            ("publication_fresh", Left(E)),
             ("floor_gen", Left(E)),
             ("floor_head", Left(E)),
-            ("pack_hold_dirty", Left(E)),
-            ("prune_barrier_gen", Left(E)),
             ("s3_retention_mode", Left(D)),
             ("s3_retention_days", Left(D)),
+            ("host_can_delete", Left(D)),
+            ("term_seen", Left(E)),
+            ("size_limit", Left(D)),
         ],
     ),
     // The layout and digests of sealed chunks.
@@ -211,7 +249,7 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     ),
     (
         "PrunedVersions",
-        &[("version_id", Left(E)), ("needs_gen", Left(E))],
+        &[("version_id", Left(E)), ("created_gen", Left(E))],
     ),
     (
         "Generations",
@@ -299,6 +337,7 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("pack_id", Left(E)),
             ("hash", Left(E)),
             ("len", Left(E)),
+            ("body_len", Left(E)),
             ("orphaned", Left(E)),
         ],
     ),
@@ -393,6 +432,7 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("files_torn", Left(E)),
             ("meta_omitted", Left(E)),
             ("completed_at", to("Versions.completed_at")),
+            ("created_gen", Left(E)),
             ("needs_gen", Left(E)),
         ],
     ),
@@ -408,8 +448,18 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     ),
     // The configuration now, not history: a source root is in the tree as
     // its own entry.
-    ("config_directories", &[("id", Left(S)), ("path", Left(S))]),
-    ("config_files", &[("id", Left(S)), ("path", Left(S))]),
+    ("Excludes", &[("pattern", Left(S)), ("added_at", Left(S))]),
+    (
+        "Sources",
+        &[
+            ("source_id", Left(S)),
+            ("kind", Left(S)),
+            ("path", Left(S)),
+            ("explicit", Left(S)),
+            ("profile", Left(S)),
+            ("added_at", Left(S)),
+        ],
+    ),
 ];
 
 #[cfg(test)]

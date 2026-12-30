@@ -58,6 +58,12 @@ fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
             .is_some_and(|name| !name.is_empty())
     {
         Some("Catalog reader lock left out")
+    } else if name.starts_with(crate::db::sqlite::pack_reads::QUARANTINE_PREFIX.as_bytes())
+        || name
+            .strip_suffix(b".reads")
+            .is_some_and(|name| !name.is_empty())
+    {
+        Some("Pack read journal left out")
     } else if name
         .windows(b".db.format-".len())
         .skip(1)

@@ -43,6 +43,9 @@ pub(crate) fn handle_to(
     };
     let report =
         status::status_with_limits(&globals.home, &name, now, max_age, allow_behind, &s3_limits)?;
+    for warning in &report.size_limit_warnings {
+        let _ = writeln!(io::stderr(), "Warning: {warning}");
+    }
     for site in &report.catalog.destinations {
         if let Some(warning) = report
             .capacity

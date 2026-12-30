@@ -182,13 +182,16 @@ async fn old_catalog_copies_and_reader_locks_are_reserved_in_a_run() -> Result<(
         engine::create::{CreateBackupRequest, created},
     };
     let dir = crate::engine::testing::TempRoot::new()?;
+    let disk = crate::engine::testing::TempRoot::new()?;
     let request = || CreateBackupRequest {
         retention: Vec::new(),
         name: "t".to_owned(),
         config_dir: dir.path().into(),
         directories: vec![dir.path().into()],
         files: vec![],
-        destinations: vec![],
+        destinations: vec![crate::utils::format::escaped_path(
+            &disk.path().join("backup"),
+        )],
     };
     let copy = dir.path().join("t.db.format-43-tmp-arbitrary");
     fs::write(&copy, b"copy contents")?;
@@ -199,6 +202,7 @@ async fn old_catalog_copies_and_reader_locks_are_reserved_in_a_run() -> Result<(
     fs::write(&copy, b"copy contents")?;
     run::handle(
         Action::Run {
+            label: None,
             strict: false,
             s3_limits: Vec::new(),
             json: false,
@@ -207,7 +211,7 @@ async fn old_catalog_copies_and_reader_locks_are_reserved_in_a_run() -> Result<(
             no_ignore: false,
             exclude_caches: false,
             dry_run: false,
-            metadata_only: true,
+            metadata_only: false,
             rehash: false,
             ignore_inode: false,
             ignore_ctime: false,

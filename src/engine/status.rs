@@ -47,6 +47,7 @@ pub struct Report {
     /// Why the backup is not ok: none when it is.
     pub reasons: Vec<String>,
     pub(crate) capacity: BTreeMap<i64, Capacity>,
+    pub(crate) size_limit_warnings: Vec<String>,
 }
 
 /// The status of backup `name` at `now` (Unix seconds); with `max_age`, a
@@ -90,6 +91,11 @@ pub(crate) fn status_with_limits(
     );
     ensure!(warnings.is_empty(), "{}", warnings.join("\n"));
     let namespace = catalog.public_key().ok().map(|key| Namespace::of(&key));
+    let size_limit_warnings = capacity::configured_limit_warnings(&catalog).unwrap_or_else(|err| {
+        vec![format!(
+            "Could not check configured destination size limits ({err:#})"
+        )]
+    });
     drop(catalog);
 
     let shortages = Shortages::read(config, name);
@@ -111,6 +117,7 @@ pub(crate) fn status_with_limits(
             .map(|site| (site.dest_id, site.growth_bytes)),
     );
     let mut report = Report::new(name, snapshot, now, max_age, allow_behind);
+    report.size_limit_warnings = size_limit_warnings;
     for site in &report.catalog.destinations {
         let measure = match site.kind {
             DestinationKind::Filesystem => {
@@ -150,6 +157,7 @@ impl Report {
             age,
             reasons,
             capacity: BTreeMap::new(),
+            size_limit_warnings: Vec::new(),
         }
     }
 
@@ -186,6 +194,7 @@ impl Report {
             name: &self.name,
             ok: self.ok(),
             reasons: &self.reasons,
+            size_limit_warnings: &self.size_limit_warnings,
             catalog_format: self.catalog.format,
             versions: JsonVersions {
                 completed: self.catalog.completed,
@@ -310,6 +319,18 @@ impl Report {
             )?;
         }
         field(out, "  Packs", &tally(destination.packs))?;
+        field(
+            out,
+            "  Oldest full pack read",
+            &destination
+                .oldest_full_read
+                .map_or_else(|| "none".to_owned(), utc),
+        )?;
+        field(
+            out,
+            "  Packs never read in full",
+            &destination.packs_never_read.to_string(),
+        )?;
         if let Some(capacity) = self.capacity.get(&destination.dest_id) {
             field(out, "  Space", &capacity.text(destination.kind))?;
             if destination.kind == DestinationKind::S3 {
@@ -573,6 +594,12 @@ fn reasons(
             unread_hint(name)
         ));
     }
+    if !unread.path_limits.is_empty() {
+        reasons.push(format!(
+            "Latest version skipped paths exceeding the catalog byte limit under {}",
+            path_sample(&unread.path_limits)
+        ));
+    }
     if !unread.missing_mounts.is_empty() {
         reasons.push(format!(
             "Latest version carried entries for missing mounts at or around: {}",
@@ -730,6 +757,8 @@ struct JsonReport<'a> {
     name: &'a str,
     ok: bool,
     reasons: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    size_limit_warnings: &'a [String],
     catalog_format: i64,
     versions: JsonVersions,
     latest: Option<JsonLatest>,
@@ -776,6 +805,8 @@ struct JsonDestination<'a> {
     packs: JsonTally,
     unconfirmed_writes: JsonTally,
     conflicts: JsonTally,
+    oldest_full_read_unix: Option<i64>,
+    packs_never_read: u64,
     /// The retention recorded for an S3 destination; null for another
     /// kind and for an S3 destination that inherits the bucket default.
     s3_retention: Option<JsonRetention>,
@@ -865,6 +896,8 @@ impl<'a> JsonDestination<'a> {
             packs: destination.packs.into(),
             unconfirmed_writes: destination.unconfirmed_writes.into(),
             conflicts: destination.conflicts.into(),
+            oldest_full_read_unix: destination.oldest_full_read,
+            packs_never_read: destination.packs_never_read,
             s3_retention: destination.retention.map(|retention| JsonRetention {
                 mode: retention.mode_tag(),
                 days: retention.days(),

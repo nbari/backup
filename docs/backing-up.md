@@ -58,9 +58,10 @@ compresses and encrypts new chunks into packs. A pack can hold chunks from
 several files. If no destination is configured or every destination is detached,
 `run` exits with status 1 before recording a version. Add a destination with
 `backup edit mybackup --to /path/to/destination`. To record a version in the
-local catalog without storing file contents, use `backup run mybackup --metadata-only`.
-The option requires a backup with no attached destination. If a destination
-is attached, run without `--metadata-only`.
+local catalog for already stored data or empty files, use
+`backup run mybackup --metadata-only`. The option requires a backup with no
+attached destination. Use `--dry-run` to preview a scan with new data before
+attaching a destination.
 
 If a local destination is inside a source directory, `new` and `edit` warn
 about it. A copy on the same disk cannot survive the loss of that disk.
@@ -195,13 +196,12 @@ version to each destination that lacks them:
   run with everything that is backed up now, copied from a destination that
   already holds it. A whole-pack transfer gets a fresh name and keeps the
   encodings and their keys.
-- Content recorded with `--metadata-only` is stored once the backup has a
-  destination. Backfill can read an unchanged file when existing packs
-  cannot supply its chunks.
+- Backfill can read an unchanged file when existing packs cannot supply its chunks.
 - A destination that cannot be written to (a disk that is full, a mount that is
-  gone) does not stop the run. The other destinations are supplied, the version
-  is recorded, and the run then **exits with status 1** and names the destination
-  that failed. Once it can be used again, the next run stores there what is
+  gone) leaves the other destinations available for supply. The run
+  **exits with status 1** and names the failure. If any new chunk has no
+  confirmed pack copy, the scan leaves no new version. Once the destination
+  can be used again, the next run stores there what is
   missing. A destination can also be incomplete when a pack it needs could
   not be read and the missing chunks could not be obtained from the source.
 - A file that could not be read stays in the version as it was backed up last,

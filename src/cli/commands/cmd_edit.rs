@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// The arguments a change of recipients cannot be given with: it is a
 /// command of its own.
-const NOT_WITH_RECIPIENTS: [&str; 9] = [
+const NOT_WITH_RECIPIENTS: [&str; 14] = [
     "directory",
     "file",
     "to",
@@ -14,6 +14,11 @@ const NOT_WITH_RECIPIENTS: [&str; 9] = [
     "rm-id",
     "s3-retention",
     "clear-s3-retention",
+    "size-limit",
+    "clear-size-limit",
+    "label",
+    "pin",
+    "unpin",
 ];
 
 /// What `edit --help` says: the recipients and what they can do.
@@ -110,6 +115,7 @@ pub fn command() -> Command {
         )
         .arg(validators::s3_retention())
         .arg(validators::clear_s3_retention())
+        .args(setting_args())
         .arg(
             Arg::new("add-recipient")
                 .long("add-recipient")
@@ -131,6 +137,41 @@ pub fn command() -> Command {
                 )
                 .conflicts_with_all(NOT_WITH_RECIPIENTS),
         )
+}
+
+fn setting_args() -> [Arg; 5] {
+    [
+        Arg::new("label")
+            .long("label")
+            .value_names(["VERSION", "TEXT"])
+            .num_args(2)
+            .action(ArgAction::Append)
+            .help("Set a version's label. Empty text clears it"),
+        Arg::new("pin")
+            .long("pin")
+            .value_name("VERSION")
+            .value_parser(value_parser!(i64).range(1..))
+            .action(ArgAction::Append)
+            .help("Keep a version through prune"),
+        Arg::new("unpin")
+            .long("unpin")
+            .value_name("VERSION")
+            .value_parser(value_parser!(i64).range(1..))
+            .action(ArgAction::Append)
+            .help("Allow prune to remove this version again"),
+        Arg::new("size-limit")
+            .long("size-limit")
+            .value_names(["DESTINATION", "BYTES"])
+            .num_args(2)
+            .action(ArgAction::Append)
+            .help("Save a warning limit for a destination number (bytes or K, M, G, T)"),
+        Arg::new("clear-size-limit")
+            .long("clear-size-limit")
+            .value_name("DESTINATION")
+            .value_parser(value_parser!(i64).range(1..))
+            .action(ArgAction::Append)
+            .help("Clear the saved warning limit for a destination number"),
+    ]
 }
 
 #[cfg(test)]

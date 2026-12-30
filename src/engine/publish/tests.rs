@@ -145,8 +145,9 @@ pub(in crate::engine) async fn stage_paged(
         .create_spooled(&ObjectKey::Head(numbered), &Spooled::of(head))
         .await?;
     if acknowledge {
+        let pieces = [Ok(piece.sealed)].into_iter();
         recorder
-            .call(move |records| records.acknowledge(generation, dest.id, &publication.head))
+            .call(move |db| db.acknowledge(generation, dest.id, &publication.head, pieces))
             .await?;
     }
     Ok((publication, path))
@@ -368,6 +369,10 @@ async fn publication_state_spill_failure_is_unread() -> Result<()> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The test checks cleanup before and after successive destination edits"
+)]
 fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination() -> Result<()> {
     let tmp = TempRoot::new()?;
     let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
@@ -383,6 +388,12 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
     })?;
     let db = tmp.path().join("t.db");
     let catalog = SqliteCatalog::open(&db)?;
+    let raw = rusqlite::Connection::open(&db)?;
+    raw.execute(
+        "INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
+         VALUES (1, 1, 1, 1, 'linux')",
+        [],
+    )?;
     let configured = catalog.destinations()?;
     let [first, second] = configured.as_slice() else {
         return Err(anyhow!("expected two destinations"));
@@ -393,8 +404,7 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
     );
     let ident = first.ident.ok_or_else(|| anyhow!("no marker"))?;
     record(&catalog, 1, &[one, two])?;
-    catalog.acknowledge(1, first.id, &one.head)?;
-    let raw = rusqlite::Connection::open(&db)?;
+    catalog.acknowledge(1, first.id, &one.head, std::iter::empty())?;
     let detach_as = |layout| -> Result<()> {
         let target = crate::storage::DestinationKind::detached_target_of(layout, &ident);
         raw.execute(
@@ -415,6 +425,8 @@ fn publication_state_follows_its_marker_and_layout_and_cleans_up_per_destination
             remove_files: Vec::new(),
             remove_destinations: Vec::new(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         })
     };

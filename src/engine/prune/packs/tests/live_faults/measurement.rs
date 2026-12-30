@@ -53,7 +53,7 @@ fn expand_packs(backup: &Backup, conn: &Connection, original: PackHash) -> Resul
     let original = backup.remote_pack(0, original)?;
     let mut state = mock::shared().0.state();
     let mut bytes = state.objects.get(&original).context("seed pack")?.clone();
-    let mut packs = conn.prepare("INSERT INTO Packs (hash, len) VALUES (?1, ?2)")?;
+    let mut packs = conn.prepare("INSERT INTO Packs (hash, len, body_len) VALUES (?1, ?2, ?2)")?;
     let mut entries = conn.prepare("INSERT INTO PackEntries VALUES (?1, ?2, ?3)")?;
     let mut copies = conn.prepare(
         "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen) VALUES (?1, ?2, 'uploaded', ?3)",

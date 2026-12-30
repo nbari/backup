@@ -15,7 +15,7 @@ use crate::{
     storage::{BlobStore, ObjectKey, PackEvidence, Store, read_pack_evidence},
     utils::format::escaped_path,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -98,6 +98,7 @@ pub(in crate::engine) async fn repair(
         result.taken = run.check_orphans().await?;
         result.copied = result.taken;
     }
+    run.reclaim_absent_orphans().await?;
     let mut writes = run.writer.lock().await;
     result.resealed = writes.copies.values().sum::<usize>() - result.copied;
     result.lost_copies = writes.lost_copies;
@@ -359,14 +360,39 @@ impl PackRun {
                 self.take_pack(&mut batches, &pack, Some(&mut can_reclaim))
                     .await?;
                 if can_reclaim {
-                    self.recorder
-                        .call(move |catalog| catalog.reclaim_orphan_pack(pack.id))
-                        .await?;
+                    self.work
+                        .with(|work| work.remember_absent_orphan(pack.id))?;
                 }
             }
         }
         self.flush_backfills().await?;
         Ok(self.copied().await - before)
+    }
+
+    /// Reclaim after checked backfill and source reseals have supplied any
+    /// replacement maps. The absence checks belong to this repair only.
+    async fn reclaim_absent_orphans(&self) -> Result<()> {
+        // When an original pack and a later abandoned write are both absent,
+        // discard the later attempt first and preserve the original map.
+        let mut through = i64::MAX;
+        loop {
+            let page = self
+                .work
+                .if_open(|work| work.absent_orphans_page(through))?
+                .unwrap_or_default();
+            let Some(&last) = page.last() else {
+                return Ok(());
+            };
+            self.recorder
+                .call(move |catalog| {
+                    for pack in page {
+                        catalog.reclaim_orphan_pack(pack)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            through = last - 1;
+        }
     }
 
     async fn take_pack(
@@ -558,7 +584,7 @@ impl PackRun {
             if page.is_empty() {
                 return Ok(());
             }
-            for (content, _) in page {
+            for (content, identity) in page {
                 after = content;
                 let active = self.active();
                 if active.is_empty() {
@@ -569,7 +595,7 @@ impl PackRun {
                     .call(move |catalog| catalog.lacking_content(content, &active))
                     .await?;
                 if !lacking.is_empty() {
-                    self.reseal_content(content, pool, sealers, skipped_log, latest)
+                    self.reseal_content(content, identity, pool, sealers, skipped_log, latest)
                         .await?;
                 }
             }
@@ -579,6 +605,7 @@ impl PackRun {
     async fn reseal_content(
         self: &Arc<Self>,
         content: i64,
+        identity: crate::utils::hash::ContentId,
         pool: &Arc<PackPool>,
         sealers: &SealThreads,
         skipped_log: &Path,
@@ -591,7 +618,7 @@ impl PackRun {
                 .call(move |catalog| catalog.files_for_repair(content, after, latest))
                 .await?;
             if page.is_empty() {
-                return Ok(());
+                break;
             }
             for file in page {
                 after = file.entry;
@@ -618,6 +645,116 @@ impl PackRun {
                     }
                 };
                 log_skipped_entry(Some(skipped_log), &why).await?;
+            }
+        }
+        self.reseal_attributes(content, identity, pool, sealers, skipped_log, latest)
+            .await
+    }
+
+    async fn reseal_attributes(
+        self: &Arc<Self>,
+        content: i64,
+        identity: crate::utils::hash::ContentId,
+        pool: &Arc<PackPool>,
+        sealers: &SealThreads,
+        skipped_log: &Path,
+        latest: bool,
+    ) -> Result<()> {
+        let mut after = (0, 0, 0);
+        loop {
+            let page = self
+                .recorder
+                .call(move |catalog| catalog.attributes_for_repair(content, after, latest))
+                .await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for candidate in page {
+                after = candidate.cursor;
+                let (run, pool) = (self.clone(), pool.clone());
+                let path = candidate.path.clone();
+                let result = seal_job(&sealers.send, move || {
+                    use crate::engine::walk::open_plainly;
+                    use crate::utils::{attributes, hash::open_plain_at};
+                    use std::os::fd::AsFd;
+
+                    let Some((name, size)) = run.catalog.repair_attribute_item(&candidate)? else {
+                        return Ok(None);
+                    };
+                    let opened = if candidate.directory {
+                        open_plainly(&candidate.path, true).map(|fd| Some(std::fs::File::from(fd)))
+                    } else if let Some((parent, name)) =
+                        candidate.path.parent().zip(candidate.path.file_name())
+                    {
+                        open_plainly(parent, false).and_then(|dir| open_plain_at(dir.as_fd(), name))
+                    } else {
+                        Ok(None)
+                    };
+                    let fd = match opened {
+                        Ok(Some(fd)) => fd,
+                        Ok(None) => return Ok(Some(Resealed::Changed)),
+                        Err(err) => return Ok(Some(Resealed::Unread(err))),
+                    };
+                    #[cfg(test)]
+                    let captured = run
+                        .hooks
+                        .attribute_capture
+                        .as_ref()
+                        .and_then(|hook| hook(&candidate.path));
+                    #[cfg(test)]
+                    let injected = captured
+                        .as_ref()
+                        .and_then(|snapshot| attributes::encoding::test_value(snapshot, &name));
+                    #[cfg(not(test))]
+                    let injected: Option<&[u8]> = None;
+                    let input = if let Some(bytes) = injected {
+                        Box::new(bytes) as Box<dyn std::io::Read>
+                    } else {
+                        match attributes::read_native(fd.as_fd(), &name, size) {
+                            Ok(input) => input,
+                            Err(err) => return Ok(Some(Resealed::Unread(err))),
+                        }
+                    };
+                    let mut worker = pool.checkout().context("No pack worker available")?;
+                    let result = run.sealing.reseal_attribute(
+                        input,
+                        &identity,
+                        &run.catalog,
+                        |hash| run.need_encoding(hash),
+                        &mut worker,
+                    )?;
+                    worker.check_in();
+                    Ok(Some(result))
+                })
+                .await?;
+                match result {
+                    Some(Resealed::Matched) => return Ok(()),
+                    Some(Resealed::Changed) => {
+                        log_skipped_entry(
+                            Some(skipped_log),
+                            &format!(
+                                "Attribute changed before resealing, skipped: {}",
+                                escaped_path(&path)
+                            ),
+                        )
+                        .await?;
+                    }
+                    Some(Resealed::Unread(err)) => {
+                        if self.repair_details {
+                            self.writer
+                                .lock()
+                                .await
+                                .unreadable_sources
+                                .push(path.clone());
+                        }
+                        log_skipped_entry(
+                            Some(skipped_log),
+                            &format!("Attribute read error for {}: {err}", escaped_path(&path)),
+                        )
+                        .await?;
+                    }
+                    None => {}
+                }
             }
         }
     }

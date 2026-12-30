@@ -519,6 +519,10 @@ fn handle_to(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Each retention preview record has its own output"
+)]
 fn preview_record(
     record: PruneRecord,
     at: (&std::path::Path, &str),
@@ -534,6 +538,9 @@ fn preview_record(
         } => {
             let time = date(completed_at);
             writeln!(output, "Would remove version {id} (completed {time})")?;
+        }
+        PruneRecord::PinnedVersion(id) => {
+            writeln!(output, "Would keep version {id} because it is pinned")?;
         }
         PruneRecord::Destination {
             label,
@@ -675,6 +682,7 @@ mod tests {
     pub(super) async fn run_backup(globals: &GlobalArgs) -> Result<()> {
         run::handle(
             Action::Run {
+                label: None,
                 strict: false,
                 s3_limits: Vec::new(),
                 json: false,
@@ -706,8 +714,8 @@ mod tests {
         let writer = rusqlite::Connection::open(&db)?;
         writer.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-             INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
-             VALUES (1, 100, 100, 100, 1), (2, 200, 200, 200, 1);",
+             INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 100, 100, 100, 1, 1, 'linux'), (2, 200, 200, 200, 1, 1, 'linux');",
         )?;
         fs::write(cfg.path().join("t.wkey"), "key cache bytes")?;
         let _lock = CatalogLock::try_acquire(cfg.path(), "t")?;

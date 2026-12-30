@@ -221,7 +221,7 @@ fn plan_data_version(conn: &Connection) -> Result<i64> {
 const LATEST_COMPLETED: &str =
     "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL";
 
-const VERSIONS_BY_COMPLETION: &str = "SELECT version_id, coalesce(as_of, completed_at)
+const VERSIONS_BY_COMPLETION: &str = "SELECT version_id, coalesce(as_of, completed_at), pinned
     FROM Versions INDEXED BY idx_versions_completed
     WHERE completed_at IS NOT NULL
     ORDER BY coalesce(as_of, completed_at) DESC, version_id DESC";
@@ -233,7 +233,7 @@ const DESTINATION_WORK: &str = "SELECT d.dest_id, d.kind, d.target, h.gen,
          WHERE w.dest_id = d.dest_id AND w.state = 'intended'),
         (SELECT count(*) FROM PublicationHeads p
          WHERE p.dest_id = d.dest_id AND p.state = 'pending'), d.prune_barrier_gen
-    FROM Destinations d
+    FROM DestinationState d
     LEFT JOIN PublicationHeads h
       ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
       AND h.state_digest = d.acked_state_digest
@@ -247,7 +247,7 @@ const PENDING_PACK: &str = "SELECT prune_barrier_gen > 0 OR EXISTS (
     SELECT 1 FROM PackCopies WHERE dest_id = ?1 AND state = 'retiring'
 ) OR EXISTS (
     SELECT 1 FROM DeleteIntents WHERE ident = ?2 AND active = 1 AND state = 'pending' AND kind = 'pack'
-) FROM Destinations WHERE dest_id = ?1";
+) FROM DestinationState WHERE dest_id = ?1";
 const PENDING_PRUNE_INPUT: &str = "SELECT
     EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1 AND state = 'intended')
     OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1 AND state = 'pending')";
@@ -262,7 +262,7 @@ const ONLY_DATED_WAITS: &str = "SELECT count(*) > 0
     AND count(pc.pack_id) = (SELECT count(*) FROM PackCopies
         WHERE dest_id = ?1 AND state = 'retiring')
     AND (count(pc.pack_id) > 0 OR (SELECT prune_barrier_gen = 0
-        FROM Destinations WHERE dest_id = ?1))
+        FROM DestinationState WHERE dest_id = ?1))
     FROM DeleteIntents i
     LEFT JOIN Packs p ON i.kind = 'pack' AND p.hash = i.hash AND p.len = i.object_len
     LEFT JOIN PackCopies pc ON pc.pack_id = p.pack_id AND pc.dest_id = ?1 AND pc.state = 'retiring'
@@ -284,7 +284,9 @@ pub(crate) enum PruneRecord {
         id: i64,
         completed_at: i64,
         latest: bool,
+        pinned: bool,
     },
+    PinnedVersion(i64),
     Destination {
         label: String,
         write_intents: i64,
@@ -435,6 +437,15 @@ impl SqliteCatalog {
                 })
             },
         )?)?;
+        visit_versions(&tx, &mut |record| {
+            if let PruneRecord::Version {
+                id, pinned: true, ..
+            } = record
+            {
+                visit(PruneRecord::PinnedVersion(id))?;
+            }
+            Ok(())
+        })?;
         if let Some(limits) = limits {
             retention::fill_mark(&tx, &mut keep)?;
             retention::plan_repack(&tx, limits)?;
@@ -492,6 +503,7 @@ fn visit_versions(
             id,
             completed_at: row.get(1)?,
             latest: id == latest,
+            pinned: row.get(2)?,
         })?;
     }
     Ok(())
@@ -740,10 +752,10 @@ mod tests {
         let writer = SqliteCatalog::initialize(&path)?;
         let conn = Connection::open(&path)?;
         conn.execute_batch(
-            "INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen) VALUES (1, 10, 10, 1), (2, 15, 15, 1);
+            "INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system) VALUES (1, 10, 10, 1, 1, 'linux'), (2, 15, 15, 1, 1, 'linux');
              INSERT INTO Destinations (dest_id, kind, target, ident)
              VALUES (1, 'filesystem', '/one', zeroblob(16));
-             INSERT INTO Packs (pack_id, hash, len) VALUES (1, zeroblob(32), 1000);
+             INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (1, zeroblob(32), 1000, 1000);
              INSERT INTO WriteIntents (pack_id, dest_id, state, attempt)
              VALUES (1, 1, 'intended', 1);
              INSERT INTO Publications (gen, image_commitment, latest_version, state)
@@ -767,7 +779,7 @@ mod tests {
                         ..
                     } => conn.execute_batch(
                         "BEGIN;
-                     INSERT INTO Versions (version_id, scanned_at, completed_at, needs_gen) VALUES (3, 20, 20, 1);
+                     INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system) VALUES (3, 20, 20, 1, 1, 'linux');
                      INSERT INTO Destinations (kind, target, ident)
                      VALUES ('filesystem', '/two', randomblob(16));
                      UPDATE WriteIntents SET state = 'conflict';

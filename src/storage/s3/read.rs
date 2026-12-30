@@ -26,6 +26,11 @@ use s3m_core::s3::{
 use std::{collections::BTreeMap, io, io::Write, ops::Range, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RANGE_UNREACHABLE: Box<dyn Fn(&ObjectKey) -> bool + Send + Sync>;
+}
+
 /// How much is handed to the sink at a time.
 const BATCH: usize = 1 << 20;
 /// How many batches wait for the sink at most.
@@ -161,6 +166,10 @@ impl S3Store {
         let want = range.end - range.start;
         let read = self
             .retrying(Op::Get, key, || async {
+                #[cfg(test)]
+                if RANGE_UNREACHABLE.try_with(|unreachable| unreachable(key)) == Ok(true) {
+                    return Err(Kind::Unreachable);
+                }
                 let request = GetObject::new(&name, None).range(range.clone())?;
                 let mut response = match request.request(self.s3(), &RequestOptions::new()).await {
                     Ok(response) => response,

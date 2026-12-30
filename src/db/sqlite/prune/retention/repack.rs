@@ -29,7 +29,7 @@ const SCHEMA: &str = "
     CREATE TABLE mark.PackDead (pack_id INTEGER PRIMARY KEY, bytes INTEGER);
     CREATE TABLE mark.Mixed (
         dest_id INTEGER, pack_id INTEGER, marker BLOB, hash BLOB, len INTEGER,
-        dead INTEGER, fraction REAL,
+        body_len INTEGER, dead INTEGER, fraction REAL,
         PRIMARY KEY (dest_id, pack_id)
     ) WITHOUT ROWID;
     CREATE INDEX mark.mixed_by_fraction ON Mixed(fraction DESC, marker, hash);
@@ -55,13 +55,13 @@ const MIXED: &str = "
           AND pc.state IN ('uploaded', 'verified')
     );
     INSERT INTO mark.Mixed
-    SELECT d.dest_id, p.pack_id, d.ident, p.hash, p.len, dead.bytes,
-           CAST(dead.bytes AS REAL) / (p.len - 16)
+    SELECT d.dest_id, p.pack_id, d.ident, p.hash, p.len, p.body_len, dead.bytes,
+           CAST(dead.bytes AS REAL) / (p.body_len - 16)
     FROM mark.PackDead AS dead
     CROSS JOIN Packs AS p USING (pack_id)
     CROSS JOIN PackCopies AS pc USING (pack_id)
     CROSS JOIN Destinations AS d USING (dest_id)
-    WHERE dead.bytes > 0 AND dead.bytes < p.len - 16
+    WHERE dead.bytes > 0 AND dead.bytes < p.body_len - 16
       AND pc.state IN ('uploaded', 'verified')";
 
 impl RetentionMark {
@@ -276,7 +276,7 @@ impl RetentionMark {
         let (floor, ack, needs): (i64, i64, Option<i64>) = self.conn.query_row(
             "SELECT floor_gen, acked_gen, (
                 SELECT max(v.needs_gen) FROM mark.Kept AS k CROSS JOIN Versions AS v USING (version_id)
-             ) FROM Destinations WHERE dest_id = ?1",
+             ) FROM DestinationState WHERE dest_id = ?1",
             [dest],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -312,7 +312,7 @@ pub(in crate::db::sqlite::prune) fn plan_repack(
     tx.execute_batch(MIXED)?;
     tx.execute(
         "INSERT INTO mark.Retire
-             SELECT dest_id, pack_id FROM mark.Mixed WHERE dead * 100 > (len - 16) * ?1",
+             SELECT dest_id, pack_id FROM mark.Mixed WHERE dead * 100 > (body_len - 16) * ?1",
         [limits.min_dead_percent],
     )?;
     if limits.max_repack > 0 {
@@ -324,7 +324,7 @@ pub(in crate::db::sqlite::prune) fn plan_repack(
 fn charge_allowance(conn: &Connection, limits: &RepackLimits) -> Result<()> {
     let mut stmt = conn.prepare(
         "SELECT dest_id, pack_id, len FROM mark.Mixed INDEXED BY mixed_by_fraction
-         WHERE dead * 100 <= (len - 16) * ?1 ORDER BY fraction DESC, marker, hash",
+         WHERE dead * 100 <= (body_len - 16) * ?1 ORDER BY fraction DESC, marker, hash",
     )?;
     let mut rows = stmt.query([limits.min_dead_percent])?;
     let mut insert = conn.prepare("INSERT INTO mark.Retire VALUES (?1, ?2)")?;

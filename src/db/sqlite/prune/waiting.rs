@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 fn dated_head_wait(db: &Connection, r2: &BTreeSet<i64>) -> Result<Option<String>> {
     let mut hash = blake3::Hasher::new();
     let mut destinations = db.prepare(
-        "SELECT dest_id, ident, prune_barrier_gen FROM Destinations
+        "SELECT dest_id, ident, prune_barrier_gen FROM DestinationState
          WHERE kind != 'detached' ORDER BY dest_id",
     )?;
     let mut copies = db.prepare(

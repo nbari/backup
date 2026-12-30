@@ -290,6 +290,7 @@ async fn stopping_during_the_copy_leaves_only_manifests() -> Result<()> {
     if let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) {
         let keys = wkey::cached_keys(&root, "pack")?;
         let request = RunBackupRequest {
+            label: None,
             name: "pack".into(),
             config_dir: root.clone(),
             ignore_rules: IgnoreRules::backupignore_only(),

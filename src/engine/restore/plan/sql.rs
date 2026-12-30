@@ -1,7 +1,9 @@
 //! Queries against the restore plan and its read-only catalog.
 
+use crate::db::sqlite::contents::content_number;
+
 macro_rules! queries {
-    ($($name:ident = $statement:literal;)+) => {
+    ($($name:ident = $statement:expr;)+) => {
         $(pub(super) const $name: &str = $statement;)+
 
         #[cfg(test)]
@@ -43,24 +45,33 @@ queries! {
     CLEAR_BINDINGS = "DELETE FROM RestoreBindings";
     ADD_BINDING = "INSERT INTO RestoreBindings(catalog, source) VALUES (?1, ?2)";
     SOURCE_BOUND = "SELECT EXISTS (SELECT 1 FROM RestoreBindings WHERE source = ?1)";
-    FILE_SIZES = "UPDATE RestoreFiles AS f
-        SET (size, remaining) = (SELECT size, chunks FROM Contents WHERE hash = f.hash)";
+    FILE_SIZES = concat!(
+        "UPDATE RestoreFiles AS f SET (content, form, size, remaining) =
+            (SELECT content_id, form, size, chunks FROM Contents WHERE content_id = ",
+        content_number!("f.hash"), ")"
+    );
 
     // A valid sequence has exactly the recorded number of slots, starts at
     // zero and places each chunk directly after its predecessor.
     COPY_MANIFESTS = "INSERT INTO RestoreWork(file, seq, offset, chunk)
         SELECT f.id, cc.seq, cc.offset, cc.chunk_id
-        FROM RestoreFiles f CROSS JOIN Contents ct ON ct.hash = f.hash
-        CROSS JOIN ContentChunks cc USING (content_id) CROSS JOIN Chunks c USING (chunk_id)
-        WHERE cc.seq >= 0 AND (
+        FROM RestoreFiles f CROSS JOIN ContentChunks cc ON cc.content_id = f.content
+        CROSS JOIN Chunks c USING (chunk_id)
+        WHERE f.form = 2 AND cc.seq >= 0 AND (
             (cc.seq = 0 AND cc.offset = 0) OR (cc.seq > 0 AND cc.offset = (
                 SELECT prev.offset + p.size FROM ContentChunks prev CROSS JOIN Chunks p USING (chunk_id)
                 WHERE prev.content_id = cc.content_id AND prev.seq = cc.seq - 1
             ))
-        )";
+        )
+        UNION ALL
+        SELECT f.id, 0, 0, ct.chunk_id FROM RestoreFiles f
+        CROSS JOIN Contents ct ON ct.content_id = f.content
+        CROSS JOIN Chunks c USING (chunk_id) WHERE f.form = 1";
 
     INVALID_MANIFESTS = "SELECT f.id FROM RestoreFiles f
-        WHERE f.id > ?1 AND (size IS NULL OR (remaining, remaining - 1, size) != (
+        WHERE f.id > ?1 AND (size IS NULL OR (f.form != 2 AND EXISTS (
+            SELECT 1 FROM ContentChunks WHERE content_id = f.content
+        )) OR (remaining, remaining - 1, size) != (
             SELECT count(*), coalesce(max(w.seq), -1), coalesce(max(w.offset + c.size), 0)
             FROM RestoreWork w CROSS JOIN Chunks c ON c.chunk_id = w.chunk WHERE w.file = f.id
         )) ORDER BY f.id LIMIT 64";
@@ -364,8 +375,11 @@ queries! {
 
     FORGET_FILE = "DELETE FROM RestoreFiles WHERE id = ?1";
 
-    MISSING = "SELECT w.chunk, w.seq FROM RestoreWork w JOIN RestoreChunks c USING (chunk)
-        WHERE w.file = ?1 AND w.written IS NULL ORDER BY w.seq LIMIT 1";
+    MISSING = "SELECT w.chunk, w.seq, EXISTS (
+            SELECT 1 FROM catalog.Chunks actual CROSS JOIN catalog.LostChunks USING (chunk_id)
+            WHERE actual.hash = c.hash
+        ) FROM RestoreWork w CROSS JOIN RestoreChunks c USING (chunk)
+        WHERE w.file = ?1 AND w.written IS NULL ORDER BY w.seq";
 
     MISSING_REASON = "SELECT group_concat(reason, '; ') FROM (
             SELECT reason FROM RestoreErrors WHERE chunk = ?1 ORDER BY priority, reason LIMIT 16

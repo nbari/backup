@@ -7,6 +7,180 @@ use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn configured_limits_count_distinct_catalog_pieces_at_each_destination() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+    let conn = catalog.pool.get()?;
+    conn.execute_batch(
+        "INSERT INTO Destinations (kind, target, ident, size_limit)
+         VALUES ('s3', 's3://archive/first', randomblob(16), 1048576),
+                ('s3', 's3://archive/second', randomblob(16), 1048576);
+         INSERT INTO CatalogObjects VALUES
+           (1, 'piece', zeroblob(32), 400000, 1, 2),
+           (1, 'piece', zeroblob(32), 400000, 4, 4),
+           (1, 'piece', randomblob(32), 700000, 4, 4),
+           (2, 'piece', zeroblob(32), 400000, 1, 1),
+           (2, 'piece', zeroblob(32), 400000, 3, 3),
+           (2, 'piece', zeroblob(32), 400000, 5, 5);",
+    )?;
+    let marker = crate::engine::published::MARKER_LEN as u64;
+    let used = catalog.known_s3_bytes(1, true)?;
+    assert_eq!(used, marker + 1_100_000);
+    assert_eq!(catalog.known_s3_bytes(2, true)?, marker + 400_000);
+    let warnings = crate::engine::capacity::configured_limit_warnings(&catalog)?;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings
+            .first()
+            .is_some_and(|warning| warning.contains("/first"))
+    );
+    let capacity = crate::engine::capacity::Capacity::s3(Some(used), None, Some(1_048_576));
+    let warning = capacity
+        .warning(
+            "catalog",
+            "s3://archive/first",
+            crate::storage::DestinationKind::S3,
+        )
+        .context("Pieces alone should put this destination over its limit")?;
+    assert!(
+        warning.contains("catalog pieces once per object"),
+        "{warning}"
+    );
+    assert!(
+        include_str!("../../../../docs/monitoring.md").contains("catalog pieces once per object")
+    );
+    Ok(())
+}
+
+#[test]
+fn coverage_expands_shared_attributes_once() -> Result<()> {
+    use rusqlite::StatementStatus::VmStep;
+
+    fn steps(size: i64) -> Result<i32> {
+        let dir = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
+        let conn = catalog.pool.get()?;
+        conn.execute_batch(
+            "INSERT INTO Destinations (dest_id, kind, target, ident)
+             VALUES (1, 'filesystem', '/one', randomblob(16));
+             INSERT INTO Paths (path) VALUES (x'2f');",
+        )?;
+        conn.execute(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < ?1)
+             INSERT INTO Chunks (chunk_id, hash, size) SELECT n, randomblob(32), 512 FROM ids",
+            [size],
+        )?;
+        conn.execute(
+            "INSERT INTO Contents (form, hash, size, chunks, profile)
+             VALUES (2, zeroblob(32), ?1 * 512, ?1, 1)",
+            [size],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO ContentChunks SELECT 1, chunk_id - 1, chunk_id, (chunk_id - 1) * 512 FROM Chunks;
+             INSERT INTO AttributeSets (set_id, hash, data)
+             SELECT chunk_id, randomblob(32), x'00' FROM Chunks;
+             INSERT INTO AttributeContents SELECT set_id, 0, 1 FROM AttributeSets;",
+        )?;
+        conn.execute(
+            "INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
+             SELECT chunk_id, 1, 1, 1, 1, 'linux' FROM Chunks",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                  mtime_sec, mtime_nsec, attrs_id, attrs_state, is_active)
+             SELECT 1, x'66', 'dir', chunk_id, 448, 1, 1, chunk_id, 0, chunk_id, 1, chunk_id = ?1
+             FROM Chunks ORDER BY chunk_id",
+            [size],
+        )?;
+        conn.execute(
+            "INSERT INTO Ends SELECT entry_id, first_version FROM Entries WHERE is_active = 0",
+            [],
+        )?;
+        let mut query = conn.prepare(COVERAGE)?;
+        let counts: (i64, i64, i64, i64) = query.query_one([1], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        assert_eq!(counts, (size, size * 512, 0, 0));
+        conn.execute(
+            "UPDATE Entries SET attrs_id = NULL, attrs_state = 0 WHERE is_active = 1",
+            [],
+        )?;
+        query.reset_status(VmStep);
+        let counts: (i64, i64, i64, i64) = query.query_one([1], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        assert_eq!(counts, (0, 0, 0, 0));
+        Ok(query.get_status(VmStep))
+    }
+
+    let (small, large) = (steps(256)?, steps(1024)?);
+    assert!(
+        large <= 5 * small,
+        "coverage grew from {small} to {large} instructions"
+    );
+    Ok(())
+}
+
+#[test]
+fn editing_old_versions_keeps_growth_and_advances_the_seal_requirement() -> Result<()> {
+    use crate::{
+        db::sqlite::history::{VersionEdit, edit_versions},
+        engine::capacity::{Capacity, Pressure},
+        storage::space::DiskSpace,
+    };
+
+    let (_dir, catalog, dest, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    let db = catalog.pool.get()?;
+    db.execute_batch(
+        "INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
+         VALUES (1, 1, 1, 1, 1, 'linux'), (2, 2, 2, 2, 2, 'linux'), (3, 3, 3, 3, 3, 'linux');
+         UPDATE Generations SET catalog_gen = 3;
+         INSERT INTO Packs (pack_id, hash, len, body_len)
+         VALUES (1, randomblob(32), 10000, 10000), (2, randomblob(32), 2000, 2000),
+                (3, randomblob(32), 600, 600);",
+    )?;
+    db.execute(
+        "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, uploaded_at)
+         SELECT pack_id, ?1, 'verified', pack_id, pack_id FROM Packs",
+        [dest],
+    )?;
+    db.execute(
+        "INSERT INTO HeldVersions (version_id, dest_id, seal_gen)
+         VALUES (1, ?1, 1), (2, ?1, 2), (3, ?1, 3)",
+        [dest],
+    )?;
+    let capacity = || -> Result<Capacity> {
+        let disk = DiskSpace {
+            device: 1,
+            total: 100_000,
+            used: 85_000,
+            available: 15_000,
+        };
+        Ok(Capacity::disk(Some(disk), recent_growth(&db, dest)?, None))
+    };
+    let before = capacity()?;
+    assert_eq!(before.pressure, Pressure::Low);
+    assert_eq!(before.growth_bytes, Some(2000));
+    for edit in [
+        VersionEdit::Pin(1, true),
+        VersionEdit::Label(2, "second".to_owned()),
+        VersionEdit::Pin(1, false),
+    ] {
+        let tx = db.unchecked_transaction()?;
+        edit_versions(&tx, &[edit])?;
+        tx.commit()?;
+        assert_eq!(capacity()?, before);
+    }
+    let seals = db
+        .prepare("SELECT seal_gen FROM HeldVersions ORDER BY version_id")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(seals, [4, 4, 3]);
+    Ok(())
+}
+
+#[test]
 fn growth_uses_recent_nonempty_generations_and_leaves_out_the_first_full_run() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = dir.path().join("t.db");
@@ -16,14 +190,14 @@ fn growth_uses_recent_nonempty_generations_and_leaves_out_the_first_full_run() -
         "INSERT INTO Destinations (dest_id, kind, target, ident) VALUES
             (1, 'filesystem', '/a', randomblob(16)), (2, 'filesystem', '/b', randomblob(16));
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<15)
-         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, needs_gen)
-         SELECT i, i, i, i, i FROM n;
-         INSERT INTO PrunedVersions (version_id, needs_gen) SELECT version_id, needs_gen FROM Versions WHERE version_id = 1;
+         INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
+         SELECT i, i, i, i, i, i, 'linux' FROM n;
+         INSERT INTO PrunedVersions (version_id, created_gen) SELECT version_id, created_gen FROM Versions WHERE version_id = 1;
          DELETE FROM Versions WHERE version_id = 1;
-         INSERT INTO Packs (pack_id, hash, len) VALUES
-            (1, randomblob(32), 10000), (2, randomblob(32), 5000),
-            (3, randomblob(32), 100), (4, randomblob(32), 99), (5, randomblob(32), 80),
-            (6, randomblob(32), 30000), (7, randomblob(32), 25000);
+         INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
+            (1, randomblob(32), 10000, 10000), (2, randomblob(32), 5000, 5000),
+            (3, randomblob(32), 100, 100), (4, randomblob(32), 99, 99), (5, randomblob(32), 80, 80),
+            (6, randomblob(32), 30000, 30000), (7, randomblob(32), 25000, 25000);
          INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, uploaded_at) VALUES
             (1, 1, 'verified', 1, 1), (2, 1, 'verified', 2, 2),
             (3, 1, 'verified', 3, 3), (4, 1, 'verified', 3, 3),
@@ -44,7 +218,7 @@ fn growth_uses_recent_nonempty_generations_and_leaves_out_the_first_full_run() -
     for generation in 4_i64..=12 {
         let pack = generation + 10;
         conn.execute(
-            "INSERT INTO Packs (pack_id, hash, len) VALUES (?1, randomblob(32), 30)",
+            "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, randomblob(32), 30, 30)",
             [pack],
         )?;
         conn.execute(
@@ -65,8 +239,7 @@ fn growth_uses_recent_nonempty_generations_and_leaves_out_the_first_full_run() -
 const HELD_PATH: &[&str] = &["d", "Destinations", "Versions", "Generations"];
 
 /// Every statement status runs, with whether it is on the path of a
-/// destination that holds the latest version (all but the chunk count and the
-/// question whether the catalog was recovered), and the tables it may go
+/// destination that holds the latest version, and the tables it may go
 /// through whole.
 fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
     vec![
@@ -92,7 +265,6 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
         ("pack writes", WRITES.to_owned(), true, HELD_PATH),
         ("deletes", DELETES.to_owned(), true, HELD_PATH),
         ("refusals", REFUSALS.to_owned(), true, HELD_PATH),
-        ("coverage", COVERAGE.to_owned(), false, &["c"]),
         // One row per generation, asked only where a destination has a floor
         // and neither credit nor a retained head.
         ("recovered", RECOVERED.to_owned(), false, &["Publications"]),
@@ -106,7 +278,7 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
 /// through `Entries`, `ContentChunks` or `PackEntries`: what is scanned
 /// there is `Destinations` and `Versions`, one row per destination or run,
 /// and the one row of `Generations`.
-/// The chunk count goes through `Chunks` once and looks up the rest; the
+/// The chunk count for a lagging destination is tested separately. The
 /// question whether the catalog was recovered goes through `Publications`.
 #[test]
 fn status_statements_are_indexed() -> Result<()> {
@@ -126,12 +298,8 @@ fn status_statements_are_indexed() -> Result<()> {
             let detail: String = row.get(3)?;
             if let Some(scanned) = detail.strip_prefix("SCAN ") {
                 let table = scanned.split_whitespace().next().unwrap_or_default();
-                // The chunk count reads its rows from a co-routine: they are
-                // made one at a time as the aggregate asks for them, never
-                // kept (the bytecode check above finds no temporary table).
-                let coroutine = !*held_path && table.starts_with("(subquery-");
                 assert!(
-                    allowed.contains(&table) || table == "CONSTANT" || coroutine,
+                    allowed.contains(&table) || table == "CONSTANT",
                     "{name} scans {detail}"
                 );
             }
@@ -163,7 +331,7 @@ fn counted(conn: &Connection, dest: i64, version: i64) -> Result<Coverage> {
     let chunks: BTreeMap<i64, i64> = conn
         .prepare(
             "SELECT cc.chunk_id, c.size FROM Entries AS e
-             JOIN ContentChunks AS cc ON cc.content_id = e.content_id
+             JOIN ContentMap AS cc ON cc.content_id = e.content_id
              JOIN Chunks AS c ON c.chunk_id = cc.chunk_id
              LEFT JOIN Ends AS x USING (entry_id)
              WHERE e.kind = 'file' AND e.first_version <= ?1
@@ -351,9 +519,13 @@ fn the_latest_sealed_version_follows_the_credit() -> Result<()> {
         &[("alpha", a), ("alpha", b)],
     )?;
     let credit = |dest: i64| -> Result<()> {
-        catalog.pool.get()?.execute(
-            "UPDATE Destinations SET acked_gen = 1000, acked_state_digest = zeroblob(32),
-             floor_gen = 1000, floor_head = zeroblob(32) WHERE dest_id = ?1",
+        let db = catalog.pool.get()?;
+        db.execute(
+            "UPDATE Destinations SET floor_gen = 1000, floor_head = zeroblob(32) WHERE dest_id = ?1",
+            [dest],
+        )?;
+        db.execute(
+            "UPDATE DestinationAttempts SET acked_gen = 1000, acked_state_digest = zeroblob(32) WHERE dest_id = ?1",
             [dest],
         )?;
         Ok(())
@@ -522,6 +694,39 @@ fn writes_and_deletes_on_record_are_counted() -> Result<()> {
             refusals: vec!["pack: denied by the provider".to_owned()],
             ..Default::default()
         }
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_attempt_state_leaves_the_unsealed_destination_visible() -> Result<()> {
+    let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    scan_storing(&catalog, &[(b"/src/one", "alpha")], &[("alpha", a)])?;
+    let conn = catalog.pool.get()?;
+    conn.execute("DELETE FROM DestinationAttempts WHERE dest_id = ?1", [b])?;
+    let status = catalog.status()?;
+    let [at_a, at_b] = status.destinations.as_slice() else {
+        anyhow::bail!("expected both configured destinations");
+    };
+    assert_eq!((at_a.dest_id, at_b.dest_id), (a, b));
+    assert!(at_a.holds_latest);
+    assert!(!at_b.sealed_latest);
+    assert!(at_b.publication.owed && at_b.publication.fresh_required);
+    assert!(at_b.publication.prune_barrier_pending);
+    assert!(!catalog.prune_barrier_met(b)?);
+    assert_eq!(
+        catalog
+            .destinations()?
+            .iter()
+            .map(|dest| dest.id)
+            .collect::<Vec<_>>(),
+        [a, b]
+    );
+    assert_eq!(
+        at_b.coverage
+            .context("missing coverage report")?
+            .owed_chunks,
+        1
     );
     Ok(())
 }

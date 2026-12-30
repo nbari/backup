@@ -4,7 +4,7 @@ use super::{ManifestAt, PAGE_SIZE, Piece, head::Head, manifest::Manifest, open_p
 use crate::{
     engine::progress::{Phase, Progress},
     storage::{
-        BlobCopy, BlobStore, Namespace, ObjectKey, read_object,
+        BlobCopy, BlobStore, Namespace, ObjectKey, SinkFailed, read_object,
         spool::{Scratch, Spooled},
     },
     utils::{
@@ -45,7 +45,9 @@ pub(crate) async fn assemble(
     scratch: &Scratch,
     file: File,
 ) -> Result<File> {
-    assemble_reporting(store, head, identity, private_key, scratch, file, None).await
+    let (file, _) =
+        assemble_reporting(store, head, identity, private_key, scratch, file, None).await?;
+    Ok(file)
 }
 
 pub(crate) async fn assemble_reporting(
@@ -56,7 +58,7 @@ pub(crate) async fn assemble_reporting(
     scratch: &Scratch,
     mut file: File,
     progress: Option<&Progress>,
-) -> Result<File> {
+) -> Result<(File, Manifest)> {
     if let Some(progress) = progress {
         progress.start(Phase::Recover, None, None);
     }
@@ -87,18 +89,18 @@ pub(crate) async fn assemble_reporting(
         progress.show(Phase::Idle);
     }
     ensure!(
-        file.metadata()?.len() == size,
+        file.metadata().map_err(SinkFailed)?.len() == size,
         "recovered catalog image length differs"
     );
     let mut digest = BlobDigester::default();
-    io::copy(&mut file, &mut digest)?;
+    io::copy(&mut file, &mut digest).map_err(SinkFailed)?;
     let digest = digest.digest();
     ensure!(
         digest.len == size && digest.hash == image.digest,
         "recovered catalog image digest differs"
     );
     head.verify_image(&identity.catalog_key, &digest.hash)?;
-    Ok(file)
+    Ok((file, manifest))
 }
 
 pub(in crate::engine) async fn open_manifest(
@@ -182,8 +184,8 @@ fn place(db: &Connection, file: &File, index: usize, piece: Piece, plain: &Spool
             let bytes = buffer
                 .get_mut(..n)
                 .context("invalid recovery buffer length")?;
-            std::io::Read::read_exact(&mut input, bytes)?;
-            file.write_all_at(bytes, offset)?;
+            std::io::Read::read_exact(&mut input, bytes).map_err(SinkFailed)?;
+            file.write_all_at(bytes, offset).map_err(SinkFailed)?;
             offset += n as u64;
             left -= n;
         }

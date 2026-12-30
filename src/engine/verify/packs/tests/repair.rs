@@ -227,6 +227,8 @@ async fn a_write_stopped_after_its_put_is_taken_by_the_next_command() -> Result<
                     .iter()
                     .all(|dest| dest.held && dest.sealed)
             );
+            assert_eq!(backup.encodings()?, encodings);
+            assert!(backup.repair(Depth::Bytes).await?.troubles.is_empty());
         } else {
             let report = backup.repair(Depth::Bytes).await?;
             assert!(report.troubles.is_empty());
@@ -254,6 +256,10 @@ async fn a_write_stopped_after_its_put_is_taken_by_the_next_command() -> Result<
 async fn a_write_stopped_before_its_put_is_given_up() -> Result<()> {
     let backup = Backup::new()?;
     let version = backup.run().await?.version;
+    let old = backup.encodings()?;
+    let (original, _) = old.first().context("missing original map")?;
+    let old_path = backup.pack_path(0, *original)?;
+    let old_bytes = fs::read(&old_path)?;
     backup.lose_local_copies().await?;
     let ids = backup.ids()?;
     let (_, intents) = backup.propose(&ids)?;
@@ -263,8 +269,11 @@ async fn a_write_stopped_before_its_put_is_given_up() -> Result<()> {
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!(report.missing, 2);
     assert_eq!(backup.catalog()?.write_intents(&ids)?, []);
-    assert_eq!(backup.encodings()?, []);
+    assert_eq!(backup.encodings()?, old);
     assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
+    fs::write(&old_path, old_bytes)?;
+    backup.assert_restore(version, CONTENT).await?;
+    fs::remove_file(old_path)?;
 
     fs::write(backup.source.join("a"), CONTENT)?;
     let report = backup.repair(Depth::Bytes).await?;
@@ -3196,5 +3205,58 @@ async fn counted_alternative_finishes_before_a_retiring_reader_is_tried() -> Res
         requests.iter().all(|line| !line.contains(&old.to_hex())),
         "{requests:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repair_reseals_an_indirect_value_from_a_file_or_directory() -> Result<()> {
+    use crate::engine::run::pack_testing::{HOOKS, Hooks};
+    use crate::utils::attributes::{SYSTEM, encoding::test_snapshot};
+
+    let name: &[u8] = if SYSTEM == 3 { b"large" } else { b"user.large" };
+    for directory in [false, true] {
+        let backup = Backup::new()?;
+        let path = backup.source.join("a");
+        if directory {
+            fs::remove_file(&path)?;
+            fs::create_dir(&path)?;
+        } else {
+            fs::write(&path, b"")?;
+        }
+        let value = vec![b'v'; 100 * 1024];
+        let mut changed = value.clone();
+        *changed.last_mut().context("attribute byte")? ^= 1;
+        let hook = |bytes: &[u8]| {
+            let mut snapshot = test_snapshot(name, bytes);
+            if directory {
+                snapshot.default = crate::utils::attributes::ABSENT;
+            }
+            let path = path.clone();
+            Hooks {
+                attribute_capture: Some(Arc::new(move |candidate| {
+                    (candidate == path).then(|| snapshot.clone())
+                })),
+                ..Hooks::default()
+            }
+        };
+        let version = HOOKS.scope(hook(&value), backup.run()).await?.version;
+        let lost = backup.lose_local_copies().await?;
+        let mismatched = HOOKS
+            .scope(hook(&changed), backup.repair(Depth::Bytes))
+            .await?;
+        assert_eq!(mismatched.repaired_by_reseal, 0);
+        let repaired = HOOKS
+            .scope(hook(&value), backup.repair(Depth::Bytes))
+            .await?;
+        assert!(
+            repaired.repaired_by_reseal > 0,
+            "missing: {}",
+            repaired.missing
+        );
+        for dest in backup.ids()? {
+            assert!(matches!(backup.copies(dest)?.as_slice(), [fresh] if *fresh != lost));
+        }
+        assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
+    }
     Ok(())
 }

@@ -65,7 +65,7 @@ fn directory_activity_does_not_invalidate_the_default_acl() -> Result<()> {
             reads.set(reads.get() + 1);
             Ok(if reads.get() == 1 { observed } else { changed })
         },
-        || plain(fd.as_fd()),
+        || plain(fd.as_fd(), None),
         || acls(fd.as_fd(), true),
         || Acl::Absent,
         observed,
@@ -229,24 +229,50 @@ fn capture_sorts_named_acl_ids_without_accepting_duplicates() -> Result<()> {
 }
 
 #[test]
-fn plain_budget_limits_value_calls_even_on_refusals() {
-    let names: Vec<_> = (0..NAMES + 10).map(|i| format!("user.{i:03}")).collect();
-    let names = || Ok(names.iter().map(String::as_bytes).collect());
-    let mut queries = 0;
-    let look = read_plain(names(), |_, _| {
-        queries += 1;
-        Err(REFUSED)
+fn catalog_budget_leaves_out_the_last_inline_items() {
+    let names: Vec<_> = (0..140).map(|i| format!("user.{i:03}")).collect();
+    let look = read_plain(Ok(names.iter().map(String::as_bytes).collect()), |_, _| {
+        Ok(Some(vec![0; VALUE]))
     });
-    assert_eq!(queries, NAMES);
-    assert_eq!(look.missing, REFUSED | LIMIT);
-    queries = 0;
-    let look = read_plain(names(), |_, limit| {
-        queries += 1;
-        Ok(Some(vec![0; limit]))
-    });
-    assert_eq!(queries, 4);
     assert_eq!(look.missing, LIMIT);
-    assert_eq!(look.kept.len(), 4);
+    assert_eq!(look.kept.len(), 127);
+    assert!(look.kept.contains_key(b"user.126".as_slice()));
+    assert!(!look.kept.contains_key(b"user.127".as_slice()));
+}
+
+#[test]
+fn a_300_kib_value_costs_only_its_catalog_framing() -> Result<()> {
+    let value = vec![7; 300 * 1024];
+    let plain = read_plain(Ok(vec![b"user.large"]), |_, limit| {
+        Ok((value.len() <= limit).then(|| value.clone()))
+    });
+    assert_eq!(plain.missing, 0);
+    let look = assemble(
+        plain,
+        (Acl::Absent, Acl::Absent),
+        Observed::default(),
+        false,
+        true,
+    );
+    let framed = encoding::catalog::captured_items(
+        look.system,
+        None,
+        &look.indirect,
+        |index, bytes, staged| {
+            use std::io::Read;
+            assert_eq!(index, 0);
+            assert!(bytes.is_none());
+            let mut content = Vec::new();
+            staged
+                .context("missing captured value")?
+                .reader()
+                .read_to_end(&mut content)?;
+            assert_eq!(content, value);
+            Ok(())
+        },
+    )?;
+    assert_eq!(framed.len(), 4 + 13 + b"user.large".len());
+    Ok(())
 }
 
 #[test]

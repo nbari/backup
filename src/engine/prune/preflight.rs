@@ -159,7 +159,8 @@ impl Admitted {
         self.recheck().await
     }
 
-    pub(super) fn persist_floors(&self, catalog: &SqliteCatalog) -> Result<()> {
+    pub(super) fn open_for_prune(&self) -> Result<SqliteCatalog> {
+        let catalog = SqliteCatalog::open(self.catalog.db_path())?;
         for (dest, _, _, tip) in &self.entries {
             if let Some(tip) = tip
                 && dest
@@ -170,7 +171,8 @@ impl Admitted {
                 catalog.raise_floor(dest.id, tip.generation.get(), &tip.digest)?;
             }
         }
-        Ok(())
+        crate::db::sqlite::pack_reads::ingest(catalog.db_path());
+        Ok(catalog)
     }
 }
 

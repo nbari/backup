@@ -27,6 +27,8 @@ pub(super) const PLAN_FILE: &str = "plan.sqlite";
 const SCHEMA: &str = "
 CREATE TABLE RestoreFiles (
     id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE,
+    content INTEGER,
+    form INTEGER,
     size INTEGER, remaining INTEGER, error TEXT, unrecorded INTEGER NOT NULL DEFAULT 0,
     path_index INTEGER, parked BLOB, packs INTEGER
 );
@@ -687,22 +689,33 @@ impl Plan {
         Ok(())
     }
 
-    pub fn missing(&self, id: i64) -> Result<String> {
-        let missing: Option<(i64, i64)> = self
-            .conn()
-            .prepare_cached(sql::MISSING)?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let Some((chunk, seq)) = missing else {
-            return Ok("no file could take this content".into());
+    pub fn missing(&self, id: i64) -> Result<(String, bool)> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(sql::MISSING)?;
+        let mut rows = stmt.query([id])?;
+        let mut missing = None;
+        while let Some(row) = rows.next()? {
+            let accepted: bool = row.get(2)?;
+            if missing.is_none() || !accepted {
+                missing = Some((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, accepted));
+            }
+            if !accepted {
+                break;
+            }
+        }
+        let Some((chunk, seq, accepted)) = missing else {
+            return Ok(("no file could take this content".into(), false));
         };
-        let reason: Option<String> = self
-            .conn()
+        let reason: Option<String> = conn
             .prepare_cached(sql::MISSING_REASON)?
             .query_row([chunk], |r| r.get(0))?;
-        Ok(format!(
-            "no destination gave chunk {seq}: {}",
-            reason.as_deref().unwrap_or("no encoding is available")
+        let loss = if accepted { " with accepted loss" } else { "" };
+        Ok((
+            format!(
+                "no destination gave chunk {seq}{loss}: {}",
+                reason.as_deref().unwrap_or("no encoding is available")
+            ),
+            accepted,
         ))
     }
 }
@@ -895,7 +908,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let catalog_path = directory.path().join("backup.db");
         let writer = SqliteCatalog::initialize(&catalog_path)?;
-        let hash = ContentId::named("empty test content");
+        let hash = ContentId::Empty;
         writer.record_content(&hash, 0, [])?;
         let catalog = SqliteCatalog::open_to_read(&catalog_path)?;
         let (scratch, _) = crate::engine::scratch::scratch(directory.path())?;

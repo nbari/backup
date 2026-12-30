@@ -1,5 +1,22 @@
 # Source Scanning
 
+`Sources` stores source paths as bytes with their profile and date of
+addition. The library and catalog checker require absolute byte paths with
+no empty, dot, dot-dot or NUL components, with `/` allowed as the root.
+An explicitly configured file remains a source when its containing
+directory is added or removed. A run refuses any stored `Excludes` pattern
+until the writer implements its grammar.
+
+A stat cache observation cannot be reused when its file or an indirect
+attribute uses a given-up chunk. The scan reads that source again. A confirmed
+copy clears the loss in the transaction that records or verifies the copy.
+
+Capture stages values above 64 KiB in private scratch as it reads them.
+Each value counts only its item framing toward the catalog set limit.
+Ordinary native calls use a bounded buffer for one value at a time.
+Positional resource fork reads use bounded blocks. Dry runs check indirect
+attribute reads without staging their values.
+
 SQLite metadata correctness is the priority. The project scans files, hashes
 content, tracks versions, stores deduplicated chunks in encrypted packs at
 local and S3 destinations, verifies and repairs those copies, and restores the
@@ -134,8 +151,12 @@ without advancing ctime or mtime. These cases limit what timestamps can prove.
 
 ## Ignore Rules and Progress
 
-The catalog records descriptor-only attribute looks and validated Linux ACLs;
-a cached content hit survives a failed attribute look, and only a full match
+The catalog records descriptor-only attribute looks and validated Linux ACLs.
+Large macOS resource forks are read positionally into private scratch so
+only their framing counts toward the set limit. The hard-link cache keeps the
+file’s content identity and releases the fork with the scan worker.
+
+A cached content hit survives a failed attribute look, and only a full match
 on a trusted volume can reuse `attrs_seen`. Sets are interned in private scan
 scratch before completed file rows enter the writer queue.
 
@@ -194,7 +215,13 @@ racy and must be read next time.
 The unread root stores the native error number when a system call failed
 and zero for a decision such as a missing mount inferred from the walk.
 An internal disposition drives missing-mount and vanished-path reporting.
-The detail is for display.
+The detail is for display. Paths and symlink targets have a 65,536-byte limit.
+The skipped log keeps an oversized path’s full spelling. The version
+records the nearest directory above it whose path fits, with subtree
+coverage and the `ENAMETOOLONG` reason. Carry uses the actual walk
+failures at representable paths.
+The catalog can carry earlier data at a representable path whose symlink
+target exceeds the limit.
 
 The metadata state columns distinguish observed absence (0), capture
 (1), unsupported (2), unreadable (3) and left out by rule (4). Ignored or

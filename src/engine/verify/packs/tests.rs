@@ -87,6 +87,7 @@ impl Backup {
     fn request(&self) -> Result<RunBackupRequest> {
         let keys = wkey::cached_keys(self.root(), "t")?;
         Ok(RunBackupRequest {
+            label: None,
             name: "t".into(),
             config_dir: self.root().to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -338,13 +339,13 @@ async fn uncopied_chunks_of_old_and_new_versions_are_owed_once_each() -> Result<
 
 const INVALID_CATALOGS: &[(bool, &str, &str)] = &[
     (
-        false,
-        "UPDATE ContentChunks SET seq = 1",
+        true,
+        "UPDATE ContentChunks SET seq = (SELECT max(seq) + 1 FROM ContentChunks) WHERE seq = 0",
         "has sequence 1, expected 0",
     ),
     (
-        false,
-        "UPDATE ContentChunks SET offset = 1",
+        true,
+        "UPDATE ContentChunks SET offset = 1 WHERE seq = 0",
         "has extent at 1, expected 0",
     ),
     (
@@ -363,7 +364,7 @@ const INVALID_CATALOGS: &[(bool, &str, &str)] = &[
         "extents end at",
     ),
     (
-        false,
+        true,
         "UPDATE Contents SET chunks = chunks + 1",
         "wrong number of extents",
     ),
@@ -384,7 +385,11 @@ const INVALID_CATALOGS: &[(bool, &str, &str)] = &[
              WHERE offset = (SELECT max(offset) FROM PackEntries)",
         "has extent at",
     ),
-    (false, "UPDATE Packs SET len = len + 1", "extents end at"),
+    (
+        false,
+        "UPDATE Packs SET body_len = body_len - 1",
+        "extents end at",
+    ),
     (false, "DELETE FROM KeyWraps", "has no wrap"),
     (
         false,

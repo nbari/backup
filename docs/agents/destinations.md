@@ -1,5 +1,10 @@
 # Destinations
 
+`Destinations` holds configured destinations and their authenticated floors.
+`DestinationAttempts` holds local acknowledgement, refresh, holding and prune
+state. The acknowledgement and the floor are updated under the same writer
+transaction. A saved size limit is used for reporting capacity pressure.
+
 ## Storage and Admission
 
 The engine reaches a destination only through `BlobStore` and typed

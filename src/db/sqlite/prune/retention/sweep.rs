@@ -27,8 +27,8 @@ const DELETE_WRAPS: &str = "DELETE FROM KeyWraps WHERE key_id = ?1 AND recipient
 pub(super) fn history(tx: &Transaction<'_>) -> Result<bool> {
     let mut changed = false;
     let mut remember = tx.prepare(
-        "INSERT INTO PrunedVersions (version_id, needs_gen)
-         SELECT version_id, needs_gen FROM Versions
+        "INSERT INTO PrunedVersions (version_id, created_gen)
+         SELECT version_id, created_gen FROM Versions
          WHERE version_id IN (
              SELECT version_id FROM mark.Expired WHERE version_id BETWEEN ?1 AND ?2
          )",
@@ -71,6 +71,11 @@ fn delete_children(tx: &Transaction<'_>, parents: &str, sql: &str) -> Result<boo
 }
 
 pub(super) fn unreferenced(tx: &Transaction<'_>) -> Result<bool> {
+    super::super::super::check::pack_and_content_counters(tx)?;
+    let lost = tx.execute(
+        "DELETE FROM LostChunks WHERE chunk_id NOT IN (SELECT chunk_id FROM mark.LiveChunks)",
+        [],
+    )?;
     let mut changed = delete_children(
         tx,
         "SELECT content_id FROM Contents AS c WHERE NOT EXISTS (
@@ -96,7 +101,7 @@ pub(super) fn unreferenced(tx: &Transaction<'_>) -> Result<bool> {
         [],
     )? != 0;
     changed |= delete_children(tx, "SELECT key_id FROM Keys WHERE retired", DELETE_WRAPS)?;
-    Ok(changed)
+    Ok(changed || lost != 0)
 }
 
 const SWEEP: &[(&str, &str, &[&str])] = &[
@@ -171,6 +176,7 @@ const SWEEP: &[(&str, &str, &[&str])] = &[
         "chunk_id",
         &["DELETE FROM Chunks WHERE chunk_id BETWEEN ?1 AND ?2
            AND NOT EXISTS (SELECT 1 FROM ContentChunks WHERE chunk_id = Chunks.chunk_id)
+           AND NOT EXISTS (SELECT 1 FROM Contents WHERE form = 1 AND chunk_id = Chunks.chunk_id)
            AND NOT EXISTS (SELECT 1 FROM Encodings WHERE chunk_id = Chunks.chunk_id)"],
     ),
 ];

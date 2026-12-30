@@ -23,6 +23,134 @@ fn private_backup() -> Result<FileBackup> {
     Ok(backup)
 }
 
+fn at_the_path_limit(
+    root: &std::path::Path,
+) -> rustix::io::Result<(std::path::PathBuf, rustix::fd::OwnedFd, rustix::fd::OwnedFd)> {
+    use crate::db::sqlite::MAX_PATH_BYTES;
+    use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let mut directory = openat(CWD, root, flags, Mode::empty())?;
+    let mut path = root.to_path_buf();
+    while let Some(remaining) = (MAX_PATH_BYTES - 4).checked_sub(path.as_os_str().len() + 2) {
+        let name = "d".repeat((remaining + 1).min(255));
+        mkdirat(&directory, name.as_str(), Mode::RWXU)?;
+        directory = openat(&directory, name.as_str(), flags, Mode::empty())?;
+        path.push(name);
+    }
+    let file_flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY;
+    let sibling = openat(&directory, "a", file_flags, Mode::RUSR | Mode::WUSR)?;
+    openat(&directory, "b", file_flags, Mode::RUSR | Mode::WUSR)?;
+    let long = "outside-the-catalog";
+    assert!(path.join(long).as_os_str().len() > MAX_PATH_BYTES);
+    mkdirat(&directory, long, Mode::RWXU)?;
+    Ok((path, directory, sibling))
+}
+
+#[tokio::test]
+async fn a_real_path_limit_report_preserves_the_directory_and_sibling_acls() -> Result<()> {
+    use crate::{
+        db::sqlite::PATH_LIMIT_REPORT,
+        engine::restore::{RestoreOptions, restore, select},
+        utils::attributes::restore::{ACCESS, POSIX, acl_matches, write_acl},
+    };
+    use anyhow::Context as _;
+    use rustix::{
+        fs::{AtFlags, CWD, Mode, OFlags, openat, unlinkat},
+        io::Errno,
+    };
+    use std::os::fd::AsFd as _;
+
+    let backup = FileBackup::new()?;
+    let (path, directory, sibling) = match at_the_path_limit(&backup.src) {
+        Ok(found) => found,
+        Err(err @ (Errno::NAMETOOLONG | Errno::LOOP | Errno::MFILE | Errno::NFILE)) => {
+            eprintln!(
+                "Skipping deep scan: the system refused the descriptor-relative tree ({err})"
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let acl = |owner: u16| {
+        let mut value = 2_u32.to_le_bytes().to_vec();
+        for (tag, mode, id) in [
+            (1_u16, owner, u32::MAX),
+            (2, 4, rustix::process::geteuid().as_raw()),
+            (4, 0, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            value.extend(tag.to_le_bytes());
+            value.extend(mode.to_le_bytes());
+            value.extend(id.to_le_bytes());
+        }
+        value
+    };
+    let check_acls = POSIX
+        && write_acl(directory.as_fd(), ACCESS, &acl(7))
+        && write_acl(sibling.as_fd(), ACCESS, &acl(6));
+    if !check_acls {
+        eprintln!("Skipping ACL assertions: the system refused the POSIX ACL fixture");
+    }
+
+    let first = backup.run().await?;
+    unlinkat(&directory, "b", AtFlags::empty())?;
+    let next = backup.run().await?;
+    let catalog = backup.catalog()?;
+    let roots = catalog.unread_roots(next.version)?;
+    assert!(
+        matches!(roots.as_slice(), [root] if root.path == path && root.subtree
+        && root.reason_code == PATH_LIMIT_REPORT && !root.covers(&path.join("a")))
+    );
+    assert_eq!(next.history.context("missing history")?.files_carried, 0);
+    assert!(
+        backup
+            .restored_paths(first.version)?
+            .contains(&path.join("b"))
+    );
+    assert!(
+        !backup
+            .restored_paths(next.version)?
+            .contains(&path.join("b"))
+    );
+    let status = catalog.status()?.unreadable;
+    assert!(status.other.is_empty());
+    assert_eq!(status.path_limits.len(), 1);
+
+    let out = backup.tmp.path().join("restore-deep");
+    let selection = select(&backup.cfg, "t", Some(path.as_os_str()), Some(next.version))?
+        .context("missing selection")?;
+    let report = restore(
+        selection,
+        &backup.mnemonic,
+        &RestoreOptions {
+            into: out.clone(),
+            temp_dir: None,
+            overwrite: false,
+            wider_modes: false,
+        },
+    )
+    .await?;
+    assert!(report.is_complete(), "{report:?}");
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let mut restored = openat(
+        CWD,
+        out.join(backup.src.strip_prefix("/")?),
+        flags,
+        Mode::empty(),
+    )?;
+    for component in path.strip_prefix(&backup.src)? {
+        restored = openat(&restored, component, flags, Mode::empty())?;
+    }
+    let restored_sibling = openat(&restored, "a", OFlags::RDONLY, Mode::empty())?;
+    if check_acls {
+        assert!(acl_matches(restored.as_fd(), ACCESS, Some(&acl(7))));
+        assert!(acl_matches(restored_sibling.as_fd(), ACCESS, Some(&acl(6))));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn missing_attribute_observations_are_refreshed_without_reading_content() -> Result<()> {
@@ -131,7 +259,10 @@ async fn missing_attribute_observations_are_refreshed_without_reading_content() 
         )
     );
     assert!(first.2.ends_with(b"first") && second.2.ends_with(b"second"));
-    assert_eq!(encoding::check(&second.2)?, (1, None, false));
+    assert_eq!(
+        encoding::catalog::observed(&encoding::catalog::read(&second.2)?),
+        (None, false)
+    );
     backup.catalog()?.check()?;
     Ok(())
 }
@@ -385,8 +516,17 @@ async fn torn_content_retains_a_stable_attribute_look_without_cache_credit() -> 
                 (true, 1, access, false),
                 "{name}"
             );
+            let items = current
+                .4
+                .as_deref()
+                .map(encoding::catalog::read)
+                .transpose()?;
             assert_eq!(
-                current.4.is_some_and(|data| data.ends_with(b"kept")),
+                items.as_ref().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.kind == 1 && item.value == Some(b"kept"))
+                }),
                 has_acl
             );
             assert_eq!(
@@ -444,7 +584,10 @@ async fn cached_attributes_do_not_carry_an_access_acl_across_mode_or_owner_chang
     assert_eq!(hit.read_files, 0);
     let (access, missing, seen, data) = row()?;
     assert_eq!((access, missing, seen), (3, 4, false));
-    assert_eq!(encoding::check(&data)?, (1, None, false));
+    assert_eq!(
+        encoding::catalog::observed(&encoding::catalog::read(&data)?),
+        (None, false)
+    );
     assert!(data.ends_with(b"kept"));
     backup.catalog()?.check()?;
     Ok(())
@@ -453,23 +596,18 @@ async fn cached_attributes_do_not_carry_an_access_acl_across_mode_or_owner_chang
 #[tokio::test]
 async fn missing_attribute_entries_are_reported_even_when_the_look_is_cached() -> Result<()> {
     let backup = private_backup()?;
-    let file = File::open(backup.src.join("a.txt"))?;
-    // A tiny value with too many eligible names is a stable omission.
-    for i in 0..=encoding::NAMES {
-        match fsetxattr(
-            &file,
-            format!("user.{i:03}").as_str(),
-            b"x",
-            XattrFlags::empty(),
-        ) {
-            // ext4 keeps all attributes of a file in one block.
-            Err(rustix::io::Errno::NOSPC) => {
-                eprintln!("skipped: this filesystem has no room for so many attributes");
-                return Ok(());
-            }
-            set => set?,
-        }
-    }
+    // Inject a stable omission without relying on an individual filesystem's capacity.
+    let omitted = Hooks {
+        attribute_capture: Some(Arc::new(|path| {
+            (path.file_name()? == "a.txt").then(|| {
+                let mut look = encoding::test_snapshot(b"user.kept", b"kept");
+                look.missing = crate::utils::attributes::LIMIT;
+                look.state = crate::utils::attributes::INCOMPLETE;
+                look
+            })
+        })),
+        ..Hooks::default()
+    };
     tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
     let missing = |run: &crate::engine::run::RunBackupResult| {
         run.warnings
@@ -477,7 +615,7 @@ async fn missing_attribute_entries_are_reported_even_when_the_look_is_cached() -
             .filter(|line| line.contains("Entries with missing extended attributes or ACLs: 1"))
             .count()
     };
-    let first = backup.run().await?;
+    let first = HOOKS.scope(omitted.clone(), backup.run()).await?;
     assert_eq!(missing(&first), 1);
     assert!(
         first
@@ -485,7 +623,7 @@ async fn missing_attribute_entries_are_reported_even_when_the_look_is_cached() -
             .iter()
             .any(|line| line.contains("attribute limit exceeded"))
     );
-    let cached = backup.run().await?;
+    let cached = HOOKS.scope(omitted, backup.run()).await?;
     assert_eq!(cached.read_files, 0);
     assert_eq!(missing(&cached), 1);
     assert!(
@@ -494,7 +632,7 @@ async fn missing_attribute_entries_are_reported_even_when_the_look_is_cached() -
             .iter()
             .any(|line| line.contains("attribute limit exceeded"))
     );
-    fremovexattr(&file, "user.000")?;
+    fs::write(backup.src.join("a.txt"), b"changed")?;
     assert_eq!(
         missing(&backup.run().await?),
         0,

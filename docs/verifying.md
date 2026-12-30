@@ -185,6 +185,7 @@ Within one schema number, fields are only added.
 | `partial` | boolean | True when `--part` selects less than a full deep check. |
 | `repair` | boolean | Whether repair was requested. |
 | `troubles` | integer | Problems the command counted while trying to check, repair or publish. Damage and missing copies have their own counts. |
+| `unqueued_pack_reads` | integer | Full pack reads whose dates could not be queued for import by the next writer. This count does not change the verify result. |
 | `unrecoverable_contents` | integer or null | Content objects still missing chunks after repair. Null for a read-only check, when no destination was admitted, or when pack repair did not finish. |
 | `unreadable_sources` | object or null | Path sample of source reads that failed while resealing, with up to 100 examples. The count is the number of failed read attempts. The same path can count more than once, for example when resealing different versions. Null for a read-only check, when no destination was admitted, or when pack repair did not finish. |
 | `destinations` | array of objects | Results per destination, in configuration order. |

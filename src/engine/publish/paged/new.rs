@@ -329,6 +329,7 @@ async fn snapshot(publisher: &Publisher<'_>) -> Result<(Snapshot, File)> {
     publisher
         .recorder
         .call(move |catalog| {
+            catalog.check_publication_locations()?;
             let (directory, _) = scratch(&base)?;
             let mut stage = Snapshot(directory);
             stage

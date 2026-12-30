@@ -580,6 +580,29 @@ async fn create_piece(
         .map_err(Failed::remote)
 }
 
+async fn finish_state(
+    publisher: &Publisher<'_>,
+    ready: &Ready,
+    attempt: PendingPagedPublication,
+) -> Result<Result<State, Failed>> {
+    let directory = ready.directory.clone();
+    let scratch = publisher.scratch.clone();
+    let at = attempt.publication;
+    Ok(tokio::task::spawn_blocking(move || {
+        load(
+            &directory,
+            &scratch,
+            at.dest_id,
+            attempt.generation,
+            at.state_digest,
+            at.manifest,
+        )
+        .map_err(Failed::Uncertain)?
+        .ok_or(Failed::LostBytes)
+    })
+    .await?)
+}
+
 async fn finish(
     publisher: &Publisher<'_>,
     outlet: &Outlet<'_>,
@@ -589,6 +612,12 @@ async fn finish(
     let (generation, at) = (attempt.generation, attempt.publication);
     #[cfg(test)]
     testing::hit(testing::Event::Finishing(outlet.dest_id))?;
+    // Keep an authenticated state open only for the destinations that are
+    // finishing. The piece fan-out can queue an attempt for every destination.
+    let state = match finish_state(publisher, &ready, attempt).await? {
+        Ok(state) => state,
+        Err(failure) => return Ok(Some(failure)),
+    };
     {
         let path = ready
             .directory
@@ -643,7 +672,14 @@ async fn finish(
     testing::hit(testing::Event::Head(outlet.dest_id))?;
     let acknowledged = publisher
         .recorder
-        .call(move |records| records.acknowledge(generation, at.dest_id, &at.head))
+        .call(move |records| {
+            records.acknowledge(
+                generation,
+                at.dest_id,
+                &at.head,
+                state.pieces().map(|piece| piece.map(|piece| piece.sealed)),
+            )
+        })
         .await;
     if let Err(err) = acknowledged {
         if err.is::<Refused>() {

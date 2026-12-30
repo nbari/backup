@@ -100,6 +100,64 @@ pub(crate) struct ScanStart<'a> {
     pub started: i64,
     pub scanned: i64,
     pub system: &'a str,
+    pub label: Option<&'a str>,
+}
+
+pub(crate) fn label(text: &str) -> Result<Option<&str>> {
+    anyhow::ensure!(
+        text.len() <= 200 && !text.chars().any(char::is_control),
+        "A version label must be at most 200 bytes and contain no control characters"
+    );
+    Ok((!text.is_empty()).then_some(text))
+}
+
+#[derive(Clone, Debug)]
+pub enum VersionEdit {
+    Label(i64, String),
+    Pin(i64, bool),
+}
+
+pub(super) fn edit_versions(conn: &Connection, edits: &[VersionEdit]) -> Result<()> {
+    for edit in edits {
+        let (id, field, value) = match edit {
+            VersionEdit::Label(id, text) => (
+                *id,
+                "label",
+                rusqlite::types::Value::from(label(text)?.map(str::to_owned)),
+            ),
+            VersionEdit::Pin(id, pinned) => (
+                *id,
+                "pinned",
+                rusqlite::types::Value::Integer(i64::from(*pinned)),
+            ),
+        };
+        super::completed_version_in(conn, "working catalog", id)?;
+        let changed = conn.prepare_cached(&format!(
+            "UPDATE Versions SET {field} = ?2, needs_gen = max(needs_gen, (SELECT catalog_gen + 1 FROM Generations))
+             WHERE version_id = ?1 AND {field} IS NOT ?2",
+        ))?.execute(params![id, value])?;
+        if changed != 0 {
+            conn.prepare_cached(
+                "UPDATE HeldVersions SET seal_gen = max(seal_gen, (SELECT needs_gen FROM Versions WHERE version_id = ?1))
+                 WHERE version_id = ?1",
+            )?.execute([id])?;
+        }
+    }
+    Ok(())
+}
+
+impl SqliteCatalog {
+    pub(crate) fn check_new_label(&self, label: Option<&str>) -> Result<()> {
+        if let Some(label) = label.map(self::label).transpose()?.flatten() {
+            let taken: bool = self.pool.get()?.query_one(
+                "SELECT EXISTS (SELECT 1 FROM Versions WHERE label = ?1)",
+                [label],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(!taken, "Another version already uses that label");
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn start(
@@ -107,11 +165,17 @@ pub(super) fn start(
     started: i64,
     scanned: Option<i64>,
     system: &str,
+    label: Option<&str>,
 ) -> Result<i64> {
     conn.execute(
-        "INSERT INTO Versions (started_at, scanned_at, system, needs_gen)
-         SELECT ?1, max(?1, ?2), ?3, catalog_gen + 1 FROM Generations",
-        params![started, scanned, system],
+        "INSERT INTO Versions (started_at, scanned_at, system, created_gen, needs_gen, label)
+         SELECT ?1, max(?1, ?2), ?3, catalog_gen + 1, catalog_gen + 1, ?4 FROM Generations",
+        params![
+            started,
+            scanned,
+            system,
+            label.map(self::label).transpose()?.flatten()
+        ],
     )?;
     Ok(conn.last_insert_rowid())
 }

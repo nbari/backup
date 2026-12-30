@@ -218,12 +218,11 @@ fn disk_survivor_reads(backup: &Backup) -> Result<(Arc<AtomicUsize>, PruneHook)>
 }
 
 fn assert_barriers_pending(backup: &Backup) -> Result<()> {
-    let ready: i64 =
-        backup
-            .db()?
-            .query_row("SELECT min(prune_barrier_gen) FROM Destinations", [], |r| {
-                r.get(0)
-            })?;
+    let ready: i64 = backup.db()?.query_row(
+        "SELECT min(prune_barrier_gen) FROM DestinationState",
+        [],
+        |r| r.get(0),
+    )?;
     assert!(ready > 0);
     Ok(())
 }
@@ -1288,6 +1287,8 @@ fn edit_disk(backup: &Backup, remove: bool) -> Result<()> {
         remove_files: vec![],
         remove_destinations: if remove { vec![disk] } else { vec![] },
         remove_destination_ids: vec![],
+        size_limits: Vec::new(),
+        version_edits: Vec::new(),
         ask_phrase: None,
     })?;
     Ok(())
@@ -1767,8 +1768,8 @@ async fn live_prune_rebuilds_a_prepared_mark_after_a_catalog_commit() -> Result<
         let db = backup.catalog()?.db_path().to_path_buf();
         let commit = move || -> Result<()> {
             Connection::open(&db)?.execute(
-                "INSERT INTO Versions (version_id, scanned_at, completed_at, system, needs_gen)
-                 SELECT 4, scanned_at, completed_at, system, needs_gen FROM Versions WHERE version_id = 3",
+                "INSERT INTO Versions (version_id, scanned_at, completed_at, system, created_gen, needs_gen)
+                 SELECT 4, scanned_at, completed_at, system, created_gen, needs_gen FROM Versions WHERE version_id = 3",
                 [],
             )?;
             Ok(())

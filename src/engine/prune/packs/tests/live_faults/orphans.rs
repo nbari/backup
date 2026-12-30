@@ -196,7 +196,7 @@ async fn live_prune_resumes_an_orphan_retirement_with_fresh_proof() -> Result<()
     assert_eq!(orphan_reads.load(Relaxed), 0);
     let generations: (i64, i64, i64) = backup.db()?.query_row(
         "SELECT recorded_gen, retired_gen, prune_barrier_gen FROM PackCopies
-         JOIN Packs USING (pack_id) JOIN Destinations USING (dest_id) WHERE hash = ?1",
+         JOIN Packs USING (pack_id) JOIN DestinationState USING (dest_id) WHERE hash = ?1",
         [original.as_bytes().as_slice()],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -231,7 +231,7 @@ async fn live_prune_records_no_orphan_copy_when_the_version_mark_fails() -> Resu
         Ok(conn.query_row(
             "SELECT (SELECT count(*) FROM PackCopies),
                     (SELECT count(*) FROM PackCopies WHERE state = 'retiring'),
-                    (SELECT coalesce(max(prune_barrier_gen), 0) FROM Destinations)",
+                    (SELECT coalesce(max(prune_barrier_gen), 0) FROM DestinationState)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?)

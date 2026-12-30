@@ -66,6 +66,15 @@ objects after it proves the retained closures.
 
 ## Retained Heads
 
+`CatalogObjects` records a confirmed manifest and the pieces in its checked
+map in the acknowledgement transaction. Recurring pieces extend their
+generation range. An older head keeps its coverage until the delete journal
+settles confirmed absence. Settlement seeks the generation in the range
+indexes and removes it from each matching range. Recovery records the selected head's checked map during adoption.
+The catalog check requires each retained acknowledged head to have a manifest
+row matching its destination, generation, digest and length. Prune proves
+retained heads using the publication records and checked maps.
+
 Each marker retains the local checked state of its two latest acknowledged
 heads. `PublicationHeads.retained` selects them, and `closure_valid` is cleared
 when credit or its local evidence is lost. A pending retention barrier makes

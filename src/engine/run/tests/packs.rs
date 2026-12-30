@@ -38,6 +38,20 @@ struct PackBackup {
 }
 
 impl PackBackup {
+    async fn run_reporting(&self) -> Result<(Result<()>, RunBackupResult)> {
+        let mut report = None;
+        let result = run_reported(
+            self.request(None)?,
+            &mut Vec::new(),
+            None,
+            None,
+            (true, false),
+            &mut report,
+        )
+        .await;
+        Ok((result, report.context("missing run report")?))
+    }
+
     fn new(dests: usize) -> Result<Self> {
         Self::with_remote(dests, None)
     }
@@ -116,6 +130,7 @@ impl PackBackup {
     fn request(&self, progress: Option<ProgressCallback>) -> Result<RunBackupRequest> {
         let root = self.root.path();
         Ok(RunBackupRequest {
+            label: None,
             name: "pack".into(),
             config_dir: root.to_path_buf(),
             ignore_rules: IgnoreRules::backupignore_only(),
@@ -1329,12 +1344,20 @@ async fn a_new_content_backfills_its_shared_chunk_before_sealing_its_new_chunk()
 }
 
 #[tokio::test]
-async fn a_pack_catalog_without_destinations_records_manifests_for_later_backfill() -> Result<()> {
+async fn a_stopped_metadata_only_run_leaves_manifests_for_retry() -> Result<()> {
     let backup = PackBackup::new(0)?;
     fs::write(backup.source()?.join("file"), b"source bytes")?;
-    let first = run_metadata_only(backup.request(None)?).await?;
-    assert_eq!(first.stored_packs, 0);
-    assert_eq!(count(&backup.raw()?, "ContentChunks")?, 1);
+    let error = run_metadata_only(backup.request(None)?)
+        .await
+        .err()
+        .context("recorded a metadata-only version with unstored bytes")?;
+    assert!(
+        error.to_string().contains("no stored pack location"),
+        "{error:#}"
+    );
+    assert_eq!(backup.catalog()?.latest_version()?, None);
+    assert_eq!(count(&backup.raw()?, "ContentChunks")?, 0);
+    assert_eq!(count(&backup.raw()?, "ContentMap")?, 1);
     assert_eq!(count(&backup.raw()?, "Encodings")?, 0);
 
     backup.add_destination()?;
@@ -1450,47 +1473,60 @@ async fn a_rewritten_file_stays_torn_until_read_stably() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_missing_manifest_row_leaves_no_version_or_holding() -> Result<()> {
+async fn a_scan_replaces_an_incomplete_expired_manifest_and_refuses_a_live_one() -> Result<()> {
     let backup = PackBackup::new(1)?;
-    let bytes = b"abxyz";
-    fs::write(backup.source()?.join("file"), bytes)?;
-    let id = blake3_keyed_bytes(bytes, &backup.naming);
-    backup.catalog()?.record_content(
-        &id,
-        bytes.len() as u64,
-        [Ok(ManifestChunk {
-            seq: 0,
-            offset: 0,
-            hash: ChunkHash::of(bytes, &backup.naming),
-            size: bytes.len() as u64,
-        })],
-    )?;
+    let mut bytes = backup.uncut_prefix()?;
+    bytes.extend_from_slice(b"tail");
+    let path = backup.source()?.join("file");
+    fs::write(&path, &bytes)?;
+    let id = blake3_keyed_bytes(&bytes, &backup.naming);
+    let catalog = backup.catalog()?;
+    let split = bytes.len() - b"tail".len();
+    record_two_chunks(&catalog, id, &bytes, split, &backup.naming)?;
     let raw = backup.raw()?;
-    assert_eq!(raw.execute("DELETE FROM ContentChunks", [])?, 1);
+    let omit_slot = |content| -> Result<()> {
+        assert_eq!(
+            raw.execute(
+                "DELETE FROM ContentChunks WHERE content_id = ?1 AND seq = 1",
+                [content]
+            )?,
+            1
+        );
+        Ok(())
+    };
+    let expired = catalog.content_number(&id)?;
+    omit_slot(expired)?;
+    let first = backup.run().await?;
+    let live = catalog.content_number(&id)?;
+    assert!(live > expired);
+    assert_eq!(backup.restored(first.version, &path).await?, bytes);
 
-    assert_manifest_mismatch(&backup, id, backup.run().await)?;
+    omit_slot(live)?;
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let error = run(request)
+        .await
+        .err()
+        .context("Reused an incomplete live manifest")?;
+    assert_eq!(
+        error.to_string(),
+        format!("The manifest on record for content {id} differs from its bytes")
+    );
+    assert_eq!(count(&raw, "Versions")?, 1);
+    assert_eq!(count(&raw, "HeldVersions")?, 1);
     Ok(())
 }
 
 #[tokio::test]
 async fn rehash_refuses_different_recorded_cuts_with_or_without_a_destination() -> Result<()> {
     let backup = PackBackup::new(0)?;
-    let bytes = b"abxyz";
-    fs::write(backup.source()?.join("file"), bytes)?;
-    let id = blake3_keyed_bytes(bytes, &backup.naming);
-    let [left, right] = [b"ab".as_slice(), b"xyz".as_slice()];
-    backup.catalog()?.record_content(
-        &id,
-        bytes.len() as u64,
-        [(0, 0, left), (1, 2, right)].map(|(seq, offset, chunk)| {
-            Ok(ManifestChunk {
-                seq,
-                offset,
-                hash: ChunkHash::of(chunk, &backup.naming),
-                size: chunk.len() as u64,
-            })
-        }),
-    )?;
+    let mut bytes = backup.uncut_prefix()?;
+    bytes.extend_from_slice(b"tail");
+    fs::write(backup.source()?.join("file"), &bytes)?;
+    let id = blake3_keyed_bytes(&bytes, &backup.naming);
+    // Move one byte from the first chunk to the second without changing the file.
+    let split = bytes.len() - b"tail".len() - 1;
+    record_two_chunks(&backup.catalog()?, id, &bytes, split, &backup.naming)?;
 
     for destinations in [0, 1] {
         if destinations == 1 {
@@ -1505,6 +1541,31 @@ async fn rehash_refuses_different_recorded_cuts_with_or_without_a_destination() 
         };
         assert_manifest_mismatch(&backup, id, result)?;
     }
+    Ok(())
+}
+
+fn record_two_chunks(
+    catalog: &SqliteCatalog,
+    id: ContentId,
+    bytes: &[u8],
+    split: usize,
+    naming: &[u8; 32],
+) -> Result<()> {
+    let (left, right) = bytes
+        .split_at_checked(split)
+        .context("missing fixture cut")?;
+    catalog.record_content(
+        &id,
+        bytes.len() as u64,
+        [(0, 0, left), (1, split as u64, right)].map(|(seq, offset, chunk)| {
+            Ok(ManifestChunk {
+                seq,
+                offset,
+                hash: ChunkHash::of(chunk, naming),
+                size: chunk.len() as u64,
+            })
+        }),
+    )?;
     Ok(())
 }
 
@@ -1533,8 +1594,15 @@ async fn rehash_supplies_a_recorded_manifest_without_copies() -> Result<()> {
     fs::write(&path, &bytes)?;
     let id = blake3_keyed_bytes(&bytes, &backup.naming);
     let catalog = backup.catalog()?;
-    let first = run_metadata_only(backup.request(None)?).await?;
-    assert_eq!(first.stored_packs, 0);
+    let error = run_metadata_only(backup.request(None)?)
+        .await
+        .err()
+        .context("recorded a metadata-only version with unstored bytes")?;
+    assert!(
+        error.to_string().contains("no stored pack location"),
+        "{error:#}"
+    );
+    assert_eq!(backup.catalog()?.latest_version()?, None);
     assert_eq!(count(&backup.raw()?, "Encodings")?, 0);
     assert_eq!(catalog.content_manifest(&id)?.chunks, 2);
 
@@ -1549,7 +1617,6 @@ async fn rehash_supplies_a_recorded_manifest_without_copies() -> Result<()> {
     assert!(destination.held && destination.sealed);
     assert_eq!((next.read_files, next.stored_packs), (1, 1));
     assert_eq!(count(&backup.raw()?, "Encodings")?, 2);
-    assert_eq!(backup.restored(first.version, &path).await?, bytes);
     assert_eq!(backup.restored(next.version, &path).await?, bytes);
     Ok(())
 }
@@ -3141,23 +3208,20 @@ async fn a_destination_refused_before_the_scan_stays_incomplete() -> Result<()> 
         })),
         ..Hooks::default()
     };
-    let result = HOOKS.scope(hook, backup.run()).await?;
-    let [report] = result.destinations.as_slice() else {
+    let (result, report) = HOOKS.scope(hook, backup.run_reporting()).await?;
+    let error = result.err().context("recorded unstored content")?;
+    assert!(
+        error.to_string().contains("no stored pack location"),
+        "{error:#}"
+    );
+    let [destination] = report.destinations.as_slice() else {
         anyhow::bail!("expected one destination report");
     };
-    assert!(matches!(report.outcome, DestinationOutcome::Failed(_)));
-    assert!(!report.held && !report.sealed);
-    assert_eq!((result.read_files, result.stored_packs), (1, 0));
-    let catalog = backup.catalog()?;
-    assert_eq!(catalog.latest_version()?, Some(result.version));
-    assert_eq!(
-        catalog
-            .restore_entries(result.version)?
-            .first()
-            .context("missing entry")?
-            .hash,
-        blake3_keyed_bytes(b"new content", &backup.naming)
-    );
+    assert!(matches!(destination.outcome, DestinationOutcome::Failed(_)));
+    assert!(!destination.held && !destination.sealed);
+    assert_eq!((report.read_files, report.stored_packs), (1, 0));
+    assert_eq!(backup.catalog()?.latest_version()?, None);
+
     Ok(())
 }
 
@@ -3198,7 +3262,8 @@ async fn ten_pack_versions_match_snapshots_and_open_from_each_held_destination()
     let catalog = backup.catalog()?;
     let raw = backup.raw()?;
     assert_eq!(catalog.count_rows("Contents")?, 6);
-    assert_eq!(count(&backup.raw()?, "ContentChunks")?, 6);
+    assert_eq!(count(&raw, "ContentChunks")?, 0);
+    assert_eq!(count(&raw, "ContentMap")?, 6);
     assert_eq!(catalog.count_file_entries()?, 10);
     assert_eq!(catalog.count_active_file_names()?, 3);
     assert_recovery_material_is_not_stored(&catalog)?;
@@ -3252,22 +3317,24 @@ async fn assert_open_manifest(
     dest: i64,
     store: &LocalStore,
 ) -> Result<()> {
-    let count: i64 = raw.query_row("SELECT chunks FROM Contents WHERE hash = ?1", [id], |row| {
-        row.get(0)
-    })?;
+    let count: i64 = raw.query_row(
+        "SELECT chunks FROM Contents JOIN ContentIdentities USING (content_id) WHERE identity = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
     let mut query = raw.prepare(
         "SELECT c.seq, c.offset, h.hash, h.size, p.hash, p.len, pe.offset, e.enc_len,
                 e.enc_hash, e.seq, k.ident, kw.wrapped, kw.ephemeral_public_key
-         FROM Contents AS f JOIN ContentChunks AS c ON c.content_id = f.content_id
+         FROM ContentIdentities AS f JOIN ContentMap AS c ON c.content_id = f.content_id
          JOIN Chunks AS h USING (chunk_id) JOIN Encodings AS e USING (chunk_id)
          JOIN PackEntries AS pe USING (enc_id) JOIN Packs AS p USING (pack_id)
          JOIN PackCopies AS pc USING (pack_id) JOIN Keys AS k USING (key_id)
          JOIN KeyWraps AS kw USING (key_id)
-         WHERE f.hash = ?1 AND pc.dest_id = ?2 AND pc.state = 'uploaded'
+         WHERE f.identity = ?1 AND pc.dest_id = ?2 AND pc.state = 'uploaded'
          ORDER BY c.seq, p.pack_id",
     )?;
     let mut rows = query.query(params![id, dest])?;
-    let mut hasher = blake3::Hasher::new_keyed(&keys.naming_key);
+    let mut hasher = id.hasher(&keys.naming_key);
     let mut next = 0;
     let mut plain_offset = 0;
     while let Some(row) = rows.next()? {
@@ -3301,12 +3368,14 @@ async fn assert_open_manifest(
         )?;
         assert_eq!(opened.digest.hash, row.get::<_, [u8; 32]>(8)?);
         assert_eq!(opened.digest.len, length);
-        hasher.update(&opened.plaintext);
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&opened.plaintext);
+        }
         plain_offset += i64::from(size);
         next += 1;
     }
     assert_eq!(next, count);
-    assert_eq!(ContentId::from_bytes(*hasher.finalize().as_bytes()), id);
+    assert!(id.matches(hasher.as_ref()));
     Ok(())
 }
 
@@ -3880,6 +3949,8 @@ fn add_disk(backup: &PackBackup, name: &str) -> Result<()> {
         remove_files: Vec::new(),
         remove_destinations: Vec::new(),
         remove_destination_ids: Vec::new(),
+        size_limits: Vec::new(),
+        version_edits: Vec::new(),
         ask_phrase: None,
     })?;
     Ok(())
@@ -4055,10 +4126,7 @@ async fn a_readded_disk_restores_from_its_counted_replacement_before_the_old_pac
 
 #[tokio::test]
 async fn a_full_destination_leaves_earlier_versions_and_packs_in_place() -> Result<()> {
-    use crate::{
-        engine::capacity::{Pressure, TEST_PROBE},
-        storage::space::DiskSpace,
-    };
+    use crate::engine::capacity::{Pressure, TEST_PROBE};
     use rustix::io::Errno;
 
     let backup = PackBackup::new(1)?;
@@ -4090,18 +4158,26 @@ async fn a_full_destination_leaves_earlier_versions_and_packs_in_place() -> Resu
             })),
             ..Hooks::default()
         };
-        let sample = |available| DiskSpace {
-            device: 1,
-            total: available + 9,
-            used: 9,
-            available,
-        };
-        let report = TEST_PROBE
+        let (result, report) = TEST_PROBE
             .scope(
-                Arc::new(move |_| Some(sample(1))),
-                HOOKS.scope(hooks, backup.run()),
+                Arc::new(move |_| Some(full_disk_space(1))),
+                HOOKS.scope(hooks, backup.run_reporting()),
             )
             .await?;
+        let error = result
+            .err()
+            .context("recorded data that could not be stored")?;
+        assert!(
+            error.to_string().contains("no stored pack location"),
+            "{error:#}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Earlier versions already stored here were left in place"),
+            "{error:#}"
+        );
+        assert_eq!(backup.catalog()?.latest_version()?, Some(first.version));
         let at = report.destinations.first().context("destination report")?;
         let DestinationOutcome::Failed(why) = &at.outcome else {
             anyhow::bail!("full disk reported {:?}", at.outcome);
@@ -4119,29 +4195,7 @@ async fn a_full_destination_leaves_earlier_versions_and_packs_in_place() -> Resu
         );
         assert_eq!(capacity.pressure, Pressure::Low);
         assert_eq!(capacity.estimated_runs_left, None);
-        let status_at_space = |available| {
-            TEST_PROBE.scope(Arc::new(move |_| Some(sample(available))), async {
-                crate::engine::status::status(
-                    backup.root.path(),
-                    "pack",
-                    jiff::Timestamp::now().as_second(),
-                    None,
-                    None,
-                )
-            })
-        };
-        let status = status_at_space(1).await?;
-        let (_, measure) = status.capacity.first_key_value().context("capacity")?;
-        assert_eq!(measure.shortage, Some(shortage));
-        assert_eq!(measure.pressure, Pressure::Low);
-        if shortage.quota {
-            assert_eq!(capacity.available_bytes, None);
-        } else {
-            let status = status_at_space(shortage.object_bytes).await?;
-            let (_, measure) = status.capacity.first_key_value().context("capacity")?;
-            assert_eq!(measure.shortage, None);
-            assert_eq!(measure.pressure, Pressure::Ok);
-        }
+        check_status_after_full_write(&backup, capacity, shortage).await?;
         assert!(!at.sealed);
         assert_eq!(store.list_packs().await?, before);
         assert!(
@@ -4152,5 +4206,174 @@ async fn a_full_destination_leaves_earlier_versions_and_packs_in_place() -> Resu
                 .all(|seal| seal.sealed)
         );
     }
+    Ok(())
+}
+
+fn full_disk_space(available: u64) -> crate::storage::space::DiskSpace {
+    crate::storage::space::DiskSpace {
+        device: 1,
+        total: available + 9,
+        used: 9,
+        available,
+    }
+}
+
+async fn check_status_after_full_write(
+    backup: &PackBackup,
+    capacity: &crate::engine::capacity::Capacity,
+    shortage: crate::storage::local::Shortage,
+) -> Result<()> {
+    use crate::engine::capacity::{Pressure, TEST_PROBE};
+
+    let status_at_space = |available| {
+        TEST_PROBE.scope(Arc::new(move |_| Some(full_disk_space(available))), async {
+            crate::engine::status::status(
+                backup.root.path(),
+                "pack",
+                jiff::Timestamp::now().as_second(),
+                None,
+                None,
+            )
+        })
+    };
+    let status = status_at_space(1).await?;
+    let (_, measure) = status.capacity.first_key_value().context("capacity")?;
+    assert_eq!(measure.shortage, Some(shortage));
+    assert_eq!(measure.pressure, Pressure::Low);
+    if shortage.quota {
+        assert_eq!(capacity.available_bytes, None);
+    } else {
+        let status = status_at_space(shortage.object_bytes).await?;
+        let (_, measure) = status.capacity.first_key_value().context("capacity")?;
+        assert_eq!(measure.shortage, None);
+        assert_eq!(measure.pressure, Pressure::Ok);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_returning_disk_gets_the_indirect_value_of_a_cached_empty_file() -> Result<()> {
+    returning_disk_with_indirect_value(false).await
+}
+
+#[tokio::test]
+async fn a_returning_disk_gets_the_indirect_value_of_a_carried_file() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    returning_disk_with_indirect_value(true).await
+}
+
+async fn returning_disk_with_indirect_value(carry: bool) -> Result<()> {
+    use crate::utils::attributes::{SYSTEM, encoding::test_snapshot};
+
+    let backup = PackBackup::new(2)?;
+    let file = backup.source()?.join("only-attributes");
+    fs::write(&file, b"")?;
+    let value = vec![9; 70 * 1024];
+    let name: &[u8] = if SYSTEM == 3 { b"large" } else { b"user.large" };
+    let snapshot = test_snapshot(name, &value);
+    let attribute_file = file.clone();
+    let hooks = Hooks {
+        trust_attributes: true,
+        attribute_capture: Some(Arc::new(move |path| {
+            (path == attribute_file).then(|| snapshot.clone())
+        })),
+        ..Hooks::default()
+    };
+    let [_, returning] = backup.destinations.as_slice() else {
+        anyhow::bail!("expected two disks");
+    };
+    let away = backup.root.path().join("away");
+    fs::rename(returning, &away)?;
+    tokio::time::sleep(crate::utils::stat::RACY_MARGIN + Duration::from_millis(50)).await;
+    let first = HOOKS.scope(hooks.clone(), backup.run()).await?;
+    assert_eq!(first.stored_packs, 1);
+    assert_eq!(
+        backup
+            .raw()?
+            .query_one("SELECT attrs_seen FROM StatCache", [], |row| row
+                .get::<_, i64>(0))?,
+        1
+    );
+
+    fs::rename(&away, returning)?;
+    if carry {
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+    }
+    let returned = HOOKS.scope(hooks, backup.run()).await?;
+    assert_eq!(returned.read_files, 0);
+    assert_eq!(returned.unread.as_slice().contains(&file), carry);
+    assert_eq!(backup.store(1)?.list_packs().await?.len(), 1);
+    let seals = backup.catalog()?.version_seals(returned.version)?;
+    assert!(seals.iter().all(|seal| seal.sealed));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_attribute_waits_for_the_only_pack_worker() -> Result<()> {
+    use crate::utils::attributes::{SYSTEM, encoding::test_snapshot};
+    use std::sync::{Mutex, PoisonError, mpsc};
+
+    let backup = PackBackup::new(1)?;
+    let [later, first] = backup.sources.as_slice() else {
+        anyhow::bail!("expected two sources");
+    };
+    fs::write(first.join("file"), b"first job")?;
+    let later = later.clone();
+    let name: &[u8] = if SYSTEM == 3 { b"large" } else { b"user.large" };
+    let snapshot = test_snapshot(name, &vec![1; 70 * 1024]);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let (release, held) = mpsc::channel();
+    let held = Mutex::new(Some(held));
+    let hooks = Hooks {
+        scan_workers: Some(1),
+        before_seal_lookup: Some(Arc::new({
+            let entered = entered.clone();
+            move || {
+                let pending = held.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(held) = pending {
+                    entered.notify_one();
+                    held.recv_timeout(Duration::from_secs(25))?;
+                }
+                Ok(())
+            }
+        })),
+        before_directory_attributes: Some(Arc::new({
+            let later = later.clone();
+            let seen = seen.clone();
+            move |path| {
+                let wait = path == later;
+                let entered = entered.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    if wait {
+                        entered.notified().await;
+                        seen.notify_one();
+                    }
+                })
+            }
+        })),
+        attribute_capture: Some(Arc::new(move |path| {
+            (path == later).then(|| snapshot.clone())
+        })),
+        ..Hooks::default()
+    };
+    let request = backup.request(None)?;
+    let task = tokio::spawn(HOOKS.scope(hooks, run(request)));
+    tokio::time::timeout(Duration::from_secs(20), seen.notified()).await?;
+    // The directory has reached staging while the file still owns the worker.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(())?;
+    let result = task.await??;
+    assert_eq!(result.read_files, 1);
+    assert_eq!(
+        backup
+            .raw()?
+            .query_one("SELECT count(*) FROM AttributeContents", [], |row| row
+                .get::<_, i64>(0))?,
+        1
+    );
     Ok(())
 }

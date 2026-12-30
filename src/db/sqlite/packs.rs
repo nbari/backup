@@ -7,7 +7,9 @@ use super::{
 use crate::{
     storage::PackHash,
     utils::{
-        chunk::{ChunkHash, KeyId, MAX_CHUNK_LEN, MIN_ENCODING_LEN, PackKeyWrap, framed_len},
+        chunk::{
+            ChunkHash, KeyId, MAX_CHUNK_LEN, PACK_MAX_ENCODINGS, PackKeyWrap, valid_encoding_length,
+        },
         hash::BlobDigest,
     },
 };
@@ -29,7 +31,7 @@ CREATE TABLE Recipients (         -- the founding one has no slot
 ) STRICT;
 
 CREATE TABLE Keys (                -- one per pack key
-    key_id INTEGER PRIMARY KEY,
+    key_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (key_id > 0),
     ident  BLOB NOT NULL UNIQUE CHECK (length(ident) = 16),  -- in the wrap's AAD
     kind   TEXT NOT NULL CHECK (kind IN ('pack', 'catalog')),
     retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
@@ -46,15 +48,16 @@ CREATE TABLE KeyWraps (
 CREATE INDEX idx_keywraps_recipient ON KeyWraps(recipient_id);
 
 CREATE TABLE Chunks (
-    chunk_id INTEGER PRIMARY KEY,
-    hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (chunk_id > 0),
+    hash BLOB NOT NULL CHECK (length(hash) = 32),
     size INTEGER NOT NULL CHECK (size BETWEEN 1 AND 4194304)
 ) STRICT;
+CREATE UNIQUE INDEX idx_chunks_hash ON Chunks(hash);
 
 CREATE TABLE Encodings (
-    enc_id   INTEGER PRIMARY KEY,
-    chunk_id INTEGER NOT NULL REFERENCES Chunks(chunk_id),
-    key_id   INTEGER NOT NULL REFERENCES Keys(key_id),
+    enc_id   INTEGER PRIMARY KEY AUTOINCREMENT CHECK (enc_id > 0),
+    chunk_id INTEGER NOT NULL CHECK (chunk_id > 0),
+    key_id   INTEGER NOT NULL CHECK (key_id > 0),
     seq      INTEGER NOT NULL CHECK (seq >= 0),
     codec    INTEGER NOT NULL CHECK (codec IN (0, 1)),
     enc_len  INTEGER NOT NULL CHECK (enc_len > 0),
@@ -64,11 +67,13 @@ CREATE TABLE Encodings (
 CREATE INDEX idx_encodings_chunk ON Encodings(chunk_id);
 
 CREATE TABLE Packs (
-    pack_id INTEGER PRIMARY KEY,
-    hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32),
+    pack_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (pack_id > 0),
+    hash BLOB NOT NULL CHECK (length(hash) = 32),
     len  INTEGER NOT NULL CHECK (len > 0 AND len <= 41943040),
+    body_len INTEGER NOT NULL CHECK (body_len BETWEEN 16 AND len),
     orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0, 1))
 ) STRICT;
+CREATE UNIQUE INDEX idx_packs_hash ON Packs(hash);
 CREATE INDEX idx_packs_orphaned ON Packs(pack_id) WHERE orphaned = 1;
 
 CREATE TABLE PackEntries (
@@ -252,8 +257,8 @@ impl SqliteCatalog {
         )?)
     }
 
-    /// Page the locations before joining their holders. A pack without a
-    /// recorded copy may still be found at a destination.
+    /// Page locations in present packs before joining their holders. A pack
+    /// without a recorded copy may still be found at a destination.
     pub(crate) fn encoding_sources(
         &self,
         chunk: ChunkHash,
@@ -262,16 +267,18 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare_cached(
             "WITH locations AS MATERIALIZED (
-                 SELECT e.enc_id, pe.pack_id, e.key_id, e.seq, pe.offset, e.enc_len, e.enc_hash
+                 SELECT e.enc_id, pe.pack_id, e.key_id, e.seq, p.hash, p.len,
+                        pe.offset, e.enc_len, e.enc_hash
                  FROM Chunks AS c
                  CROSS JOIN Encodings AS e USING (chunk_id)
                  CROSS JOIN PackEntries AS pe USING (enc_id)
+                 CROSS JOIN Packs AS p USING (pack_id)
                  WHERE c.hash = ?1 AND (e.enc_id, pe.pack_id) > (?2, ?3)
                  ORDER BY e.enc_id, pe.pack_id LIMIT 16
              )
-             SELECT l.enc_id, l.pack_id, l.key_id, l.seq, p.hash, p.len,
+             SELECT l.enc_id, l.pack_id, l.key_id, l.seq, l.hash, l.len,
                     l.offset, l.enc_len, l.enc_hash, pc.dest_id
-             FROM locations AS l JOIN Packs AS p USING (pack_id)
+             FROM locations AS l
              LEFT JOIN PackCopies AS pc ON pc.pack_id = l.pack_id
                  AND pc.state IN ('uploaded', 'verified')
              ORDER BY l.enc_id, l.pack_id, pc.dest_id",
@@ -359,9 +366,11 @@ impl SqliteCatalog {
         let wraps = validate_map(proposal)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::check::pack_and_content_counters(&tx)?;
         let recipients = wrapping_in(&tx)?;
         let pack_id = tx.query_row(
-            "INSERT INTO Packs (hash, len) VALUES (?1, ?2) RETURNING pack_id",
+            // Today the writer ends the object at the end of the map.
+            "INSERT INTO Packs (hash, len, body_len) VALUES (?1, ?2, ?2) RETURNING pack_id",
             params![
                 proposal.hash.as_bytes().as_slice(),
                 i64::try_from(proposal.len)?
@@ -484,11 +493,12 @@ impl SqliteCatalog {
             params![pack_id, dest_id],
         )?;
         ensure!(inserted == 1, "Cannot record the generation of pack {hash}");
+        super::contents::clear_confirmed_loss(&tx, pack_id)?;
         delete_intent(&tx, pack_id, dest_id)?;
         tx.prepare_cached("UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1")?
             .execute([pack_id])?;
         tx.prepare_cached(
-            "UPDATE Destinations SET pack_hold_dirty = 1 WHERE dest_id = ?1 AND pack_hold_dirty = 0",
+            "UPDATE DestinationAttempts SET pack_hold_dirty = 1 WHERE dest_id = ?1 AND pack_hold_dirty = 0",
         )?
         .execute([dest_id])?;
         note_copies_changed(&tx)?;
@@ -517,6 +527,8 @@ impl SqliteCatalog {
                 params![pack_id, dest_id],
             )? != 0
         {
+            tx.prepare_cached("DELETE FROM PackReads WHERE pack_id = ?1 AND dest_id = ?2")?
+                .execute(params![pack_id, dest_id])?;
             lose_pack_holding(&tx, pack_id, dest_id)?;
             retain_lost_map(&tx, pack_id)?;
             tx.execute("UPDATE Generations SET losses = losses + 1", [])?;
@@ -530,16 +542,7 @@ impl SqliteCatalog {
     pub(crate) fn reclaim_orphan_pack(&self, pack_id: i64) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let released = tx
-            .prepare_cached(
-                "UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1
-             AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
-             AND NOT EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)",
-            )?
-            .execute([pack_id])?;
-        if released != 0 {
-            drop_orphan_pack(&tx, pack_id)?;
-        }
+        reclaim_pack(&tx, pack_id, false, true)?;
         tx.commit()?;
         Ok(())
     }
@@ -676,6 +679,10 @@ impl SqliteCatalog {
 
 fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, Vec<&RecipientWrap>>> {
     ensure!(!proposal.entries.is_empty(), "A pack needs an encoding");
+    ensure!(
+        proposal.entries.len() <= PACK_MAX_ENCODINGS,
+        "A pack has too many encodings"
+    );
     let mut offset = 16_u64;
     let mut used_keys = HashSet::new();
     for entry in &proposal.entries {
@@ -688,7 +695,7 @@ fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, Vec<&Recipient
         );
         let len = usize::try_from(entry.digest.len)?;
         ensure!(
-            entry.offset == offset && (MIN_ENCODING_LEN..=framed_len(size)).contains(&len),
+            entry.offset == offset && valid_encoding_length(entry.codec, size, len),
             "Invalid encoding extent at offset {} in pack {}",
             entry.offset,
             proposal.hash
@@ -750,7 +757,8 @@ fn record_key(
             "Pack key has a wrap for a recipient that is neither being added nor active"
         );
         conn.prepare_cached(
-            "INSERT INTO Keys (ident, kind) VALUES (?1, 'pack') ON CONFLICT (ident) DO NOTHING",
+            "INSERT INTO Keys (ident, kind)
+             SELECT ?1, 'pack' WHERE NOT EXISTS (SELECT 1 FROM Keys WHERE ident = ?1)",
         )?
         .execute([key.as_slice()])?;
     }
@@ -813,15 +821,17 @@ fn record_encoding(
 ) -> Result<i64> {
     let seq = i64::try_from(entry.seq)?;
     let len = i64::try_from(entry.digest.len)?;
-    if !reuse_only {
+    let exists: bool = conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1 AND seq = ?2)")?
+        .query_one(params![key_id, seq], |row| row.get(0))?;
+    if !reuse_only && !exists {
         let chunk_id = record_chunk(conn, entry.chunk, entry.size)?;
-        let inserted = conn
+        return Ok(conn
             .prepare_cached(
                 "INSERT INTO Encodings (key_id, seq, chunk_id, codec, enc_len, enc_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (key_id, seq) DO NOTHING RETURNING enc_id",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING enc_id",
             )?
-            .query_row(
+            .query_one(
                 params![
                     key_id,
                     seq,
@@ -831,11 +841,7 @@ fn record_encoding(
                     entry.digest.hash.as_slice()
                 ],
                 |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = inserted {
-            return Ok(id);
-        }
+            )?);
     }
     conn.prepare_cached(
         "SELECT enc_id FROM Encodings AS e JOIN Chunks AS c USING (chunk_id)
@@ -903,28 +909,61 @@ pub(super) fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
 /// Copies, intents, and the need to check for surviving copies keep the map.
 /// A copy deleted on purpose does not, and its row goes with the map.
 pub(super) fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
-    reclaim_pack(tx, pack_id, false)
+    reclaim_pack(tx, pack_id, false, false)
 }
 
 pub(super) fn drop_settled_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
-    reclaim_pack(tx, pack_id, true)
+    reclaim_pack(tx, pack_id, true, false)
 }
 
 pub(super) const DELETE_UNUSED_CHUNK: &str = "DELETE FROM Chunks WHERE chunk_id = ?1
     AND NOT EXISTS (SELECT 1 FROM ContentChunks WHERE chunk_id = ?1)
+    AND NOT EXISTS (SELECT 1 FROM Contents WHERE form = 1 AND chunk_id = ?1)
     AND NOT EXISTS (SELECT 1 FROM Encodings WHERE chunk_id = ?1)";
 
-fn reclaim_pack(tx: &Transaction<'_>, pack_id: i64, settled: bool) -> Result<()> {
+fn reclaim_pack(
+    tx: &Transaction<'_>,
+    pack_id: i64,
+    settled: bool,
+    checked_orphan: bool,
+) -> Result<()> {
     let needed: bool = tx
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
-             OR EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)
-             OR EXISTS (SELECT 1 FROM Packs WHERE pack_id = ?1 AND orphaned = 1)",
+            "SELECT NOT EXISTS (SELECT 1 FROM Packs WHERE pack_id = ?1 AND orphaned = ?2)
+             OR EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
+             OR EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)",
         )?
-        .query_row([pack_id], |row| row.get(0))?;
+        .query_row(params![pack_id, checked_orphan], |row| row.get(0))?;
     if needed {
         return Ok(());
     }
+    // Keep the last map of a live chunk even when its bytes are unavailable.
+    // Start at this pack so each check only visits its own encodings and references.
+    let last_location: bool = tx
+        .prepare_cached(concat!(
+            "SELECT EXISTS (
+                SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
+                WHERE pe.pack_id = ?1
+                AND (?2 OR NOT EXISTS (SELECT 1 FROM LostChunks WHERE chunk_id = e.chunk_id))
+                AND NOT EXISTS (
+                    SELECT 1 FROM Encodings AS alternate
+                    CROSS JOIN PackEntries AS mapped USING (enc_id)
+                    CROSS JOIN Packs AS p USING (pack_id)
+                    WHERE alternate.chunk_id = e.chunk_id AND p.pack_id != ?1
+                    AND (NOT ?2 OR p.orphaned = 1 OR EXISTS (
+                        SELECT 1 FROM PackCopies AS pc WHERE pc.pack_id = p.pack_id
+                        AND pc.state IN ('uploaded', 'verified')
+                    ))
+                ) AND ",
+            super::contents::chunk_reached!("", "e.chunk_id", super::contents::live_entry!("")),
+            ")"
+        ))?
+        .query_one(params![pack_id, checked_orphan], |row| row.get(0))?;
+    if last_location {
+        retain_lost_map(tx, pack_id)?;
+        return Ok(());
+    }
+    super::check::pack_and_content_counters(tx)?;
     let encodings = tx
         .prepare_cached("DELETE FROM PackEntries WHERE pack_id = ?1 RETURNING enc_id")?
         .query_map([pack_id], |row| row.get::<_, i64>(0))?

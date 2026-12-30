@@ -17,6 +17,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         dry_run: matches.get_one("dry-run").copied().unwrap_or(false),
         metadata_only: matches.get_flag("metadata-only"),
         rehash: matches.get_flag("rehash"),
+        label: matches.get_one::<String>("label").cloned(),
         ignore_inode: matches.get_flag("ignore-inode"),
         ignore_ctime: matches.get_flag("ignore-ctime"),
         accept_unmounted: matches

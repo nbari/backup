@@ -151,12 +151,12 @@ fn fetched(fetched: &Fetched) -> BTreeSet<[u8; 32]> {
 fn packs_of(fx: &Fixture, contents: &[&[u8]]) -> Result<BTreeSet<[u8; 32]>> {
     let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
     let mut statement = conn.prepare(
-        "SELECT DISTINCT Packs.hash FROM Contents
-         JOIN ContentChunks USING (content_id)
+        "SELECT DISTINCT Packs.hash FROM ContentIdentities
+         JOIN ContentMap USING (content_id)
          JOIN Encodings USING (chunk_id)
          JOIN PackEntries USING (enc_id)
          JOIN Packs USING (pack_id)
-         WHERE Contents.hash = ?1",
+         WHERE ContentIdentities.identity = ?1",
     )?;
     let mut packs = BTreeSet::new();
     for content in contents {

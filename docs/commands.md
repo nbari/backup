@@ -45,6 +45,7 @@ A **duration** is a positive whole number and a unit: `s`, `m`, `h`, `d` or
 | `1` | The command failed. For `status`: the backup is not ok, or its catalog could not be read. |
 | `2` | The command line was not understood. A value refused later, such as an unknown retention mode, gives `1`. |
 | `3` | `run --strict` recorded the version and finished destination work, with unreadable paths or torn files in the scan. |
+| `4` | A restore left out unreadable stored attribute sets, indirect attribute values it could not restore, or files with accepted loss. |
 | `75` | Another command is at work on this backup. Try again later. |
 
 ## backup new
@@ -89,6 +90,11 @@ backup edit mybackup -t s3://aws/my-bucket/backups
 | `--rm-id NUMBER` | | Removes a destination by its number, for one that is shown without its target. Repeatable. |
 | `--s3-retention TARGET MODE DAYS` | as it was | Sets the Object Lock retention of new backup objects there, as for `new`. |
 | `--clear-s3-retention TARGET` | | Goes back to the bucket's own retention for new objects. It changes no setting of the bucket. Repeatable. |
+| `--size-limit DESTINATION BYTES` | as it was | Save a warning limit for a destination number from `status`. Accepts bytes or a `K`, `M`, `G`, or `T` suffix (powers of 1024). Run and status warn when recorded storage reaches 80% of the limit. |
+| `--clear-size-limit DESTINATION` | | Remove the stored warning limit for the destination number. |
+| `--label VERSION TEXT` | | Set a unique version label of at most 200 bytes without control characters. Empty text clears it. |
+| `--pin VERSION` | | Keep this completed version when pruning. |
+| `--unpin VERSION` | | Allow subsequent pruning of this version. |
 | `--add-recipient RECIPIENT` | | Lets the holder of another phrase recover the backup. Takes the line `backup recipient` printed, and asks for the phrase of an active recipient (yours). |
 | `--rm-recipient RECIPIENT` | | Gives that recipient no new keys. **This is not revocation**: they can still read what they could before. The founding recipient cannot be removed. |
 
@@ -101,8 +107,8 @@ More: [Rotating disks](rotating-disks.md),
 
 Scans the sources, records a new version, and stores the new contents and the
 catalog at every destination it can use. A destination that could not be
-supplied makes it exit with status 1. The version is usually recorded all the
-same, but some troubles stop the run before its scan. A run with no attached
+supplied makes it exit with status 1. A version is recorded only when every new
+chunk has a confirmed pack copy. A run with no attached
 destination exits with status 1 before recording a version unless
 `--metadata-only` is used. Unreadable paths produce a warning even with `-q`.
 With `--strict`, an otherwise successful live run with unreadable files or
@@ -128,7 +134,8 @@ backup run mybackup --dry-run
 | `--dry-run` | off | Previews the scan without requiring a destination or changing the skipped-files log. Records no version. |
 | `--strict` | off | Exit 3 and report `ok: false` when a completed run recorded unread roots, including names that vanished during the scan, or files with torn readings, including carried files. A configured `-f` file confirmed gone counts as deleted and does not trigger exit 3. Always-skipped special files and destinations left out with `--allow-absent` do not count. Conflicts with `--dry-run`. |
 | `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Use an S3 destination number from `status`. Other numbers produce a warning and the run continues. Repeatable once per destination. Applies to this invocation. Conflicts with `--dry-run`. |
-| `--metadata-only` | off | Records a version in the local catalog without storing file contents. Requires a backup with no attached destination. |
+| `--metadata-only` | off | Records a version in the local catalog for already stored or empty data. Requires a backup with no attached destination. |
+| `--label TEXT` | | Give the completed version a unique label of at most 200 bytes without control characters. Conflicts with `--dry-run`. |
 | `--gitignore` | off | Applies `.gitignore` files as well as `.backupignore`. Outermost sources inherit rules from above. Nested sources use the rules from their own root down. Files named with `-f` are included regardless of ignore rules. |
 | `--no-ignore` | off | Applies no ignore files. Not with `--gitignore`. |
 | `--exclude-caches` | off | Keeps each directory marked by a valid `CACHEDIR.TAG` and its tag, and excludes its other contents unless named separately as sources. Works with `--gitignore` or `--no-ignore`. |
@@ -192,6 +199,11 @@ listing (`7` or `'#7'`, in quotes).
 | `--temp-dir DIR` | system temp | Where the published catalog is staged. Requires `--from`. |
 
 ## backup status
+
+Status reports each destination's oldest recorded full pack read and the
+count of packs without one. With `--json`, these are `oldest_full_read_unix`
+and `packs_never_read`. A read-only verify records its dates for the next
+writer to import.
 
 Reports from the catalog whether every destination seals the latest version
 and whether any conditions prevent an ok result. A torn file in the latest
@@ -257,6 +269,15 @@ backup restore mybackup /home/alice/documents --version 12 --into ~/restored
 The second argument is the absolute path of a file or directory, or a file id.
 Without it, the whole version is restored, except sockets and devices (and named
 pipes on macOS), which are reported as left out.
+
+Restore tries available copies even for data whose loss was accepted. When
+a stored attribute set or indirect value cannot be read, restore leaves it
+out and continues. It also omits indirect values it cannot apply or verify
+on the target. It lists each affected path and names individual values
+when it can read their set. These omissions give exit status 4. A file also
+gives status 4 when every chunk restore could not read for it has an
+accepted loss. With `--stdout`, the status applies when the chunk that
+stops the stream has an accepted loss.
 
 | Option | Default | What it does |
 |---|---|---|

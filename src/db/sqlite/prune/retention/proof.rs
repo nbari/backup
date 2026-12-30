@@ -1,6 +1,30 @@
 use anyhow::{Result, anyhow, ensure};
 use rusqlite::{Transaction, params};
 
+const ENTRY_INTERVALS: &str = "
+    WITH selected AS MATERIALIZED (
+        SELECT e.content_id, e.attrs_id, e.first_version,
+               coalesce(x.last_version, 9223372036854775807) AS last_version
+        FROM mark.LiveEntries AS live
+        CROSS JOIN Entries AS e USING (entry_id)
+        LEFT JOIN Ends AS x USING (entry_id)
+    ), sets AS MATERIALIZED (
+        SELECT DISTINCT attrs_id AS set_id FROM selected WHERE attrs_id IS NOT NULL
+    ), set_seals AS MATERIALIZED (
+        SELECT sets.set_id, max(c.gen) AS gen FROM sets
+        CROSS JOIN AttributeContents AS ac USING (set_id)
+        CROSS JOIN mark.ContentSeals AS c USING (content_id)
+        GROUP BY sets.set_id
+    )
+    INSERT OR IGNORE INTO mark.Intervals
+    SELECT max(coalesce(c.gen, 0), coalesce(a.gen, 0)), e.first_version, e.last_version
+    FROM selected AS e LEFT JOIN mark.ContentSeals AS c USING (content_id)
+    LEFT JOIN set_seals AS a ON a.set_id = e.attrs_id
+    WHERE c.gen IS NOT NULL OR a.gen IS NOT NULL";
+
+const FILL_SEALS: &str = "UPDATE mark.Seals INDEXED BY unfilled_seals SET gen = ?2
+    WHERE dest_id = ?1 AND gen IS NULL AND version_id BETWEEN ?3 AND ?4";
+
 pub(super) const SCHEMA: &str = "
     CREATE TABLE mark.Coverage (
         dest_id INTEGER, chunk_id INTEGER, recorded_gen INTEGER,
@@ -32,8 +56,9 @@ pub(super) const CHUNK_GENERATION: &str = "
       )";
 
 pub(super) fn build(tx: &Transaction<'_>) -> Result<()> {
-    let mut destinations =
-        tx.prepare("SELECT dest_id, kind, target, acked_gen FROM Destinations ORDER BY dest_id")?;
+    let mut destinations = tx.prepare(
+        "SELECT dest_id, kind, target, acked_gen FROM DestinationState ORDER BY dest_id",
+    )?;
     let mut rows = destinations.query([])?;
     let mut cover = tx.prepare(&format!(
         "INSERT INTO mark.Coverage
@@ -51,7 +76,7 @@ pub(super) fn build(tx: &Transaction<'_>) -> Result<()> {
     )?;
     while let Some(row) = rows.next()? {
         let dest = row.get(0)?;
-        let acked: i64 = row.get(3)?;
+        let acked = publication_credit(row, 3)?;
         cover.execute([dest])?;
         let (copies, covered): (i64, bool) =
             bounds.query_row([dest], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -72,7 +97,7 @@ pub(super) fn build(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn seal_requirements(tx: &Transaction<'_>, dest: i64) -> Result<()> {
-    let mut remaining = tx.execute(
+    let remaining = tx.execute(
         "INSERT INTO mark.Seals (dest_id, version_id) SELECT ?1, version_id FROM mark.Kept",
         [dest],
     )?;
@@ -82,48 +107,30 @@ fn seal_requirements(tx: &Transaction<'_>, dest: i64) -> Result<()> {
     tx.execute_batch("DELETE FROM mark.ContentSeals; DELETE FROM mark.Intervals;")?;
     tx.execute(
         "INSERT INTO mark.ContentSeals
-         SELECT live.content_id, (
-             SELECT max(c.recorded_gen) FROM ContentChunks AS cc
-             CROSS JOIN mark.Coverage AS c USING (chunk_id)
-             WHERE cc.content_id = live.content_id AND c.dest_id = ?1
-         )
-         FROM mark.LiveContents AS live",
+         SELECT live.content_id, max(c.recorded_gen)
+         FROM mark.LiveContents AS live
+         JOIN ContentMap AS cc USING (content_id)
+         JOIN mark.Coverage AS c USING (chunk_id)
+         WHERE c.dest_id = ?1 GROUP BY live.content_id",
         [dest],
     )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO mark.Intervals
-         SELECT c.gen, e.first_version, coalesce(x.last_version, 9223372036854775807)
-         FROM mark.LiveEntries AS live
-         CROSS JOIN Entries AS e USING (entry_id)
-         CROSS JOIN mark.ContentSeals AS c USING (content_id)
-         LEFT JOIN Ends AS x USING (entry_id) WHERE c.gen IS NOT NULL",
-        [],
-    )?;
-    // Share identical intervals across files. Visit the highest requirements
-    // first so the partial index lets each later range skip filled versions.
-    let mut stmt = tx.prepare(
+    tx.execute(ENTRY_INTERVALS, [])?;
+    fill_seals(tx, dest, remaining)
+}
+
+fn fill_seals(tx: &Transaction<'_>, dest: i64, remaining: usize) -> Result<()> {
+    super::super::super::holding::fill_intervals(
+        tx,
         "SELECT gen, first_version, last_version
-         FROM mark.Intervals ORDER BY gen DESC, first_version, last_version",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut fill = tx.prepare(
-        "UPDATE mark.Seals SET gen = ?2
-         WHERE dest_id = ?1 AND gen IS NULL AND version_id BETWEEN ?3 AND ?4",
-    )?;
-    while remaining > 0 {
-        let Some(row) = rows.next()? else { break };
-        remaining -= fill.execute(params![
-            dest,
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?
-        ])?;
-    }
-    Ok(())
+         FROM mark.Intervals WHERE ?1 = ?1 ORDER BY gen DESC, first_version, last_version",
+        FILL_SEALS,
+        dest,
+        remaining,
+    )
 }
 
 pub(super) fn recheck(tx: &Transaction<'_>) -> Result<()> {
-    let mut dests = tx.prepare("SELECT dest_id, acked_gen FROM Destinations")?;
+    let mut dests = tx.prepare("SELECT dest_id, acked_gen FROM DestinationState")?;
     let mut rows = dests.query([])?;
     let mut uncovered = tx.prepare(&format!(
         "SELECT EXISTS (
@@ -135,7 +142,7 @@ pub(super) fn recheck(tx: &Transaction<'_>) -> Result<()> {
     ))?;
     while let Some(row) = rows.next()? {
         let dest: i64 = row.get(0)?;
-        let acked: i64 = row.get(1)?;
+        let acked = publication_credit(row, 1)?;
         ensure!(
             !uncovered.query_row(params![dest, acked], |row| row.get::<_, bool>(0))?,
             "Checked retention coverage changed"
@@ -154,4 +161,98 @@ pub(super) fn apply(tx: &Transaction<'_>) -> Result<bool> {
          WHERE HeldVersions.seal_gen < excluded.seal_gen",
         [],
     )? != 0)
+}
+
+fn publication_credit(row: &rusqlite::Row<'_>, column: usize) -> Result<i64> {
+    use anyhow::Context;
+    row.get::<_, Option<i64>>(column)?
+        .context("Retention requires publication attempt state for every destination")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::sqlite::{SqliteCatalog, tests::vm_steps};
+    use rusqlite::StatementStatus::VmStep;
+
+    #[test]
+    fn shared_attributes_are_aggregated_before_visiting_entries() -> Result<()> {
+        fn steps(size: i64) -> Result<i32> {
+            let dir = tempfile::tempdir()?;
+            let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
+            let conn = catalog.pool.get()?;
+            let scratch = tempfile::NamedTempFile::new()?;
+            super::super::prepare_mark(&conn, scratch.path())?;
+            conn.execute_batch(
+                "INSERT INTO Paths VALUES (1, x'2f');
+                 INSERT INTO AttributeSets (set_id, hash, data) VALUES (1, zeroblob(32), x'01');",
+            )?;
+            conn.execute(
+                "WITH RECURSIVE ids(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM ids WHERE id < ?1)
+                 INSERT INTO Contents (content_id, form, hash, size, chunks, profile)
+                 SELECT id, 2, randomblob(32), 65537, 2, 1 FROM ids",
+                [size],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO AttributeContents SELECT 1, content_id - 1, content_id FROM Contents;
+                 INSERT INTO mark.ContentSeals SELECT content_id, 7 FROM Contents;
+                 INSERT INTO Entries (path_id, name, kind, first_version, mode, uid, gid,
+                                      mtime_sec, mtime_nsec, attrs_id, attrs_state)
+                 SELECT 1, CAST(content_id AS BLOB), 'dir', 1, 448, 0, 0, 0, 0, 1, 1
+                 FROM Contents;
+                 INSERT INTO mark.LiveEntries SELECT entry_id, 0 FROM Entries;",
+            )?;
+            let mut statement = conn.prepare(ENTRY_INTERVALS)?;
+            assert_eq!(statement.execute([])?, 1);
+            let intervals = conn.query_one(
+                "SELECT gen, first_version, last_version FROM mark.Intervals",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(intervals, (7_i64, 1_i64, i64::MAX));
+            Ok(statement.get_status(VmStep))
+        }
+
+        let small = steps(128)?;
+        let large = steps(512)?;
+        assert!(large < 6 * small, "{small} to {large} VM steps");
+        Ok(())
+    }
+
+    #[test]
+    fn filled_versions_are_skipped_even_with_an_empty_first_version() -> Result<()> {
+        fn steps(size: i64) -> Result<u64> {
+            let mut conn = rusqlite::Connection::open_in_memory()?;
+            conn.execute_batch("ATTACH ':memory:' AS mark;")?;
+            conn.execute_batch(SCHEMA)?;
+            conn.execute(
+                "WITH RECURSIVE ids(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM ids WHERE id < ?1)
+                 INSERT INTO mark.Seals (dest_id, version_id) SELECT 1, id FROM ids",
+                [size],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO mark.Intervals
+                 SELECT 4, version_id, 9223372036854775807 FROM mark.Seals WHERE version_id > 1;",
+            )?;
+            let tx = conn.transaction()?;
+            let count = vm_steps(&tx, || fill_seals(&tx, 1, usize::try_from(size)?))?;
+            let assigned = tx.query_one(
+                "SELECT count(*) FROM mark.Seals WHERE version_id > 1 AND gen = 4",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            assert_eq!(assigned, size - 1);
+            assert!(tx.query_one(
+                "SELECT gen IS NULL FROM mark.Seals WHERE version_id = 1",
+                [],
+                |row| { row.get::<_, bool>(0) }
+            )?);
+            Ok(count)
+        }
+
+        let small = steps(256)?;
+        let large = steps(1024)?;
+        assert!(large < 6 * small, "{small} to {large} VM steps");
+        Ok(())
+    }
 }

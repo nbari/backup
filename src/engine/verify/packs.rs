@@ -5,7 +5,10 @@ use super::{
     scan_worker_count,
 };
 use crate::{
-    db::sqlite::{PackToCheck, SqliteCatalog},
+    db::sqlite::{
+        PackToCheck, SqliteCatalog,
+        pack_reads::{PendingReads, Reading},
+    },
     engine::{
         pack::repack,
         progress::{Phase, Progress},
@@ -78,11 +81,15 @@ pub(super) async fn check(
     report: &mut VerifyReport,
 ) -> Result<()> {
     let mut outcomes = Vec::with_capacity(stores.len());
+    let mut reads = PendingReads::default();
     for dest in stores {
-        let mut outcome = check_destination(catalog, checks, dest, None, false).await?;
+        let mut outcome =
+            check_destination(catalog, checks, dest, None, false, Some(&mut reads)).await?;
         outcome.report_site(report, dest.id, false);
         outcomes.push(outcome);
     }
+
+    report.unqueued_pack_reads = reads.append(catalog);
 
     // An edit can delete a destination and its copies while the check runs.
     // Leave it out of the counts. The final check still reports the edit.
@@ -136,14 +143,9 @@ pub(super) async fn repair(
         .chain(identified.iter().map(|dest| (dest, false)))
     {
         let writable = admitted && !unresolved.contains(&dest.id);
-        let mut outcome = check_destination(
-            repair.catalog,
-            checks,
-            dest,
-            Some((repair, &work)),
-            writable,
-        )
-        .await?;
+        let repairing = Some((repair, &work));
+        let mut outcome =
+            check_destination(repair.catalog, checks, dest, repairing, writable, None).await?;
         outcome.report_site(report, dest.id, writable);
         report.repaired_by_copy += outcome.salvaged;
         report.troubles.merge(outcome.conflicts);
@@ -330,6 +332,7 @@ async fn check_destination(
     dest: &Dest,
     repair: Option<(Repair<'_>, &Arc<PackPlan>)>,
     writable: bool,
+    reads: Option<&mut PendingReads>,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     // Even a destination with no counted copies must be reachable before
@@ -337,7 +340,7 @@ async fn check_destination(
     match dest.store.head(&ObjectKey::Marker).await {
         Ok(Some(_)) => {
             let readable =
-                check_copies(catalog, checks, dest, &mut outcome, repair, writable).await;
+                check_copies(catalog, checks, dest, &mut outcome, repair, writable, reads).await;
             if let Some(progress) = checks.progress {
                 progress.show(Phase::Idle);
             }
@@ -379,6 +382,10 @@ async fn check_destination(
     Ok(outcome)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Pack reads and copy outcomes are handled in one pass"
+)]
 async fn check_copies(
     catalog: &SqliteCatalog,
     checks: Checks<'_>,
@@ -386,6 +393,7 @@ async fn check_copies(
     outcome: &mut Outcome,
     repair: Option<(Repair<'_>, &Arc<PackPlan>)>,
     mut writable: bool,
+    mut pending_reads: Option<&mut PendingReads>,
 ) -> Result<bool> {
     let mut readable = true;
     let mut first = i64::MIN;
@@ -423,6 +431,7 @@ async fn check_copies(
                 (pack, found)
             })
             .buffer_unordered(scan_worker_count());
+        let mut reads = Vec::new();
         while let Some((pack, found)) = checked.next().await {
             if repair.is_none() && !catalog.copy_still_counted(&pack, dest.id)? {
                 continue;
@@ -457,6 +466,13 @@ async fn check_copies(
                 }
                 BlobCopy::Blob(whole) => {
                     outcome.copies.checked += 1;
+                    if whole && let Some(destination) = dest.ident {
+                        reads.push(Reading {
+                            destination,
+                            pack: hash,
+                            at: jiff::Timestamp::now().as_second(),
+                        });
+                    }
                     // A healthy repair needs no scratch. Encodings checked
                     // before it opens remain eligible for salvage.
                     if whole && let Some((_, work)) = repair {
@@ -479,6 +495,11 @@ async fn check_copies(
                     ));
                 }
             }
+        }
+        if let Some(pending) = pending_reads.as_deref_mut() {
+            pending.remember(catalog, dest.id, &reads);
+        } else if let Err(error) = catalog.record_pack_reads(&reads, writable) {
+            tracing::warn!(%error, "Could not remember full pack reads");
         }
         let Some(next) = next else {
             break;

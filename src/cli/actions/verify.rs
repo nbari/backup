@@ -52,6 +52,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             admit_backup_writer(globals, &name, wait, &lock)
                 .await
                 .map_err(configuration)?;
+            crate::db::sqlite::pack_reads::ingest(&globals.home.join(format!("{name}.db")));
             Some(lock)
         } else {
             None
@@ -99,6 +100,13 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
                 let _ = writeln!(std::io::stderr(), "Warning: {warning}");
             }
+            if report.unqueued_pack_reads > 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Warning: {} full pack read date(s) could not be queued",
+                    report.unqueued_pack_reads
+                );
+            }
             for head in &report.heads {
                 if head.catalog_code.is_none()
                     && matches!(head.state, HeadState::Current { .. } | HeadState::Empty)
@@ -138,6 +146,7 @@ struct JsonVerify<'a> {
     partial: bool,
     repair: bool,
     troubles: usize,
+    unqueued_pack_reads: usize,
     unrecoverable_contents: Option<usize>,
     unreadable_sources: Option<super::JsonPaths>,
     destinations: Vec<JsonDestination<'a>>,
@@ -185,6 +194,7 @@ fn json_report<'a>(
         partial: matches!(depth, Depth::Part(part) if !part.is_whole()),
         repair,
         troubles: report.troubles.len(),
+        unqueued_pack_reads: report.unqueued_pack_reads,
         unrecoverable_contents: report
             .unreadable_sources
             .as_ref()
@@ -1273,6 +1283,7 @@ mod tests {
             republished: Vec::new(),
             republish_requested: Vec::new(),
             troubles: Sample::default(),
+            unqueued_pack_reads: 0,
             scratch_warnings: Vec::new(),
             probe_warnings: Vec::new(),
             heads: Vec::new(),
@@ -1567,6 +1578,7 @@ mod tests {
         })?;
         let globals = GlobalArgs::new(&cfg, true);
         let run = Action::Run {
+            label: None,
             strict: false,
             s3_limits: Vec::new(),
             json: false,
@@ -1629,6 +1641,7 @@ mod tests {
                 destinations: vec![dest.to_string_lossy().into_owned()],
             })?;
             let run = Action::Run {
+                label: None,
                 strict: false,
                 s3_limits: Vec::new(),
                 json: false,

@@ -105,6 +105,8 @@ async fn check_override(detached: bool) -> Result<()> {
             remove_files: Vec::new(),
             remove_destinations: remove_destinations.clone(),
             remove_destination_ids: Vec::new(),
+            size_limits: Vec::new(),
+            version_edits: Vec::new(),
             ask_phrase: None,
         })
     };
