@@ -1,0 +1,83 @@
+CREATE TABLE Meta (
+    name TEXT PRIMARY KEY, value ANY NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE AttributeSets (
+    set_id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL, data BLOB NOT NULL
+) STRICT;
+CREATE TABLE AttributeContents (
+    set_id INTEGER NOT NULL, item INTEGER NOT NULL, content_id INTEGER NOT NULL,
+    PRIMARY KEY (set_id, item)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE Sources (
+    source_id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, path BLOB NOT NULL,
+    explicit INTEGER NOT NULL, profile INTEGER NOT NULL, added_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE Excludes (
+    pattern BLOB PRIMARY KEY, added_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE Recipients (
+    recipient_id INTEGER PRIMARY KEY AUTOINCREMENT, suite INTEGER NOT NULL,
+    public_key BLOB NOT NULL, role INTEGER NOT NULL, name TEXT, added_at INTEGER NOT NULL,
+    state TEXT NOT NULL, slot BLOB
+) STRICT;
+CREATE TABLE Sessions (
+    session_id INTEGER PRIMARY KEY AUTOINCREMENT, ident BLOB NOT NULL,
+    created_at INTEGER NOT NULL, term INTEGER NOT NULL, epoch INTEGER NOT NULL
+) STRICT;
+CREATE TABLE SessionWraps (
+    session_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL,
+    enc BLOB NOT NULL, wrapped BLOB NOT NULL,
+    PRIMARY KEY (session_id, recipient_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE Keys (
+    key_id INTEGER PRIMARY KEY AUTOINCREMENT, ident BLOB NOT NULL, session_id INTEGER NOT NULL
+) STRICT;
+CREATE TABLE Contents (
+    content_id INTEGER PRIMARY KEY AUTOINCREMENT, form INTEGER NOT NULL, hash BLOB,
+    chunk_id INTEGER, size INTEGER NOT NULL, chunks INTEGER NOT NULL, profile INTEGER NOT NULL
+) STRICT;
+CREATE TABLE ContentChunks (
+    content_id INTEGER NOT NULL, seq INTEGER NOT NULL, chunk_id INTEGER NOT NULL,
+    offset INTEGER NOT NULL, PRIMARY KEY (content_id, seq)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE Chunks (
+    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL, size INTEGER NOT NULL
+) STRICT;
+CREATE TABLE LostChunks (chunk_id INTEGER PRIMARY KEY, accepted_at INTEGER NOT NULL) STRICT;
+CREATE TABLE Encodings (
+    enc_id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL,
+    key_id INTEGER NOT NULL, seq INTEGER NOT NULL, codec INTEGER NOT NULL,
+    enc_len INTEGER NOT NULL, enc_hash BLOB NOT NULL
+) STRICT;
+CREATE TABLE Packs (
+    pack_id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL,
+    len INTEGER NOT NULL, body_len INTEGER NOT NULL
+) STRICT;
+CREATE TABLE PackEntries (
+    pack_id INTEGER NOT NULL, offset INTEGER NOT NULL, enc_id INTEGER NOT NULL,
+    PRIMARY KEY (pack_id, offset)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE Destinations (
+    dest_id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target TEXT NOT NULL,
+    ident BLOB, created_at INTEGER NOT NULL, floor_gen INTEGER NOT NULL, floor_head BLOB,
+    s3_retention_mode TEXT, s3_retention_days INTEGER, host_can_delete INTEGER NOT NULL,
+    term_seen INTEGER NOT NULL, size_limit INTEGER
+) STRICT;
+CREATE TABLE PackCopies (
+    pack_id INTEGER NOT NULL, dest_id INTEGER NOT NULL, state TEXT NOT NULL,
+    recorded_gen INTEGER NOT NULL, retired_gen INTEGER,
+    PRIMARY KEY (pack_id, dest_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE PackReads (
+    dest_id INTEGER NOT NULL, pack_id INTEGER NOT NULL, read_at INTEGER NOT NULL,
+    PRIMARY KEY (dest_id, pack_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE HeldVersions (
+    version_id INTEGER NOT NULL, dest_id INTEGER NOT NULL, held_at INTEGER NOT NULL,
+    seal_gen INTEGER NOT NULL, PRIMARY KEY (version_id, dest_id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE CatalogObjects (
+    dest_id INTEGER NOT NULL, kind TEXT NOT NULL, hash BLOB NOT NULL,
+    len INTEGER NOT NULL, first_gen INTEGER NOT NULL, last_gen INTEGER NOT NULL,
+    PRIMARY KEY (dest_id, kind, hash, first_gen)
+) STRICT, WITHOUT ROWID;

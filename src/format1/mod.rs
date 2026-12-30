@@ -45,6 +45,7 @@ mod compression;
 pub mod fuzz;
 mod hkdf;
 pub mod hpke;
+pub mod image;
 pub mod inner_frame;
 pub mod kem;
 pub mod pack;

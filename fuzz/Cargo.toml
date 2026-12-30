@@ -68,3 +68,10 @@ path = "fuzz_targets/pack.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sqlite_image"
+path = "fuzz_targets/sqlite_image.rs"
+test = false
+doc = false
+bench = false

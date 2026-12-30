@@ -1,14 +1,18 @@
 # Format 1 vectors
 
 `vectors.json` selects cases from `backup-design/fresh/step1/vectors.json`.
-The 261 cases cover credentials and key derivation, text and signatures, sealed
+The 259 cases cover credentials and key derivation, text and signatures, sealed
 streams, Padmé lengths, chunk encodings, packs, and the inner framing of
 pieces, manifest parts and exports. The head entries supply signed messages
 and signatures. The byte fixtures keep their original names and values.
-`omissions.json` lists the omitted cases by reason. The ordinary tests
-check the combined set of bundled and omitted names against the SHA-256
-of the original sorted case names, with one LF per name. Outer object
-admission and SQLite validation have their own format steps.
+
+`sqlite.json` selects all 52 SQLite-related fixtures, including both SQLite images,
+patched images, refusals and the head-version binding case.
+
+`omissions.json` lists the cases that are in neither file, by reason. The
+ordinary tests check the combined set of bundled and omitted names against
+the SHA-256 of the original sorted case names, with one LF per name. Outer
+object admission has its own format step.
 
 `published.json` is copied verbatim from `backup-design/fresh/step1`. Its
 source fields identify the English BIP-39 list and Trezor mnemonic vectors,

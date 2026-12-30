@@ -41,7 +41,15 @@ fn published() -> TestResult<&'static Value> {
 }
 
 fn fixture(name: &str) -> TestResult<&'static Value> {
-    get(get(vectors()?, "done")?, name)
+    static SQLITE: OnceLock<Value> = OnceLock::new();
+    if let Some(case) = get(vectors()?, "done")?.get(name) {
+        return Ok(case);
+    }
+    let sqlite = load(
+        include_str!("../../../tests/fixtures/format1/sqlite.json"),
+        &SQLITE,
+    )?;
+    get(get(sqlite, "done")?, name)
 }
 
 fn source(name: &str) -> TestResult<&'static Value> {

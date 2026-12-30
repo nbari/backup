@@ -1102,7 +1102,7 @@ fn check_secret_text(actual: &str, expected: &str) {
 #[test]
 fn fixture_inventory() -> TestResult {
     assert_eq!(number(vectors()?, "format")?, 1);
-    assert_eq!(values()?.len(), 261);
+    assert_eq!(values()?.len(), 259);
     for (kind, count) in [
         ("browse_refusal", 1),
         ("certificate", 4),
@@ -1156,7 +1156,6 @@ fn fixture_inventory() -> TestResult {
         ("published_xwing", 1),
         ("seed", 3),
         ("sealed_piece_refusal", 2),
-        ("sqlite", 2),
         ("slice", 4),
         ("slot_refusal", 1),
         ("text", 4),

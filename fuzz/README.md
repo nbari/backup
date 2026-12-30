@@ -24,3 +24,12 @@ for target in words public_text secret_text wire sealed_stream chunk_encoding in
   cargo +nightly fuzz run "$target" -- -max_total_time=60 -max_len="$max_len"
 done
 ```
+
+The SQLite target takes a selector byte followed by the image bytes. Keep
+the full seed lengths so mutations can reach pages beyond the header.
+
+```sh
+mkdir -p fuzz/corpus/sqlite_image
+cp fuzz/seeds/sqlite_image/* fuzz/corpus/sqlite_image/
+CARGO_BUILD_JOBS=5 CARGO_INCREMENTAL=0 cargo +nightly fuzz run sqlite_image -- -max_total_time=60 -max_len=145000 -timeout=10
+```

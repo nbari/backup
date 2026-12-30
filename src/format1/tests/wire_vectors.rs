@@ -1,6 +1,14 @@
-use std::{collections::BTreeSet, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    marker::PhantomData,
+};
 
-use serde_json::{Map, Value};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as _, MapAccess, Visitor},
+};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -489,47 +497,91 @@ fn export_inner_vectors() -> TestResult {
     Ok(())
 }
 
-fn bundled_cases() -> TestResult<&'static Map<String, Value>> {
-    get(vectors()?, "done")?
-        .as_object()
-        .ok_or("bundled vectors".into())
+struct UniqueMap<T>(BTreeMap<String, T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniqueMap<T> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct MapVisitor<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for MapVisitor<T> {
+            type Value = UniqueMap<T>;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("an object with unique keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+                let mut values = BTreeMap::new();
+                while let Some((key, value)) = input.next_entry::<String, T>()? {
+                    match values.entry(key) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(value);
+                        }
+                        std::collections::btree_map::Entry::Occupied(entry) => {
+                            return Err(A::Error::custom(format!("duplicate key {}", entry.key())));
+                        }
+                    }
+                }
+                Ok(UniqueMap(values))
+            }
+        }
+        input.deserialize_map(MapVisitor(PhantomData))
+    }
 }
 
-fn omitted_cases() -> TestResult<Value> {
+#[derive(Deserialize)]
+struct Bundle<T> {
+    done: UniqueMap<T>,
+}
+
+#[derive(Deserialize)]
+struct Omissions {
+    original_names_sha256: String,
+    omissions: UniqueMap<Vec<String>>,
+}
+
+fn bundles<T: for<'de> Deserialize<'de>>() -> TestResult<[Bundle<T>; 2]> {
+    Ok([
+        serde_json::from_str(include_str!("../../../tests/fixtures/format1/vectors.json"))?,
+        serde_json::from_str(include_str!("../../../tests/fixtures/format1/sqlite.json"))?,
+    ])
+}
+
+fn omissions() -> TestResult<Omissions> {
     Ok(serde_json::from_str(include_str!(
         "../../../tests/fixtures/format1/omissions.json"
     ))?)
 }
 
-fn accounted_names(inventory: &Value) -> TestResult<BTreeSet<&str>> {
-    let mut names: BTreeSet<_> = bundled_cases()?.keys().map(String::as_str).collect();
-    let groups = get(inventory, "omissions")?
-        .as_object()
-        .ok_or("omissions grouped by reason")?;
-    for (reason, group) in groups {
-        assert!(!reason.trim().is_empty(), "missing reason for {group}");
-        for name in group.as_array().ok_or("omitted names")? {
-            let name = string(name)?;
-            assert!(
-                names.insert(name),
-                "omitted name {name} is already accounted for"
-            );
-        }
+fn accounted_names<'a, T>(
+    bundles: &'a [Bundle<T>; 2],
+    inventory: &'a Omissions,
+) -> BTreeSet<&'a str> {
+    for reason in inventory.omissions.0.keys() {
+        assert!(!reason.trim().is_empty(), "missing reason for omissions");
     }
-    Ok(names)
+    let mut names = BTreeSet::new();
+    for name in bundles
+        .iter()
+        .flat_map(|bundle| bundle.done.0.keys())
+        .chain(inventory.omissions.0.values().flatten())
+    {
+        assert!(names.insert(name.as_str()), "duplicate vector name {name}");
+    }
+    names
 }
 
 #[test]
 fn fixtures_account_for_every_vector() -> TestResult {
-    let inventory = omitted_cases()?;
+    let inventory = omissions()?;
+    let bundles = bundles::<serde::de::IgnoredAny>()?;
     let mut digest = Sha256::new();
-    for name in accounted_names(&inventory)? {
+    for name in accounted_names(&bundles, &inventory) {
         digest.update(name.as_bytes());
         digest.update(b"\n");
     }
     assert_eq!(
         hex::encode(digest.finalize()),
-        txt(&inventory, "original_names_sha256")?,
+        inventory.original_names_sha256,
         "bundled and explicitly omitted names must account for the original vectors"
     );
     Ok(())
@@ -547,12 +599,15 @@ fn fixtures_match_original_subset() -> TestResult {
     let original = get(&original, "done")?
         .as_object()
         .ok_or("original vectors")?;
-    for (name, value) in bundled_cases()? {
-        assert_eq!(Some(value), original.get(name), "{name}");
+    let bundles = bundles::<Value>()?;
+    for bundle in &bundles {
+        for (name, value) in &bundle.done.0 {
+            assert_eq!(Some(value), original.get(name), "{name}");
+        }
     }
     let original_names: BTreeSet<_> = original.keys().map(String::as_str).collect();
-    let inventory = omitted_cases()?;
-    let accounted = accounted_names(&inventory)?;
+    let inventory = omissions()?;
+    let accounted = accounted_names(&bundles, &inventory);
     assert!(
         accounted == original_names,
         "missing names: {:?}; unknown names: {:?}",
