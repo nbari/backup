@@ -1,7 +1,7 @@
 //! Try to prove small files again, then check the fallback readings.
 use super::{ContentId, MountIdentity, RETRY_BYTES, SourceReader, SourceScan, observe_at};
 use crate::engine::{
-    run::{ScanCtx, ScanWork, Scanned, Stop, packs::ScanPacking, scan_worker_count},
+    run::{ScanCtx, ScanWork, Scanned, Stop, log_key_cache, packs::ScanPacking, scan_worker_count},
     walk::open_plainly,
 };
 use crate::utils::{
@@ -207,6 +207,7 @@ enum Outcome {
     Proven(Scanned, u64),
     Again(Retry),
     Keep(Retry),
+    KeyCache(PathBuf),
 }
 
 enum Preparation {
@@ -218,6 +219,7 @@ enum Preparation {
 pub(in crate::engine::run) struct RetryScan {
     pub(in crate::engine::run) attempted: bool,
     pub(in crate::engine::run) linked: bool,
+    pub(in crate::engine::run) excluded_keys: usize,
 }
 
 impl SourceScan {
@@ -246,7 +248,10 @@ impl SourceScan {
         if pending.is_empty() {
             return Ok(RetryScan::default());
         }
-        let mut linked = false;
+        let mut scan = RetryScan {
+            attempted: true,
+            ..RetryScan::default()
+        };
         // A floor lets small scans retry everything. The share lets large scans
         // retry proportionally more without adding more than a quarter in I/O.
         let mut budget = MIN_RETRY_BUDGET.max(u64::try_from(first_bytes / 4).unwrap_or(u64::MAX));
@@ -282,16 +287,16 @@ impl SourceScan {
             }
             let result = async {
                 wait_to_reread(wait, &self.stop).await?;
-                self.read_round(ready, files, workers).await
+                self.read_round(ready, files, workers, ctx.skipped_files_log, &mut scan)
+                    .await
             }
             .await;
             if let Some(meter) = ctx.meter {
                 meter.reading_again(0);
             }
-            let (again, kept, saw_links) = result?;
+            let (again, kept) = result?;
             pending = again;
             fallback.extend(kept);
-            linked |= saw_links;
             if pending.is_empty() || budget == 0 {
                 break;
             }
@@ -299,10 +304,7 @@ impl SourceScan {
         fallback.extend(pending);
         self.finish_fallbacks(fallback, files, budget, workers)
             .await?;
-        Ok(RetryScan {
-            attempted: true,
-            linked,
-        })
+        Ok(scan)
     }
 
     async fn prepare(
@@ -367,30 +369,29 @@ impl SourceScan {
         if before.signature.size >= limit {
             return Ok(Outcome::Again(file));
         }
-        let mut prefix = [0; 43];
-        let len = file.tag.as_ref().map_or(0, |tag| tag.prefix.len());
-        let Some(prefix) = prefix.get_mut(..len) else {
-            return Ok(Outcome::Keep(file.unavailable()));
-        };
-        if let Some(tag) = &file.tag
-            && (prefix.len() as u64 > before.signature.size
-                || opened.read_exact(prefix).is_err()
-                || prefix != tag.prefix)
-        {
-            return Ok(Outcome::Keep(file.unavailable()));
+        let mut prefix = Vec::new();
+        if let Some(tag) = &file.tag {
+            prefix.resize(tag.prefix.len(), 0);
+            if prefix.len() as u64 > before.signature.size
+                || opened.read_exact(&mut prefix).is_err()
+                || prefix != tag.prefix
+            {
+                return Ok(Outcome::Keep(file.unavailable()));
+            }
         }
-        let Ok(mut read) = self.read_attempt(
+        let mut read = match self.read_attempt(
             &file.path,
             &directory,
             &opened,
             observation,
-            prefix,
+            &prefix,
             Some(packing),
             limit,
             None,
-        )?
-        else {
-            return Ok(Outcome::Keep(file.unavailable()));
+        )? {
+            Ok(Some(read)) => read,
+            Ok(None) => return Ok(Outcome::KeyCache(file.path)),
+            Err(_) => return Ok(Outcome::Keep(file.unavailable())),
         };
         if file.directory().is_none() {
             file.changed = true;
@@ -415,7 +416,9 @@ impl SourceScan {
         ready: Vec<Prepared>,
         files: &Arc<ScanWork>,
         workers: usize,
-    ) -> Result<(Vec<Retry>, Vec<Retry>, bool)> {
+        log: Option<&std::path::Path>,
+        scan: &mut RetryScan,
+    ) -> Result<(Vec<Retry>, Vec<Retry>)> {
         let packing = self.packing.as_ref().context("Missing scan packing")?;
         let mut jobs = stream::iter(ready)
             .map(|entry| {
@@ -428,11 +431,10 @@ impl SourceScan {
         let mut batch = Vec::new();
         let mut kept = Vec::new();
         let mut first_error = Ok(());
-        let mut linked = false;
         while let Some(reply) = jobs.next().await {
             let result = match reply {
                 Ok(Outcome::Proven(scanned, before)) => {
-                    linked |= scanned.file.observed.signature.nlink > 1;
+                    scan.linked |= scanned.file.observed.signature.nlink > 1;
                     if let Some(meter) = &self.meter {
                         meter.replace_scan_bytes(before, scanned.read_bytes.unwrap_or_default());
                     }
@@ -444,6 +446,11 @@ impl SourceScan {
                     } else {
                         Ok(())
                     }
+                }
+                Ok(Outcome::KeyCache(path)) => {
+                    scan.excluded_keys += 1;
+                    let result = log_key_cache(log, &path).await;
+                    result.and_then(|()| files.remove(&[path]))
                 }
                 Ok(Outcome::Again(file)) => {
                     pending.push(file);
@@ -466,7 +473,7 @@ impl SourceScan {
             !self.stop.load(Ordering::Relaxed),
             "The run stopped while reading changed files again"
         );
-        Ok((pending, kept, linked))
+        Ok((pending, kept))
     }
 
     async fn finish_fallbacks(

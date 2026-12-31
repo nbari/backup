@@ -20,7 +20,7 @@ const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
 const RECIPIENT: &str = "backup-recipient-1";
 const REFERENCE: &str = "backup-ref-1";
 const BROWSE: &str = "backup-browse-1";
-const WRITER: &str = "backup-writer-1";
+pub(crate) const WRITER_PREFIX: &str = "backup-writer-1";
 const CATALOG: &str = "backup-catalog-";
 const WRITER_PAYLOAD: usize = 6683;
 const WRITER_LEN: usize = 10715;
@@ -450,7 +450,7 @@ impl WriterCredential {
     }
 
     fn parse_line(line: &str) -> Result<Self> {
-        let raw = decode::<{ WRITER_PAYLOAD + CHECK_LEN }>(line, WRITER)?;
+        let raw = decode::<{ WRITER_PAYLOAD + CHECK_LEN }>(line, WRITER_PREFIX)?;
         let raw = raw.as_ref();
         version::<2>(raw)?;
         let term = Term::new(u32::from_be_bytes(*field(raw, 2)?))?;
@@ -627,7 +627,7 @@ impl WriterCredential {
 
     fn write_text(&self, text: &mut SecretText) -> Result<()> {
         encode_into(
-            WRITER,
+            WRITER_PREFIX,
             &[
                 &[1, 1],
                 &self.term().get().to_be_bytes(),
@@ -682,6 +682,10 @@ impl KeyFile {
     #[must_use]
     pub fn into_current(self) -> WriterCredential {
         self.current
+    }
+
+    pub(crate) fn into_credentials(self) -> (WriterCredential, Option<WriterCredential>) {
+        (self.current, self.previous)
     }
 
     /// # Errors
@@ -826,9 +830,13 @@ impl KeyFile {
     /// Refuses inaccessible files, wrong permissions, or invalid credentials.
     pub fn load(path: &std::path::Path) -> Result<Self> {
         use std::io::Read as _;
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-        let mut file = std::fs::File::open(path).map_err(|_| Error::KeyFile)?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| Error::KeyFile)?;
         let metadata = file.metadata().map_err(|_| Error::KeyFile)?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o600 {
             return Err(Error::KeyFile);
@@ -874,33 +882,59 @@ impl KeyFile {
         Self::parse(text)
     }
 
-    /// Replace the private key file with a synced newly created file.
+    /// Replace the private key file under the backup lock with a synced file.
     ///
     /// # Errors
     /// Returns an error if validation, writing, replacement, or syncing fails.
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
-        use std::io::Write as _;
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::io::{ErrorKind, Write as _};
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
         let content = self.to_text()?;
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(directory).map_err(|_| Error::KeyFile)?;
-        temporary
-            .as_file()
+        let directory = key_file_directory(path);
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_stem().ok_or(Error::KeyFile)?);
+        name.push(".tmp.writer");
+        let temporary = directory.join(name);
+        match temporary.symlink_metadata() {
+            Ok(metadata) => {
+                if metadata.uid() != rustix::process::geteuid().as_raw() {
+                    return Err(Error::KeyFile);
+                }
+                std::fs::remove_file(&temporary).map_err(|_| Error::KeyFile)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::KeyFile),
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| Error::KeyFile)?;
+        let written = file
             .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| Error::KeyFile)?;
-        temporary
-            .write_all(content.expose().as_bytes())
-            .map_err(|_| Error::KeyFile)?;
+            .and_then(|()| file.write_all(content.expose().as_bytes()))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::rename(&temporary, path));
         drop(content);
-        temporary.as_file().sync_all().map_err(|_| Error::KeyFile)?;
-        temporary.persist(path).map_err(|_| Error::KeyFile)?;
-        std::fs::File::open(directory)
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(Error::KeyFile);
+        }
+        Self::sync_parent(path)
+    }
+
+    pub(crate) fn sync_parent(path: &std::path::Path) -> Result<()> {
+        std::fs::File::open(key_file_directory(path))
             .and_then(|file| file.sync_all())
             .map_err(|_| Error::KeyFile)
     }
+}
+
+#[cfg(unix)]
+fn key_file_directory(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
 }

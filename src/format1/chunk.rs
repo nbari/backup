@@ -114,11 +114,22 @@ fn check_chunk_len(length: usize) -> io::Result<()> {
     }
 }
 
-pub(super) fn encoding_length(length: usize) -> io::Result<StreamLength> {
+pub(crate) fn encoding_length(length: usize) -> io::Result<StreamLength> {
     if !(MIN_ENCODING_LEN..=MAX_ENCODING_LEN).contains(&length) {
         return Err(invalid("invalid chunk encoding length"));
     }
     StreamLength::from_sealed(length as u64)
+}
+
+pub(crate) fn valid_encoding_length(codec: u8, size: usize, length: usize) -> bool {
+    encoding_length(length).is_ok_and(|extent| {
+        let plain = extent.plain();
+        match codec {
+            0 => plain == size as u64,
+            1 => plain < size as u64,
+            _ => false,
+        }
+    })
 }
 
 const fn sealed_capacity(length: usize) -> usize {

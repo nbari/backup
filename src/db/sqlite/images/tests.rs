@@ -83,6 +83,21 @@ impl FormatRows for Rows {
     }
 }
 
+fn build_fixture(
+    catalog: &SqliteCatalog,
+    lock: &CatalogLock,
+    directory: &Path,
+    metadata: &Metadata<'_>,
+    rows: &Rows,
+    now: i64,
+    compact: bool,
+) -> Result<BuiltPair> {
+    catalog.ensure_writer_lock(lock)?;
+    catalog.build_images_with(directory, metadata, rows, now, compact, &mut |_, _, _| {
+        Ok(())
+    })
+}
+
 impl Fixture {
     fn new() -> Result<Self> {
         Self::at(temp_config()?)
@@ -141,8 +156,15 @@ impl Fixture {
     }
 
     fn build(&self, now: i64, compact: bool) -> Result<BuiltPair> {
-        self.catalog
-            .build_images(&self.lock, &self.files, &META, &self.rows, now, compact)
+        build_fixture(
+            &self.catalog,
+            &self.lock,
+            &self.files,
+            &META,
+            &self.rows,
+            now,
+            compact,
+        )
     }
 
     fn fault(
@@ -205,7 +227,15 @@ fn build_through_symlinked_configuration_directory() -> Result<()> {
     drop(f.lock);
     let lock = CatalogLock::try_acquire(&alias, "working")?;
     let catalog = SqliteCatalog::open(&alias.join("working.db"))?;
-    let pair = catalog.build_images(&lock, &alias.join("images"), &META, &f.rows, 1, false)?;
+    let pair = build_fixture(
+        &catalog,
+        &lock,
+        &alias.join("images"),
+        &META,
+        &f.rows,
+        1,
+        false,
+    )?;
     assert!(pair.names.rebuilt && pair.content.rebuilt);
     Ok(())
 }
@@ -314,9 +344,7 @@ fn readable_pair_blocks_a_rolled_back_catalog() -> Result<()> {
             backup_id: &[43; 32],
             ..META
         };
-        let rebuilt = f
-            .catalog
-            .build_images(&f.lock, &f.files, &other, &f.rows, 2, false)?;
+        let rebuilt = build_fixture(&f.catalog, &f.lock, &f.files, &other, &f.rows, 2, false)?;
         assert!(rebuilt.names.rebuilt && rebuilt.content.rebuilt);
     }
     Ok(())
@@ -749,8 +777,7 @@ fn round_trip_every_table_and_entry_kind() -> Result<()> {
     db.execute("INSERT INTO PackReads VALUES(1,?,-19)", [p])?;
 
     let pair = f.build(10, false)?;
-    db.execute_batch(BRIDGE)?;
-    f.rows.stage(db)?;
+    stage_fixture(db, &f.rows)?;
     compare_round_trip(
         db,
         &pair.names,
@@ -802,7 +829,7 @@ fn compare_round_trip(db: &Connection, image: &BuiltImage, floor_tables: &str) -
                     " UNION ALL SELECT 'highwater/Recipients',9 UNION ALL SELECT 'highwater/Sessions',10000"
                 } else { "" },
             ),
-            "Keys" => "SELECT key_id,ident,session_id FROM main.Keys JOIN temp.ImageKeySessions USING(key_id)".to_owned(),
+            "Keys" => "SELECT key_id,k.ident,s.session_id FROM main.Keys k JOIN temp.ImageKeySessions s USING(key_id)".to_owned(),
             "Publications" | "Recipients" | "Sessions" | "SessionWraps" =>
                 format!("SELECT {list} FROM temp.Image{table}"),
             _ => format!("SELECT {list} FROM main.{table}"),
@@ -1186,7 +1213,8 @@ fn random_history_matches_full_build() -> Result<()> {
             let backup = rusqlite::backup::Backup::new(&f.db, &mut copy)?;
             backup.run_to_completion(128, std::time::Duration::ZERO, None)?;
         }
-        let full = SqliteCatalog::open(&reference_path)?.build_images(
+        let full = build_fixture(
+            &SqliteCatalog::open(&reference_path)?,
             &reference_lock,
             &alternate,
             &META,

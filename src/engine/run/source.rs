@@ -7,7 +7,7 @@ pub(super) use retry::RetryScan;
 
 use super::{
     AttributeLook, ContentId, LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader,
-    Stop, Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking,
+    Stop, Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking, wkey,
 };
 use crate::engine::walk::{CacheTag, Listed, MountIdentity, UnreadReason, open_plainly};
 use crate::engine::{
@@ -92,7 +92,7 @@ impl Drop for LinkRead<'_> {
 }
 
 enum CacheLook {
-    Hit(Scanned),
+    Hit(ReadFile),
     Link(Observed),
     Miss,
 }
@@ -239,7 +239,7 @@ impl SourceScan {
         self: &Arc<Self>,
         listed: Listed,
         log: Option<&Path>,
-    ) -> Result<Result<Scanned, UnreadReason>> {
+    ) -> Result<Result<Option<Scanned>, UnreadReason>> {
         let Listed {
             path,
             directory,
@@ -248,10 +248,7 @@ impl SourceScan {
         let cache_tag = tag.is_some();
         let cached = self.cached(&path, directory.clone()).await?;
         let result = match cached {
-            CacheLook::Hit(scanned) if self.is_key_cache(&scanned.file.observed) => {
-                ReadFile::KeyCache
-            }
-            CacheLook::Hit(scanned) => ReadFile::Found(scanned),
+            CacheLook::Hit(result) => result,
             look => {
                 let (scan, opened_path) = (self.clone(), path.clone());
                 let job = move |packing: Option<&ScanPacking>| {
@@ -277,11 +274,11 @@ impl SourceScan {
                     )
                     .await?;
                 }
-                Ok(Ok(scanned))
+                Ok(Ok(Some(scanned)))
             }
             ReadFile::KeyCache => {
                 log_key_cache(log, &path).await?;
-                Ok(Err(UnreadReason::Other("it could not be read".to_owned())))
+                Ok(Ok(None))
             }
             ReadFile::Unread(err) | ReadFile::Vanished(err) => {
                 log_skipped_entry(
@@ -369,10 +366,13 @@ impl SourceScan {
                 });
             if let Some((hash, weak, trust, full, seen, supply)) = hit {
                 let checked = weak == Unchecked::NONE;
+                // Not opened for its first bytes: the reading that gave this
+                // content its record has checked them.
+                if scan.is_key_cache(&observed) {
+                    return CacheLook::Hit(ReadFile::KeyCache);
+                }
                 let attrs = if trust && full && seen && checked && !supply {
                     AttributeLook::Cached
-                } else if scan.is_key_cache(&observed) {
-                    AttributeLook::NotSeen
                 } else {
                     let look = scan.look_only(&path, &directory, observed, checked);
                     if !look.reusable()
@@ -387,7 +387,7 @@ impl SourceScan {
                         AttributeLook::Read(look, seen)
                     }
                 };
-                return CacheLook::Hit(Scanned {
+                return CacheLook::Hit(ReadFile::Found(Scanned {
                     file: ScannedFile {
                         path,
                         hash,
@@ -401,7 +401,7 @@ impl SourceScan {
                     cached: true,
                     sealed: false,
                     attrs,
-                });
+                }));
             }
             if observed.signature.nlink > 1 && !observed.is_racy(clock) {
                 CacheLook::Link(observed)
@@ -468,6 +468,8 @@ impl SourceScan {
             && !observed.is_racy(clock)
             && let Some((hash, attrs)) = self.cache.linked_content(&observed)
         {
+            // The matching name read from this inode in this scan checked
+            // the writer prefix before remembering the content.
             let trust = self.trust_attributes(observed.signature.dev);
             let attrs = if let Some(attrs) = attrs.filter(|_| trust).filter(Snapshot::reusable) {
                 self.notices.note(attrs.missing, &path);
@@ -547,7 +549,13 @@ impl SourceScan {
             limit,
             credit.as_mut(),
         )? {
-            Ok(read) => read,
+            Ok(Some(read)) => read,
+            Ok(None) => {
+                if let Some(credit) = credit {
+                    credit.finish(0);
+                }
+                return Ok(ReadFile::KeyCache);
+            }
             Err(err) => return Ok(ReadFile::Unread(err)),
         };
         if let Some(credit) = credit {
@@ -655,12 +663,12 @@ impl SourceScan {
         packing: Option<&ScanPacking>,
         limit: u64,
         credit: Option<&mut ScanRead<'_>>,
-    ) -> Result<io::Result<Reading>> {
+    ) -> Result<io::Result<Option<Reading>>> {
         #[cfg(test)]
         if let Some(packing) = packing {
             packing.opened(path)?;
         }
-        let reader = SourceReader {
+        let mut input = SourceReader {
             input: prefix.chain(file).take(limit),
             stop: &self.stop,
             credit,
@@ -669,6 +677,20 @@ impl SourceScan {
                 .and_then(ScanPacking::source_midread)
                 .map(|hook| (observation.observed.signature.size / 2, hook, path)),
         };
+        let mut checked_prefix = Vec::new();
+        match wkey::source_prefix(&mut input, &mut checked_prefix) {
+            Ok(true) => return Ok(Ok(None)),
+            Ok(false) => {}
+            Err(err) => return Ok(Err(err)),
+        }
+        // A short prefix ended at EOF. Keep bytes appended after that EOF
+        // out of this attempt so they cannot complete an unchecked prefix.
+        let limit = if checked_prefix.len() < crate::format1::text::WRITER_PREFIX.len() {
+            checked_prefix.len() as u64
+        } else {
+            limit
+        };
+        let reader = checked_prefix.as_slice().chain(input).take(limit);
         let (hash, size, manifest) = if let Some(packing) = packing {
             match packing.chunk_opened(reader, &self.stop)? {
                 Ok((hash, manifest)) => (hash, manifest.size(), Some(manifest)),
@@ -704,7 +726,7 @@ impl SourceScan {
             Ok(checked) => checked,
             Err(err) => return Ok(Err(err)),
         };
-        Ok(Ok(Reading {
+        Ok(Ok(Some(Reading {
             hash,
             manifest,
             size,
@@ -712,7 +734,7 @@ impl SourceScan {
             racy,
             torn,
             attrs,
-        }))
+        })))
     }
 
     fn is_key_cache(&self, observed: &Observed) -> bool {

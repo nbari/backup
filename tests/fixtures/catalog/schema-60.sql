@@ -264,10 +264,12 @@ CREATE TABLE KeyWraps (
 
 CREATE TABLE Keys (                -- one per pack key
     key_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (key_id > 0),
-    ident  BLOB NOT NULL UNIQUE CHECK (length(ident) = 16),  -- in the wrap's AAD
+    ident  BLOB NOT NULL CHECK (length(ident) = 16),
     kind   TEXT NOT NULL CHECK (kind IN ('pack', 'catalog')),
     retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    session_id INTEGER REFERENCES Sessions(session_id) CHECK (session_id IS NULL OR kind = 'pack'),
+    UNIQUE (session_id, ident)
 ) STRICT;
 
 CREATE TABLE LinkGroups (
@@ -370,12 +372,27 @@ CREATE TABLE Publications (
         recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1))
     ) STRICT;
 
-CREATE TABLE Recipients (         -- the founding one has no slot
-    recipient_id INTEGER PRIMARY KEY,
-    public_key   BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32),
-    state        TEXT NOT NULL DEFAULT 'active'
-                 CHECK (state IN ('adding', 'active', 'removing')),
-    slot         BLOB CHECK (length(slot) = 186)
+CREATE TABLE Recipients (
+    recipient_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_key   BLOB NOT NULL UNIQUE,
+    state        TEXT NOT NULL DEFAULT 'active',
+    slot         BLOB,
+    suite        INTEGER NOT NULL DEFAULT 0,
+    role         INTEGER,
+    name         TEXT,
+    added_at     INTEGER NOT NULL DEFAULT (unixepoch()),
+    CHECK (
+        (suite = 0 AND recipient_id > 0 AND length(public_key) = 32
+            AND state IN ('adding','active','removing')
+            AND (slot IS NULL OR length(slot) = 186) AND role IS NULL AND name IS NULL)
+        OR (suite = 1 AND length(public_key) = 1216 AND role IS NOT NULL AND (
+            (recipient_id = 0 AND role = 0 AND state = 'active' AND slot IS NULL)
+            OR (recipient_id > 0 AND role IN (1,2) AND (
+                (state = 'active' AND slot IS NOT NULL AND length(slot) = 1241)
+                OR (state IN ('pending','removing') AND slot IS NULL)
+            ))
+        ))
+    )
 ) STRICT;
 
 CREATE TABLE Sources (
@@ -628,3 +645,41 @@ CREATE VIEW VersionSeals AS
         FROM HeldVersions
         JOIN DestinationAttempts ON DestinationAttempts.dest_id = HeldVersions.dest_id
         WHERE DestinationAttempts.acked_gen >= HeldVersions.seal_gen;
+
+CREATE TABLE SessionIdents (
+    ident BLOB PRIMARY KEY CHECK (length(ident) = 16)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE Format1State (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    backup_id BLOB NOT NULL CHECK (length(backup_id) = 32),
+    term INTEGER NOT NULL CHECK (term BETWEEN 1 AND 4294967295),
+    term_salt BLOB NOT NULL CHECK (length(term_salt) = 32),
+    first_gen INTEGER NOT NULL CHECK (first_gen BETWEEN 1 AND 4611686018427387904),
+    epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295),
+    writer_digest BLOB NOT NULL CHECK (length(writer_digest) = 32),
+    open_ident BLOB REFERENCES SessionIdents(ident),
+    changing_recipient INTEGER REFERENCES Recipients(recipient_id) CHECK (changing_recipient > 0),
+    changing_certificate BLOB CHECK (length(changing_certificate) = 32),
+    CHECK ((changing_recipient IS NULL) = (changing_certificate IS NULL))
+) STRICT;
+
+CREATE TABLE Sessions (
+    session_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (session_id > 0),
+    ident BLOB NOT NULL UNIQUE REFERENCES SessionIdents(ident),
+    created_at INTEGER NOT NULL,
+    term INTEGER NOT NULL CHECK (term BETWEEN 1 AND 4294967295),
+    epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295)
+) STRICT;
+
+CREATE TABLE SessionWraps (
+    session_id INTEGER NOT NULL REFERENCES Sessions(session_id),
+    recipient_id INTEGER NOT NULL REFERENCES Recipients(recipient_id),
+    enc BLOB NOT NULL CHECK (length(enc) = 1120),
+    wrapped BLOB NOT NULL CHECK (length(wrapped) = 48),
+    PRIMARY KEY (session_id, recipient_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX idx_sessionwraps_recipient ON SessionWraps(recipient_id);
+
+CREATE UNIQUE INDEX idx_keys_legacy_ident ON Keys(ident) WHERE session_id IS NULL;

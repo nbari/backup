@@ -349,14 +349,14 @@ struct UploadOutcome {
     read_again: Vec<UnreadRoot>,
 }
 
-type ScanTask = tokio::task::JoinHandle<Result<Result<Scanned, ScanUnread>>>;
+type ScanTask = tokio::task::JoinHandle<Result<Result<Option<Scanned>, ScanUnread>>>;
 
 /// The tasks one phase of a run has started.
 type Tasks<T> = FuturesUnordered<tokio::task::JoinHandle<T>>;
 
 /// The tasks of the scan: each gives what it found of one file, or the file
 /// when it could not be read.
-type ScanTasks = Tasks<Result<Result<Scanned, ScanUnread>>>;
+type ScanTasks = Tasks<Result<Result<Option<Scanned>, ScanUnread>>>;
 
 struct ScanUnread {
     path: PathBuf,
@@ -1184,6 +1184,9 @@ async fn finish_scan_files(
 ) -> Result<()> {
     let work = files.clone();
     scan.has_links |= retry.linked;
+    scan.file_count -= retry.excluded_keys;
+    scan.read_files -= retry.excluded_keys;
+    scan.skipped_entries += retry.excluded_keys;
     let (agreed, apart, sizes) = tokio::task::spawn_blocking({
         let saw_links = scan.saw_links || retry.linked;
         move || {
@@ -2295,7 +2298,8 @@ impl ScanSpawner {
             // Listed as a file, a directory by now: what is below it was not
             // listed, nor told absent.
             let reason = match scanned {
-                Ok(mut scanned) => {
+                Ok(None) => return Ok(Ok(None)),
+                Ok(Some(mut scanned)) => {
                     // A worker holds its slot until it has dropped its payload.
                     // Task results and the row writer carry only scratch IDs.
                     if work.is_some() && scanned.attrs.needs_staging() {
@@ -2314,7 +2318,7 @@ impl ScanSpawner {
                             .attrs
                             .stage(None, |_| anyhow::bail!("No attribute staging"))?;
                     }
-                    return Ok(Ok(scanned));
+                    return Ok(Ok(Some(scanned)));
                 }
                 Err(reason) => reason,
             };
@@ -2827,7 +2831,7 @@ const OBSERVATIONS_OF_A_LINK: usize = 3;
 struct KeyCaches {
     /// The canonical configuration directory. The scan reaches a source by its
     /// canonical path, so a file in it is a key cache by its name
-    /// ([`wkey::is_key_cache_name`]).
+    /// ([`wkey::is_local_key_name`]).
     directory: PathBuf,
     scratch_base: Option<PathBuf>,
     /// The device and file number of each key cache in it when the run
@@ -2861,7 +2865,7 @@ impl KeyCaches {
         let mut held = Vec::new();
         let mut entries = tokio::fs::read_dir(&directory).await?;
         while let Some(entry) = entries.next_entry().await? {
-            if wkey::is_key_cache_name(&entry.file_name()) {
+            if wkey::is_local_key_name(&entry.file_name()) {
                 // A cache that another backup renames into place meanwhile
                 // is found under its own name.
                 let path = entry.path();
@@ -2897,17 +2901,25 @@ impl KeyCaches {
     /// has just read, is a key cache.
     fn holds(&self, path: &Path, identity: Option<(u64, u64)>) -> bool {
         (path.parent() == Some(self.directory.as_path())
-            && path.file_name().is_some_and(wkey::is_key_cache_name))
+            && path.file_name().is_some_and(wkey::is_local_key_name))
             || self.is_one(identity)
     }
 
     /// The reason to leave out a reserved name directly in the configuration
     /// directory, or anything below it.
     fn reserved(&self, path: &Path) -> Option<&'static str> {
-        if let Some(name) = name_below(path, &self.directory)
-            && let Some(reason) = reserved_work_name(name)
+        if let Ok(relative) = path.strip_prefix(&self.directory)
+            && let Some(name) = relative
+                .components()
+                .next()
+                .map(std::path::Component::as_os_str)
         {
-            return Some(reason);
+            if wkey::is_local_key_name(name) {
+                return Some("Key cache left out");
+            }
+            if let Some(reason) = reserved_work_name(name.as_encoded_bytes()) {
+                return Some(reason);
+            }
         }
         let name = name_below(path, self.scratch_base.as_deref()?)?;
         work_scratch::is_scratch_name(name).then_some("Scratch left out")
@@ -2934,7 +2946,7 @@ impl KeyCaches {
         let (Some(directory), Some(name)) = (file.parent(), file.file_name()) else {
             return Ok(false);
         };
-        if wkey::is_key_cache_name(name)
+        if wkey::is_local_key_name(name)
             && tokio::fs::canonicalize(directory)
                 .await
                 .map_err(|err| cannot(&err))?
@@ -3438,9 +3450,9 @@ impl ScanResults {
         warnings
     }
 
-    fn accept(&mut self, result: Result<Scanned, ScanUnread>) -> Option<Scanned> {
+    fn accept(&mut self, result: Result<Option<Scanned>, ScanUnread>) -> Option<Scanned> {
         match result {
-            Ok(scanned) => {
+            Ok(Some(scanned)) => {
                 self.add_attribute_bytes(scanned.attrs.bytes());
                 self.file_count += 1;
                 let bytes = u128::from(
@@ -3461,6 +3473,10 @@ impl ScanResults {
                     self.torn_paths.push(scanned.file.path.clone());
                 }
                 Some(scanned)
+            }
+            Ok(None) => {
+                self.skipped_entries += 1;
+                None
             }
             Err(unread) => {
                 self.skipped_entries += 1;
@@ -3976,14 +3992,14 @@ mod tests {
         for _ in 0..files {
             queue
                 .push(tokio::spawn(async {
-                    Ok(Ok(Scanned {
+                    Ok(Ok(Some(Scanned {
                         file: ScannedFile::of("/source/file", ContentId::from_bytes([0; 32])),
                         cache_tag: false,
                         read_bytes: None,
                         cached: true,
                         sealed: false,
                         attrs: AttributeLook::NotSeen,
-                    }))
+                    })))
                 }))
                 .await?;
             assert!(queue.tasks.len() < SCAN_BATCH * 2);
@@ -7015,6 +7031,97 @@ mod tests {
         assert!(
             log.contains(&linked.join("other.wkey").display().to_string()),
             "{log}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_files_are_left_out_of_a_home_backup() -> Result<()> {
+        use crate::{
+            engine::create::{CreateBackupRequest, created as create},
+            format1::{
+                tree::{FounderRoot, Generation, Term, TermSalt},
+                words::Words,
+            },
+        };
+
+        let tmp = TempRoot::new()?;
+        let home = tmp.path().join("home");
+        let cfg = home.join(".backup");
+        let dest = tmp.path().join("dest");
+        crate::engine::create::make_config_dir(&cfg)?;
+        let copy = home.join("writer-copy.txt");
+        let ordinary = home.join("personal.writer");
+        create(CreateBackupRequest {
+            retention: Vec::new(),
+            name: "t".to_owned(),
+            config_dir: cfg.clone(),
+            directories: vec![home.clone()],
+            files: vec![copy.clone()],
+            destinations: vec![dest.to_string_lossy().into_owned()],
+        })?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let lock = CatalogLock::try_acquire(&cfg, "t")?;
+        let root = FounderRoot::from_words(Words::generate()?)?;
+        catalog.initialize_format1(
+            &lock,
+            root.issue_writer(
+                Term::new(1)?,
+                TermSalt::parse(&[11; 32])?,
+                Generation::new(1)?,
+            )?,
+            0,
+        )?;
+        let writer = catalog.format1_key_path();
+        let leftover = cfg.join(".t.tmp.writer");
+        // Interrupted before it had enough bytes to match the prefix.
+        fs::write(&leftover, b"backup-wri")?;
+        fs::copy(&writer, &copy)?;
+        let ordinary_data = b"my own file with a .writer name";
+        fs::write(&ordinary, ordinary_data)?;
+        let keys = wkey::cached_keys(&cfg, "t")?;
+        let result = run(RunBackupRequest {
+            label: None,
+            name: "t".to_owned(),
+            config_dir: cfg.clone(),
+            ignore_rules: IgnoreRules::backupignore_only(),
+            dry_run: false,
+            rehash: false,
+            unchecked: Unchecked::NONE,
+            accept_unmounted: Vec::new(),
+            carry_unmounted: None,
+            allow_absent: false,
+            temp_dir: None,
+            lock,
+            progress: None,
+            naming_key: keys.naming_key.clone(),
+            catalog_key: keys.catalog_key,
+        })
+        .await?;
+        let stored = catalog.restore_entries(result.version)?;
+        let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
+        let excluded = [&writer, &leftover, &copy];
+        let leaked: Vec<_> = excluded
+            .iter()
+            .filter(|path| stored.iter().any(|entry| &entry.path == **path))
+            .map(|path| escaped_path(path))
+            .collect();
+        assert!(leaked.is_empty(), "Stored writer files: {leaked:?}");
+        for path in excluded {
+            let message = format!("Key cache left out: {}", escaped_path(path));
+            assert_eq!(
+                log.lines().filter(|line| *line == message).count(),
+                1,
+                "{log}"
+            );
+        }
+        let personal = stored
+            .iter()
+            .find(|entry| entry.path == ordinary)
+            .context("Missing the user's .writer file")?;
+        assert_eq!(
+            personal.hash,
+            crate::utils::hash::blake3_keyed_bytes(ordinary_data, &keys.naming_key)
         );
         Ok(())
     }

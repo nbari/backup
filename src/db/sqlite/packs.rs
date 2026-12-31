@@ -22,21 +22,74 @@ use x25519_dalek::PublicKey;
 mod tests;
 
 pub(super) const SCHEMA: &str = "
-CREATE TABLE Recipients (         -- the founding one has no slot
-    recipient_id INTEGER PRIMARY KEY,
-    public_key   BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32),
-    state        TEXT NOT NULL DEFAULT 'active'
-                 CHECK (state IN ('adding', 'active', 'removing')),
-    slot         BLOB CHECK (length(slot) = 186)
+CREATE TABLE Recipients (
+    recipient_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_key   BLOB NOT NULL UNIQUE,
+    state        TEXT NOT NULL DEFAULT 'active',
+    slot         BLOB,
+    suite        INTEGER NOT NULL DEFAULT 0,
+    role         INTEGER,
+    name         TEXT,
+    added_at     INTEGER NOT NULL DEFAULT (unixepoch()),
+    CHECK (
+        (suite = 0 AND recipient_id > 0 AND length(public_key) = 32
+            AND state IN ('adding','active','removing')
+            AND (slot IS NULL OR length(slot) = 186) AND role IS NULL AND name IS NULL)
+        OR (suite = 1 AND length(public_key) = 1216 AND role IS NOT NULL AND (
+            (recipient_id = 0 AND role = 0 AND state = 'active' AND slot IS NULL)
+            OR (recipient_id > 0 AND role IN (1,2) AND (
+                (state = 'active' AND slot IS NOT NULL AND length(slot) = 1241)
+                OR (state IN ('pending','removing') AND slot IS NULL)
+            ))
+        ))
+    )
 ) STRICT;
+
+CREATE TABLE SessionIdents (
+    ident BLOB PRIMARY KEY CHECK (length(ident) = 16)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE Format1State (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    backup_id BLOB NOT NULL CHECK (length(backup_id) = 32),
+    term INTEGER NOT NULL CHECK (term BETWEEN 1 AND 4294967295),
+    term_salt BLOB NOT NULL CHECK (length(term_salt) = 32),
+    first_gen INTEGER NOT NULL CHECK (first_gen BETWEEN 1 AND 4611686018427387904),
+    epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295),
+    writer_digest BLOB NOT NULL CHECK (length(writer_digest) = 32),
+    open_ident BLOB REFERENCES SessionIdents(ident),
+    changing_recipient INTEGER REFERENCES Recipients(recipient_id) CHECK (changing_recipient > 0),
+    changing_certificate BLOB CHECK (length(changing_certificate) = 32),
+    CHECK ((changing_recipient IS NULL) = (changing_certificate IS NULL))
+) STRICT;
+
+CREATE TABLE Sessions (
+    session_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (session_id > 0),
+    ident BLOB NOT NULL UNIQUE REFERENCES SessionIdents(ident),
+    created_at INTEGER NOT NULL,
+    term INTEGER NOT NULL CHECK (term BETWEEN 1 AND 4294967295),
+    epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295)
+) STRICT;
+
+CREATE TABLE SessionWraps (
+    session_id INTEGER NOT NULL REFERENCES Sessions(session_id),
+    recipient_id INTEGER NOT NULL REFERENCES Recipients(recipient_id),
+    enc BLOB NOT NULL CHECK (length(enc) = 1120),
+    wrapped BLOB NOT NULL CHECK (length(wrapped) = 48),
+    PRIMARY KEY (session_id, recipient_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_sessionwraps_recipient ON SessionWraps(recipient_id);
 
 CREATE TABLE Keys (                -- one per pack key
     key_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (key_id > 0),
-    ident  BLOB NOT NULL UNIQUE CHECK (length(ident) = 16),  -- in the wrap's AAD
+    ident  BLOB NOT NULL CHECK (length(ident) = 16),
     kind   TEXT NOT NULL CHECK (kind IN ('pack', 'catalog')),
     retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    session_id INTEGER REFERENCES Sessions(session_id) CHECK (session_id IS NULL OR kind = 'pack'),
+    UNIQUE (session_id, ident)
 ) STRICT;
+CREATE UNIQUE INDEX idx_keys_legacy_ident ON Keys(ident) WHERE session_id IS NULL;
 
 CREATE TABLE KeyWraps (
     key_id INTEGER NOT NULL REFERENCES Keys(key_id),
@@ -122,10 +175,10 @@ pub struct PackEntry {
 /// The recipients a new pack key is wrapped to: each one being added or
 /// active, by number. At most 16 rows, read whole.
 pub(super) const WRAP_RECIPIENTS: &str = "SELECT recipient_id, public_key FROM Recipients
-    WHERE state IN ('adding', 'active') ORDER BY recipient_id";
+    WHERE suite = 0 AND state IN ('adding', 'active') ORDER BY recipient_id";
 /// The first active recipient a reused key has no wrap for.
 pub(super) const UNWRAPPED_RECIPIENT: &str = "SELECT r.recipient_id FROM Recipients AS r
-    WHERE r.state = 'active' AND NOT EXISTS (
+    WHERE r.suite = 0 AND r.state = 'active' AND NOT EXISTS (
         SELECT 1 FROM KeyWraps AS w WHERE w.key_id = ?1 AND w.recipient_id = r.recipient_id
     ) ORDER BY r.recipient_id LIMIT 1";
 
@@ -368,15 +421,7 @@ impl SqliteCatalog {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::check::pack_and_content_counters(&tx)?;
         let recipients = wrapping_in(&tx)?;
-        let pack_id = tx.query_row(
-            // Today the writer ends the object at the end of the map.
-            "INSERT INTO Packs (hash, len, body_len) VALUES (?1, ?2, ?2) RETURNING pack_id",
-            params![
-                proposal.hash.as_bytes().as_slice(),
-                i64::try_from(proposal.len)?
-            ],
-            |row| row.get(0),
-        )?;
+        let pack_id = record_pack(&tx, proposal.hash, proposal.len, proposal.len)?;
         let mut keys = HashMap::new();
         {
             let mut insert = tx.prepare_cached(
@@ -396,20 +441,7 @@ impl SqliteCatalog {
                 insert.execute(params![pack_id, i64::try_from(entry.offset)?, enc_id])?;
             }
         }
-        let intents = dests
-            .iter()
-            .map(|&dest_id| {
-                holds_records(&tx, dest_id)?;
-                let attempt = insert_intent(&tx, pack_id, dest_id)?;
-                Ok(WriteIntent {
-                    hash: proposal.hash,
-                    len: proposal.len,
-                    dest_id,
-                    attempt,
-                    conflict: false,
-                })
-            })
-            .collect::<Result<_>>()?;
+        let intents = record_intents(&tx, pack_id, proposal.hash, proposal.len, dests)?;
         tx.commit()?;
         Ok(intents)
     }
@@ -677,6 +709,47 @@ impl SqliteCatalog {
     }
 }
 
+pub(super) fn record_pack(
+    tx: &Transaction<'_>,
+    hash: PackHash,
+    len: u64,
+    body_len: u64,
+) -> Result<i64> {
+    Ok(tx.query_row(
+        "INSERT INTO Packs (hash, len, body_len) VALUES (?1, ?2, ?3) RETURNING pack_id",
+        params![
+            hash.as_bytes().as_slice(),
+            i64::try_from(len)?,
+            i64::try_from(body_len)?
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn record_intents(
+    tx: &Transaction<'_>,
+    pack_id: i64,
+    hash: PackHash,
+    len: u64,
+    dests: &[i64],
+) -> Result<Vec<WriteIntent>> {
+    ensure!(!dests.is_empty(), "A pack proposal needs a destination");
+    dests
+        .iter()
+        .map(|&dest_id| {
+            holds_records(tx, dest_id)?;
+            let attempt = insert_intent(tx, pack_id, dest_id)?;
+            Ok(WriteIntent {
+                hash,
+                len,
+                dest_id,
+                attempt,
+                conflict: false,
+            })
+        })
+        .collect()
+}
+
 fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, Vec<&RecipientWrap>>> {
     ensure!(!proposal.entries.is_empty(), "A pack needs an encoding");
     ensure!(
@@ -758,12 +831,12 @@ fn record_key(
         );
         conn.prepare_cached(
             "INSERT INTO Keys (ident, kind)
-             SELECT ?1, 'pack' WHERE NOT EXISTS (SELECT 1 FROM Keys WHERE ident = ?1)",
+             SELECT ?1, 'pack' WHERE NOT EXISTS (SELECT 1 FROM Keys WHERE ident = ?1 AND session_id IS NULL)",
         )?
         .execute([key.as_slice()])?;
     }
     let (id, retired): (i64, bool) = conn
-        .prepare_cached("SELECT key_id, retired FROM Keys WHERE ident = ?1 AND kind = 'pack'")?
+        .prepare_cached("SELECT key_id, retired FROM Keys WHERE ident = ?1 AND session_id IS NULL AND kind = 'pack'")?
         .query_row([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
     ensure!(!retired, "Pack key is retired");
     let Some(wraps) = wraps else {
@@ -813,7 +886,7 @@ fn record_wrap(conn: &Connection, id: i64, recipient: i64, wrap: &PackKeyWrap) -
 }
 
 /// A repack can reuse an encoding only with the same chunk and sealed bytes.
-fn record_encoding(
+pub(super) fn record_encoding(
     conn: &Connection,
     key_id: i64,
     entry: &PackEntry,

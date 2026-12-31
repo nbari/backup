@@ -316,6 +316,7 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("kind", Left(K)),
             ("retired", Left(K)),
             ("created_at", Left(K)),
+            ("session_id", Left(K)),
         ],
     ),
     // Hard-link sets: the identity of files on disk.
@@ -412,6 +413,45 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("public_key", Left(K)),
             ("state", Left(K)),
             ("slot", Left(K)),
+            ("suite", Left(K)),
+            ("role", Left(K)),
+            ("name", Left(K)),
+            ("added_at", Left(K)),
+        ],
+    ),
+    (
+        "Format1State",
+        &[
+            ("one", Left(K)),
+            ("backup_id", Left(K)),
+            ("term", Left(K)),
+            ("term_salt", Left(K)),
+            ("first_gen", Left(K)),
+            ("epoch", Left(K)),
+            ("writer_digest", Left(K)),
+            ("open_ident", Left(K)),
+            ("changing_recipient", Left(K)),
+            ("changing_certificate", Left(K)),
+        ],
+    ),
+    ("SessionIdents", &[("ident", Left(K))]),
+    (
+        "Sessions",
+        &[
+            ("session_id", Left(K)),
+            ("ident", Left(K)),
+            ("created_at", Left(K)),
+            ("term", Left(K)),
+            ("epoch", Left(K)),
+        ],
+    ),
+    (
+        "SessionWraps",
+        &[
+            ("session_id", Left(K)),
+            ("recipient_id", Left(K)),
+            ("enc", Left(K)),
+            ("wrapped", Left(K)),
         ],
     ),
     // Inode, device and change time, link counts: derived state.

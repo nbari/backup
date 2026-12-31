@@ -3,7 +3,7 @@
 use super::{super::walk::open_plainly, Sealing};
 use crate::{
     db::sqlite::{MANIFEST_PAGE_ROWS, ManifestChunk, SqliteCatalog},
-    engine::pack::pool::PackWorker,
+    engine::{pack::pool::PackWorker, wkey},
     storage::spool::Spooled,
     utils::{
         chunk::{ChunkHash, MAX_CHUNK_LEN},
@@ -58,8 +58,15 @@ impl Sealing {
             Err(err) => return Ok(Resealed::Unread(err)),
         };
         opened()?;
+        let mut prefix = Vec::new();
+        match wkey::source_prefix(&file, &mut prefix) {
+            Ok(true) => return Ok(Resealed::Changed),
+            Ok(false) => {}
+            Err(err) => return Ok(Resealed::Unread(err)),
+        }
         let mut needed = needed;
-        self.match_opened(file, id, catalog, |hash, bytes| {
+        let input = prefix.as_slice().chain(&file);
+        self.match_opened(input, id, catalog, |hash, bytes| {
             worker.seal(hash, bytes, &self.naming_key, &mut needed)
         })
     }

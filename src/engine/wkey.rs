@@ -82,6 +82,21 @@ pub fn is_key_cache_name(name: &OsStr) -> bool {
     name.as_bytes().ends_with(b".wkey")
 }
 
+/// Names reserved for key files directly in the configuration directory.
+pub(super) fn is_local_key_name(name: &OsStr) -> bool {
+    is_key_cache_name(name) || name.as_bytes().ends_with(b".writer")
+}
+
+/// Read only the writer prefix, reusing any bytes already read by the walk.
+pub(super) fn source_prefix(mut input: impl Read, prefix: &mut Vec<u8>) -> std::io::Result<bool> {
+    let writer = crate::format1::text::WRITER_PREFIX.as_bytes();
+    if prefix.len() < writer.len() {
+        let remaining = (writer.len() - prefix.len()) as u64;
+        input.by_ref().take(remaining).read_to_end(prefix)?;
+    }
+    Ok(prefix.starts_with(writer))
+}
+
 fn check(public_key: &PublicKey, naming_key: &[u8; 32], catalog_key: &[u8; 32]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new_derive_key(CHECK_CONTEXT);
     hasher.update(public_key.as_bytes());

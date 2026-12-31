@@ -31,6 +31,7 @@ mod attributes;
 mod check;
 pub(crate) mod contents;
 mod delete_intents;
+pub mod format1;
 pub(crate) mod history;
 mod holding;
 pub mod images;

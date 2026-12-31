@@ -19,24 +19,22 @@ pub(crate) const MAX_RECIPIENTS: usize = 16;
 const SLOT_LEN: usize = 186;
 
 /// Every recipient, by number. At most 16 rows, read whole.
-pub(super) const RECIPIENTS: &str =
-    "SELECT recipient_id, public_key, state, slot FROM Recipients ORDER BY recipient_id";
+pub(super) const RECIPIENTS: &str = "SELECT recipient_id, public_key, state, slot FROM Recipients WHERE suite = 0 ORDER BY recipient_id";
 /// The recipient of a public key.
-pub(super) const RECIPIENT_OF: &str =
-    "SELECT recipient_id, public_key, state, slot FROM Recipients WHERE public_key = ?1";
+pub(super) const RECIPIENT_OF: &str = "SELECT recipient_id, public_key, state, slot FROM Recipients WHERE suite = 0 AND public_key = ?1";
 /// The next live keys after `?1` that have no wrap for the recipient `?3`,
 /// with the wrap of each for the recipient `?2` (none when it has none).
 pub(super) const UNWRAPPED_PAGE: &str =
     "SELECT k.key_id, k.ident, w.ephemeral_public_key, w.wrapped
-    FROM Keys AS k
+    FROM Keys AS k NOT INDEXED
     LEFT JOIN KeyWraps AS w ON w.key_id = k.key_id AND w.recipient_id = ?2
-    WHERE k.key_id > ?1 AND k.retired = 0 AND NOT EXISTS (
+    WHERE k.key_id > ?1 AND k.session_id IS NULL AND k.retired = 0 AND NOT EXISTS (
         SELECT 1 FROM KeyWraps AS b WHERE b.key_id = k.key_id AND b.recipient_id = ?3
     )
     ORDER BY k.key_id LIMIT ?4";
 /// The first live key without a wrap for the recipient `?1`.
-pub(super) const FIRST_UNWRAPPED: &str = "SELECT k.key_id FROM Keys AS k
-    WHERE k.retired = 0 AND NOT EXISTS (
+pub(super) const FIRST_UNWRAPPED: &str = "SELECT k.key_id FROM Keys AS k NOT INDEXED
+    WHERE k.session_id IS NULL AND k.retired = 0 AND NOT EXISTS (
         SELECT 1 FROM KeyWraps AS w WHERE w.key_id = k.key_id AND w.recipient_id = ?1
     )
     ORDER BY k.key_id LIMIT 1";
@@ -46,7 +44,7 @@ pub(super) const KEY_PAGE_END: &str =
 /// The wraps of the recipient `?1` of the keys after `?2` up to `?3`.
 pub(super) const DELETE_WRAPS: &str =
     "DELETE FROM KeyWraps WHERE recipient_id = ?1 AND key_id > ?2 AND key_id <= ?3";
-const DROP_RECIPIENT: &str = "DELETE FROM Recipients WHERE recipient_id = ?1";
+const DROP_RECIPIENT: &str = "DELETE FROM Recipients WHERE recipient_id = ?1 AND suite = 0";
 /// The destinations a publication can be owed to: enrolled, not detached.
 pub(super) const PUBLISHED_TO: &str =
     "SELECT dest_id FROM Destinations WHERE ident IS NOT NULL AND kind != 'detached'";
@@ -352,7 +350,7 @@ impl SqliteCatalog {
             bail!("Key {key} has no wrap for the recipient being added yet");
         }
         tx.execute(
-            "UPDATE Recipients SET state = 'active' WHERE recipient_id = ?1",
+            "UPDATE Recipients SET state = 'active' WHERE recipient_id = ?1 AND suite = 0",
             [adding],
         )?;
         for dest_id in ids(&tx, PUBLISHED_TO)? {
@@ -393,7 +391,7 @@ impl SqliteCatalog {
         );
         if found.state != RecipientState::Removing {
             tx.execute(
-                "UPDATE Recipients SET state = 'removing' WHERE recipient_id = ?1",
+                "UPDATE Recipients SET state = 'removing' WHERE recipient_id = ?1 AND suite = 0",
                 [found.id],
             )?;
             if found.state == RecipientState::Active {
@@ -450,7 +448,7 @@ impl SqliteCatalog {
 /// Refuse unless the recipient `id` is in `state`.
 fn still_in(conn: &Connection, id: i64, state: RecipientState) -> Result<()> {
     let found: Option<String> = conn
-        .prepare_cached("SELECT state FROM Recipients WHERE recipient_id = ?1")?
+        .prepare_cached("SELECT state FROM Recipients WHERE recipient_id = ?1 AND suite = 0")?
         .query_row([id], |row| row.get(0))
         .optional()?;
     match found {

@@ -219,7 +219,15 @@ pub struct Session {
     psk: WrapSecret,
     ident: SessionIdent,
     key: SessionKey,
-    next_chunk_sequence: Option<u64>,
+    sealing: Option<SessionSealing>,
+}
+
+pub(crate) const MAX_SESSION_KEYS: usize = 1024;
+
+#[derive(Default)]
+struct SessionSealing {
+    next: u64,
+    keys: std::collections::HashSet<[u8; 16]>,
 }
 
 impl Session {
@@ -233,10 +241,23 @@ impl Session {
     /// # Errors
     /// Refuses a session opened from a wrap, or failed randomness or derivation.
     pub fn chunk_sealer(&mut self) -> Result<ChunkSealer<'_>> {
-        let next = self.next_chunk_sequence.as_mut().ok_or(Error::Binding)?;
-        let ident = random::pack_key_id()?;
+        self.chunk_sealer_with(random::pack_key_id)
+    }
+
+    fn chunk_sealer_with(
+        &mut self,
+        draw: impl FnOnce() -> Result<KeyIdent>,
+    ) -> Result<ChunkSealer<'_>> {
+        let sealing = self.sealing.as_mut().ok_or(Error::Binding)?;
+        if sealing.keys.len() == MAX_SESSION_KEYS {
+            return Err(Error::Number);
+        }
+        let ident = draw()?;
+        if !sealing.keys.insert(*super::bytes(ident.as_bytes())?) {
+            return Err(Error::Random);
+        }
         let key = self.key.pack_key(&ident)?;
-        Ok(ChunkSealer::new(ident, key, next))
+        Ok(ChunkSealer::new(ident, key, &mut sealing.next))
     }
 
     #[cfg(test)]
@@ -359,7 +380,7 @@ pub(super) fn new_session(backup: BackupId, psk: WrapSecret) -> Result<Session> 
         psk,
         ident: SessionIdent::parse(field::<16>(raw, 0)?)?,
         key: SessionKey::from_bytes(field(raw, 16)?),
-        next_chunk_sequence: Some(0),
+        sealing: Some(SessionSealing::default()),
     })
 }
 
@@ -518,7 +539,7 @@ impl SessionWrap {
             psk: WrapSecret::from_bytes(psk.bytes()),
             ident: *ident,
             key: SessionKey::from_bytes(&plain),
-            next_chunk_sequence: None,
+            sealing: None,
         })
     }
 }
@@ -850,4 +871,20 @@ pub(super) fn known_answer() -> Result<()> {
     } else {
         Err(Error::SelfCheck)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_draw_repeating_an_abandoned_pack_key_is_refused() -> anyhow::Result<()> {
+    let root = FounderRoot::from_words(super::words::Words::generate()?)?;
+    let mut session = root
+        .issue_writer(Term::new(1)?, random::term_salt()?, Generation::new(1)?)?
+        .new_session()?;
+    let ident = KeyIdent::parse(&[6; 16])?;
+    session.chunk_sealer_with(|| Ok(ident))?;
+    assert!(matches!(
+        session.chunk_sealer_with(|| Ok(ident)),
+        Err(Error::Random)
+    ));
+    Ok(())
 }

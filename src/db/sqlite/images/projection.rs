@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 
-use super::{FormatRows, Metadata, mark::Floors};
+use super::{Metadata, mark::Floors};
 use crate::format1::image::{ImageKind, liveness};
 
 pub(super) struct Table {
@@ -414,16 +414,11 @@ pub(super) const fn meta(kind: ImageKind) -> &'static str {
     }
 }
 
-pub(super) fn prepare(
-    db: &Connection,
-    input: &Metadata<'_>,
-    rows: &impl FormatRows,
-) -> Result<Floors> {
+pub(super) fn prepare(db: &Connection, input: &Metadata<'_>) -> Result<Floors> {
     db.execute_batch(
         "CREATE TEMP TABLE NamesMeta(name TEXT PRIMARY KEY,value ANY) STRICT, WITHOUT ROWID;
          CREATE TEMP TABLE ContentMeta(name TEXT PRIMARY KEY,value ANY) STRICT, WITHOUT ROWID;",
     )?;
-    rows.stage(db)?;
     super::limits::prepare(db)?;
     for kind in KINDS {
         for table in tables(kind).iter().filter(|t| t.name != "Meta") {
@@ -456,14 +451,7 @@ pub(super) fn prepare(
             )?;
         }
         for table in tables(kind).iter().filter(|t| t.own_id) {
-            let seq = match table.name {
-                "Sessions" | "Recipients" => rows.floor(table.name)?,
-                _ => db.query_one(
-                    "SELECT coalesce(max(seq),0) FROM main.sqlite_sequence WHERE name=?",
-                    [table.name],
-                    |r| r.get(0),
-                )?,
-            };
+            let seq = floor(db, table.name)?;
             floors.push(seq);
             db.execute(
                 &format!("INSERT INTO temp.{meta} VALUES (?,?)"),
@@ -472,6 +460,24 @@ pub(super) fn prepare(
         }
     }
     Ok(floors)
+}
+
+fn floor(db: &Connection, name: &str) -> Result<i64> {
+    #[cfg(test)]
+    if matches!(name, "Sessions" | "Recipients")
+        && db.table_exists(Some("temp"), "ImageTestFloors")?
+    {
+        return Ok(db.query_one(
+            "SELECT seq FROM temp.ImageTestFloors WHERE name=?",
+            [name],
+            |r| r.get(0),
+        )?);
+    }
+    Ok(db.query_one(
+        "SELECT coalesce(max(seq),0) FROM main.sqlite_sequence WHERE name=?",
+        [name],
+        |r| r.get(0),
+    )?)
 }
 
 // Start from the working catalog's indexed intervals, removing only entries

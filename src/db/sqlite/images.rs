@@ -36,6 +36,7 @@ pub use publication::{
 const DAY: i64 = 86_400;
 const STAGING_PREFIX: &str = ".backup-image-stage-";
 
+#[cfg(test)]
 const BRIDGE: &str = "
     CREATE TEMP TABLE ImageRecipients(
         recipient_id INTEGER PRIMARY KEY,suite INTEGER,public_key BLOB,
@@ -48,15 +49,11 @@ const BRIDGE: &str = "
         session_id INTEGER,recipient_id INTEGER,enc BLOB,wrapped BLOB,
         PRIMARY KEY(session_id,recipient_id)
     ) STRICT, WITHOUT ROWID;
-    CREATE TEMP TABLE ImageKeySessions(key_id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL) STRICT;
-    CREATE TEMP TABLE ImagePublications(
-        gen INTEGER PRIMARY KEY,image_commitment BLOB,parent BLOB,
-        latest_version INTEGER,published_at INTEGER,term INTEGER,epoch INTEGER
-    ) STRICT;";
+    CREATE TEMP TABLE ImageKeySessions(key_id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL) STRICT;";
 
-/// Format 1 state supplied beside the working catalog until its native
-/// session, recipient and acknowledged-ancestor tables are available.
-pub trait FormatRows {
+/// Synthetic rows for the image tests that exercise projection and expiry.
+#[cfg(test)]
+trait FormatRows {
     /// Fill the five private TEMP bridge tables from the same pinned working
     /// state. The bridge has `ImageRecipients`, `ImageSessions`, `ImageSessionWraps`,
     /// `ImageKeySessions` and `ImagePublications`, with their format 1 columns
@@ -72,6 +69,57 @@ pub trait FormatRows {
     /// # Errors
     /// Returns an error if the floor is unavailable.
     fn floor(&self, table: &str) -> Result<i64>;
+}
+
+const PUBLICATIONS: &str = "
+    CREATE TEMP TABLE ImagePublications(
+        gen INTEGER PRIMARY KEY,image_commitment BLOB,parent BLOB,
+        latest_version INTEGER,published_at INTEGER,term INTEGER,epoch INTEGER
+    ) STRICT;";
+
+const WORKING_ROWS: &str = "
+    CREATE TEMP VIEW ImageRecipients AS SELECT recipient_id,suite,public_key,role,
+        name,added_at,state,slot FROM main.Recipients WHERE suite=1;
+    CREATE TEMP VIEW ImageSessions AS SELECT * FROM main.Sessions;
+    CREATE TEMP VIEW ImageSessionWraps AS SELECT * FROM main.SessionWraps;
+    CREATE TEMP VIEW ImageKeySessions AS SELECT key_id,session_id FROM main.Keys WHERE NOT retired;";
+
+fn stage_working(db: &Connection, backup: &[u8; 32]) -> Result<super::format1::State> {
+    let state = super::format1::State::require(db)?;
+    ensure!(
+        state.backup.as_bytes() == backup,
+        "Image backup ID differs from the catalog"
+    );
+    db.execute_batch(WORKING_ROWS)?;
+    db.execute_batch(PUBLICATIONS)?;
+    Ok(state)
+}
+
+#[cfg(test)]
+fn stage_fixture(db: &Connection, rows: &dyn FormatRows) -> Result<()> {
+    db.execute_batch(BRIDGE)?;
+    db.execute_batch(PUBLICATIONS)?;
+    rows.stage(db)?;
+    db.execute_batch("CREATE TEMP TABLE ImageTestFloors(name TEXT PRIMARY KEY, seq INTEGER)")?;
+    for name in ["Sessions", "Recipients"] {
+        db.execute(
+            "INSERT INTO ImageTestFloors VALUES(?1,?2)",
+            rusqlite::params![name, rows.floor(name)?],
+        )?;
+    }
+    Ok(())
+}
+
+// Apply the same durable rebuild barrier as an interrupted image build.
+// Keep the revision and allocation floors in the mark.
+pub(super) fn invalidate_grants(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE ImageMark SET checked_at=NULL,checked_hash=NULL,
+         names_len=NULL,names_digest=NULL,content_len=NULL,content_digest=NULL,
+         names_private_expired_at=NULL,content_private_expired_at=NULL WHERE one=1",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Shared archive metadata. Each profile is its three big-endian u32 sizes.
@@ -113,14 +161,19 @@ impl SqliteCatalog {
         lock: &CatalogLock,
         directory: &Path,
         metadata: &Metadata<'_>,
-        rows: &impl FormatRows,
         now: i64,
         compact: bool,
     ) -> Result<BuiltPair> {
-        self.check_image_lock(lock)?;
-        self.build_images_with(directory, metadata, rows, now, compact, &mut |_, _, _| {
-            Ok(())
-        })
+        self.ensure_writer_lock(lock)?;
+        self.build_images_checked(
+            directory,
+            metadata,
+            (now, compact),
+            |db| stage_working(db, metadata.backup_id).map(|_| ()),
+            &mut |_, _, _| Ok(()),
+            |_, _, _, _| Ok(()),
+        )
+        .map(|(pair, ())| pair)
     }
 
     /// Build the pair, check it again from staged pieces and seal both maps
@@ -133,10 +186,10 @@ impl SqliteCatalog {
         lock: &CatalogLock,
         directory: &Path,
         metadata: &Metadata<'_>,
-        rows: &impl FormatRows,
         request: &PublicationRequest<'_>,
     ) -> Result<(BuiltPair, CheckedPublication)> {
-        self.check_image_lock(lock)?;
+        let writer = self.format1_writer(lock)?;
+        writer.credential()?;
         ensure!(
             request
                 .writer
@@ -148,8 +201,17 @@ impl SqliteCatalog {
         self.build_images_checked(
             directory,
             metadata,
-            rows,
             (request.now, request.compact),
+            |db| {
+                let state = stage_working(db, metadata.backup_id)?.require_ready()?;
+                ensure!(
+                    state.matches(request.writer)
+                        && state.epoch == request.epoch
+                        && request.generation >= state.first,
+                    "Image publication needs the catalog's current term and epoch"
+                );
+                super::format1::check_founder(db, request.writer)
+            },
             &mut |_, _, _| Ok(()),
             |db, files, fingerprints, revision| {
                 publication::seal(db, files, fingerprints, revision, request)
@@ -157,18 +219,7 @@ impl SqliteCatalog {
         )
     }
 
-    fn check_image_lock(&self, lock: &CatalogLock) -> Result<()> {
-        let covered = self
-            .db_path
-            .parent()
-            .zip(self.db_path.file_stem().and_then(std::ffi::OsStr::to_str));
-        ensure!(
-            covered.is_some_and(|(parent, name)| lock.ensure_covers(parent, name).is_ok()),
-            "Image build needs the backup's writer lock."
-        );
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn build_images_with(
         &self,
         directory: &Path,
@@ -181,8 +232,8 @@ impl SqliteCatalog {
         self.build_images_checked(
             directory,
             input,
-            rows,
             (now, compact),
+            |db| stage_fixture(db, rows),
             fault,
             |_, _, _, _| Ok(()),
         )
@@ -193,8 +244,8 @@ impl SqliteCatalog {
         &self,
         directory: &Path,
         input: &Metadata<'_>,
-        rows: &impl FormatRows,
         (now, compact): (i64, bool),
+        stage: impl FnOnce(&Connection) -> Result<()>,
         fault: &mut impl FnMut(Boundary, &Files, &Connection) -> Result<()>,
         mut check: impl FnMut(&Connection, &Files, [Fingerprint; 2], Revision) -> Result<T>,
     ) -> Result<(BuiltPair, T)> {
@@ -228,18 +279,17 @@ impl SqliteCatalog {
             KINDS.into_iter().all(|kind| files.path(kind) != path),
             "Image files must have their own directory."
         );
-        files.remove_scratch()?;
         let version = data_version(&db)?;
+        stage(&db)?;
+        files.remove_scratch()?;
         let mark = Mark::begin(&mut db, input.backup_id, |tx| {
             fault(Boundary::BeforeUnchecked, &files, tx)
         })
         .map_err(|_| failure("sync unchecked mark"))?;
         fault(Boundary::Unchecked, &files, &db)?;
 
-        db.execute_batch(BRIDGE)
-            .map_err(|_| failure("stage format rows"))?;
-        let floors = projection::prepare(&db, input, rows)
-            .map_err(|_| failure("project working catalog"))?;
+        let floors =
+            projection::prepare(&db, input).map_err(|_| failure("project working catalog"))?;
         Mark::check_floors(&db, &floors).map_err(|_| failure("check allocation floors"))?;
         let known = files.reusable(&mark);
         let carry = known && !compact;

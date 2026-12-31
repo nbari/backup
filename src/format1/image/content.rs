@@ -7,7 +7,7 @@ use super::{
     liveness, refuse, reject, require, sql,
 };
 use crate::format1::{
-    chunk::{MAX_CHUNK_LEN, encoding_length},
+    chunk::{MAX_CHUNK_LEN, encoding_length, valid_encoding_length},
     hpke::Slot,
     kem::RecipientKey,
     pack::{MAX_ENCODINGS, PackExtent},
@@ -621,17 +621,10 @@ fn live_encoding_extents(db: &Connection) -> Result<()> {
     let mut rows = sql(stmt.query([]))?;
     while let Some(row) = sql(rows.next())? {
         let len: u32 = sql(row.get(0))?;
-        let codec: i64 = sql(row.get(1))?;
+        let codec: u8 = sql(row.get(1))?;
         let size: u32 = sql(row.get(2))?;
-        let extent = encoding_length(len as usize)
-            .map_err(|_| refuse("Encodings", "framed length"))?
-            .plain();
         require(
-            if codec == 0 {
-                extent == u64::from(size)
-            } else {
-                extent < u64::from(size)
-            },
+            valid_encoding_length(codec, size as usize, len as usize),
             "Encodings",
             "live chunk extent",
         )?;

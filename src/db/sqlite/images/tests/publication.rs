@@ -78,12 +78,15 @@ impl Publisher {
     }
 
     fn publish(&self, request: &PublicationRequest<'_>) -> Result<(BuiltPair, CheckedPublication)> {
-        self.f.catalog.build_image_publication(
-            &self.f.lock,
+        self.f.catalog.build_images_checked(
             &self.f.files,
             &self.meta(),
-            &self.f.rows,
-            request,
+            (request.now, request.compact),
+            |db| stage_fixture(db, &self.f.rows),
+            &mut |_, _, _| Ok(()),
+            |db, files, fingerprints, revision| {
+                super::super::publication::seal(db, files, fingerprints, revision, request)
+            },
         )
     }
 }
@@ -102,8 +105,8 @@ fn bad_builder() -> Result<()> {
         let result = p.f.catalog.build_images_checked(
             &p.f.files,
             &p.meta(),
-            &p.f.rows,
             (request.now, false),
+            |db| stage_fixture(db, &p.f.rows),
             &mut |_, _, _| Ok(()),
             |db, files, fingerprints, revision| {
                 attempts += 1;
@@ -226,8 +229,8 @@ fn sealed_crash_child() -> Result<()> {
     p.f.catalog.build_images_checked(
         &p.f.files,
         &p.meta(),
-        &p.f.rows,
         (request.now, false),
+        |db| stage_fixture(db, &p.f.rows),
         &mut |_, _, _| Ok(()),
         |db, files, fingerprints, revision| {
             seal_with(
@@ -273,8 +276,8 @@ fn working_comparison_checks_the_reassembled_rows() -> Result<()> {
     let result = p.f.catalog.build_images_checked(
         &p.f.files,
         &p.meta(),
-        &p.f.rows,
         (request.now, false),
+        |db| stage_fixture(db, &p.f.rows),
         &mut |_, _, _| Ok(()),
         |db, files, _, revision| {
             let path = files.path(ImageKind::Names);
@@ -459,8 +462,15 @@ fn rebuild_for_one_destination_invalidates_other_destinations() -> Result<()> {
 }
 
 fn build_only(p: &Publisher, compact: bool) -> Result<BuiltPair> {
-    p.f.catalog
-        .build_images(&p.f.lock, &p.f.files, &p.meta(), &p.f.rows, 2, compact)
+    build_fixture(
+        &p.f.catalog,
+        &p.f.lock,
+        &p.f.files,
+        &p.meta(),
+        &p.f.rows,
+        2,
+        compact,
+    )
 }
 
 #[test]
@@ -543,8 +553,8 @@ fn compaction_crash_child() -> Result<()> {
     p.f.catalog.build_images_checked(
         &p.f.files,
         &p.meta(),
-        &p.f.rows,
         (2, true),
+        |db| stage_fixture(db, &p.f.rows),
         &mut |phase, _, _| {
             if phase == boundary {
                 rustix::process::kill_process(
@@ -575,8 +585,8 @@ fn local_sealing_error_keeps_the_pair_unchecked_and_does_not_retry() -> Result<(
         let result = p.f.catalog.build_images_checked(
             &p.f.files,
             &p.meta(),
-            &p.f.rows,
             (request.now, false),
+            |db| stage_fixture(db, &p.f.rows),
             &mut |_, _, _| Ok(()),
             |db, files, fingerprints, revision| {
                 attempts += 1;
@@ -936,3 +946,5 @@ fn measure_history() -> Result<()> {
     }
     anyhow::bail!("Both bounds and the sampling window were not reached")
 }
+
+mod grants;
