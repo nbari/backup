@@ -132,20 +132,30 @@ Each unreadable indirect value reports whether its unresolved chunks include
 accepted loss, newly missing data, or both.
 
 `restore::metadata` gives ordinary attributes on the source system only.
-Incomplete sets don't prove that other names were absent. On Linux and
-FreeBSD, staging and new directories are stripped of inherited POSIX ACLs before use.
-A directory's default ACL is given at settlement. Files receive content,
-ordinary attributes, ownership, and then access ACL and mode, with read-back
-before the modification time. An unsupported ACL payload is preserved in the
-catalog and reported on restore. When a captured POSIX access ACL cannot be
-applied, plain mode uses the owning-group permissions limited by the mask. A
-value that cannot establish safe group permissions gives the group no access.
-An NFSv4 or macOS ACL that is not applied leaves owner-only permissions: it can
-deny what the mode allows. An unknown or unconfirmed capture can require them
-too. The
-existing wider-mode rule applies. Native macOS ACLs, FreeBSD's
-NFSv4 ACLs and
-server-enforced permissions are not under this guarantee.
+Incomplete sets do not prove that other names were absent. New entries and
+private staging directories discard inherited ACLs, and a parked stage is
+checked again before use. A directory's default POSIX ACL is given at
+settlement. The POSIX path applies the ACL and mode before the modification
+time. A refused POSIX access ACL can use the owning group's permissions
+limited by its mask.
+NFSv4 and macOS lists are compared by kind and stored bytes. Restore keeps
+these entries private while giving ordinary attributes, ownership and times.
+It installs the list next. NFSv4 sets the mode with the list, and macOS sets
+the mode after verifying the list. Restore checks the list, mode, owner and
+group together. On NFS the server decides which lists it keeps. If the list
+comes back with different bytes, restore closes the mode and clears the list, and
+reports the private fallback. `--wider-modes` cannot waive that fallback.
+A macOS deny of deletion moves list and mode application to just after the
+temporary name disappears, through the held descriptor in the same blocking
+call. After publication by hard link, restore removes the temporary name
+first. A failed removal leaves the file private and is reported. These files
+are kept apart from their hard-link names. A macOS list that denies adding
+entries or deleting children blocks staging and ownership probes in its
+directory, including `--into`, when the kernel (`faccessat` with the extended
+rights) says that it binds the restorer. Such a list is withheld if a stage remains.
+If pathconf reports that a macOS volume has no extended security, a repeat
+accepts the private file and reports the omitted list once. A volume with
+ACL support may leave a private file that the repeat reports as different.
 
 When the record looked, repeat comparisons include the ordinary attributes and
 access ACL that would be given, along with mode, owner, group, time, selected link count,
@@ -154,11 +164,11 @@ length and content. Differing files are left alone and replaced only with
 support, space, quota, size or permissions, an otherwise matching file is accepted and
 the omission is told. A disposable stage on the same volume can replay the
 attribute writes; the existing file is never changed for this check. In files,
-new directories and overwritten ones, ACLs take priority when plain attributes
+new directories and overwritten ones, POSIX ACLs take priority when plain attributes
 and ACLs cannot both fit.
 
-Without `--overwrite`, settled directories fill missing attributes and ACLs
-without replacing existing ones. A kept, unknown or unconfirmed access ACL
+Without `--overwrite`, the POSIX path fills missing directory attributes
+and ACLs and keeps existing ones. A kept, unknown or unconfirmed access ACL
 limits group and other bits to the intersection of found and recorded modes. If
 it gives anybody more than the record, it is kept but closed to all but the
 owner, from preparation on. Who is in which group is not known, so a named user
@@ -168,7 +178,7 @@ owner entry or mask takes the recorded mode again. Preparation checks the
 directory's mode. A stopped restore can leave a directory owner-only or owner-writable
 if read-only; another run settles it. Overwrite writes attributes before the
 mode, clears extras for complete sets and makes unknown access private. State
-0 applies the legacy mode and keeps both ACLs.
+0 applies the legacy mode and keeps existing POSIX ACLs.
 
 Directories kept as they are, including ancestors of a scoped selection,
 use the legacy mode and ownership checks for status; attributes and ACL
@@ -178,6 +188,14 @@ recorded ACL or the recorded mode for known absence. Compare named users and
 groups, the owner, the owning group and others, honoring recorded named
 denials. Never-read, unknown and unsupported
 ACLs use only the mode check. A refusal due to ACL grants says so.
+An existing NFSv4 or macOS list with the recorded bytes, owner and group is
+kept without `--overwrite`. macOS checks the mode separately. A different
+whole list refuses admission. A macOS list of denials is treated as absent
+for admission and kept as a difference. A missing recorded list still
+requires private access. A selected, owned directory that keeps its list
+fills missing ordinary attributes and gets its time after its children.
+Restore leaves the mode of a kept NFSv4 list alone. Overwrite compares the
+existing list before taking it away for settlement.
 
 A shared inode requires the same content and metadata to be given. Metadata
 can match even if recorded differently (a legacy record and a complete record

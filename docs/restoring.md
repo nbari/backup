@@ -224,9 +224,10 @@ above the selection does not).
   it and nothing of it is changed. Anything else (another length, mode, time,
   owner, attributes, ACL or number of names, or other bytes) is left alone, not read when its
   attributes already differ, and reported, and the exit status is 1. A
-  restore gives what it makes these attributes before it puts it in place,
-  so what a stopped restore put in place passes. On a filesystem that keeps
-  coarser times (FAT, exFAT, HFS+), a file whose time on record it could
+  restore usually gives a new file these attributes before publication.
+  A macOS ACL that denies deletion follows publication, as described below.
+  On a filesystem that keeps coarser times (FAT, exFAT, HFS+), a file
+  whose time on record it could
   not keep exactly, or one whose mode on record it did not keep, differs
   from the record and is reported as existing; `--overwrite` goes over it.
   A file the restore is refused to open for reading (permission denied: a
@@ -258,9 +259,9 @@ above the selection does not).
   entry or mask is the recorded ACL; it takes the recorded mode again.
   A stopped restore can leave the directory open only to its owner, or make a
   read-only directory writable by its owner. Run the restore again to settle it.
-  With `--overwrite`, give the record, clearing extra ordinary names for a
-  complete set, and set the mode last. If the record never looked, neither ACL
-  is replaced or removed either way. For a directory of another owner left in
+  With `--overwrite`, give the record and clear extra ordinary names for a
+  complete set. With POSIX ACLs, set the mode last. A record that never
+  looked keeps the directory's existing POSIX ACLs. For a directory of another owner left in
   place, only its mode and applicable ownership decide whether it differs;
   attributes and ACL differences are notices. An existing `--into` for the
   source `/` is never settled.
@@ -273,6 +274,16 @@ above the selection does not).
   and the rights of the recorded owner and owning group. With no live ACL,
   or an unknown, unreadable or never-read record, only the mode is checked.
   An ACL refusal names the ACL. `--wider-modes` still applies above the selection.
+  An existing NFSv4 or macOS list is kept when its bytes, owner and group
+  match. On macOS, restore still checks the mode. It can narrow a selected
+  directory owned by the restorer and refuses a wider one it cannot change.
+  A different list blocks restore into that directory without `--overwrite`.
+  A macOS list made up of denials can be kept and reported as a difference.
+  If the recorded list is missing, the directory must be private before
+  restore writes into it. Selected directories of the restorer's own that
+  keep their lists get missing ordinary attributes and their recorded
+  modification time after their children. Restore leaves the mode of a kept
+  NFSv4 list alone.
 - The summary tells the files restored apart from those that were in place
   (with the bytes read to check them), and the directories, links and pipes
   that were there already; what is there and differs is listed as before.
@@ -380,32 +391,48 @@ Current limits of `restore`:
 - **Extended attributes and ACLs.** Files and settled directories get the
   recorded ordinary attributes only on the same kind of system. An incomplete
   set does not tell the restore to erase attributes it did not record.
-  On Linux and FreeBSD, staging directories and new directories discard inherited POSIX ACLs
-  before use; a directory gets its recorded default ACL only when it is
-  finished. A recorded access ACL is given only with the recorded owner and
-  group, and is checked together with the final mode. If access cannot be
-  restored or was unknown (including an older ACL carried under an unread
-  root), a file or a new or overwritten directory keeps only its recorded
-  owner permission bits, without set-id bits or access for anyone else.
-  If a plain attribute crowds out an ACL there, the ACL takes priority and
-  only the ordinary values that still fit are given. An entry from an older catalog that
-  never looked at attributes still uses the recorded mode, not an inherited
-  Linux POSIX ACL. An existing file with different recorded attributes or an
-  ACL is left alone unless `--overwrite` is given. A directory of yours whose
-  ACL gives others more than on record keeps the ACL, but is closed to all but
-  its owner and reported.
+  New entries and private staging directories discard inherited ACLs. A
+  directory gets its recorded default POSIX ACL when it is finished. A
+  recorded access ACL is given only with the recorded owner and group, and
+  is checked together with the final mode.
+  Files with an NFSv4 or macOS ACL start private and get the list after their
+  owner and times. The NFSv4 list sets the mode. macOS gets the recorded mode
+  after the list. On NFS the server decides which lists it keeps. If a list
+  cannot be read back byte for byte, the entry stays private and the restore
+  reports it, even with `--wider-modes`. An unconfirmed
+  ACL, including one carried from an unread source, can also require
+  private permissions.
+  On macOS, a file with a list that denies deletion is named while private.
+  Its list and mode follow as soon as the temporary name is gone. If the
+  name cannot be removed, the file stays private and restore reports it.
+  Hard-link names are restored as separate files. On a macOS volume
+  without ACL support, a repeat restore accepts the private file and
+  reports the omitted list once in its summary. On a volume with ACL
+  support, an interruption or refused list can leave a private file that
+  a repeat restore reports as different.
+  Before making a staging directory or checking who owns a new directory,
+  restore checks the parent, including `--into`, for a macOS denial of
+  adding entries or deleting children that binds the user who restores.
+  Remove that denial to let restore proceed. A kept list that denies
+  changing attributes can keep a directory's saved time from coming back,
+  which is reported as a failure. Restore withholds such a list from a directory where a temporary
+  stage remains.
+  If a plain attribute crowds out a POSIX ACL, the ACL takes priority and
+  only the ordinary values that still fit are given. An entry whose record
+  never looked at attributes still uses the recorded mode. An existing
+  file with different attributes is left alone unless `--overwrite` is
+  given. On macOS, a target that denies its own deletion can refuse
+  replacement. The old file stays in place and the failure is reported.
   Restore reports each kind of metadata problem once, with a count and up to
   four paths. As with an owner that could not be given, metadata loss alone
   does not make a completed restore fail. Review any missing ACL before
   sharing the output: the owner or root can widen access by hand by granting
   only the intended permissions or reapplying a trusted ACL. A missing
   default ACL also changes what future children may inherit. If the volume
-  will not keep private permissions, the usual `--wider-modes` rule applies.
-  File capabilities, security labels, file flags, non-POSIX ACLs, and the ACLs
-  of macOS and FreeBSD are not restored. On those two systems a directory may
-  still hand down its native ACL; the same limitation applies to servers
-  that map owners or enforce their own ACLs. Use the same mapping of numeric
-  users and groups for backup and restore.
+  will not keep private permissions, the usual `--wider-modes` rule applies
+  to plain and POSIX modes. File capabilities, security labels and file flags
+  are outside this restore. Use the same mapping of numeric users and groups
+  for backup and restore.
 - Hard links: the names in the backup of one file (one device and file
   number, read with the same content and attributes) are recorded as a set,
   and a restore gives the second and later names of a set as links to the

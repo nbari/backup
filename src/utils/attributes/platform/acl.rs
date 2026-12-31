@@ -21,18 +21,31 @@ unsafe extern "C" {
     fn acl_delete_fd_np(fd: c_int, kind: c_int) -> c_int;
     #[cfg(target_os = "freebsd")]
     fn __acl_set_fd(fd: c_int, kind: c_int, acl: *mut Native) -> c_int;
-    #[cfg(all(test, target_os = "freebsd"))]
+    #[cfg(target_os = "freebsd")]
     fn acl_strip_np(acl: *mut c_void, recalculate_mask: c_int) -> *mut c_void;
-    #[cfg(all(test, any(target_os = "macos", target_os = "freebsd")))]
     fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn acl_copy_int(buf: *const c_void) -> *mut c_void;
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn acl_init(count: c_int) -> *mut c_void;
     #[cfg(target_os = "macos")]
     fn acl_size(acl: *mut c_void) -> isize;
     #[cfg(target_os = "macos")]
     fn acl_copy_ext(buf: *mut c_void, acl: *mut c_void, size: isize) -> isize;
+}
+
+/// Ask the kernel, which knows whom an entry of the ACL names, in which order
+/// the entries stand, and that root is not asked.
+#[cfg(target_os = "macos")]
+pub(in super::super) fn may_change_children(fd: BorrowedFd<'_>) -> bool {
+    // `_WRITE_OK`, `_APPEND_OK` and `_RMFILE_OK` of sys/unistd.h: add a file,
+    // add a directory, remove an entry. Each on its own, as the calls that
+    // follow ask: together, a denial of one that an earlier entry allows
+    // would still refuse all of them.
+    [1 << 10, 1 << 13, 1 << 14].into_iter().all(|right| {
+        // SAFETY: the descriptor and the terminated name live through the call.
+        unsafe { libc::faccessat(fd.as_raw_fd(), c".".as_ptr(), right, libc::AT_EACCESS) == 0 }
+    })
 }
 
 /// `struct acl` of `sys/acl.h`, with which the memory behind `acl_t` begins.
@@ -154,7 +167,6 @@ impl Acl {
     }
 }
 
-#[cfg(test)]
 impl Acl {
     fn owned(acl: *mut c_void) -> io::Result<Self> {
         NonNull::new(acl)
@@ -178,7 +190,7 @@ impl Acl {
 const EXTENDED: c_int = 0x100;
 
 /// Give the entry a stored macOS ACL.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(in super::super) fn give_macos(fd: BorrowedFd<'_>, value: &[u8]) -> io::Result<()> {
     let external = acl_items::macos_to_external(value)
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
@@ -195,7 +207,7 @@ pub(in super::super) fn give_macos(fd: BorrowedFd<'_>, value: &[u8]) -> io::Resu
 }
 
 /// Take the ACL away: one without entries takes its place.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(in super::super) fn take_macos(fd: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: the call takes a count and returns an ACL of its own.
     Acl::owned(unsafe { acl_init(1) })?.give(fd, EXTENDED)
@@ -206,8 +218,11 @@ pub(in super::super) fn take_macos(fd: BorrowedFd<'_>) -> io::Result<()> {
 const NFS4: c_int = 4;
 
 /// Give the entry a stored `NFSv4` ACL.
-#[cfg(all(test, target_os = "freebsd"))]
+#[cfg(target_os = "freebsd")]
 pub(in super::super) fn give_nfs4(fd: BorrowedFd<'_>, value: &[u8]) -> io::Result<()> {
+    if !supports_nfs4(fd)? {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     acl_items::nfs4_to_freebsd(value)
         .and_then(|entries| Native::of(&entries))
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
@@ -215,8 +230,11 @@ pub(in super::super) fn give_nfs4(fd: BorrowedFd<'_>, value: &[u8]) -> io::Resul
 }
 
 /// Take the ACL away: the one that the mode says takes its place.
-#[cfg(all(test, target_os = "freebsd"))]
+#[cfg(target_os = "freebsd")]
 pub(in super::super) fn take_nfs4(fd: BorrowedFd<'_>) -> io::Result<()> {
+    if !supports_nfs4(fd)? {
+        return remove_posix_acl(fd, Slot::Access);
+    }
     let Some(acl) = Acl::read(fd, NFS4)? else {
         return Ok(());
     };
@@ -228,7 +246,7 @@ const fn absent(errno: Option<c_int>) -> bool {
     matches!(errno, Some(libc::ENOENT | libc::ENOATTR))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 const _: () = {
     assert!(!absent(Some(libc::EOPNOTSUPP)));
     assert!(!absent(Some(libc::ENOTSUP)));
@@ -247,15 +265,19 @@ pub(in super::super) fn acls(
     fd: BorrowedFd<'_>,
     _directory: bool,
 ) -> (io::Result<Found>, io::Result<Found>) {
-    let access = Acl::read(fd, EXTENDED).and_then(|acl| match acl {
+    (access_acl(fd, true), Ok(None))
+}
+
+#[cfg(target_os = "macos")]
+pub(in super::super) fn access_acl(fd: BorrowedFd<'_>, _include_posix: bool) -> io::Result<Found> {
+    Acl::read(fd, EXTENDED).and_then(|acl| match acl {
         // No entry and no flag: it says nothing.
         Some(acl) => Ok(match acl.stored()? {
             Some(value) if value.iter().all(|&byte| byte == 0) => None,
             stored => Some((encoding::MACOS_ACL, stored)),
         }),
         None => Ok(None),
-    });
-    (access, Ok(None))
+    })
 }
 
 #[cfg(target_os = "freebsd")]
@@ -267,7 +289,7 @@ const DEFAULT: c_int = 3;
 /// has no such place. A volume without POSIX ACLs is an error.
 #[cfg(target_os = "freebsd")]
 fn posix_place(fd: BorrowedFd<'_>, slot: Slot) -> io::Result<Option<c_int>> {
-    if has_kind(fd, libc::_PC_ACL_NFS4)? || !has_kind(fd, libc::_PC_ACL_EXTENDED)? {
+    if supports_nfs4(fd)? || !has_kind(fd, libc::_PC_ACL_EXTENDED)? {
         return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
     }
     Ok(match slot {
@@ -343,12 +365,6 @@ pub(in super::super) fn acls(
     fd: BorrowedFd<'_>,
     directory: bool,
 ) -> (io::Result<Found>, io::Result<Found>) {
-    let access = |native, kind| {
-        Acl::read(fd, native).and_then(|acl| match acl {
-            Some(acl) if acl.nontrivial()? => Ok(Some((kind, acl.stored(kind)))),
-            _ => Ok(None),
-        })
-    };
     let unable = |err: io::Error| {
         let default = if directory {
             Err(io::Error::from_raw_os_error(
@@ -359,15 +375,12 @@ pub(in super::super) fn acls(
         };
         (Err(err), default)
     };
-    match has_kind(fd, libc::_PC_ACL_NFS4) {
-        Ok(true) => return (access(NFS4, encoding::NFS4_ACL), Ok(None)),
-        Ok(false) => (),
+    let kind = match access_kind(fd) {
+        Ok(kind) => kind,
         Err(err) => return unable(err),
-    }
-    match has_kind(fd, libc::_PC_ACL_EXTENDED) {
-        Ok(true) => (),
-        Ok(false) => return unable(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
-        Err(err) => return unable(err),
+    };
+    if kind == NFS4 {
+        return (read_access(fd, kind), Ok(None));
     }
     let default = if directory {
         Acl::read(fd, DEFAULT).and_then(|acl| match acl {
@@ -380,7 +393,46 @@ pub(in super::super) fn acls(
     } else {
         Ok(None)
     };
-    (access(ACCESS, encoding::POSIX_ACCESS), default)
+    (read_access(fd, kind), default)
+}
+
+#[cfg(target_os = "freebsd")]
+pub(in super::super) fn access_acl(fd: BorrowedFd<'_>, include_posix: bool) -> io::Result<Found> {
+    let kind = access_kind(fd)?;
+    if kind == NFS4 || include_posix {
+        read_access(fd, kind)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn access_kind(fd: BorrowedFd<'_>) -> io::Result<c_int> {
+    if supports_nfs4(fd)? {
+        Ok(NFS4)
+    } else if has_kind(fd, libc::_PC_ACL_EXTENDED)? {
+        Ok(ACCESS)
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn read_access(fd: BorrowedFd<'_>, native: c_int) -> io::Result<Found> {
+    let kind = if native == NFS4 {
+        encoding::NFS4_ACL
+    } else {
+        encoding::POSIX_ACCESS
+    };
+    match Acl::read(fd, native)? {
+        Some(acl) if acl.nontrivial()? => Ok(Some((kind, acl.stored(kind)))),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+pub(in super::super) fn supports_nfs4(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    has_kind(fd, libc::_PC_ACL_NFS4)
 }
 
 #[cfg(target_os = "freebsd")]

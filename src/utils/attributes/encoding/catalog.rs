@@ -228,6 +228,28 @@ fn freebsd_uses_the_native_namespace_even_for_a_name_that_starts_with_system() -
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn whole_lists_use_only_the_systems_that_store_their_kind() {
+    for (kind, systems) in [
+        (NFS4_ACL, [true, false, true]),
+        (MACOS_ACL, [false, true, false]),
+    ] {
+        let item = Item {
+            kind,
+            name: b"",
+            size: 0,
+            value: None,
+        };
+        for (system, expected) in [policy::LINUX, policy::MACOS, policy::FREEBSD]
+            .into_iter()
+            .zip(systems)
+        {
+            assert_eq!(native_name(&item, system).is_some(), expected);
+        }
+    }
+}
+
 pub(crate) fn native_name<'a>(item: &Item<'a>, system: u8) -> Option<&'a [u8]> {
     match (item.kind, system, item.name) {
         (XATTR, policy::FREEBSD, name) => name
@@ -235,6 +257,9 @@ pub(crate) fn native_name<'a>(item: &Item<'a>, system: u8) -> Option<&'a [u8]> {
             .filter(|name| policy::classify(system, name) == policy::Name::Plain),
         (XATTR, _, name) if policy::classify(system, name) == policy::Name::Plain => Some(name),
         (POSIX_ACCESS | POSIX_DEFAULT, policy::LINUX | policy::FREEBSD, []) => Some(&[]),
+        (NFS4_ACL, policy::LINUX | policy::FREEBSD, []) | (MACOS_ACL, policy::MACOS, []) => {
+            Some(&[])
+        }
         _ => None,
     }
 }

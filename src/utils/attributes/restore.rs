@@ -1,6 +1,6 @@
 //! Attribute I/O on a held restore descriptor, with bounded reads.
 
-use super::{SYSTEM, encoding, platform, policy, posix, resource};
+use super::{SYSTEM, acl_items, encoding, platform, policy, posix, resource};
 use anyhow::{Result, anyhow};
 use std::{
     collections::BTreeSet,
@@ -15,7 +15,7 @@ use std::{
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use super::posix::{ACCESS, DEFAULT};
-use encoding::{POSIX_ACCESS, POSIX_DEFAULT, XATTR};
+use encoding::{MACOS_ACL, NFS4_ACL, POSIX_ACCESS, POSIX_DEFAULT, XATTR};
 use platform::posix_acl;
 pub(crate) use platform::posix_acl::Slot;
 /// Whether this system knows POSIX ACLs. Whether a volume does, it tells.
@@ -32,10 +32,27 @@ impl Acl<'_> {
     /// Where it belongs, whether or not this system can hold it.
     fn slot(self) -> Option<Slot> {
         match self.kind {
-            POSIX_ACCESS => Some(Slot::Access),
+            POSIX_ACCESS | NFS4_ACL | MACOS_ACL => Some(Slot::Access),
             POSIX_DEFAULT => Some(Slot::Default),
             _ => None,
         }
+    }
+
+    pub(crate) const fn whole(self) -> bool {
+        matches!(self.kind, NFS4_ACL | MACOS_ACL)
+    }
+
+    pub(crate) fn deny_only(self) -> bool {
+        self.kind == MACOS_ACL && acl_items::macos_deny_only(self.value)
+    }
+
+    pub(crate) fn denies_delete(self) -> bool {
+        self.kind == MACOS_ACL && acl_items::macos_denies(self.value, acl_items::MACOS_DELETE)
+    }
+
+    pub(crate) fn blocks_staging(self) -> bool {
+        self.kind == MACOS_ACL
+            && acl_items::macos_denies(self.value, acl_items::MACOS_CHANGE_CHILDREN)
     }
 }
 
@@ -473,6 +490,7 @@ impl Set {
                 || match kind {
                     XATTR => policy::classify(SYSTEM, name) != policy::Name::Plain,
                     POSIX_ACCESS | POSIX_DEFAULT => !POSIX,
+                    NFS4_ACL | MACOS_ACL => false,
                     _ => true,
                 }
         })
@@ -604,28 +622,157 @@ fn matches_value(fd: BorrowedFd<'_>, name: &[u8], expected: &[u8]) -> bool {
     matches!(platform::get(fd, name, &mut actual), Ok(n) if actual.get(..n) == Some(expected))
 }
 
+/// Read the kind and stored value together. Unsupported and absent are
+/// distinct from a list the system could not read or the format cannot hold.
+pub(crate) fn read_acl(fd: BorrowedFd<'_>, slot: Slot) -> io::Result<Option<(u8, Vec<u8>)>> {
+    if slot == Slot::Default {
+        return posix_acl::read(fd, slot).map(|value| value.map(|value| (POSIX_DEFAULT, value)));
+    }
+    read_access(fd, true)
+}
+
+/// Look for a whole list without interpreting uncertain POSIX reads as one.
+pub(crate) fn read_whole_acl(fd: BorrowedFd<'_>) -> io::Result<Option<(u8, Vec<u8>)>> {
+    match read_access(fd, false) {
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(None),
+        result => result,
+    }
+}
+
+/// Whether the restorer may add and remove entries in this directory: its
+/// system says so.
+pub(crate) fn may_change_children(fd: BorrowedFd<'_>) -> bool {
+    #[cfg(target_os = "macos")]
+    return platform::may_change_children(fd);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_access(fd: BorrowedFd<'_>, include_posix: bool) -> io::Result<Option<(u8, Vec<u8>)>> {
+    match posix_acl::read(fd, Slot::Access) {
+        Err(err) if platform::unsupported(&err) => read_linux_nfs4(fd),
+        result if include_posix => result.map(|value| value.map(|value| (POSIX_ACCESS, value))),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn read_access(fd: BorrowedFd<'_>, include_posix: bool) -> io::Result<Option<(u8, Vec<u8>)>> {
+    platform::access_acl(fd, include_posix)?
+        .map(|(kind, value)| {
+            value
+                .map(|value| (kind, value))
+                .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        })
+        .transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_nfs4(fd: BorrowedFd<'_>) -> io::Result<Option<(u8, Vec<u8>)>> {
+    use super::nfs4;
+    let size = match platform::get(fd, nfs4::NAME, &mut []) {
+        Err(err) if platform::no_data(&err) => return Ok(None),
+        result => result?,
+    };
+    if size == 0 || size > encoding::INLINE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut value = vec![0; size];
+    let len = platform::get(fd, nfs4::NAME, &mut value)?;
+    value.truncate(len);
+    let stat = rustix::fs::fstat(fd)?;
+    let directory = rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir();
+    if nfs4::mode_only(&value, stat.st_mode, directory) {
+        Ok(None)
+    } else {
+        Ok(Some((NFS4_ACL, value)))
+    }
+}
+
 pub(crate) fn acl_absent(fd: BorrowedFd<'_>, slot: Slot) -> bool {
-    match posix_acl::read(fd, slot) {
+    match read_acl(fd, slot) {
         Ok(found) => found.is_none(),
         Err(err) => err.kind() == io::ErrorKind::Unsupported,
     }
 }
 
-pub(crate) fn acl_unsupported(fd: BorrowedFd<'_>) -> bool {
-    posix_acl::read(fd, Slot::Access).is_err_and(|err| err.kind() == io::ErrorKind::Unsupported)
+pub(crate) fn acl_unsupported(fd: BorrowedFd<'_>, expected: Acl<'_>) -> bool {
+    if !expected.whole() {
+        return posix_acl::read(fd, Slot::Access)
+            .is_err_and(|err| err.kind() == io::ErrorKind::Unsupported);
+    }
+    #[cfg(target_os = "macos")]
+    if expected.kind == MACOS_ACL {
+        use std::os::fd::AsRawFd as _;
+
+        // _PC_EXTENDED_SECURITY_NP is 13 in the macOS SDK's sys/unistd.h.
+        // SAFETY: the borrowed descriptor stays live through the call.
+        let supported = unsafe { libc::fpathconf(fd.as_raw_fd(), libc::_PC_EXTENDED_SECURITY_NP) };
+        if supported >= 0 {
+            return supported == 0;
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    if expected.kind == NFS4_ACL {
+        return platform::supports_nfs4(fd).is_ok_and(|supported| !supported);
+    }
+    #[cfg(target_os = "linux")]
+    if expected.kind == NFS4_ACL && posix_acl::read(fd, Slot::Access).is_ok() {
+        return true;
+    }
+    read_acl(fd, Slot::Access).is_err_and(|err| err.kind() == io::ErrorKind::Unsupported)
 }
 
 pub(crate) fn acl_present(fd: BorrowedFd<'_>, slot: Slot) -> bool {
-    matches!(posix_acl::read(fd, slot), Ok(Some(_)))
+    matches!(read_acl(fd, slot), Ok(Some(_)))
 }
 
 pub(crate) fn clear_acl(fd: BorrowedFd<'_>, slot: Slot) -> bool {
-    if acl_absent(fd, slot) {
-        return true;
+    match read_acl(fd, slot) {
+        Ok(None) => return true,
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => return true,
+        Ok(Some((kind, _))) if kind == POSIX_ACCESS || kind == POSIX_DEFAULT => {
+            let _ = posix_acl::remove(fd, slot);
+        }
+        _ if slot == Slot::Default => {
+            let _ = posix_acl::remove(fd, slot);
+        }
+        _ => clear_native_access(fd),
     }
-    // The read-back, not the remove's result, decides whether it is gone.
-    match posix_acl::remove(fd, slot) {
-        Ok(()) | Err(_) => acl_absent(fd, slot),
+    acl_absent(fd, slot)
+}
+
+#[cfg(target_os = "macos")]
+fn clear_native_access(fd: BorrowedFd<'_>) {
+    let _ = platform::take_macos(fd);
+}
+
+#[cfg(target_os = "freebsd")]
+fn clear_native_access(fd: BorrowedFd<'_>) {
+    let _ = platform::take_nfs4(fd);
+}
+
+#[cfg(target_os = "linux")]
+fn clear_native_access(fd: BorrowedFd<'_>) {
+    use super::nfs4;
+
+    // Preserve the POSIX removal path on a volume where the read failed.
+    if !posix_acl::read(fd, Slot::Access).is_err_and(|err| platform::unsupported(&err)) {
+        let _ = posix_acl::remove(fd, Slot::Access);
+        return;
+    }
+    let _ = platform::remove(fd, nfs4::NAME);
+    if !acl_absent(fd, Slot::Access)
+        && let Ok(stat) = rustix::fs::fstat(fd)
+    {
+        let directory = rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir();
+        if let Some(value) = nfs4::of_mode(stat.st_mode, directory) {
+            let _ = platform::set(fd, nfs4::NAME, &value);
+        }
     }
 }
 
@@ -633,17 +780,17 @@ pub(crate) fn acl_matches(fd: BorrowedFd<'_>, slot: Slot, expected: Option<Acl<'
     let Some(expected) = expected else {
         return acl_absent(fd, slot);
     };
-    expected.slot() == Some(slot)
-        && compare_acl(fd, slot, expected.value, |actual, expected| {
-            actual == expected
-        })
+    expected.slot() == Some(slot) && compare_acl(fd, slot, expected, |a, b| a == b)
 }
 
-/// Whether the entry has this access ACL, or had it before a stopped restore
-/// closed it.
+/// A whole list must match byte for byte. A POSIX list may have had its
+/// owner entry or mask narrowed by a stopped restore.
 pub(crate) fn same_access(fd: BorrowedFd<'_>, expected: Acl<'_>) -> bool {
+    if expected.whole() {
+        return acl_matches(fd, Slot::Access, Some(expected));
+    }
     expected.slot() == Some(Slot::Access)
-        && compare_acl(fd, Slot::Access, expected.value, posix::same_access)
+        && compare_acl(fd, Slot::Access, expected, posix::same_access)
 }
 
 /// The group and other bits of a plain mode that lets in nobody whom this ACL
@@ -663,14 +810,19 @@ pub(crate) fn access_with_mode(acl: &[u8], mode: u32) -> Vec<u8> {
 fn compare_acl(
     fd: BorrowedFd<'_>,
     slot: Slot,
-    expected: &[u8],
+    expected: Acl<'_>,
     compare: impl FnOnce(&[u8], &[u8]) -> bool,
 ) -> bool {
-    let Ok(Some(mut actual)) = posix_acl::read(fd, slot) else {
+    let Ok(Some((kind, mut actual))) = read_acl(fd, slot) else {
         return false;
     };
-    posix::sort_named(&mut actual);
-    compare(&actual, expected)
+    if kind != expected.kind {
+        return false;
+    }
+    if !expected.whole() {
+        posix::sort_named(&mut actual);
+    }
+    compare(&actual, expected.value)
 }
 
 /// Whether the ACL of the entry, with the mode it has or `at` another one,
@@ -683,6 +835,9 @@ pub(crate) fn acl_grants_more(
     mode: u32,
     recorded_ids: (u32, u32),
 ) -> bool {
+    if recorded.is_some_and(Acl::whole) {
+        return false;
+    }
     let mut raw = match posix_acl::read(fd, Slot::Access) {
         Ok(Some(raw)) => raw,
         Ok(None) => return false,
@@ -708,9 +863,20 @@ fn set_acl(fd: BorrowedFd<'_>, acl: Acl<'_>) -> io::Result<()> {
     if SPACE_FOR_ACL.get() && platform::get(fd, b"user.crowds-acl", &mut []).is_ok() {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
-    match acl.slot() {
-        Some(slot) => posix_acl::set(fd, slot, acl.value),
-        None => Err(io::ErrorKind::Unsupported.into()),
+    match acl.kind {
+        POSIX_ACCESS => posix_acl::set(fd, Slot::Access, acl.value),
+        POSIX_DEFAULT => posix_acl::set(fd, Slot::Default, acl.value),
+        #[cfg(target_os = "macos")]
+        MACOS_ACL => platform::give_macos(fd, acl.value),
+        #[cfg(target_os = "freebsd")]
+        NFS4_ACL => platform::give_nfs4(fd, acl.value),
+        #[cfg(target_os = "linux")]
+        NFS4_ACL
+            if posix_acl::read(fd, Slot::Access).is_err_and(|err| platform::unsupported(&err)) =>
+        {
+            platform::set(fd, super::nfs4::NAME, acl.value)
+        }
+        _ => Err(io::ErrorKind::Unsupported.into()),
     }
 }
 

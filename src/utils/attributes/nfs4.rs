@@ -90,6 +90,40 @@ fn as_the_mode(allowed: u32, denied: u32, owner: bool, class: u32, directory: bo
         && denied & !(if owner { usual } else { usual | OWNER }) == 0
 }
 
+/// A mode-only list for servers that require setting an ACL to remove one.
+#[cfg(target_os = "linux")]
+pub(super) fn of_mode(mode: u32, directory: bool) -> Option<Vec<u8>> {
+    let deletes = if directory { DELETE_CHILD } else { 0 };
+    let all = MODE | deletes;
+    let [owner, group, other] = [mode >> 6, mode >> 3, mode].map(|class| {
+        [(4, READ), (2, WRITE | deletes), (1, EXECUTE)]
+            .into_iter()
+            .filter(|(bit, _)| class & bit != 0)
+            .map(|(_, right)| right)
+            .sum::<u32>()
+    });
+    let entries = [
+        (0, 0, owner | EVERYBODY | OWNER, b"OWNER@".as_slice()),
+        (1, 0, all & !owner, b"OWNER@"),
+        (0, 0x40, group | EVERYBODY, b"GROUP@"),
+        (1, 0x40, all & !group, b"GROUP@"),
+        (0, 0, other | EVERYBODY, b"EVERYONE@"),
+    ];
+    let mut stored = u32::try_from(entries.len()).ok()?.to_be_bytes().to_vec();
+    for (kind, flags, mask, who) in entries {
+        acl_items::push_ace(
+            &mut stored,
+            &Ace {
+                kind,
+                flags,
+                mask,
+                who,
+            },
+        )?;
+    }
+    Some(stored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +152,23 @@ mod tests {
             .filter(|(bit, _)| class & bit != 0)
             .map(|(_, rights)| rights)
             .sum()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replacement_list_says_only_what_the_mode_says() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        for mode in 0..=0o777 {
+            for directory in [false, true] {
+                let value = of_mode(mode, directory).context("mode-only ACL")?;
+                assert!(mode_only(&value, mode, directory));
+                for bit in 0..9 {
+                    assert!(!mode_only(&value, mode ^ (1 << bit), directory));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

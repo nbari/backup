@@ -53,6 +53,7 @@ use super::{
     plan::Plan,
 };
 use crate::utils::{
+    attributes::{encoding::NFS4_ACL, restore::Acl},
     durability,
     format::escaped_path,
     stat::{Attributes, Special},
@@ -73,7 +74,7 @@ use std::{
     fs::File,
     io,
     os::{
-        fd::AsFd,
+        fd::{AsFd, BorrowedFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::{Path, PathBuf},
@@ -146,7 +147,7 @@ pub(super) struct Origin {
     directory: OwnedFd,
     name: OsString,
     inode: Inode,
-    _held: File,
+    held: File,
 }
 
 /// What became of a link or a pipe that was to be made.
@@ -352,15 +353,16 @@ struct Files {
     found: HashSet<Inode>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 struct TakenDirectory {
     mode: u32,
     /// It had the access ACL on record, before it was closed.
     had_access: bool,
     had_owner_and_time: bool,
+    compared_before_close: Option<Problems>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 enum DirectoryWrite {
     New,
     Replace,
@@ -768,7 +770,8 @@ impl Output {
         let stat = fstat(&file)?;
         ensure!(
             FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-                && inode_of(&stat) == parked.file.inode,
+                && inode_of(&stat) == parked.file.inode
+                && metadata::no_inherited(file.as_fd()),
             "the temporary file changed during the restore"
         );
         Ok(self.staged(directory, name.clone(), staging, parked.file.clone(), file))
@@ -778,19 +781,7 @@ impl Output {
         let (_, parents) = names
             .split_last()
             .ok_or_else(|| anyhow!("there is no file name"))?;
-        let (directory, _) = self.walk(parents, false)?;
-        ensure!(
-            inode_of(&fstat(&directory)?) == parked.parent,
-            "the directory of the file changed during the restore"
-        );
-        let stat = statat(&directory, &parked.private.name, AtFlags::SYMLINK_NOFOLLOW)?;
-        ensure!(
-            inode_of(&stat) == parked.private.inode
-                && FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-                && (self.wider_modes || !gives_more(permissions_of(&stat), 0o700)),
-            "the temporary directory changed during the restore"
-        );
-        Ok(())
+        self.reopen_staging(parents, parked).map(drop)
     }
 
     fn reopen_staging(
@@ -808,6 +799,7 @@ impl Output {
         let stat = fstat(&fd)?;
         ensure!(
             inode_of(&stat) == parked.private.inode
+                && metadata::no_inherited(fd.as_fd())
                 && (self.wider_modes || !gives_more(permissions_of(&stat), 0o700)),
             "the temporary directory changed during the restore"
         );
@@ -869,6 +861,9 @@ impl Output {
             return Ok(Linked::Exists);
         }
 
+        if metadata::file_denies_delete(origin.held.as_fd()) {
+            return Ok(Linked::Apart("its access ACL denies deletion".to_owned()));
+        }
         let staging = match self.staging_in(&directory, &so_far) {
             Ok(staging) => staging,
             Err(err) => return Ok(Linked::Apart(format!("{err:#}"))),
@@ -1049,7 +1044,7 @@ impl Output {
             // no modes: nothing is written into it then unless that is asked.
             // It is removed again: a restore that tries again makes it again,
             // and checks it again.
-            if made && !self.wider_modes && gives_more(permissions_of(&stat), 0o700) {
+            if made && !self.wider_modes && gives_more(permissions_of(&fstat(&next)?), 0o700) {
                 let left = match remove_directory(&directory, parent, inode) {
                     Ok(()) => String::new(),
                     Err(err) => format!(" (and it was not removed: {err})"),
@@ -1103,12 +1098,19 @@ impl Output {
         let stat = fstat(&directory)?;
         let inode = inode_of(&stat);
         if self.files().made.contains(&inode) {
-            if metadata.is_none() {
+            if metadata.is_none_or(Metadata::uses_whole) {
                 private_directory(&directory, &stat)?;
             }
             return Ok((inode, Found::Made));
         }
-        let now = permissions_of(&stat);
+        let mut now = permissions_of(&stat);
+        let root = rustix::process::geteuid().is_root();
+        let mut before = TakenDirectory {
+            mode: now,
+            had_access: false,
+            had_owner_and_time: as_restored(&stat, attributes, root, false),
+            compared_before_close: None,
+        };
         let mut recorded = mode_for(attributes, stat.st_uid, stat.st_gid);
         if selected && metadata.is_none() {
             recorded &= 0o700;
@@ -1119,43 +1121,107 @@ impl Output {
             recorded = metadata.mode_without_acl(directory.as_fd(), attributes, &stat, recorded);
         }
         let taken = selected && (self.overwrite || is_own(&stat, attributes));
-        if !taken {
-            // Kept as it is, it has to keep what is restored into it from
-            // those it was kept from.
-            // Above what is selected, with `wider_modes`, it is taken as it
-            // is, and told.
+        let whole = metadata::whole_access(directory.as_fd())?;
+        if let Some((kind, value)) = whole {
+            if taken && self.overwrite {
+                let file = File::from(directory.try_clone()?);
+                before.compared_before_close =
+                    metadata.map(|metadata| metadata.compare(&file, attributes, &stat, true).1);
+                let private = Attributes {
+                    mode: 0o700,
+                    ..*attributes
+                };
+                Metadata::close_whole(&file, &private)?;
+                now = permissions_of(&fstat(&directory)?);
+            } else {
+                let acl = Acl {
+                    kind,
+                    value: &value,
+                };
+                let same = metadata
+                    .is_some_and(|metadata| metadata.recorded_whole(acl, attributes, &stat));
+                let wider = gives_more(now, recorded);
+                if !same && !acl.deny_only() {
+                    return Err(directory_too_wide(now, recorded, true, selected));
+                }
+                if !taken {
+                    if wider
+                        && (selected
+                            || !self.wider_modes
+                            || metadata.is_some_and(Metadata::uses_whole))
+                    {
+                        return Err(directory_too_wide(now, recorded, false, selected));
+                    }
+                    return self.keep_directory(&directory, &stat, above, wider);
+                }
+                if kind == NFS4_ACL {
+                    if wider {
+                        return Err(directory_too_wide(now, recorded, true, selected));
+                    }
+                } else if wider || (!root && now & 0o700 != 0o700) {
+                    let mode = directory_filling_mode(now, recorded, root);
+                    rustix::fs::fchmod(&directory, as_mode(mode))?;
+                    let actual = permissions_of(&fstat(&directory)?);
+                    if gives_more(actual, mode) {
+                        return Err(directory_too_wide(actual, recorded, false, selected));
+                    }
+                }
+                self.files().taken.insert(inode, before);
+                return self.keep_directory(&directory, &stat, above, false);
+            }
+        } else if !taken {
             let wider_acl = metadata.is_some_and(|metadata| {
                 metadata.wider_access_acl(directory.as_fd(), None, attributes, &stat)
             });
             let wider = gives_more(now, recorded) || wider_acl;
-            if wider && (selected || !self.wider_modes) {
-                let remedy = if selected {
-                    "--overwrite gives it its own"
-                } else {
-                    "a restore of the directory itself with --overwrite gives it its own"
-                };
-                let cause = if wider_acl { "its access ACL " } else { "" };
-                return Err(anyhow!(
-                    "it exists, and {cause}gives others more than on record (mode {now:04o}, on record \
-                     {recorded:04o}), so nothing is restored into it; {remedy}"
-                ));
+            if wider
+                && (selected || !self.wider_modes || metadata.is_some_and(Metadata::uses_whole))
+            {
+                return Err(directory_too_wide(now, recorded, wider_acl, selected));
             }
-            let opened = match above {
-                Some(next) => self.open_to_owner(&directory, &stat, next)?,
-                None => None,
-            };
-            return Ok((
-                inode,
-                Found::Existing {
-                    wider: wider.then_some(Taken {
-                        mode: now,
-                        owner: (stat.st_uid, stat.st_gid),
-                    }),
-                    opened,
-                },
-            ));
+            return self.keep_directory(&directory, &stat, above, wider);
+        } else {
+            before.had_access =
+                metadata.is_some_and(|metadata| metadata.has_access(directory.as_fd()));
         }
-        let had_access = metadata.is_some_and(|metadata| metadata.has_access(directory.as_fd()));
+
+        self.prepare_taken_directory(&directory, &stat, now, recorded, attributes, metadata)?;
+        self.files().taken.insert(inode, before);
+        self.keep_directory(&directory, &stat, above, false)
+    }
+
+    fn keep_directory(
+        &self,
+        directory: &OwnedFd,
+        stat: &rustix::fs::Stat,
+        above: Option<&OsStr>,
+        wider: bool,
+    ) -> Result<(Inode, Found)> {
+        let opened = match above {
+            Some(next) => self.open_to_owner(directory, stat, next)?,
+            None => None,
+        };
+        Ok((
+            inode_of(stat),
+            Found::Existing {
+                wider: wider.then_some(Taken {
+                    mode: permissions_of(stat),
+                    owner: (stat.st_uid, stat.st_gid),
+                }),
+                opened,
+            },
+        ))
+    }
+
+    fn prepare_taken_directory(
+        &self,
+        directory: &OwnedFd,
+        stat: &rustix::fs::Stat,
+        now: u32,
+        recorded: u32,
+        attributes: &Attributes,
+        metadata: Option<&Metadata>,
+    ) -> Result<()> {
         // Taken, it takes its attributes at the end. Until then it
         // gives nobody but its owner more than the mode on record, with the
         // sticky bit it has or is to have; and its owner may write in it, so
@@ -1163,19 +1229,12 @@ impl Output {
         // it made gave such a directory its mode, which may not let it).
         // Root needs no such mode to write.
         // Its set-id bits are left to the settle: they give nobody access.
-        let mut mode = now & (recorded | 0o7700);
-        // The sticky bit it is to have, where others may write in it.
-        if mode & 0o022 != 0 {
-            mode |= recorded & 0o1000;
-        }
         let root = rustix::process::geteuid().is_root();
-        if !root {
-            mode |= 0o700;
-        }
+        let mut mode = directory_filling_mode(now, recorded, root);
         mode = metadata::closed_with_its_mask(directory.as_fd(), now, mode);
         // Nor an ACL that gives somebody more, until it is settled.
         if metadata.is_none_or(|metadata| {
-            metadata.wider_access_acl(directory.as_fd(), Some(mode), attributes, &stat)
+            metadata.wider_access_acl(directory.as_fd(), Some(mode), attributes, stat)
         }) {
             mode &= if metadata.is_none() { 0o700 } else { 0o1700 };
         }
@@ -1183,38 +1242,26 @@ impl Output {
             || (!root && now & 0o700 != 0o700)
             || (metadata.is_none() && now != mode)
         {
-            rustix::fs::fchmod(&directory, as_mode(mode))
+            rustix::fs::fchmod(directory, as_mode(mode))
                 // FreeBSD keeps no set-group-id bit for a group the owner has left.
                 .or_else(|err| match mode & 0o1777 {
-                    plain if plain != mode => rustix::fs::fchmod(&directory, as_mode(plain)),
+                    plain if plain != mode => rustix::fs::fchmod(directory, as_mode(plain)),
                     _ => Err(err),
                 })
                 .map_err(|err| anyhow!("cannot write in it: {err}"))?;
-            let taken = permissions_of(&fstat(&directory)?);
+            let taken = permissions_of(&fstat(directory)?);
             // With `wider_modes`, a volume that keeps no modes is taken as it
             // is: the settle tells the directory as wider.
-            if gives_more(taken, mode) && (!self.wider_modes || metadata.is_none()) {
+            if gives_more(taken, mode)
+                && (!self.wider_modes || metadata.is_none_or(Metadata::uses_whole))
+            {
                 return Err(anyhow!(
                     "it keeps a wider mode ({taken:04o}) than it was given ({mode:04o}), so \
                      nothing is restored into it"
                 ));
             }
         }
-        self.files().taken.insert(
-            inode,
-            TakenDirectory {
-                mode: now,
-                had_access,
-                had_owner_and_time: as_restored(&stat, attributes, root, false),
-            },
-        );
-        Ok((
-            inode,
-            Found::Existing {
-                wider: None,
-                opened: None,
-            },
-        ))
+        Ok(())
     }
 
     pub(super) fn keep_directory_private(&self, names: &[OsString], made: Inode) -> Result<()> {
@@ -1227,6 +1274,9 @@ impl Output {
         let files = self.files();
         if files.made.contains(&made) || files.taken.contains_key(&made) {
             drop(files);
+            if has_nfs4_acl(directory.as_fd())? {
+                return Err(directory_too_wide(permissions_of(&stat), 0o700, true, true));
+            }
             let result = private_directory(&directory, &stat);
             self.directories
                 .sync_metadata(File::from(directory), self.root_path.join(path));
@@ -1247,6 +1297,10 @@ impl Output {
         let at = inode_of(&fstat(directory)?);
         let mut stagings = self.stagings.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((staging, users)) = stagings.get_mut(&at) {
+            ensure!(
+                metadata::no_inherited(staging.private.fd.as_fd()),
+                "the temporary directory changed during the restore"
+            );
             *users += 1;
             return Ok(staging.clone());
         }
@@ -1352,6 +1406,9 @@ impl Output {
         {
             return Ok(None);
         }
+        if has_nfs4_acl(directory.as_fd())? {
+            return Err(directory_too_wide(now, now | 0o700, true, false));
+        }
         // A change of mode by an owner who is not of its group takes its
         // set-group-id bit away, and the mode given back would not have it.
         if now & 0o2000 != 0 && !is_of_group(stat.st_gid) {
@@ -1394,11 +1451,19 @@ impl Output {
     /// does not take it.
     pub(super) fn put_back_mode(&self, names: &[OsString], made: Inode, before: u32) -> Result<()> {
         let (directory, path) = self.walk(names, false)?;
-        if inode_of(&fstat(&directory)?) != made {
+        let stat = fstat(&directory)?;
+        if inode_of(&stat) != made {
             return Err(anyhow!(
                 "it is not the directory that was found: its directory was changed during the \
                  restore"
             ));
+        }
+        if has_nfs4_acl(directory.as_fd())? {
+            let now = permissions_of(&stat);
+            if now == before {
+                return Ok(());
+            }
+            return Err(directory_too_wide(now, before, true, false));
         }
         rustix::fs::fchmod(&directory, as_mode(before))
             .map_err(|err| anyhow!("cannot give it back its mode {before:04o}: {err}"))?;
@@ -1459,14 +1524,17 @@ impl Output {
             (!files.made.contains(&made), files.taken.get(&made).copied())
         };
         let directory = File::from(directory);
-        // One made by this restore holds no temporary directory of another.
-        let stale = if found {
-            self.stale_in(&directory)?
+        // Both parked files and shared stages must already have been closed.
+        // Check names again before installing a list that can strand a stage.
+        let withhold_if_left = metadata.blocks_staging();
+        let (stale, leftover) = if found || withhold_if_left {
+            self.staging_leftovers(&directory, withhold_if_left)?
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
-        if found && !self.overwrite && !(taken.is_some() && is_own(&stat, attributes)) {
+        let own = taken.filter(|_| is_own(&stat, attributes));
+        if found && !self.overwrite && own.is_none() {
             let (_, compared) = metadata.compare(&directory, attributes, &stat, true);
             let as_recorded = (stat.st_uid, stat.st_gid) == (attributes.uid, attributes.gid);
             let settled = if permissions_of(&stat) == wanted && (as_recorded || !owner) {
@@ -1475,6 +1543,26 @@ impl Output {
                 Settled::Differs
             };
             return Ok((settled, stale, compared));
+        }
+        if let Some(before) = own
+            && !self.overwrite
+            && let Some((kind, value)) = metadata::whole_access(directory.as_fd())?
+        {
+            let settled = settle_kept_whole_directory(
+                &directory,
+                &stat,
+                attributes,
+                metadata,
+                Acl {
+                    kind,
+                    value: &value,
+                },
+                before,
+            );
+            self.directories
+                .sync_metadata(directory, self.root_path.join(path));
+            let (settled, problems) = settled?;
+            return Ok((settled, stale, problems));
         }
         // Given them now when it did not have them when it was found: what
         // this restore changed in it meanwhile is not a change.
@@ -1502,20 +1590,19 @@ impl Output {
         } else {
             DirectoryWrite::New
         };
-        let compared = if policy == DirectoryWrite::Replace {
-            metadata.compare(&directory, attributes, &stat, true).1
+        let compared = if matches!(policy, DirectoryWrite::Replace) {
+            taken
+                .and_then(|before| before.compared_before_close)
+                .unwrap_or_else(|| metadata.compare(&directory, attributes, &stat, true).1)
         } else {
             Problems::default()
         };
-        let applied = self.apply_directory(&directory, attributes, owner, metadata, policy);
+        let applied =
+            self.apply_directory(&directory, attributes, owner, metadata, policy, leftover);
         self.directories
             .sync_metadata(directory, self.root_path.join(path));
         let (applied, problems, target_mode, added) = applied?;
-        let problems = if self.overwrite {
-            problems.corrected(compared)
-        } else {
-            problems
-        };
+        let problems = problems.corrected(compared);
         let settled = if found {
             Settled::Found {
                 given: applied,
@@ -1534,31 +1621,38 @@ impl Output {
         owner: bool,
         metadata: &Metadata,
         policy: DirectoryWrite,
+        leftover: bool,
     ) -> Result<(Given, Problems, u32, bool)> {
         let preserve = matches!(policy, DirectoryWrite::Fill(_));
-        let (applied, problems, mode, added) =
-            match apply_extended(directory, attributes, owner, metadata, Some(policy)) {
-                Ok(applied) => applied,
-                // A step after its mode may have failed: it is left no wider
-                // than it was while it was filled.
-                Err(err) => {
-                    // One whose mode cannot be read is taken as wider.
-                    let wider = fstat(directory).map_or(true, |now| {
-                        let asked = mode_for(attributes, now.st_uid, now.st_gid);
-                        matches!(
-                            given(&now, asked, (attributes.uid, attributes.gid)),
-                            Given::Wider(_)
-                        )
-                    });
-                    if self.wider_modes || !wider {
-                        return Err(err);
-                    }
-                    return Err(anyhow!(
-                        "{err:#} (it may give more than on record{})",
-                        narrow(directory, 0o700)
-                    ));
+        let (applied, problems, mode, added) = match apply_extended(
+            directory,
+            attributes,
+            owner,
+            metadata,
+            Some(policy),
+            leftover,
+        ) {
+            Ok(applied) => applied,
+            // A step after its mode may have failed: it is left no wider
+            // than it was while it was filled.
+            Err(err) => {
+                // One whose mode cannot be read is taken as wider.
+                let wider = fstat(directory).map_or(true, |now| {
+                    let asked = mode_for(attributes, now.st_uid, now.st_gid);
+                    matches!(
+                        given(&now, asked, (attributes.uid, attributes.gid)),
+                        Given::Wider(_)
+                    )
+                });
+                if metadata.uses_whole() || self.wider_modes || !wider {
+                    return Err(err);
                 }
-            };
+                return Err(anyhow!(
+                    "{err:#} (it may give more than on record{})",
+                    narrow(directory, 0o700)
+                ));
+            }
+        };
         let applied = match applied {
             Given::Less(taken)
                 if !preserve && problems.access_fallback() && taken.mode & 0o6000 != 0 =>
@@ -1584,27 +1678,43 @@ impl Output {
     /// restore (see [`Output::temporary_name`]): one that was stopped left
     /// them, or one that still runs has them. Nothing tells which, so they
     /// are left as they are.
-    fn stale_in(&self, directory: &impl AsFd) -> Result<Vec<OsString>> {
+    fn staging_leftovers(
+        &self,
+        directory: &impl AsFd,
+        check_own: bool,
+    ) -> Result<(Vec<OsString>, bool)> {
         let own = self.temporary_name(0);
         let own = own
             .as_bytes()
             .get(..TEMPORARY_PREFIX.len() + 33)
             .unwrap_or_default();
         let mut stale = Vec::new();
+        let mut own_left = false;
         for entry in rustix::fs::Dir::read_from(directory)? {
             let entry = entry?;
             let name = OsStr::from_bytes(entry.file_name().to_bytes());
-            if !is_temporary_name(name) || name.as_bytes().starts_with(own) {
+            if !is_temporary_name(name) {
                 continue;
             }
-            if statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
-            {
-                stale.push(name.to_os_string());
+            let ours = name.as_bytes().starts_with(own);
+            if ours && !check_own {
+                continue;
+            }
+            match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+                    if ours {
+                        own_left = true;
+                    } else {
+                        stale.push(name.to_os_string());
+                    }
+                }
+                Err(err) if check_own && err != Errno::NOENT => own_left = true,
+                _ => {}
             }
         }
         stale.sort();
-        Ok(stale)
+        let leftover = own_left || !stale.is_empty();
+        Ok((stale, leftover))
     }
 
     /// Make the link or the pipe `special` that `names` leads to from the
@@ -1748,19 +1858,23 @@ impl Output {
 
     /// The volume of `directory` and the owner it gives a new directory.
     fn owner_of_a_new_directory(&self, directory: &OwnedFd) -> Result<(i128, u32)> {
+        check_staging_acl(directory.as_fd())?;
         for _ in 0..TEMPORARY_NAMES_TRIED {
             let name = self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed));
             match mkdirat(directory, &name, DIRECTORY_MODE) {
                 Ok(()) => {
                     let flags =
                         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                    let (stat, _held) = openat(directory, &name, flags, Mode::empty())
+                    let (stat, held) = openat(directory, &name, flags, Mode::empty())
                         .and_then(|opened| Ok((fstat(&opened)?, opened)))
                         .map_err(|err| anyhow!(
                             "cannot tell who owns what is made: {err} (the temporary directory {} is left)",
                             escaped_path(Path::new(&name))
                         ))?;
                     let inode = inode_of(&stat);
+                    if !metadata::clear_inherited(held.as_fd()) {
+                        return Err(unremoved_acl(directory, &name, inode));
+                    }
                     remove_directory(directory, &name, inode).map_err(|err| {
                         anyhow!(
                             "the temporary directory {} was not removed: {err}",
@@ -1780,6 +1894,7 @@ impl Output {
     /// nobody but the restorer (and root) may write in, and open it: what is
     /// made in it keeps its name until it is moved out.
     fn create_private(&self, directory: &OwnedFd) -> Result<Private> {
+        check_staging_acl(directory.as_fd())?;
         let mut files = self.files();
         for _ in 0..TEMPORARY_NAMES_TRIED {
             let name = self.temporary_name(self.sequence.fetch_add(1, Ordering::Relaxed));
@@ -1827,6 +1942,7 @@ impl Output {
                 return Err(unremoved_acl(directory, &name, inode));
             }
             // Nobody else may write in it, whatever a default ACL gave.
+            let stat = fstat(&fd)?;
             let alone = |stat: &rustix::fs::Stat| !gives_more(permissions_of(stat), 0o700);
             // A mode the volume does not keep, or a change of mode it
             // refuses, is what `wider_modes` takes; anything else fails.
@@ -2177,7 +2293,14 @@ impl Output {
                         }
                     };
                     let inode = inode_of(&stat);
-                    if !self.wider_modes && gives_more(permissions_of(&stat), 0o600) {
+                    if !metadata::clear_inherited(file.as_fd()) {
+                        let removed = remove_own(private, &name, inode);
+                        return Err(left(
+                            anyhow!("its inherited access ACL could not be removed"),
+                            removed,
+                        ));
+                    }
+                    if !self.wider_modes && gives_more(permissions_of(&fstat(&file)?), 0o600) {
                         let removed = remove_own(private, &name, inode);
                         return Err(left(anyhow!("{WIDER}"), removed));
                     }
@@ -2497,16 +2620,19 @@ fn as_restored(stat: &rustix::fs::Stat, attributes: &Attributes, owner: bool, mo
         rustix::process::geteuid().as_raw()
     };
     let group = stat.st_gid == attributes.gid || (!owner && !is_of_group(attributes.gid));
-    // The types of these differ from one system to the other.
-    let modified = (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec));
     stat.st_uid == user
         && group
         && (!mode || permissions_of(stat) == mode_for(attributes, stat.st_uid, stat.st_gid))
-        && modified
-            == (
-                i128::from(attributes.mtime_sec),
-                i128::from(attributes.mtime_nsec),
-            )
+        && has_mtime(stat, attributes)
+}
+
+fn has_mtime(stat: &rustix::fs::Stat, attributes: &Attributes) -> bool {
+    // The types of the stat fields differ from one system to the other.
+    (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec))
+        == (
+            i128::from(attributes.mtime_sec),
+            i128::from(attributes.mtime_nsec),
+        )
 }
 
 /// Whether the directory that `stat` tells of, which was there, is the
@@ -2560,6 +2686,52 @@ fn as_mode(mode: u32) -> Mode {
 /// does not: a permission, or the protection of the sticky bit.
 fn gives_more(now: u32, wanted: u32) -> bool {
     now & 0o077 & !wanted != 0 || (wanted & 0o1000 != 0 && now & 0o1000 == 0 && now & 0o022 != 0)
+}
+
+fn directory_filling_mode(now: u32, recorded: u32, root: bool) -> u32 {
+    let mut mode = now & (recorded | 0o7700);
+    if mode & 0o022 != 0 {
+        mode |= recorded & 0o1000;
+    }
+    if !root {
+        mode |= 0o700;
+    }
+    mode
+}
+
+fn check_staging_acl(fd: BorrowedFd<'_>) -> Result<()> {
+    if cfg!(target_os = "macos")
+        && let Some((kind, value)) = metadata::whole_access(fd)?
+        && (Acl {
+            kind,
+            value: &value,
+        })
+        .blocks_staging()
+        // It may deny somebody else, or allow the restorer first.
+        && !crate::utils::attributes::restore::may_change_children(fd)
+    {
+        return Err(anyhow!(
+            "Remove the macOS ACL denial of adding entries or deleting children before restoring here."
+        ));
+    }
+    Ok(())
+}
+
+fn has_nfs4_acl(fd: BorrowedFd<'_>) -> Result<bool> {
+    Ok(metadata::whole_access(fd)?.is_some_and(|(kind, _)| kind == NFS4_ACL))
+}
+
+fn directory_too_wide(now: u32, recorded: u32, acl: bool, selected: bool) -> anyhow::Error {
+    let remedy = if selected {
+        "--overwrite gives it its own"
+    } else {
+        "a restore of the directory itself with --overwrite gives it its own"
+    };
+    let cause = if acl { "its access ACL " } else { "" };
+    anyhow!(
+        "it exists, and {cause}gives others more than on record (mode {now:04o}, on record \
+         {recorded:04o}), so nothing is restored into it; {remedy}"
+    )
 }
 
 fn private_directory(directory: &OwnedFd, stat: &rustix::fs::Stat) -> Result<()> {
@@ -2632,7 +2804,7 @@ impl Existing {
             directory: self.directory.try_clone()?,
             name: self.name.clone(),
             inode: self.inode,
-            _held: self.file.try_clone()?,
+            held: self.file.try_clone()?,
         })
     }
 
@@ -2730,7 +2902,7 @@ impl Staged {
             directory: self.directory.try_clone()?,
             name: self.name.clone(),
             inode: self.temporary.inode,
-            _held: self.file.try_clone()?,
+            held: self.file.try_clone()?,
         })
     }
 
@@ -2754,7 +2926,7 @@ impl Staged {
         metadata: &Metadata,
     ) -> Result<(Given, Problems)> {
         let (applied, problems, _, _) =
-            apply_extended(&self.file, attributes, owner, metadata, None)?;
+            apply_extended(&self.file, attributes, owner, metadata, None, false)?;
         if let Given::Wider(taken) = applied
             && !self.output.wider_modes
         {
@@ -2766,25 +2938,62 @@ impl Staged {
         Ok((applied, problems))
     }
 
+    pub(super) fn publish_metadata(
+        self,
+        len: u64,
+        attributes: &Attributes,
+        owner: bool,
+        metadata: &Metadata,
+    ) -> Result<(Written, Given, Problems)> {
+        let mut applied = match self.apply_metadata(attributes, owner, metadata) {
+            Ok(applied) => applied,
+            Err(err) => {
+                return Err(match self.discard() {
+                    Ok(()) => err,
+                    Err(left) => anyhow!("{err:#} (and {left:#})"),
+                });
+            }
+        };
+        let written = self.publish_with(len, Some((attributes, metadata)), &mut applied)?;
+        Ok((written, applied.0, applied.1))
+    }
+
     /// Put the file in place: it has its content, `len` bytes of it.
     ///
     /// # Errors
     /// Returns an error if the file cannot be synced or put in place, if
     /// something that is not replaced has its name, or if its temporary file
     /// could not be removed.
-    pub(super) fn publish(mut self, len: u64) -> Result<Written> {
-        let output = self.output.clone();
-        // Whether the temporary name is the file's no more: it was moved.
+    #[cfg(test)]
+    pub(super) fn publish(self, len: u64) -> Result<Written> {
+        self.publish_with(len, None, &mut (Given::Whole, Problems::default()))
+    }
+
+    fn publish_with(
+        mut self,
+        len: u64,
+        access: Option<(&Attributes, &Metadata)>,
+        applied: &mut (Given, Problems),
+    ) -> Result<Written> {
+        let late = access.is_some_and(|(_, metadata)| metadata.late_file_acl());
         let mut moved = false;
-        let placed = output.put_in_place(
-            &self.staging.private,
-            &self.directory,
-            Some(&self.file),
-            &self.temporary,
-            &self.name,
-            FileType::RegularFile,
-            &mut moved,
-        );
+        let mut placed = self.place(&mut moved);
+        // An NFS server can refuse publication with the list in place. Only
+        // retry if the staged inode still has just its private name.
+        if !moved
+            && placed.is_err()
+            && let Some((wanted, metadata)) = access
+            && metadata.uses_whole()
+            && self.only_private_name()
+            && has_nfs4_acl(self.file.as_fd()).unwrap_or(false)
+        {
+            placed = match self.private_fallback(wanted, applied) {
+                Ok(()) => self.place(&mut moved),
+                Err(err) => placed.context(err),
+            };
+        }
+        // After a link, giving a delete denial before removing the temporary
+        // name would prevent its removal.
         if let Err(err) = self.remove_temporary(moved) {
             let left = escaped_path(&self.temporary_path());
             let Err(cause) = placed else {
@@ -2798,16 +3007,66 @@ impl Staged {
                         format!("the temporary file {left} was not removed: {err}"),
                     ));
                 return Ok(match placed? {
-                    Published::Linked | Published::Renamed => Written::Restored(len),
+                    Published::Linked | Published::Renamed => {
+                        if late {
+                            applied.1.note_private();
+                        }
+                        Written::Restored(len)
+                    }
                     Published::Taken => Written::Exists,
                 });
             };
             return Err(anyhow!("{cause} (and {left} was not removed: {err})"));
         }
         match placed? {
-            Published::Linked | Published::Renamed => Ok(Written::Restored(len)),
+            Published::Linked | Published::Renamed => {
+                if let Some((wanted, metadata)) = access.filter(|_| late) {
+                    self.finish_late_access(wanted, metadata, applied)?;
+                }
+                Ok(Written::Restored(len))
+            }
             Published::Taken => Ok(Written::Exists),
         }
+    }
+
+    fn place(&self, moved: &mut bool) -> Result<Published> {
+        self.output.put_in_place(
+            &self.staging.private,
+            &self.directory,
+            Some(&self.file),
+            &self.temporary,
+            &self.name,
+            FileType::RegularFile,
+            moved,
+        )
+    }
+
+    fn only_private_name(&self) -> bool {
+        fstat(self.file.as_fd()).is_ok_and(|stat| stat.st_nlink == 1)
+            && statat(
+                &self.staging.private.fd,
+                &self.temporary.name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .is_ok_and(|stat| inode_of(&stat) == self.temporary.inode)
+    }
+
+    fn private_fallback(&self, wanted: &Attributes, applied: &mut (Given, Problems)) -> Result<()> {
+        let mode = Metadata::close_whole(&self.file, wanted)?;
+        applied.0 = given(&fstat(self.file.as_fd())?, mode, (wanted.uid, wanted.gid));
+        applied.1.note_private();
+        Ok(())
+    }
+
+    fn finish_late_access(
+        &self,
+        wanted: &Attributes,
+        metadata: &Metadata,
+        applied: &mut (Given, Problems),
+    ) -> Result<()> {
+        let mode = metadata.finish_whole(&self.file, wanted, &mut applied.1, false)?;
+        applied.0 = given(&fstat(self.file.as_fd())?, mode, (wanted.uid, wanted.gid));
+        Ok(durability::sync(self.file.as_fd())?)
     }
 
     /// Remove the temporary file: what was written to it is not restored.
@@ -3058,7 +3317,10 @@ fn open_root(
                 if made && !metadata::clear_inherited(made_directory.as_fd()) {
                     return Err(unremoved_acl(&directory, name, inode));
                 }
-                if made && !wider_modes && gives_more(permissions_of(&stat), 0o700) {
+                if made
+                    && !wider_modes
+                    && gives_more(permissions_of(&fstat(&made_directory)?), 0o700)
+                {
                     // Nothing is left of a restore that does not begin.
                     return Err(match remove_directory(&directory, name, inode) {
                         Ok(()) => anyhow!("{WIDER}"),
@@ -3174,7 +3436,59 @@ fn unremoved_acl(parent: &OwnedFd, name: &OsStr, inode: Inode) -> anyhow::Error 
 /// system refuses: the mode is then given for whom it really is the file of
 /// ([`mode_for`]), and the entry is told as not its recorded owner's.
 fn apply(file: &File, attributes: &Attributes, owner: bool) -> Result<Given> {
-    Ok(apply_extended(file, attributes, owner, &Metadata::default(), None)?.0)
+    Ok(apply_extended(file, attributes, owner, &Metadata::default(), None, false)?.0)
+}
+
+fn settle_kept_whole_directory(
+    file: &File,
+    stat: &rustix::fs::Stat,
+    attributes: &Attributes,
+    metadata: &Metadata,
+    acl: Acl<'_>,
+    before: TakenDirectory,
+) -> Result<(Settled, Problems)> {
+    let same = metadata.recorded_whole(acl, attributes, stat);
+    let now = permissions_of(stat);
+    let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
+    if !same && !acl.deny_only() || acl.kind == NFS4_ACL && now != wanted {
+        return Ok((
+            Settled::Differs,
+            metadata.compare(file, attributes, stat, true).1,
+        ));
+    }
+    let mode = if same {
+        wanted
+    } else {
+        metadata.mode_without_acl(
+            file.as_fd(),
+            attributes,
+            stat,
+            wanted & (before.mode | 0o7700),
+        )
+    };
+    let (mut problems, added) = metadata.fill_plain(file.as_fd())?;
+    if !same {
+        problems.note_different_acl();
+    }
+    if now != mode {
+        // Only macOS reaches this chmod. NFSv4 mode changes can rewrite the ACL.
+        set_mode(file, mode)?;
+    }
+    if !has_mtime(stat, attributes) {
+        give_time(file, attributes)?;
+    }
+    let stat = fstat(file)?;
+    let applied = given(&stat, mode, (attributes.uid, attributes.gid));
+    if let Given::Wider(taken) = applied {
+        return Err(directory_too_wide(taken.mode, mode, false, true));
+    }
+    Ok((
+        Settled::Found {
+            given: applied,
+            changed: !before.had_owner_and_time || before.mode != mode || added,
+        },
+        problems,
+    ))
 }
 
 fn apply_extended(
@@ -3183,12 +3497,29 @@ fn apply_extended(
     owner: bool,
     metadata: &Metadata,
     directory: Option<DirectoryWrite>,
+    withhold_whole: bool,
 ) -> Result<(Given, Problems, u32, bool)> {
     let preserve = matches!(directory, Some(DirectoryWrite::Fill(_)));
-    let mut problems = if preserve {
-        Problems::default()
+    let whole = metadata.uses_whole() && (!preserve || metadata::without_acl(file));
+    let closed = Attributes {
+        mode: (attributes.mode & 0o7000) | if directory.is_some() { 0o700 } else { 0o600 },
+        ..*attributes
+    };
+    if whole {
+        Metadata::close_whole(file, &closed)?;
+    }
+    let (mut problems, mut added) = if preserve && whole {
+        metadata.fill_plain(file.as_fd())?
+    } else if preserve {
+        (Problems::default(), false)
     } else {
-        metadata.write_plain(file.as_fd(), directory == Some(DirectoryWrite::Replace))?
+        (
+            metadata.write_plain(
+                file.as_fd(),
+                matches!(directory, Some(DirectoryWrite::Replace)),
+            )?,
+            false,
+        )
     };
     let mut stat = fstat(file)?;
     let time_already = as_restored(&stat, attributes, owner, false);
@@ -3211,7 +3542,18 @@ fn apply_extended(
     if directory.is_some() && !preserve {
         metadata.write_default(file.as_fd(), &mut problems)?;
     }
-    let mut added = false;
+    if whole {
+        // chown can clear the recorded special bits. Restore only the ones
+        // that belong to the owner and group we could actually give.
+        let private = Metadata::close_whole(file, &closed)?;
+        give_time(file, attributes)?;
+        let mode = if directory.is_none() && metadata.late_file_acl() {
+            private
+        } else {
+            metadata.finish_whole(file, attributes, &mut problems, withhold_whole)?
+        };
+        return Ok((given(&fstat(file)?, mode, wanted), problems, mode, added));
+    }
     let mode = if FileType::from_raw_mode(stat.st_mode) == FileType::Fifo
         || (directory.is_some() && metadata.legacy())
     {
@@ -3229,10 +3571,14 @@ fn apply_extended(
     };
     let applied = given(&fstat(file)?, mode, wanted);
     if !preserve || !time_already {
-        file.set_times(std::fs::FileTimes::new().set_modified(modified(attributes)?))
-            .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
+        give_time(file, attributes)?;
     }
     Ok((applied, problems, mode, added))
+}
+
+fn give_time(file: &File, attributes: &Attributes) -> Result<()> {
+    file.set_times(std::fs::FileTimes::new().set_modified(modified(attributes)?))
+        .map_err(|err| anyhow!("cannot give it its modification time: {err}"))
 }
 
 /// The mode an entry with `attributes` takes when it is the file of `uid`
@@ -4590,6 +4936,177 @@ mod tests {
             ));
         })));
         seen
+    }
+
+    #[cfg(target_os = "macos")]
+    fn saved_delete_denial(root: &Path) -> Result<(Attributes, Metadata)> {
+        use crate::utils::attributes::restore::{Acl, Slot, read_acl};
+
+        let source = root.join("source");
+        let wanted = {
+            let file = File::create(&source)?;
+            set_mode(&file, 0o644)?;
+            crate::utils::stat::Observed::of_stat(&fstat(&file)?).attributes
+        };
+        let changed = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone deny delete"])
+            .arg(&source)
+            .status()?;
+        let stored = File::open(&source).and_then(|file| read_acl(file.as_fd(), Slot::Access));
+        // Remove the test denial before asserting anything about the native call.
+        let cleared = std::process::Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(&source)
+            .status()?;
+        assert!(changed.success() && cleared.success());
+        let (kind, value) = stored?.context("delete ACL missing")?;
+        let saved = Metadata::test_whole(
+            Acl {
+                kind,
+                value: &value,
+            },
+            wanted.mode,
+        )?;
+        Ok((wanted, saved))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_at_the_rename_leaves_a_delete_denial_private_and_different() -> Result<()> {
+        use crate::utils::attributes::restore::{Slot, read_acl};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let root = tempfile::tempdir()?;
+        let _clear = crate::engine::testing::ClearMacAcls::new(root.path());
+        let (wanted, saved) = saved_delete_denial(root.path())?;
+        let output = open(root.path(), false)?;
+        let names = names(&["file"]);
+        let Stage::At(staged) = output.stage(&names)? else {
+            return Err(anyhow!("no stage"));
+        };
+        let public = root.path().join("file");
+        AFTER_MOVE.with(|hook| {
+            hook.set(Some(Box::new(|| {
+                std::panic::resume_unwind(Box::new("stop before ACL"))
+            })));
+        });
+        assert!(
+            catch_unwind(AssertUnwindSafe(
+                || staged.publish_metadata(0, &wanted, false, &saved)
+            ))
+            .is_err()
+        );
+        assert_eq!(mode(&public)? & 0o077, 0);
+        assert_eq!(read_acl(File::open(&public)?.as_fd(), Slot::Access)?, None);
+        let Examined::File(existing) = output.examine(&names, 0)? else {
+            return Err(anyhow!("no published file"));
+        };
+        assert!(
+            existing
+                .compare_metadata(&wanted, false, &saved)
+                .1
+                .differs()
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn late_delete_denials_follow_the_removal_of_the_linked_temporary_name() -> Result<()> {
+        use crate::utils::attributes::restore::{Slot, read_acl};
+
+        for refuse_removal in [false, true] {
+            let root = tempfile::tempdir()?;
+            let _clear = crate::engine::testing::ClearMacAcls::new(root.path());
+            let (wanted, saved) = saved_delete_denial(root.path())?;
+            let output = open(root.path(), false)?;
+            output.rename_refused.store(true, Ordering::Relaxed);
+            let Stage::At(staged) = output.stage(&names(&["file"]))? else {
+                return Err(anyhow!("no stage"));
+            };
+            let public = root.path().join("file");
+            let temporary = root.path().join(staged.temporary_path());
+            let after_move = std::rc::Rc::new(std::cell::Cell::new(None));
+            let result = after_move.clone();
+            let linked = public.clone();
+            AFTER_MOVE.set(Some(Box::new(move || {
+                result.set(Some((|| -> Result<()> {
+                    assert_eq!(std::fs::metadata(&linked)?.nlink(), 2);
+                    assert_eq!(mode(&linked)?, 0o600);
+                    assert_eq!(read_acl(File::open(&linked)?.as_fd(), Slot::Access)?, None);
+                    if refuse_removal {
+                        std::fs::rename(&temporary, temporary.with_extension("left"))?;
+                        std::fs::write(&temporary, b"substituted")?;
+                    }
+                    Ok(())
+                })()));
+            })));
+            let published = staged.publish_metadata(0, &wanted, false, &saved);
+            after_move
+                .take()
+                .context("publication did not link the file")??;
+            let (written, _, problems) = published?;
+            assert_eq!(written, Written::Restored(0));
+            let left = output.remove_stagings();
+            let acl = read_acl(File::open(&public)?.as_fd(), Slot::Access)?;
+            if refuse_removal {
+                assert!(problems.access_fallback());
+                assert!(left.iter().any(|(_, why)| why.contains("temporary file")));
+                assert_eq!(acl, None);
+                assert_eq!(mode(&public)?, 0o600);
+            } else {
+                assert!(!problems.access_fallback());
+                assert!(left.is_empty(), "{left:?}");
+                assert_eq!(std::fs::metadata(&public)?.nlink(), 1);
+                assert_eq!(mode(&public)?, wanted.mode);
+                assert!(acl.is_some());
+                assert_eq!(leftovers(root.path())?, Vec::<PathBuf>::new());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blocking_root_acl_refuses_temporary_directories_before_either_mkdir() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let _clear = crate::engine::testing::ClearMacAcls::new(root.path());
+        let output = open(root.path(), false)?;
+        for right in ["delete_child", "add_file", "add_subdirectory"] {
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .args(["+a", &format!("everyone deny {right}")])
+                    .arg(root.path())
+                    .status()?
+                    .success()
+            );
+            let stage = output
+                .stage(&names(&["file"]))
+                .err()
+                .context("stage was allowed")?;
+            assert!(
+                stage.to_string().contains("Remove the macOS ACL denial"),
+                "{stage:#}"
+            );
+            let probe = output
+                .owner_of_a_new_directory(&output.root)
+                .err()
+                .context("ownership probe was allowed")?;
+            assert!(
+                probe.to_string().contains("Remove the macOS ACL denial"),
+                "{probe:#}"
+            );
+            assert_eq!(output.sequence.load(Ordering::Relaxed), 0);
+            assert!(std::fs::read_dir(root.path())?.next().is_none());
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .arg("-N")
+                    .arg(root.path())
+                    .status()?
+                    .success()
+            );
+        }
+        Ok(())
     }
 
     /// Without `overwrite`, a file is put in place by a rename that does

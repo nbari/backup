@@ -160,28 +160,36 @@ pub(crate) fn test_snapshot(name: &[u8], value: &[u8]) -> super::Snapshot {
     }
 }
 
-/// What this system records for an entry that keeps user 1001 (or, on macOS,
-/// everybody) from writing to it.
+/// An ACL that cannot be given on the ordinary test volume.
 #[cfg(test)]
 pub(crate) fn test_denying_snapshot() -> super::Snapshot {
     let mut snapshot = test_snapshot(b"", b"");
-    let (kind, words) = if super::SYSTEM == policy::MACOS {
-        (MACOS_ACL, [0, 1, 0, 0, 0, 0x0c, 2, 0x04])
+    let (kind, value) = if super::SYSTEM == policy::MACOS {
+        // The stored form allows more entries than the native call takes.
+        let count = 129_u32;
+        let mut value = [0_u32.to_be_bytes(), count.to_be_bytes()].concat();
+        let deny = [0xabcd_efab_u32, 0xcdef_abcd, 0xefab_cdef, 0x0c, 2, 0x04]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>();
+        for _ in 0..count {
+            value.extend(&deny);
+        }
+        (MACOS_ACL, value)
     } else {
-        (NFS4_ACL, [2, 1, 0, 0x06, 4, 0x3130_3031, 0, 0])
-    };
-    let mut value: Vec<u8> = words
-        .iter()
-        .flat_map(|word: &u32| word.to_be_bytes())
-        .collect();
-    if kind == NFS4_ACL {
+        let mut value = [2_u32, 1, 0, 0x06, 5]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>();
+        value.extend(b"12345\0\0\0");
         value.extend(
-            [0x001e_019f_u32, 6]
-                .iter()
-                .flat_map(|word| word.to_be_bytes()),
+            [0_u32, 0, 0x001e_019f, 6]
+                .into_iter()
+                .flat_map(u32::to_be_bytes),
         );
         value.extend(b"OWNER@\0\0");
-    }
+        (NFS4_ACL, value)
+    };
     snapshot.data = encode(
         super::SYSTEM,
         std::iter::once((kind, &[][..], value.as_slice())),

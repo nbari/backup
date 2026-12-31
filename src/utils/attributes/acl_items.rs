@@ -70,7 +70,7 @@ fn number(who: &[u8]) -> Option<u32> {
     (id != u32::MAX).then_some(id)
 }
 
-fn push_ace(out: &mut Vec<u8>, ace: &Ace<'_>) -> Option<()> {
+pub(super) fn push_ace(out: &mut Vec<u8>, ace: &Ace<'_>) -> Option<()> {
     let len = u32::try_from(ace.who.len()).ok()?;
     for value in [ace.kind, ace.flags, ace.mask, len] {
         out.extend(value.to_be_bytes());
@@ -291,6 +291,35 @@ fn macos_entries(mut bytes: &[u8]) -> Option<(u32, &[[u8; MACOS_ACE]])> {
     (rest.is_empty() && entries.len() == count && kinds).then_some((flags, entries))
 }
 
+// sys/kauth.h. Generic write includes delete, delete_child, add_file
+// (write_data), and add_subdirectory (append_data).
+const MACOS_GENERIC_DELETE: u32 = (1 << 21) | (1 << 23);
+pub(super) const MACOS_DELETE: u32 = 1 << 4;
+pub(super) const MACOS_CHANGE_CHILDREN: u32 = (1 << 2) | (1 << 5) | (1 << 6);
+
+fn macos_flags(entry: &[u8; MACOS_ACE]) -> u32 {
+    let mut tail = entry.get(16..).unwrap_or_default();
+    word(&mut tail).unwrap_or_default()
+}
+
+pub(super) fn macos_deny_only(bytes: &[u8]) -> bool {
+    macos_entries(bytes)
+        .is_some_and(|(_, entries)| entries.iter().all(|entry| macos_flags(entry) & 0xf == 2))
+}
+
+pub(super) fn macos_denies(bytes: &[u8], rights: u32) -> bool {
+    macos_entries(bytes).is_some_and(|(_, entries)| {
+        entries.iter().any(|entry| {
+            let flags = macos_flags(entry);
+            let mask = entry
+                .last_chunk::<4>()
+                .copied()
+                .map_or(0, u32::from_be_bytes);
+            flags & 0x10f == 2 && mask & (rights | MACOS_GENERIC_DELETE) != 0
+        })
+    })
+}
+
 /// The stored form of what `acl_copy_ext` writes: a `kauth_filesec` in
 /// network byte order. The owner and group GUIDs in it are not part of the ACL.
 pub(super) fn macos_from_external(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -324,6 +353,57 @@ pub(super) fn macos_to_external(bytes: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use anyhow::{Context, Result};
+
+    #[test]
+    fn macos_denials_cover_only_the_rights_the_kernel_expands() {
+        use crate::utils::attributes::{encoding::MACOS_ACL, restore::Acl};
+
+        let acl = |entries: &[(u32, u32)]| {
+            let mut bytes = [0_u32, u32::try_from(entries.len()).unwrap_or_default()]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>();
+            for (flags, rights) in entries {
+                bytes.extend([0; 16]);
+                bytes.extend(flags.to_be_bytes());
+                bytes.extend(rights.to_be_bytes());
+            }
+            bytes
+        };
+        for (rights, delete, children) in [
+            (1 << 4, true, false),
+            (1 << 2, false, true),
+            (1 << 5, false, true),
+            (1 << 6, false, true),
+            (1 << 8, false, false),  // writeattr
+            (1 << 21, true, true),   // generic all
+            (1 << 22, false, false), // generic execute
+            (1 << 23, true, true),   // generic write
+            (1 << 24, false, false), // generic read
+        ] {
+            let deny = acl(&[(2, rights)]);
+            assert!(macos_deny_only(&deny));
+            assert_eq!(macos_denies(&deny, MACOS_DELETE), delete);
+            assert_eq!(macos_denies(&deny, MACOS_CHANGE_CHILDREN), children);
+            let recorded = Acl {
+                kind: MACOS_ACL,
+                value: &deny,
+            };
+            assert_eq!(recorded.blocks_staging(), children);
+            assert_eq!(recorded.denies_delete(), delete);
+            let allow = acl(&[(1, rights)]);
+            assert!(!macos_deny_only(&allow));
+            assert!(!macos_denies(&allow, MACOS_DELETE | MACOS_CHANGE_CHILDREN));
+            let inherit_only = acl(&[(0x100 | 2, rights)]);
+            assert!(macos_deny_only(&inherit_only));
+            assert!(!macos_denies(
+                &inherit_only,
+                MACOS_DELETE | MACOS_CHANGE_CHILDREN
+            ));
+            assert!(!macos_deny_only(&acl(&[(2, rights), (1, rights)])));
+        }
+        assert!(!macos_deny_only(&[0; 7]));
+    }
 
     fn stored(entries: &[Ace<'_>]) -> Result<Vec<u8>> {
         let mut out = u32::try_from(entries.len())?.to_be_bytes().to_vec();

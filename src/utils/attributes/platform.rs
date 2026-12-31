@@ -7,11 +7,11 @@ mod acl;
 pub(super) mod posix_acl;
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-pub(super) use acl::{Found, acls};
-#[cfg(all(test, target_os = "macos"))]
-pub(super) use acl::{give_macos, take_macos};
-#[cfg(all(test, target_os = "freebsd"))]
-pub(super) use acl::{give_nfs4, take_nfs4};
+pub(super) use acl::{Found, access_acl, acls};
+#[cfg(target_os = "macos")]
+pub(super) use acl::{give_macos, may_change_children, take_macos};
+#[cfg(target_os = "freebsd")]
+pub(super) use acl::{give_nfs4, supports_nfs4, take_nfs4};
 
 pub(super) fn no_data(err: &io::Error) -> bool {
     #[cfg(target_os = "linux")]

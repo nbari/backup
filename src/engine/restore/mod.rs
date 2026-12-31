@@ -1735,23 +1735,14 @@ async fn publish(
             return;
         }
     };
+    let split = metadata.late_file_acl() && entry.link_group.is_some();
     let published = tokio::task::spawn_blocking(move || {
-        let applied = staged.apply_metadata(&attributes, owner, &metadata);
-        let (given, problems) = match applied {
-            Ok(given) => given,
-            Err(err) => {
-                return Err(match staged.discard() {
-                    Ok(()) => err,
-                    Err(left) => anyhow!("{err:#} (and {left:#})"),
-                });
-            }
-        };
-        Ok::<_, anyhow::Error>((
-            staged.publish(len)?,
-            given,
-            problems,
-            metadata.unapplied(problems),
-        ))
+        let (written, given, mut problems) =
+            staged.publish_metadata(len, &attributes, owner, &metadata)?;
+        if split {
+            problems.kept_apart();
+        }
+        Ok::<_, anyhow::Error>((written, given, problems, metadata.unapplied(problems)))
     });
     match published.await {
         Ok(Ok((Written::Restored(bytes), given, problems, unapplied))) => {
@@ -1760,7 +1751,9 @@ async fn publish(
             outcome.tally(path, given, &attributes);
             context.notices.note(path, problems);
             context.notices.note_unapplied(path, unapplied);
-            if let Some(origin) = origin.filter(|_| !problems.set_unavailable()) {
+            if let Some(origin) =
+                origin.filter(|_| !problems.set_unavailable() && !problems.split())
+            {
                 placed.retain(|placed| {
                     placed.origin.device() != origin.device() || !placed.matches(entry)
                 });
@@ -2041,6 +2034,8 @@ mod tests {
     mod native_acls;
     mod ownership;
     pub(super) mod packs;
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    mod whole_acls;
 
     use super::*;
     use crate::{
@@ -2548,6 +2543,13 @@ mod tests {
                 AttributeFailure::InlineUnapplied
             )]
         );
+        #[cfg(target_os = "macos")]
+        {
+            let repeat = fx.restore_all(&out).await?;
+            assert_eq!(repeat.existing, [fx.src.join("denying")], "{repeat:#?}");
+            assert!(repeat.failed.is_empty(), "{repeat:#?}");
+            assert_eq!((mode("denying")?, mode("plain")?), (0o600, 0o646));
+        }
         Ok(())
     }
 

@@ -42,7 +42,11 @@ pub(super) fn link_metadata(entry: &RestoreEntry) -> InodeMetadata {
     let mut wanted = entry.attributes;
     let access = match i64::from(record.access) {
         0 | attributes::ABSENT => AccessOutcome::Mode,
-        attributes::RECORDED if !record.carried && restore::POSIX => AccessOutcome::Recorded,
+        attributes::RECORDED
+            if !record.carried && (record.system == attributes::SYSTEM || restore::POSIX) =>
+        {
+            AccessOutcome::Recorded
+        }
         _ => AccessOutcome::Private,
     };
     if access == AccessOutcome::Private {
@@ -71,6 +75,8 @@ const CORRECTED_ACL: u16 = 1024;
 const UNREAD: u16 = 2048;
 const PRIVATE: u16 = 4096;
 const INDIRECT_UNREAD: u16 = 8192;
+// A macOS volume without ACL support gets the plain-permissions notice only.
+const ACCESS_UNSUPPORTED: u16 = 16384;
 
 const KINDS: [(u16, &str); 14] = [
     (PLAIN, "plain attributes could not be given"),
@@ -125,6 +131,14 @@ impl Problems {
         self.0 & (CORRECTED_PLAIN | CORRECTED_ACL) != 0
     }
 
+    pub(super) fn note_private(&mut self) {
+        self.0 |= PRIVATE;
+    }
+
+    pub(super) fn note_different_acl(&mut self) {
+        self.0 |= DIFFERENT_ACL;
+    }
+
     pub(super) fn access_fallback(self) -> bool {
         self.0 & PRIVATE != 0
     }
@@ -135,6 +149,14 @@ impl Problems {
 
     pub(super) fn plain_refused(self) -> Self {
         Self(self.0 & !DIFFERENT_PLAIN | PLAIN)
+    }
+
+    pub(super) fn kept_apart(&mut self) {
+        self.0 |= SPLIT.0;
+    }
+
+    pub(super) fn split(self) -> bool {
+        self.0 & SPLIT.0 != 0
     }
 
     pub(super) fn set_unavailable(self) -> bool {
@@ -283,6 +305,7 @@ impl Metadata {
         ] {
             if self.record.system == attributes::SYSTEM
                 && problems.0 & bits != 0
+                && !(slot == Slot::Access && problems.0 & ACCESS_UNSUPPORTED != 0)
                 && let Some(acl) = self.set.acl(slot)
             {
                 values.push((acl.kind, Vec::new(), AttributeFailure::InlineUnapplied));
@@ -359,6 +382,32 @@ impl Metadata {
     }
 
     #[cfg(test)]
+    pub(super) fn test_whole(acl: Acl<'_>, mode: u32) -> Result<Self> {
+        let item = attributes::encoding::catalog::Item {
+            kind: acl.kind,
+            name: &[],
+            size: acl.value.len() as u64,
+            value: Some(acl.value),
+        };
+        let system = attributes::SYSTEM;
+        let (encoded, omitted) = attributes::encoding::catalog::native(&[item], system, mode);
+        anyhow::ensure!(omitted.is_empty());
+        Ok(Self {
+            record: RestoreAttributes {
+                state: u8::try_from(attributes::COMPLETE)?,
+                access: u8::try_from(attributes::RECORDED)?,
+                default: u8::try_from(attributes::ABSENT)?,
+                system,
+                id: Some(1),
+                ..RestoreAttributes::default()
+            },
+            set: Set::supported(encoded, None)?,
+            denying: true,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn test_native_value(&self, name: &[u8]) -> Option<Vec<u8>> {
         self.set.test_value(name)
     }
@@ -400,7 +449,6 @@ impl Metadata {
             && (i64::from(state) != attributes::RECORDED
                 || self.record.carried
                 || self.invalid
-                || !restore::POSIX
                 || self.record.system != attributes::SYSTEM
                 || self.set.acl(slot).is_none())
     }
@@ -435,7 +483,9 @@ impl Metadata {
         stat: &rustix::fs::Stat,
         mode: u32,
     ) -> u32 {
-        if self.denying || self.captured_access() && !restore::acl_present(fd, Slot::Access) {
+        if self.denying && !self.matches_whole(fd, wanted, stat)
+            || self.captured_access() && !restore::acl_present(fd, Slot::Access)
+        {
             mode & self.fallback_mode(wanted, stat)
         } else if self.captured_access() && self.record.system != attributes::SYSTEM {
             // Two ACLs of different systems cannot be compared.
@@ -490,7 +540,12 @@ impl Metadata {
         let fd = file.as_fd();
         let mut problems = self.problems();
         if self.legacy() {
-            return (None, problems);
+            if whole_access(fd).is_ok_and(|acl| acl.is_some()) {
+                problems.0 |= DIFFERENT_ACL;
+            }
+            if !self.denying {
+                return (None, problems);
+            }
         }
         if self.check_plain() {
             let (matches, refused) = self.set.plain_matches(fd, self.complete(), None);
@@ -508,7 +563,7 @@ impl Metadata {
                 }
                 None
             }
-            Access::Recorded(value) if !restore::acl_unsupported(fd) => {
+            Access::Recorded(value) if !restore::acl_unsupported(fd, value) => {
                 if !(if directory {
                     restore::same_access(fd, value)
                 } else {
@@ -518,8 +573,12 @@ impl Metadata {
                 }
                 None
             }
-            Access::Private | Access::Recorded(_) => {
+            access @ (Access::Private | Access::Recorded(_)) => {
                 problems.0 |= if directory { ACCESS_LOST } else { PRIVATE };
+                if matches!(access, Access::Recorded(acl) if acl.kind == attributes::encoding::MACOS_ACL)
+                {
+                    problems.0 |= ACCESS_UNSUPPORTED;
+                }
                 if !restore::acl_absent(fd, Slot::Access) {
                     problems.0 |= DIFFERENT_ACL;
                 }
@@ -541,7 +600,8 @@ impl Metadata {
         if let Some(value) = self.set.acl(Slot::Access)
             && !self.lost(Slot::Access)
             && !restore::acl_absent(file, Slot::Access)
-            && !(restore::write_acl(stage, value) && restore::open_acl_to_owner(stage))
+            && (value.whole()
+                || !(restore::write_acl(stage, value) && restore::open_acl_to_owner(stage)))
         {
             return false;
         }
@@ -557,12 +617,113 @@ impl Metadata {
         Ok(given)
     }
 
+    pub(super) fn matches_whole(
+        &self,
+        fd: BorrowedFd<'_>,
+        wanted: &Attributes,
+        stat: &rustix::fs::Stat,
+    ) -> bool {
+        matches!(self.access(wanted, stat), Access::Recorded(acl) if acl.whole()
+            && restore::acl_matches(fd, Slot::Access, Some(acl)))
+    }
+
+    pub(super) fn recorded_whole(
+        &self,
+        actual: Acl<'_>,
+        wanted: &Attributes,
+        stat: &rustix::fs::Stat,
+    ) -> bool {
+        matches!(self.access(wanted, stat), Access::Recorded(expected)
+            if expected.whole() && expected == actual)
+    }
+
+    pub(super) fn uses_whole(&self) -> bool {
+        self.denying
+    }
+
+    pub(super) fn late_file_acl(&self) -> bool {
+        !self.lost(Slot::Access) && self.set.acl(Slot::Access).is_some_and(Acl::denies_delete)
+    }
+
+    pub(super) fn blocks_staging(&self) -> bool {
+        !self.lost(Slot::Access) && self.set.acl(Slot::Access).is_some_and(Acl::blocks_staging)
+    }
+
+    /// Close first: macOS can grant access through the list even with a
+    /// private mode, and removing a list can lift a denial.
+    pub(super) fn close_whole(file: &File, wanted: &Attributes) -> Result<u32> {
+        let stat = rustix::fs::fstat(file)?;
+        let mode = whole_private_mode(wanted, &stat);
+        let closed = permissions_of(&stat);
+        if closed != mode {
+            set_mode(file, mode)?;
+        }
+        anyhow::ensure!(
+            permissions_of(&rustix::fs::fstat(file)?) & !mode == 0
+                && restore::clear_acl(file.as_fd(), Slot::Access)
+                && permissions_of(&rustix::fs::fstat(file)?) & !mode == 0,
+            "its inherited or unapplied access ACL could not be made private"
+        );
+        Ok(mode)
+    }
+
+    /// The file is private, and plain attributes, ownership and times have
+    /// already been given. The list sets the mode on `NFSv4` volumes.
+    pub(super) fn finish_whole(
+        &self,
+        file: &File,
+        wanted: &Attributes,
+        problems: &mut Problems,
+        withheld: bool,
+    ) -> Result<u32> {
+        let stat = rustix::fs::fstat(file)?;
+        let mode = wanted.mode & 0o7777;
+        let access = self.access(wanted, &stat);
+        if !withheld
+            && let Access::Recorded(acl) = access
+            && acl.whole()
+            && restore::write_acl(file.as_fd(), acl)
+            && (acl.kind != attributes::encoding::MACOS_ACL
+                || (restore::acl_matches(file.as_fd(), Slot::Access, Some(acl))
+                    && set_mode(file, mode).is_ok()))
+            && let Ok(now) = rustix::fs::fstat(file)
+            && permissions_of(&now) == mode
+            && self.matches_whole(file.as_fd(), wanted, &now)
+        {
+            return Ok(mode);
+        }
+        problems.note_private();
+        if let Access::Recorded(acl) = access
+            && acl.kind == attributes::encoding::MACOS_ACL
+            && restore::acl_unsupported(file.as_fd(), acl)
+        {
+            problems.0 |= ACCESS_UNSUPPORTED;
+        }
+        Self::close_whole(file, wanted)
+    }
+
     pub fn write_plain(&self, fd: BorrowedFd<'_>, existing: bool) -> Result<Problems> {
         let mut problems = self.problems();
         if self.check_plain() && !self.set.write_plain(fd, existing && self.complete())? {
             problems.0 |= PLAIN;
         }
         Ok(problems)
+    }
+
+    pub fn fill_plain(&self, fd: BorrowedFd<'_>) -> Result<(Problems, bool)> {
+        let mut problems = self.problems();
+        let mut added = false;
+        if self.check_plain() {
+            let (new, different, refused) = self.set.fill_plain(fd)?;
+            added = new;
+            if different {
+                problems.0 |= DIFFERENT_PLAIN;
+            }
+            if refused {
+                problems.0 |= PLAIN;
+            }
+        }
+        Ok((problems, added))
     }
 
     pub fn write_default(&self, fd: BorrowedFd<'_>, problems: &mut Problems) -> Result<()> {
@@ -598,18 +759,7 @@ impl Metadata {
         already: bool,
     ) -> Result<(u32, Problems, bool)> {
         let fd = file.as_fd();
-        let mut problems = self.problems();
-        let mut added = false;
-        if self.check_plain() {
-            let (new, different, refused) = self.set.fill_plain(fd)?;
-            added = new;
-            if different {
-                problems.0 |= DIFFERENT_PLAIN;
-            }
-            if refused {
-                problems.0 |= PLAIN;
-            }
-        }
+        let (mut problems, mut added) = self.fill_plain(fd)?;
         let default = Self::fill_acl(
             fd,
             Slot::Default,
@@ -706,6 +856,8 @@ impl Metadata {
                 None => plain.mode & !0o6070,
             };
             mode_for(&plain, stat.st_uid, stat.st_gid)
+        } else if self.denying {
+            whole_private_mode(wanted, stat)
         } else {
             private_mode(wanted)
         }
@@ -1075,6 +1227,35 @@ fn private_mode(wanted: &Attributes) -> u32 {
     wanted.mode & 0o700
 }
 
+fn whole_private_mode(wanted: &Attributes, stat: &rustix::fs::Stat) -> u32 {
+    let mask = if (stat.st_uid, stat.st_gid) == (wanted.uid, wanted.gid) {
+        0o7700
+    } else {
+        0o700
+    };
+    wanted.mode & mask
+}
+
+pub(super) use restore::read_whole_acl as whole_access;
+
+pub(super) fn file_denies_delete(fd: BorrowedFd<'_>) -> bool {
+    cfg!(target_os = "macos")
+        && whole_access(fd).map_or(true, |acl| {
+            acl.is_some_and(|(kind, value)| {
+                Acl {
+                    kind,
+                    value: &value,
+                }
+                .denies_delete()
+            })
+        })
+}
+
+/// Check before reusing a private staging directory or a parked file.
+pub(super) fn no_inherited(fd: BorrowedFd<'_>) -> bool {
+    restore::acl_absent(fd, Slot::Default) && restore::acl_absent(fd, Slot::Access)
+}
+
 /// Closing the mask of an ACL to the last bit must not open what an entry of
 /// it denied: Linux does not look at the ACL then, and takes everybody with an
 /// entry for one of the others.
@@ -1097,7 +1278,69 @@ pub(super) fn without_acl(file: &File) -> bool {
 pub(super) fn clear_inherited(fd: BorrowedFd<'_>) -> bool {
     // The default first: a stop in between leaves the other one, which the
     // next restore into the directory closes.
-    restore::clear_acl(fd, Slot::Default) & restore::clear_acl(fd, Slot::Access)
+    let default = restore::clear_acl(fd, Slot::Default);
+    let whole = whole_access(fd).map_or(true, |acl| acl.is_some());
+    if whole {
+        let Ok(stat) = rustix::fs::fstat(fd) else {
+            return false;
+        };
+        let mode = rustix::fs::Mode::from_raw_mode(stat.st_mode) & rustix::fs::Mode::RWXU;
+        if rustix::fs::fchmod(fd, mode).is_err() {
+            return false;
+        }
+        return default
+            && restore::clear_acl(fd, Slot::Access)
+            && rustix::fs::fstat(fd).is_ok_and(|stat| permissions_of(&stat) & !0o700 == 0);
+    }
+    default & restore::clear_acl(fd, Slot::Access)
+}
+
+#[cfg(test)]
+#[test]
+fn a_whole_list_needs_exact_bytes_and_ids_and_link_keys_keep_the_mode() -> Result<()> {
+    use crate::utils::attributes::encoding::test_denying_snapshot;
+
+    let source = test_denying_snapshot();
+    let set = Set::supported(source.data.map(|bytes| (*bytes).clone()), None)?;
+    let acl = set.acl(Slot::Access).context("saved ACL")?;
+    let file = tempfile::tempfile()?;
+    let stat = rustix::fs::fstat(&file)?;
+    let mut wanted = crate::utils::stat::Observed::of_stat(&stat).attributes;
+    wanted.mode = 0o7644;
+    let metadata = Metadata::test_whole(acl, wanted.mode)?;
+    assert!(metadata.recorded_whole(acl, &wanted, &stat));
+    assert_eq!(whole_private_mode(&wanted, &stat), 0o7600);
+    let mut different = acl.value.to_vec();
+    *different.last_mut().context("ACL is empty")? ^= 1;
+    assert!(!metadata.recorded_whole(
+        Acl {
+            value: &different,
+            ..acl
+        },
+        &wanted,
+        &stat
+    ));
+    let other = Attributes {
+        gid: wanted.gid ^ 1,
+        ..wanted
+    };
+    assert!(!metadata.recorded_whole(acl, &other, &stat));
+    assert_eq!(whole_private_mode(&other, &stat), 0o600);
+
+    let mut entry = RestoreEntry {
+        path: PathBuf::from("file"),
+        hash: crate::utils::hash::blake3_keyed_bytes(b"", &[0; 32]),
+        size: 0,
+        attributes: wanted,
+        link_group: Some(1),
+        torn: false,
+        extended: metadata.record,
+        state: 0,
+    };
+    let first = link_metadata(&entry);
+    entry.attributes.mode ^= 0o004;
+    assert_ne!(first, link_metadata(&entry));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1254,6 +1497,27 @@ fn settling_a_directory_does_not_open_its_own_acl_when_the_saved_one_denied() ->
     metadata.record.access = u8::try_from(attributes::ABSENT)?;
     let used = output.prepare_directory(&names, &wanted, next, Some(&metadata));
     assert!(used.is_err(), "{used:?}");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn an_unsupported_whole_access_acl_gets_one_private_permissions_notice() -> Result<()> {
+    use crate::utils::attributes::encoding::test_denying_snapshot;
+
+    let source = test_denying_snapshot();
+    let set = Set::supported(source.data.map(|bytes| (*bytes).clone()), None)?;
+    let acl = set.acl(Slot::Access).context("saved ACL")?;
+    let metadata = Metadata::test_whole(acl, 0o644)?;
+    assert_eq!(metadata.unapplied(Problems(PRIVATE)).len(), 1);
+
+    let problems = Problems(PRIVATE | ACCESS_UNSUPPORTED);
+    assert_eq!(metadata.unapplied(problems), []);
+    let notices = Notices::default();
+    notices.note(Path::new("file"), problems);
+    let warnings = notices.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings.join("").contains("safe plain permissions used"));
     Ok(())
 }
 

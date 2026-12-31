@@ -24,7 +24,7 @@ use super::{
 };
 use crate::db::sqlite::RestoreEntry;
 use anyhow::{Context as _, Result};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, os::fd::AsFd as _, sync::Arc};
 
 /// What the names of one content found where they go.
 pub(super) enum Met {
@@ -179,10 +179,15 @@ async fn look(
         context.notices.note(&entry.path, problems.left_alone());
         return Ok(Look::Other);
     }
+    let separate =
+        metadata.late_file_acl() || super::metadata::file_denies_delete(existing.file().as_fd());
+    if separate && entry.link_group.is_some() {
+        problems.kept_apart();
+    }
     if let Some(set) = seen.files.get(&existing.inode()) {
         // One file under two names: as on record only for two names of a
         // set. Files of their own on record are not one file.
-        return Ok(if set.is_some() && *set == link_key(entry) {
+        return Ok(if !separate && set.is_some() && *set == link_key(entry) {
             context
                 .notices
                 .note_unapplied(&entry.path, metadata.unapplied(problems));
@@ -196,7 +201,12 @@ async fn look(
         });
     }
     // What this restore would not have made is not read.
-    if existing.links() != seen.names_of(context, names, entry, existing.inode()) {
+    let links = if separate {
+        1
+    } else {
+        seen.names_of(context, names, entry, existing.inode())
+    };
+    if existing.links() != links {
         return Ok(Look::Other);
     }
     let (id, key, size) = (entry.hash, context.naming_key.clone(), entry.size);
@@ -402,7 +412,7 @@ fn keep(
     outcome.linked += usize::from(linked);
     outcome.tally(&entry.path, given, &entry.attributes);
     context.notices.note(&entry.path, problems);
-    if entry.link_group.is_none() || problems.set_unavailable() {
+    if entry.link_group.is_none() || problems.set_unavailable() || problems.split() {
         return;
     }
     let device = existing.inode().0;

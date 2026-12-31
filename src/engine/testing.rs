@@ -54,7 +54,7 @@ impl TempRoot {
 /// The volume that `variable` names, for a test that needs one with a kind of
 /// ACL, or nothing: the test is skipped then. Where all of them are promised, a
 /// missing one is an error, as a skipped test looks like one that passed.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub(crate) fn acl_volume(variable: &str) -> Result<Option<PathBuf>> {
     let volume = std::env::var_os(variable)
         .filter(|path| !path.is_empty())
@@ -64,6 +64,33 @@ pub(crate) fn acl_volume(variable: &str) -> Result<Option<PathBuf>> {
         "{variable} names no volume"
     );
     Ok(volume)
+}
+
+/// Drop before the temporary tree so a deny-delete ACL cannot strand it.
+#[cfg(target_os = "macos")]
+pub(crate) struct ClearMacAcls(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl ClearMacAcls {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self(root.to_path_buf())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ClearMacAcls {
+    fn drop(&mut self) {
+        let result = std::process::Command::new("/bin/chmod")
+            .args(["-R", "-N"])
+            .arg(&self.0)
+            .output();
+        if !result.as_ref().is_ok_and(|output| output.status.success()) {
+            eprintln!(
+                "Could not clear the test ACLs in {}: {result:?}",
+                crate::utils::format::escaped_path(&self.0)
+            );
+        }
+    }
 }
 
 /// A directory in which nothing can be made or removed, for as long as this

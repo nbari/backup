@@ -17,7 +17,9 @@ the names and headers of all items. Native capture reads ordinary values up
 to 8 MiB each and ACLs up to 64 KiB. On macOS, resource forks larger
 than 64 KiB are streamed, subject to native filesystem limits.
 Exports contain neither names nor values. Restore gives ordinary attributes
-on the same kind of system and restores POSIX access and default ACLs.
+and ACLs on the kind of system that saved them. It gives POSIX access and
+default ACLs and tries to give NFSv4 and macOS ACLs. On NFS, the server
+decides which ACLs it keeps.
 
 Scans report missing attributes by kind, with a count and up to four affected
 paths, never values. This includes oversize and unreadable attributes, file
@@ -28,9 +30,9 @@ attributes or ACLs, including entries reused from earlier runs.
 On Linux an NFSv4 ACL that gives the owner, the group and everybody else what
 the mode gives them is not saved: the mode says it all. Further rights of the
 owner alone are not kept, because an owner can change the ACL anyway.
-The ACLs of macOS and NFSv4 ACLs are saved but not yet restored.
-A restore reports each of them and makes the entry private to its owner,
-because such an ACL can deny what the mode allows.
+Restore checks the mode, owner and group and reads NFSv4 and macOS ACLs
+back byte for byte. A refused or changed list leaves the entry private and
+is reported.
 Scans silently ignore security labels (`security.selinux`, `security.ima`,
 `security.evm`, Smack and others), `trusted.*`, `user.overlay.*`,
 system-managed macOS names such as `com.apple.provenance`, and file flags.
