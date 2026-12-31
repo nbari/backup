@@ -172,7 +172,8 @@ original when you notice a replacement.
 for removal. The other makes old versions eligible once they have been
 noncurrent long enough, along with delete markers left with nothing behind
 them, and aborts the uploads of stopped writes that the tool's sweep did
-not. When the provider runs its lifecycle is the provider's. A lifecycle filter takes a plain prefix, so the first rule names
+not. When the provider runs its lifecycle is the provider's: it can take days
+longer than the rule says. A lifecycle filter takes a plain prefix, so the first rule names
 the backup's namespace: the one directory `backup new` makes under the
 prefix (list it with `aws s3 ls s3://BUCKET/PREFIX/`). Never put an
 `Expiration` with `Days` on the whole prefix: it would expire the current

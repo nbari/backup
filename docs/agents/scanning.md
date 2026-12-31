@@ -225,6 +225,15 @@ failures at representable paths.
 The catalog can carry earlier data at a representable path whose symlink
 target exceeds the limit.
 
+Linux reads inode flags with `FS_IOC_GETFLAGS` on descriptors already
+open for the scan. A cache hit can reuse their observation without an open.
+A change in a recorded flag advances ctime and starts a new entry.
+Filesystems that refuse the query as unsupported record that state. FreeBSD
+and macOS use `st_flags`. The native tables in `utils::file_flags` identify
+flags to restore, policies to save and report, and system-managed bits that
+leave comparisons alone. Linux drops compression bits that the filesystem
+can set by default or after a failed attempt to compress the data.
+
 The metadata state columns distinguish observed absence (0), capture
 (1), unsupported (2), unreadable (3) and left out by rule (4). Ignored or
 unlisted attributes and fields the scanner does not inspect are left out

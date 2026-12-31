@@ -49,6 +49,7 @@
 
 use super::{
     durability::Directories,
+    flags::{self, Flags},
     metadata::{self, Metadata, Problems},
     plan::Plan,
 };
@@ -223,6 +224,7 @@ pub(super) struct OutputOptions {
 
 /// The directory a restore writes into.
 pub(super) struct Output {
+    pub(super) flags: Flags,
     root: OwnedFd,
     root_path: PathBuf,
     /// The direct parent and any others that gained a directory on the way in.
@@ -469,7 +471,7 @@ fn is_of_group(gid: u32) -> bool {
 }
 
 /// What a directory of the backup was found to be when it was settled.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Settled {
     /// Made by this restore: it took the attributes on record, or what of
     /// them it could.
@@ -498,13 +500,19 @@ impl Output {
     /// what one of those to keep out of is.
     #[cfg(test)]
     pub(super) fn open(root: &Path, options: OutputOptions) -> Result<Arc<Self>> {
-        Self::open_with_queue(root, options, Directories::in_memory()?)
+        Self::open_with_queue(
+            root,
+            options,
+            Directories::in_memory()?,
+            crate::utils::file_flags::System::NATIVE,
+        )
     }
 
     pub(super) fn open_with_queue(
         root: &Path,
         options: OutputOptions,
         directories: Directories,
+        system: crate::utils::file_flags::System,
     ) -> Result<Arc<Self>> {
         let OutputOptions {
             overwrite,
@@ -572,6 +580,7 @@ impl Output {
         rand::rng().fill_bytes(&mut nonce);
 
         Ok(Arc::new(Self {
+            flags: Flags::new(system),
             root,
             root_path,
             root_parents,
@@ -861,6 +870,9 @@ impl Output {
             return Ok(Linked::Exists);
         }
 
+        if flags::blocks_replacement(origin.held.as_fd()) {
+            return Ok(Linked::Apart("its file flags block linking".to_owned()));
+        }
         if metadata::file_denies_delete(origin.held.as_fd()) {
             return Ok(Linked::Apart("its access ACL denies deletion".to_owned()));
         }
@@ -1120,7 +1132,12 @@ impl Output {
         if let Some(metadata) = metadata {
             recorded = metadata.mode_without_acl(directory.as_fd(), attributes, &stat, recorded);
         }
-        let taken = selected && (self.overwrite || is_own(&stat, attributes));
+        let blocked = flags::blocks_children(directory.as_fd());
+        if blocked && self.overwrite && selected {
+            return Err(anyhow!(flags::BLOCKED));
+        }
+        let taken = selected && !blocked && (self.overwrite || is_own(&stat, attributes));
+        let above = if blocked { None } else { above };
         let whole = metadata::whole_access(directory.as_fd())?;
         if let Some((kind, value)) = whole {
             if taken && self.overwrite {
@@ -1498,8 +1515,14 @@ impl Output {
         attributes: &Attributes,
         owner: bool,
     ) -> Result<(Settled, Vec<OsString>)> {
-        let (settled, stale, _) =
-            self.settle_directory_metadata(names, made, attributes, owner, &Metadata::default())?;
+        let (settled, stale, _) = self.settle_directory_metadata(
+            names,
+            made,
+            attributes,
+            owner,
+            &Metadata::default(),
+            true,
+        )?;
         Ok((settled, stale))
     }
 
@@ -1510,6 +1533,7 @@ impl Output {
         attributes: &Attributes,
         owner: bool,
         metadata: &Metadata,
+        cleared_below: bool,
     ) -> Result<(Settled, Vec<OsString>, Problems)> {
         let (directory, path) = self.walk(names, false)?;
         let stat = fstat(&directory)?;
@@ -1526,22 +1550,36 @@ impl Output {
         let directory = File::from(directory);
         // Both parked files and shared stages must already have been closed.
         // Check names again before installing a list that can strand a stage.
+        let flag_cleanup = self.flags.wants_blocking(attributes.flags);
         let withhold_if_left = metadata.blocks_staging();
-        let (stale, leftover) = if found || withhold_if_left {
-            self.staging_leftovers(&directory, withhold_if_left)?
+        let (stale, leftover) = if found || withhold_if_left || flag_cleanup {
+            match self.staging_leftovers(&directory, withhold_if_left || flag_cleanup) {
+                Err(_) if !found && !withhold_if_left => (Vec::new(), true),
+                looked => looked?,
+            }
         } else {
             (Vec::new(), false)
         };
         let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
         let own = taken.filter(|_| is_own(&stat, attributes));
-        if found && !self.overwrite && own.is_none() {
+        let flag_path = Path::new("/").join(&path);
+        let settled_flags = !leftover && cleared_below;
+        let blocked = found && flags::blocks_children(directory.as_fd());
+        if blocked && self.overwrite {
+            return Err(anyhow!(flags::BLOCKED));
+        }
+        if found && !self.overwrite && (blocked || own.is_none()) {
             let (_, compared) = metadata.compare(&directory, attributes, &stat, true);
             let as_recorded = (stat.st_uid, stat.st_gid) == (attributes.uid, attributes.gid);
-            let settled = if permissions_of(&stat) == wanted && (as_recorded || !owner) {
-                Settled::Kept(given(&stat, wanted, (attributes.uid, attributes.gid)))
-            } else {
-                Settled::Differs
-            };
+            let same = permissions_of(&stat) == wanted && (as_recorded || !owner);
+            let settled =
+                if same && (!blocked || (has_mtime(&stat, attributes) && !compared.differs())) {
+                    self.flags
+                        .kept(&flag_path, attributes.flags, directory.as_fd());
+                    Settled::Kept(given(&stat, wanted, (attributes.uid, attributes.gid)))
+                } else {
+                    Settled::Differs
+                };
             return Ok((settled, stale, compared));
         }
         if let Some(before) = own
@@ -1559,27 +1597,65 @@ impl Output {
                 },
                 before,
             );
+            let settled = settled.map(|(mut settled, problems)| {
+                if let Settled::Found { changed, .. } = &mut settled {
+                    *changed |= self.flags.give(
+                        &flag_path,
+                        directory.as_fd(),
+                        attributes.flags,
+                        settled_flags,
+                    );
+                }
+                (settled, problems)
+            });
             self.directories
                 .sync_metadata(directory, self.root_path.join(path));
             let (settled, problems) = settled?;
             return Ok((settled, stale, problems));
         }
-        // Given them now when it did not have them when it was found: what
-        // this restore changed in it meanwhile is not a change.
+        let (settled, problems) = self.finish_directory(
+            (directory, path, stat),
+            attributes,
+            owner,
+            metadata,
+            (found, taken),
+            (leftover, cleared_below),
+        )?;
+        Ok((settled, stale, problems))
+    }
+
+    fn finish_directory(
+        &self,
+        (directory, path, stat): (File, PathBuf, rustix::fs::Stat),
+        attributes: &Attributes,
+        owner: bool,
+        metadata: &Metadata,
+        (found, taken): (bool, Option<TakenDirectory>),
+        (leftover, cleared_below): (bool, bool),
+    ) -> Result<(Settled, Problems)> {
+        let give_flags = || {
+            self.flags.give(
+                &Path::new("/").join(&path),
+                directory.as_fd(),
+                attributes.flags,
+                !leftover && cleared_below,
+            )
+        };
+        // Tell changes since the directory was found, before it was filled.
         let had = |mode| taken.is_some_and(|taken| taken.had_owner_and_time && taken.mode == mode);
-        // One of the restorer's own that has them is not touched.
+        // A matching legacy directory only needs its flags settled.
         if found
             && !self.overwrite
             && metadata.legacy()
             && as_restored(&stat, attributes, owner, true)
         {
-            let given = given(&stat, wanted, (attributes.uid, attributes.gid));
+            let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
+            let flags_changed = give_flags();
             return Ok((
                 Settled::Found {
-                    given,
-                    changed: !had(wanted),
+                    given: given(&stat, wanted, (attributes.uid, attributes.gid)),
+                    changed: !had(wanted) || flags_changed,
                 },
-                stale,
                 Problems::default(),
             ));
         }
@@ -1599,6 +1675,7 @@ impl Output {
         };
         let applied =
             self.apply_directory(&directory, attributes, owner, metadata, policy, leftover);
+        let flags_changed = applied.is_ok() && give_flags();
         self.directories
             .sync_metadata(directory, self.root_path.join(path));
         let (applied, problems, target_mode, added) = applied?;
@@ -1606,12 +1683,12 @@ impl Output {
         let settled = if found {
             Settled::Found {
                 given: applied,
-                changed: !had(target_mode) || added || problems.has_corrections(),
+                changed: !had(target_mode) || added || problems.has_corrections() || flags_changed,
             }
         } else {
             Settled::Applied(applied)
         };
-        Ok((settled, stale, problems))
+        Ok((settled, problems))
     }
 
     fn apply_directory(
@@ -1747,34 +1824,50 @@ impl Output {
             Special::Symlink(_) => FileType::Symlink,
             _ => FileType::Fifo,
         };
+        let path = || {
+            Path::new("/")
+                .join(parents.iter().collect::<PathBuf>())
+                .join(name)
+        };
         if !self.overwrite
             && let Some(stat) = self.in_place(&directory, name, kind, &self.files())?
         {
-            return already_made(&directory, name, &stat, special, attributes, owner);
+            let same = already_made(&directory, name, &stat, special, attributes, owner)?;
+            if same.0 == Made::InPlace {
+                if kind == FileType::Symlink {
+                    self.flags.withheld(&path(), attributes.flags);
+                } else {
+                    self.flags.kept_bits(
+                        &path(),
+                        attributes.flags,
+                        crate::utils::file_flags::from_stat(&stat).bits(),
+                    );
+                }
+            }
+            return Ok(same);
         }
 
         let private = self.create_private(&directory)?;
         let made = self.fill_private(&directory, &private, special, attributes, owner, name, kind);
         let removed = self.remove_private(&directory, &private);
-        match (made, removed) {
-            (Ok(made), Ok(())) => Ok(made),
-            // In place: what is left is told apart.
-            (Ok(made), Err(left)) => {
-                self.left_behind
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((parents.iter().collect(), format!("{left:#}")));
-                Ok(made)
-            }
-            (Err(err), Ok(())) => Err(err),
-            (Err(err), Err(left)) => {
-                self.left_behind
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((parents.iter().collect(), format!("{left:#}")));
-                Err(err)
+        let settled = removed.is_ok();
+        if let Err(left) = removed {
+            self.left_behind
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((parents.iter().collect(), format!("{left:#}")));
+        }
+        let (made, given, held) = made?;
+        if made == Made::Restored {
+            let path = path();
+            if let Some(file) = held {
+                self.flags
+                    .give_file(&path, file.as_fd(), attributes.flags, settled.then_some(1));
+            } else {
+                self.flags.withheld(&path, attributes.flags);
             }
         }
+        Ok((made, given))
     }
 
     /// Make `special` in the directory `private` (in `directory`), give it
@@ -1789,7 +1882,7 @@ impl Output {
         owner: bool,
         name: &OsStr,
         kind: FileType,
-    ) -> Result<(Made, Given)> {
+    ) -> Result<(Made, Given, Option<File>)> {
         let entry = OsStr::new(PRIVATE_ENTRY);
         match special {
             Special::Symlink(target) => symlinkat(target.as_os_str(), &private.fd, entry),
@@ -1802,7 +1895,7 @@ impl Output {
             .entry_inode
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(inode);
-        let whole = give_attributes(&private.fd, entry, special, attributes, owner)?;
+        let (whole, held) = give_attributes(&private.fd, entry, special, attributes, owner)?;
         if let Given::Wider(taken) = whole
             && !self.wider_modes
         {
@@ -1819,8 +1912,8 @@ impl Output {
         let placed =
             self.put_in_place(private, directory, None, &temporary, name, kind, &mut moved)?;
         Ok(match placed {
-            Published::Taken => (Made::Exists, Given::Whole),
-            Published::Linked | Published::Renamed => (Made::Restored, whole),
+            Published::Taken => (Made::Exists, Given::Whole, None),
+            Published::Linked | Published::Renamed => (Made::Restored, whole, held),
         })
     }
 
@@ -1894,6 +1987,9 @@ impl Output {
     /// nobody but the restorer (and root) may write in, and open it: what is
     /// made in it keeps its name until it is moved out.
     fn create_private(&self, directory: &OwnedFd) -> Result<Private> {
+        if flags::blocks_children(directory.as_fd()) {
+            return Err(anyhow!("its directory has file flags that block staging"));
+        }
         check_staging_acl(directory.as_fd())?;
         let mut files = self.files();
         for _ in 0..TEMPORARY_NAMES_TRIED {
@@ -2130,6 +2226,8 @@ impl Output {
                 i128::from(stat.st_nlink),
                 i128::from(stat.st_mtime),
                 i128::from(stat.st_mtime_nsec),
+                i128::from(stat.st_ctime),
+                i128::from(stat.st_ctime_nsec),
             )
         };
         if told(&now) != told(&existing.stat) || !existing.still_in_place()? {
@@ -2249,6 +2347,9 @@ impl Output {
             Err(err) => return Err(err.into()),
         };
         if let Some(stat) = &in_place {
+            if self.overwrite && flags::blocks_name(directory.as_fd(), name, stat) {
+                return Err(anyhow!(flags::BLOCKED));
+            }
             self.may_take_the_place_of(stat, kind, files)?;
         }
 
@@ -2781,6 +2882,18 @@ impl Origin {
     pub(super) fn device(&self) -> i128 {
         self.inode.0
     }
+
+    pub(super) fn finish_flags(
+        &self,
+        flags: &Flags,
+        path: &Path,
+        wanted: crate::utils::file_flags::Observation,
+        links: Option<u64>,
+    ) {
+        let named = statat(&self.directory, &self.name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| inode_of(&stat) == self.inode);
+        flags.give_file(path, self.held.as_fd(), wanted, links.filter(|_| named));
+    }
 }
 
 impl Existing {
@@ -2944,7 +3057,7 @@ impl Staged {
         attributes: &Attributes,
         owner: bool,
         metadata: &Metadata,
-    ) -> Result<(Written, Given, Problems)> {
+    ) -> Result<(Written, Given, Problems, bool)> {
         let mut applied = match self.apply_metadata(attributes, owner, metadata) {
             Ok(applied) => applied,
             Err(err) => {
@@ -2954,8 +3067,9 @@ impl Staged {
                 });
             }
         };
-        let written = self.publish_with(len, Some((attributes, metadata)), &mut applied)?;
-        Ok((written, applied.0, applied.1))
+        let (written, cleared) =
+            self.publish_with(len, Some((attributes, metadata)), &mut applied)?;
+        Ok((written, applied.0, applied.1, cleared))
     }
 
     /// Put the file in place: it has its content, `len` bytes of it.
@@ -2967,6 +3081,7 @@ impl Staged {
     #[cfg(test)]
     pub(super) fn publish(self, len: u64) -> Result<Written> {
         self.publish_with(len, None, &mut (Given::Whole, Problems::default()))
+            .map(|(written, _)| written)
     }
 
     fn publish_with(
@@ -2974,7 +3089,7 @@ impl Staged {
         len: u64,
         access: Option<(&Attributes, &Metadata)>,
         applied: &mut (Given, Problems),
-    ) -> Result<Written> {
+    ) -> Result<(Written, bool)> {
         let late = access.is_some_and(|(_, metadata)| metadata.late_file_acl());
         let mut moved = false;
         let mut placed = self.place(&mut moved);
@@ -3006,7 +3121,7 @@ impl Staged {
                         self.so_far.clone(),
                         format!("the temporary file {left} was not removed: {err}"),
                     ));
-                return Ok(match placed? {
+                let written = match placed? {
                     Published::Linked | Published::Renamed => {
                         if late {
                             applied.1.note_private();
@@ -3014,7 +3129,8 @@ impl Staged {
                         Written::Restored(len)
                     }
                     Published::Taken => Written::Exists,
-                });
+                };
+                return Ok((written, false));
             };
             return Err(anyhow!("{cause} (and {left} was not removed: {err})"));
         }
@@ -3023,9 +3139,9 @@ impl Staged {
                 if let Some((wanted, metadata)) = access.filter(|_| late) {
                     self.finish_late_access(wanted, metadata, applied)?;
                 }
-                Ok(Written::Restored(len))
+                Ok((Written::Restored(len), true))
             }
-            Published::Taken => Ok(Written::Exists),
+            Published::Taken => Ok((Written::Exists, true)),
         }
     }
 
@@ -3766,7 +3882,7 @@ fn give_attributes(
     special: &Special,
     attributes: &Attributes,
     owner: bool,
-) -> Result<Given> {
+) -> Result<(Given, Option<File>)> {
     if let Special::Symlink(_) = special {
         let wanted = (attributes.uid, attributes.gid);
         let mut stat = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -3813,14 +3929,15 @@ fn give_attributes(
         )
         .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
         let now = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        return Ok(link_given(&now, mode, wanted));
+        return Ok((link_given(&now, mode, wanted), None));
     }
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let opened = openat(private, name, flags, Mode::empty())?;
     if FileType::from_raw_mode(fstat(&opened)?.st_mode) != FileType::Fifo {
         return Err(anyhow!("what was made is not a pipe"));
     }
-    apply(&File::from(opened), attributes, owner)
+    let file = File::from(opened);
+    Ok((apply(&file, attributes, owner)?, Some(file)))
 }
 
 /// The modification time on record, as the system takes it.
@@ -4141,7 +4258,7 @@ mod tests {
             mtime_sec: 1_600_000_000,
             mtime_nsec: 5,
             birth_time: None,
-            flags: None,
+            flags: crate::utils::file_flags::Observation::Omitted,
         }
     }
 
@@ -5045,7 +5162,8 @@ mod tests {
             after_move
                 .take()
                 .context("publication did not link the file")??;
-            let (written, _, problems) = published?;
+            let (written, _, problems, cleared) = published?;
+            assert_eq!(cleared, !refuse_removal);
             assert_eq!(written, Written::Restored(0));
             let left = output.remove_stagings();
             let acl = read_acl(File::open(&public)?.as_fd(), Slot::Access)?;

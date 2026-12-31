@@ -347,6 +347,7 @@ fn listed_nfs4_acl_compares_raw_bytes_and_omits_only_mode_only_values() {
 
 #[test]
 fn capture_outcomes_keep_distinct_metadata_states() {
+    use crate::utils::file_flags::Observation::{self, Known, Omitted as FlagsOmitted};
     use State::{Absent, Omitted, Present, Unreadable, Unsupported};
     let mut observed = Observed::default();
     observed.attributes.mode = 0o640;
@@ -360,70 +361,70 @@ fn capture_outcomes_keep_distinct_metadata_states() {
             "observed absent",
             Plain::default(),
             Acl::Absent,
-            Some(0),
+            Known(0),
             (Absent, Absent, Absent),
         ),
         (
             "captured",
             listing(vec![b"user.keep"]),
             Acl::Found(POSIX_ACCESS, acl()),
-            Some(1),
+            Known(1),
             (Present, Present, Present),
         ),
         (
             "unsupported filesystem",
             unavailable,
             Acl::Unsupported,
-            None,
-            (Unsupported, Unsupported, Omitted),
+            Observation::Unsupported,
+            (Unsupported, Unsupported, Unsupported),
         ),
         (
             "failed reads",
             read_plain(Err(REFUSED), |_, _| Ok(None)),
             Acl::Unknown(REFUSED),
-            None,
-            (Unreadable, Unreadable, Omitted),
+            Observation::Unreadable,
+            (Unreadable, Unreadable, Unreadable),
         ),
         (
             "ignored security name",
             listing(vec![b"security.selinux"]),
             Acl::Absent,
-            None,
+            FlagsOmitted,
             (Omitted, Absent, Omitted),
         ),
         (
             "ignored trusted name",
             listing(vec![b"trusted.x"]),
             Acl::Absent,
-            None,
+            FlagsOmitted,
             (Omitted, Absent, Omitted),
         ),
         (
             "unlisted name and ACL type",
             listing(vec![b"system.foo"]),
             Acl::Unknown(ACL_KIND),
-            None,
+            FlagsOmitted,
             (Omitted, Omitted, Omitted),
         ),
         (
             "attribute and ACL size limits",
             read_plain(Err(LIMIT), |_, _| Ok(None)),
             Acl::Unknown(LIMIT),
-            Some(0),
+            Known(0),
             (Omitted, Omitted, Absent),
         ),
         (
             "ACL read failed with no ordinary attributes",
             Plain::default(),
             Acl::Unknown(REFUSED),
-            Some(0),
+            Known(0),
             (Absent, Unreadable, Absent),
         ),
         (
             "attribute read failed with no ACL",
             read_plain(Err(REFUSED), |_, _| Ok(None)),
             Acl::Absent,
-            Some(0),
+            Known(0),
             (Unreadable, Absent, Absent),
         ),
     ];
@@ -441,8 +442,8 @@ fn capture_outcomes_keep_distinct_metadata_states() {
     }
     let failed = Snapshot::failed(true, UNSTABLE);
     assert_eq!(
-        (failed.attrs_state, failed.acl_state, State::of_flags(None)),
-        (Unreadable, Unreadable, Omitted)
+        (failed.attrs_state, failed.acl_state),
+        (Unreadable, Unreadable)
     );
 }
 

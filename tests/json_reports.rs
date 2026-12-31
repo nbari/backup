@@ -191,10 +191,8 @@ fn check_run_history(report: &mut Value) -> Result<()> {
         .parse()?;
     assert_eq!(shown_completion.as_second(), completed);
     let omitted = timestamp("meta_omitted")?;
+    // The file system of the test decides whether it has flags.
     assert!((0..=1).contains(&omitted));
-    if cfg!(target_os = "linux") {
-        assert_eq!(omitted, 1);
-    }
     assert_eq!(
         history,
         json!({

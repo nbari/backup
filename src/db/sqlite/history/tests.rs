@@ -966,7 +966,7 @@ fn a_later_observation_replaces_omission_without_rewriting_history() -> Result<(
         std::slice::from_ref(&file),
         &[],
     )?;
-    file.observed.attributes.flags = Some(0);
+    file.observed.attributes.flags = crate::utils::file_flags::Observation::Known(0);
     file.observed.attributes.birth_time = Some((-2, 750_000_000));
     scan(&catalog, catalog.create_version()?, &[file], &[])?;
     let conn = catalog.pool.get()?;
@@ -997,7 +997,7 @@ fn a_later_observation_replaces_omission_without_rewriting_history() -> Result<(
             .context("restorable file")?
             .attributes
             .flags,
-        Some(0)
+        crate::utils::file_flags::Observation::Known(0)
     );
     Ok(())
 }
@@ -1008,7 +1008,7 @@ fn another_system_restarts_open_intervals_and_marks_carried_platform_fields_omit
     let (_dir, catalog) = catalog()?;
     let hash = content(&catalog, "file")?;
     let mut file = ScannedFile::of("/src/file", hash);
-    file.observed.attributes.flags = Some(1024);
+    file.observed.attributes.flags = crate::utils::file_flags::Observation::Known(1024);
     let old = catalog.create_version()?;
     scan(&catalog, old, &[file], &[])?;
     let conn = catalog.pool.get()?;
@@ -1170,6 +1170,36 @@ fn unsupported_attributes_cannot_authorize_removing_restore_target_attributes() 
                 .extended
                 .state,
             expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn file_flag_states_and_unknown_bits_round_trip() -> Result<()> {
+    use crate::utils::file_flags::Observation;
+
+    let (_dir, catalog) = catalog()?;
+    let hash = content(&catalog, "flags")?;
+    let mut file = ScannedFile::of("/src/file", hash);
+    for flags in [
+        Observation::Omitted,
+        Observation::Unsupported,
+        Observation::Unreadable,
+        Observation::Known(0),
+        Observation::Known(0x8000_0000_0000_0001),
+    ] {
+        file.observed.attributes.flags = flags;
+        let version = catalog.create_version()?;
+        scan(&catalog, version, std::slice::from_ref(&file), &[])?;
+        let restored = catalog.restore_entries(version)?;
+        assert_eq!(
+            restored
+                .first()
+                .context("file in version")?
+                .attributes
+                .flags,
+            flags
         );
     }
     Ok(())

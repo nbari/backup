@@ -16,6 +16,7 @@
 
 mod durability;
 mod existing;
+mod flags;
 mod metadata;
 mod output;
 mod packs;
@@ -70,6 +71,7 @@ pub struct Selection {
     config_dir: PathBuf,
     name: String,
     version: i64,
+    system: crate::utils::file_flags::System,
     files: Vec<RestoreEntry>,
     /// The directories, links, pipes, sockets and devices, by path.
     others: Vec<ScannedEntry>,
@@ -206,6 +208,7 @@ pub(crate) fn select_in(
         config_dir: config_dir.to_path_buf(),
         name: name.to_string(),
         version: snapshot.version,
+        system: snapshot.system,
         files: snapshot.files,
         others: snapshot.others,
         above: snapshot.above,
@@ -531,6 +534,10 @@ impl RestoreReport {
 }
 
 impl ContentOutcome {
+    fn unplaced(&self) -> usize {
+        self.failed.len() + self.existing.len()
+    }
+
     fn placed(&mut self, progress: Option<&Progress>, size: u64) {
         if let Some(progress) = progress {
             progress.advance(1, size);
@@ -649,6 +656,7 @@ async fn restore_selected(
         config_dir,
         name,
         version,
+        system,
         mut files,
         mut others,
         above,
@@ -699,6 +707,7 @@ async fn restore_selected(
         &destinations,
         options,
         queue,
+        system,
     );
     let Place {
         output,
@@ -742,10 +751,17 @@ async fn restore_selected(
         progress,
     };
     restore_selection(&context, files, others, &above_paths, scratch, &mut report).await?;
+    Ok(finish_report(&context, report))
+}
+
+fn finish_report(context: &Context<'_>, mut report: RestoreReport) -> RestoreReport {
     report.metadata_warnings = context.notices.warnings();
+    report
+        .metadata_warnings
+        .extend(context.output.flags.warnings());
     context.notices.report_unread(&mut report);
     report.sort_paths();
-    Ok(report)
+    report
 }
 
 fn keep_files_without_pack_reads(
@@ -878,7 +894,13 @@ async fn restore_selection(
     } else {
         (restored, Ok(()))
     };
-    settle_directories(context, made, report).await;
+    settle_directories(
+        context,
+        made,
+        restored.is_ok() && scratch_sync.is_ok(),
+        report,
+    )
+    .await;
     let lost = synced?;
     if !lost.is_empty() {
         let paths: HashSet<_> = report.failed.iter().map(|(path, _)| path).collect();
@@ -1230,6 +1252,10 @@ async fn make_specials(
 ) {
     for special in specials {
         if let Some(why) = left_out(&special.special) {
+            context
+                .output
+                .flags
+                .withheld(&special.path, special.attributes.flags);
             report
                 .left_out
                 .push((special.path.clone(), why.to_string()));
@@ -1273,6 +1299,7 @@ async fn make_specials(
 async fn settle_directories(
     context: &Context<'_>,
     made: Directories<'_>,
+    files_tried: bool,
     report: &mut RestoreReport,
 ) {
     let Directories {
@@ -1319,9 +1346,17 @@ async fn settle_directories(
                 continue;
             }
         };
+        let cleared_below = !output.flags.wants_blocking(attributes.flags)
+            || files_tried && cleared_under(context.root, &directory.path, report);
         let settled = tokio::task::spawn_blocking(move || {
-            let settled =
-                output.settle_directory_metadata(&names, made, &attributes, owner, &metadata);
+            let settled = output.settle_directory_metadata(
+                &names,
+                made,
+                &attributes,
+                owner,
+                &metadata,
+                cleared_below,
+            );
             settled.map(|result| {
                 let unapplied = metadata.unapplied(result.2);
                 (result, unapplied)
@@ -1339,26 +1374,13 @@ async fn settle_directories(
                         .stale
                         .extend(stale.into_iter().map(|name| at.join(name)));
                 }
-                let given = match settled {
-                    Settled::Applied(given) => given,
-                    Settled::Found { given, changed } => {
-                        report.others_given += usize::from(changed);
-                        report.others_already += 1;
-                        given
-                    }
-                    Settled::Kept(given) => {
-                        report.others_already += 1;
-                        given
-                    }
-                    Settled::Differs => {
-                        report.existing.push(directory.path.clone());
-                        continue;
-                    }
-                };
-                report.others_made += 1;
-                report.tally(&directory.path, given, &directory.attributes);
+                let counted = count_settled(directory, settled, report);
                 #[cfg(test)]
-                stop::after_settled().await;
+                if counted {
+                    stop::after_settled().await;
+                }
+                #[cfg(not(test))]
+                let _ = counted;
             }
             Ok(Err(err)) => report
                 .failed
@@ -1369,6 +1391,44 @@ async fn settle_directories(
         }
     }
     put_back_modes(context, opened, report).await;
+}
+
+fn cleared_under(root: &Path, recorded: &Path, report: &RestoreReport) -> bool {
+    let at = root.join(recorded.strip_prefix("/").unwrap_or(recorded));
+    !report
+        .left_behind
+        .iter()
+        .any(|(path, _)| path.starts_with(&at))
+        && !report
+            .failed
+            .iter()
+            .any(|(path, _)| path.starts_with(recorded))
+        && !report
+            .existing
+            .iter()
+            .any(|path| path.starts_with(recorded))
+}
+
+fn count_settled(directory: &ScannedEntry, settled: Settled, report: &mut RestoreReport) -> bool {
+    let given = match settled {
+        Settled::Applied(given) => given,
+        Settled::Found { given, changed } => {
+            report.others_given += usize::from(changed);
+            report.others_already += 1;
+            given
+        }
+        Settled::Kept(given) => {
+            report.others_already += 1;
+            given
+        }
+        Settled::Differs => {
+            report.existing.push(directory.path.clone());
+            return false;
+        }
+    };
+    report.others_made += 1;
+    report.tally(&directory.path, given, &directory.attributes);
+    true
 }
 
 /// A store for each destination at a place, in configured order, and why
@@ -1440,6 +1500,7 @@ fn open_output(
     destinations: &[Destination],
     options: &RestoreOptions,
     queue: durability::Directories,
+    system: crate::utils::file_flags::System,
 ) -> Result<Place> {
     // The directories, and the files of the configuration one by one: each
     // of them can be a link to somewhere else.
@@ -1535,6 +1596,7 @@ fn open_output(
             kept_free,
         },
         queue,
+        system,
     )?;
 
     Ok(Place {
@@ -1674,14 +1736,17 @@ async fn restore_content(
     let mut seed = Some(staged);
     // A link can use only another name of the same set on the same volume.
     let mut set = (None, Vec::new());
+    let mut unplaced = 0;
     for entry in paths {
         let RestoreEntry {
             path, link_group, ..
         } = entry;
         if *link_group != set.0 {
+            finish_placed(context, set.1, outcome.unplaced() == unplaced).await;
             set = (*link_group, Vec::new());
+            unplaced = outcome.unplaced();
         }
-        if linked_to_one_of(context, entry, &set.1, &mut outcome).await {
+        if linked_to_one_of(context, entry, &mut set.1, &mut outcome).await {
             continue;
         }
         let staged = if let Some(seed) = seed.take() {
@@ -1710,6 +1775,7 @@ async fn restore_content(
         };
         publish(context, staged, len, entry, &mut set.1, &mut outcome).await;
     }
+    finish_placed(context, set.1, outcome.unplaced() == unplaced).await;
     close(kept.file).await;
     outcome
 }
@@ -1736,41 +1802,63 @@ async fn publish(
         }
     };
     let split = metadata.late_file_acl() && entry.link_group.is_some();
+    let held = staged.file();
     let published = tokio::task::spawn_blocking(move || {
-        let (written, given, mut problems) =
+        let (written, given, mut problems, cleared) =
             staged.publish_metadata(len, &attributes, owner, &metadata)?;
         if split {
             problems.kept_apart();
         }
-        Ok::<_, anyhow::Error>((written, given, problems, metadata.unapplied(problems)))
+        Ok::<_, anyhow::Error>((
+            written,
+            given,
+            problems,
+            metadata.unapplied(problems),
+            cleared,
+        ))
     });
     match published.await {
-        Ok(Ok((Written::Restored(bytes), given, problems, unapplied))) => {
+        Ok(Ok((Written::Restored(bytes), given, problems, unapplied, cleared))) => {
             outcome.placed(context.progress, 0);
             outcome.bytes += bytes;
             outcome.tally(path, given, &attributes);
             context.notices.note(path, problems);
             context.notices.note_unapplied(path, unapplied);
             if let Some(origin) =
-                origin.filter(|_| !problems.set_unavailable() && !problems.split())
+                origin.filter(|_| cleared && !problems.set_unavailable() && !problems.split())
             {
-                placed.retain(|placed| {
-                    placed.origin.device() != origin.device() || !placed.matches(entry)
-                });
+                if let Some(previous) = placed.iter().position(|placed| {
+                    placed.origin.device() == origin.device() && placed.matches(context, entry)
+                }) {
+                    finish_placed(context, vec![placed.remove(previous)], false).await;
+                }
                 placed.push(Placed {
                     origin,
                     path: path.clone(),
                     extended: entry.extended,
                     attributes,
-                    metadata: metadata::link_metadata(entry),
+                    metadata: metadata::link_metadata(entry, context.output.flags.system),
                     given,
                     problems,
+                    new_links: Some(1),
                 });
+            } else if attributes.flags != crate::utils::file_flags::Observation::Omitted {
+                let output = context.output.clone();
+                let path = path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    output.flags.give_file(
+                        &path,
+                        rustix::fd::AsFd::as_fd(&**held),
+                        attributes.flags,
+                        cleared.then_some(1),
+                    );
+                })
+                .await;
             }
             #[cfg(test)]
             stop::after_placed().await;
         }
-        Ok(Ok((Written::Exists, _, _, _))) => outcome.existing.push(path.clone()),
+        Ok(Ok((Written::Exists, _, _, _, _))) => outcome.existing.push(path.clone()),
         Ok(Err(err)) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
     }
@@ -1785,11 +1873,37 @@ struct Placed {
     metadata: metadata::InodeMetadata,
     given: Given,
     problems: metadata::Problems,
+    // Only inodes placed by this restore may be given flags.
+    new_links: Option<u64>,
+}
+
+async fn finish_placed(context: &Context<'_>, placed: Vec<Placed>, settled: bool) {
+    if placed.iter().any(|file| {
+        file.new_links.is_some()
+            && file.attributes.flags != crate::utils::file_flags::Observation::Omitted
+    }) {
+        let output = context.output.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for file in placed {
+                if let Some(links) = file.new_links
+                    && file.attributes.flags != crate::utils::file_flags::Observation::Omitted
+                {
+                    file.origin.finish_flags(
+                        &output.flags,
+                        &file.path,
+                        file.attributes.flags,
+                        settled.then_some(links),
+                    );
+                }
+            }
+        })
+        .await;
+    }
 }
 
 impl Placed {
-    fn matches(&self, entry: &RestoreEntry) -> bool {
-        self.metadata == metadata::link_metadata(entry)
+    fn matches(&self, context: &Context<'_>, entry: &RestoreEntry) -> bool {
+        self.metadata == metadata::link_metadata(entry, context.output.flags.system)
     }
 }
 
@@ -1799,10 +1913,13 @@ impl Placed {
 async fn linked_to_one_of(
     context: &Context<'_>,
     entry: &RestoreEntry,
-    placed: &[Placed],
+    placed: &mut [Placed],
     outcome: &mut ContentOutcome,
 ) -> bool {
-    for placed in placed.iter().filter(|placed| placed.matches(entry)) {
+    for placed in placed
+        .iter_mut()
+        .filter(|placed| placed.matches(context, entry))
+    {
         if another_name(context, entry, placed, outcome).await {
             return true;
         }
@@ -1816,7 +1933,7 @@ async fn linked_to_one_of(
 async fn another_name(
     context: &Context<'_>,
     entry: &RestoreEntry,
-    placed: &Placed,
+    placed: &mut Placed,
     outcome: &mut ContentOutcome,
 ) -> bool {
     let path = &entry.path;
@@ -1842,6 +1959,9 @@ async fn another_name(
     };
     match linked {
         Ok(Linked::Restored) => {
+            if let Some(links) = &mut placed.new_links {
+                *links += 1;
+            }
             outcome.placed(context.progress, entry.size);
             outcome.linked += 1;
             outcome.tally(path, placed.given, &placed.attributes);
@@ -2030,6 +2150,7 @@ mod tests {
     mod again;
     #[cfg(target_os = "linux")]
     pub(super) mod extended;
+    mod file_flags;
     #[cfg(target_os = "freebsd")]
     mod native_acls;
     mod ownership;

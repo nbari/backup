@@ -2613,8 +2613,9 @@ async fn walk_source(
                 .mounts
                 .push(spawner.volumes.found((path, dev, ino, volume))),
             Walked::Within { dev, parent } => spawner.volumes.within(dev, parent),
-            Walked::Directory { held, observed } => {
+            Walked::Directory { held, mut observed } => {
                 pending_files.remove(held.path.as_path());
+                observed.capture_flags(held.directory.as_fd());
                 tasks.directory(spawner, &held, observed).await?;
                 // The source itself too, `/` included: its entry is keyed by
                 // its own path (see `record_scan`).
@@ -3553,7 +3554,9 @@ impl LinkedReads {
         }
         let key = (signature.dev, signature.ino);
         if let Some((seen, _, names, _)) = self.0.get_mut(&key) {
-            if seen.signature.matches(&signature) && seen.attributes == file.observed.attributes {
+            if seen.signature.matches(&signature)
+                && seen.attributes.for_comparison() == file.observed.attributes.for_comparison()
+            {
                 *names += 1;
                 if *names >= signature.nlink.max(seen.signature.nlink) {
                     self.remove(key);
@@ -3587,15 +3590,20 @@ impl LinkedReads {
     fn content_of(
         &mut self,
         observed: &Observed,
-    ) -> Option<(ContentId, Option<crate::utils::attributes::Snapshot>)> {
+    ) -> Option<(
+        ContentId,
+        crate::utils::file_flags::Observation,
+        Option<crate::utils::attributes::Snapshot>,
+    )> {
         let signature = observed.signature;
         let key = (signature.dev, signature.ino);
         let (seen, hash, names, attrs) = self.0.get_mut(&key)?;
-        if !signature.matches(&seen.signature) || seen.attributes != observed.attributes {
+        if !signature.matches(&seen.signature) || !seen.matches_listed_attributes(observed) {
             return None;
         }
         let found = (
             *hash,
+            seen.attributes.flags,
             attrs
                 .as_ref()
                 .filter(|_| seen.signature == signature)
@@ -3793,7 +3801,11 @@ impl StatCacheReader {
     fn linked_content(
         &self,
         observed: &Observed,
-    ) -> Option<(ContentId, Option<crate::utils::attributes::Snapshot>)> {
+    ) -> Option<(
+        ContentId,
+        crate::utils::file_flags::Observation,
+        Option<crate::utils::attributes::Snapshot>,
+    )> {
         self.linked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4079,7 +4091,11 @@ mod tests {
             torn,
             weak: Unchecked::NONE,
         };
-        let id = Some((ContentId::from_bytes([1; 32]), None));
+        let id = Some((
+            ContentId::from_bytes([1; 32]),
+            observed(3, 3).attributes.flags,
+            None,
+        ));
 
         let mut reads = LinkedReads::default();
         // One name, changing, or torn: nothing kept.
@@ -6132,7 +6148,9 @@ mod tests {
             .iter()
             .find(|entry| entry.path == empty)
             .ok_or_else(|| anyhow!("no entry for the empty directory"))?;
-        assert_eq!(empty_entry.attributes, Observed::of(&metadata).attributes);
+        let mut observed = Observed::of(&metadata);
+        observed.capture_flags(fs::File::open(&empty)?.as_fd());
+        assert_eq!(empty_entry.attributes, observed.attributes);
 
         // Nothing changed: no entry starts.
         let rows = |catalog: &SqliteCatalog| catalog.count_rows("Entries");
@@ -10086,7 +10104,7 @@ mod tests {
             last = Some(file.observed);
         }
         assert_eq!(linked.0.len(), 32);
-        let (id, attrs) = linked
+        let (id, _, attrs) = linked
             .content_of(&last.context("Last linked file")?)
             .context("Missing cached content identity")?;
         assert_eq!(id, ContentId::Empty);

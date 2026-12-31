@@ -2,6 +2,7 @@
 //! stat signature that a later scan compares to tell whether the file has to be
 //! read again.
 
+use super::file_flags::{self, Observation as Flags, System};
 use rustix::{
     fd::{BorrowedFd, OwnedFd},
     fs::{self, AtFlags, FileType},
@@ -39,10 +40,15 @@ pub struct Attributes {
     pub mtime_sec: i64,
     pub mtime_nsec: u32,
     pub birth_time: Option<(i64, u32)>,
-    pub flags: Option<u64>,
+    pub flags: Flags,
 }
 
 impl Attributes {
+    pub(crate) fn for_comparison(mut self) -> Self {
+        self.flags = self.flags.for_comparison(System::NATIVE);
+        self
+    }
+
     pub(crate) fn same_access(self, other: Self) -> bool {
         (self.mode, self.uid, self.gid) == (other.mode, other.uid, other.gid)
     }
@@ -270,9 +276,9 @@ impl Observed {
                 mtime_nsec: timestamp_fraction(metadata.mtime_nsec()).unwrap_or_default(),
                 birth_time: metadata_birth_time(metadata),
                 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                flags: Some(metadata_flags(metadata)),
+                flags: Flags::Known(metadata_flags(metadata)),
                 #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-                flags: None,
+                flags: Flags::Omitted,
             },
             signature: Signature {
                 size: metadata.size(),
@@ -312,10 +318,7 @@ impl Observed {
                 ),
                 #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
                 birth_time: None,
-                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                flags: Some(u64::from(stat.st_flags)),
-                #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-                flags: None,
+                flags: file_flags::from_stat(stat),
             },
             signature: Signature {
                 size: stat.st_size as u64,
@@ -326,6 +329,24 @@ impl Observed {
                 nlink: stat.st_nlink as u64,
             },
         }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_self))]
+    pub(crate) fn capture_flags(&mut self, fd: BorrowedFd<'_>) {
+        #[cfg(target_os = "linux")]
+        {
+            self.attributes.flags = file_flags::capture(fd);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = fd;
+    }
+
+    pub(crate) fn matches_listed_attributes(&self, listed: &Self) -> bool {
+        let mut attributes = self.attributes;
+        if listed.attributes.flags == Flags::Omitted {
+            attributes.flags = Flags::Omitted;
+        }
+        attributes.for_comparison() == listed.attributes.for_comparison()
     }
 
     /// Whether the file may change again without its signature showing it:
@@ -501,7 +522,7 @@ impl EntryStat {
                         .contains(StatxFlags::BTIME)
                         .then(|| birth_time(birth.tv_sec, i64::from(birth.tv_nsec), false))
                         .flatten(),
-                    flags: None,
+                    flags: Flags::Omitted,
                 },
                 signature: Signature {
                     size: stat.stx_size,

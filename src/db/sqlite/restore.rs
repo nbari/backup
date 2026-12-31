@@ -9,7 +9,7 @@ use crate::{
     engine::view::{Reading, ViewTarget, path_named},
     utils::{attributes::encoding, format::escaped_path},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
     borrow::Cow,
@@ -54,17 +54,27 @@ impl SqliteCatalog {
             )?,
         };
         let mut selected = version
-            .map(|version| match target {
-                None => Ok(RestoreSnapshot {
-                    exact_file: false,
-                    version,
-                    files: restore_entries_with(&tx, version, &file_columns())?,
-                    others: other_entries(&tx, version)?,
-                    above: Vec::new(),
-                    directory_attributes: HashMap::new(),
-                    attribute_hashes: HashMap::new(),
-                }),
-                Some((target, reading)) => scoped(&tx, name, version, target, reading),
+            .map(|version| {
+                let name_of_system: String = tx.query_row(
+                    "SELECT system FROM Versions WHERE version_id = ?1",
+                    [version],
+                    |row| row.get(0),
+                )?;
+                let system = crate::utils::file_flags::System::from_name(&name_of_system)
+                    .context("Unknown system in selected version")?;
+                match target {
+                    None => Ok(RestoreSnapshot {
+                        exact_file: false,
+                        version,
+                        system,
+                        files: restore_entries_with(&tx, version, &file_columns())?,
+                        others: other_entries(&tx, version)?,
+                        above: Vec::new(),
+                        directory_attributes: HashMap::new(),
+                        attribute_hashes: HashMap::new(),
+                    }),
+                    Some((target, reading)) => scoped(&tx, name, version, system, target, reading),
+                }
             })
             .transpose()?;
         if let Some(selection) = &mut selected {
@@ -326,6 +336,7 @@ fn scoped(
     conn: &Connection,
     name: &str,
     version: i64,
+    system: crate::utils::file_flags::System,
     target: &ViewTarget,
     reading: Reading,
 ) -> Result<RestoreSnapshot> {
@@ -382,6 +393,7 @@ fn scoped(
     Ok(RestoreSnapshot {
         exact_file: shadowed && files.len() == 1 && others.is_empty(),
         version,
+        system,
         files,
         others,
         above,

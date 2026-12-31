@@ -45,11 +45,14 @@ pub(crate) enum State {
 }
 
 impl State {
-    pub(crate) const fn of_flags(flags: Option<u64>) -> Self {
+    pub(crate) const fn of_flags(flags: crate::utils::file_flags::Observation) -> Self {
+        use crate::utils::file_flags::Observation;
         match flags {
-            None => Self::Omitted,
-            Some(0) => Self::Absent,
-            Some(_) => Self::Present,
+            Observation::Omitted => Self::Omitted,
+            Observation::Unsupported => Self::Unsupported,
+            Observation::Unreadable => Self::Unreadable,
+            Observation::Known(0) => Self::Absent,
+            Observation::Known(_) => Self::Present,
         }
     }
 }

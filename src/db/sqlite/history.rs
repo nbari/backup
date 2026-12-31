@@ -314,7 +314,7 @@ impl Owners {
             group,
             seconds,
             nanoseconds,
-            attrs.flags.map(to_stored),
+            attrs.flags.bits().map(to_stored),
             crate::utils::attributes::State::of_flags(attrs.flags) as u8,
             entry
         ])?;
@@ -432,12 +432,26 @@ pub(super) fn birth_time(row: &Row<'_>, index: usize) -> rusqlite::Result<Option
 
 // A zero native mask is an observation of absence. A NULL mask with
 // an omitted state carries no observation.
-pub(super) fn flags(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
-    if row.get::<_, u8>(index + 1)? == 0 {
-        Ok(Some(0))
-    } else {
-        Ok(row.get::<_, Option<i64>>(index)?.map(super::from_stored))
-    }
+pub(super) fn flags(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<crate::utils::file_flags::Observation> {
+    flags_in(row, index, index + 1)
+}
+
+pub(super) fn flags_in(
+    row: &Row<'_>,
+    index: usize,
+    state: usize,
+) -> rusqlite::Result<crate::utils::file_flags::Observation> {
+    use crate::utils::file_flags::Observation;
+    Ok(match row.get::<_, u8>(state)? {
+        0 => Observation::Known(0),
+        1 => Observation::Known(super::from_stored(row.get(index)?)),
+        2 => Observation::Unsupported,
+        3 => Observation::Unreadable,
+        _ => Observation::Omitted,
+    })
 }
 
 #[cfg(test)]

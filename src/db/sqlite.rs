@@ -87,7 +87,15 @@ const READ_ONLY: OpenFlags =
 /// trust ([`SqliteCatalog::cached_directory`]), by name.
 #[derive(Debug, Default)]
 pub struct CachedFiles {
-    files: HashMap<OsString, (ContentId, Signature, bool)>,
+    files: HashMap<
+        OsString,
+        (
+            ContentId,
+            Signature,
+            bool,
+            crate::utils::file_flags::Observation,
+        ),
+    >,
     /// The fields the observation of a file was not checked on, for the
     /// files that have any (`StatCache.weak`): apart, and empty unless a run
     /// left a field out, so that a file costs no more memory without them.
@@ -110,7 +118,7 @@ impl CachedFiles {
         unchecked: Unchecked,
     ) -> Option<(ContentId, Unchecked)> {
         self.unchanged_with_attributes(name, signature, unchecked)
-            .map(|(id, weak, _, _)| (id, weak))
+            .map(|(id, weak, _, _, _)| (id, weak))
     }
 
     pub(crate) fn unchanged_with_attributes(
@@ -118,8 +126,14 @@ impl CachedFiles {
         name: &OsStr,
         signature: &Signature,
         unchecked: Unchecked,
-    ) -> Option<(ContentId, Unchecked, bool, bool)> {
-        let (id, cached, attrs_seen) = self.files.get(name)?;
+    ) -> Option<(
+        ContentId,
+        Unchecked,
+        bool,
+        bool,
+        crate::utils::file_flags::Observation,
+    )> {
+        let (id, cached, attrs_seen, flags) = self.files.get(name)?;
         let weak = if self.weak.is_empty() {
             Unchecked::NONE
         } else {
@@ -131,6 +145,7 @@ impl CachedFiles {
                 weak.with(signature.differing(cached, unchecked)),
                 cached == signature,
                 *attrs_seen,
+                *flags,
             )
         })
     }
@@ -138,7 +153,7 @@ impl CachedFiles {
     pub(crate) fn attribute_evidence(&self, name: &OsStr, signature: &Signature) -> (bool, bool) {
         self.files
             .get(name)
-            .map_or((false, false), |(_, seen, attrs)| {
+            .map_or((false, false), |(_, seen, attrs, _)| {
                 (seen == signature, *attrs)
             })
     }
@@ -700,6 +715,7 @@ pub(crate) struct RestoreAttributes {
 pub(crate) struct RestoreSnapshot {
     pub exact_file: bool,
     pub version: i64,
+    pub system: crate::utils::file_flags::System,
     pub files: Vec<RestoreEntry>,
     pub others: Vec<ScannedEntry>,
     pub above: Vec<ScannedEntry>,
@@ -762,7 +778,7 @@ const CACHED_DIRECTORY: &str =
             StatCache.ctime_ns, StatCache.ino, StatCache.dev, StatCache.nlink,
             StatCache.weak, StatCache.attrs_seen, EXISTS (
                 SELECT 1 FROM AttributeContents WHERE set_id = Entries.attrs_id
-            ), Entries.content_id, Entries.attrs_id
+            ), Entries.content_id, Entries.attrs_id, Entries.flags, Entries.flags_state
      FROM Paths
      JOIN Entries ON Entries.path_id = Paths.path_id
      JOIN StatCache ON StatCache.entry_id = Entries.entry_id
@@ -798,12 +814,13 @@ fn read_cached_directory(
                 row.get::<_, bool>(10)?,
                 row.get::<_, i64>(11)?,
                 row.get::<_, Option<i64>>(12)?,
+                history::flags(row, 13)?,
             ))
         },
     )?;
     let mut cached = CachedFiles::default();
     for row in rows {
-        let (name, id, signature, weak, attrs_seen, indirect, content, set) = row?;
+        let (name, id, signature, weak, attrs_seen, indirect, content, set, flags) = row?;
         if affected.contains(content, set) {
             continue;
         }
@@ -813,7 +830,9 @@ fn read_cached_directory(
         if indirect {
             cached.indirect_attributes.insert(name.clone());
         }
-        cached.files.insert(name, (id, signature, attrs_seen));
+        cached
+            .files
+            .insert(name, (id, signature, attrs_seen, flags));
     }
     Ok(cached)
 }
@@ -5337,7 +5356,7 @@ impl Recording<'_> {
 
     fn count_omitted(&mut self, observed: Attributes, attrs: attributes::Metadata) {
         self.changes.meta_omitted += usize::from(
-            observed.flags.is_none() || observed.birth_time.is_none() || attrs.omitted(),
+            observed.flags.bits().is_none() || observed.birth_time.is_none() || attrs.omitted(),
         );
     }
 
@@ -5570,7 +5589,7 @@ impl Active {
     fn same_file(&self, file: &ScannedFile, group: Option<i64>) -> bool {
         self.kind == "file"
             && self.hash == Some(file.hash)
-            && self.attributes == file.observed.attributes
+            && self.attributes.for_comparison() == file.observed.attributes.for_comparison()
             && self.state == u8::from(file.torn)
             && self.link_group == group
     }
@@ -5583,7 +5602,7 @@ impl Active {
             && self.kind == scanned.special.kind()
             && self.target.as_deref() == link_target(&scanned.special)
             && self.device == device_numbers(&scanned.special)
-            && self.attributes == scanned.attributes
+            && self.attributes.for_comparison() == scanned.attributes.for_comparison()
     }
 }
 
@@ -5848,7 +5867,7 @@ fn link_groups<'a>(
             signature.dev,
             signature.ino,
             file.hash,
-            file.observed.attributes,
+            file.observed.attributes.for_comparison(),
         );
         sets.entry(key).or_default().push(file.path.as_path());
     }
@@ -8421,7 +8440,7 @@ mod tests {
                 mtime_sec: 1_700_000_000,
                 mtime_nsec: 5,
                 birth_time: None,
-                flags: None,
+                flags: crate::utils::file_flags::Observation::Omitted,
             },
         }
     }

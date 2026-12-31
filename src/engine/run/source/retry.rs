@@ -106,7 +106,7 @@ impl Retry {
 
     fn note_change(&mut self, now: Observed) {
         self.changed |= !self.observed.signature.matches(&now.signature)
-            || self.observed.attributes != now.attributes;
+            || !self.observed.matches_listed_attributes(&now);
     }
 
     fn needs_check(&self) -> bool {

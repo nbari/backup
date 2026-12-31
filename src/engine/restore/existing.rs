@@ -64,8 +64,11 @@ struct Seen {
 
 type LinkKey = (i64, InodeMetadata);
 
-fn link_key(entry: &RestoreEntry) -> Option<LinkKey> {
-    Some((entry.link_group?, link_metadata(entry)))
+fn link_key(context: &Context<'_>, entry: &RestoreEntry) -> Option<LinkKey> {
+    Some((
+        entry.link_group?,
+        link_metadata(entry, context.output.flags.system),
+    ))
 }
 
 impl Seen {
@@ -83,12 +86,15 @@ impl Seen {
         entry: &RestoreEntry,
         inode: Inode,
     ) -> i128 {
-        let Some(group) = link_key(entry) else {
+        let Some(group) = link_key(context, entry) else {
             return 1;
         };
         let counts = self.sets.entry(group).or_insert_with(|| {
             let mut counts = HashMap::new();
-            for name in names.iter().filter(|name| link_key(name) == Some(group)) {
+            for name in names
+                .iter()
+                .filter(|name| link_key(context, name) == Some(group))
+            {
                 // One that cannot be looked at leads to nothing known.
                 let at =
                     place_of(context, &name.path).and_then(|place| context.output.inode_at(&place));
@@ -187,18 +193,20 @@ async fn look(
     if let Some(set) = seen.files.get(&existing.inode()) {
         // One file under two names: as on record only for two names of a
         // set. Files of their own on record are not one file.
-        return Ok(if !separate && set.is_some() && *set == link_key(entry) {
-            context
-                .notices
-                .note_unapplied(&entry.path, metadata.unapplied(problems));
-            Look::File {
-                existing: Arc::from(existing),
-                linked: true,
-                problems,
-            }
-        } else {
-            Look::Other
-        });
+        return Ok(
+            if !separate && set.is_some() && *set == link_key(context, entry) {
+                context
+                    .notices
+                    .note_unapplied(&entry.path, metadata.unapplied(problems));
+                Look::File {
+                    existing: Arc::from(existing),
+                    linked: true,
+                    problems,
+                }
+            } else {
+                Look::Other
+            },
+        );
     }
     // What this restore would not have made is not read.
     let links = if separate {
@@ -222,7 +230,8 @@ async fn look(
     if !context.output.keep(&existing)? {
         return Ok(Look::Other);
     }
-    seen.files.insert(existing.inode(), link_key(entry));
+    seen.files
+        .insert(existing.inode(), link_key(context, entry));
     outcome.checked += size;
     context
         .notices
@@ -302,12 +311,15 @@ impl Found<'_> {
     ) {
         let mut placed = Vec::new();
         let mut missing = Vec::new();
+        let mut settled = true;
+        let unplaced = outcome.unplaced();
         for &index in indices {
             let Some(entry) = self.names.get(index) else {
                 continue;
             };
             // Told by the first look.
             if index < self.seed && self.missing.binary_search(&index).is_err() {
+                settled = false;
                 continue;
             }
             let looked = if index == self.seed {
@@ -345,6 +357,7 @@ impl Found<'_> {
         for entry in missing {
             self.give(context, entry, &mut placed, outcome).await;
         }
+        super::finish_placed(context, placed, settled && outcome.unplaced() == unplaced).await;
     }
 
     /// Give `entry`, which is missing, the content: as another name of a
@@ -407,6 +420,12 @@ fn keep(
     outcome: &mut ContentOutcome,
 ) {
     let given = existing.given(&entry.attributes);
+    // Matching the record proves that this inode can supply the content.
+    // Only publication in this run proves that we may change its flags.
+    context
+        .output
+        .flags
+        .kept(&entry.path, entry.attributes.flags, existing.file().as_fd());
     outcome.placed(context.progress, entry.size);
     outcome.already += 1;
     outcome.linked += usize::from(linked);
@@ -418,7 +437,7 @@ fn keep(
     let device = existing.inode().0;
     if placed
         .iter()
-        .any(|placed| placed.origin.device() == device && placed.matches(entry))
+        .any(|placed| placed.origin.device() == device && placed.matches(context, entry))
     {
         if !linked {
             outcome.apart += 1;
@@ -429,9 +448,10 @@ fn keep(
             path: entry.path.clone(),
             extended: entry.extended,
             attributes: entry.attributes,
-            metadata: link_metadata(entry),
+            metadata: link_metadata(entry, context.output.flags.system),
             given,
             problems,
+            new_links: None,
         });
     }
 }

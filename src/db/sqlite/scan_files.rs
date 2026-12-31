@@ -160,7 +160,7 @@ impl ScanFiles {
                  attrs_missing INTEGER, attrs_system INTEGER, attrs_id INTEGER,
                  extent INTEGER NOT NULL, read_size INTEGER, retried INTEGER NOT NULL, cache_tag INTEGER NOT NULL,
                  birth_sec INTEGER, birth_nsec INTEGER, flags INTEGER,
-                 plain_state INTEGER, acl_state INTEGER,
+                 plain_state INTEGER, acl_state INTEGER, flags_state INTEGER NOT NULL,
                  PRIMARY KEY (directory, name)
              ) WITHOUT ROWID;
              CREATE TABLE directories (
@@ -220,7 +220,7 @@ impl ScanFiles {
             return Ok(());
         }
         let values = iter::repeat_n(
-            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             batch.len(),
         )
         .collect::<Vec<_>>()
@@ -274,9 +274,10 @@ impl ScanFiles {
                 item.cache_tag,
                 a.birth_time.map(|(sec, _)| sec),
                 a.birth_time.map(|(_, nsec)| nsec),
-                a.flags.map(super::to_stored),
+                a.flags.bits().map(super::to_stored),
                 look.map(|look| look.attrs_state),
                 look.map(|look| look.acl_state),
+                crate::utils::attributes::State::of_flags(a.flags) as u8,
             ] {
                 stmt.raw_bind_parameter(parameter, value)?;
                 parameter += 1;
@@ -318,9 +319,15 @@ impl ScanFiles {
         &self,
         mut look: impl FnMut(&Path) -> Option<Signature>,
     ) -> Result<(usize, usize)> {
-        const DIFFERENT: &str = "min(hash) != max(hash) OR min(mode) != max(mode)
+        let compared = !crate::utils::file_flags::System::NATIVE.table().ignored;
+        let compared = super::to_stored(compared);
+        let different = format!(
+            "min(hash) != max(hash) OR min(mode) != max(mode)
             OR min(uid) != max(uid) OR min(gid) != max(gid)
-            OR min(sec) != max(sec) OR min(nsec) != max(nsec)";
+            OR min(sec) != max(sec) OR min(nsec) != max(nsec)
+            OR min(coalesce(flags, 0) & {compared}) != max(coalesce(flags, 0) & {compared})
+            OR min(flags_state >= 2) != max(flags_state >= 2)"
+        );
         let db = self.db();
         db.execute_batch(&format!(
             "CREATE TEMP TABLE link_reads AS
@@ -328,7 +335,7 @@ impl ScanFiles {
                  SELECT DISTINCT dev, ino FROM files WHERE nlink NOT IN (0, 1)
              ), changed AS MATERIALIZED (
                  SELECT dev, ino FROM files CROSS JOIN linked USING (dev, ino)
-                 GROUP BY dev, ino HAVING count(*) > 1 AND (max(retried) OR {DIFFERENT})
+                 GROUP BY dev, ino HAVING count(*) > 1 AND (max(retried) OR {different})
              )
              SELECT files.* FROM files CROSS JOIN changed USING (dev, ino);
              CREATE INDEX link_proofs ON link_reads (dev, ino, ctime, retried DESC, directory, name)
@@ -349,12 +356,12 @@ impl ScanFiles {
             let mut adopt = db.prepare(
                 "UPDATE files
                  SET (hash, size, mtime, ctime, nlink, mode, uid, gid, sec, nsec, racy, torn, weak, sealed,
-                      attrs_seen, attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id, extent, birth_sec, birth_nsec, flags, plain_state, acl_state) =
+                      attrs_seen, attrs_state, access_acl, default_acl, attrs_missing, attrs_system, attrs_id, extent, birth_sec, birth_nsec, flags, plain_state, acl_state, flags_state) =
                      (proof.hash, proof.size, proof.mtime, proof.ctime, proof.nlink,
                       proof.mode, proof.uid, proof.gid, proof.sec, proof.nsec, 0, 0, proof.weak, proof.sealed,
                       proof.attrs_seen, proof.attrs_state, proof.access_acl, proof.default_acl,
                       proof.attrs_missing, proof.attrs_system, proof.attrs_id, proof.extent,
-                      proof.birth_sec, proof.birth_nsec, proof.flags, proof.plain_state, proof.acl_state)
+                      proof.birth_sec, proof.birth_nsec, proof.flags, proof.plain_state, proof.acl_state, proof.flags_state)
                  FROM (
                      SELECT * FROM link_reads
                      WHERE (dev, ino, ctime) = (?3, ?4, ?5) AND read AND NOT racy AND NOT torn
@@ -379,7 +386,7 @@ impl ScanFiles {
             &format!(
                 "SELECT count(*) FROM (
                      SELECT 1 FROM files WHERE (dev, ino) IN (SELECT dev, ino FROM link_reads)
-                     GROUP BY dev, ino HAVING {DIFFERENT}
+                     GROUP BY dev, ino HAVING {different}
                  )"
             ),
             [],
@@ -594,7 +601,7 @@ pub(super) fn scanned(row: &Row<'_>) -> rusqlite::Result<ScannedFile> {
                 mtime_sec: row.get(12)?,
                 mtime_nsec: row.get(13)?,
                 birth_time: super::history::birth_time(row, 30)?,
-                flags: row.get::<_, Option<i64>>(32)?.map(super::from_stored),
+                flags: super::history::flags_in(row, 32, 35)?,
             },
         },
         racy: row.get(14)?,

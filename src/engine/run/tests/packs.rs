@@ -2580,7 +2580,7 @@ async fn a_reused_inode_keeps_the_previous_files_reading() -> Result<()> {
         assert_eq!(linked.content_of(&now), None);
         assert_eq!(
             linked.content_of(&reading.observed),
-            Some((reading.hash, None))
+            Some((reading.hash, reading.observed.attributes.flags, None))
         );
     } else {
         eprintln!(

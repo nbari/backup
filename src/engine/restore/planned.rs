@@ -63,7 +63,10 @@ pub(super) async fn restore_files(
     let mut groups = std::collections::HashMap::new();
     for entry in &files {
         if let Some(group) = entry.link_group {
-            let current = (entry.hash, super::metadata::link_metadata(entry));
+            let current = (
+                entry.hash,
+                super::metadata::link_metadata(entry, context.output.flags.system),
+            );
             if *groups.entry(group).or_insert(current) != current {
                 context.notices.note(&entry.path, super::metadata::SPLIT);
             }

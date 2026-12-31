@@ -68,7 +68,7 @@ fn wanted(file: &File) -> Result<Attributes> {
         mtime_sec: stat.st_mtime,
         mtime_nsec: u32::try_from(stat.st_mtime_nsec)?,
         birth_time: None,
-        flags: None,
+        flags: crate::utils::file_flags::Observation::Omitted,
     })
 }
 
@@ -133,8 +133,8 @@ fn existing_directories_fill_only_missing_metadata_unless_overwritten() -> Resul
                     // Before anything is restored into it.
                     assert_eq!(attr(&file, ACCESS)?.as_ref(), kept, "{state} {overwrite}");
                 }
-                let (settled, _, problems) =
-                    output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+                let (settled, _, problems) = output
+                    .settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
                 let (expected_acl, expected_mode) = if overwrite && state != 0 {
                     (
                         (state == 2).then_some(&recorded),
@@ -200,7 +200,7 @@ fn default_acl_is_settled_independently_of_an_absent_access_acl() -> Result<()> 
                 },
             )?;
             let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
-            output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+            output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
             assert!(attr(&file, ACCESS)?.is_none());
             assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o740);
             assert_eq!(
@@ -263,7 +263,7 @@ fn extra_attributes_are_only_notices_on_a_directory_not_taken() -> Result<()> {
     let output = Output::open(dir.path(), OutputOptions::default())?;
     let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
     let (settled, _, notes) =
-        output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
     assert!(matches!(settled, Settled::Kept(_)));
     assert_eq!(notes.0, DIFFERENT_PLAIN);
     assert_eq!(attr(&file, b"user.extra")?, Some(b"local".to_vec()));
@@ -378,7 +378,8 @@ fn a_mask_closed_to_the_last_bit_does_not_let_in_whom_an_entry_denied() -> Resul
     let output = Output::open(dir.path(), OutputOptions::default())?;
     let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
-    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    let (_, _, notes) =
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
     assert!(notes.differs());
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
 
@@ -394,7 +395,8 @@ fn a_mask_closed_to_the_last_bit_does_not_let_in_whom_an_entry_denied() -> Resul
     saved.set = Set::checked(wire(1, ACCESS, &recorded), 1, wanted.mode, true, false)?;
     let output = Output::open(dir.path(), OutputOptions::default())?;
     let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
-    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    let (_, _, notes) =
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
     assert!(notes.differs());
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
     Ok(())
@@ -414,7 +416,7 @@ fn an_acl_taken_away_during_the_restore_is_given_again_before_its_mode() -> Resu
     let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
     rustix::fs::fremovexattr(&file, ACCESS)?;
     set_mode(&file, 0o700)?;
-    output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
     assert_eq!(attr(&file, ACCESS)?, Some(recorded));
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o740);
     Ok(())
@@ -437,7 +439,8 @@ fn stopped_restore_leaves_the_prepared_mode_and_rerun_settles_it() -> Result<()>
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
     let output = Output::open(dir.path(), OutputOptions::default())?;
     let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
-    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    let (_, _, notes) =
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
     assert_eq!(notes.0, ACCESS_LOST);
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
     assert!(attr(&file, ACCESS)?.is_none());
@@ -476,7 +479,8 @@ fn read_only_equal_acl_survives_owner_write_after_an_interruption() -> Result<()
     }
     let output = Output::open(dir.path(), OutputOptions::default())?;
     let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
-    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    let (_, _, notes) =
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
     assert_eq!(notes.0, 0);
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o555);
     assert_eq!(attr(&file, ACCESS)?, Some(acl));
@@ -504,7 +508,8 @@ fn a_refused_access_acl_leaves_existing_mode_or_overwrites_it_privately() -> Res
             )?;
             let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
             restore::REFUSE_ACL_WRITE.set(true);
-            let settled = output.settle_directory_metadata(&names, inode, &wanted, false, &saved);
+            let settled =
+                output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true);
             restore::REFUSE_ACL_WRITE.set(false);
             let (settled, _, notes) = settled?;
             assert_eq!(attr(&file, ACCESS)?, None);
@@ -605,7 +610,7 @@ fn a_kept_acl_costs_a_directory_its_set_id_bit_only_when_the_record_is_unknown()
         let output = Output::open(dir.path(), OutputOptions::default())?;
         let names = [OsString::from("d")];
         let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
-        output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+        output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
         assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), expected);
         assert!(attr(&file, ACCESS)?.is_some());
     }

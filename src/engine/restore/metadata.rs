@@ -37,9 +37,13 @@ pub(super) enum AccessOutcome {
 }
 
 /// Set IDs identify canonical bytes. Evidence flags are not delivered metadata.
-pub(super) fn link_metadata(entry: &RestoreEntry) -> InodeMetadata {
+pub(super) fn link_metadata(
+    entry: &RestoreEntry,
+    system: crate::utils::file_flags::System,
+) -> InodeMetadata {
     let record = entry.extended;
     let mut wanted = entry.attributes;
+    wanted.flags = wanted.flags.for_comparison(system);
     let access = match i64::from(record.access) {
         0 | attributes::ABSENT => AccessOutcome::Mode,
         attributes::RECORDED
@@ -1337,9 +1341,12 @@ fn a_whole_list_needs_exact_bytes_and_ids_and_link_keys_keep_the_mode() -> Resul
         extended: metadata.record,
         state: 0,
     };
-    let first = link_metadata(&entry);
+    let first = link_metadata(&entry, crate::utils::file_flags::System::NATIVE);
     entry.attributes.mode ^= 0o004;
-    assert_ne!(first, link_metadata(&entry));
+    assert_ne!(
+        first,
+        link_metadata(&entry, crate::utils::file_flags::System::NATIVE)
+    );
     Ok(())
 }
 
@@ -1459,7 +1466,7 @@ fn settling_a_directory_does_not_open_its_own_acl_when_the_saved_one_denied() ->
     let names = ["d".into()];
     let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&metadata))?;
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
-    output.settle_directory_metadata(&names, inode, &wanted, false, &metadata)?;
+    output.settle_directory_metadata(&names, inode, &wanted, false, &metadata, true)?;
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
 
     // The ACL of another system says nothing that this one can be held to.

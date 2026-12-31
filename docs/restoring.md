@@ -195,7 +195,7 @@ A restore run again into the same directory finishes what is missing, and
 when nothing is, it is a check that reads only local files (this is without
 `--overwrite`, which fetches and replaces everything). Nothing that is there
 is changed, but a selected directory of your own. Not changed means its
-content, mode, owner, modification time and names. What a look or a new
+content, mode, owner, modification time, names and file flags. What a look or a new
 entry moves still moves: reading a file to compare it can move its access
 time; giving a missing name of a set of hard links to the file of the set
 that is there gives that file one more name (its link count and change time
@@ -430,9 +430,20 @@ Current limits of `restore`:
   only the intended permissions or reapplying a trusted ACL. A missing
   default ACL also changes what future children may inherit. If the volume
   will not keep private permissions, the usual `--wider-modes` rule applies
-  to plain and POSIX modes. File capabilities, security labels and file flags
-  are outside this restore. Use the same mapping of numeric users and groups
-  for backup and restore.
+  to plain and POSIX modes. File capabilities and security labels are left
+  out. Use the same mapping of numeric users and groups for backup and restore.
+- **File flags.** Restore sets supported flags on the original kind of
+  system and reads them back. It sets them after the last hard-link name and
+  after directories are filled and staging is removed. A selected directory
+  of your own gets its flags during settlement if its current flags allow it.
+  Without `--overwrite`, an existing file keeps its flags and can still
+  supply missing names of its set. A restore that was stopped can leave
+  flags off; the next one reports them as missing, and `--overwrite` gives
+  them. A flag that protects an entry from
+  replacement makes an attempted replacement fail. No-unlink on a directory
+  still allows a restore inside it. System flags need root, including Linux
+  immutable and append-only. Differences in flags, including flags the volume
+  refuses and flags on symlinks, are notices and leave the exit status alone.
 - Hard links: the names in the backup of one file (one device and file
   number, read with the same content and attributes) are recorded as a set,
   and a restore gives the second and later names of a set as links to the

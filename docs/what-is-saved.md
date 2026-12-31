@@ -35,8 +35,15 @@ back byte for byte. A refused or changed list leaves the entry private and
 is reported.
 Scans silently ignore security labels (`security.selinux`, `security.ima`,
 `security.evm`, Smack and others), `trusted.*`, `user.overlay.*`,
-system-managed macOS names such as `com.apple.provenance`, and file flags.
-Attributes of links and special files are not queried.
+and system-managed macOS names such as `com.apple.provenance`.
+Extended attributes of links and special files are left out.
+
+Scans save native file flags on FreeBSD and macOS. On Linux they read the
+flags of open files and directories and keep append-only, immutable, nodump,
+noatime, synchronous and dirsync. The catalog also keeps unknown flag bits
+and filesystem policies such as no copy-on-write and project inheritance.
+Restore gives supported flags on the system that saved them and reports
+recorded flags it cannot give.
 
 On Linux an attribute-only change can invalidate the content cache, so the next
 run reads the file again; held chunks need not be packed again. On ZFS,

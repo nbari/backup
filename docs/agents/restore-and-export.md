@@ -157,8 +157,8 @@ If pathconf reports that a macOS volume has no extended security, a repeat
 accepts the private file and reports the omitted list once. A volume with
 ACL support may leave a private file that the repeat reports as different.
 
-When the record looked, repeat comparisons include the ordinary attributes and
-access ACL that would be given, along with mode, owner, group, time, selected link count,
+When the record looked, repeat comparisons include the ordinary attributes
+and access ACL, along with mode, owner, group, time, selected link count,
 length and content. Differing files are left alone and replaced only with
 `--overwrite`. On a volume that refuses ordinary attribute writes for
 support, space, quota, size or permissions, an otherwise matching file is accepted and
@@ -196,6 +196,16 @@ requires private access. A selected, owned directory that keeps its list
 fills missing ordinary attributes and gets its time after its children.
 Restore leaves the mode of a kept NFSv4 list alone. Overwrite compares the
 existing list before taking it away for settlement.
+
+Flag masks belong to the selected version's system. Restore reads and
+updates them through held descriptors after the other metadata. A new
+hard-linked inode gets flags after its last name. A matching inode from an
+earlier run can supply missing names. Its provenance is unknown once the
+stage is gone, so it keeps its flags. A selected, owned directory gets flags
+after its children and staging are settled, provided its current flags allow
+writes. No-unlink on a directory protects its name and permits staging inside.
+Restore reads back flag writes and reports omissions by name. Flag
+differences alone leave matching entries in place and keep the restore complete.
 
 A shared inode requires the same content and metadata to be given. Metadata
 can match even if recorded differently (a legacy record and a complete record

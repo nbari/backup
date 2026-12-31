@@ -16,6 +16,7 @@ use crate::engine::{
 };
 use crate::utils::{
     attributes::{self, Notices, Snapshot},
+    file_flags::Observation as Flags,
     format::escaped_path,
     hash::{ReadObservation, hash_read, open_plain_at},
     stat::Observed,
@@ -336,7 +337,7 @@ impl SourceScan {
         let scan = self.clone();
         tokio::task::spawn_blocking(move || {
             let clock = SystemTime::now();
-            let Ok(observed) = observe_at(&path, &directory) else {
+            let Ok(mut observed) = observe_at(&path, &directory) else {
                 return CacheLook::Miss;
             };
             if observed.signature.has_saturated_time() {
@@ -350,11 +351,11 @@ impl SourceScan {
                     match cache.directory(parent) {
                         Ok(files) => files
                             .unchanged_with_attributes(name, &observed.signature, unchecked)
-                            .map(|(hash, weak, full, seen)| {
+                            .map(|(hash, weak, full, seen, flags)| {
                                 let trust = scan.trust_attributes(observed.signature.dev);
                                 let supply =
                                     scan.supply_indirect && files.has_indirect_attributes(name);
-                                (hash, weak, trust, full, seen, supply)
+                                (hash, weak, trust, full, seen, supply, flags)
                             }),
                         Err(err) => {
                             tracing::debug!(
@@ -364,21 +365,20 @@ impl SourceScan {
                         }
                     }
                 });
-            if let Some((hash, weak, trust, full, seen, supply)) = hit {
+            if let Some((hash, weak, trust, full, seen, supply, flags)) = hit {
                 let checked = weak == Unchecked::NONE;
                 // Not opened for its first bytes: the reading that gave this
                 // content its record has checked them.
                 if scan.is_key_cache(&observed) {
                     return CacheLook::Hit(ReadFile::KeyCache);
                 }
-                let attrs = if trust && full && seen && checked && !supply {
+                let current = trust && full && checked;
+                let attrs = if current && seen && !supply {
                     AttributeLook::Cached
                 } else {
-                    let look = scan.look_only(&path, &directory, observed, checked);
-                    if !look.reusable()
-                        && full
-                        && trust
-                        && checked
+                    let look = scan.look_only(&path, &directory, &mut observed, checked);
+                    if current
+                        && !look.reusable()
                         && check_named(&path, &directory, observed).is_ok()
                     {
                         AttributeLook::NotSeen
@@ -387,6 +387,16 @@ impl SourceScan {
                         AttributeLook::Read(look, seen)
                     }
                 };
+                // On Linux the name lookup has no flags. A verified cache
+                // hit still has them when the descriptor look was refused.
+                if matches!(attrs, AttributeLook::Cached | AttributeLook::NotSeen)
+                    && matches!(
+                        observed.attributes.flags,
+                        Flags::Omitted | Flags::Unreadable
+                    )
+                {
+                    observed.attributes.flags = flags;
+                }
                 return CacheLook::Hit(ReadFile::Found(Scanned {
                     file: ScannedFile {
                         path,
@@ -417,12 +427,12 @@ impl SourceScan {
         &self,
         path: &Path,
         directory: &OwnedFd,
-        listed: Observed,
+        listed: &mut Observed,
         record_access: bool,
     ) -> Snapshot {
-        let look = || -> std::result::Result<Snapshot, u8> {
+        let mut look = || -> std::result::Result<Snapshot, u8> {
             let name = path.file_name().ok_or(attributes::UNSTABLE)?;
-            check_named(path, directory, listed)?;
+            check_named(path, directory, *listed)?;
             #[cfg(test)]
             if let Some(open) = &self.attribute_open {
                 open(path).map_err(|err| look_error(&err))?;
@@ -430,15 +440,17 @@ impl SourceScan {
             let file = open_plain_at(directory.as_fd(), name)
                 .map_err(|err| look_error(&err))?
                 .ok_or(attributes::UNSTABLE)?;
-            let opened = Observed::of(&file.metadata().map_err(|err| look_error(&err))?);
+            let mut opened = Observed::of(&file.metadata().map_err(|err| look_error(&err))?);
             if opened.signature != listed.signature
                 || !opened.attributes.same_access(listed.attributes)
             {
                 return Err(attributes::UNSTABLE);
             }
             let snapshot =
-                self.capture_attributes(path, file.as_fd(), listed, false, record_access);
-            check_named(path, directory, listed)?;
+                self.capture_attributes(path, file.as_fd(), *listed, false, record_access);
+            opened.capture_flags(file.as_fd());
+            check_named(path, directory, *listed)?;
+            listed.attributes.flags = opened.attributes.flags;
             Ok(snapshot)
         };
         let look = look().unwrap_or_else(|bit| Snapshot::failed(false, bit));
@@ -461,21 +473,22 @@ impl SourceScan {
             .linked_reads
             .begin((listed.signature.dev, listed.signature.ino));
         let clock = SystemTime::now();
-        if let Ok(observed) = observe_at(&path, directory)
+        if let Ok(mut observed) = observe_at(&path, directory)
             && observed.signature.dev == listed.signature.dev
             && observed.signature.ino == listed.signature.ino
             && !self.is_key_cache(&observed)
             && !observed.is_racy(clock)
-            && let Some((hash, attrs)) = self.cache.linked_content(&observed)
+            && let Some((hash, flags, attrs)) = self.cache.linked_content(&observed)
         {
             // The matching name read from this inode in this scan checked
             // the writer prefix before remembering the content.
             let trust = self.trust_attributes(observed.signature.dev);
             let attrs = if let Some(attrs) = attrs.filter(|_| trust).filter(Snapshot::reusable) {
                 self.notices.note(attrs.missing, &path);
+                observed.attributes.flags = flags;
                 attrs
             } else {
-                self.look_only(&path, directory, observed, true)
+                self.look_only(&path, directory, &mut observed, true)
             };
             let attrs_seen = trust && attrs.reusable();
             return Ok(ReadFile::Found(Scanned {
@@ -658,7 +671,7 @@ impl SourceScan {
         path: &Path,
         directory: &OwnedFd,
         file: &File,
-        observation: ReadObservation,
+        mut observation: ReadObservation,
         prefix: &[u8],
         packing: Option<&ScanPacking>,
         limit: u64,
@@ -668,6 +681,7 @@ impl SourceScan {
         if let Some(packing) = packing {
             packing.opened(path)?;
         }
+        observation.observed.capture_flags(file.as_fd());
         let mut input = SourceReader {
             input: prefix.chain(file).take(limit),
             stop: &self.stop,
@@ -766,7 +780,7 @@ fn check_named(
     expected: Observed,
 ) -> std::result::Result<(), u8> {
     let now = observe_at(path, directory).map_err(|err| look_error(&err))?;
-    if now == expected {
+    if now.signature == expected.signature && expected.matches_listed_attributes(&now) {
         Ok(())
     } else {
         Err(attributes::UNSTABLE)

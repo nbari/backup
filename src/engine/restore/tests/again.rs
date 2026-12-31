@@ -254,7 +254,7 @@ async fn stoppable() -> Result<(Fixture, Names)> {
 /// restore is dropped where it stopped, and what it removes when it is
 /// dropped otherwise is left (see [`Stop`]). Whether a file was being
 /// written then.
-async fn stopped(fx: &Fixture, out: &Path, point: Point) -> Result<bool> {
+pub(super) async fn stopped(fx: &Fixture, out: &Path, point: Point) -> Result<bool> {
     let stop = Stop::at(point);
     let mut restoring = Box::pin(STOP.scope(stop.clone(), fx.restore_all(out)));
     tokio::select! {
