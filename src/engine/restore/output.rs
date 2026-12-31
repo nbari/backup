@@ -352,9 +352,11 @@ struct Files {
     found: HashSet<Inode>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct TakenDirectory {
     mode: u32,
+    /// It had the access ACL on record, before it was closed.
+    had_access: bool,
     had_owner_and_time: bool,
 }
 
@@ -362,7 +364,8 @@ struct TakenDirectory {
 enum DirectoryWrite {
     New,
     Replace,
-    Fill(u32),
+    /// What it was when it was found.
+    Fill(TakenDirectory),
 }
 
 /// What an entry was given of the attributes on record.
@@ -1122,7 +1125,7 @@ impl Output {
             // Above what is selected, with `wider_modes`, it is taken as it
             // is, and told.
             let wider_acl = metadata.is_some_and(|metadata| {
-                metadata.wider_access_acl(directory.as_fd(), attributes, &stat)
+                metadata.wider_access_acl(directory.as_fd(), None, attributes, &stat)
             });
             let wider = gives_more(now, recorded) || wider_acl;
             if wider && (selected || !self.wider_modes) {
@@ -1152,6 +1155,7 @@ impl Output {
                 },
             ));
         }
+        let had_access = metadata.is_some_and(|metadata| metadata.has_access(directory.as_fd()));
         // Taken, it takes its attributes at the end. Until then it
         // gives nobody but its owner more than the mode on record, with the
         // sticky bit it has or is to have; and its owner may write in it, so
@@ -1168,14 +1172,23 @@ impl Output {
         if !root {
             mode |= 0o700;
         }
-        if metadata.is_none() {
-            mode &= 0o700;
+        mode = metadata::closed_with_its_mask(directory.as_fd(), now, mode);
+        // Nor an ACL that gives somebody more, until it is settled.
+        if metadata.is_none_or(|metadata| {
+            metadata.wider_access_acl(directory.as_fd(), Some(mode), attributes, &stat)
+        }) {
+            mode &= if metadata.is_none() { 0o700 } else { 0o1700 };
         }
         if gives_more(now, mode)
             || (!root && now & 0o700 != 0o700)
             || (metadata.is_none() && now != mode)
         {
             rustix::fs::fchmod(&directory, as_mode(mode))
+                // FreeBSD keeps no set-group-id bit for a group the owner has left.
+                .or_else(|err| match mode & 0o1777 {
+                    plain if plain != mode => rustix::fs::fchmod(&directory, as_mode(plain)),
+                    _ => Err(err),
+                })
                 .map_err(|err| anyhow!("cannot write in it: {err}"))?;
             let taken = permissions_of(&fstat(&directory)?);
             // With `wider_modes`, a volume that keeps no modes is taken as it
@@ -1191,6 +1204,7 @@ impl Output {
             inode,
             TakenDirectory {
                 mode: now,
+                had_access,
                 had_owner_and_time: as_restored(&stat, attributes, root, false),
             },
         );
@@ -1484,7 +1498,7 @@ impl Output {
         let policy = if found && self.overwrite {
             DirectoryWrite::Replace
         } else if let Some(taken) = taken {
-            DirectoryWrite::Fill(taken.mode)
+            DirectoryWrite::Fill(taken)
         } else {
             DirectoryWrite::New
         };
@@ -3180,6 +3194,11 @@ fn apply_extended(
     let time_already = as_restored(&stat, attributes, owner, false);
     let wanted = (attributes.uid, attributes.gid);
     if (stat.st_uid, stat.st_gid) != wanted {
+        // An ACL may let in a new owning group that an entry of it kept out:
+        // closed until it is settled.
+        if directory.is_some() && !metadata::without_acl(file) {
+            set_mode(file, permissions_of(&stat) & 0o700)?;
+        }
         let uid = owner.then(|| rustix::fs::Uid::from_raw(attributes.uid));
         // Not given (not allowed, or not kept by the volume), the entry
         // keeps the owner it has, and its mode is narrowed for that one.
@@ -3200,7 +3219,8 @@ fn apply_extended(
         set_mode(file, mode)?;
         mode
     } else if let Some(DirectoryWrite::Fill(found)) = directory {
-        let (mode, notes, changed) = metadata.fill_directory(file, attributes, &stat, found)?;
+        let (mode, notes, changed) =
+            metadata.fill_directory(file, attributes, &stat, found.mode, found.had_access)?;
         problems = notes;
         added = changed;
         mode

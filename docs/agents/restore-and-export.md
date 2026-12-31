@@ -132,8 +132,8 @@ Each unreadable indirect value reports whether its unresolved chunks include
 accepted loss, newly missing data, or both.
 
 `restore::metadata` gives ordinary attributes on the source system only.
-Incomplete sets don't prove that other names were absent. On Linux, staging
-and new directories are stripped of inherited POSIX ACLs before use.
+Incomplete sets don't prove that other names were absent. On Linux and
+FreeBSD, staging and new directories are stripped of inherited POSIX ACLs before use.
 A directory's default ACL is given at settlement. Files receive content,
 ordinary attributes, ownership, and then access ACL and mode, with read-back
 before the modification time. An unsupported ACL payload is preserved in the
@@ -143,7 +143,8 @@ value that cannot establish safe group permissions gives the group no access.
 An NFSv4 or macOS ACL that is not applied leaves owner-only permissions: it can
 deny what the mode allows. An unknown or unconfirmed capture can require them
 too. The
-existing wider-mode rule applies. Native macOS and FreeBSD ACLs and
+existing wider-mode rule applies. Native macOS ACLs, FreeBSD's
+NFSv4 ACLs and
 server-enforced permissions are not under this guarantee.
 
 When the record looked, repeat comparisons include the ordinary attributes and
@@ -158,7 +159,10 @@ and ACLs cannot both fit.
 
 Without `--overwrite`, settled directories fill missing attributes and ACLs
 without replacing existing ones. A kept, unknown or unconfirmed access ACL
-limits group and other bits to the intersection of found and recorded modes.
+limits group and other bits to the intersection of found and recorded modes. If
+it gives anybody more than the record, it is kept but closed to all but the
+owner, from preparation on. Who is in which group is not known, so a named user
+or group counts as a member of all that could matter.
 Private or unknown access gets no set-id bits. An ACL changed only in the
 owner entry or mask takes the recorded mode again. Preparation checks the
 directory's mode. A stopped restore can leave a directory owner-only or owner-writable

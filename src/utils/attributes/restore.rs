@@ -13,26 +13,13 @@ use std::{
     },
 };
 
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use super::posix::{ACCESS, DEFAULT};
 use encoding::{POSIX_ACCESS, POSIX_DEFAULT, XATTR};
-pub(crate) const POSIX: bool = SYSTEM == policy::LINUX;
-
-/// The two places an entry has for an ACL.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Slot {
-    Access,
-    Default,
-}
-
-impl Slot {
-    /// The attribute in which Linux keeps it.
-    fn name(self) -> &'static [u8] {
-        match self {
-            Self::Access => ACCESS,
-            Self::Default => DEFAULT,
-        }
-    }
-}
+use platform::posix_acl;
+pub(crate) use platform::posix_acl::Slot;
+/// Whether this system knows POSIX ACLs. Whether a volume does, it tells.
+pub(crate) const POSIX: bool = SYSTEM != policy::MACOS;
 
 /// An ACL in its stored form, with the type of its item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -458,7 +445,6 @@ impl Set {
         )
     }
 
-    /// The ACL of this item type.
     /// The ACL on record for this place.
     pub fn acl(&self, slot: Slot) -> Option<Acl<'_>> {
         encoding::members(&self.0)
@@ -619,19 +605,18 @@ fn matches_value(fd: BorrowedFd<'_>, name: &[u8], expected: &[u8]) -> bool {
 }
 
 pub(crate) fn acl_absent(fd: BorrowedFd<'_>, slot: Slot) -> bool {
-    !POSIX
-        || platform::get(fd, slot.name(), &mut [])
-            .is_err_and(|err| platform::no_data(&err) || err.kind() == io::ErrorKind::Unsupported)
+    match posix_acl::read(fd, slot) {
+        Ok(found) => found.is_none(),
+        Err(err) => err.kind() == io::ErrorKind::Unsupported,
+    }
 }
 
 pub(crate) fn acl_unsupported(fd: BorrowedFd<'_>) -> bool {
-    !POSIX
-        || platform::get(fd, ACCESS, &mut [])
-            .is_err_and(|err| err.kind() == io::ErrorKind::Unsupported)
+    posix_acl::read(fd, Slot::Access).is_err_and(|err| err.kind() == io::ErrorKind::Unsupported)
 }
 
 pub(crate) fn acl_present(fd: BorrowedFd<'_>, slot: Slot) -> bool {
-    POSIX && platform::get(fd, slot.name(), &mut []).is_ok()
+    matches!(posix_acl::read(fd, slot), Ok(Some(_)))
 }
 
 pub(crate) fn clear_acl(fd: BorrowedFd<'_>, slot: Slot) -> bool {
@@ -639,7 +624,7 @@ pub(crate) fn clear_acl(fd: BorrowedFd<'_>, slot: Slot) -> bool {
         return true;
     }
     // The read-back, not the remove's result, decides whether it is gone.
-    match platform::remove(fd, slot.name()) {
+    match posix_acl::remove(fd, slot) {
         Ok(()) | Err(_) => acl_absent(fd, slot),
     }
 }
@@ -669,6 +654,8 @@ pub(crate) fn plain_fallback(acl: Acl<'_>) -> Option<u32> {
         .flatten()
 }
 
+pub(crate) use posix::SKIPS_CLOSED;
+
 pub(crate) fn access_with_mode(acl: &[u8], mode: u32) -> Vec<u8> {
     posix::with_mode(acl, mode)
 }
@@ -679,32 +666,32 @@ fn compare_acl(
     expected: &[u8],
     compare: impl FnOnce(&[u8], &[u8]) -> bool,
 ) -> bool {
-    let mut actual = vec![0; expected.len() + 1];
-    let Ok(n) = platform::get(fd, slot.name(), &mut actual) else {
+    let Ok(Some(mut actual)) = posix_acl::read(fd, slot) else {
         return false;
     };
-    let Some(actual) = actual.get_mut(..n) else {
-        return false;
-    };
-    posix::sort_named(actual);
-    compare(actual, expected)
+    posix::sort_named(&mut actual);
+    compare(&actual, expected)
 }
 
+/// Whether the ACL of the entry, with the mode it has or `at` another one,
+/// gives somebody more than what is on record. One that cannot be read may.
 pub(crate) fn acl_grants_more(
     fd: BorrowedFd<'_>,
+    at: Option<u32>,
     ids: (u32, u32),
     recorded: Option<Acl<'_>>,
     mode: u32,
     recorded_ids: (u32, u32),
 ) -> bool {
-    let Ok(size @ 1..=65536) = platform::get(fd, ACCESS, &mut []) else {
-        return false;
+    let mut raw = match posix_acl::read(fd, Slot::Access) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return false,
+        Err(err) => return err.kind() != io::ErrorKind::Unsupported,
     };
-    let mut raw = vec![0; size];
-    if !platform::get(fd, ACCESS, &mut raw).is_ok_and(|read| read == size) {
-        return false;
-    }
     posix::sort_named(&mut raw);
+    if let Some(mode) = at {
+        raw = posix::with_mode(&raw, mode);
+    }
     posix::grants_more(&raw, ids, recorded.map(|acl| acl.value), mode, recorded_ids)
 }
 
@@ -722,8 +709,8 @@ fn set_acl(fd: BorrowedFd<'_>, acl: Acl<'_>) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     match acl.slot() {
-        Some(slot) if POSIX => platform::set(fd, slot.name(), acl.value),
-        _ => Err(io::ErrorKind::Unsupported.into()),
+        Some(slot) => posix_acl::set(fd, slot, acl.value),
+        None => Err(io::ErrorKind::Unsupported.into()),
     }
 }
 

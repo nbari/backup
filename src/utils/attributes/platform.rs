@@ -4,6 +4,7 @@ use std::{io, os::fd::BorrowedFd};
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 mod acl;
+pub(super) mod posix_acl;
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub(super) use acl::{Found, acls};

@@ -1,6 +1,8 @@
 //! Linux's little-endian POSIX ACL xattr. The mode of a default ACL is
 //! independent of the directory's access mode.
 
+use std::collections::BTreeMap;
+
 pub(crate) const ACCESS: &[u8] = b"system.posix_acl_access";
 pub(crate) const DEFAULT: &[u8] = b"system.posix_acl_default";
 
@@ -81,8 +83,13 @@ pub(super) fn plain_fallback(acl: &[u8]) -> Option<u32> {
     Some((group << 3) | other)
 }
 
-/// Compare grants, not the raw entries or the mask itself. The caller has
-/// already checked the ordinary mode, including the owner's permissions.
+/// Whether anybody could do more here than on record. The caller has already
+/// checked the ordinary mode, including the owner's permissions.
+///
+/// Who is in which group is not known, so somebody may be in any of them.
+/// Asked is whether there is a user, and groups to be in, whom `current` gives
+/// rights that the record refuses to the same person. For that nobody needs
+/// more than two groups: one that gives here, and one that refuses on record.
 pub(super) fn grants_more(
     current: &[u8],
     current_ids: (u32, u32),
@@ -91,50 +98,85 @@ pub(super) fn grants_more(
     recorded_ids: (u32, u32),
 ) -> bool {
     let Some(current_mode) = mode(current) else {
-        return false;
+        return true;
     };
-    let current_entries = entries(current);
-    let recorded_entries = recorded.map_or(&[][..], entries);
-    let grant = |entry: &[u8; 8]| {
-        let (tag, id, _) = acl_entry(*entry);
-        match tag {
-            // The owner's named entry is never used: the owner has its own bits.
-            2 if id == current_ids.0 => false,
-            2 | 4 | 8 | 32 => {
-                let id = if tag == 4 { current_ids.1 } else { id };
-                effective(current_entries, current_mode, current_ids, tag, id)
-                    & !effective(recorded_entries, recorded_mode, recorded_ids, tag, id)
-                    != 0
+    let now = Rules::of(entries(current), current_mode, current_ids);
+    let then = Rules::of(recorded.map_or(&[], entries), recorded_mode, recorded_ids);
+    // Rights go together: two entries that give one each do not give both.
+    (1..=7).any(|wanted| {
+        let refuses = |rights: &Vec<u32>| !rights.iter().any(|&given| given & wanted == wanted);
+        let gives = |rights: &Vec<u32>| !refuses(rights);
+        let other_refused = then.other & wanted != wanted;
+        // Groups that do not give it on record, by whether they are there.
+        let a_group_refuses = then.groups.values().any(refuses);
+        let refusable = a_group_refuses || other_refused;
+        let by_class = now.groups.iter().any(|(gid, rights)| {
+            gives(rights)
+                && match then.groups.get(gid) {
+                    Some(rights) => refuses(rights),
+                    None => refusable,
+                }
+        }) || now.other & wanted == wanted
+            && (other_refused
+                || then
+                    .groups
+                    .iter()
+                    .any(|(gid, rights)| refuses(rights) && !now.groups.contains_key(gid)));
+        let named = |id: &u32| match (now.users.get(id), then.users.get(id)) {
+            // The owner here has the rights of the owner.
+            _ if *id == current_ids.0 => false,
+            (Some(&now), Some(&then)) => now & wanted == wanted && then & wanted != wanted,
+            (Some(&now), None) => now & wanted == wanted && refusable,
+            (None, Some(&then)) => {
+                then & wanted != wanted
+                    && (now.other & wanted == wanted || now.groups.values().any(gives))
             }
-            _ => false,
-        }
-    };
-    current_entries.iter().any(grant)
-        || recorded_entries.iter().any(|&entry| {
-            let (tag, _, _) = acl_entry(entry);
-            matches!(tag, 2 | 8) && grant(&entry)
-        })
+            (None, None) => false,
+        };
+        by_class || now.users.keys().chain(then.users.keys()).any(named)
+    })
 }
 
-fn effective(entries: &[[u8; 8]], mode: u32, (uid, gid): (u32, u32), tag: u16, id: u32) -> u32 {
-    let other = mode & 7;
-    let mask = (mode >> 3) & 7;
-    let entry = |tag, id| {
-        entries
-            .binary_search_by_key(&(tag, id), |&entry| {
-                let (tag, id, _) = acl_entry(entry);
-                (tag, id)
-            })
-            .ok()
-            .and_then(|index| entries.get(index))
-            .map(|&entry| acl_entry(entry).2 & mask)
-    };
-    match tag {
-        2 if id == uid => (mode >> 6) & 7,
-        2 => entry(2, id).unwrap_or(other),
-        4 | 8 if id == gid => entry(4, u32::MAX).unwrap_or(mask) | entry(8, id).unwrap_or(0),
-        4 | 8 => entry(8, id).unwrap_or(other),
-        _ => other,
+/// Linux does not look at an ACL whose mask gives nothing: users and groups
+/// with an entry are among the others then, whatever the entry denies.
+pub(crate) const SKIPS_CLOSED: bool = super::SYSTEM == super::policy::LINUX;
+
+/// What an ACL gives, the mask applied.
+struct Rules {
+    /// The owner and the users with an entry of their own.
+    users: BTreeMap<u32, u32>,
+    /// The owning group and the groups with an entry: what each entry gives.
+    groups: BTreeMap<u32, Vec<u32>>,
+    other: u32,
+}
+
+impl Rules {
+    fn of(mut entries: &[[u8; 8]], mode: u32, (uid, gid): (u32, u32)) -> Self {
+        let mask = (mode >> 3) & 7;
+        if SKIPS_CLOSED && mask == 0 {
+            entries = &[];
+        }
+        let mut rules = Self {
+            users: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            other: mode & 7,
+        };
+        for &entry in entries {
+            let (tag, id, perm) = acl_entry(entry);
+            match tag {
+                2 => {
+                    rules.users.insert(id, perm & mask);
+                }
+                4 => rules.groups.entry(gid).or_default().push(perm & mask),
+                8 => rules.groups.entry(id).or_default().push(perm & mask),
+                _ => {}
+            }
+        }
+        rules.users.insert(uid, (mode >> 6) & 7);
+        if entries.is_empty() {
+            rules.groups.insert(gid, vec![mask]);
+        }
+        rules
     }
 }
 
@@ -278,6 +320,113 @@ mod tests {
         assert!(!same_access(&acl(4, 0, 0), &recorded));
     }
 
+    /// What one person may do, as POSIX.1e says it: the oracle.
+    fn may(acl: &[(u16, u16, u32)], ids: (u32, u32), uid: u32, gids: &[u32], wanted: u16) -> bool {
+        let of = |tag| acl.iter().find(|entry| entry.0 == tag).map(|entry| entry.1);
+        let mask = of(16).unwrap_or(7);
+        let has = |perm: u16| perm & wanted == wanted;
+        if uid == ids.0 {
+            return of(1).is_some_and(has);
+        }
+        if SKIPS_CLOSED && mask == 0 {
+            return if gids.contains(&ids.1) {
+                false
+            } else {
+                of(32).is_some_and(has)
+            };
+        }
+        if let Some(entry) = acl.iter().find(|entry| entry.0 == 2 && entry.2 == uid) {
+            return has(entry.1 & mask);
+        }
+        let mut matching = acl
+            .iter()
+            .filter(|&&(tag, _, id)| {
+                tag == 4 && gids.contains(&ids.1) || tag == 8 && gids.contains(&id)
+            })
+            .peekable();
+        if matching.peek().is_some() {
+            return matching.any(|entry| has(entry.1 & mask));
+        }
+        of(32).is_some_and(has)
+    }
+
+    #[test]
+    fn more_is_granted_exactly_when_somebody_in_some_groups_may_do_more() -> anyhow::Result<()> {
+        const NONE: u32 = u32::MAX;
+        const USERS: [u32; 4] = [1, 2, 3, 9];
+        const GROUPS: [u32; 3] = [11, 12, 13];
+        // A fixed sequence of numbers without a pattern (xorshift).
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % below
+        };
+        let mut counts = [0_u32; 2];
+        for _ in 0..60_000 {
+            let mut acl = |plain: bool| {
+                let mut perm = || u16::try_from(next(8));
+                let mut acl = vec![(1, 7, NONE)];
+                let (user, group, named, mask, other) =
+                    (perm()?, perm()?, perm()?, perm()?, perm()?);
+                let (uid, gid) = (2 + next(2), 11 + next(3));
+                if !plain {
+                    acl.push((2, user, uid));
+                }
+                acl.push((4, group, NONE));
+                if !plain {
+                    acl.extend([(8, named, gid), (16, mask, NONE)]);
+                }
+                acl.push((32, other, NONE));
+                anyhow::Ok((acl, (1 + next(2), 11 + next(2))))
+            };
+            let (now, now_ids) = acl(false)?;
+            let (then, then_ids) = acl(true)?;
+            let (full, full_ids) = acl(false)?;
+            for (then, then_ids, plain) in [
+                (&then, then_ids, true),
+                (&full, full_ids, false),
+                (&now, now_ids, false),
+            ] {
+                let expected = USERS.iter().filter(|&&uid| uid != now_ids.0).any(|&uid| {
+                    (0..8_usize).any(|set| {
+                        let gids: Vec<u32> = GROUPS
+                            .iter()
+                            .enumerate()
+                            .filter(|(bit, _)| set & (1 << bit) != 0)
+                            .map(|(_, &gid)| gid)
+                            .collect();
+                        (1..=7).any(|wanted| {
+                            may(&now, now_ids, uid, &gids, wanted)
+                                && !may(then, then_ids, uid, &gids, wanted)
+                        })
+                    })
+                });
+                let raw = encode(then);
+                let found = grants_more(
+                    &encode(&now),
+                    now_ids,
+                    (!plain).then_some(raw.as_slice()),
+                    mode(&raw).unwrap_or_default(),
+                    then_ids,
+                );
+                assert_eq!(
+                    found, expected,
+                    "{now:?} {now_ids:?} over {then:?} {then_ids:?}"
+                );
+                if std::ptr::eq(then, &raw const now) {
+                    assert!(!found, "the same ACL again");
+                }
+                if let Some(count) = counts.get_mut(usize::from(found)) {
+                    *count += 1;
+                }
+            }
+        }
+        assert!(counts.iter().all(|&count| count > 10_000), "{counts:?}");
+        Ok(())
+    }
+
     #[test]
     fn named_grants_respect_recorded_owner_group_and_denials() {
         let (owner, group, mask, other) = (
@@ -297,6 +446,61 @@ mod tests {
         assert!(!grants_more(&live, (11, 21), None, 0o740, (10, 20)));
         assert!(grants_more(&live, (11, 21), None, 0o740, (12, 20)));
         assert!(grants_more(&live, (11, 21), None, 0o740, (10, 22)));
+        // User 10 may be in the owning group, which had nothing on record.
+        let live = |user| encode(&[owner, (2, user, 10), (4, 0, u32::MAX), mask, other]);
+        let recorded = encode(&[
+            owner,
+            (4, 0, u32::MAX),
+            (8, 4, 30),
+            (16, 4, u32::MAX),
+            (32, 4, u32::MAX),
+        ]);
+        assert!(grants_more(
+            &live(4),
+            (11, 21),
+            Some(&recorded),
+            0o744,
+            (11, 21)
+        ));
+        assert!(!grants_more(
+            &live(0),
+            (11, 21),
+            Some(&recorded),
+            0o744,
+            (11, 21)
+        ));
+        // The same in the other direction: the entry on record kept user 10
+        // from what the owning group has.
+        let without = encode(&[owner, group, (8, 0, 30), mask, (32, 0, u32::MAX)]);
+        let denied = encode(&[
+            owner,
+            (2, 0, 10),
+            group,
+            (8, 0, 30),
+            mask,
+            (32, 0, u32::MAX),
+        ]);
+        assert!(grants_more(
+            &without,
+            (11, 21),
+            Some(&denied),
+            0o740,
+            (11, 21)
+        ));
+        assert!(!grants_more(
+            &denied,
+            (11, 21),
+            Some(&without),
+            0o740,
+            (11, 21)
+        ));
+        assert!(grants_more(
+            b"unknown",
+            (11, 21),
+            Some(&denied),
+            0o740,
+            (11, 21)
+        ));
         // A redundant entry of the live owner, who is another user on record.
         let own = encode(&[owner, (2, 4, 11), group, mask, other]);
         assert!(!grants_more(&own, (11, 21), None, 0o744, (12, 21)));

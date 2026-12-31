@@ -100,6 +100,7 @@ mod tag {
     pub const USER: u32 = 0x02;
     pub const GROUP_OBJ: u32 = 0x04;
     pub const GROUP: u32 = 0x08;
+    pub const OTHER: u32 = 0x20;
     pub const EVERYONE: u32 = 0x40;
 }
 
@@ -229,6 +230,21 @@ pub(super) fn posix_from_freebsd(entries: &[FreebsdEntry]) -> Option<Vec<u8>> {
         out.extend(entry.id.to_le_bytes());
     }
     super::posix::mode(&out).is_some().then_some(out)
+}
+
+/// The native entries of a POSIX.1e ACL that says what this mode says.
+pub(super) fn posix_of_mode(mode: u32) -> [FreebsdEntry; 3] {
+    [
+        (tag::USER_OBJ, mode >> 6),
+        (tag::GROUP_OBJ, mode >> 3),
+        (tag::OTHER, mode),
+    ]
+    .map(|(tag, perm)| FreebsdEntry {
+        tag,
+        id: NO_ID,
+        perm: perm & 7,
+        ..FreebsdEntry::default()
+    })
 }
 
 /// The native entries of a stored POSIX.1e ACL.

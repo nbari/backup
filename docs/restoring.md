@@ -380,7 +380,7 @@ Current limits of `restore`:
 - **Extended attributes and ACLs.** Files and settled directories get the
   recorded ordinary attributes only on the same kind of system. An incomplete
   set does not tell the restore to erase attributes it did not record.
-  Linux staging directories and new directories discard inherited POSIX ACLs
+  On Linux and FreeBSD, staging directories and new directories discard inherited POSIX ACLs
   before use; a directory gets its recorded default ACL only when it is
   finished. A recorded access ACL is given only with the recorded owner and
   group, and is checked together with the final mode. If access cannot be
@@ -391,7 +391,9 @@ Current limits of `restore`:
   only the ordinary values that still fit are given. An entry from an older catalog that
   never looked at attributes still uses the recorded mode, not an inherited
   Linux POSIX ACL. An existing file with different recorded attributes or an
-  ACL is left alone unless `--overwrite` is given.
+  ACL is left alone unless `--overwrite` is given. A directory of yours whose
+  ACL gives others more than on record keeps the ACL, but is closed to all but
+  its owner and reported.
   Restore reports each kind of metadata problem once, with a count and up to
   four paths. As with an owner that could not be given, metadata loss alone
   does not make a completed restore fail. Review any missing ACL before

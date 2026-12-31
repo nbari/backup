@@ -449,10 +449,13 @@ impl Metadata {
         self.record.state == 0
     }
 
-    /// Unknown and unsupported kinds do not establish a grant.
+    /// Whether the access ACL that is there gives somebody more than the one
+    /// on record, with the mode it has or `at` another one. Unknown and
+    /// unsupported kinds do not establish a grant.
     pub fn wider_access_acl(
         &self,
         fd: BorrowedFd<'_>,
+        at: Option<u32>,
         wanted: &Attributes,
         stat: &rustix::fs::Stat,
     ) -> bool {
@@ -469,6 +472,7 @@ impl Metadata {
         let recorded = self.set.acl(Slot::Access);
         restore::acl_grants_more(
             fd,
+            at,
             (stat.st_uid, stat.st_gid),
             recorded,
             wanted.mode,
@@ -591,6 +595,7 @@ impl Metadata {
         wanted: &Attributes,
         stat: &rustix::fs::Stat,
         found: u32,
+        already: bool,
     ) -> Result<(u32, Problems, bool)> {
         let fd = file.as_fd();
         let mut problems = self.problems();
@@ -624,9 +629,13 @@ impl Metadata {
         }
         // Left without its ACL, whatever it has instead.
         let refused = self.mode_without_acl(fd, wanted, stat, limited);
+        let refused = closed_with_its_mask(fd, found, refused);
         let (target, outcome) = match access {
             Access::Mode if absent => (mode, Fill::Same),
-            Access::Recorded(value) if restore::same_access(fd, value) => (mode, Fill::Same),
+            // It had it when it was found, and nobody took it away since.
+            Access::Recorded(value) if already && restore::same_access(fd, value) => {
+                (mode, Fill::Same)
+            }
             Access::Recorded(value) if absent => {
                 if give_missing_access(file, mode, limited, value, (wanted.uid, wanted.gid))? {
                     (mode, Fill::Added)
@@ -635,6 +644,10 @@ impl Metadata {
                 }
             }
             Access::Private if absent => (refused, Fill::Refused),
+            // The ACL stays, but it opens nothing that the record kept closed.
+            _ if self.wider_access_acl(fd, Some(refused), wanted, stat) => {
+                (refused & 0o1700, Fill::Local)
+            }
             Access::Mode | Access::Recorded(_) | Access::Private => (refused, Fill::Local),
         };
         outcome.note(&mut problems, ACCESS_LOST);
@@ -667,6 +680,14 @@ impl Metadata {
             restore::clear_acl(fd, slot);
         }
         Fill::Refused
+    }
+
+    /// Whether the entry has the access ACL on record, or had it before a
+    /// stopped restore closed it. To be asked before it is closed.
+    pub(super) fn has_access(&self, fd: BorrowedFd<'_>) -> bool {
+        self.set
+            .acl(Slot::Access)
+            .is_some_and(|acl| restore::same_access(fd, acl))
     }
 
     fn captured_access(&self) -> bool {
@@ -728,7 +749,11 @@ impl Metadata {
             }
             // Only widen to the safe plain mode after removing any ACL left
             // by the failed application.
-            if restore::clear_acl(fd, Slot::Access) {
+            // Closed first: without the ACL its mask is what the group has.
+            if (restore::acl_absent(fd, Slot::Access)
+                || set_mode(file, private_mode(wanted)).is_ok())
+                && restore::clear_acl(fd, Slot::Access)
+            {
                 let fallback = self.fallback_mode(wanted, stat);
                 set_mode(file, fallback)?;
                 problems.0 |= PRIVATE;
@@ -739,8 +764,10 @@ impl Metadata {
         let private = private_mode(wanted);
         // Mask any ACL that could not be removed before attempting removal again.
         let changed = set_mode(file, private);
-        let _removed = restore::clear_acl(fd, Slot::Access);
-        if changed.is_err() {
+        if changed.is_ok() {
+            let _removed = restore::clear_acl(fd, Slot::Access);
+        } else {
+            // Not without its mask: the group would have what that kept closed.
             // The caller applies the usual read-back and wider-mode policy.
             rustix::fs::fstat(file)?;
         }
@@ -1048,8 +1075,29 @@ fn private_mode(wanted: &Attributes) -> u32 {
     wanted.mode & 0o700
 }
 
+/// Closing the mask of an ACL to the last bit must not open what an entry of
+/// it denied: Linux does not look at the ACL then, and takes everybody with an
+/// entry for one of the others.
+pub(super) fn closed_with_its_mask(fd: BorrowedFd<'_>, found: u32, mode: u32) -> u32 {
+    if restore::SKIPS_CLOSED
+        && found & 0o070 != 0
+        && mode & 0o070 == 0
+        && !restore::acl_absent(fd, Slot::Access)
+    {
+        mode & !0o007
+    } else {
+        mode
+    }
+}
+
+pub(super) fn without_acl(file: &File) -> bool {
+    restore::acl_absent(file.as_fd(), Slot::Access)
+}
+
 pub(super) fn clear_inherited(fd: BorrowedFd<'_>) -> bool {
-    restore::clear_acl(fd, Slot::Access) & restore::clear_acl(fd, Slot::Default)
+    // The default first: a stop in between leaves the other one, which the
+    // next restore into the directory closes.
+    restore::clear_acl(fd, Slot::Default) & restore::clear_acl(fd, Slot::Access)
 }
 
 #[cfg(test)]
@@ -1090,12 +1138,12 @@ fn an_existing_directory_is_closed_before_it_is_filled_when_an_acl_denied() -> R
 #[cfg(test)]
 #[test]
 fn the_plain_mode_keeps_out_whom_a_posix_acl_kept_out_on_every_system() -> Result<()> {
-    // The owner and the group may read, user 1001 nothing, everybody else may
+    // The owner and the group may read, one user nothing, everybody else may
     // read.
     let mut value = 2_u32.to_le_bytes().to_vec();
     for (tag, perm, id) in [
         (1_u16, 6_u16, u32::MAX),
-        (2, 0, 1001),
+        (2, 0, 12_345),
         (4, 4, u32::MAX),
         (16, 4, u32::MAX),
         (32, 4, u32::MAX),
@@ -1119,7 +1167,7 @@ fn the_plain_mode_keeps_out_whom_a_posix_acl_kept_out_on_every_system() -> Resul
     metadata.record.access = u8::try_from(attributes::RECORDED)?;
     metadata.record.system = linux;
     let fallback = metadata.fallback_mode(&wanted, &stat);
-    assert_eq!(fallback & 0o007, 0, "{fallback:o}");
+    assert_eq!(fallback & 0o077, 0, "{fallback:o}");
     Ok(())
 }
 
@@ -1132,11 +1180,12 @@ fn settling_a_directory_does_not_open_its_own_acl_when_the_saved_one_denied() ->
     let at = dir.path().join("d");
     std::fs::create_dir(&at)?;
     let file = File::open(&at)?;
-    // rwx for the owner, r-x for user 1001 and the mask, nothing for others.
+    // rwx for the owner, r-x for the mask and for a user who is not
+    // the owner, whoever runs this, nothing for others.
     let mut local = 2_u32.to_le_bytes().to_vec();
     for (tag, perm, id) in [
         (1_u16, 7_u16, u32::MAX),
-        (2, 5, 1001),
+        (2, 5, 12_345),
         (4, 5, u32::MAX),
         (16, 5, u32::MAX),
         (32, 0, u32::MAX),
@@ -1182,7 +1231,7 @@ fn settling_a_directory_does_not_open_its_own_acl_when_the_saved_one_denied() ->
     let mut other = 2_u32.to_le_bytes().to_vec();
     for (tag, perm, id) in [
         (1_u16, 7_u16, u32::MAX),
-        (2, 1, 1002),
+        (2, 1, 12_346),
         (4, 1, u32::MAX),
         (16, 1, u32::MAX),
         (32, 0, u32::MAX),
@@ -1200,7 +1249,7 @@ fn settling_a_directory_does_not_open_its_own_acl_when_the_saved_one_denied() ->
     let used = output.prepare_directory(&names, &wanted, next, Some(&metadata));
     assert!(used.is_err(), "{used:?}");
 
-    // One without an ACL is a mode like any: user 1001 has more here.
+    // One without an ACL is a mode like any: user 12345 has more here.
     metadata.set = Set::default();
     metadata.record.access = u8::try_from(attributes::ABSENT)?;
     let used = output.prepare_directory(&names, &wanted, next, Some(&metadata));

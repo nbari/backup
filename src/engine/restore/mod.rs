@@ -2037,6 +2037,8 @@ mod tests {
     mod again;
     #[cfg(target_os = "linux")]
     pub(super) mod extended;
+    #[cfg(target_os = "freebsd")]
+    mod native_acls;
     mod ownership;
     pub(super) mod packs;
 
@@ -2078,7 +2080,10 @@ mod tests {
     /// A backup of the directory `src` with `dest_count` directories as
     /// destinations. Nothing is in the source yet, and no run was made.
     pub(super) fn backup(dest_count: usize) -> Result<Fixture> {
-        let tmp = TempRoot::new()?;
+        backup_in(TempRoot::new()?, dest_count)
+    }
+
+    fn backup_in(tmp: TempRoot, dest_count: usize) -> Result<Fixture> {
         let cfg = tmp.path().join("cfg");
         let src = tmp.path().join("src");
         crate::engine::create::make_config_dir(&cfg)?;

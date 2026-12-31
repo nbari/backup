@@ -1,6 +1,8 @@
 //! The ACLs of FreeBSD and macOS, which are not extended attributes.
 
 use super::super::{acl_items, encoding};
+#[cfg(target_os = "freebsd")]
+use super::posix_acl::Slot;
 use std::{
     ffi::{c_int, c_void},
     io,
@@ -15,6 +17,10 @@ unsafe extern "C" {
     fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
     #[cfg(target_os = "freebsd")]
     fn acl_is_trivial_np(acl: *mut c_void, trivial: *mut c_int) -> c_int;
+    #[cfg(target_os = "freebsd")]
+    fn acl_delete_fd_np(fd: c_int, kind: c_int) -> c_int;
+    #[cfg(target_os = "freebsd")]
+    fn __acl_set_fd(fd: c_int, kind: c_int, acl: *mut Native) -> c_int;
     #[cfg(target_os = "macos")]
     fn acl_size(acl: *mut c_void) -> isize;
     #[cfg(target_os = "macos")]
@@ -29,6 +35,34 @@ struct Native {
     count: u32,
     spare: [c_int; 4],
     entries: [acl_items::FreebsdEntry; acl_items::FREEBSD_ENTRIES],
+}
+
+#[cfg(target_os = "freebsd")]
+impl Native {
+    fn of(entries: &[acl_items::FreebsdEntry]) -> Option<Self> {
+        let mut native = Self {
+            // The system takes no other number.
+            max: u32::try_from(acl_items::FREEBSD_ENTRIES).ok()?,
+            count: u32::try_from(entries.len()).ok()?,
+            spare: [0; 4],
+            entries: [acl_items::FreebsdEntry::default(); acl_items::FREEBSD_ENTRIES],
+        };
+        native
+            .entries
+            .get_mut(..entries.len())?
+            .copy_from_slice(entries);
+        Some(native)
+    }
+
+    fn give(mut self, fd: BorrowedFd<'_>, kind: c_int) -> io::Result<()> {
+        // SAFETY: the borrowed fd stays live; the call reads one whole struct
+        // acl, which this is, and keeps no pointer to it.
+        if unsafe { __acl_set_fd(fd.as_raw_fd(), kind, &raw mut self) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
 /// The type of the item and its stored value, which is missing when the
@@ -148,12 +182,90 @@ pub(in super::super) fn acls(
 }
 
 #[cfg(target_os = "freebsd")]
+const ACCESS: c_int = 2;
+#[cfg(target_os = "freebsd")]
+const DEFAULT: c_int = 3;
+
+/// The type of the POSIX ACL in this place, or nothing if a file of this kind
+/// has no such place. A volume without POSIX ACLs is an error.
+#[cfg(target_os = "freebsd")]
+fn posix_place(fd: BorrowedFd<'_>, slot: Slot) -> io::Result<Option<c_int>> {
+    if has_kind(fd, libc::_PC_ACL_NFS4)? || !has_kind(fd, libc::_PC_ACL_EXTENDED)? {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
+    Ok(match slot {
+        Slot::Access => Some(ACCESS),
+        Slot::Default => {
+            let mode = rustix::fs::fstat(fd)?.st_mode;
+            rustix::fs::FileType::from_raw_mode(mode)
+                .is_dir()
+                .then_some(DEFAULT)
+        }
+    })
+}
+
+/// The POSIX ACL in this place, or nothing if the mode says it all.
+#[cfg(target_os = "freebsd")]
+pub(in super::super) fn posix_acl(fd: BorrowedFd<'_>, slot: Slot) -> io::Result<Option<Vec<u8>>> {
+    let Some(kind) = posix_place(fd, slot)? else {
+        return Ok(None);
+    };
+    let Some(acl) = Acl::read(fd, kind)? else {
+        return Ok(None);
+    };
+    let says_more = match slot {
+        Slot::Access => acl.nontrivial()?,
+        Slot::Default => acl.has_entry()?,
+    };
+    if !says_more {
+        return Ok(None);
+    }
+    acl.stored(encoding::POSIX_ACCESS)
+        .map(Some)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(target_os = "freebsd")]
+pub(in super::super) fn set_posix_acl(
+    fd: BorrowedFd<'_>,
+    slot: Slot,
+    value: &[u8],
+) -> io::Result<()> {
+    let kind =
+        posix_place(fd, slot)?.ok_or_else(|| io::Error::from_raw_os_error(libc::EOPNOTSUPP))?;
+    let native = acl_items::posix_to_freebsd(value).and_then(|entries| Native::of(&entries));
+    native
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+        .give(fd, kind)
+}
+
+/// Take the ACL away. The mode stays as it is: `acl_strip_np` would give the
+/// owning group what the mask of the ACL had kept from it.
+#[cfg(target_os = "freebsd")]
+pub(in super::super) fn remove_posix_acl(fd: BorrowedFd<'_>, slot: Slot) -> io::Result<()> {
+    let Some(kind) = posix_place(fd, slot)? else {
+        return Ok(());
+    };
+    if slot == Slot::Default {
+        // SAFETY: the borrowed fd stays live through the call.
+        return if unsafe { acl_delete_fd_np(fd.as_raw_fd(), kind) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+    }
+    let mode = u32::from(rustix::fs::fstat(fd)?.st_mode);
+    let plain = acl_items::posix_of_mode(mode);
+    Native::of(&plain)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+        .give(fd, kind)
+}
+
+#[cfg(target_os = "freebsd")]
 pub(in super::super) fn acls(
     fd: BorrowedFd<'_>,
     directory: bool,
 ) -> (io::Result<Found>, io::Result<Found>) {
-    const ACCESS: c_int = 2;
-    const DEFAULT: c_int = 3;
     const NFS4: c_int = 4;
     let access = |native, kind| {
         Acl::read(fd, native).and_then(|acl| match acl {

@@ -80,14 +80,16 @@ fn existing_directories_fill_only_missing_metadata_unless_overwritten() -> Resul
         .get_mut(32..36)
         .context("named group")?
         .copy_from_slice(&1003_u32.to_le_bytes());
+    // Kept, but closed: it gives a group more than the record does.
+    let closed = crate::utils::attributes::restore::access_with_mode(&different, 0o700);
     let default_other = named_acl(6);
     let cases = [
         (0, Some(&different), Some(&different), 0o741, 0o740),
         (1, None, None, 0o700, 0o740),
-        (1, Some(&different), Some(&different), 0o741, 0o740),
+        (1, Some(&different), Some(&closed), 0o741, 0o700),
         (2, None, Some(&recorded), 0o700, 0o740),
         (2, Some(&recorded), Some(&recorded), 0o740, 0o740),
-        (2, Some(&different), Some(&different), 0o741, 0o740),
+        (2, Some(&different), Some(&closed), 0o741, 0o700),
         (3, Some(&different), Some(&different), 0o741, 0o740),
         (3, None, None, 0o700, 0o700),
         (3, None, None, 0o755, 0o740),
@@ -127,6 +129,10 @@ fn existing_directories_fill_only_missing_metadata_unless_overwritten() -> Resul
                 )?;
                 let names = [OsString::from("d")];
                 let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
+                if kept == Some(&closed) && pass == 0 {
+                    // Before anything is restored into it.
+                    assert_eq!(attr(&file, ACCESS)?.as_ref(), kept, "{state} {overwrite}");
+                }
                 let (settled, _, problems) =
                     output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
                 let (expected_acl, expected_mode) = if overwrite && state != 0 {
@@ -342,6 +348,75 @@ fn directory_admission_checks_effective_acl_grants_only_when_known() -> Result<(
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_mask_closed_to_the_last_bit_does_not_let_in_whom_an_entry_denied() -> Result<()> {
+    let bits = |acl: &mut Vec<u8>, group: u16, mask: u16| -> Result<()> {
+        for (at, perm) in [(22..24, group), (30..32, 0), (38..40, mask), (46..48, 1)] {
+            acl.get_mut(at)
+                .context("rights of an entry")?
+                .copy_from_slice(&perm.to_le_bytes());
+        }
+        Ok(())
+    };
+    let (mut recorded, mut local) = (named_acl(7), named_acl(7));
+    bits(&mut recorded, 4, 4)?;
+    bits(&mut local, 0, 1)?;
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("d"))?;
+    let file = File::open(dir.path().join("d"))?;
+    put(&file, ACCESS, &local)?;
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o711);
+    let mut wanted = wanted(&file)?;
+    wanted.mode = 0o741;
+    let mut saved = metadata(1, 1, &[], &[])?;
+    saved.record.access = 2;
+    saved.set = Set::checked(wire(1, ACCESS, &recorded), 1, wanted.mode, true, false)?;
+    let names = ["d".into()];
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
+    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    assert!(notes.differs());
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
+
+    // Closed on the way, an ACL that differs in the others alone is still
+    // another one.
+    bits(&mut recorded, 0, 4)?;
+    recorded
+        .get_mut(46..48)
+        .context("rights of the others")?
+        .copy_from_slice(&5_u16.to_le_bytes());
+    put(&file, ACCESS, &local)?;
+    wanted.mode = 0o745;
+    saved.set = Set::checked(wire(1, ACCESS, &recorded), 1, wanted.mode, true, false)?;
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
+    let (_, _, notes) = output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    assert!(notes.differs());
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
+    Ok(())
+}
+
+#[test]
+fn an_acl_taken_away_during_the_restore_is_given_again_before_its_mode() -> Result<()> {
+    let recorded = named_acl(7);
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("d"))?;
+    let file = File::open(dir.path().join("d"))?;
+    put(&file, ACCESS, &recorded)?;
+    let wanted = wanted(&file)?;
+    let saved = metadata(2, 1, &recorded, &[])?;
+    let names = ["d".into()];
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
+    rustix::fs::fremovexattr(&file, ACCESS)?;
+    set_mode(&file, 0o700)?;
+    output.settle_directory_metadata(&names, inode, &wanted, false, &saved)?;
+    assert_eq!(attr(&file, ACCESS)?, Some(recorded));
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o740);
     Ok(())
 }
 
