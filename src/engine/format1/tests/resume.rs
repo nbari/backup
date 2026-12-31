@@ -670,7 +670,13 @@ async fn a_pending_attempt_that_cannot_be_read_back_is_given_up_alone() -> Resul
             }
             "socket" => {
                 fs::remove_file(&manifest)?;
-                Some(std::os::unix::net::UnixListener::bind(&manifest)?)
+                // The path of a socket has to be short: reach it through a link.
+                let short = tempfile::tempdir_in("/tmp")?;
+                let link = short.path().join("stage");
+                std::os::unix::fs::symlink(manifest.parent().context("No stage")?, &link)?;
+                Some(std::os::unix::net::UnixListener::bind(
+                    link.join("manifest"),
+                )?)
             }
             "unreadable" => {
                 fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000))?;

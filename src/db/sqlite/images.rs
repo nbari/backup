@@ -28,7 +28,7 @@ use crate::{
     utils::durability,
 };
 
-pub(crate) use rebuild::rebuild;
+pub(crate) use rebuild::{open_staged, rebuild};
 
 pub(super) use mark::SCHEMA;
 #[cfg(test)]

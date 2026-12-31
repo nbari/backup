@@ -13,6 +13,21 @@ use super::{
 };
 use crate::format1::{image::ImagePair, tree::Generation};
 
+/// Open the staged database at `path`, never through a link in its place.
+///
+/// `SQLite` refuses a link anywhere in the path, and the directory for
+/// temporary files can lie behind one: on macOS it always does.
+pub(crate) fn open_staged(path: &Path) -> Result<Connection> {
+    let (parent, name) = path
+        .parent()
+        .zip(path.file_name())
+        .context("The staging file has no directory")?;
+    Ok(Connection::open_with_flags(
+        parent.canonicalize()?.join(name),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
+}
+
 /// `path` is the empty, owner-private file held by the staging guard.
 pub(crate) fn rebuild(path: &Path, pair: &ImagePair, generation: Generation) -> Result<()> {
     ensure!(
@@ -20,10 +35,7 @@ pub(crate) fn rebuild(path: &Path, pair: &ImagePair, generation: Generation) -> 
         "Recovery requires an empty staging file"
     );
     create_metadata_schema(path)?;
-    let mut target = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let mut target = open_staged(path)?;
     target.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON")?;
     let tx = target.transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
@@ -152,6 +164,8 @@ fn attributes(read: &Connection, write: &Connection) -> Result<()> {
     use crate::{format1::image::AttributeItems, utils::attributes::encoding};
     // Restore's working metadata has separate ACL-presence fields, whereas
     // an archive records both ACLs in one state and identifies them by type.
+    // State 2, a volume that has none, is a known absence as in the catalog
+    // that captured it: only 3 (unreadable) and 4 (omitted) lost something.
     write.execute_batch(
         "CREATE TEMP TABLE RecoveredAcl(set_id INTEGER PRIMARY KEY,access INTEGER,def INTEGER)",
     )?;
@@ -176,12 +190,12 @@ fn attributes(read: &Connection, write: &Connection) -> Result<()> {
         attrs_system=(SELECT CASE system WHEN 'linux' THEN 1 WHEN 'macos' THEN 2 ELSE 3 END
                       FROM Versions WHERE completed_at IS NOT NULL AND version_id>=Entries.first_version
                       ORDER BY version_id LIMIT 1),
-        attrs_capture=CASE WHEN attrs_state>=2 OR acl_state>=2 THEN 2 ELSE 1 END,
-        attrs_missing=CASE WHEN attrs_state>=2 OR acl_state>=2 THEN 2 ELSE 0 END,
+        attrs_capture=CASE WHEN attrs_state>=3 OR acl_state>=3 THEN 2 ELSE 1 END,
+        attrs_missing=CASE WHEN attrs_state>=3 OR acl_state>=3 THEN 2 ELSE 0 END,
         access_acl=CASE WHEN (SELECT access FROM RecoveredAcl WHERE set_id=attrs_id) THEN 2
-                        WHEN acl_state>=2 THEN 3 ELSE 1 END,
+                        WHEN acl_state>=3 THEN 3 ELSE 1 END,
         default_acl=CASE WHEN kind!='dir' THEN 0 WHEN (SELECT def FROM RecoveredAcl WHERE set_id=attrs_id) THEN 2
-                         WHEN acl_state>=2 THEN 3 ELSE 1 END
+                         WHEN acl_state>=3 THEN 3 ELSE 1 END
         WHERE kind IN ('file','dir') AND (attrs_state!=4 OR acl_state!=4 OR attrs_id IS NOT NULL);
         DROP TABLE RecoveredAcl;")?;
     Ok(())
@@ -191,6 +205,47 @@ fn attributes(read: &Connection, write: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::format1::image::{ImageFile, check_writer_images};
+
+    /// What a volume without ACLs or attributes was recorded as is no loss:
+    /// a restore gives the recorded mode then, not one for the owner alone.
+    #[test]
+    fn a_volume_without_acls_is_told_from_an_unread_one() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "ATTACH ':memory:' AS c;
+             CREATE TABLE c.AttributeSets(set_id INTEGER, data BLOB);
+             CREATE TABLE Versions(version_id INTEGER, system TEXT, completed_at INTEGER);
+             INSERT INTO Versions VALUES(1,'freebsd',1);
+             CREATE TABLE Entries(kind TEXT, attrs_state INTEGER, acl_state INTEGER,
+                 attrs_id INTEGER, first_version INTEGER DEFAULT 1, attrs_system INTEGER,
+                 attrs_capture INTEGER, attrs_missing INTEGER, access_acl INTEGER,
+                 default_acl INTEGER);
+             INSERT INTO Entries(kind,attrs_state,acl_state) VALUES
+                 ('dir',0,0),('dir',0,2),('file',2,2),('dir',0,3),('file',0,4),('file',3,2);",
+        )?;
+        attributes(&db, &db)?;
+        let found = db
+            .prepare(
+                "SELECT attrs_capture,attrs_missing,access_acl,default_acl
+                 FROM Entries ORDER BY rowid",
+            )?
+            .query_map([], |r| {
+                Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?])
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            found,
+            [
+                [1, 0, 1, 1],
+                [1, 0, 1, 1],
+                [1, 0, 1, 0],
+                [2, 2, 3, 3],
+                [2, 2, 3, 0],
+                [2, 2, 1, 0],
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn rebuild_keeps_coverage_not_expired_history_and_restores_numbers() -> Result<()> {

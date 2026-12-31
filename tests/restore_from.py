@@ -26,7 +26,9 @@ def exercise(binary, root):
     config, source, disk, scratch = [root / name for name in ("config", "source", "disk", "scratch")]
     source.mkdir()
     disk.mkdir()
-    scratch.mkdir()
+    # The directory for temporary files can lie behind a link, as on macOS.
+    (root / "scratch-behind-a-link").mkdir()
+    scratch.symlink_to(root / "scratch-behind-a-link")
     closed = root / "closed"
     witness = closed / "witness"
     witness.mkdir(parents=True)
@@ -356,7 +358,9 @@ def history(binary, root, remote, layout):
     config, source, disk, scratch = [root / name for name in ("config", "source", "disk", "scratch")]
     source.mkdir(mode=0o750)
     source.chmod(0o750)
-    scratch.mkdir()
+    # The directory for temporary files can lie behind a link, as on macOS.
+    (root / "scratch-behind-a-link").mkdir()
+    scratch.symlink_to(root / "scratch-behind-a-link")
     missing = root / "no-catalog"
 
     def cmd(*args, cfg=config):
@@ -439,7 +443,7 @@ def history(binary, root, remote, layout):
         actual = version_tree(into / source.relative_to("/"))
         assert actual.keys() == snapshots[version].keys(), (target, version, "path set")
         for path, expected in snapshots[version].items():
-            assert actual[path] == expected, (target, version, path)
+            assert actual[path] == expected, (target, version, path, actual[path][:5], expected[:5])
         assert not missing.exists() and not list(scratch.iterdir())
 
     for site, target in enumerate(targets):

@@ -4,8 +4,8 @@ use super::{
 };
 use crate::{
     db::sqlite::{
-        Destination, discard_retiring_copies, format1::install_certificate, rebind_source,
-        record_catalog_pieces,
+        Destination, discard_retiring_copies, format1::install_certificate, images::open_staged,
+        rebind_source, record_catalog_pieces,
     },
     format1::{
         hpke::{Member, Role},
@@ -18,16 +18,13 @@ use crate::{
     utils::hash::BlobDigest,
 };
 use anyhow::{Context as _, Result, ensure};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use std::path::Path;
 
 pub use crate::db::sqlite::Rebound;
 
 fn open(path: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let db = open_staged(path)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON")?;
     Ok(db)
 }

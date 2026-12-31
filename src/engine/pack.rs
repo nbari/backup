@@ -234,7 +234,7 @@ pub(crate) mod testing {
 
     /// A format 1 catalog with an open session, for tests that seal packs.
     pub(crate) struct Writing {
-        pub dir: tempfile::TempDir,
+        pub dir: crate::engine::testing::TempRoot,
         pub catalog: SqliteCatalog,
         pub lock: Arc<CatalogLock>,
         pub sessions: Arc<SessionSealer>,
@@ -244,7 +244,7 @@ pub(crate) mod testing {
 
     impl Writing {
         pub(crate) fn new() -> Result<Self> {
-            let dir = crate::engine::testing::temp_config()?;
+            let dir = crate::engine::testing::TempRoot::new()?;
             let lock = Arc::new(CatalogLock::try_acquire(dir.path(), "t")?);
             let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
             let writer = FounderRoot::from_words(Words::generate()?)?.issue_writer(
