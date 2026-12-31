@@ -405,6 +405,7 @@ def history(binary, root, remote, layout):
             raise
         filename = "portable-name"
     payload = folder / filename
+    payload.touch()
     (folder / "link").symlink_to(filename)
     kept = (2, 3, 4, 6)
     snapshots = {}

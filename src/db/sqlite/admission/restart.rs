@@ -193,6 +193,9 @@ async fn interrupt_test(
 ) -> Result<()> {
     use std::os::unix::process::ExitStatusExt as _;
     let mut child = spawn_test(test, dir, mode, point, state)?;
+    // Held until the child is dead: the end of its input would let it go on
+    // for a moment after the signal, and tidy up what the test looks for.
+    let _stdin = child.stdin.take();
     let mut signal = vec![0; point.len()];
     let ready = timeout(LIMIT, async {
         let pipe = child.stderr.as_mut().context("Missing child pipe")?;
