@@ -8,11 +8,11 @@ use super::{
 };
 use crate::format1::{
     chunk::{MAX_CHUNK_LEN, encoding_length},
+    hpke::Slot,
     kem::RecipientKey,
     pack::{MAX_ENCODINGS, PackExtent},
 };
 
-const SLOT_LEN: usize = 1241;
 const MAX_RECIPIENTS: u8 = 16;
 
 pub(super) fn check(db: &Connection) -> Result<()> {
@@ -119,6 +119,19 @@ pub(super) fn check_bindings(
     founder: &RecipientKey,
     slots: &[&[u8]],
 ) -> Result<()> {
+    let active = publication_slots(db, founder)?;
+    require(
+        active.len() == slots.len()
+            && active
+                .iter()
+                .zip(slots)
+                .all(|(stored, slot)| bool::from(stored.as_bytes().ct_eq(slot))),
+        "Recipients",
+        "manifest slots",
+    )
+}
+
+pub(super) fn publication_slots(db: &Connection, founder: &RecipientKey) -> Result<Vec<Slot>> {
     let matches = sql(db.query_one(
         "SELECT public_key FROM c.Recipients WHERE recipient_id=0",
         [],
@@ -136,16 +149,12 @@ pub(super) fn check_bindings(
     ",
     ))?;
     let mut rows = sql(stmt.query([]))?;
-    for slot in slots {
-        let row = sql(rows.next())?.ok_or(refuse("Recipients", "manifest slots"))?;
+    let mut slots = Vec::new();
+    while let Some(row) = sql(rows.next())? {
         let stored = sql(row.get_ref(0).and_then(|v| Ok(v.as_blob()?)))?;
-        require(
-            slot.len() == SLOT_LEN && bool::from(stored.ct_eq(slot)),
-            "Recipients",
-            "manifest slots",
-        )?;
+        slots.push(Slot::parse(stored).map_err(|_| refuse("Recipients", "manifest slots"))?);
     }
-    require(sql(rows.next())?.is_none(), "Recipients", "manifest slots")
+    Ok(slots)
 }
 
 fn sessions(db: &Connection) -> Result<()> {

@@ -14,33 +14,49 @@ pub(super) struct Table {
     // A large table has an independently derived set of required rows.
     keep: Option<(&'static str, &'static str)>,
     own_id: bool,
+    privacy: &'static [(&'static str, Privacy)],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Privacy {
+    Private,
+    Public,
+}
+
+// Classify non-integer columns of small tables in the projection itself.
+// The schema test checks both the column order and the classifications.
 macro_rules! table {
-    ($name:ident, $key:literal, $columns:literal, $from:literal $(, $work:literal, $read:literal)? $(; $id:ident)?) => {
+    ($name:ident, $key:literal, [$first:ident $(: $first_privacy:ident)? $(, $column:ident $(: $privacy:ident)?)*], $from:literal $(; $id:ident)?) => {
         Table {
-            name: stringify!($name), columns: $columns, key: $key, from: $from,
-            keep: table!(@keep $($work, $read)?),
-            own_id: table!(@id $($id)?),
+            name: stringify!($name), key: $key, from: $from,
+            columns: concat!(stringify!($first) $(, ",", stringify!($column))*),
+            keep: None, own_id: table!(@id $($id)?),
+            privacy: &[$((stringify!($first), Privacy::$first_privacy),)? $($( (stringify!($column), Privacy::$privacy), )?)*],
         }
     };
-    (@keep) => { None };
-    (@keep $work:literal, $read:literal) => { Some(($work, $read)) };
+    ($name:ident, $key:literal, $columns:literal, $from:literal, $work:literal, $read:literal $(; $id:ident)?) => {
+        Table {
+            name: stringify!($name), columns: $columns, key: $key, from: $from,
+            keep: Some(($work, $read)),
+            own_id: table!(@id $($id)?),
+            privacy: &[],
+        }
+    };
     (@id) => { false };
     (@id id) => { true };
 }
 
 const NAMES: &[Table] = &[
-    table!(Meta, "name", "name,value", "FROM temp.NamesMeta"),
+    table!(Meta, "name", [name: Public, value: Public], "FROM temp.NamesMeta"),
     table!(Versions, "version_id",
-        "version_id,started_at,scanned_at,completed_at,as_of,label,pinned,system,files_read,files_carried,files_unread,files_torn,meta_omitted",
+        [version_id,started_at,scanned_at,completed_at,as_of,label: Private,pinned,system: Public,files_read,files_carried,files_unread,files_torn,meta_omitted],
         "SELECT version_id,started_at,scanned_at,completed_at,as_of,label,pinned,system,files_read,files_carried,
          CASE WHEN version_id IN (SELECT version_id FROM temp.LimitVersions)
               THEN (SELECT count(*) FROM temp.ArchiveUnread WHERE version_id=v.version_id)
               ELSE files_unread END,files_torn,meta_omitted FROM main.Versions v"; id),
     table!(Paths, "path_id", "path_id,path", "FROM main.Paths WHERE length(path)<=65536",
         "path_id IN (SELECT path_id FROM temp.KeepPaths)", "path_id IN (SELECT path_id FROM KeepPaths)"; id),
-    table!(Names, "name_id", "name_id,kind,name", "FROM main.Names"; id),
+    table!(Names, "name_id", [name_id,kind: Public,name: Private], "FROM main.Names"; id),
     table!(
         Ends,
         "last_version,entry_id",
@@ -56,55 +72,55 @@ const NAMES: &[Table] = &[
     table!(
         UnreadRoots,
         "version_id,path",
-        "version_id,path,subtree,reason_code,detail",
+        [version_id, path: Private, subtree, reason_code, detail: Private],
         "FROM temp.ArchiveUnread"
     ),
-    table!(LinkGroups, "link_group", "link_group,first_version", "FROM main.LinkGroups"; id),
+    table!(LinkGroups, "link_group", [link_group,first_version], "FROM main.LinkGroups"; id),
     table!(
         MountPoints,
         "version_id,path",
-        "version_id,path,dev,ino,volume_id",
+        [version_id, path: Private, dev, ino, volume_id],
         "FROM main.MountPoints WHERE length(path)<=65536"
     ),
     table!(
         Publications,
         "gen",
-        "gen,image_commitment,parent,latest_version,published_at,term,epoch",
+        [gen, image_commitment: Public, parent: Public, latest_version, published_at, term, epoch],
         "FROM temp.ImagePublications"
     ),
 ];
 
 const CONTENT: &[Table] = &[
-    table!(Meta, "name", "name,value", "FROM temp.ContentMeta"),
-    table!(AttributeSets, "set_id", "set_id,hash,data",
+    table!(Meta, "name", [name: Public, value: Public], "FROM temp.ContentMeta"),
+    table!(AttributeSets, "set_id", [set_id,hash: Public,data: Private],
         "FROM main.AttributeSets WHERE set_id NOT IN (SELECT set_id FROM temp.UnboundSets)"; id),
     table!(
         AttributeContents,
         "set_id,item",
-        "set_id,item,content_id",
+        [set_id, item, content_id],
         "FROM main.AttributeContents WHERE set_id NOT IN (SELECT set_id FROM temp.UnboundSets)"
     ),
-    table!(Sources, "source_id", "source_id,kind,path,explicit,profile,added_at",
+    table!(Sources, "source_id", [source_id,kind: Public,path: Private,explicit,profile,added_at],
         "FROM main.Sources WHERE length(path)<=65536"; id),
     table!(
         Excludes,
         "pattern",
-        "pattern,added_at",
+        [pattern: Private, added_at],
         "FROM main.Excludes"
     ),
-    table!(Recipients, "recipient_id", "recipient_id,suite,public_key,role,name,added_at,state,slot",
+    table!(Recipients, "recipient_id", [recipient_id,suite,public_key: Public,role,name: Private,added_at,state: Public,slot: Public],
         "FROM temp.ImageRecipients"; id),
-    table!(Sessions, "session_id", "session_id,ident,created_at,term,epoch",
+    table!(Sessions, "session_id", [session_id,ident: Public,created_at,term,epoch],
         "FROM temp.ImageSessions
          WHERE session_id IN (SELECT session_id FROM temp.KeepKeys)"; id),
     table!(
         SessionWraps,
         "session_id,recipient_id",
-        "session_id,recipient_id,enc,wrapped",
+        [session_id, recipient_id, enc: Public, wrapped: Public],
         "FROM temp.ImageSessionWraps
          WHERE session_id IN (SELECT session_id FROM temp.KeepKeys)"
     ),
-    table!(Keys, "key_id", "key_id,ident,session_id",
+    table!(Keys, "key_id", [key_id,ident: Public,session_id],
         "SELECT k.key_id,k.ident,s.session_id FROM main.Keys k
          JOIN temp.KeepKeys s USING(key_id)"; id),
     table!(Contents, "content_id", "content_id,form,hash,chunk_id,size,chunks,profile",
@@ -123,13 +139,13 @@ const CONTENT: &[Table] = &[
     table!(
         LostChunks,
         "chunk_id",
-        "chunk_id,accepted_at",
+        [chunk_id, accepted_at],
         "FROM main.LostChunks WHERE chunk_id IN (SELECT chunk_id FROM temp.KeepChunks)"
     ),
     table!(Encodings, "enc_id", "enc_id,chunk_id,key_id,seq,codec,enc_len,enc_hash",
         "FROM main.Encodings",
         "enc_id IN (SELECT enc_id FROM temp.KeepEncodings)", "enc_id IN (SELECT enc_id FROM KeepEncodings)"; id),
-    table!(Packs, "pack_id", "pack_id,hash,len,body_len", "FROM main.Packs"; id),
+    table!(Packs, "pack_id", [pack_id,hash: Public,len,body_len], "FROM main.Packs"; id),
     table!(
         PackEntries,
         "pack_id,offset",
@@ -138,30 +154,30 @@ const CONTENT: &[Table] = &[
         "pack_id IN (SELECT pack_id FROM main.Packs)",
         "pack_id IN (SELECT pack_id FROM c.Packs)"
     ),
-    table!(Destinations, "dest_id", "dest_id,kind,target,ident,created_at,floor_gen,floor_head,s3_retention_mode,s3_retention_days,host_can_delete,term_seen,size_limit",
+    table!(Destinations, "dest_id", [dest_id,kind: Public,target: Private,ident: Public,created_at,floor_gen,floor_head: Public,s3_retention_mode: Public,s3_retention_days,host_can_delete,term_seen,size_limit],
         "FROM main.Destinations"; id),
     table!(
         PackCopies,
         "pack_id,dest_id",
-        "pack_id,dest_id,state,recorded_gen,retired_gen",
+        [pack_id, dest_id, state: Public, recorded_gen, retired_gen],
         "FROM main.PackCopies"
     ),
     table!(
         PackReads,
         "dest_id,pack_id",
-        "dest_id,pack_id,read_at",
+        [dest_id, pack_id, read_at],
         "FROM main.PackReads"
     ),
     table!(
         HeldVersions,
         "version_id,dest_id",
-        "version_id,dest_id,held_at,seal_gen",
+        [version_id, dest_id, held_at, seal_gen],
         "FROM main.HeldVersions"
     ),
     table!(
         CatalogObjects,
         "dest_id,kind,hash,first_gen",
-        "dest_id,kind,hash,len,first_gen,last_gen",
+        [dest_id, kind: Public, hash: Public, len, first_gen, last_gen],
         "FROM main.CatalogObjects"
     ),
 ];
@@ -230,7 +246,13 @@ impl Table {
         )
     }
 
-    pub fn write(&self, db: &Connection, kind: ImageKind, append: bool) -> Result<()> {
+    pub fn write(
+        &self,
+        db: &Connection,
+        kind: ImageKind,
+        append: bool,
+        track_removals: bool,
+    ) -> Result<bool> {
         let target = format!("image.{}", self.name);
         let source = self.source(kind);
         let keys = self.key.split(',');
@@ -276,6 +298,8 @@ impl Table {
                 [],
             )?;
         } else {
+            let removed =
+                track_removals && self.removes_private_text(db, &target, &source, &join)?;
             db.execute(&format!(
                 "DELETE FROM {target} AS d WHERE NOT EXISTS (SELECT 1 FROM {source} s WHERE {join})"), [])?;
             let changes = data
@@ -300,9 +324,87 @@ impl Table {
                 ),
                 [],
             )?;
+            return Ok(removed);
         }
-        Ok(())
+        Ok(false)
     }
+
+    // Start with the previously published rows. A missing source row leaves
+    // NULLs in the join, so deletion and replacement use the same comparison.
+    fn removes_private_text(
+        &self,
+        db: &Connection,
+        target: &str,
+        source: &str,
+        join: &str,
+    ) -> Result<bool> {
+        let removed = self
+            .privacy
+            .iter()
+            .filter(|(_, privacy)| *privacy == Privacy::Private)
+            .map(|(c, _)| format!("(length(CAST(d.{c} AS BLOB)) > 0 AND d.{c} IS NOT s.{c})"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        Ok(db.query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {target} d LEFT JOIN {source} s ON {join}
+                 WHERE {removed})"
+            ),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+#[test]
+fn small_table_privacy_covers_the_published_schema() -> Result<()> {
+    use anyhow::Context as _;
+
+    let scratch = tempfile::tempdir()?;
+    for (kind, name) in KINDS.into_iter().zip(["names.db", "content.db"]) {
+        let path = scratch.path().join(name);
+        crate::format1::image::create_empty(&path, kind)?;
+        let db = Connection::open(&path)?;
+        let mut names = db.prepare(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name != 'sqlite_sequence'",
+        )?;
+        let names = names
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(names.len(), tables(kind).len());
+        for name in names {
+            let table = tables(kind)
+                .iter()
+                .find(|t| t.name == name)
+                .with_context(|| format!("Missing projection for {name}"))?;
+            let mut statement =
+                db.prepare("SELECT name,type FROM pragma_table_xinfo(?) ORDER BY cid")?;
+            let columns = statement
+                .query_map([name], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(
+                table.columns().eq(columns.iter().map(|(c, _)| c)),
+                "{}",
+                table.name
+            );
+            if !table.is_large() {
+                for (column, declared) in columns {
+                    assert_eq!(
+                        table.privacy.iter().any(|(c, _)| *c == column),
+                        declared != "INTEGER",
+                        "{}.{column}",
+                        table.name
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) const fn meta(kind: ImageKind) -> &'static str {

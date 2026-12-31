@@ -38,11 +38,12 @@ The marker input prefixes the pinned backup ID. The head input prefixes that
 ID and the marker, then tests a head at its canonical path. The manifest
 target uses selector 0 for the stored envelope, 1 for a names map and 2 for
 a content map. It recomputes the manifest hash for envelope mutations so
-they can reach framing checks. Successful parses must round-trip.
+they can reach framing checks. The dedicated names and content map targets
+take the raw map bytes without a selector. Successful parses must round-trip.
 
 ```sh
 export CARGO_BUILD_JOBS=6 CARGO_INCREMENTAL=0
-for target in marker head manifest; do
+for target in marker head manifest names_map content_map; do
   mkdir -p "fuzz/corpus/$target"
   cp "fuzz/seeds/$target/"* "fuzz/corpus/$target/"
   cargo +nightly fuzz run "$target" -- -max_total_time=60 -max_len=22000

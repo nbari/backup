@@ -11,10 +11,10 @@ use super::{
 };
 
 pub const PAGE_SIZE: u32 = 4096;
-const MAX_PAGES: u32 = 1 << 28;
-const MAX_PIECE_PAGES: u16 = 256;
-const MAX_PIECE_LEN: u64 = 2 << 20;
-const PIECE_HEADER_LEN: u64 = 9;
+pub(crate) const MAX_PAGES: u32 = 1 << 28;
+pub(crate) const MAX_PIECE_PAGES: u16 = 256;
+pub(super) const MAX_PIECE_LEN: u64 = 2 << 20;
+pub(super) const PIECE_HEADER_LEN: u64 = 9;
 const PIECE_RECORD_LEN: usize = 74;
 const RUN_LEN: usize = 8;
 
@@ -41,12 +41,13 @@ impl MapKind {
     }
 }
 
-const fn max_pieces(pages: u32) -> u32 {
+pub(crate) const fn max_pieces(pages: u32) -> u32 {
     let slots = 2 * pages.div_ceil(MAX_PIECE_PAGES as u32) + 64;
     if pages < slots { pages } else { slots }
 }
 
 /// A piece key is owned by its record and cleared when the record is dropped.
+#[derive(Clone)]
 pub struct PieceRecord {
     hash: blake3::Hash,
     length: u64,
@@ -97,6 +98,15 @@ impl PieceRecord {
         &self.key
     }
 
+    pub(crate) fn same_record(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq as _;
+
+        self.hash == other.hash
+            && self.length == other.length
+            && self.pages == other.pages
+            && bool::from(self.key.expose_secret().ct_eq(other.key.expose_secret()))
+    }
+
     /// Check the dictionary's stored extent and hash before using the piece.
     ///
     /// # Errors
@@ -133,7 +143,7 @@ impl PieceRecord {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PageRun {
     pub piece: u32,
     pub first_slot: u16,
@@ -233,6 +243,26 @@ impl PageMap {
     #[must_use]
     pub fn runs(&self) -> &[PageRun] {
         &self.runs
+    }
+
+    pub(crate) fn same_map(&self, other: &Self) -> bool {
+        self.pages == other.pages
+            && self.digest == other.digest
+            && self.content_digest == other.content_digest
+            && self.runs == other.runs
+            && self.pieces.len() == other.pieces.len()
+            && self
+                .pieces
+                .iter()
+                .zip(&other.pieces)
+                .all(|(a, b)| a.same_record(b))
+    }
+
+    pub(crate) fn encoded_len(&self) -> u64 {
+        self.kind().header_len()
+            + self.pieces.len() as u64 * PIECE_RECORD_LEN as u64
+            + 4
+            + self.runs.len() as u64 * RUN_LEN as u64
     }
 
     /// # Errors

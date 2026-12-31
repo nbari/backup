@@ -261,6 +261,8 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         &[
             ("one", Left(E)),
             ("revision", Left(E)),
+            ("rebuilt_revision", Left(E)),
+            ("rebuild_id", Left(E)),
             ("backup_id", Left(E)),
             ("floors", Left(E)),
             ("names_len", Left(E)),
@@ -268,6 +270,9 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("content_len", Left(E)),
             ("content_digest", Left(E)),
             ("checked_at", Left(E)),
+            ("checked_hash", Left(E)),
+            ("names_private_expired_at", Left(E)),
+            ("content_private_expired_at", Left(E)),
         ],
     ),
     (

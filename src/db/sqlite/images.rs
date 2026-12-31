@@ -4,6 +4,7 @@ pub(super) mod expiry;
 mod limits;
 mod mark;
 mod projection;
+mod publication;
 mod verify;
 
 use std::{
@@ -16,17 +17,21 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use tempfile::TempDir;
 
 use self::{
-    mark::{Fingerprint, Mark},
+    mark::{Fingerprint, Mark, Revision},
     projection::{KINDS, meta, tables},
 };
 use super::{SqliteCatalog, catalog_cache, catalog_uri, check_catalog_format};
 use crate::{
     engine::lock::CatalogLock,
-    format1::image::{CHECK_SCRATCH_PREFIX, ImageKind, Refusal, create_empty},
+    format1::image::{CHECK_SCRATCH_PREFIX, ImageKind, Refusal, create_empty, local_sqlite},
     utils::durability,
 };
 
 pub(super) use mark::SCHEMA;
+pub use publication::{
+    Baseline, BaselineBinding, BaselineData, BaselineExport, CheckedPublication,
+    PublicationRequest, StagedPiece,
+};
 
 const DAY: i64 = 86_400;
 const STAGING_PREFIX: &str = ".backup-image-stage-";
@@ -112,6 +117,47 @@ impl SqliteCatalog {
         now: i64,
         compact: bool,
     ) -> Result<BuiltPair> {
+        self.check_image_lock(lock)?;
+        self.build_images_with(directory, metadata, rows, now, compact, &mut |_, _, _| {
+            Ok(())
+        })
+    }
+
+    /// Build the pair, check it again from staged pieces and seal both maps
+    /// under the backup's writer lock. Hold the lock through publication.
+    ///
+    /// # Errors
+    /// The caller must refrain from publication and pruning on any error.
+    pub fn build_image_publication(
+        &self,
+        lock: &CatalogLock,
+        directory: &Path,
+        metadata: &Metadata<'_>,
+        rows: &impl FormatRows,
+        request: &PublicationRequest<'_>,
+    ) -> Result<(BuiltPair, CheckedPublication)> {
+        self.check_image_lock(lock)?;
+        ensure!(
+            request
+                .writer
+                .backup()
+                .matches(request.marker.identity().backup())
+                && request.writer.backup().as_bytes() == metadata.backup_id,
+            "Image publication needs a writer and marker for this backup."
+        );
+        self.build_images_checked(
+            directory,
+            metadata,
+            rows,
+            (request.now, request.compact),
+            &mut |_, _, _| Ok(()),
+            |db, files, fingerprints, revision| {
+                publication::seal(db, files, fingerprints, revision, request)
+            },
+        )
+    }
+
+    fn check_image_lock(&self, lock: &CatalogLock) -> Result<()> {
         let covered = self
             .db_path
             .parent()
@@ -120,9 +166,7 @@ impl SqliteCatalog {
             covered.is_some_and(|(parent, name)| lock.ensure_covers(parent, name).is_ok()),
             "Image build needs the backup's writer lock."
         );
-        self.build_images_with(directory, metadata, rows, now, compact, &mut |_, _, _| {
-            Ok(())
-        })
+        Ok(())
     }
 
     fn build_images_with(
@@ -134,6 +178,26 @@ impl SqliteCatalog {
         compact: bool,
         fault: &mut impl FnMut(Boundary, &Files, &Connection) -> Result<()>,
     ) -> Result<BuiltPair> {
+        self.build_images_checked(
+            directory,
+            input,
+            rows,
+            (now, compact),
+            fault,
+            |_, _, _, _| Ok(()),
+        )
+        .map(|(pair, ())| pair)
+    }
+
+    fn build_images_checked<T>(
+        &self,
+        directory: &Path,
+        input: &Metadata<'_>,
+        rows: &impl FormatRows,
+        (now, compact): (i64, bool),
+        fault: &mut impl FnMut(Boundary, &Files, &Connection) -> Result<()>,
+        mut check: impl FnMut(&Connection, &Files, [Fingerprint; 2], Revision) -> Result<T>,
+    ) -> Result<(BuiltPair, T)> {
         {
             let probe =
                 super::probe::open(&self.db_path).map_err(|_| failure("probe working catalog"))?;
@@ -159,7 +223,7 @@ impl SqliteCatalog {
         catalog_cache(&db).map_err(|_| failure("configure working catalog"))?;
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=ON;")
             .map_err(|_| failure("configure working catalog"))?;
-        let files = Files::new(directory).map_err(|_| failure("open image directory"))?;
+        let files = Files::new(directory).map_err(|_| local_failure("open image directory"))?;
         ensure!(
             KINDS.into_iter().all(|kind| files.path(kind) != path),
             "Image files must have their own directory."
@@ -191,16 +255,17 @@ impl SqliteCatalog {
             now,
             fault,
         };
-        let (fingerprints, rebuilt) = match build.attempt(carry) {
-            Ok(checked) => checked,
-            Err(error) => {
-                log_retry(&error);
-                files.discard()?;
-                build.attempt(false).inspect_err(|_| {
-                    let _ = files.discard();
-                })?
-            }
+        let attempt = |append| {
+            let Attempt {
+                fingerprints,
+                rebuilt,
+                private_expiry,
+            } = build.attempt(append, mark.private_expiry())?;
+            let revision = mark.checked_revision(rebuilt, private_expiry)?;
+            let checked = check(build.db, &files, fingerprints, revision)?;
+            Ok((fingerprints, rebuilt, revision, checked))
         };
+        let (fingerprints, rebuilt, revision, checked) = retry_mismatch(&files, carry, attempt)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| failure("lock checked revision"))?;
@@ -210,17 +275,18 @@ impl SqliteCatalog {
         );
         fault(Boundary::BeforeCurrent, &files, &tx)?;
         expiry::retain(&tx).map_err(|_| failure("save expiry evidence"))?;
-        mark.finish(&tx, now, &floors, &fingerprints)
+        mark.finish(&tx, input.backup_id, now, &floors, fingerprints, revision)
             .map_err(|_| failure("write current mark"))?;
         tx.commit().map_err(|_| failure("sync current mark"))?;
         fault(Boundary::Current, &files, &db)?;
         let [names, content] = fingerprints;
         let [names_rebuilt, content_rebuilt] = rebuilt;
-        Ok(BuiltPair {
+        let pair = BuiltPair {
             names: files.built(ImageKind::Names, names, names_rebuilt),
             content: files.built(ImageKind::Content, content, content_rebuilt),
-            revision: mark.revision,
-        })
+            revision: revision.number,
+        };
+        Ok((pair, checked))
     }
 }
 
@@ -260,15 +326,74 @@ impl fmt::Display for BuildFailure {
 
 impl std::error::Error for BuildFailure {}
 
+fn retry_mismatch<T>(
+    files: &Files,
+    carry: bool,
+    mut attempt: impl FnMut(bool) -> Result<T>,
+) -> Result<T> {
+    let error = match attempt(carry) {
+        Ok(checked) => return Ok(checked),
+        Err(error) if local_error(&error) => return Err(error),
+        Err(error) => error,
+    };
+    log_retry(&error);
+    files.discard()?;
+    attempt(false).inspect_err(|error| {
+        if !local_error(error) {
+            let _ = files.discard();
+        }
+    })
+}
+
+fn local_error(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Local { .. }))
+        || error
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(local_sqlite)
+        || error.downcast_ref::<io::Error>().is_some_and(|error| {
+            !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            )
+        })
+}
+
+fn sqlite_failure(
+    error: &rusqlite::Error,
+    stage: &'static str,
+    table: &'static str,
+) -> anyhow::Error {
+    if local_sqlite(error) {
+        Refusal::Local { operation: stage }.into()
+    } else {
+        BuildFailure {
+            stage,
+            table,
+            detail: "",
+        }
+        .into()
+    }
+}
+
+fn check_failure(error: &anyhow::Error, stage: &'static str) -> anyhow::Error {
+    if local_error(error) {
+        local_failure(stage)
+    } else {
+        failure(stage)
+    }
+}
+
+fn local_failure(operation: &'static str) -> anyhow::Error {
+    Refusal::Local { operation }.into()
+}
+
 fn log_retry(error: &anyhow::Error) {
     let (stage, table) = if let Some(error) = error.downcast_ref::<BuildFailure>() {
         (error.stage, error.table)
     } else {
         match error.downcast_ref::<Refusal>() {
             Some(Refusal::Invalid { table, .. }) => ("check image", *table),
-            Some(Refusal::Local { operation }) => (*operation, ""),
-            Some(Refusal::IntegrityTimeout) => ("check image integrity", ""),
-            None => ("build image", ""),
+            _ => ("build image", ""),
         }
     };
     tracing::debug!(stage, table, "Retrying image build");
@@ -296,10 +421,20 @@ struct Build<'a, F> {
     fault: &'a mut F,
 }
 
+struct Attempt {
+    fingerprints: [Fingerprint; 2],
+    rebuilt: [bool; 2],
+    private_expiry: [Option<i64>; 2],
+}
+
 impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
-    fn attempt(&mut self, append: bool) -> Result<([Fingerprint; 2], [bool; 2])> {
-        for kind in KINDS {
-            self.write(kind, append)?;
+    fn attempt(&mut self, append: bool, mut private_expiry: [Option<i64>; 2]) -> Result<Attempt> {
+        // Small-table deletions can survive in a piece even after secure_delete
+        // has cleared the local pages. Rebuild both images to end inheritance.
+        let append = append && !private_expiry.iter().flatten().any(|&t| self.expiry_due(t));
+        for (kind, oldest) in KINDS.into_iter().zip(&mut private_expiry) {
+            *oldest = oldest.map(|t| t.min(self.now));
+            self.write(kind, append, oldest)?;
         }
         self.boundary(Boundary::DirectorySynced)?;
         let (fingerprints, expiry) = self.check()?;
@@ -308,24 +443,36 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
                 expiry.iter().all(|x| x.expired == 0),
                 failure("check rebuilt image expiry")
             );
-            return Ok((fingerprints, [true; 2]));
+            return Ok(Attempt {
+                fingerprints,
+                rebuilt: [true; 2],
+                private_expiry,
+            });
         }
 
         let mut rebuilt = [false; 2];
         let mut changed = false;
-        for ((kind, stats), rebuilt) in KINDS.into_iter().zip(expiry).zip(&mut rebuilt) {
+        for (((kind, stats), rebuilt), private) in KINDS
+            .into_iter()
+            .zip(expiry)
+            .zip(&mut rebuilt)
+            .zip(&mut private_expiry)
+        {
             let oldest = stats.oldest;
             if stats.expired > stats.rows / 4
-                || (kind == ImageKind::Names
-                    && oldest.is_some_and(|t| self.now.saturating_sub(t) >= 30 * DAY))
+                || (kind == ImageKind::Names && oldest.is_some_and(|t| self.expiry_due(t)))
             {
-                self.write(kind, false)?;
+                self.write(kind, false, private)?;
                 *rebuilt = true;
                 changed = true;
             } else if oldest != stats.stored {
                 self.set_expiry(kind, oldest)?;
                 changed = true;
             }
+        }
+        // A new identity seals both images afresh, whichever was rebuilt.
+        if rebuilt.contains(&true) {
+            private_expiry = [None; 2];
         }
         if changed {
             self.boundary(Boundary::DirectorySynced)?;
@@ -338,9 +485,21 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
                     detail: "expiry changed during the build"
                 }
             );
-            return Ok((checked, rebuilt));
+            return Ok(Attempt {
+                fingerprints: checked,
+                rebuilt,
+                private_expiry,
+            });
         }
-        Ok((fingerprints, rebuilt))
+        Ok(Attempt {
+            fingerprints,
+            rebuilt,
+            private_expiry,
+        })
+    }
+
+    fn expiry_due(&self, oldest: i64) -> bool {
+        self.now.saturating_sub(oldest) >= 30 * DAY
     }
 
     fn boundary(&mut self, boundary: Boundary) -> Result<()> {
@@ -349,11 +508,17 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
 
     fn check(&mut self) -> Result<([Fingerprint; 2], [verify::Expiry; 2])> {
         self.boundary(Boundary::BeforeCheck)?;
-        let [names, content] = self
-            .files
-            .fingerprints()
-            .map_err(|_| failure("hash committed images"))?;
-        let expiry = verify::pair(
+        let [names, content] = self.files.fingerprints().map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+            ) {
+                failure("hash committed images")
+            } else {
+                local_failure("hash committed images")
+            }
+        })?;
+        let (expiry, _) = verify::pair(
             self.db,
             self.files,
             self.input.backup_id,
@@ -363,7 +528,7 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
         Ok(([names, content], expiry))
     }
 
-    fn write(&mut self, kind: ImageKind, append: bool) -> Result<()> {
+    fn write(&mut self, kind: ImageKind, append: bool, private: &mut Option<i64>) -> Result<()> {
         let kept = self.files.path(kind);
         let staging = if append {
             None
@@ -383,16 +548,25 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
                      ON CONFLICT(name) DO UPDATE SET value=excluded.value", meta(kind)), [])?;
             } else {
                 build.set_expected_expiry(kind, None)?;
+                *private = None;
             }
             for table in tables(kind) {
-                table.write(build.db, kind, append)
-                    .map_err(|_| BuildFailure { stage: "write", table: table.name, detail: "" })?;
+                let removed = table.write(build.db, kind, append, private.is_none())
+                    .map_err(|error| {
+                        error.downcast_ref::<rusqlite::Error>().map_or_else(
+                            || BuildFailure { stage: "write", table: table.name, detail: "" }.into(),
+                            |error| sqlite_failure(error, "write", table.name),
+                        )
+                    })?;
+                if removed {
+                    *private = Some(build.now);
+                }
             }
             Ok(())
         }, kind)?;
         if staging.is_some() {
             self.files.remove_sidecars(kind)?;
-            fs::rename(&path, &kept).map_err(|_| failure("replace image"))?;
+            fs::rename(&path, &kept).map_err(|_| local_failure("replace image"))?;
             self.boundary(Boundary::Replaced(kind))?;
         }
         self.files.sync_directory()
@@ -421,7 +595,8 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
                 tables(kind)
                     .first()
                     .ok_or_else(|| failure("Meta projection"))?
-                    .write(build.db, kind, true)
+                    .write(build.db, kind, true, false)
+                    .map(|_| ())
             },
             kind,
         )?;
@@ -439,19 +614,19 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
                 "ATTACH DATABASE ? AS image",
                 [catalog_uri(path, "?mode=rw")],
             )
-            .map_err(|_| failure("open image writer"))?;
+            .map_err(|error| sqlite_failure(&error, "open image writer", ""))?;
         let result = self.write_attached(write, kind);
         if result.is_err() && !self.db.is_autocommit() {
             self.db
                 .execute_batch("ROLLBACK")
-                .map_err(|_| failure("roll back image"))?;
+                .map_err(|error| sqlite_failure(&error, "roll back image", ""))?;
         }
         self.db
             .execute_batch("DETACH DATABASE image")
-            .map_err(|_| failure("close image writer"))?;
+            .map_err(|error| sqlite_failure(&error, "close image writer", ""))?;
         result?;
-        let file = fs::File::open(path).map_err(|_| failure("open image for sync"))?;
-        durability::sync(file).map_err(|_| failure("sync image file"))?;
+        let file = fs::File::open(path).map_err(|_| local_failure("open image for sync"))?;
+        durability::sync(file).map_err(|_| local_failure("sync image file"))?;
         self.boundary(Boundary::Synced(kind))
     }
 
@@ -463,7 +638,7 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
         let mode: String = self
             .db
             .query_one("PRAGMA image.journal_mode=DELETE", [], |r| r.get(0))
-            .map_err(|_| failure("check image journal mode"))?;
+            .map_err(|error| sqlite_failure(&error, "check image journal mode", ""))?;
         ensure!(
             mode.eq_ignore_ascii_case("delete"),
             failure("check image journal mode")
@@ -473,18 +648,15 @@ impl<F: FnMut(Boundary, &Files, &Connection) -> Result<()>> Build<'_, F> {
                 "PRAGMA image.secure_delete=ON; PRAGMA image.cache_size=-8192;
              PRAGMA image.synchronous=FULL; BEGIN;",
             )
-            .map_err(|_| failure("configure image writer"))?;
-        write(self).map_err(|e| {
-            if e.is::<rusqlite::Error>() {
-                failure("write image")
-            } else {
-                e
-            }
+            .map_err(|error| sqlite_failure(&error, "configure image writer", ""))?;
+        write(self).map_err(|e| match e.downcast_ref::<rusqlite::Error>() {
+            Some(error) => sqlite_failure(error, "write image", ""),
+            None => e,
         })?;
         self.boundary(Boundary::Rows(kind))?;
         self.db
             .execute_batch("COMMIT")
-            .map_err(|_| failure("commit image"))?;
+            .map_err(|error| sqlite_failure(&error, "commit image", ""))?;
         self.boundary(Boundary::Committed(kind))
     }
 }
@@ -516,7 +688,7 @@ impl Files {
         tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
             .tempdir_in(&self.0)
-            .map_err(|_| failure("create private image scratch"))
+            .map_err(|_| local_failure("create private image scratch"))
     }
 
     fn remove_scratch(&self) -> Result<()> {
@@ -537,7 +709,7 @@ impl Files {
             }
             Ok(removed)
         };
-        if remove().map_err(|_| failure("remove abandoned image scratch"))? {
+        if remove().map_err(|_| local_failure("remove abandoned image scratch"))? {
             self.sync_directory()?;
         }
         Ok(())
@@ -561,7 +733,7 @@ impl Files {
     }
 
     fn reusable(&self, mark: &Mark) -> bool {
-        let Some(expected) = mark.files else {
+        let Some(expected) = mark.files() else {
             return false;
         };
         KINDS
@@ -590,8 +762,8 @@ impl Files {
     }
 
     fn sync_directory(&self) -> Result<()> {
-        let fd = fs::File::open(&self.0).map_err(|_| failure("open image directory"))?;
-        durability::sync_directory(fd).map_err(|_| failure("sync image directory"))
+        let fd = fs::File::open(&self.0).map_err(|_| local_failure("open image directory"))?;
+        durability::sync_directory(fd).map_err(|_| local_failure("sync image directory"))
     }
 }
 
@@ -599,7 +771,7 @@ fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(failure("remove abandoned image file")),
+        Err(_) => Err(local_failure("remove abandoned image file")),
     }
 }
 

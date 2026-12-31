@@ -56,6 +56,7 @@ pub mod object_name;
 pub mod pack;
 pub mod padding;
 pub mod page_map;
+pub(crate) mod piece;
 pub mod random;
 pub mod sealed_stream;
 pub mod sign;

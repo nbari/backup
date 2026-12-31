@@ -96,3 +96,17 @@ path = "fuzz_targets/manifest.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "names_map"
+path = "fuzz_targets/names_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_map"
+path = "fuzz_targets/content_map.rs"
+test = false
+doc = false
+bench = false

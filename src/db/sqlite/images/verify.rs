@@ -2,9 +2,10 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension as _};
 
 use super::{
-    BuildFailure, Files, expiry, failure,
+    BuildFailure, Files, check_failure, expiry,
     mark::Fingerprint,
     projection::{self, KINDS, Table, tables},
+    sqlite_failure,
 };
 use crate::{
     format1::image::{ImageFile, ImageKind, ImagePair, Refusal, check_writer_images},
@@ -72,7 +73,10 @@ pub(super) fn previous_floors(
     };
     let pair = match open_pair(files, pinned, fingerprints) {
         Ok(pair) => pair,
-        Err(Refusal::Local { .. } | Refusal::IntegrityTimeout) => return Err(local()),
+        Err(Refusal::Local { .. }) => return Err(local()),
+        Err(refusal @ Refusal::IntegrityTimeout) => {
+            return Err(anyhow::anyhow!("{refusal} {}", local()));
+        }
         Err(Refusal::Invalid { .. }) => return Ok(()),
     };
     for kind in KINDS {
@@ -84,7 +88,8 @@ pub(super) fn previous_floors(
                      and run the command again.",
                     escaped_path(&files.0)
                 ),
-                Refusal::Local { .. } | Refusal::IntegrityTimeout => local(),
+                Refusal::Local { .. } => local(),
+                Refusal::IntegrityTimeout => anyhow::anyhow!("{refusal} {}", local()),
             })?;
     }
     Ok(())
@@ -96,10 +101,11 @@ pub(super) fn pair(
     pinned: &[u8; 32],
     fingerprints: [Fingerprint; 2],
     now: i64,
-) -> Result<[Expiry; 2]> {
+) -> Result<([Expiry; 2], ImagePair)> {
     let pair = open_pair(files, pinned, fingerprints)?;
     let read = pair.checked_rows();
-    projection::reader_sets(read).map_err(|_| failure("collect image reachability"))?;
+    projection::reader_sets(read)
+        .map_err(|error| check_failure(&error, "collect image reachability"))?;
     let missing: bool = read
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM LiveChunks l
@@ -108,7 +114,7 @@ pub(super) fn pair(
             [],
             |r| r.get(0),
         )
-        .map_err(|_| failure("check chunk locations"))?;
+        .map_err(|error| sqlite_failure(&error, "check chunk locations", ""))?;
     ensure!(
         !missing,
         BuildFailure {
@@ -124,7 +130,7 @@ pub(super) fn pair(
             [],
             |r| r.get(0),
         )
-        .map_err(|_| failure("check path identities"))?;
+        .map_err(|error| sqlite_failure(&error, "check path identities", ""))?;
     ensure!(
         !duplicate,
         BuildFailure {
@@ -134,7 +140,7 @@ pub(super) fn pair(
         }
     );
 
-    expiry::prepare(working).map_err(|_| failure("prepare expiry evidence"))?;
+    expiry::prepare(working).map_err(|error| check_failure(&error, "prepare expiry evidence"))?;
     let mut expiry = [Expiry::default(), Expiry::default()];
     for ((kind, alias), stats) in KINDS.into_iter().zip(["n", "c"]).zip(&mut expiry) {
         for table in tables(kind) {
@@ -150,7 +156,7 @@ pub(super) fn pair(
                 stats.expired += total - kept;
                 if total > kept
                     && let Some(t) = expiry::oldest(working, read, table, alias, now)
-                        .map_err(|_| failure("compare expiry evidence"))?
+                        .map_err(|error| check_failure(&error, "compare expiry evidence"))?
                 {
                     stats.oldest = Some(stats.oldest.map_or(t, |old| old.min(t)));
                 }
@@ -163,14 +169,14 @@ pub(super) fn pair(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|_| failure("read image expiry"))?;
+            .map_err(|error| sqlite_failure(&error, "read image expiry", ""))?;
     }
-    Ok(expiry)
+    Ok((expiry, pair))
 }
 
 fn count(db: &Connection, table: &str) -> Result<i64> {
     db.query_one(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-        .map_err(|_| failure("count image rows"))
+        .map_err(|error| sqlite_failure(&error, "count image rows", ""))
 }
 
 fn compare(
@@ -187,11 +193,7 @@ fn compare(
         &table.archive(alias, true),
         table.columns().count(),
     )
-    .map_err(|_| BuildFailure {
-        stage: "read",
-        table: table.name,
-        detail: "",
-    })?
+    .map_err(|error| sqlite_failure(&error, "read", table.name))?
     .ok_or_else(|| {
         BuildFailure {
             stage: "compare",

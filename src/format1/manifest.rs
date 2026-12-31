@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{self, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
 };
 
@@ -108,21 +108,32 @@ impl<'a> SealedPart<'a> {
         kind: MapKind,
         scratch: &Path,
     ) -> io::Result<PageMap> {
-        if self.length.plain() < 8 {
-            return Err(invalid("manifest extent"));
-        }
-        let (file, length) = InnerFrame::open(
-            self.wire,
-            self.length,
-            key,
-            &context.associated_data(),
-            MAX_LEN,
-            kind.max_plain_len(),
-            scratch,
-        )?
-        .into_parts();
-        PageMap::read(file, length, kind)
+        open_part(self.wire, self.length, key, context, kind, scratch)
     }
+}
+
+fn open_part(
+    wire: impl Read,
+    length: StreamLength,
+    key: &[u8; 32],
+    context: &StreamContext<'_>,
+    kind: MapKind,
+    scratch: &Path,
+) -> io::Result<PageMap> {
+    if length.plain() < 8 {
+        return Err(invalid("manifest extent"));
+    }
+    let (file, length) = InnerFrame::open(
+        wire,
+        length,
+        key,
+        &context.associated_data(),
+        MAX_LEN,
+        kind.max_plain_len(),
+        scratch,
+    )?
+    .into_parts();
+    PageMap::read(file, length, kind)
 }
 
 fn stream_length(length: u64) -> Result<StreamLength> {
@@ -136,6 +147,11 @@ impl<'a> Envelope<'a> {
         extent: ManifestExtent,
     ) -> Result<Self> {
         extent.check(input)?;
+        let (salt, count) = Self::parse_prefix(input, expected)?;
+        Self::parse_body(input, expected, salt, count)
+    }
+
+    fn parse_prefix(input: &[u8], expected: ManifestBinding) -> Result<(ManifestSalt, usize)> {
         if field::<8>(input, 0)? != MAGIC {
             return Err(Error::Wire("manifest magic"));
         }
@@ -149,15 +165,20 @@ impl<'a> Envelope<'a> {
         {
             return Err(Error::Wire("manifest binding"));
         }
-        Self::parse_body(input, expected)
-    }
-
-    fn parse_body(input: &'a [u8], binding: ManifestBinding) -> Result<Self> {
         let [count] = *field(input, 73)?;
         let count = usize::from(count);
         if count > MAX_SLOTS {
             return Err(Error::Wire("slot count"));
         }
+        Ok((ManifestSalt::parse(field::<32>(input, 41)?)?, count))
+    }
+
+    fn parse_body(
+        input: &'a [u8],
+        binding: ManifestBinding,
+        salt: ManifestSalt,
+        count: usize,
+    ) -> Result<Self> {
         let extent_offset = SLOT_START + count * SLOT_LEN;
         let bad_extent = || Error::Wire("manifest extent");
         let slots = input
@@ -175,7 +196,7 @@ impl<'a> Envelope<'a> {
             .ok_or_else(bad_extent)?;
         Ok(Self {
             binding,
-            salt: ManifestSalt::parse(field::<32>(input, 41)?)?,
+            salt,
             slots,
             names: SealedPart::new(names)?,
             content: SealedPart::new(content)?,
@@ -510,7 +531,7 @@ pub struct SealedManifest {
 }
 
 impl SealedManifest {
-    pub(super) fn backup(&self) -> &BackupId {
+    pub(crate) fn backup(&self) -> &BackupId {
         &self.backup
     }
 
@@ -519,7 +540,7 @@ impl SealedManifest {
         self.binding
     }
 
-    pub(super) fn term_salt(&self) -> &TermSalt {
+    pub(crate) fn term_salt(&self) -> &TermSalt {
         &self.term_salt
     }
 
@@ -536,6 +557,82 @@ impl SealedManifest {
         self.file.rewind()?;
         io::copy(&mut self.file, &mut output)?;
         Ok(())
+    }
+
+    // Read the exact envelope staged for the head. Its contents have yet to
+    // be compared with the writer's expected maps.
+    pub(crate) fn reopen(
+        &mut self,
+        writer: &WriterCredential,
+        slots: &[Slot],
+        scratch: &Path,
+    ) -> io::Result<ManifestMaps> {
+        let binding = self.binding;
+        if !writer.backup().matches(&self.backup)
+            || writer.term() != binding.term
+            || writer.certificate().salt().as_bytes() != self.term_salt.as_bytes()
+        {
+            return Err(invalid("manifest writer binding"));
+        }
+        self.file.rewind()?;
+        let length = self.file.metadata()?.len();
+        if length != self.extent.length
+            || blake3::Hasher::new()
+                .update_reader(&mut self.file)?
+                .finalize()
+                != self.extent.hash
+        {
+            return Err(invalid("manifest stored bytes"));
+        }
+        self.file.rewind()?;
+        let mut header = [0; SLOT_START];
+        self.file.read_exact(&mut header)?;
+        let (salt, count) =
+            Envelope::parse_prefix(&header, binding).map_err(|_| invalid("manifest header"))?;
+        if count != slots.len() {
+            return Err(invalid("manifest slots"));
+        }
+        for slot in slots {
+            let mut wire = [0; SLOT_LEN];
+            self.file.read_exact(&mut wire)?;
+            if !bool::from(wire.ct_eq(slot.as_bytes())) {
+                return Err(invalid("manifest slots"));
+            }
+        }
+        let mut names_length = [0; 8];
+        self.file.read_exact(&mut names_length)?;
+        let names_length = u64::from_be_bytes(names_length);
+        let content_length = length
+            .checked_sub(self.file.stream_position()?)
+            .and_then(|body| body.checked_sub(names_length))
+            .ok_or_else(|| invalid("manifest extent"))?;
+        let names_len = stream_length(names_length).map_err(|_| invalid("manifest extent"))?;
+        let content_len = stream_length(content_length).map_err(|_| invalid("manifest extent"))?;
+        let (names, content) = writer
+            .manifest_keys(
+                binding.epoch,
+                &binding.destination,
+                binding.generation,
+                &salt,
+            )
+            .map_err(io::Error::other)?;
+        let names = open_part(
+            (&mut self.file).take(names_length),
+            names_len,
+            names.bytes(),
+            &StreamContext::NamesManifest(&self.backup, &binding.destination, binding.generation),
+            MapKind::Names,
+            scratch,
+        )?;
+        let content = open_part(
+            &mut self.file,
+            content_len,
+            content.bytes(),
+            &StreamContext::ContentManifest(&self.backup, &binding.destination, binding.generation),
+            MapKind::Content,
+            scratch,
+        )?;
+        ManifestMaps::new(names, content)
     }
 }
 

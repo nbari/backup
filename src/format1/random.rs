@@ -73,7 +73,7 @@ secret!(pub(super) EncapsulationCoins, 64);
 /// let _ = key.seal(&b"body"[..], std::io::sink(), length, backup);
 /// # }
 /// ```
-#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct PieceKey([u8; 32]);
 
 /// A freshly drawn key for sealing one catalog piece, created by [`piece_key`].

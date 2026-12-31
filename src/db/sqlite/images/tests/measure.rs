@@ -9,25 +9,7 @@ const VERSIONS: i64 = 400;
 fn bounded_history() -> Result<()> {
     let f = Fixture::new()?;
     let start = Instant::now();
-    let first = f.version()?;
-    f.db.execute_batch("BEGIN")?;
-    f.db.execute(
-        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
-         INSERT INTO Chunks(hash,size) SELECT randomblob(32),4096 FROM ids",
-        [FILES],
-    )?;
-    f.db.execute_batch(
-        "INSERT INTO Contents(form,chunk_id,size,chunks,profile)
-         SELECT 1,chunk_id,4096,1,1 FROM Chunks ORDER BY chunk_id;
-         INSERT INTO Entries(path_id,name,kind,content_id,size,first_version,mode,uid,gid,mtime_sec,mtime_nsec)
-         SELECT 1,CAST(printf('file-%06d',chunk_id) AS BLOB),'file',content_id,4096,1,420,1000,1000,0,0
-         FROM Contents WHERE chunk_id IS NOT NULL ORDER BY content_id;",
-    )?;
-    for at in (1..=FILES).step_by(1000) {
-        batch(&f.db, at, 1000)?;
-    }
-    f.db.execute_batch("COMMIT")?;
-    assert_eq!(first, 1);
+    seed_history(&f, FILES)?;
     let append_versions = std::env::var("BACKUP_IMAGE_MEASURE_TAIL")
         .ok()
         .map_or(Ok(VERSIONS - 1), |n| n.parse::<i64>())?;
@@ -37,7 +19,7 @@ fn bounded_history() -> Result<()> {
     );
     let base = VERSIONS - append_versions;
     for n in 2..=base {
-        change_files(&f, n)?;
+        change_files(&f, n, FILES)?;
     }
     let setup = start.elapsed();
     let first_build = Instant::now();
@@ -57,7 +39,7 @@ fn bounded_history() -> Result<()> {
     let mut seconds = 0.0;
     let mut bytes = Vec::new();
     for n in base + 1..=VERSIONS {
-        change_files(&f, n)?;
+        change_files(&f, n, FILES)?;
         let at = Instant::now();
         let next = f.build(n, false)?;
         seconds += at.elapsed().as_secs_f64();
@@ -96,12 +78,35 @@ fn bounded_history() -> Result<()> {
     Ok(())
 }
 
-fn change_files(f: &Fixture, n: i64) -> Result<()> {
+pub(super) fn seed_history(f: &Fixture, files: i64) -> Result<()> {
+    let first = f.version()?;
+    f.db.execute_batch("BEGIN")?;
+    f.db.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
+         INSERT INTO Chunks(hash,size) SELECT randomblob(32),4096 FROM ids",
+        [files],
+    )?;
+    f.db.execute_batch(
+        "INSERT INTO Contents(form,chunk_id,size,chunks,profile)
+         SELECT 1,chunk_id,4096,1,1 FROM Chunks ORDER BY chunk_id;
+         INSERT INTO Entries(path_id,name,kind,content_id,size,first_version,mode,uid,gid,mtime_sec,mtime_nsec)
+         SELECT 1,CAST(printf('file-%06d',chunk_id) AS BLOB),'file',content_id,4096,1,420,1000,1000,0,0
+         FROM Contents WHERE chunk_id IS NOT NULL ORDER BY content_id;",
+    )?;
+    for at in (1..=files).step_by(1000) {
+        batch(&f.db, at, 1000)?;
+    }
+    f.db.execute_batch("COMMIT")?;
+    assert_eq!(first, 1);
+    Ok(())
+}
+
+pub(super) fn change_files(f: &Fixture, n: i64, files: i64) -> Result<()> {
     let v = f.version()?;
     f.db.execute_batch("BEGIN")?;
-    let first_chunk = FILES + (n - 2) * 10 + 1;
+    let first_chunk = files + (n - 2) * 10 + 1;
     for i in 0..10 {
-        let name = format!("file-{:06}", 1 + ((n * 10 + i) * 67) % FILES).into_bytes();
+        let name = format!("file-{:06}", 1 + ((n * 10 + i) * 67) % files).into_bytes();
         let id: i64 = f.db.query_one(
             "SELECT entry_id FROM Entries WHERE path_id=1 AND name=? AND is_active=1",
             [&name],

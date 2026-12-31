@@ -863,9 +863,17 @@ fn expiry_age_and_recreated_path() -> Result<()> {
     }
     let b = f.version()?;
     f.end(gone, a)?;
+    f.db.execute(
+        "INSERT INTO Sources(kind,path,explicit,profile) VALUES ('dir',x'2f67',1,1)",
+        [],
+    )?;
     f.build(1, false)?;
     f.prune(a, 5)?;
+    f.db.execute("DELETE FROM Sources", [])?;
     let carried = f.build(6, false)?;
+    let removed = "SELECT content_private_expired_at FROM ImageMark";
+    let removed_at = || f.db.query_one(removed, [], |r| r.get::<_, Option<i64>>(0));
+    assert_eq!(removed_at()?, Some(6));
     assert!(!carried.names.rebuilt);
     assert_eq!(
         number(
@@ -876,6 +884,8 @@ fn expiry_age_and_recreated_path() -> Result<()> {
     );
     let age = f.build(5 + 30 * DAY, false)?;
     assert!(age.names.rebuilt && !age.content.rebuilt);
+    // One rebuilt image is enough: both are sealed afresh.
+    assert_eq!(removed_at()?, None);
     assert_eq!(number(&age.names, "SELECT count(*) FROM Entries")?, 24);
     assert_eq!(
         number(
@@ -1293,6 +1303,44 @@ fn kill_every_boundary() -> Result<()> {
 }
 
 #[test]
+fn integrity_timeout_rebuilds_and_preserves_the_second_timeout() -> Result<()> {
+    for timeouts in [1, 2] {
+        let f = Fixture::new()?;
+        f.version()?;
+        f.build(1, false)?;
+        let mut checks = 0;
+        let mut replaced = Vec::new();
+        let result = f.fault(&mut |point, _, _| {
+            if let Boundary::Replaced(kind) = point {
+                replaced.push(kind);
+            }
+            if point == Boundary::BeforeCheck {
+                checks += 1;
+                if checks <= timeouts {
+                    return Err(Refusal::IntegrityTimeout.into());
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(checks, 2);
+        assert_eq!(replaced, KINDS);
+        if timeouts == 1 {
+            let pair = result?;
+            assert!(pair.names.rebuilt && pair.content.rebuilt);
+            assert!(f.current()?);
+        } else {
+            let error = result
+                .err()
+                .context("Expected a second integrity timeout")?;
+            assert_eq!(error.downcast_ref(), Some(&Refusal::IntegrityTimeout));
+            assert_eq!(error.to_string(), "Image integrity check timed out.");
+            assert!(!f.current()?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sqlite_full_rolls_back_the_image_transaction() -> Result<()> {
     let f = Fixture::new()?;
     let v = f.version()?;
@@ -1317,7 +1365,7 @@ fn sqlite_full_rolls_back_the_image_transaction() -> Result<()> {
         Ok(())
     });
     assert!(result.is_err());
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.get(), 1);
     assert!(!f.current()?);
     assert!(f.build(2, false)?.names.rebuilt);
     Ok(())
@@ -1374,3 +1422,4 @@ fn reopen(path: &Path) -> Result<Fixture> {
 }
 
 mod measure;
+mod publication;

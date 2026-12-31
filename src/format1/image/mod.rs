@@ -57,28 +57,31 @@ fn refuse(table: &'static str, rule: &'static str) -> Refusal {
 
 fn checked<T>(value: rusqlite::Result<T>, table: &'static str, rule: &'static str) -> Result<T> {
     value.map_err(|error| {
-        if matches!(error, rusqlite::Error::InvalidPath(_))
-            || matches!(
-                error.sqlite_error_code(),
-                Some(
-                    ErrorCode::DiskFull
-                        | ErrorCode::SystemIoFailure
-                        | ErrorCode::OutOfMemory
-                        | ErrorCode::CannotOpen
-                        | ErrorCode::PermissionDenied
-                        | ErrorCode::ReadOnly
-                        | ErrorCode::DatabaseBusy
-                        | ErrorCode::DatabaseLocked
-                        | ErrorCode::FileLockingProtocolFailed
-                        | ErrorCode::NoLargeFileSupport
-                )
-            )
-        {
+        if local_sqlite(&error) {
             Refusal::Local { operation: rule }
         } else {
             refuse(table, rule)
         }
     })
+}
+
+pub(crate) fn local_sqlite(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::InvalidPath(_))
+        || matches!(
+            error.sqlite_error_code(),
+            Some(
+                ErrorCode::DiskFull
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::OutOfMemory
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::PermissionDenied
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::DatabaseBusy
+                    | ErrorCode::DatabaseLocked
+                    | ErrorCode::FileLockingProtocolFailed
+                    | ErrorCode::NoLargeFileSupport
+            )
+        )
 }
 
 fn local<T, E>(value: std::result::Result<T, E>, operation: &'static str) -> Result<T> {
@@ -345,6 +348,13 @@ pub(crate) fn check_writer_images(
 }
 
 impl ImagePair {
+    pub(crate) fn publication_slots(
+        &self,
+        founder: &crate::format1::kem::RecipientKey,
+    ) -> Result<Vec<crate::format1::hpke::Slot>> {
+        content::publication_slots(self.checked_rows(), founder)
+    }
+
     pub(crate) const fn checked_rows(&self) -> &Connection {
         &self.names.db
     }

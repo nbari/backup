@@ -264,17 +264,15 @@ pub fn remote_head(input: &[u8]) {
 pub fn manifest(input: &[u8]) {
     use super::{
         manifest::{Envelope, ManifestBinding, ManifestExtent},
-        page_map::{MapKind, PageMap},
         tree::{Epoch, Generation, Term},
     };
-    use zeroize::Zeroizing;
 
     let Some((&selector, wire)) = input.split_first() else {
         return;
     };
-    let kind = match selector {
-        1 => MapKind::Names,
-        2 => MapKind::Content,
+    match selector {
+        1 => names_map(wire),
+        2 => content_map(wire),
         0 => {
             // Use a checked synthetic extent so mutations reach the envelope.
             let (Ok(destination), Ok(generation), Ok(term), Ok(epoch), Ok(extent)) = (
@@ -300,10 +298,23 @@ pub fn manifest(input: &[u8]) {
                 assert!(envelope.encode(&mut round_trip).is_ok());
                 assert_eq!(round_trip, wire);
             }
-            return;
         }
-        _ => return,
-    };
+        _ => {}
+    }
+}
+
+pub fn names_map(wire: &[u8]) {
+    page_map(wire, super::page_map::MapKind::Names);
+}
+
+pub fn content_map(wire: &[u8]) {
+    page_map(wire, super::page_map::MapKind::Content);
+}
+
+fn page_map(wire: &[u8], kind: super::page_map::MapKind) {
+    use super::page_map::PageMap;
+    use zeroize::Zeroizing;
+
     if let Ok(map) = PageMap::decode(wire, kind) {
         let mut round_trip = Zeroizing::new(Vec::new());
         assert!(map.encode(&mut *round_trip).is_ok());
