@@ -5683,6 +5683,11 @@ mod tests {
             "UPDATE Versions SET system = 'linux' WHERE version_id = ?1",
             [first],
         )?;
+        // Its entries say the same system, whatever this one is.
+        db.execute(
+            "UPDATE Entries SET attrs_system = 1 WHERE attrs_system IS NOT NULL",
+            [],
+        )?;
         publish_history_after_stop(&backup, first).await?;
 
         for (system, point, latest, rows) in [
