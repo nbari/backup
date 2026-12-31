@@ -91,7 +91,7 @@ CREATE TABLE Keys (                -- one per pack key
     session_id INTEGER REFERENCES Sessions(session_id) CHECK (session_id IS NULL OR kind = 'pack'),
     UNIQUE (session_id, ident)
 ) STRICT;
-CREATE UNIQUE INDEX idx_keys_legacy_ident ON Keys(ident) WHERE session_id IS NULL;
+CREATE UNIQUE INDEX idx_keys_without_session ON Keys(ident) WHERE session_id IS NULL;
 
 CREATE TABLE KeyWraps (
     key_id INTEGER NOT NULL REFERENCES Keys(key_id),

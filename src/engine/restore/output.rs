@@ -1646,7 +1646,7 @@ impl Output {
         // A matching legacy directory only needs its flags settled.
         if found
             && !self.overwrite
-            && metadata.legacy()
+            && metadata.uncaptured()
             && as_restored(&stat, attributes, owner, true)
         {
             let wanted = mode_for(attributes, stat.st_uid, stat.st_gid);
@@ -3671,7 +3671,7 @@ fn apply_extended(
         return Ok((given(&fstat(file)?, mode, wanted), problems, mode, added));
     }
     let mode = if FileType::from_raw_mode(stat.st_mode) == FileType::Fifo
-        || (directory.is_some() && metadata.legacy())
+        || (directory.is_some() && metadata.uncaptured())
     {
         let mode = mode_for(attributes, stat.st_uid, stat.st_gid);
         set_mode(file, mode)?;

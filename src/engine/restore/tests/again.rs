@@ -947,6 +947,41 @@ async fn a_file_of_another_owner_is_left_alone() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn overwrite_spares_the_writer_and_its_temporary_file() -> Result<()> {
+    let fx = backed_up(
+        &[
+            ("alias", b"old file"),
+            ("pending", b"old staging"),
+            ("ordinary", b"restore me"),
+        ],
+        1,
+    )
+    .await?;
+    let writer = fx.cfg.join("t.writer");
+    let alias = fx.src.join("alias");
+    let pending = fx.src.join("pending");
+    fs::write(&writer, b"current writer")?;
+    fs::remove_file(&alias)?;
+    fs::hard_link(&writer, &alias)?;
+    fs::remove_file(&pending)?;
+    symlink(&pending, fx.cfg.join(".t.tmp.writer"))?;
+    fs::remove_file(fx.src.join("ordinary"))?;
+
+    let report = fx.restore(Path::new("/"), None, None, true).await?;
+
+    assert_eq!(fs::metadata(&alias)?.ino(), fs::metadata(&writer)?.ino());
+    assert_eq!(fs::read(&alias)?, b"current writer");
+    assert!(!pending.try_exists()?);
+    assert_eq!(fs::read(fx.src.join("ordinary"))?, b"restore me");
+    assert_eq!(report.restored, 1);
+    assert_eq!(report.failed.len(), 2);
+    for path in [alias, pending] {
+        assert!(report.failed.iter().any(|(failed, _)| *failed == path));
+    }
+    Ok(())
+}
+
 /// A link where a directory or a file is recorded is not followed: what is
 /// below the directory fails, the file is told as existing, and what the
 /// links lead to is left as it is, even with the content on record.

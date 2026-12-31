@@ -129,7 +129,7 @@ that lock when the lock file cannot be opened.)
 check the copies themselves, run `verify`. A first reader may leave the
 empty readers' lock (`mybackup.read`, kept for the next reader), SQLite's
 shared-memory file and an empty write-ahead log beside the catalog. In a
-legacy shared, writable directory without the lock, only the catalog owner
+shared, writable directory without the lock, only the catalog owner
 or root can be the first reader.
 
 | Exit status | Meaning |

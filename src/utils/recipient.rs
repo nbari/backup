@@ -57,7 +57,7 @@ pub fn recipient_string(public_key: &PublicKey) -> String {
 /// pasted by mistake, a phrase included), if `text` is a backup reference,
 /// does not start as a recipient string, is not of its length or not
 /// hexadecimal, is mistyped (its check does not match), or gives a key that
-/// nothing can be wrapped to.
+/// nothing can be wrapped to or that is not written canonically.
 pub fn parse_recipient(text: &str) -> Result<PublicKey> {
     let text = text.trim();
     if text.starts_with(REFERENCE_PREFIX) {
@@ -75,29 +75,12 @@ pub fn parse_recipient(text: &str) -> Result<PublicKey> {
         bail!("This recipient string is mistyped: its check does not match. Copy it again");
     }
     wrappable(&public_key, "recipient string")?;
-    Ok(public_key)
-}
-
-/// The public key a recipient string to add gives: [`parse_recipient`], and
-/// the key must be written the one way `backup recipient` writes it.
-///
-/// X25519 takes other spellings of the same key (a value of 2^255 - 19 or
-/// more, or the top bit set), but a wrap is bound to the bytes it was made
-/// for: the phrase gives the canonical ones, and could not open it. Removing
-/// a recipient takes [`parse_recipient`] alone, so that one added under such
-/// a spelling by an earlier release can still be removed.
-///
-/// # Errors
-/// Returns an error as [`parse_recipient`] does, or if the key is written in
-/// another way.
-pub fn parse_new_recipient(text: &str) -> Result<PublicKey> {
-    let public_key = parse_recipient(text)?;
-    if !canonical(public_key.as_bytes()) {
+    // Wraps bind the exact bytes derived from the phrase, not just the point.
+    if !canonical(key) {
         bail!(
             "This recipient string was not made by `backup recipient`: its key is written in a \
              way the recipient's phrase could not open. Ask them for the string that \
-             `backup recipient` prints. If this one is listed as being added, take it out \
-             with `--rm-recipient`"
+             `backup recipient` prints."
         );
     }
     Ok(public_key)

@@ -183,15 +183,7 @@ stay as made, and acknowledgement of that older generation cannot clear
 newer debt. Resumed creates use the currently admitted write policy;
 matching objects are not rewritten.
 
-Format 47 carries only the two retention columns above. It reserves nothing
-for Part 2: `DeleteIntents` stays as it is, and Part 2 adds its journal
-columns in its own bump with the same fixture rules. Bump
-`CATALOG_FORMAT` and `OLDEST_FORMAT` together, set `OLDEST_RELEASE` to the
-first release that writes 47, embed its schema and regenerate the schema,
-oldest catalog and expected listing with `migration_write_catalog_fixture`.
-No migration from 46; recreate with `backup new`, and use the older release
-to read older backups. Preserve cross-format identity reads. Classify the
-retention policy as local operational data in `engine::export::inventory`;
+Classify the retention policy as local operational data in `engine::export::inventory`;
 leave the browse export schema unchanged.
 
 Explicit retention goes on new versions of packs, heads, catalog pieces,
@@ -383,10 +375,10 @@ held version is refused; never send a governance bypass header.
 Keep the local, synced canary journal before live archival mutation. Use
 the existing `.canary` name outside the pack grammar, with the key prune
 uses (the destination's own, or the optional `--s3-admin-config` key, #57).
-Use a distinct journal encoding; old in-flight records are never recast
-as qualified deletes. A legacy S3 canary may resume only under its old
-rules in a proved never-versioned, unlocked bucket; otherwise report it
-for manual review.
+Use a distinct journal encoding; key-only records are never recast
+as qualified deletes. A key-only S3 canary may resume only after proving
+that the bucket still permits key-only deletion; otherwise report it for
+manual review.
 
 For each destination persist these milestones, including the attempt,
 name, expected bytes and any upload IDs needed for reconciliation:
@@ -622,9 +614,8 @@ blocker even when retention is absent or expired. Never infer a date from
 age, the current default, local policy or a bare `AccessDenied`. The
 delete itself is still subject to the provider's enforcement.
 
-Part 2 adds its journal columns to `DeleteIntents` in its own format bump
-(with the fixture rules of Part 1; no migration, and a catalog of the earlier
-format is refused): a non-null delete mode (`disk`, `s3-key-only`,
+Part 2 adds journal columns to `DeleteIntents`:
+a non-null delete mode (`disk`, `s3-key-only`,
 `s3-version`), a nullable S3 version ID, a dispatch-started bit, a typed
 wait classification and a nullable UTC retry time. A nonempty, non-`null` ID
 is required exactly in `s3-version` mode, and a retry time exactly for a
@@ -722,9 +713,9 @@ of an extended lock can reclassify a denial as a timed wait; otherwise
 report it as an error. Keep existing copy/map reclamation and barrier
 clearing transactions. Run and repair never dispatch these requests.
 
-**Step 4a choices (still disabled).** Format 48 adds `delete_mode`,
-`version_id`, `dispatch_started`, `wait_kind` and `retry_at` to
-`DeleteIntents`. No migration; 0.5.1 is the first release to write it.
+**Step 4a choices.** The journal records `delete_mode`,
+`version_id`, `dispatch_started`, `wait_kind` and `retry_at` in
+`DeleteIntents`.
 These are local deletion evidence, not browse history. Parked means active
 and pending with a non-null wait kind: edit, retention, status and barrier
 queries must still see the debt. Only one active pending row can own a
@@ -755,12 +746,12 @@ On a versioned binding, before any family refusal, give up earlier key-only
 rows whose dispatch never started. The bit is committed before any send,
 so nothing can have landed. Only started key-only rows park as `mode-changed`.
 Neither case upgrades a receipt; a new candidate needs its own proof.
-Without a binding, give up a refused legacy row whether or not its send
+Without a binding, give up a refused key-only row whether or not its send
 started. A parked pack reserves its name even when its attempt barrier
 is above the current proof.
 
 Under the writer lock, abandon checks every parked receipt of the named
-attempt at that destination, including a legacy batch. It sends no delete.
+attempt at that destination, including a key-only batch. It sends no delete.
 Fence once before the batch and again before each cancellation following
 a listing. An incomplete check leaves that row parked without blocking its
 siblings.

@@ -556,7 +556,7 @@ fn catalog_check_refuses_future_sessions_and_ineligible_wraps() -> Result<()> {
             "{:#}",
             f.catalog.check().err().context("Damaged catalog passed")?
         )
-        .contains("Legacy wrap refers to format 1 state")
+        .contains("Per-key wrap refers to format 1 state")
     );
     Ok(())
 }

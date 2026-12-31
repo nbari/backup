@@ -684,7 +684,7 @@ CREATE TABLE SessionWraps (
 
 CREATE INDEX idx_sessionwraps_recipient ON SessionWraps(recipient_id);
 
-CREATE UNIQUE INDEX idx_keys_legacy_ident ON Keys(ident) WHERE session_id IS NULL;
+CREATE UNIQUE INDEX idx_keys_without_session ON Keys(ident) WHERE session_id IS NULL;
 
 CREATE TABLE Format1Publications (
     gen INTEGER PRIMARY KEY CHECK (gen BETWEEN 1 AND 4611686018427387904),

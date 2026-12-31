@@ -100,7 +100,7 @@ async fn live_recheck_refuses_versioning_enabled_after_the_canary() -> Result<()
         if !signed_by(request, &signer) {
             return None;
         }
-        // The legacy canary checks history after confirming current absence.
+        // The key-only canary checks history after confirming current absence.
         if request.query.contains_key("versions")
             && request.query.get("prefix")?.ends_with(".canary")
         {

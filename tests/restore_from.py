@@ -50,7 +50,7 @@ def exercise(binary, root):
     protected = source / "protected"
     protected.mkdir()
     catalog_names = ("local.db", "local.db-wal", "local.db-shm", "local.db-journal")
-    linked_names = ("key", "writer-lock", "reader-lock")
+    linked_names = ("key", "writer-lock", "reader-lock", "writer", "pending-writer")
     for name_to_restore in (*catalog_names, *linked_names):
         (protected / name_to_restore).write_bytes(b"archived file")
 
@@ -124,7 +124,7 @@ def exercise(binary, root):
     subtree_out = root / "subtree-out"
     summary, _ = read(("restore", "t", str(protected), "--into", str(subtree_out),
                        *offline, "--exactly", code))
-    assert b"Restored 7 of 7 file(s)" in summary, summary
+    assert b"Restored 9 of 9 file(s)" in summary, summary
     assert tree(subtree_out / protected.relative_to("/")) == tree(protected)
     unchanged(saved)
 
@@ -132,9 +132,9 @@ def exercise(binary, root):
     links.mkdir()
     guarded = into / protected.relative_to("/")
     guarded.mkdir()
-    for local, target in zip(("db", "wkey", "lock", "read"),
+    for local, target in zip(("t.db", "t.wkey", "t.lock", "t.read", "t.writer", ".t.tmp.writer"),
                              (catalog_names[0], *linked_names)):
-        (links / f"t.{local}").symlink_to(guarded / target)
+        (links / local).symlink_to(guarded / target)
     for name_to_keep in (*catalog_names, *linked_names):
         if name_to_keep != "local.db-shm":
             (guarded / name_to_keep).write_bytes(b"live backup file")
@@ -142,7 +142,7 @@ def exercise(binary, root):
     linked = {link.name: os.readlink(link) for link in links.iterdir()}
     summary, err = read(("restore", "t", str(protected), "--into", str(into),
                          "--overwrite", *offline, "--at-least", "1"), cfg=links, status=1)
-    assert b"Restored 0 of 7 file(s)" in summary and b"belongs to the backup" in err, err
+    assert b"Restored 0 of 9 file(s)" in summary and b"belongs to the backup" in err, err
     assert tree(guarded) == before
     assert {link.name: os.readlink(link) for link in links.iterdir()} == linked
     unchanged(saved)

@@ -857,7 +857,7 @@ fn an_intent_alone_prevents_replacing_an_unmoved_disk() -> Result<()> {
     catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
     let pending = intent(&catalog, a)?;
     catalog.pool.get()?.execute(
-        "UPDATE Destinations SET target = '/mnt/S3:legacy' WHERE dest_id = ?1",
+        "UPDATE Destinations SET target = '/mnt/S3:CANARY' WHERE dest_id = ?1",
         [a],
     )?;
     let before = catalog.destinations()?;

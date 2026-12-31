@@ -434,7 +434,7 @@ impl Metadata {
     }
 
     fn check_plain(&self) -> bool {
-        !self.invalid && self.record.state != 0 && self.record.system == attributes::SYSTEM
+        !self.invalid && !self.uncaptured() && self.record.system == attributes::SYSTEM
     }
 
     fn complete(&self) -> bool {
@@ -499,7 +499,7 @@ impl Metadata {
         }
     }
 
-    pub fn legacy(&self) -> bool {
+    pub fn uncaptured(&self) -> bool {
         self.record.state == 0
     }
 
@@ -513,7 +513,7 @@ impl Metadata {
         wanted: &Attributes,
         stat: &rustix::fs::Stat,
     ) -> bool {
-        if self.legacy()
+        if self.uncaptured()
             || !restore::POSIX
             // Without an ACL, a record of another system is a mode like any.
             || (self.record.system != attributes::SYSTEM
@@ -543,7 +543,7 @@ impl Metadata {
     ) -> (Option<u32>, Problems) {
         let fd = file.as_fd();
         let mut problems = self.problems();
-        if self.legacy() {
+        if self.uncaptured() {
             if whole_access(fd).is_ok_and(|acl| acl.is_some()) {
                 problems.0 |= DIFFERENT_ACL;
             }
@@ -731,7 +731,7 @@ impl Metadata {
     }
 
     pub fn write_default(&self, fd: BorrowedFd<'_>, problems: &mut Problems) -> Result<()> {
-        if self.legacy() {
+        if self.uncaptured() {
             return Ok(());
         }
         let given = match self.default_acl() {

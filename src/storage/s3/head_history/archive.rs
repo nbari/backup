@@ -66,7 +66,7 @@ impl S3Store {
         Ok(entries)
     }
 
-    /// A legacy send bound no ID. Even a null version or a marker is
+    /// A key-only send bound no ID. Even a null version or a marker is
     /// compatible with cancellation, never with permission to delete.
     pub(crate) async fn check_key_only_history(&self, key: &ObjectKey) -> Result<()> {
         self.archive_history(key, Purpose::CancelKeyOnly).await?;

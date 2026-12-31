@@ -4456,9 +4456,8 @@ fn adds_any(tx: &Connection, destinations: &[String]) -> Result<bool> {
         .any(|target| !on_record.contains(target)))
 }
 
-/// Refuse to give up a disk on record at a path that cannot be used (an
-/// earlier release took it; it may name S3) that holds records of any kind
-/// (a copy, a held version, a write intended, a publication, a floor or a
+/// Refuse to give up a disk whose path may name S3 and which holds records
+/// of any kind (a copy, a held version, a write intended, a publication, a floor or a
 /// credit), in an edit that adds a destination (`adding`, as it was asked,
 /// before any row changed): it moves only to a path added where its marker
 /// is, and the move `edit --rm-id N --to <path>` to any other path would
@@ -7328,12 +7327,12 @@ mod tests {
             let raw = Connection::open(dir.path().join("t.db"))?;
             // A record alone, without the rows it names.
             raw.pragma_update(None, "foreign_keys", false)?;
-            let legacy = "S3:legacy".to_string();
+            let hidden_path = "/mnt/S3:CANARY";
             let detached =
                 DestinationKind::detached_target_of(DestinationKind::Filesystem, &[2; 16]);
             raw.execute(
                 "INSERT INTO Destinations (kind, target, ident) VALUES ('filesystem', ?1, ?2)",
-                params![legacy, [1_u8; 16].as_slice()],
+                params![hidden_path, [1_u8; 16].as_slice()],
             )?;
             let id = raw.last_insert_rowid();
             raw.execute(
@@ -7364,7 +7363,7 @@ mod tests {
                 );
                 let kept: bool = raw.query_row(
                     "SELECT EXISTS (SELECT 1 FROM Destinations WHERE dest_id = ?1 AND target = ?2)",
-                    params![id, legacy],
+                    params![id, hidden_path],
                     |row| row.get(0),
                 )?;
                 assert!(kept, "{record}");
@@ -8957,25 +8956,13 @@ mod tests {
     }
 
     #[test]
-    fn a_format_33_catalog_with_fixed_size_cuts_is_refused() -> Result<()> {
-        use crate::utils::chunk::ChunkHash;
-
+    fn every_open_refuses_a_catalog_below_the_current_format() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let db_path = dir.path().join("fixed-cuts.db");
-        let catalog = SqliteCatalog::initialize(&db_path)?;
-        let extent = 1 << 20;
-        let rows = [0_u64, 1].map(|seq| {
-            Ok(ManifestChunk {
-                seq,
-                offset: seq * extent,
-                hash: ChunkHash::from_bytes([42; 32]),
-                size: extent,
-            })
-        });
-        catalog.record_content(&ContentId::from_bytes([0; 32]), 2 * extent, rows)?;
-        drop(catalog);
+        let db_path = dir.path().join("below.db");
+        create_metadata_schema(&db_path)?;
         SqliteCatalog::fold_into_file(&db_path)?;
-        Connection::open(&db_path)?.pragma_update(None, "user_version", 33)?;
+        let below = CATALOG_FORMAT - 1;
+        Connection::open(&db_path)?.pragma_update(None, "user_version", below)?;
         let before = std::fs::read(&db_path)?;
 
         for open in [
@@ -8985,12 +8972,10 @@ mod tests {
         ] {
             let error = open(&db_path)
                 .err()
-                .ok_or_else(|| anyhow!("Format 33 was opened"))?;
-            assert!(
-                error
-                    .to_string()
-                    .contains("Catalog format 33 is not supported"),
-                "{error}"
+                .ok_or_else(|| anyhow!("Format {below} was opened"))?;
+            assert_eq!(
+                error.to_string(),
+                format!("Catalog format {below} is not supported by this release of backup.")
             );
             assert_eq!(std::fs::read(&db_path)?, before);
         }
@@ -9006,24 +8991,14 @@ mod tests {
             Ok(db_path)
         };
 
-        // What 0.1.x wrote: text columns, its own table name, no format number.
-        let earlier = make(
-            "earlier.db",
-            "CREATE TABLE Paths (path_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
-             CREATE TABLE BackupVersions (version_id INTEGER PRIMARY KEY);
-             INSERT INTO Paths (path) VALUES ('/b');",
-        )?;
-        // A catalog in a later format, and one in the format before this one.
+        // The mark and format decide admission, not a particular table layout.
         let later = dir.path().join("later.db");
         create_metadata_schema(&later)?;
         Connection::open(&later)?.pragma_update(None, "user_version", CATALOG_FORMAT + 1)?;
         let previous = make(
             "previous.db",
             &format!(
-                "CREATE TABLE Paths (path_id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE) STRICT;
-                 CREATE TABLE Versions (version_id INTEGER PRIMARY KEY, timestamp INTEGER) STRICT;
-                 CREATE TABLE config_destinations (id INTEGER PRIMARY KEY, target TEXT) STRICT;
-                 PRAGMA application_id = {APPLICATION_ID};
+                "PRAGMA application_id = {APPLICATION_ID};
                  PRAGMA user_version = 31;"
             ),
         )?;
@@ -9055,7 +9030,6 @@ mod tests {
         let unsupported = |format: i64| format!("Catalog format {format} is not supported");
         let (too_new, too_old) = (unsupported(CATALOG_FORMAT + 1), unsupported(31));
         for (db_path, message, attempts) in [
-            (&earlier, "Not a backup catalog", vec![open, initialize]),
             (&later, too_new.as_str(), vec![open, initialize]),
             (&previous, too_old.as_str(), vec![open, initialize]),
             (
@@ -9474,24 +9448,6 @@ mod tests {
             assert_eq!(crate::engine::testing::tree(&refused)?, before);
         }
         drop(writer);
-        Ok(())
-    }
-
-    #[test]
-    fn earlier_binaries_fail_when_they_open_the_catalog() -> Result<()> {
-        let (_dir, catalog) = catalog()?;
-        let conn = Connection::open(catalog.db_path())?;
-
-        // 0.1.x starts by looking at `BackupVersions` and adding a column to it.
-        let error = conn
-            .execute(
-                "ALTER TABLE BackupVersions ADD COLUMN completed_at INTEGER",
-                [],
-            )
-            .err()
-            .ok_or_else(|| anyhow!("the earlier version's first statement succeeded"))?;
-        assert!(error.to_string().contains("no such table"), "{error}");
-
         Ok(())
     }
 }

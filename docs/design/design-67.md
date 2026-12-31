@@ -1,7 +1,6 @@
 # Issue 67: extended attributes and access control lists
 
-Status: stage one records and checks attributes in unreleased catalog format 49,
-the first step after the floor of 0.5.1. Restore below is the stage-two design.
+Stage one records and checks attributes. Restore below is the stage-two design.
 
 ## The first part
 
@@ -48,8 +47,8 @@ limit, and logical prune does not shrink the image.
   length-prefixed encoding with a format byte and the kind of system. A
   reader checks every length before it allocates. A hash on record is
   compared byte for byte before it is shared.
-- `Entries.attrs_id`, nullable, and `Entries.attrs_state`: not looked at (all
-  of format 48), complete, or incomplete. `attrs_missing` has bits for limits
+- `Entries.attrs_id`, nullable, and `Entries.attrs_capture`: not looked at,
+  complete, or incomplete. `attrs_missing` has bits for limits
   (1), refusal (2), instability or unconfirmed ACL (4), unsupported ACL kind
   (8), file capability (16), and other omitted names (32). `attrs_system` is
   Linux (1), macOS (2), or FreeBSD (3), and is NULL only if never looked at.
@@ -61,16 +60,13 @@ limit, and logical prune does not shrink the image.
 - `Entries.access_acl` and `Entries.default_acl` (directories only), each
   absent, recorded or unknown. Recorded means it is in the set, unknown means
   it could not be read, was unstable, did not fit, or is of a kind not kept
-  that the system tells of. After the migration both say "not looked at",
-  which a restore treats as 0.5.4 does.
+  that the system tells of. When neither was examined, the recorded mode
+  determines access.
 - `StatCache.attrs_seen`: whether this observation looked at the attributes.
-  It is 0 after the migration and is not history. It is set only after a
+  It is not history. It is set only after a
   stable look on a trusted volume, including stable omissions such as limits,
   unsupported kinds and capabilities, but not after refusal or instability.
   Only a full signature match may use it.
-- The migration changes no other row. Raise `CATALOG_FORMAT` alone, append
-  the step, `schema-49.sql` and the declared listing change (the new columns
-  and `minimum_release:49`), as AGENTS.md says.
 - Prune removes a set that no entry has, after its entry sweep and in the same
   transaction, by an index on `attrs_id`. It is a logical removal: older
   publications keep theirs until they are pruned.
@@ -95,7 +91,7 @@ Nothing else is opened for its attributes.
   regardless of `--ignore-ctime` or `--ignore-inode`. On untrusted volumes
   attributes are looked at each run. ZFS is not trusted: on FreeBSD
   a change of attributes does not move the change time of the file.
-- The decision to use cached content stays that of 0.5.4. Attributes looked at
+- Attribute checks do not determine content cache hits. Attributes looked at
   apart are taken only from the file of the current listing, the same before
   and after. While the cache still has weak evidence in any ignored field,
   a found ACL is unknown: it may be another file's. A look that fails never
@@ -128,7 +124,7 @@ Nothing else is opened for its attributes.
   the look in the same clock tick.
 - A run reports the count of current entries with anything missing, also
   when the entry was carried or reused without a look.
-- Hard-link groups are told as in 0.5.4, by device and file number. Each name
+- Hard-link groups are identified by device and file number. Each name
   keeps its own look. A read shared within a run shares its attributes too.
 
 ID mappings through mounts or user namespaces are not tracked. The same
@@ -153,8 +149,7 @@ A restore never holds back a file for its ACL. It gives it privately and tells.
 
 0. An entry that the version carried because the run could not look at it (at
    or below one of its unread roots) has a recorded ACL taken as unknown: it
-   may have been revoked since. One never looked at stays as in 0.5.4. An earlier version that saw it
-   gives it.
+   may have been revoked since. An earlier version that saw it gives it.
 1. The staging directory gets no ACL from the directory it is made in: on
    Linux the access and default ACLs are removed and read back before anything
    is made in it. A volume without them has nothing to remove.
@@ -168,22 +163,22 @@ A restore never holds back a file for its ACL. It gives it privately and tells.
    read back and must be what was asked. If ordinary values leave no space for
    the ACL, remove the ordinary values that can be replaced, give the ACL
    first, then give what still fits.
-5. With no ACL (absent, or never looked at) the mode decides as in 0.5.4. With
+5. With no ACL (absent, or never looked at) the mode decides. With
    a recorded one that cannot be given, or an unknown one, the entry gets no
    ACL, its owner's bits and nothing for group and others, and no set-id bits.
    An ACL can deny as well as grant, so its mode alone says too much. This is
    told. Where the volume takes neither an ACL away nor a narrow mode, the file
-   is refused as 0.5.4 refuses a wider mode, with the same override.
+   is refused unless `--wider-modes` was given.
 6. A default ACL that is unknown or refused is told: files made there later
    may get other rights than at the source.
-7. Prepare existing directories by the mode test of 0.5.4. Without overwrite,
+7. Check the mode when preparing existing directories. Without overwrite,
    add missing recorded attributes and ACLs; keep present ones and tell
-   differences. Settle the mode as in 0.5.4 for state 0, absent ACLs on both
+   differences. Apply the recorded mode for state 0, absent ACLs on both
    sides, or a recorded ACL confirmed in place (owner-entry and mask changes
    alone do not distinguish it). Otherwise group and other bits are the
    intersection of the mode first found and the recorded mode, with no set-id
    for private or unknown access. A stopped restore can leave a directory
-   owner-only or make a read-only directory owner-writable, as in 0.5.4.
+   owner-only or make a read-only directory owner-writable.
    Running it again settles the directory. Overwrite writes ordinary
    attributes before the mode, removes extras for complete sets and makes
    unknown access private; state 0 leaves both ACLs alone either way.
@@ -192,26 +187,23 @@ A restore never holds back a file for its ACL. It gives it privately and tells.
    under the old mode test or when a readable access ACL grants more than the
    known record. Compare effective rights, including recorded named denials
    and the recorded owner's and owning group's rights. With no live ACL only
-   the mode test of 0.5.4 applies. Unknown or unreadable ACLs also use that test.
+   the mode test applies. Unknown or unreadable ACLs also use that test.
 
-An existing file is in place by the rules of 0.5.4, with attributes and ACL
-compared only if the record looked. A missing value refused on a disposable
+For an existing file, compare attributes and ACLs only if the record
+looked. A missing value refused on a disposable
 staged file for support, space, quota, size or permissions is not a difference.
 It may give its content to missing
 files, but is linked to another name only if its access and attributes are
 those the restore would give. Names of a group that recorded different ones
 are written apart, and told. The comparison is of metadata to be given, not
 the recording state, originating system or omission flags in themselves.
-An empty complete set and a legacy no-set record can share an inode.
+An empty complete set and a record without captured attributes can share an inode.
 
 An incomplete set applies captured plain attributes only; it is not evidence
 that some other allowed name is absent. A complete set never proves that a
 name outside the kept classes was absent.
 
-Entries never looked at (format 48) are restored as in 0.5.4, except that an
-inherited ACL no longer adds to them on Linux (steps 1 to 3).
-
-Limits that are those of 0.5.4 and stay: ACLs that macOS and FreeBSD
+Other limits: ACLs that macOS and FreeBSD
 directories hand down, existing directories, and servers that map owners or
 keep their own ACLs. The README says so.
 
@@ -241,10 +233,6 @@ what a plain new file carries.
 
 ## Tests
 
-- The full chain from both frozen fixtures as AGENTS.md describes it,
-  including `upgrade::working`, with every row compared.
-- First run after the migration: no read of content, no new entry for a file
-  without attributes, one for a file with some; the second run opens nothing.
 - Round trip of files and directories on Linux, and of attributes on macOS in
   CI; FreeBSD by hand.
 - Access tried as another user, not only read back: a denied user, a named

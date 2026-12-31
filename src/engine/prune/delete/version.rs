@@ -1,5 +1,5 @@
 //! Versioned archival work under the prune writer lock. There is no
-//! unqualified send here, even when resuming a legacy receipt.
+//! unqualified send here, even after a bucket changes delete mode.
 use super::{DeleteMode, DeleteWait, Outlet, SqliteCatalog, Store, cursor_of, fence, name_page};
 use crate::{
     db::sqlite::{DeleteIntent, Destination},
@@ -286,7 +286,7 @@ impl<'a> Qualified<'a> {
         self.db.settle_delete_page(self.dest.id, page, &[true])
     }
 
-    /// Never send. A legacy batch can be partially dispatched; a failed
+    /// Never send. A key-only batch can be partially dispatched; a failed
     /// check leaves that receipt parked without withholding its siblings.
     pub(in crate::engine::prune) async fn abandon(
         &self,

@@ -215,8 +215,8 @@ async fn null_piece_defers_only_its_name_and_allows_pack_cleanup_everywhere() ->
     let fx = two_retirements().await?;
     let mut pieces = [piece(&fx, b"one")?, piece(&fx, b"two")?];
     pieces.sort_unstable();
-    let [legacy, ordinary] = pieces;
-    let first = legacy.clone();
+    let [null_version, ordinary] = pieces;
+    let first = null_version.clone();
     let bad = serve(&fx, move |r, state| {
         (r.query.contains_key("versions") && r.query.get("prefix") == Some(&first))
             .then(|| page(&first, &current(state, &first).replace("original", "null")))
@@ -230,12 +230,12 @@ async fn null_piece_defers_only_its_name_and_allows_pack_cleanup_everywhere() ->
         .context("S3")?;
     let state = objects(&shared().0, &fx.prefix);
     assert!(
-        state.contains_key(&legacy)
+        state.contains_key(&null_version)
             && !state.contains_key(&ordinary)
             && site
                 .reasons
                 .iter()
-                .any(|s| s.contains(&legacy) && s.contains("null"))
+                .any(|s| s.contains(&null_version) && s.contains("null"))
             && summary.destinations.iter().all(|d| d.packs == 2)
             && retiring(&fx)?.is_empty()
             && pending(&fx)?.is_empty()

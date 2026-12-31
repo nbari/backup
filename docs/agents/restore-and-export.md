@@ -4,7 +4,8 @@
 
 `restore --from` selects from the checked private publication shared with
 `view --from`. Directory restore protects the configuration directory, its
-catalog, locks and key cache by path, the sidecars beside the resolved
+catalog, locks, key cache, `NAME.writer` and `.NAME.tmp.writer` by path
+and by file identity, the sidecars beside the resolved
 catalog, the scratch catalog directory, and the recorded disk destinations.
 It also protects the current path of the selected destination. If a recorded
 path cannot be looked up, directory restore refuses and suggests `--stdout`
@@ -177,11 +178,12 @@ Private or unknown access gets no set-id bits. An ACL changed only in the
 owner entry or mask takes the recorded mode again. Preparation checks the
 directory's mode. A stopped restore can leave a directory owner-only or owner-writable
 if read-only; another run settles it. Overwrite writes attributes before the
-mode, clears extras for complete sets and makes unknown access private. State
-0 applies the legacy mode and keeps existing POSIX ACLs.
+mode, clears extras for complete sets and makes unknown access private. When
+attributes were not captured (`attrs_capture` 0), restore applies the
+recorded mode and keeps existing POSIX ACLs.
 
 Directories kept as they are, including ancestors of a scoped selection,
-use the legacy mode and ownership checks for status; attributes and ACL
+use mode and ownership checks for status; attributes and ACL
 differences are notices. A readable access ACL is a further
 refusal only if it grants more effective access through the mask than a known
 recorded ACL or the recorded mode for known absence. Compare named users and
@@ -208,8 +210,8 @@ Restore reads back flag writes and reports omissions by name. Flag
 differences alone leave matching entries in place and keep the restore complete.
 
 A shared inode requires the same content and metadata to be given. Metadata
-can match even if recorded differently (a legacy record and a complete record
-without attributes can match). Names with conflicting metadata can still copy the
+can match even if recorded differently (uncaptured attributes and a complete
+empty set can match). Names with conflicting metadata can still copy the
 verified content. Notices distinguish left alone, corrected, could not be
 given, unread after a retry, and invalid. Restore lists each stored
 attribute it could not apply with its escaped path, type and name. Inline

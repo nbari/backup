@@ -25,7 +25,7 @@ use crate::{
     utils::{
         chunk::PackKey,
         crypto::{BackupKeys, Identity, backup_keys, content_keypair},
-        recipient::{Reference, parse_new_recipient, parse_recipient, recipient_string},
+        recipient::{Reference, parse_recipient, recipient_string},
     },
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -225,7 +225,7 @@ pub fn add(
     ask: AskPhrase,
     progress: &dyn Fn(u64),
 ) -> Result<Added> {
-    let recipient = parse_new_recipient(string)?;
+    let recipient = parse_recipient(string)?;
     let (_lock, catalog, config_dir) = locked(config_dir, name)?;
     let phrase = ask()?;
     let mnemonic = parse_phrase(&phrase)?;

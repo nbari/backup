@@ -494,14 +494,14 @@ async fn a_stored_s3_target_is_never_printed() -> Result<()> {
     Ok(())
 }
 
-/// A disk on record at a path that may name S3 (a value an earlier release
-/// took for a path) is refused by its store from its record alone, as `verify`
+/// A disk on record at a path that may name S3 is refused by its store
+/// from its record alone, as `verify`
 /// and `run` refuse it: held and sealed there on record, the backup is not ok,
 /// with the words of that refusal, and the stored path is printed nowhere.
 #[tokio::test]
 async fn a_disk_its_store_refuses_by_its_record_is_not_ok() -> Result<()> {
     let backup = Backup::new(2)?;
-    fs::write(backup.src.join("a"), b"legacy")?;
+    fs::write(backup.src.join("a"), b"held on both disks")?;
     backup.run().await?;
     let stored = "/mnt/s3:AKIDSECRET/disk";
     let dest: i64 = {
@@ -522,13 +522,13 @@ async fn a_disk_its_store_refuses_by_its_record_is_not_ok() -> Result<()> {
     assert!(!report.ok());
     let reason = format!("Not used: destination {dest} (disk destination #{dest}): {refused}");
     assert_eq!(report.reasons, std::slice::from_ref(&reason));
-    let legacy = report
+    let disk = report
         .catalog
         .destinations
         .iter()
         .find(|d| d.dest_id == dest)
-        .context("the legacy disk")?;
-    assert!(legacy.holds_latest && legacy.sealed_latest);
+        .context("the refused disk")?;
+    assert!(disk.holds_latest && disk.sealed_latest);
 
     let shown = text(&report)?;
     let json = report.json()?;

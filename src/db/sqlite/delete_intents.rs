@@ -171,7 +171,7 @@ impl SqliteCatalog {
         Ok(u64::try_from(count)?)
     }
 
-    /// Count only the legacy pack intents actually given up on refusal.
+    /// Count only disk and key-only pack intents actually given up on refusal.
     pub(crate) fn deactivate_pack_deletes(
         &self,
         page: &[DeleteIntent],

@@ -203,10 +203,10 @@ impl Journal<'_> {
         Ok(())
     }
 
-    pub fn legacy(&self, sample: &Sample) -> Result<()> {
+    pub fn refuse_key_only(&self, sample: &Sample) -> Result<()> {
         if let Ok(Some(old)) = read_journal(&self.path, true) {
             bail!(
-                "Legacy canary at {} {}, phase {:?}, no version ID recorded. \
+                "Key-only canary at {} {}, phase {:?}, no version ID recorded. \
                  Inspect versions and uploads manually; never resume as a versioned delete",
                 sample.binding.place,
                 sample.store.name(&old.key()),

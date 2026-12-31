@@ -78,21 +78,35 @@ async fn reopening_sweeps_only_regular_journal_temporaries() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_legacy_record_is_identified_but_never_upgraded() -> Result<()> {
+async fn a_key_only_canary_is_not_resumed_after_versioning_is_enabled() -> Result<()> {
+    use crate::engine::prune::preflight::{Canary, State as CanaryState};
+
     let mock = bucket(false).await;
     let (_root, dir, sites) = versioned_sites(&[&mock])?;
     let (marker, s3) = first(&sites)?;
-    let _private = private_staging(&dir)?;
+    let private = private_staging(&dir)?;
     let file = dir.join(hex::encode(marker));
-    let bytes = [8; 33];
-    fs::write(&file, bytes)?;
+    Canary {
+        hash: [8; 32],
+        state: CanaryState::Creating,
+        r2: false,
+        modified: at(0),
+    }
+    .save(&file, &private, true)?;
+    let bytes = fs::read(&file)?;
     let name = s3.name(&ObjectKey::PruneCanary(crate::utils::hash::BlobDigest {
         hash: [8; 32],
         len: 16,
     }));
     let result = pass(&sites, &dir, 0).await;
-    assert_eq!((result.is_err_and(|e| e.to_string().contains(&name) && e.to_string().contains("Creating")),
-        fs::read(file)?, counts(&mock)), (true, bytes.to_vec(),(0,0,0)));
+    let error = result.err().context("resumed a key-only canary")?;
+    let message = error.to_string();
+    assert!(
+        message.contains(&name) && message.contains("Creating"),
+        "{message}"
+    );
+    assert_eq!(fs::read(file)?, bytes);
+    assert_eq!(counts(&mock), (0, 0, 0));
     Ok(())
 }
 

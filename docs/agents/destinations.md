@@ -162,11 +162,11 @@ destination, a name and the count; the next prune proves and retries them.
 
 A detached destination is taken back, with
 its records, by `edit --to` of the disk with its marker
-(`SqliteCatalog::set_destinations`). A disk on record at a path that may name
-S3 (an earlier release took it) with records of any kind is not given up in an
-edit that adds a destination unless the path added has its marker
-(`unmoved_disk`), and an edit that gives one up never adds a destination on
-record (`no_move_onto_a_destination`).
+(`SqliteCatalog::set_destinations`). If a disk's stored path may name S3
+and the disk has records, an edit that adds a destination can give up that
+path only if the added path has the disk's marker (`unmoved_disk`). An
+edit cannot move a destination onto another one already on record
+(`no_move_onto_a_destination`).
 
 ## S3 Object Lock and Retention
 
@@ -183,7 +183,7 @@ bucket lock configuration nor write to a destination.
 `new` and `edit --s3-retention TARGET MODE DAYS` set an S3 destination's
 COMPLIANCE or GOVERNANCE retention (1–365 whole days);
 `edit --clear-s3-retention TARGET` returns it to the bucket default, if any.
-Format 47 records the pair in `Destinations`; the export leaves it out.
+`Destinations` records the pair; the export leaves it out.
 The setting follows its authenticated marker on a move, detachment or
 reattachment unless the edit overrides it. Before probes or marker writes,
 an edit fences a policy change (including a clear) against the row's floor

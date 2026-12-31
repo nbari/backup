@@ -565,7 +565,7 @@ this check narrows the window, it does not close it.
 
 **File names are kept exactly as they are on disk.** The catalog records the
 path of every source and of every file found under it as raw bytes. A name that
-is not valid UTF-8 (one left in a legacy encoding such as Latin-1, Shift-JIS or
+is not valid UTF-8 (for example, a name encoded in Latin-1, Shift-JIS or
 GBK) is backed up under exactly those bytes, so a restore can recreate it, and
 two names that differ only in such bytes stay two files. Where a name is printed
 (`view`, `show`, `edit`, the skipped log, error messages), each byte that is not

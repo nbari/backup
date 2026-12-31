@@ -882,6 +882,13 @@ impl KeyFile {
         Self::parse(text)
     }
 
+    pub(crate) fn temporary_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_stem().ok_or(Error::KeyFile)?);
+        name.push(".tmp.writer");
+        Ok(key_file_directory(path).join(name))
+    }
+
     /// Replace the private key file under the backup lock with a synced file.
     ///
     /// # Errors
@@ -891,11 +898,7 @@ impl KeyFile {
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
         let content = self.to_text()?;
-        let directory = key_file_directory(path);
-        let mut name = std::ffi::OsString::from(".");
-        name.push(path.file_stem().ok_or(Error::KeyFile)?);
-        name.push(".tmp.writer");
-        let temporary = directory.join(name);
+        let temporary = Self::temporary_path(path)?;
         match temporary.symlink_metadata() {
             Ok(metadata) => {
                 if metadata.uid() != rustix::process::geteuid().as_raw() {

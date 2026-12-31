@@ -115,7 +115,7 @@ fn hot_trial_writer() -> Result<()> {
             format!("Catalog format {committed} is not supported by this release of backup.")
         }
         "foreign" => "a foreign database".to_owned(),
-        "unmarked" | "legacy" => "an unmarked database".to_owned(),
+        "unmarked" => "an unmarked database".to_owned(),
         _ => anyhow::bail!("unexpected fixture state {state}"),
     };
     if recoverable {
@@ -207,7 +207,7 @@ fn fresh(dir: &Path, state: &str, old: Option<&Path>) -> Result<()> {
 
 #[tokio::test]
 async fn hot_pair_trial_outcomes() -> Result<()> {
-    for state in ["current", "newer", "below", "unmarked", "foreign", "legacy"] {
+    for state in ["current", "newer", "below", "unmarked", "foreign"] {
         let home = testing::TempRoot::new()?;
         interrupt_test(WRITER, home.path(), "delete", "spill", Some(state)).await?;
         if state == "newer" {

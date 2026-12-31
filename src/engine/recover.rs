@@ -2023,7 +2023,7 @@ impl Found {
 
     /// What the marker at each other S3 destination on record says, when the
     /// destination read is an S3 destination: another target may be the same
-    /// place (another name of its host, a legacy spelling). Nothing for a
+    /// place (another host alias or target spelling). Nothing for a
     /// disk: an S3 destination is not one.
     async fn probe(&self, on_record: &[Destination], keys: &Identity) -> Vec<(i64, Probed)> {
         if !matches!(self.binding, Binding::Remote) {
@@ -2179,8 +2179,7 @@ impl Found {
         if install {
             SqliteCatalog::finish_install(path)?;
         }
-        // By its label: the path on record that leads to it may be one an
-        // earlier release took, which may name S3.
+        // A path in a recovered catalog may look like an S3 target.
         let shown = destinations
             .iter()
             .find(|dest| dest.target == at)

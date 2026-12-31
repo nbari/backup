@@ -65,8 +65,7 @@ second version is left under `packs/`, and the message says why. That probe
 stays for the lifecycle rule: the prune key need not be allowed a delete by
 key alone. The README tells the limit.
 
-At R2 an accepted completion stays an error. Journals of 0.5.2 are read and
-settled as now.
+At R2 an accepted completion stays an error.
 
 ## Other designs
 

@@ -1531,6 +1531,8 @@ fn open_output(
         );
     let [catalog, wkey, lock, read] = ["db", "wkey", "lock", "read"]
         .map(|kind| backup.config_dir.join(format!("{}.{kind}", backup.name)));
+    let writer = catalog.with_extension("writer");
+    let temporary = crate::format1::text::KeyFile::temporary_path(&writer)?;
     let resolve = |path: &Path| {
         follow(path).map_err(|err| {
             anyhow!(
@@ -1547,7 +1549,7 @@ fn open_output(
         links: mut kept_out,
     } = resolve(&catalog)?;
     kept_out.push(catalog.clone());
-    for path in directories.chain([wkey, lock, read]) {
+    for path in directories.chain([wkey, writer, temporary, lock, read]) {
         let way = resolve(&path)?;
         kept_out.push(way.reached);
         kept_out.extend(way.links);

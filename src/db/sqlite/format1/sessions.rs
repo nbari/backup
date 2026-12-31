@@ -312,7 +312,7 @@ pub(super) fn check(db: &Connection) -> Result<()> {
          "Format 1 session is missing an active recipient's wrap"),
         ("SELECT 1 FROM KeyWraps w JOIN Keys k USING(key_id) JOIN Recipients r USING(recipient_id)
           WHERE k.session_id IS NOT NULL OR r.suite!=0",
-         "Legacy wrap refers to format 1 state"),
+         "Per-key wrap refers to format 1 state"),
     ] {
         let mut stmt = db.prepare(sql)?;
         if stmt.parameter_count() != 0 {

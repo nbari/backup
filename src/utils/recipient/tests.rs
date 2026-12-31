@@ -201,9 +201,9 @@ fn a_reference_of_other_keys_does_not_match() -> Result<()> {
 /// Other spellings of a key are told from the one X25519 writes, at the
 /// boundary and with the top bit set.
 #[test]
-fn only_the_canonical_spelling_of_a_key_is_added() -> Result<()> {
+fn only_the_canonical_spelling_of_a_recipient_key_is_accepted() -> Result<()> {
     let good = identity(OTHER_PHRASE)?.public_key;
-    assert_eq!(parse_new_recipient(&recipient_string(&good))?, good);
+    assert_eq!(parse_recipient(&recipient_string(&good))?, good);
 
     let mut top_bit = good.to_bytes();
     top_bit[31] |= 0x80;
@@ -213,9 +213,7 @@ fn only_the_canonical_spelling_of_a_key_is_added() -> Result<()> {
     above[31] = 0x7f;
     for key in [top_bit, above] {
         let text = recipient_string(&PublicKey::from(key));
-        // Removing one that an earlier release added still finds it.
-        assert_eq!(parse_recipient(&text)?.to_bytes(), key);
-        let told = message(parse_new_recipient(&text))?;
+        let told = message(parse_recipient(&text))?;
         assert!(
             told.contains("was not made by `backup recipient`"),
             "{told}"

@@ -195,7 +195,7 @@ async fn an_unavailable_file_does_not_widen_a_kept_directory_acl() -> Result<()>
 }
 
 #[tokio::test]
-async fn legacy_pair_and_later_name_restore_to_one_inode() -> Result<()> {
+async fn uncaptured_and_empty_attributes_allow_one_restored_inode() -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
     let fx = backup(1)?;
@@ -214,7 +214,7 @@ async fn legacy_pair_and_later_name_restore_to_one_inode() -> Result<()> {
         [b"c".as_slice()],
     )?;
 
-    let out = fx.out("legacy-links");
+    let out = fx.out("uncaptured-links");
     let report = fx.restore_all(&out).await?;
     assert!(report.is_complete(), "{report:#?}");
     assert_eq!(report.linked, 2);
@@ -239,7 +239,7 @@ async fn a_file_with_unrecorded_attributes_keeps_its_local_attributes_and_acl() 
         "UPDATE Entries SET attrs_id=NULL, attrs_capture=0, attrs_system=NULL,
          attrs_missing=0, access_acl=0, default_acl=0 WHERE kind='file'",
     )?;
-    let out = fx.out("legacy-acl");
+    let out = fx.out("uncaptured-acl");
     assert!(fx.restore_all(&out).await?.is_complete());
     let file = File::open(fx.restored(&out, "file"))?;
     let acl = named_acl(6);

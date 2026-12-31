@@ -113,10 +113,6 @@ fn commit_state(dir: &Path, state: &str) -> Result<()> {
         "below" => conn.pragma_update(None, "user_version", 31)?,
         "foreign" => conn.pragma_update(None, "application_id", 0x0bad_f00d)?,
         "unmarked" => conn.pragma_update(None, "application_id", 0)?,
-        "legacy" => {
-            conn.pragma_update(None, "application_id", 0)?;
-            conn.execute_batch("CREATE TABLE BackupVersions (x)")?;
-        }
         other => return Err(anyhow!("Unknown committed state {other}")),
     }
     Ok(())

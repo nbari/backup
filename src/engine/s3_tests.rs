@@ -789,10 +789,8 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    // Other names of the same place, as an older release could keep them
-    // (the records are made by hand: `edit` refuses them as in the first):
-    // one never enrolled in another spelling, one under another host name
-    // with its own identity, and one at a host that is not in the config.
+    // Recovery cannot assume that stored targets are canonical or that
+    // different host names still point to different places.
     let spelled = format!("s3://mock/bucket/{prefix}/");
     let mirror = format!("s3://mirror/bucket/{prefix}");
     let nowhere = format!("s3://nowhere/bucket/{prefix}");
@@ -1520,7 +1518,7 @@ fn record_s3_aliases(
     cfg: &std::path::Path,
     target: &str,
     mirror: &str,
-    legacy: [&str; 2],
+    unenrolled: [&str; 2],
 ) -> Result<()> {
     let conn = rusqlite::Connection::open(cfg.join("t.db"))?;
     let ident: Vec<u8> = conn.query_row(
@@ -1536,10 +1534,10 @@ fn record_s3_aliases(
         "INSERT INTO Destinations (kind, target, ident) VALUES ('s3', ?1, ?2)",
         rusqlite::params![mirror, other],
     )?;
-    for legacy in legacy {
+    for alias in unenrolled {
         conn.execute(
             "INSERT INTO Destinations (kind, target) VALUES ('s3', ?1)",
-            [legacy],
+            [alias],
         )?;
     }
     Ok(())
@@ -1861,8 +1859,8 @@ fn a_new_that_fails_keeps_the_marker_at_a_bucket_and_reports_it() -> Result<()> 
     Ok(())
 }
 
-/// An S3 destination on record whose target does not parse (an earlier
-/// release kept what it was given) cannot be placed: an S3 destination is
+/// An S3 destination on record whose target does not parse cannot be
+/// placed: an S3 destination is
 /// not added beside it, which could be in its way, and it is named by its
 /// label.
 #[test]
@@ -1876,9 +1874,9 @@ fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<(
         files: Vec::new(),
         destinations: Vec::new(),
     })?;
-    let legacy = "s3://mock/bucket?CANARY".to_string();
+    let invalid = "s3://mock/bucket?CANARY".to_string();
     SqliteCatalog::open(&tmp.path().join("t.db"))?.set_destinations(
-        std::slice::from_ref(&legacy),
+        std::slice::from_ref(&invalid),
         &crate::db::sqlite::Idents::new(),
     )?;
     let added = format!("s3://mock/bucket/{}", prefix());
@@ -1907,7 +1905,7 @@ fn an_s3_destination_is_not_added_beside_one_that_cannot_be_placed() -> Result<(
     assert!(!shown.contains("CANARY"), "{shown}");
 
     // Given up in the same edit, it is in nobody's way.
-    let edited = add(vec![legacy])?;
+    let edited = add(vec![invalid])?;
     assert_eq!(edited.destinations, vec![added.clone()]);
     Ok(())
 }
@@ -3634,8 +3632,7 @@ async fn a_recovered_catalog_keeps_the_retention_of_every_row() -> Result<()> {
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    // Another name of the same place, as an earlier release could keep it,
-    // with a setting of its own.
+    // Two configured hosts now resolve to one place, each with its own setting.
     let conn = rusqlite::Connection::open(cfg.join("t.db"))?;
     let mut other: Vec<u8> = conn.query_row(
         "SELECT ident FROM Destinations WHERE target = ?1",

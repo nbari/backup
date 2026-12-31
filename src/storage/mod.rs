@@ -1238,7 +1238,7 @@ impl DestinationKind {
 
 /// What a destination is called in every message, report and log line:
 /// an S3 destination by its canonical target when the stored one parses,
-/// "S3 destination #id" otherwise (a legacy row: its text may carry keys,
+/// "S3 destination #id" otherwise (unparseable text may carry keys,
 /// with or without a scheme); a local one by its path, or "destination #id"
 /// when its path may name S3 (such a path is never opened, see
 /// [`Store::open`]); a detached one by its target. A stored target is never
@@ -1260,8 +1260,7 @@ pub fn label(kind: DestinationKind, id: i64, target: &str) -> String {
 
 /// Why the store of the destination of kind `kind` at `target` is never
 /// opened, known from its record alone ([`Store::open`] refuses it, and
-/// `status` tells it): a disk whose path may name S3 (a value an earlier
-/// release took for a path), as whatever an error would say of it would show
+/// `status` tells it): a disk whose path may name S3, as a path error could show
 /// it, and it may carry keys. `None` for every other destination.
 #[must_use]
 pub fn refused_by_record(kind: DestinationKind, target: &str) -> Option<&'static str> {

@@ -110,7 +110,7 @@ impl Admitted {
         })
     }
 
-    pub(super) async fn prove_legacy(&self, config: &Path, name: &str) -> Result<()> {
+    pub(super) async fn prove_unversioned(&self, config: &Path, name: &str) -> Result<()> {
         let staging = staging(config, name);
         for (dest, _, store, _) in &self.entries {
             if self.versioned.contains(&dest.id) {
@@ -155,7 +155,7 @@ impl Admitted {
 
     #[cfg(test)]
     async fn prove(&mut self, config: &Path, name: &str) -> Result<()> {
-        self.prove_legacy(config, name).await?;
+        self.prove_unversioned(config, name).await?;
         self.recheck().await
     }
 

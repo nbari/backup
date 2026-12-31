@@ -3,13 +3,13 @@
 `backup status NAME [--json] [--max-age DURATION]` answers, for someone who runs
 backups from cron: is the latest backup safely at every destination, and if
 not, what is missing where.
-[Issue #40](https://github.com/nbari/backup/issues/40) · [Step 6](step-6-plan.md)
+[Issue #40](https://github.com/nbari/backup/issues/40)
 
 ## What it reads
 
 - The catalog alone, opened with `SqliteCatalog::open_to_read`: it shares the
-  readers' lock, refuses a catalog in an older format with the readers'
-  message, and is busy (status 75) while a migration holds that lock. It takes
+  readers' lock, refuses an unsupported catalog, and is busy (status 75)
+  while a writer holds that lock exclusively for rollback. It takes
   no writer lock, so it answers while a run is at work and tells what that run
   has committed.
 - One deferred read transaction (`SqliteCatalog::status`), so every number is
@@ -117,8 +117,8 @@ the age limit from firing until the clock reached that date.
 Exit 0 when ok; 1 when not, after the full report and, last, one line per
 reason, with the reasons also in the error on standard error (with `-q` the
 report is left out); 1 when the backup is missing or the catalog cannot be
-read, 2 on a wrong command line and 75 while a migration runs, as for every
-command. In the text and the error, labels, reasons and refused deletes are
+read, 2 on a wrong command line and 75 on lock contention.
+In the text and the error, labels, reasons and refused deletes are
 written with control characters escaped (`utils::format::escaped_text`,
 the `\xNN` of `escaped_path`, backslashes kept as they are); the JSON keeps
 them as serde escapes them.
@@ -144,8 +144,7 @@ object for a catalog written row by row.
   record.
 - It keeps no log of failed runs and adds nothing to the catalog: no format
   change.
-- It takes no writer lock. It shares the readers' lock, so a migration waits
-  for it as for any reader.
+- It takes no writer lock. The shared reader lock excludes live rollback.
 - It asks for no mnemonic and uses no scratch; the catalog and the key cache
   are left as they are. As the first reader it can create the empty file of
   the readers' lock (`{name}.read`, kept for the next reader), and beside a

@@ -133,8 +133,8 @@ host that somebody else controls at that moment can read the phrase.
   only when the system reports it unsupported with `ENOSYS` or `EINVAL`.
   Other errors, such as `EOPNOTSUPP`, fail the rename without trying a
   hard link. FreeBSD requires a hard link. This applies to `new` too.
-  In a legacy shared, writable directory without `NAME.read`,
-  a non-owner other than root can no longer be the first reader. Have the
+  In a shared, writable directory without `NAME.read`,
+  only the catalog owner or root can be the first reader. Have the
   owner run a command that opens the backup, such as `backup show`, first.
   Root can prepare the lock for another user. Readers still need access to
   the lock and SQLite's side files; matching modes alone do not ensure the

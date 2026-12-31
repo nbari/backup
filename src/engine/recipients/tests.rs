@@ -580,8 +580,7 @@ async fn adding_refuses_what_is_not_a_new_recipient() -> Result<()> {
 }
 
 /// A key spelled another way than X25519 writes it takes a wrap its phrase
-/// could not open: it is refused before the phrase is asked for. One that an
-/// earlier release added can be removed.
+/// could not open. Neither edit accepts that spelling.
 #[tokio::test]
 async fn a_recipient_whose_phrase_could_not_open_the_backup_is_not_added() -> Result<()> {
     let backup = Fixture::new().await?;
@@ -601,32 +600,13 @@ async fn a_recipient_whose_phrase_could_not_open_the_backup_is_not_added() -> Re
     let (private, _) = keypair(PHRASE_B)?;
     assert!(crate::utils::crypto::unwrap_key(&wrapped, &ephemeral, &private, b"test").is_err());
 
-    // As 0.5.5 and earlier left it on record.
-    {
-        let keys = wkey::cached_keys(&backup.cfg, "t")?;
-        let (_lock, catalog, _) = locked(&backup.cfg, "t")?;
-        let slot = Slot::seal(
-            &other_spelling,
-            &keys.naming_key,
-            &keys.catalog_key,
-            &Namespace::of(&catalog.public_key()?),
-        )?;
-        let begun = catalog.begin_adding(&other_spelling, &slot.0)?;
-        let unlocked = unlock(&catalog, &mnemonic(&backup.phrase)?, "t")?;
-        assert!(rewrap(&catalog, &unlocked, begun.id(), &|_| {})? > 0);
-        catalog.activate(begun.id())?;
-    }
-    assert_eq!(
-        backup
-            .catalog()?
-            .recipient(&other_spelling)?
-            .map(|row| row.state),
-        Some(RecipientState::Active)
-    );
-    assert_eq!(remove((&backup.cfg, "t"), &string)?.string, string);
-    assert!(backup.catalog()?.recipient(&other_spelling)?.is_none());
-    // The right string of the same phrase is added.
     backup.add(PHRASE_B, &backup.phrase)?;
+    refused(
+        remove((&backup.cfg, "t"), &string),
+        "was not made by `backup recipient`",
+    )?;
+    let canonical = string_of(PHRASE_B)?;
+    assert_eq!(remove((&backup.cfg, "t"), &canonical)?.string, canonical);
     Ok(())
 }
 

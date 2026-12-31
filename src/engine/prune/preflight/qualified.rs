@@ -240,7 +240,7 @@ impl<'a> Site<'a> {
             }
             return Ok(None);
         };
-        journal.legacy(&sample)?;
+        journal.refuse_key_only(&sample)?;
         let existing = journal.read()?;
         let new = existing.is_none();
         let (row, initial_save, made) = match existing {

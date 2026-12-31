@@ -193,6 +193,8 @@ recipient), the rows in `db::sqlite::recipients` (`Recipients.state` and
 `remove`, `unlock`, `listing`, `reference`) and `backup recipient`
 (`src/cli/actions/recipient.rs`). The founding recipient is the row without a
 slot: it is `Config.public_key`, always `active`, and cannot be removed.
+Both edits require the canonical key bytes printed by `backup recipient`:
+wraps are bound to those bytes, not to an equivalent spelling of the key.
 Another row is `adding` (its slot made, its wraps being written; new pack keys
 are wrapped to it, heads carry no slot for it), `active` (owed a wrap of every
 live key, `check` refuses a catalog where one lacks it; every publication is

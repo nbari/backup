@@ -51,9 +51,8 @@ no failure of the run.
 missing mount, so the backup is not ok and it exits 1. It goes by the record
 of that version alone (`UnreadRoots`), looks at no mount and opens nothing
 else. The reason names the first few paths and how many more there are. The
-stored reasons are recognized by the text the walk writes; the function that
-recognizes them sits beside the ones that make it, one test holds them
-together, and the words 0.5.1 wrote stay recognized. The JSON fields do not
+stored `unread_kind` distinguishes missing mounts from other read failures
+even when the diagnostic text has been shortened. The JSON fields do not
 change (`reasons` gets one more string), so its schema number stays.
 `--allow-behind` does not waive it.
 
@@ -77,8 +76,8 @@ the choices:
 - `--carry-unmounted`, a new flag of `run`, to seal the version with the old
   content on purpose.
 
-The command line checks under the writer lock after any migration or
-rollback and before opening the key cache. The engine also checks, so library
+The command line checks under the writer lock after any rollback
+and before opening the key cache. The engine also checks, so library
 callers are stopped before admission or resetting the skipped-files log.
 It checks again after the scan and before recording a version, for a volume
 that went away in between. At that point it also refuses a source directory

@@ -9,7 +9,7 @@ use crate::{
         chunk::{ChunkSealer, MAX_CHUNK_LEN},
         tree::{ChunkIdKey, Codec, KeyIdent, PackKey},
     },
-    utils::chunk as legacy,
+    utils::chunk as baseline,
 };
 
 const CHUNKS: usize = (1 << 30) / MAX_CHUNK_LEN;
@@ -47,10 +47,10 @@ fn measure(codec: Codec) -> TestResult {
     let inputs = inputs(codec);
     let old_naming = [2; 32];
     let new_naming = ChunkIdKey::from_bytes(&old_naming);
-    let mut old_writer = legacy::Sealer::new();
+    let mut old_writer = baseline::Sealer::new();
     let recipient = StaticSecret::from([3; 32]);
     let wrapped = old_writer.wrap_key(&PublicKey::from(&recipient))?;
-    let old_key = legacy::PackKey::unwrap(&wrapped, &recipient)?;
+    let old_key = baseline::PackKey::unwrap(&wrapped, &recipient)?;
     let new_key = PackKey::from_bytes(&[4; 32]);
     let mut next = 0;
     let mut new_writer = ChunkSealer::new(

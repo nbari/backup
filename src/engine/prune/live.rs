@@ -450,7 +450,9 @@ async fn check_canaries(
     emit: &mut impl FnMut(Event<'_>) -> Result<()>,
 ) -> Result<Deletion> {
     let (request, directory) = place;
-    admitted.prove_legacy(request.config, request.name).await?;
+    admitted
+        .prove_unversioned(request.config, request.name)
+        .await?;
     let (Some(initial), clock) = history else {
         return Ok(Deletion::Ready(None));
     };

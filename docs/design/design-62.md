@@ -23,8 +23,6 @@ no new code.
 - `docs/drills/recovery-drill-0.5.0.md`: a manual drill of 0.5.0 on disks
   and RustFS with an independent manifest; not scripted, not repeatable,
   no added recipient, no first run after recovery from a clean machine.
-- Checkout tests recover the 0.5.1 bundle by both phrases (step D of #60);
-  small data, loopback S3, the same process as the test.
 
 Missing for #62: a clean machine, a few GiB with several versions, an
 added recipient end to end through the binary, recovery after a prune at
