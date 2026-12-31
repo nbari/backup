@@ -86,12 +86,12 @@ queries! {
         CROSS JOIN Chunks c ON c.chunk_id = w.chunk GROUP BY w.chunk";
 
     COPY_LOCATIONS = "INSERT INTO RestoreLocations
-        SELECT pe.pack_id, pe.offset, e.enc_id, e.chunk_id, e.enc_len, e.enc_hash, e.key_id, e.seq
+        SELECT pe.pack_id, pe.offset, e.enc_id, e.chunk_id, e.enc_len, e.enc_hash, e.key_id, e.seq, e.codec
         FROM RestoreChunks c CROSS JOIN Encodings e ON e.chunk_id = c.chunk
         CROSS JOIN PackEntries pe USING (enc_id)";
 
     REFRESH_LOCATIONS = "INSERT INTO RestoreLocations
-        SELECT pe.pack_id, pe.offset, e.enc_id, e.chunk_id, e.enc_len, e.enc_hash, e.key_id, e.seq
+        SELECT pe.pack_id, pe.offset, e.enc_id, e.chunk_id, e.enc_len, e.enc_hash, e.key_id, e.seq, e.codec
         FROM RestoreChunks c CROSS JOIN Encodings e ON e.chunk_id = c.chunk
         CROSS JOIN PackEntries pe USING (enc_id) WHERE EXISTS (
             SELECT 1 FROM RestoreWork w INDEXED BY restore_by_chunk
@@ -100,7 +100,7 @@ queries! {
         )";
 
     REBASE_LOCATIONS = "INSERT INTO RestoreLocations
-        SELECT pe.pack_id, pe.offset, e.enc_id, c.chunk, e.enc_len, e.enc_hash, e.key_id, e.seq
+        SELECT pe.pack_id, pe.offset, e.enc_id, c.chunk, e.enc_len, e.enc_hash, e.key_id, e.seq, e.codec
         FROM RestoreChunks c CROSS JOIN Chunks actual ON actual.hash = c.hash
         CROSS JOIN Encodings e ON e.chunk_id = actual.chunk_id
         CROSS JOIN PackEntries pe USING (enc_id) WHERE EXISTS (
@@ -266,7 +266,8 @@ queries! {
             WHERE l.pack = ?1 AND NOT c.done
         )";
 
-    ENCODINGS = "SELECT l.offset, l.encoding, l.chunk, c.hash, c.size, l.len, l.hash, l.key_id, l.seq
+    ENCODINGS = "SELECT l.offset, l.encoding, l.chunk, c.hash, c.size, l.len, l.hash, l.key_id, l.seq,
+        l.codec
         FROM RestoreLocations l JOIN RestoreChunks c USING (chunk)
         WHERE l.pack = ?1 AND (l.offset, l.encoding) > (?2, ?3)
           AND l.offset < ?4 AND l.offset >= ?5 AND NOT c.done

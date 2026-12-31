@@ -13,10 +13,12 @@ use crate::{
         lock::CatalogLock,
         recover::{CONFIRMED, Recovery},
         restore::{RestoreOptions, RestoreReport, restore, select},
-        run::{DestinationOutcome, DestinationReport, IgnoreRules, RunBackupRequest, run},
+        run::{
+            DestinationOutcome, DestinationReport, IgnoreRules, RunBackupRequest, RunBackupResult,
+            run, run_reported,
+        },
         testing::{TempRoot, set_destinations},
         verify::{Depth, VerifyReport, verify_to},
-        wkey,
     },
 };
 use anyhow::{Result, anyhow};
@@ -105,11 +107,8 @@ impl Rig {
         )?)
     }
 
-    /// Run the backup in `cfg`, with its cached keys (`--allow-absent` with
-    /// `allow_absent`).
-    async fn run_in(cfg: &Path, allow_absent: bool) -> Result<crate::engine::run::RunBackupResult> {
-        let keys = wkey::cached_keys(cfg, "t")?;
-        run(RunBackupRequest {
+    fn request(cfg: &Path, allow_absent: bool) -> Result<RunBackupRequest> {
+        Ok(RunBackupRequest {
             label: None,
             name: "t".to_string(),
             config_dir: cfg.to_path_buf(),
@@ -122,11 +121,12 @@ impl Rig {
             allow_absent,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
             lock: CatalogLock::try_acquire(cfg, "t")?,
         })
-        .await
+    }
+
+    async fn run_in(cfg: &Path, allow_absent: bool) -> Result<RunBackupResult> {
+        Box::pin(run(Self::request(cfg, allow_absent)?)).await
     }
 
     /// Run the backup, and give its version with what it did at each disk
@@ -140,7 +140,36 @@ impl Rig {
         &self,
         allow_absent: bool,
     ) -> Result<(i64, BTreeMap<String, DestinationReport>)> {
-        let result = Self::run_in(&self.cfg, allow_absent).await?;
+        Ok(Self::reports(Self::run_in(&self.cfg, allow_absent).await?))
+    }
+
+    /// A refused publication fails the command but still reports the healthy disks.
+    async fn refused(
+        &self,
+        allow_absent: bool,
+    ) -> Result<(i64, BTreeMap<String, DestinationReport>)> {
+        let mut result = None;
+        Box::pin(run_reported(
+            Self::request(&self.cfg, allow_absent)?,
+            &mut Vec::new(),
+            None,
+            None,
+            (false, false),
+            None,
+            &mut result,
+        ))
+        .await?;
+        let result = result.ok_or_else(|| anyhow!("Missing report after refusal"))?;
+        assert!(
+            result
+                .publication_refusal
+                .as_deref()
+                .is_some_and(|why| why.contains("publication refused"))
+        );
+        Ok(Self::reports(result))
+    }
+
+    fn reports(result: RunBackupResult) -> (i64, BTreeMap<String, DestinationReport>) {
         let mut reports = BTreeMap::new();
         for report in result.destinations {
             let name = Path::new(&report.target).file_name().map_or_else(
@@ -149,20 +178,15 @@ impl Rig {
             );
             reports.insert(name, report);
         }
-        Ok((result.version, reports))
+        (result.version, reports)
     }
 
     /// `verify` (a repair with the lock and keys when `repair`).
     async fn verify(&self, repair: bool, depth: Depth) -> Result<VerifyReport> {
-        let (lock, keys) = if repair {
-            (
-                Some(CatalogLock::try_acquire(&self.cfg, "t")?),
-                Some(wkey::cached_keys(&self.cfg, "t")?),
-            )
-        } else {
-            (None, None)
-        };
-        verify_to(&self.cfg, "t", lock, keys, depth, None).await
+        let lock = repair
+            .then(|| CatalogLock::try_acquire(&self.cfg, "t"))
+            .transpose()?;
+        Box::pin(verify_to(&self.cfg, "t", lock, depth, None)).await
     }
 
     /// The dest id of the destination at `path` in the catalog of `cfg`.
@@ -224,9 +248,13 @@ impl Rig {
     async fn recover(&self, host: &str, from: &Path) -> Result<PathBuf> {
         let cfg = self.host(host)?;
         let phrase = Zeroizing::new(self.phrase.clone());
-        let recovered = Recovery::begin(&cfg, "t")?
-            .recover(&from.to_string_lossy(), None, move || Ok(phrase), CONFIRMED)
-            .await?;
+        let recovered = Box::pin(Recovery::begin(&cfg, "t")?.recover(
+            &from.to_string_lossy(),
+            None,
+            move || Ok(phrase),
+            CONFIRMED,
+        ))
+        .await?;
         eprintln!(
             "recovered from {}: generation {}, version {}",
             from.display(),
@@ -245,18 +273,17 @@ impl Rig {
         fs::create_dir_all(&out)?;
         let selection =
             select(cfg, "t", None, Some(version))?.ok_or_else(|| anyhow!("no version"))?;
-        let mnemonic =
-            bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &self.phrase)?;
-        let report = restore(
+        let words = crate::engine::recipients::parse_phrase(&self.phrase)?;
+        let report = Box::pin(restore(
             selection,
-            &mnemonic,
+            words,
             &RestoreOptions {
                 temp_dir: None,
                 into: out.clone(),
                 overwrite: false,
                 wider_modes: false,
             },
-        )
+        ))
         .await?;
         let at = out.join(self.src.strip_prefix("/")?);
         let files = if at.exists() {
@@ -1125,16 +1152,25 @@ async fn a_disk_that_comes_back_older_is_refused_with_advice() -> Result<()> {
     let (v2, _) = rig.run().await?;
     fs::rename(&a, rig.disk("a.newer"))?;
     fs::rename(rig.disk("a.old"), &a)?;
-    let (_, reports) = rig.run().await?;
+    let before = objects(&a)?;
+    let (_, reports) = rig.refused(false).await?;
     let reason = failed(&reports, "a")?;
     eprintln!("an older A comes back: {reason}");
-    assert!(reason.contains("--rm-to"), "{reason}");
+    assert!(
+        reason.contains("floor") && reason.contains("backup verify"),
+        "{reason}"
+    );
+    assert_eq!(changed(&before, &objects(&a)?), Vec::<PathBuf>::new());
+    assert!(report(&reports, "b")?.sealed);
 
-    // What the message says: remove it and add it again.
-    set_destinations(&rig.cfg, "t", &[&rig.disk("b")])?;
-    set_destinations(&rig.cfg, "t", &[&rig.disk("b"), &a])?;
+    // Reconnect the original rather than erase evidence by lowering the floor.
+    fs::rename(&a, rig.disk("a.old"))?;
+    fs::rename(rig.disk("a.newer"), &a)?;
     let (v4, reports) = rig.run().await?;
-    eprintln!("after --rm-to and --to: {:?}", report(&reports, "a")?);
+    eprintln!(
+        "after reconnecting the original: {:?}",
+        report(&reports, "a")?
+    );
     assert!(report(&reports, "a")?.sealed);
     let repaired = rig.verify(true, Depth::Size).await?;
     eprintln!(
@@ -1326,7 +1362,7 @@ async fn with_allow_absent_a_disk_that_is_there_and_refused_still_fails() -> Res
     fs::rename(&b, &a)?;
     fs::rename(&swap, &b)?;
     rig.write("a.txt", b"two, longer")?;
-    let (_, reports) = rig.run_with(true).await?;
+    let (_, reports) = rig.refused(true).await?;
     fs::rename(&a, &swap)?;
     fs::rename(&b, &a)?;
     fs::rename(&swap, &b)?;
@@ -1347,9 +1383,9 @@ async fn with_allow_absent_a_disk_that_is_there_and_refused_still_fails() -> Res
     fs::rename(&c, rig.disk("c.newer"))?;
     fs::rename(rig.disk("c.old"), &c)?;
     rig.write("a.txt", b"four, the longest of all")?;
-    let (_, reports) = rig.run_with(true).await?;
+    let (_, reports) = rig.refused(true).await?;
     let why = failed(&reports, "c")?;
-    assert!(why.contains("rolled back"), "{why}");
+    assert!(why.contains("behind its recorded floor"), "{why}");
     assert!(report(&reports, "a")?.sealed, "{reports:?}");
     Ok(())
 }
@@ -1427,7 +1463,11 @@ async fn with_allow_absent_only_nothing_or_an_empty_mount_point_is_absent() -> R
         fs::rename(&b, &away)?;
         put()?;
         rig.write("a.txt", format!("round {round}").as_bytes())?;
-        let (_, reports) = rig.run_with(true).await?;
+        let (_, reports) = if *expect == Expect::Failed {
+            rig.refused(true).await?
+        } else {
+            rig.run_with(true).await?
+        };
         let outcome = &report(&reports, "b")?.outcome;
         let found = match outcome {
             DestinationOutcome::Absent { .. } => Expect::Absent,
@@ -1481,7 +1521,11 @@ async fn with_allow_absent_a_trailing_slash_changes_nothing_of_a_link() -> Resul
             fs::rename(&b, &away)?;
             std::os::unix::fs::symlink(&leads_to, &b)?;
             rig.write("a.txt", format!("round {round}").as_bytes())?;
-            let (_, reports) = rig.run_with(true).await?;
+            let (_, reports) = if expect == Expect::Failed {
+                rig.refused(true).await?
+            } else {
+                rig.run_with(true).await?
+            };
             fs::remove_file(&b)?;
             fs::rename(&away, &b)?;
             let outcome = &report(&reports, "b")?.outcome;
@@ -1516,12 +1560,11 @@ async fn with_allow_absent_an_s3_destination_is_never_absent() -> Result<()> {
     drop(conn);
     rig.write("a.txt", b"two, longer")?;
     for allow_absent in [false, true] {
-        let result = Rig::run_in(&rig.cfg, allow_absent).await?;
-        let remote = result
-            .destinations
-            .iter()
+        let (_, reports) = rig.refused(allow_absent).await?;
+        let remote = reports
+            .values()
             .find(|destination| destination.target.starts_with("s3://"))
-            .ok_or_else(|| anyhow!("no S3 report: {:?}", result.destinations))?;
+            .ok_or_else(|| anyhow!("no S3 report: {reports:?}"))?;
         assert!(
             matches!(&remote.outcome, DestinationOutcome::Failed(why) if why.contains("nohost")),
             "{remote:?}"

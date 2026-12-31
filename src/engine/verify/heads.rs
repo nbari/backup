@@ -2,36 +2,43 @@
 //!
 //! A check takes no writer lock and admits nothing, so it looks at each
 //! destination as admission does without writing. Its marker is judged
-//! first, by the rule of admission ([`destination::marked_as_on_record`],
-//! with the catalog key from the key cache): a marker that is missing or
-//! another destination's tells a destination that is not the one on
-//! record, whose newest head is not compared, and fails the check; without
-//! the key cache the marker, and so the destination, is not checked, which
-//! fails the check too (told once, not as a trouble of each destination). Then the newest head is listed and read, and
-//! judged by the fence of admission ([`destination::judge`]): no head while
-//! one is on record, or one below the floor, is a destination rolled back;
-//! another head at the floor is one replaced; above the floor a head is
-//! taken only when this catalog made it there, or, once its tag is checked
-//! with that key, when it is one of the catalog this one was recovered
-//! from. The floor is read again after the head: a run that raised it
-//! meanwhile makes the check look again.
+//! first: a marker that is missing, of another backup or of another
+//! destination tells a destination that is not the one on record, whose
+//! newest head is not compared, and fails the check. Then the newest
+//! acceptable head of the highest proven term is selected (format 1, section
+//! 7) and compared with the floor on record by its exact bytes: no head
+//! while one is on record, or one below the floor, is a destination rolled
+//! back when the head on record is confirmed gone; another head at the floor,
+//! or other bytes in its place, is one replaced; above the floor a head
+//! is taken only when this catalog made it there, or knows its publication
+//! from another destination, as after a recovery.
+//!
+//! The head key of the writer file admits a head of its own term by its tag
+//! (section 7.3); a head of another term, or any head when there is no
+//! writer file, is admitted by its certificate and signature. The floor is
+//! read again after the head: a run that raised it meanwhile makes the check
+//! look again.
 //!
 //! A repair admits each destination, which is the same judgment: what it
 //! tells is the generation on record once it is done.
 
 use super::{Dest, PUBLISHED_TRIES, VerifyReport};
 use crate::{
-    db::sqlite::{Destination, GENERATION_MAX, SqliteCatalog},
+    db::sqlite::{Destination, PublishedFloor, SqliteCatalog, format1::publications::OwnHead},
     engine::{
-        catalog_pages::head::{Head, stored_len},
-        destination::{self, Fenced, Refused, Seen, Tip},
-        wkey,
+        destination::{FENCE_ADVICE, MissingMarker},
+        format1::{Destination as Admitted, FenceError, HeadSelection as Selected},
     },
-    storage::{BlobStore, Generation, ObjectKey, OtherLength},
-    utils::{catalog_code::CatalogCode, tag::CatalogKey},
+    format1::{head::Authority, object_name::HeadName, text::WriterCredential},
 };
 use anyhow::Result;
-use std::path::Path;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Called with the destination after each look at its heads and before
+    /// its floor is read again: a test changes the floor there.
+    pub(super) static LOOKED: std::sync::Arc<dyn Fn(i64) -> Result<()> + Send + Sync>;
+}
 
 /// What a command found of the newest head at a destination.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,8 +47,11 @@ pub struct HeadReport {
     /// The destination, by its label.
     pub name: String,
     pub state: HeadState,
-    /// The code of the authenticated head confirmed by the catalog.
-    pub catalog_code: Option<CatalogCode>,
+    /// The catalog code of the newest publication acknowledged there.
+    pub catalog_code: Option<String>,
+    /// The head was admitted by its tag although a signature check failed
+    /// (format 1, section 7.3): never suppressed, also in structured output.
+    pub signature_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,9 +59,9 @@ pub enum HeadState {
     /// No catalog was published there yet.
     Empty,
     /// The head on record (`ahead`: one of this catalog above it, which a
-    /// publication not yet confirmed there, or the catalog this one was
-    /// recovered from, put there): `generation`, of the catalog whose latest
-    /// version is `version` when the catalog knows it.
+    /// publication not yet acknowledged there put there): `generation`, of
+    /// the catalog whose latest version is `version` when the catalog knows
+    /// it.
     Current {
         generation: u64,
         version: Option<u64>,
@@ -62,12 +72,6 @@ pub enum HeadState {
     /// Its marker is not the one on record (why, in words): it is not the
     /// destination on record, and its newest head was not compared.
     NotThisDestination(String),
-    /// Not checked: there is no key cache to check its marker with (`None`),
-    /// or the one there failed validation, and why. The same for every
-    /// destination, so it is told once.
-    NoKeyCache(Option<String>),
-    /// The cache could not be read. That does not show it needs replacing.
-    UnreadableKeyCache { why: String, private: bool },
     /// What is there is not what the catalog knows of it: what was found
     /// (`summary`), and what to do about it (`advice`).
     Refused {
@@ -79,9 +83,22 @@ pub enum HeadState {
     Unknown(String),
 }
 
+/// How the heads were authenticated, for the whole check.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum WriterFile {
+    /// The writer file of the catalog admitted heads of its term by tag.
+    #[default]
+    Used,
+    /// There is no writer file this user can read: every head was admitted
+    /// by its certificate and signature alone.
+    Missing,
+    /// The writer file could not be loaded (why): heads were admitted by
+    /// certificate and signature, and the check fails.
+    Unusable(String),
+}
+
 /// The newest head at each of `stores` that has an identity, into
-/// `report`, for a check (not a `repair`) of the backup `local` (its
-/// configuration directory and name), before its contents: what a check
+/// `report`, for a check (not a `repair`), before its contents: what a check
 /// tells of them is of this catalog, which a destination published past
 /// makes a stale one. What could not be told is a trouble.
 ///
@@ -91,32 +108,69 @@ pub(super) async fn check(
     repair: bool,
     catalog: &SqliteCatalog,
     stores: &[Dest],
-    (config_dir, name): (&Path, &str),
     report: &mut VerifyReport,
 ) -> Result<()> {
     if repair {
         return Ok(());
     }
-    // The catalog key from the key cache, which is never asked for: none
-    // when there is none, or why it could not be read.
-    let key = wkey::load_keys(config_dir, name, &catalog.public_key()?)
-        .map(|keys| keys.map(|keys| keys.catalog_key));
-    report.heads = looked_at(catalog, stores, &key).await?;
-    let unknown = report.heads.iter().filter_map(|head| match &head.state {
-        HeadState::Unknown(why) => Some(why.clone()),
-        _ => None,
-    });
-    report.troubles.extend(unknown);
+    // Another user checking the backup cannot read the private writer file:
+    // that is no fault, the heads are then checked as any reader checks them.
+    let path = catalog.format1_key_path();
+    let present = match std::fs::File::open(&path) {
+        Ok(_) => Ok(true),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(anyhow::Error::from(err)),
+    };
+    let writer = match present.and_then(|present| {
+        present
+            .then(|| crate::engine::wkey::load_writer(&path))
+            .transpose()
+    }) {
+        Ok(Some(file)) => {
+            report.writer_file = WriterFile::Used;
+            // On the heap: the credential is kilobytes of keys, held while
+            // every destination is looked at.
+            Some(Box::new(file.into_current()))
+        }
+        Ok(None) => {
+            report.writer_file = WriterFile::Missing;
+            None
+        }
+        Err(err) => {
+            let why = format!("{err:#}");
+            report
+                .troubles
+                .push(format!("the writer file cannot be used: {why}"));
+            report.writer_file = WriterFile::Unusable(why);
+            None
+        }
+    };
+    report.heads = looked_at(catalog, stores, writer.as_deref()).await?;
+    for head in &report.heads {
+        if let HeadState::Unknown(why) = &head.state {
+            report.troubles.push(why.clone());
+        }
+        if let Some(warning) = &head.signature_warning {
+            report.troubles.push(warning.clone());
+        }
+    }
     Ok(())
 }
 
-/// The newest head at each of `stores` that has an identity, judged with
-/// `key` (see [`check`]).
+/// The newest head at each of `stores` that has an identity (see [`check`]).
 async fn looked_at(
     catalog: &SqliteCatalog,
     stores: &[Dest],
-    key: &Result<Option<CatalogKey>>,
+    writer: Option<&WriterCredential>,
 ) -> Result<Vec<HeadReport>> {
+    let backup = catalog.backup_id()?;
     let mut reports = Vec::new();
     for dest in stores {
         let Some(ident) = dest.ident else {
@@ -125,17 +179,17 @@ async fn looked_at(
         let mut observation = None;
         for _ in 0..PUBLISHED_TRIES {
             let floor = floor_of(catalog, dest.id)?;
-            let looked = look(catalog, dest, ident, floor, key).await?;
+            let looked = look(catalog, dest, ident, &backup, floor, writer).await?;
             #[cfg(test)]
-            crate::engine::publish::paged_testing::hit(
-                crate::engine::publish::paged_testing::Event::CheckedHead(dest.id),
-            )?;
+            if let Ok(hook) = LOOKED.try_with(std::sync::Arc::clone) {
+                hook(dest.id)?;
+            }
             if floor_of(catalog, dest.id)? == floor {
                 observation = Some(looked);
                 break;
             }
         }
-        let (state, catalog_code) = observation.unwrap_or_else(|| {
+        let (state, signature_warning) = observation.unwrap_or_else(|| {
             (
                 HeadState::Unknown(format!(
                     "{}: the head on record changed while the heads there were looked at: \
@@ -145,11 +199,16 @@ async fn looked_at(
                 None,
             )
         });
+        let catalog_code = match state {
+            HeadState::Current { ahead: false, .. } => catalog.catalog_code(dest.id)?,
+            _ => None,
+        };
         reports.push(HeadReport {
             id: dest.id,
             name: dest.name.clone(),
             state,
             catalog_code,
+            signature_warning,
         });
     }
     Ok(reports)
@@ -166,59 +225,54 @@ pub(super) fn admitted(
     configured: &[Destination],
     stores: &[Dest],
 ) -> Result<Vec<HeadReport>> {
-    let now = catalog.destinations()?;
+    let floors = catalog.published_floors()?;
     let mut reports = Vec::new();
     for destination in configured {
         if destination.kind == crate::storage::DestinationKind::Detached {
             continue;
         }
-        let (state, catalog_code) = match (
-            stores.iter().find(|dest| dest.id == destination.id),
-            now.iter().find(|known| known.id == destination.id),
-        ) {
-            (Some(dest), Some(known)) => {
-                let state = match known.heads.floor {
-                    Some((generation, _)) => HeadState::Current {
-                        generation,
-                        version: catalog.publication_version(generation)?,
-                        ahead: false,
-                    },
-                    None => HeadState::Empty,
-                };
-                let code =
-                    destination::catalog_code_after_writes(catalog, known, dest.admitted_tip)?;
-                (state, code)
-            }
-            _ => (HeadState::NotAdmitted, None),
+        let (state, catalog_code) = if stores.iter().any(|dest| dest.id == destination.id) {
+            let state = match floors.iter().find(|floor| floor.dest_id == destination.id) {
+                Some(floor) => HeadState::Current {
+                    generation: floor.generation.get(),
+                    version: catalog.published_version(floor.generation.get())?,
+                    ahead: false,
+                },
+                None => HeadState::Empty,
+            };
+            (state, catalog.catalog_code(destination.id)?)
+        } else {
+            (HeadState::NotAdmitted, None)
         };
         reports.push(HeadReport {
             id: destination.id,
             name: destination.label(),
             state,
             catalog_code,
+            signature_warning: None,
         });
     }
     Ok(reports)
 }
 
 /// The floor on record of the destination `dest_id`.
-fn floor_of(catalog: &SqliteCatalog, dest_id: i64) -> Result<Option<(u64, [u8; 32])>> {
+fn floor_of(catalog: &SqliteCatalog, dest_id: i64) -> Result<Option<PublishedFloor>> {
     Ok(catalog
-        .destinations()?
+        .published_floors()?
         .into_iter()
-        .find(|known| known.id == dest_id)
-        .and_then(|known| known.heads.floor))
+        .find(|floor| floor.dest_id == dest_id))
 }
 
 /// What the newest head at `dest` (identified as `ident`) is to a catalog
-/// that knows `floor` of it.
+/// that knows `floor` of it, with the signature warning of an admitted head.
 async fn look(
     catalog: &SqliteCatalog,
     dest: &Dest,
     ident: [u8; 16],
-    floor: Option<(u64, [u8; 32])>,
-    key: &Result<Option<CatalogKey>>,
-) -> Result<(HeadState, Option<CatalogCode>)> {
+    backup: &crate::format1::sign::BackupId,
+    floor: Option<PublishedFloor>,
+    writer: Option<&WriterCredential>,
+) -> Result<(HeadState, Option<String>)> {
     let shown = dest.display_name();
     let unread = |err: anyhow::Error| {
         (
@@ -228,140 +282,199 @@ async fn look(
             None,
         )
     };
-    let key = match key {
-        Ok(Some(key)) => key,
-        Ok(None) => return Ok((HeadState::NoKeyCache(None), None)),
-        Err(err) => {
-            let private = match err.downcast_ref::<wkey::CacheRefusal>() {
-                Some(wkey::CacheRefusal::Invalid(why)) => {
-                    return Ok((HeadState::NoKeyCache(Some(why.clone())), None));
-                }
-                Some(wkey::CacheRefusal::Private(_)) => true,
-                None => false,
-            };
-            return Ok((
-                HeadState::UnreadableKeyCache {
-                    why: format!("{err:#}"),
-                    private,
-                },
-                None,
-            ));
-        }
+    // Kept on the heap while the heads are listed and read: the marker holds
+    // the founder's public keys, and the selection of format 1 is a large
+    // future of its own.
+    let destination = match Box::pin(Admitted::from_store(
+        dest.store.clone(),
+        backup,
+        dest.name.clone(),
+    ))
+    .await
+    {
+        Ok(destination) => Box::new(destination),
+        Err(err) => return Ok((marker_state(&shown, &err), None)),
     };
-    // Held to one namespace, once its marker is the one on record, while the
-    // heads are listed and read.
-    let store = match destination::marked_as_on_record(&shown, ident, &dest.store, key).await {
-        Ok(store) => store,
-        Err(err) if err.is::<destination::NotOnRecord>() => {
-            return Ok((HeadState::NotThisDestination(format!("{err:#}")), None));
-        }
-        Err(err) => return Ok(unread(err)),
+    if destination.marker().destination().as_bytes() != ident.as_slice() {
+        return Ok((
+            HeadState::NotThisDestination(format!(
+                "{shown}: its marker names another destination than the one on record"
+            )),
+            None,
+        ));
+    }
+    // The writer file's head key is trusted for its own term only. With a
+    // floor of an earlier term, or none (a catalog recovered and not
+    // published there since), a head is judged by certificate and signature,
+    // as for any other reader.
+    let floor_term = floor
+        .and_then(|floor| floor.name)
+        .map(|name| name.directory.term);
+    let authority = match writer {
+        Some(writer) if floor_term == Some(writer.term()) => Authority::Writer(writer),
+        _ => Authority::Public,
     };
-    let tip = match store.highest().await {
-        Ok(tip) => tip,
-        Err(err) => return Ok(unread(err)),
-    };
-    let mut bytes = None;
-    let seen = match tip {
-        None => None,
-        // Below the floor, or past every generation, it is not read: what it
-        // holds does not change what it is.
-        Some(generation)
-            if floor.is_some_and(|(floor, _)| generation.get() < floor)
-                || generation.get() > GENERATION_MAX.unsigned_abs() =>
+    let selected =
+        match Box::pin(destination.newest(authority, crate::format1::head::Operation::ReadOnly))
+            .await
         {
-            Some(Seen {
-                generation: generation.get(),
-                digest: None,
-                image_commitment: None,
-            })
-        }
-        Some(generation) => {
-            let key = ObjectKey::Head(generation);
-            let digest = match store.get_whole(&key, stored_len(&store, &key).await).await {
-                Ok(read) => Some(*blake3::hash(bytes.insert(read)).as_bytes()),
-                Err(err) if err.is::<OtherLength>() => None,
-                Err(err) => return Ok(unread(err.context(format!("head {generation}")))),
-            };
-            Some(Seen {
-                generation: generation.get(),
-                digest,
-                image_commitment: None,
-            })
-        }
+            Ok(selected) => selected,
+            Err(err) => return Ok(unread(err)),
+        };
+    let warning = selected
+        .as_ref()
+        .and_then(Selected::signature_warning)
+        .map(|warning| {
+            format!(
+                "{shown}: the newest head there was admitted by its tag although a signature \
+                 check failed ({warning:?})"
+            )
+        });
+    let found = match &selected {
+        Some(head) => match HeadName::parse(head.name()) {
+            Ok(name) => {
+                let selected = head.selected(destination.marker())?;
+                let admitted = selected.admitted();
+                let hash = blake3::hash(head.bytes());
+                let own =
+                    catalog.own_head(dest.id, hash, admitted.binding(), admitted.publication())?;
+                Some(Found {
+                    generation: name.generation.get(),
+                    hash: *hash.as_bytes(),
+                    own: own != OwnHead::Unknown,
+                })
+            }
+            Err(err) => return Ok(unread(anyhow::Error::from(err))),
+        },
+        None => None,
     };
-    let evidence = |generation| catalog.head_evidence(dest.id, generation);
-    let tip = seen.zip(bytes).and_then(|(seen, bytes)| {
-        let generation = Generation::new(seen.generation).ok()?;
-        let head = Head::decode(key, &bytes, generation, ident).ok()?;
-        Some(Tip::from_head(&head, seen.digest?))
-    });
-    let fenced = match (destination::judge(floor, seen, evidence)?, tip.as_ref()) {
-        (Fenced::Unauthenticated, Some(tip)) => {
-            destination::judge(floor, Some(Seen::from(tip)), evidence)?
+    // Junk in the place of the newest head is passed over by the search: the
+    // object of the head on record tells which of the two it is.
+    if let Some(floor) = floor
+        && found
+            .as_ref()
+            .is_none_or(|found| found.generation < floor.generation.get())
+    {
+        match Box::pin(destination.below_floor(floor.name, floor.head)).await {
+            Ok(FenceError::Changed) => {
+                let on_record = floor.generation.get();
+                let state = Refused::Replaced(on_record).state(&shown, on_record);
+                return Ok((state, warning));
+            }
+            Ok(_) => {}
+            Err(err) => return Ok(unread(err)),
         }
-        (fenced, _) => fenced,
-    };
-    let catalog_code = match (fenced, tip) {
-        (Fenced::OnRecord | Fenced::Ours | Fenced::Sibling, Some(tip)) => {
-            tip.catalog_code(catalog, dest.id)?
-        }
-        _ => None,
-    };
-    Ok((state(catalog, &shown, floor, seen, fenced)?, catalog_code))
+    }
+    Ok((judge(catalog, dest, floor, found)?, warning))
 }
 
-/// What a check tells of what the fence made of the newest head at `name`.
-fn state(
+/// What a marker that could not be read and matched tells: one that is
+/// missing, or not of this backup and destination, is a destination that is
+/// not the one on record; anything else could not be told.
+fn marker_state(shown: &str, err: &anyhow::Error) -> HeadState {
+    if crate::storage::not_mounted(err) {
+        return HeadState::Unknown(format!("{shown}: {err:#}"));
+    }
+    if matches!(err.downcast_ref::<FenceError>(), Some(FenceError::Marker))
+        || err.is::<MissingMarker>()
+    {
+        HeadState::NotThisDestination(format!(
+            "{shown}: it holds no marker of this backup ({err:#})"
+        ))
+    } else {
+        HeadState::Unknown(format!(
+            "{shown}: the marker there cannot be looked at: {err:#}"
+        ))
+    }
+}
+
+/// The newest head at a destination.
+struct Found {
+    generation: u64,
+    /// The hash of its exact bytes.
+    hash: [u8; 32],
+    /// It is on record there, or of a publication this catalog was recovered
+    /// from or knows from elsewhere: admission takes it above the floor by
+    /// the same comparison.
+    own: bool,
+}
+
+/// What the head `found` there is against the `floor` on record.
+fn judge(
     catalog: &SqliteCatalog,
-    name: &str,
-    floor: Option<(u64, [u8; 32])>,
-    seen: Option<Seen>,
-    fenced: Fenced,
+    dest: &Dest,
+    floor: Option<PublishedFloor>,
+    found: Option<Found>,
 ) -> Result<HeadState> {
-    let current = |ahead| -> Result<HeadState> {
-        let generation = seen.map_or(0, |seen| seen.generation);
+    let on_record = floor.map_or(0, |floor| floor.generation.get());
+    let current = |generation: u64, ahead| -> Result<HeadState> {
         Ok(HeadState::Current {
             generation,
-            version: catalog.publication_version(generation)?,
+            version: catalog.published_version(generation)?,
             ahead,
         })
     };
-    let refused = match fenced {
-        Fenced::Empty => return Ok(HeadState::Empty),
-        Fenced::OnRecord => return current(false),
-        Fenced::Ours | Fenced::Sibling => return current(true),
-        Fenced::Refused(refused) => refused,
-        Fenced::Unauthenticated => Refused::NotAHead {
-            generation: seen.map_or(0, |seen| seen.generation),
-        },
-    };
-    let on_record = floor.map_or(0, |(floor, _)| floor);
-    let summary = match refused {
-        Refused::RolledBack { found: None, .. } => {
-            format!("ROLLED BACK: it holds no head, where generation {on_record} is on record")
+    let refused = match (floor, found) {
+        (None, None) => return Ok(HeadState::Empty),
+        (Some(_), None) => Refused::RolledBack(None),
+        (_, Some(found)) if found.generation < on_record => {
+            Refused::RolledBack(Some(found.generation))
         }
-        Refused::RolledBack {
-            found: Some(found), ..
-        } => format!(
-            "ROLLED BACK: its newest head is generation {found}, below generation {on_record} \
-             on record there"
-        ),
-        Refused::Replaced { generation } => {
-            format!("REPLACED: head {generation} there is not the one on record")
+        (Some(floor), Some(found)) if found.generation == on_record => {
+            if found.hash == floor.head {
+                return current(found.generation, false);
+            }
+            Refused::Replaced(found.generation)
         }
-        Refused::Newer { generation } => format!(
-            "NEWER: generation {generation}, which this catalog did not publish (on record: \
-             {on_record})"
-        ),
-        Refused::NotAHead { generation } => format!(
-            "NOT A HEAD: what is in the place of head {generation} is not a head of this \
-             destination"
-        ),
+        (_, Some(found)) => {
+            if found.own {
+                return current(found.generation, true);
+            }
+            Refused::Newer(found.generation)
+        }
     };
-    Ok(HeadState::Refused {
-        summary,
-        advice: refused.told(name),
-        reason: refused.report_reason(),
-    })
+    Ok(refused.state(&dest.display_name(), on_record))
+}
+
+/// Why the newest head at a destination is not one this catalog knows: what
+/// the fence of admission refuses there.
+enum Refused {
+    RolledBack(Option<u64>),
+    Replaced(u64),
+    Newer(u64),
+}
+
+impl Refused {
+    /// What a check tells of it at `name`, with the floor `on_record`.
+    fn state(self, name: &str, on_record: u64) -> HeadState {
+        let (summary, reason) = match self {
+            Self::RolledBack(None) => (
+                format!("ROLLED BACK: it holds no head, where generation {on_record} is on record"),
+                "Destination catalog was rolled back",
+            ),
+            Self::RolledBack(Some(found)) => (
+                format!(
+                    "ROLLED BACK: its newest head is generation {found}, below generation \
+                     {on_record} on record there"
+                ),
+                "Destination catalog was rolled back",
+            ),
+            Self::Replaced(generation) => (
+                format!("REPLACED: head {generation} there is not the one on record"),
+                "Destination catalog head was replaced",
+            ),
+            Self::Newer(generation) => (
+                format!(
+                    "NEWER: generation {generation}, which this catalog did not publish (on \
+                     record: {on_record})"
+                ),
+                "Destination holds a newer catalog",
+            ),
+        };
+        HeadState::Refused {
+            advice: format!("{name}: {summary}. {FENCE_ADVICE}"),
+            summary,
+            reason,
+        }
+    }
 }

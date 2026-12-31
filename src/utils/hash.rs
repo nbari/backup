@@ -1,7 +1,8 @@
 use super::{
     chunk::ChunkHash,
-    cutter::{Cutter, FastCdc, gear_table},
+    cutter::{Cutter, FastCdc},
 };
+use crate::engine::seal::SealKeys;
 use crate::utils::stat::{Observed, Signature};
 use anyhow::{Result, anyhow};
 use std::{
@@ -15,20 +16,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) fn derived<const N: usize>(context: &str, parts: &[&[u8]]) -> [u8; N] {
-    let mut hasher = blake3::Hasher::new_derive_key(context);
-    for part in parts {
-        hasher.update(part);
-    }
-    let mut out = [0; N];
-    hasher.finalize_xof().fill(&mut out);
-    out
-}
-
 /// Get the plain BLAKE3 hash of a file.
 ///
 /// Use this for non-identity integrity checks. Content identifiers stored in the
-/// catalog use [`blake3_keyed`] so they reveal nothing without the naming key.
+/// catalog use the backup's separate chunk and content keys.
 ///
 /// # Errors
 /// Returns an error if the file cannot be opened or read.
@@ -51,9 +42,9 @@ pub enum ContentId {
 pub struct ContentHash([u8; 32]);
 
 impl ContentHash {
-    pub(crate) fn hasher(naming_key: &[u8; 32]) -> blake3::Hasher {
-        let key = Zeroizing::new(blake3::derive_key("backup 1 content id", naming_key));
-        blake3::Hasher::new_keyed(&key)
+    #[cfg(test)]
+    pub(crate) fn hasher(key: &[u8; 32]) -> blake3::Hasher {
+        blake3::Hasher::new_keyed(key)
     }
 
     pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
@@ -81,27 +72,6 @@ impl ContentId {
             Self::Empty => None,
             Self::One(hash) => Some(hash.as_bytes()),
             Self::Many(hash) => Some(hash.as_bytes()),
-        }
-    }
-
-    pub(crate) fn hasher(self, naming_key: &[u8; 32]) -> Option<blake3::Hasher> {
-        match self {
-            Self::Empty => None,
-            Self::One(_) => Some(blake3::Hasher::new_keyed(naming_key)),
-            Self::Many(_) => Some(ContentHash::hasher(naming_key)),
-        }
-    }
-
-    pub(crate) fn matches(self, hasher: Option<&blake3::Hasher>) -> bool {
-        match (self, hasher) {
-            (Self::Empty, None) => true,
-            (Self::One(expected), Some(hasher)) => {
-                expected == ChunkHash::from_bytes(*hasher.finalize().as_bytes())
-            }
-            (Self::Many(expected), Some(hasher)) => {
-                expected == ContentHash(*hasher.finalize().as_bytes())
-            }
-            _ => false,
         }
     }
 
@@ -137,7 +107,8 @@ impl fmt::Display for ContentId {
 ///
 /// # Errors
 /// Returns an error if the file cannot be opened or read.
-pub fn blake3_keyed(file_path: &Path, key: &[u8; 32]) -> Result<ContentId> {
+#[cfg(test)]
+fn blake3_keyed(file_path: &Path, key: &SealKeys) -> Result<ContentId> {
     Ok(hash_observed(file_path, key)?.id)
 }
 
@@ -165,7 +136,8 @@ pub struct Hashed {
 /// # Errors
 /// Returns an error if the file cannot be opened or read, or what is there is
 /// not a regular file.
-pub fn hash_observed(file_path: &Path, key: &[u8; 32]) -> Result<Hashed> {
+#[cfg(test)]
+fn hash_observed(file_path: &Path, key: &SealKeys) -> Result<Hashed> {
     let Some(file) = open_plain(file_path)? else {
         return Err(anyhow!("not a regular file any more"));
     };
@@ -187,7 +159,12 @@ pub fn hash_observed(file_path: &Path, key: &[u8; 32]) -> Result<Hashed> {
 /// # Errors
 /// Returns an error if the file cannot be opened or read, or what is there is
 /// not a regular file.
-pub fn hash_observed_at(directory: BorrowedFd<'_>, name: &OsStr, key: &[u8; 32]) -> Result<Hashed> {
+#[cfg(test)]
+pub(crate) fn hash_observed_at(
+    directory: BorrowedFd<'_>,
+    name: &OsStr,
+    key: &SealKeys,
+) -> Result<Hashed> {
     let Some(file) = open_plain_at(directory, name)? else {
         return Err(anyhow!("not a regular file any more"));
     };
@@ -200,9 +177,10 @@ pub fn hash_observed_at(directory: BorrowedFd<'_>, name: &OsStr, key: &[u8; 32])
 
 /// Read the open `file` for its keyed content id; `at_path` tells what the
 /// file's name names by the end of the read.
+#[cfg(test)]
 fn hash_opened(
     mut file: File,
-    key: &[u8; 32],
+    key: &SealKeys,
     at_path: impl FnOnce() -> Option<Signature>,
 ) -> Result<Hashed> {
     let observation = ReadObservation::before(&file)?;
@@ -231,7 +209,8 @@ impl ReadObservation {
         self.clock
     }
 
-    pub(crate) fn finish(
+    #[cfg(test)]
+    fn finish(
         self,
         file: &File,
         id: ContentId,
@@ -308,8 +287,73 @@ fn is_torn(seen: &Signature, read: u64, after: &Signature, at_path: Option<&Sign
 /// [`blake3_keyed`]). Lets callers verify re-read bytes against a scanned id
 /// without another disk read.
 #[must_use]
-pub fn blake3_keyed_bytes(bytes: &[u8], key: &[u8; 32]) -> ContentId {
-    hash_read(bytes, key).map_or(ContentId::Empty, |(id, _)| id)
+#[cfg(test)]
+pub(crate) fn blake3_keyed_bytes(bytes: &[u8], key: &impl TestKeys) -> ContentId {
+    key.content(bytes)
+}
+
+#[cfg(test)]
+pub(crate) trait TestKeys {
+    fn chunk(&self, bytes: &[u8]) -> ChunkHash;
+    fn content(&self, bytes: &[u8]) -> ContentId;
+    fn gear(&self) -> [u64; 256];
+}
+
+#[cfg(test)]
+impl TestKeys for SealKeys {
+    fn chunk(&self, bytes: &[u8]) -> ChunkHash {
+        self.chunk(bytes)
+    }
+
+    fn content(&self, bytes: &[u8]) -> ContentId {
+        hash_read(bytes, self).map_or(ContentId::Empty, |(id, _)| id)
+    }
+
+    fn gear(&self) -> [u64; 256] {
+        *self.gear()
+    }
+}
+
+#[cfg(test)]
+impl TestKeys for std::sync::Arc<SealKeys> {
+    fn chunk(&self, bytes: &[u8]) -> ChunkHash {
+        self.as_ref().chunk(bytes)
+    }
+
+    fn content(&self, bytes: &[u8]) -> ContentId {
+        self.as_ref().content(bytes)
+    }
+
+    fn gear(&self) -> [u64; 256] {
+        *self.as_ref().gear()
+    }
+}
+
+// Database fixtures that supply a synthetic chunk ID need no writer.
+#[cfg(test)]
+impl TestKeys for [u8; 32] {
+    fn chunk(&self, bytes: &[u8]) -> ChunkHash {
+        ChunkHash::from_bytes(*blake3::keyed_hash(self, bytes).as_bytes())
+    }
+
+    fn content(&self, bytes: &[u8]) -> ContentId {
+        if bytes.is_empty() {
+            ContentId::Empty
+        } else {
+            ContentId::One(self.chunk(bytes))
+        }
+    }
+
+    fn gear(&self) -> [u64; 256] {
+        crate::format1::tree::test_gear(self)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_keys() -> Result<std::sync::Arc<SealKeys>> {
+    let root =
+        crate::format1::tree::FounderRoot::from_words(crate::format1::words::Words::generate()?)?;
+    SealKeys::new(&root.backup_keys()?)
 }
 
 /// What tells the copies of a sealed blob from anything else: the length of the
@@ -386,17 +430,16 @@ fn hash_file(file_path: &Path, hasher: &mut blake3::Hasher) -> Result<blake3::Ha
     Ok(hasher.finalize())
 }
 
-pub(crate) fn hash_read(mut file: impl Read, key: &[u8; 32]) -> io::Result<(ContentId, u64)> {
-    let gear = gear_table(key);
-    let mut cutter = FastCdc::new(&gear);
+pub(crate) fn hash_read(mut file: impl Read, key: &SealKeys) -> io::Result<(ContentId, u64)> {
+    let mut cutter = FastCdc::new(key.gear());
     let Some((first, many)) = cutter.first_chunk(&mut file)? else {
         return Ok((ContentId::Empty, 0));
     };
     let mut len = length(first);
     if !many {
-        return Ok((ContentId::One(ChunkHash::of(first, key)), len));
+        return Ok((ContentId::One(key.chunk(first)), len));
     }
-    let mut hasher = ContentHash::hasher(key);
+    let mut hasher = key.content_hasher();
     hasher.update(first);
     while let Some(chunk) = cutter.next_chunk(&mut file)? {
         hasher.update(chunk);
@@ -493,7 +536,7 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link)?;
         let pipe = dir.path().join("pipe");
         assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
-        let key = [1_u8; 32];
+        let key = test_keys()?;
         assert_eq!(
             blake3_keyed(&file, &key)?,
             blake3_keyed_bytes(b"content", &key)
@@ -502,6 +545,7 @@ mod tests {
         for path in [link, pipe, dir.path().to_path_buf()] {
             let (sender, receiver) = mpsc::channel();
             let hashing = path.clone();
+            let key = key.clone();
             std::thread::spawn(move || {
                 let _ = sender.send(blake3_keyed(&hashing, &key).is_err());
             });
@@ -512,9 +556,6 @@ mod tests {
         Ok(())
     }
 
-    /// A content id is spelled as it was when the catalog kept it as text:
-    /// the name of its blob at a destination and the associated data of its
-    /// wrapped key are the same bytes as before.
     #[test]
     fn a_file_that_moved_while_it_was_read_is_torn() {
         let seen = Signature {
@@ -560,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn a_content_id_is_spelled_as_the_hex_it_was() {
+    fn a_content_id_is_spelled_as_lowercase_hex() {
         let key = [3_u8; 32];
         let id = blake3_keyed_bytes(b"content", &key);
         let hex = blake3::keyed_hash(&key, b"content").to_hex().to_string();
@@ -605,7 +646,7 @@ mod tests {
     #[test]
     fn keyed_hash_is_deterministic_for_same_key() -> Result<()> {
         let (_dir, path) = write_temp(b"identical content")?;
-        let key = [9u8; 32];
+        let key = test_keys()?;
 
         assert_eq!(blake3_keyed(&path, &key)?, blake3_keyed(&path, &key)?);
 
@@ -616,8 +657,8 @@ mod tests {
     fn keyed_hash_differs_across_keys_and_from_plain() -> Result<()> {
         let (_dir, path) = write_temp(b"identical content")?;
 
-        let id_a = blake3_keyed(&path, &[1u8; 32])?;
-        let id_b = blake3_keyed(&path, &[2u8; 32])?;
+        let id_a = blake3_keyed(&path, test_keys()?.as_ref())?;
+        let id_b = blake3_keyed(&path, test_keys()?.as_ref())?;
         let plain = blake3(&path)?;
 
         // Same content, different naming keys -> uncorrelatable identifiers.

@@ -4,7 +4,7 @@ use std::{io::Write, process::ExitCode};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
+    match Box::pin(run()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // The status is what a scheduler acts on: it stands even when the
@@ -39,10 +39,10 @@ async fn run() -> Result<()> {
                     Err(anyhow::anyhow!("Interrupted"))
                 }
             }
-            result = execute(action, globals) => result,
+            result = Box::pin(execute(action, globals)) => result,
         };
     }
-    execute(action, globals).await
+    Box::pin(execute(action, globals)).await
 }
 
 async fn execute(action: Action, globals: GlobalArgs) -> Result<()> {

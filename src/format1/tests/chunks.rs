@@ -17,7 +17,7 @@ use crate::format1::{
 const KEY: [u8; 32] = [11; 32];
 const NAMING: [u8; 32] = [12; 32];
 
-fn sealer(next: &mut u64) -> TestResult<ChunkSealer<'_>> {
+fn sealer(next: u64) -> TestResult<ChunkSealer> {
     Ok(ChunkSealer::new(
         KeyIdent::parse(&[0; 16])?,
         PackKey::from_bytes(&KEY),
@@ -28,8 +28,7 @@ fn sealer(next: &mut u64) -> TestResult<ChunkSealer<'_>> {
 #[test]
 fn chunk_borders_across_both_codecs() -> TestResult {
     let mut random = StdRng::seed_from_u64(74);
-    let mut next = 0;
-    let mut writer = sealer(&mut next)?;
+    let mut writer = sealer(0)?;
     let naming = ChunkIdKey::from_bytes(&NAMING);
     let key = PackKey::from_bytes(&KEY);
     let mut sequence = 0;
@@ -68,7 +67,7 @@ fn chunk_borders_across_both_codecs() -> TestResult {
 }
 
 #[test]
-fn only_a_fresh_session_can_spend_sequences() -> TestResult {
+fn only_a_fresh_session_can_draw_keys_and_each_key_counts_from_zero() -> TestResult {
     let backup = BackupId::parse(&[3; 32])?;
     let mut session = new_session(backup, WrapSecret::from_bytes(&[4; 32]))?;
     let naming = ChunkIdKey::from_bytes(&NAMING);
@@ -76,11 +75,12 @@ fn only_a_fresh_session_can_spend_sequences() -> TestResult {
         let mut first = session.chunk_sealer()?;
         assert!(first.seal(b"", &naming).is_err());
         assert_eq!(first.seal(b"one", &naming)?.encoding.sequence, 1);
+        assert_eq!(first.seal(b"two", &naming)?.encoding.sequence, 2);
         *first.key_ident()
     };
     let mut second = session.chunk_sealer()?;
     assert_ne!(first_ident.as_bytes(), second.key_ident().as_bytes());
-    assert_eq!(second.seal(b"two", &naming)?.encoding.sequence, 2);
+    assert_eq!(second.seal(b"two", &naming)?.encoding.sequence, 0);
 
     let root = Root::from_words(super::vectors::phrase("founder.words")?)?;
     let wrapped = SessionWrap::seal_for(&root.recipient_key()?, &session)?;
@@ -104,8 +104,7 @@ fn only_a_fresh_session_can_spend_sequences() -> TestResult {
             .is_err()
     );
 
-    let mut next = i64::MAX.unsigned_abs();
-    let mut sealer = sealer(&mut next)?;
+    let mut sealer = sealer(i64::MAX.unsigned_abs())?;
     assert_eq!(
         sealer.seal(b"last", &naming)?.encoding.sequence,
         i64::MAX.unsigned_abs()
@@ -123,10 +122,9 @@ fn rejected(error: io::Result<impl Sized>, expected: &str) -> TestResult {
 
 #[test]
 fn chunk_mutations_and_binding_order() -> TestResult {
-    let mut next = 0;
     let naming = ChunkIdKey::from_bytes(&NAMING);
     let key = PackKey::from_bytes(&KEY);
-    let sealed = sealer(&mut next)?.seal(b"tiny chunk", &naming)?;
+    let sealed = sealer(0)?.seal(b"tiny chunk", &naming)?;
     let info = sealed.encoding;
     let bytes = &sealed.bytes;
     corrupt_every_bit(bytes.clone(), |input| {

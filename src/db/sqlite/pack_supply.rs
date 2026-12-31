@@ -1553,10 +1553,7 @@ mod tests {
             [entries],
         )?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO Keys (key_id, ident, kind) VALUES (1, zeroblob(16), 'pack')",
-            [],
-        )?;
+        crate::db::sqlite::packs::insert_test_key(&tx, 1, [0; 16])?;
         for (pack, dest) in [(1_i64, 2_i64), (2, 1)] {
             tx.execute(
                 "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, ?2, 100000, 100000)",
@@ -1671,11 +1668,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
         let conn = catalog.pool.get()?;
+        crate::db::sqlite::packs::insert_test_key(&conn, 1, [0; 16])?;
         conn.execute_batch(
             "WITH RECURSIVE ids(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM ids WHERE n < 101)
              INSERT INTO Destinations (dest_id, kind, target) SELECT n, 's3', n FROM ids;
              INSERT INTO Chunks VALUES (1, zeroblob(32), 1);
-             INSERT INTO Keys (key_id, ident, kind) VALUES (1, zeroblob(16), 'pack');
              INSERT INTO Encodings VALUES (1, 1, 1, 0, 0, 21, zeroblob(32));
              INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
                 (1, zeroblob(32), 100, 100), (2, CAST(printf('%032d', 2) AS BLOB), 100, 100);

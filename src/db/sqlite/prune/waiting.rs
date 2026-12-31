@@ -49,7 +49,8 @@ fn dated_head_wait(db: &Connection, r2: &BTreeSet<i64>) -> Result<Option<String>
         while let Some(row) = rows.next()? {
             let pack: i64 = row.get(0)?;
             let retired: i64 = row.get(1)?;
-            if retired != barrier {
+            // Locked R2 heads keep their packs, also those of earlier marks.
+            if retired != barrier && !(r2.contains(&id) && retired < barrier) {
                 return Ok(None);
             }
             hash.update(b"P")

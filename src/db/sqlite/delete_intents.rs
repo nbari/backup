@@ -2,7 +2,8 @@
 
 use super::SqliteCatalog;
 use crate::{
-    storage::{Generation, ObjectKey, PackHash},
+    format1::object_name::{ArchiveName, ArchiveObject, HeadName},
+    storage::{ObjectKey, PackHash},
     utils::hash::BlobDigest,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -35,6 +36,7 @@ CREATE TABLE DeleteIntents (
     dispatch_started INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_started IN (0, 1)),
     wait_kind TEXT CHECK (wait_kind IN ('timed', 'hold', 'proof', 'mode-changed', 'uncertain')),
     retry_at INTEGER,
+    head_wire BLOB CHECK(head_wire IS NULL OR (kind = 'head' AND length(head_wire) = 8956)),
     CHECK ((delete_mode = 's3-version') = (version_id IS NOT NULL)),
     CHECK ((wait_kind IS 'timed') = (retry_at IS NOT NULL)),
     CHECK (state != 'cancelled' OR active = 0),
@@ -73,7 +75,12 @@ pub(crate) struct DeleteIntent {
 fn fields(key: &ObjectKey) -> Result<(&'static str, [u8; 32], i64, i64)> {
     Ok(match key {
         ObjectKey::Pack(hash, len) => ("pack", *hash.as_bytes(), i64::try_from(*len)?, 0),
-        ObjectKey::Head(generation) => ("head", [0; 32], 0, i64::try_from(generation.get())?),
+        ObjectKey::Format1Head(path) => (
+            "head",
+            [0; 32],
+            0,
+            i64::try_from(HeadName::parse(path.as_str())?.generation.get())?,
+        ),
         ObjectKey::CatalogManifest(digest) => {
             ("manifest", digest.hash, i64::try_from(digest.len)?, 0)
         }
@@ -82,13 +89,10 @@ fn fields(key: &ObjectKey) -> Result<(&'static str, [u8; 32], i64, i64)> {
     })
 }
 
-fn key(kind: &str, hash: Vec<u8>, len: i64, generation: i64) -> Result<ObjectKey> {
-    let hash: [u8; 32] = hash
-        .try_into()
-        .map_err(|_| anyhow!("invalid delete hash"))?;
-    Ok(match kind {
+fn key(name: &str, kind: &str, hash: [u8; 32], len: i64, generation: i64) -> Result<ObjectKey> {
+    let object = match kind {
         "pack" => ObjectKey::Pack(PackHash::from_bytes(hash), u64::try_from(len)?),
-        "head" => ObjectKey::Head(Generation::new(u64::try_from(generation)?)?),
+        "head" => ObjectKey::Format1Head(HeadName::parse(name)?.into()),
         "manifest" => ObjectKey::CatalogManifest(BlobDigest {
             hash,
             len: u64::try_from(len)?,
@@ -98,20 +102,23 @@ fn key(kind: &str, hash: Vec<u8>, len: i64, generation: i64) -> Result<ObjectKey
             len: u64::try_from(len)?,
         }),
         _ => return Err(anyhow!("invalid delete kind")),
-    })
+    };
+    ensure!(
+        fields(&object)? == (kind, hash, len, generation) && physical_name(&object)? == name,
+        "delete intent does not match its physical name"
+    );
+    Ok(object)
 }
 
-pub(super) fn physical_name(kind: &str, hash: &[u8; 32], generation: i64) -> String {
-    if kind == "head" {
-        return format!("heads/{generation}");
-    }
-    let dir = match kind {
-        "pack" => "packs",
-        "manifest" => "catalog-manifests",
-        _ => "catalog-pieces",
+pub(super) fn physical_name(key: &ObjectKey) -> Result<String> {
+    let name: ArchiveName = match key {
+        ObjectKey::Format1Head(path) => return Ok(HeadName::parse(path.as_str())?.to_string()),
+        ObjectKey::Pack(hash, _) => ArchiveObject::Pack.name((*hash.as_bytes()).into()),
+        ObjectKey::CatalogManifest(digest) => ArchiveObject::Manifest.name(digest.hash.into()),
+        ObjectKey::CatalogPiece(digest) => ArchiveObject::Piece.name(digest.hash.into()),
+        _ => anyhow::bail!("this object cannot be archived"),
     };
-    let hex = hex::encode(hash);
-    format!("{dir}/{}/{hex}", hex.get(..2).unwrap_or_default())
+    Ok(name.to_string())
 }
 
 const PENDING_PACKS: &str = "SELECT count(*) FROM DeleteIntents
@@ -163,6 +170,34 @@ const CLEAR_PACK_BARRIER: &str = "UPDATE DestinationAttempts AS d SET prune_barr
           WHERE ident = ?2 AND active = 1 AND state = 'pending' AND kind = 'pack')";
 
 impl SqliteCatalog {
+    /// Use in the same transaction that records a rediscovered copy. A
+    /// timed-out request may still land: no credit until prune has resolved it.
+    pub(crate) fn cancel_unsent_pack_deletes(
+        tx: &Transaction<'_>,
+        dest: i64,
+        hash: PackHash,
+        len: u64,
+    ) -> Result<()> {
+        let (ident,): ([u8; 16],) = tx.query_one(
+            "SELECT ident FROM Destinations WHERE dest_id=? AND kind!='detached'",
+            [dest],
+            |r| Ok((r.get(0)?,)),
+        )?;
+        let name = physical_name(&ObjectKey::Pack(hash, len))?;
+        ensure!(!tx.query_one("SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE ident=?1 AND kind='pack' AND name=?2 AND active=1 AND state='pending' AND (dispatch_started OR object_len!=?3 OR hash!=?4))",params![ident,name,i64::try_from(len)?,hash.as_bytes()],|r|r.get::<_,bool>(0))?,"A possible delete still owns rediscovered pack {hash}");
+        tx.execute("UPDATE DeleteIntents SET active=0,state='cancelled',reason='rediscovered confirmed copy' WHERE ident=? AND kind='pack' AND name=? AND active=1 AND state='pending' AND NOT dispatch_started",params![ident,name])?;
+        Ok(())
+    }
+
+    /// Pin the exact authenticated ancestor before the first send. A
+    /// recovered catalog need not have a per-destination hash of that head.
+    pub(crate) fn bind_prune_head(&self, row: &DeleteIntent, wire: &[u8]) -> Result<()> {
+        ensure!(self.pool.get()?.execute("UPDATE DeleteIntents SET head_wire=?1 WHERE intent_id=?2 AND ident=?3 AND receipt=?4 AND name=?5 AND kind='head' AND active AND state='pending' AND (head_wire IS NULL OR head_wire=?1)",params![wire,row.id,row.ident,row.receipt,row.name])?==1,"Changed head receipt at {}",row.name);
+        Ok(())
+    }
+    pub(crate) fn bound_prune_head(&self, row: &DeleteIntent) -> Result<Option<Vec<u8>>> {
+        Ok(self.pool.get()?.query_one("SELECT head_wire FROM DeleteIntents WHERE intent_id=? AND ident=? AND receipt=? AND name=? AND kind='head' AND active AND state='pending'",params![row.id,row.ident,row.receipt,row.name],|r|r.get(0))?)
+    }
     pub(crate) fn pending_pack_deletes(&self, ident: [u8; 16]) -> Result<u64> {
         let count: i64 = self
             .pool
@@ -207,9 +242,20 @@ impl SqliteCatalog {
         keys: &[ObjectKey],
         barrier: i64,
     ) -> Result<i64> {
-        self.record_attempt(dest, ident, keys, barrier, None)
+        self.record_attempt(dest, ident, keys, barrier, None, &[])
     }
 
+    pub(crate) fn record_head_deletes(
+        &self,
+        dest: i64,
+        ident: [u8; 16],
+        heads: &[(ObjectKey, Vec<u8>)],
+        barrier: i64,
+    ) -> Result<i64> {
+        let keys: Vec<_> = heads.iter().map(|(key, _)| key.clone()).collect();
+        self.record_attempt(dest, ident, &keys, barrier, None, heads)
+    }
+    #[cfg(test)]
     pub(crate) fn record_version_delete(
         &self,
         dest: i64,
@@ -218,16 +264,28 @@ impl SqliteCatalog {
         barrier: i64,
         version: &str,
     ) -> Result<DeleteIntent> {
+        self.record_bound_delete(dest, ident, key, barrier, version, &[])
+    }
+    pub(crate) fn record_bound_delete(
+        &self,
+        dest: i64,
+        ident: [u8; 16],
+        key: &ObjectKey,
+        barrier: i64,
+        version: &str,
+        heads: &[(ObjectKey, Vec<u8>)],
+    ) -> Result<DeleteIntent> {
         let attempt = self.record_attempt(
             dest,
             ident,
             std::slice::from_ref(key),
             barrier,
             Some(version),
+            heads,
         )?;
-        let (kind, hash, _, generation) = fields(key)?;
+        let (kind, ..) = fields(key)?;
         let row = self
-            .pending_delete(ident, kind, &physical_name(kind, &hash, generation))?
+            .pending_delete(ident, kind, &physical_name(key)?)?
             .ok_or_else(|| anyhow!("version binding missing"))?;
         ensure!(
             row.attempt == attempt,
@@ -243,6 +301,7 @@ impl SqliteCatalog {
         keys: &[ObjectKey],
         barrier: i64,
         version: Option<&str>,
+        heads: &[(ObjectKey, Vec<u8>)],
     ) -> Result<i64> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -253,6 +312,13 @@ impl SqliteCatalog {
             |row| row.get(0),
         )?;
         record_batch(&tx, dest, ident, keys, attempt, barrier, version)?;
+        for (key, wire) in heads {
+            ensure!(
+                matches!(key, ObjectKey::Format1Head(_)),
+                "Not a head intent"
+            );
+            ensure!(tx.execute("UPDATE DeleteIntents SET head_wire=?1 WHERE ident=?2 AND name=?3 AND attempt=?4 AND kind='head' AND active AND state='pending'",params![wire,ident,physical_name(key)?,attempt])?==1,"Could not bind authenticated head bytes");
+        }
         tx.commit()?;
         Ok(attempt)
     }
@@ -398,7 +464,7 @@ fn record_batch(
             )?;
             ensure!(retiring, "pack is not retired behind the barrier");
         }
-        let name = physical_name(kind, &hash, generation);
+        let name = physical_name(object)?;
         tx.execute(
             "UPDATE DeleteIntents SET active = 0, reason = 'superseded by a new attempt'
                  WHERE ident = ?1 AND kind = ?2 AND name = ?3 AND active = 1 AND state = 'pending'
@@ -657,13 +723,14 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
         )?.execute(params![dest, kind, hash.as_slice(), len])?;
     }
     tx.execute(
-        "UPDATE DeleteIntents SET state = 'settled', reason = NULL, wait_kind = NULL, retry_at = NULL WHERE intent_id = ?1",
+        "UPDATE DeleteIntents SET state = 'settled', head_wire=NULL, reason = NULL, wait_kind = NULL, retry_at = NULL WHERE intent_id = ?1",
         [intent.id],
     )?;
     Ok(())
 }
 
-pub(super) fn discard_recovered(tx: &Transaction<'_>) -> Result<()> {
+#[cfg(test)]
+fn discard_recovered(tx: &Transaction<'_>) -> Result<()> {
     let mut after = 0;
     loop {
         let page = tx.prepare_cached(
@@ -717,6 +784,70 @@ pub(super) fn archive_destination(tx: &Transaction<'_>, dest: i64) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn head(generation: u64) -> Result<ObjectKey> {
+        Ok(ObjectKey::Format1Head(
+            HeadName::parse(&format!(
+                "heads/0000000001-0011223344556677/{generation:020}"
+            ))?
+            .into(),
+        ))
+    }
+
+    #[test]
+    fn confirmed_copy_cancels_only_an_unsent_exact_pack_intent() -> Result<()> {
+        let (_dir, db, ident, hash) = fixture()?;
+        let object = ObjectKey::Pack(hash, 100);
+        db.record_archival_deletes(1, ident, std::slice::from_ref(&object), 2)?;
+        {
+            let mut conn = db.pool.get()?;
+            let tx = conn.transaction()?;
+            assert!(SqliteCatalog::cancel_unsent_pack_deletes(&tx, 1, hash, 99).is_err());
+            SqliteCatalog::cancel_unsent_pack_deletes(&tx, 1, hash, 100)?;
+            tx.rollback()?;
+        }
+        let rows = db.delete_intents_page(ident, "pending", true, 0, 1)?;
+        assert_eq!(rows.len(), 1);
+        {
+            let mut conn = db.pool.get()?;
+            let tx = conn.transaction()?;
+            SqliteCatalog::cancel_unsent_pack_deletes(&tx, 1, hash, 100)?;
+            tx.commit()?;
+        }
+        assert_eq!(db.pending_pack_deletes(ident)?, 0);
+        db.record_archival_deletes(1, ident, &[object], 2)?;
+        db.start_delete_page(&db.delete_intents_page(ident, "pending", true, 0, 1)?)?;
+        {
+            let mut conn = db.pool.get()?;
+            let tx = conn.transaction()?;
+            assert!(SqliteCatalog::cancel_unsent_pack_deletes(&tx, 1, hash, 100).is_err());
+        }
+        assert_eq!(db.pending_pack_deletes(ident)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_receipt_identifies_the_full_head_name() -> Result<()> {
+        let (_dir, catalog, ident, _) = fixture()?;
+        let first = head(3)?;
+        let other = ObjectKey::Format1Head(
+            HeadName::parse("heads/0000000001-ffeeddccbbaa9988/00000000000000000003")?.into(),
+        );
+        let keys = [first, other];
+        catalog.record_archival_deletes(1, ident, &keys, 5)?;
+        let rows = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
+        assert!(rows.iter().map(|row| &row.key).eq(&keys));
+        catalog.pool.get()?.execute(
+            "UPDATE DeleteIntents SET generation = 2 WHERE ident = ?1",
+            [ident],
+        )?;
+        assert!(
+            catalog
+                .delete_intents_page(ident, "pending", true, 0, 10)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn pack_delete_journal_checks_use_indexes() -> Result<()> {
@@ -834,7 +965,7 @@ mod tests {
     #[test]
     fn a_recovered_receipt_cannot_settle_a_new_row() -> Result<()> {
         let (_dir, catalog, ident, _) = fixture()?;
-        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 1, 2)?;
+        catalog.record_delete_intents(1, ident, &[head(1)?], 1, 2)?;
         let old = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
         let old = old.first().ok_or_else(|| anyhow!("old intent"))?;
         {
@@ -843,7 +974,7 @@ mod tests {
             discard_recovered(&tx)?;
             tx.commit()?;
         }
-        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(2)?)], 2, 2)?;
+        catalog.record_delete_intents(1, ident, &[head(2)?], 2, 2)?;
         assert!(catalog.settle_delete_intent(1, old).is_err());
         assert!(catalog.note_delete_failure(old, "stale").is_err());
         assert_eq!(
@@ -885,10 +1016,7 @@ mod tests {
     #[test]
     fn a_pending_delete_is_paged_and_only_absence_settles_it() -> Result<()> {
         let (_dir, catalog, ident, hash) = fixture()?;
-        let keys = [
-            ObjectKey::Pack(hash, 100),
-            ObjectKey::Head(Generation::new(1)?),
-        ];
+        let keys = [ObjectKey::Pack(hash, 100), head(1)?];
         // Another destination still has the pack, retiring too.
         let other = [8; 16];
         catalog.pool.get()?.execute_batch(
@@ -943,13 +1071,7 @@ mod tests {
     fn removal_archives_intents_and_recovery_drops_them_by_page() -> Result<()> {
         let (_dir, catalog, ident, _) = fixture()?;
         for number in 1..=130 {
-            catalog.record_delete_intents(
-                1,
-                ident,
-                &[ObjectKey::Head(Generation::new(number)?)],
-                1,
-                2,
-            )?;
+            catalog.record_delete_intents(1, ident, &[head(number)?], 1, 2)?;
         }
         {
             let mut conn = catalog.pool.get()?;
@@ -973,7 +1095,7 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(state, "retiring");
-        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 2, 2)?;
+        catalog.record_delete_intents(1, ident, &[head(1)?], 2, 2)?;
         {
             let mut conn = catalog.pool.get()?;
             let tx = conn.transaction()?;
@@ -1034,7 +1156,7 @@ mod tests {
             "INSERT INTO Destinations (dest_id, kind, target, ident) VALUES (2, 'filesystem', '/other', ?1)",
             [[8; 16].as_slice()],
         )?;
-        catalog.record_delete_intents(1, ident, &[ObjectKey::Head(Generation::new(1)?)], 1, 0)?;
+        catalog.record_delete_intents(1, ident, &[head(1)?], 1, 0)?;
         catalog.set_destinations(&["/disk".into()], &super::super::Idents::new())?;
         assert_eq!(catalog.destinations()?.len(), 1);
         Ok(())
@@ -1055,7 +1177,7 @@ mod tests {
     #[test]
     fn allocated_attempts_never_repeat_and_replace_pending_names() -> Result<()> {
         let (_dir, catalog, ident, _) = fixture()?;
-        let first = ObjectKey::Head(Generation::new(10)?);
+        let first = head(10)?;
         catalog.record_delete_intents(1, ident, std::slice::from_ref(&first), 7, 0)?;
         let next = catalog.record_archival_deletes(1, ident, std::slice::from_ref(&first), 0)?;
         assert!(next > 7);
@@ -1085,7 +1207,7 @@ mod tests {
                 .len(),
             2
         );
-        let later = ObjectKey::Head(Generation::new(11)?);
+        let later = head(11)?;
         assert!(catalog.record_archival_deletes(1, ident, &[later], 0)? > last);
         Ok(())
     }

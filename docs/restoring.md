@@ -84,7 +84,7 @@ files whose chunks are available there.
 
 The configuration directory can be empty or absent. An existing catalog of
 that name is left alone. The fetched catalog is decrypted and checked in private mode-0700 scratch,
-with wrapped keys as in recovery staging. The phrase, unwrapped keys and key cache stay off disk. Scratch
+with session wraps as in recovery staging. The phrase and opened session keys stay in memory; no writer credential is installed. Scratch
 defaults to the system temporary directory. Use `--temp-dir` to choose a
 directory outside the configuration directory and the backup's sources and
 destinations. The command removes its scratch when done, including if you
@@ -124,12 +124,17 @@ backup restore mybackup 7 --into /tmp/restored                # one file, by id
 backup restore mybackup /home/user/docs --into /tmp/restored  # a directory, or a file, by path
 ```
 
-`restore` asks for the recovery mnemonic, on the terminal. It needs nothing else
-that is secret: not the naming-key cache, and nothing that is not in the catalog
+`restore` asks for the 24 recovery words, on the terminal. It needs nothing else
+that is secret: not the writer file, and nothing that is not in the catalog
 and at the destinations. The phrase is the founding one or that of a recipient
 that is active in the catalog (see [Recipients](recipients.md)). Any other phrase,
 or that of a recipient being added or removed, is refused before a pack is read
 or anything is created in the directory restored into.
+
+Restore tries every known place for a required chunk, including one recorded
+as an accepted loss. If a file still cannot be made, it is left unwritten; if
+an attribute cannot be recovered, that attribute is left out. Check the list
+of affected paths and the exit status; unaffected files can still be restored.
 
 Each file is written below the directory given with `--into` (`-C`) at its
 **whole original path**: `/home/user/docs/a.txt` becomes

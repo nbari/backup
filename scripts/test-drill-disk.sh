@@ -25,11 +25,12 @@ from pathlib import Path
 sys.path.insert(0, os.getcwd())
 from drill_archive import ArchiveError, verify
 from drill_disk_proof import (
-    CREDIT, RETENTION, Tip, prune_report, recovery_refusal, retained_heads, scan_report, swept_objects, verify_report,
+    CREDIT, Tip, handoff_term, heads, manifest_from_head, prune_report, recovery_refusal,
+    retained_heads, scan_report, swept_objects, verify_report,
 )
 from drill_disk_session import DrillFailure, Procedure, Result
-from drill_procedure import PROCEDURE, ProcedureError, parse
-from drill_disk import old_enough
+from drill_procedure import PROCEDURE, TYPES, ProcedureError, parse
+from drill_disk import RECIPIENT, WORDS, old_enough
 from drill_scale import MIB, Scale
 from drill_s3_client import Client, local_profile
 from drill_terminal import PatternFrame, TerminalError, TerminalFault, Turn, drive
@@ -85,11 +86,29 @@ rejects("S3 Object Lock check denied", DrillFailure, lambda: local_profile(
     unversioned, (403, b"<Error><Code>AccessDenied</Code></Error>")))
 
 assert not old_enough({"old": 0, "young": time.time_ns()}), "all pause witnesses must be old"
-root = "b" + "a" * 32
-head = f"{root}/heads/5"
+vectors = json.loads(Path("../tests/fixtures/format1/vectors.json").read_bytes())["done"]
+assert re.fullmatch(RECIPIENT, vectors["string.recipient"]["out"].encode())
+assert re.fullmatch(TYPES["REFERENCE"], vectors["string.ref"]["out"])
+root = vectors["namespace"]["out"]
+head = f"{root}/{vectors['head.1']['in']['path']}"
+assert heads({head: []}) == {5: head}
+same = {head: [], head[:-1] + "6": []}
+changed = {head: [], f"{root}/heads/0000000002-f0f0f0f0f0f0f0f0/{6:020d}": []}
+handoff_term(same, 5, 6, founder=False)
+handoff_term(changed, 5, 6, founder=True)
+rejects("co-owner started a term", DrillFailure, lambda: handoff_term(changed, 5, 6, founder=False))
+rejects("founder reused a term", DrillFailure, lambda: handoff_term(same, 5, 6, founder=True))
+rejects("same generation in two directories", DrillFailure,
+        lambda: heads({head: [], head.replace("0000000001-", "0000000002-"): []}))
+rejects("short generation name", DrillFailure, lambda: heads({head[:-1]: []}))
+header = bytes.fromhex(vectors["head.1"]["out"])
+digest = vectors["manifest"]["in"]["hash"]
+assert manifest_from_head(head, header) == f"{root}/catalog-manifests/{digest[:2]}/{digest}"
+rejects("truncated head", DrillFailure, lambda: manifest_from_head(head, header[:-1]))
+rejects("wrong head suite", DrillFailure, lambda: manifest_from_head(head, header[:9] + b"\xff" + header[10:]))
 obsolete = f"{root}/catalog-manifests/aa/" + "a" * 64
 probe = f"{root}/.tmp/probe-" + "1" * 32
-kept = {head: [81, 1, "head"]}
+kept = {head: [8956, 1, "head"]}
 before = kept | {obsolete: [256, 1, "obsolete"]}
 probe_row = [5, 2, "probe"]
 for after in (kept, kept | {probe: probe_row}):
@@ -142,17 +161,20 @@ with tempfile.TemporaryDirectory() as temp:
     fixture = root / "nested" / "source"
     fixture.mkdir(parents=True)
     (fixture / "rename-1").write_bytes(b"move")
-    credentials = [b"move orchid", b"onyx return", b"backup-ref-" + b"a" * 104,
-                   b"backup-recipient-" + b"b" * 72]
+    credentials = [b"move " * 23 + b"orchid", b"onyx " * 23 + b"return",
+                   b"backup-ref-1" + b"a" * 60, b"backup-recipient-1" + b"b" * 1954]
+    assert re.fullmatch(WORDS, credentials[0]) and not re.fullmatch(WORDS, credentials[0][5:])
+    assert not re.fullmatch(WORDS, b"other " + credentials[0])
     assert audit(root, credentials) == 0, "ordinary fixture data caused a credential false positive"
-    for leaked in (b"move\n", b" 1. return\n", b"[ move ]\n", b"Founder phrase: move\n"):
+    for leaked in (b"move\n", b" 1. return\n", b"[ move ]\n", b"Founder phrase: move\n",
+                   b"backup-writer-1" + b"a" * 10700):
         (root / "transcript").write_bytes(leaked)
         assert audit(root, credentials) == 1, "credential audit ignored a naked, grid or prompt word"
     print("pass: credential audit distinguishes literal fixture data from bare, grid and prompt leaks")
 
 with tempfile.TemporaryDirectory() as temp:
     path = Path(temp)
-    archive = path / "backup-0.5.1-x86_64-unknown-linux-musl.tar.gz"
+    archive = path / "backup-0.6.0-x86_64-unknown-linux-musl.tar.gz"
     sums = path / "SHA256SUMS"
     def package(binary):
         directory = archive.name.removesuffix(".tar.gz")
@@ -193,38 +215,36 @@ with open('/dev/tty', 'r+b', buffering=0) as tty:
 
 tip = Tip(9, 7, 4)
 report = (b'Checked 5 recorded pack copy(ies) across 1 destination(s) for "rehearsal".\n'
-          b"  /drill-disk: retention publication is pending; recovering the latest version "
-          b"from there alone is not confirmed until it is published.\n"
           b"Catalog heads:\n  /drill-disk: generation 9 (version 7), as on record\n")
-code_line = b"Catalog code backup-catalog-9-" + b"ab" * 20 + b" (/drill-disk)\n"
+code_line = b"Catalog code backup-catalog-9-" + b"-".join([b"abcd"] * 14) + b" (/drill-disk)\n"
 for deep in (False, True):
     repair = b" --deep" if deep else b""
-    reason = (b"Error: Retention publication is pending at 1 destination(s).\n"
-              b"Run `backup verify rehearsal --repair" + repair + b"` to repair the destination(s).\n")
-    verify_report(Result(1, report, reason, 0), tip, 5, reason=RETENTION, deep=deep)
-    verify_report(Result(1, report + code_line, reason, 0), tip, 5, reason=RETENTION, deep=deep)
+    verify_report(Result(0, report + code_line, b"", 0), tip, 5, reason="", deep=deep)
+    rejects("missing authenticated head code", DrillFailure, lambda: verify_report(
+        Result(0, report, b"", 0), tip, 5, reason="", deep=deep))
     rejects("catalog code names a different generation", DrillFailure, lambda: verify_report(
-        Result(1, report + code_line.replace(b"-9-", b"-8-"), reason, 0),
-        tip, 5, reason=RETENTION, deep=deep))
+        Result(0, report + code_line.replace(b"-9-", b"-8-"), b"", 0),
+        tip, 5, reason="", deep=deep))
     rejects("extra verify error", DrillFailure, lambda: verify_report(
-        Result(1, report, reason + b"Found damaged copy.\n", 0), tip, 5, reason=RETENTION, deep=deep))
-    rejects("C/D given the credit reason", DrillFailure, lambda: verify_report(
-        Result(1, report, reason.replace(RETENTION.encode(), CREDIT.encode()), 0),
-        tip, 5, reason=RETENTION, deep=deep))
-    rejects("A/B given the retention reason", DrillFailure, lambda: verify_report(
-        Result(1, report, reason, 0), tip, 5, reason=CREDIT, deep=deep))
+        Result(0, report + code_line, b"Found damaged copy.\n", 0), tip, 5, reason="", deep=deep))
     credited = (report.splitlines(keepends=True)[0]
-                + b"This catalog was recovered and has no publication credit at 1 destination(s) yet. "
-                  b"The newest catalog head there is one this catalog knows, but the catalog it names "
-                  b"there was not checked: this check checks only a catalog it has credit for. "
-                  b"`backup run rehearsal` or `backup verify rehearsal --repair` publishes this catalog "
-                  b"there, and a check after that checks it:\n"
-                  b"  /drill-disk: this catalog was recovered from generation 9 and has no publication credit "
-                  b"there yet; the newest head there, generation 9, is one this catalog knows, and the "
-                  b"catalog it names there (its manifest and pieces) was not checked\n"
+                + b"This catalog was recovered and has published nothing at 1 destination(s) since. "
+                  b"The newest catalog head there is the one the recovery adopted. "
+                  b"`backup run rehearsal` or `backup verify rehearsal --repair` publishes this catalog there:\n"
+                  b"  /drill-disk: this catalog was recovered from generation 9 and has published nothing "
+                  b"there since; the newest head there, generation 9, is the one on record\n"
                 + b"".join(report.splitlines(keepends=True)[-2:]))
-    credit_error = reason.replace(RETENTION.encode(), CREDIT.encode())
+    credit_error = (b"Warning: /drill-disk: no confirmed catalog code. Keep the last code you recorded "
+                    b"and run the backup again.\nError: " + CREDIT.encode()
+                    + b"\nRun `backup verify rehearsal --repair" + repair + b"` to repair the destination(s).\n")
     verify_report(Result(1, credited, credit_error, 0), tip, 5, reason=CREDIT, deep=deep)
+    rejects("new code claimed before a publication", DrillFailure, lambda: verify_report(
+        Result(1, credited + code_line, credit_error, 0), tip, 5, reason=CREDIT, deep=deep))
+    rejects("no warning about the unconfirmed code", DrillFailure, lambda: verify_report(
+        Result(1, credited, credit_error.split(b"\n", 1)[1], 0), tip, 5, reason=CREDIT, deep=deep))
+    rejects("retention pending instead of the expected adoption gap", DrillFailure, lambda: verify_report(
+        Result(1, credited, credit_error.replace(CREDIT.encode(), b"Retention publication is pending."), 0),
+        tip, 5, reason=CREDIT, deep=deep))
     rejects("credit missing plus pack damage", DrillFailure, lambda: verify_report(
         Result(1, credited + b"Gone or damaged pack copies: 1.\n", credit_error, 0), tip, 5,
         reason=CREDIT, deep=deep))
@@ -256,7 +276,7 @@ for label, output in {
     "run read a torn file": scanned + "1 files changed while they were read: see log\n",
 }.items():
     rejects(label, DrillFailure, lambda: scan_report(output, 27))
-for reason in (b"no slot this phrase opens", b"no such head", b"below generation floor"):
+for reason in (b"no manifest slot opens", b"No authenticated head matches the requested publication", b"below generation floor"):
     recovery_refusal(Result(1, b"", reason, 0), re.escape(b"\n" + reason))
     rejects("wrong recovery refusal", DrillFailure,
             lambda: recovery_refusal(Result(1, b"", b"unrelated error", 0), re.escape(b"\n" + reason)))

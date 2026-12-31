@@ -72,25 +72,28 @@ Catalog heads:
 |---|---|
 | `as on record` | The newest head this catalog took or published there. |
 | `of this catalog, newer than the head on record` | A publication of this catalog not yet confirmed there, or of the catalog it was recovered from. |
-| `ROLLED BACK` | No head, or one below the generation on record: the destination was rolled back, or an older copy was put in its place. |
-| `REPLACED` | Another head at the generation on record. |
+| `ROLLED BACK` | No head, or one below the generation on record, and the head on record is gone: the destination was rolled back, or an older copy was put in its place. |
+| `REPLACED` | Another head at the generation on record, or other bytes in its place. |
 | `NEWER` | A head of this backup that this catalog did not publish: another catalog published there (this one is stale), or someone who holds the backup's keys wrote it (see [the heads a run checks](backing-up.md#the-heads-a-run-checks)). |
-| `NOT A HEAD` | Something in the place of a head that is not a head of this destination. Find out what put it there (the provider's history, where it keeps one): `run` and `verify --repair` refuse the destination, with the error of the read or of the tag, until that object is removed or the right head is back. |
 | `NOT THIS DESTINATION` | Its marker is missing or another one's (two disks swapped, another disk mounted there), judged as a run does: its newest head is not compared (the check of its credited catalog and pack copies is made as for any destination). Settle the marker first: mount the right disk, or move the destination with `edit`; `verify --repair` refuses it until then. |
-| `NOT CHECKED: no key cache` | There is no key cache (`NAME.wkey` in the configuration directory), so the marker could not be checked. Told once below the lines: `backup run NAME` or `backup verify NAME --repair` asks for the mnemonic and writes it, and both write to the destinations. `verify` itself writes none; the pack copies and the credited catalogs are checked without the key cache. |
-| `NOT CHECKED: invalid key cache (see below)` | Something is at `NAME.wkey` and was refused: it is not a regular file, any group or other permission bit is set on it, or it is damaged or the cache of another backup. The reason is told below the lines. It has to be corrected or removed before a command that asks for the mnemonic writes it again. As for a missing cache, the pack copies and the credited catalogs are still checked. |
-| `NOT CHECKED: unreadable key cache` | The key cache could not be read: a read error (which may leave unknown whether one is there); a cache only its owner can read, when another user runs the check (the owner can run it); or a cache of another user beside the owner's catalog (told with whose it is and the path to give back). |
-| `NOT CHECKED` | The marker or the heads could not be read, or the head on record changed while they were looked at (a run publishing). |
+| `NOT CHECKED` | The marker or the heads could not be read, nobody could tell whether the head on record is gone or replaced, or the head on record changed while they were looked at (a run publishing). |
 
-Each of these but the first two makes the check fail (status 1), with what to do. A
+Each refusal or unknown result makes the check fail (status 1), with what to do. A
 destination that cannot be opened at all (an S3 host missing from s3m's
 configuration, for example) has no line there and fails the check among its
 troubles. A check takes no writer lock and asks for no mnemonic: it checks
-each destination's marker, and a newer head, with the key cache. `verify
---repair` refuses such a destination as a run does, and prints the generation
+the pinned marker and the newest head of the selected writer term. The head
+carries the founder's certificate and the writer's signature. `verify
+--repair` refuses a conflicting destination as a run does, and prints the generation
 on record at each destination it admitted. `run` prints the catalog generation of each destination it
 supplied (`catalog generation 42`). Both commands also print one catalog
 code per distinct confirmed catalog and name the destinations that hold it.
+Without a local writer file, verify can still authenticate heads by their
+certificates and signatures. An unusable writer file is reported as trouble.
+With a trusted tag, a read-only check can inspect a head despite a signature
+warning; it reports that warning and fails the check. Repair does not accept
+this exception.
+
 Keep a code from a healthy check or run for `recover --exactly`.
 `recover --at-least` takes a generation number.
 
@@ -110,8 +113,7 @@ it copies, even without `--deep`.
 
 When existing packs cannot supply the missing chunks, a repair can re-read
 source files and seal chunks that match the ids on record in new packs. A
-changed source can still supply chunks it contains unchanged. If the key cache
-is missing, the repair asks for the recovery mnemonic before it starts. If chunks
+changed source can still supply chunks it contains unchanged. Repair requires the writer credential. If chunks
 remain missing, the command reports the affected content ids and exits with
 status 1.
 
@@ -188,6 +190,8 @@ Within one schema number, fields are only added.
 | `unqueued_pack_reads` | integer | Full pack reads whose dates could not be queued for import by the next writer. This count does not change the verify result. |
 | `unrecoverable_contents` | integer or null | Content objects still missing chunks after repair. Null for a read-only check, when no destination was admitted, or when pack repair did not finish. |
 | `unreadable_sources` | object or null | Path sample of source reads that failed while resealing, with up to 100 examples. The count is the number of failed read attempts. The same path can count more than once, for example when resealing different versions. Null for a read-only check, when no destination was admitted, or when pack repair did not finish. |
+| `writer_file` | string | `used`, `missing`, or `unusable`. A missing file alone does not prevent public signature verification. |
+| `given_up` | array of objects | Accepted losses grouped by kept `version`. Each `paths` value is a path sample, including affected hard-link names and indirect attributes. Empty when no affected versions were found; consult `finished` before interpreting a partial report. |
 | `destinations` | array of objects | Results per destination, in configuration order. |
 
 | Destination field | Type | Meaning |
@@ -195,12 +199,13 @@ Within one schema number, fields are only added.
 | `id` | integer | Destination ID, as in `status --json`. |
 | `label` | string | Destination label, as in `status --json`. |
 | `kind` | string | `filesystem`, `s3` or `detached`, as in `status --json`. |
-| `state` | string or null | As in `run --json`, `stored` when verification at the requested depth supports the latest recorded seal, `behind` when coverage or a publication is owed without a destination error, `absent` for a disk found away, `detached` for a destination with no path, or `failed` when the command found a destination error. Null when the command could not assess the state, for example when it could not authenticate the head without the key cache. |
+| `state` | string or null | As in `run --json`, `stored` when verification at the requested depth supports the latest recorded seal, `behind` when coverage or a publication is owed without a destination error, `absent` for a disk found away, `detached` for a destination with no path, or `failed` when the command found a destination error. Null when the command could not assess the state, for example when checks did not finish. |
 | `latest_sealed_version` | integer or null | Newest version recorded as sealed there, as in `run --json` and `status --json`. This is a local catalog record, so it can appear for an absent disk or alongside a failed check. Null when there is no known seal. |
 | `refused` | boolean | Whether the command could not open the destination or a repair refused to write there. |
 | `reason` | string or null | Brief explanation for a refusal, a remaining problem, or a detached destination. Null where no explanation applies. Detailed errors appear on stderr. |
 | `packs` | object or null | Pack check results, described below. Null when pack checks did not run there. |
 | `owed_chunks` | integer or null | Chunks owed by the catalog at this destination, after repair if requested. Null when coverage could not be checked. A read-only check reports physical pack loss separately and leaves the catalog's counts as recorded. |
+| `signature_warning` | string or null | Warning when a head passed the independently trusted tag but failed a signature check; null when not reported. |
 | `catalog_code` | string or null | Code for `recover --exactly`. Null when no current head there was authenticated and confirmed by the catalog. |
 | `catalog` | object or null | Catalog and marker results, described below. Null when those checks could not run, for example when a disk is away. |
 
@@ -213,7 +218,7 @@ Within one schema number, fields are only added.
 
 | Catalog field | Type | Meaning |
 |---|---|---|
-| `head` | string or null | `current`, `ahead`, `empty`, `not_this_destination`, `unknown_head`, `no_usable_key_cache`, `not_admitted` or `not_checked`. `ahead` means this catalog recognizes a head newer than its record. Null when there is no head result. |
+| `head` | string or null | `current`, `ahead`, `empty`, `not_this_destination`, `unknown_head`, `not_admitted` or `not_checked`. `ahead` means this catalog recognizes a head newer than its record. Null when there is no head result. |
 | `generation` | integer or null | Generation of the current or recognized newer head observed by a check, or the floor on record after repair. A check can observe a recognized head above `status --json`'s `floor_generation`. Null when neither applies. |
 | `checked` | integer or null | Credited publication objects whose check reached a definite result. Null when there was no credited publication to check or that check did not run. |
 | `issues` | object or null | Publication and marker path samples. Null when no objects were examined. |

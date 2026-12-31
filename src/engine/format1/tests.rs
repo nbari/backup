@@ -1,3 +1,4 @@
+mod resume;
 mod review;
 
 use std::{
@@ -669,7 +670,7 @@ async fn add_pack(fixture: &Fixture, version: i64) -> Result<()> {
     let lock = Arc::new(CatalogLock::try_acquire(&fixture.base, "working")?);
     let writer = fixture.catalog.format1_writer(&lock)?;
     let namespace = Namespace::format1(writer.credential()?.backup());
-    let mut session = writer.open_session(4)?;
+    let session = writer.session_sealer(&lock, 4)?;
     let mut building = session.begin_pack(Vec::new())?;
     building.append(PACK_CONTENT)?;
     let (wire, pack) = building.finish()?;
@@ -951,11 +952,20 @@ async fn a_proven_newer_term_blocks_writes_to_every_destination() -> Result<()> 
     store
         .create_spooled(&key, &Spooled::of(newer.as_bytes().to_vec()))
         .await?;
-    let refused = fixture
-        .publish()
-        .await
-        .err()
-        .context("Outranked writer published")?;
+    let refused = fixture.publish().await?;
+    assert_eq!(refused.len(), 2);
+    assert!(
+        refused
+            .iter()
+            .all(|(_, status)| matches!(status, PublicationStatus::Refused(_)))
+    );
+    let refused = PublicationReport {
+        destinations: refused,
+        notices: Vec::new(),
+    }
+    .ensure_not_refused()
+    .err()
+    .context("Outranked writer published")?;
     assert!(refused.to_string().contains("Term 2"), "{refused:#}");
     assert_eq!((fixture.floor(first)?, fixture.floor(second)?), (1, 1));
     store.delete(&key).await?;

@@ -8,15 +8,14 @@ pub fn command() -> Command {
             "Write the SQLite file a sealed export (from `backup export`) holds to FILE, as \
              `backup export --plain` would have written it, to look at with sqlite3 before \
              you share the sealed one.\n\n\
-             The view key is read from the file given with --key-file, or asked for on the \
+             The 24-word export phrase is read from the file given with --key-file, or asked for on the \
              terminal (not shown as it is typed). FILE is made new, mode 0600: one that \
              exists is never replaced. It is written as the sealed file opens and removed \
-             again (or the error says it could not be) when the key does not open the \
+             again (or the error says it could not be) when the phrase does not open the \
              export, the sealed file is damaged, cut short or longer than what was sealed, \
              or what it holds is not marked as an export; a command that is killed leaves \
              what it wrote. Use FILE only after exit status 0. Only the marks in its header \
-             are checked: the view key seals as well as it opens, so the file is whatever a \
-             holder of the key sealed. Anyone who can read FILE sees the whole file tree of \
+             are checked: anyone who knows the recipient string can seal a file to it. Anyone who can read FILE sees the whole file tree of \
              the export.\n\n\
              It needs no backup, no configuration directory and no lock.",
         )
@@ -38,7 +37,7 @@ pub fn command() -> Command {
                 .long("key-file")
                 .value_name("PATH")
                 .help(
-                    "Read the view key from this file (it has to exist; one that group or \
+                    "Read the 24-word export phrase from this file (it has to exist; one that group or \
                      others can reach is refused) instead of asking for it",
                 )
                 .value_parser(value_parser!(PathBuf)),

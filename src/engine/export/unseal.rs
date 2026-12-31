@@ -1,9 +1,8 @@
 //! `backup unseal`: the export a sealed export holds, written to a new file
 //! as `export --plain` would have written it.
 //!
-//! The sealed file is read a frame at a time and each frame, once it is
-//! authentic, goes through the decompression into the output, so memory
-//! does not grow with the export. The output is made as `export` makes its
+//! The sealed file is authenticated and decompressed in anonymous staging
+//! beside the output. Memory does not grow with the export. The output is made as `export` makes its
 //! own ([`Made`]: new, owner-only, never over what exists) and removed again
 //! when anything fails: a key that does not open it, a file that is damaged,
 //! cut short or longer than what was sealed, or what it holds not being an
@@ -17,12 +16,7 @@ use super::{
 };
 use crate::utils::format::escaped_path;
 use anyhow::{Context, Result, bail};
-use std::{
-    fs::File,
-    io::{self, BufWriter},
-    os::unix::fs::FileExt,
-    path::Path,
-};
+use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
 
 /// What an unsealing wrote.
 #[derive(Debug)]
@@ -48,7 +42,11 @@ pub fn unseal(sealed: &Path, file: &Path, key: &ViewKey) -> Result<Unsealed> {
     let input =
         File::open(sealed).with_context(|| format!("Cannot open {}", escaped_path(sealed)))?;
     let output = Made::create(file)?;
-    match write(&input, &output, key) {
+    let scratch = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match write(&input, &output, key, scratch) {
         Ok(unsealed) => Ok(unsealed),
         Err(err) => {
             Err(output.discard(err.context(format!("Cannot unseal {}", escaped_path(sealed)))))
@@ -56,15 +54,12 @@ pub fn unseal(sealed: &Path, file: &Path, key: &ViewKey) -> Result<Unsealed> {
     }
 }
 
-fn write(input: &File, output: &Made, key: &ViewKey) -> Result<Unsealed> {
-    let out = seal::open_into(input, BufWriter::new(output.file()), key)?;
-    out.into_inner().map_err(io::IntoInnerError::into_error)?;
-    let format = export_format(output.file())?;
+fn write(input: &File, output: &Made, key: &ViewKey, scratch: &Path) -> Result<Unsealed> {
+    let mut plain = seal::open_file(input, input.metadata()?.len(), key, scratch)?;
+    let format = export_format(&plain)?;
+    let bytes = io::copy(&mut plain, &mut output.file())?;
     output.sync()?;
-    Ok(Unsealed {
-        bytes: output.file().metadata()?.len(),
-        format,
-    })
+    Ok(Unsealed { bytes, format })
 }
 
 /// The export format of the SQLite file `file`, read from its header (no
@@ -95,13 +90,12 @@ fn export_format(file: &File) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::sealing::{FRAME_LEN, SEALED_FRAME_LEN};
+    use crate::format1::sealed_stream::{FRAME_LEN, SEALED_FRAME_LEN};
     use anyhow::anyhow;
     use rand::Rng;
     use std::fs;
 
-    /// The 41 bytes before the first frame.
-    const HEADER_LEN: usize = 8 + 1 + 32;
+    use super::seal::HEADER_LEN;
 
     fn noise(len: usize) -> Vec<u8> {
         let mut bytes = vec![0_u8; len];
@@ -111,7 +105,7 @@ mod tests {
 
     /// `content` sealed under `key`.
     fn sealed(content: &[u8], key: &ViewKey) -> Result<Vec<u8>> {
-        seal::seal(content, Vec::new(), key)
+        seal::seal_test(content, key)
     }
 
     /// Unsealing `bytes` fails, and leaves nothing at the output.
@@ -135,7 +129,7 @@ mod tests {
     #[test]
     fn only_a_whole_export_under_its_key_is_unsealed() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let key = ViewKey::random();
+        let key = ViewKey::random()?;
 
         let what = refused(
             dir.path(),
@@ -186,7 +180,7 @@ mod tests {
             let bytes = bytes.ok_or_else(|| anyhow!("{what}: out of range"))?;
             refused(dir.path(), bytes, &key, what)?;
         }
-        let what = refused(dir.path(), &whole, &ViewKey::random(), "another key")?;
+        let what = refused(dir.path(), &whole, &ViewKey::random()?, "another key")?;
         assert!(what.contains("does not open with this view key"), "{what}");
         Ok(())
     }
@@ -195,7 +189,7 @@ mod tests {
     #[test]
     fn an_existing_file_is_refused() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let key = ViewKey::random();
+        let key = ViewKey::random()?;
         let input = dir.path().join("in.bkv");
         fs::write(&input, sealed(b"anything", &key)?)?;
         let output = dir.path().join("out.db");

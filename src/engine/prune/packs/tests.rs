@@ -1,32 +1,33 @@
 use super::*;
+use crate::format1::text::WriterCredential;
+
 use crate::{
     db::sqlite::{OrphanSummary, RepackLimits},
     engine::{
         create::{CreateBackupRequest, created},
-        destination::{Admitted, admit},
+        destination::admit,
+        format1::Destination as Admitted,
         lock::CatalogLock,
-        pack::PackBuilder,
+        prune::testing,
         prune::{
             Retention, mark, publish_barriers, remove_old_heads, repack, sweep_catalog_objects,
         },
         recover::Recovery,
         restore::{RestoreOptions, restore, select},
-        run::{RunBackupRequest, run},
+        run::{RunBackupRequest, RunBackupResult, run},
         testing::{TempRoot, namespace_dir, pack_path},
         verify,
         walk::IgnoreRules,
-        wkey::{self, Keys},
         write::Recorder,
     },
     storage::{
-        BlobStore, Generation, Namespace, PackHash, Store,
+        BlobStore, Namespace, PackHash, Store,
         s3::mock::{self, Reply},
         spool::Scratch,
         store_pack,
     },
-    utils::{hash::BlobDigest, stat::Unchecked, tag::CatalogKey},
+    utils::{hash::BlobDigest, stat::Unchecked},
 };
-use bip39::Mnemonic;
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
 use std::{
@@ -47,7 +48,7 @@ struct Backup {
     cfg: PathBuf,
     src: PathBuf,
     targets: Vec<String>,
-    mnemonic: Mnemonic,
+    mnemonic: String,
 }
 
 impl Backup {
@@ -89,7 +90,7 @@ impl Backup {
             cfg,
             src,
             targets,
-            mnemonic: Mnemonic::parse(new.recovery_phrase)?,
+            mnemonic: new.recovery_phrase,
         })
     }
 
@@ -97,8 +98,8 @@ impl Backup {
         SqliteCatalog::open(&self.cfg.join("t.db"))
     }
 
-    fn keys(&self) -> Result<Keys> {
-        wkey::cached_keys(&self.cfg, "t")
+    fn keys(&self) -> Result<Arc<WriterCredential>> {
+        Ok(Arc::new(self.catalog()?.prune_writer()?))
     }
 
     fn disk(&self) -> Result<&Path> {
@@ -111,19 +112,15 @@ impl Backup {
 
     async fn seed(&self, chunks: &[&[u8]]) -> Result<PackHash> {
         let catalog = self.catalog()?;
-        let key = catalog.public_key()?;
+        let key = catalog.backup_id()?;
         let scratch = Scratch::new(&self.cfg);
-        let mut builder = PackBuilder::new(&scratch)?;
-        let keys = self.keys()?;
-        for chunk in chunks {
-            builder.push(chunk, &keys.naming_key)?;
-        }
-        let (spool, proposal) = builder.finish(&[key])?;
+        let lock = std::sync::Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
+        let (spool, proposal) = testing::sealed(&catalog, &lock, &scratch, chunks)?;
         let dests = catalog.destinations()?;
         let ids: Vec<_> = dests.iter().map(|d| d.id).collect();
         for (dest, intent) in dests.iter().zip(catalog.propose_pack(&proposal, &ids)?) {
-            let store =
-                Store::open(dest.kind, &dest.target, &Namespace::of(&key))?.context("store")?;
+            let store = Store::open(dest.kind, &dest.target, &Namespace::format1(&key))?
+                .context("store")?;
             store_pack(&store, &spool).await?;
             catalog.record_pack_copy(intent.hash, dest.id, intent.attempt)?;
         }
@@ -131,8 +128,11 @@ impl Backup {
     }
 
     async fn run(&self) -> Result<i64> {
-        let keys = self.keys()?;
-        Ok(run(RunBackupRequest {
+        Ok(self.run_told().await?.version)
+    }
+
+    async fn run_told(&self) -> Result<RunBackupResult> {
+        Box::pin(run(RunBackupRequest {
             label: None,
             name: "t".into(),
             config_dir: self.cfg.clone(),
@@ -145,12 +145,9 @@ impl Backup {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock: CatalogLock::try_acquire(&self.cfg, "t")?,
-        })
-        .await?
-        .version)
+        }))
+        .await
     }
 
     async fn history(&self) -> Result<()> {
@@ -178,7 +175,7 @@ impl Backup {
                 min_dead_percent: 1,
                 max_repack: 0,
             },
-            &pass.publisher()?,
+            &pass.publisher(),
             &pass.outlets()?,
             None,
             |_| Ok(()),
@@ -189,12 +186,11 @@ impl Backup {
     }
 
     async fn repair(&self) -> Result<verify::VerifyReport> {
-        verify::verify(
+        Box::pin(verify::verify(
             &self.cfg,
             "t",
             Some(CatalogLock::try_acquire(&self.cfg, "t")?),
-            Some(self.keys()?),
-        )
+        ))
         .await
     }
 }
@@ -203,7 +199,7 @@ struct Pass<'a> {
     backup: &'a Backup,
     catalog: SqliteCatalog,
     recorder: Recorder,
-    key: Arc<CatalogKey>,
+    key: Arc<WriterCredential>,
     scratch: Scratch,
     stores: Vec<(Destination, String, Admitted)>,
 }
@@ -212,14 +208,12 @@ impl<'a> Pass<'a> {
     async fn new(backup: &'a Backup) -> Result<Self> {
         let lock = Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
         let catalog = backup.catalog()?;
-        let key = backup.keys()?.catalog_key;
+        let key = backup.keys()?;
         let scratch = Scratch::new(&backup.cfg);
         let recorder = Recorder::new(catalog.clone(), lock);
-        let namespace = Namespace::of(&catalog.public_key()?);
         let mut stores = Vec::new();
         for dest in catalog.destinations()? {
-            let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
-            let admitted = admit(&catalog, &dest, &store, &key).await?;
+            let admitted = Box::pin(admit(&catalog, recorder.lock.clone(), &dest)).await?;
             stores.push((dest.clone(), dest.label(), admitted));
         }
         Ok(Self {
@@ -232,15 +226,15 @@ impl<'a> Pass<'a> {
         })
     }
 
-    fn publisher(&self) -> Result<Publisher<'_>> {
-        Ok(Publisher {
+    fn publisher(&self) -> PruneContext<'_> {
+        PruneContext {
+            prior: None,
             recorder: &self.recorder,
             config_dir: &self.backup.cfg,
             name: "t",
             key: &self.key,
-            public_key: self.catalog.public_key()?,
             scratch: &self.scratch,
-        })
+        }
     }
 
     fn outlets(&self) -> Result<Vec<Outlet<'_>>> {
@@ -252,14 +246,14 @@ impl<'a> Pass<'a> {
                     name: label,
                     store: &at.store,
                     ident: dest.ident.context("marker")?,
-                    seen: at.seen,
+                    seen: dest.heads.floor.map_or(0, |f| f.0),
                 })
             })
             .collect()
     }
 
     async fn clean_catalog(&self, publish: bool) -> Result<Vec<HeadCleanupReport>> {
-        let publisher = self.publisher()?;
+        let publisher = self.publisher();
         let outlets = self.outlets()?;
         if publish {
             let result = publish_barriers(&publisher, &outlets).await?;
@@ -271,7 +265,7 @@ impl<'a> Pass<'a> {
     }
 
     async fn packs(&self, heads: &[HeadCleanupReport]) -> Result<PackDeleteReport> {
-        remove_retiring_packs(&self.publisher()?, &self.outlets()?, heads)
+        remove_retiring_packs(&self.publisher(), &self.outlets()?, heads)
             .await?
             .into_iter()
             .next()
@@ -443,9 +437,9 @@ async fn refused_packs_do_not_count_parked_receipts_as_given_up() -> Result<()> 
 async fn pack_delete_requires_both_acknowledgments_at_its_destination() -> Result<()> {
     let mixed = Mixed::new(&[false]).await?;
     let pass = Pass::new(&mixed.backup).await?;
-    publish_barriers(&pass.publisher()?, &pass.outlets()?).await?;
+    publish_barriers(&pass.publisher(), &pass.outlets()?).await?;
     Connection::open(pass.catalog.db_path())?.execute(
-        "UPDATE PublicationHeads SET retained = 0 WHERE gen < (SELECT max(gen) FROM PublicationHeads)", [],
+        "DELETE FROM Format1PublicationHeads WHERE gen < (SELECT max(gen) FROM Format1PublicationHeads)", [],
     )?;
     let report = pass.packs(&pass.clean_catalog(false).await?).await?;
     assert_eq!(report.kept, 1, "{report:?}");
@@ -536,12 +530,18 @@ async fn pack_delete_requests_publication_for_a_late_survivor_then_deletes() -> 
     catalog.hold_complete_versions(&[id])?;
     {
         let pass = Pass::new(&mixed.backup).await?;
-        let report = pass.packs(&pass.clean_catalog(false).await?).await?;
-        let generation = report
-            .publication_asked_for
-            .context("publication requested")?;
-        assert_eq!(u64::try_from(barrier(&catalog)?)?, generation);
-        assert_eq!(report.deleted, 0);
+        let heads = pass.clean_catalog(false).await?;
+        // The recorded loss already asks for the publication.
+        assert!(
+            heads.iter().all(|at| at
+                .reason
+                .as_deref()
+                .is_some_and(|why| why.contains("publication is still owed"))),
+            "{:?}",
+            heads.iter().map(|at| &at.reason).collect::<Vec<_>>()
+        );
+        let report = pass.packs(&heads).await?;
+        assert_eq!(report.deleted, 0, "{report:?}");
         mixed.kept()?;
     }
     let pass = Pass::new(&mixed.backup).await?;
@@ -568,8 +568,8 @@ async fn a_dead_pack_and_mixed_pack_delete_with_both_images_still_restorable() -
         assert!(!backup.path(hash)?.exists());
     }
     assert_eq!(barrier(&pass.catalog)?, 0);
-    for head in pass.catalog.retained_closures(pass.first()?.id)? {
-        check_recovery(&backup, head.publication.generation).await?;
+    for head in crate::engine::prune::testing::witnesses(&pass.catalog, pass.first()?.id)? {
+        check_recovery(&backup, head.generation).await?;
     }
     Ok(())
 }
@@ -577,14 +577,13 @@ async fn a_dead_pack_and_mixed_pack_delete_with_both_images_still_restorable() -
 async fn check_recovery(backup: &Backup, generation: u64) -> Result<()> {
     let cfg = backup.root.path().join(format!("recover-{generation}"));
     crate::engine::create::make_config_dir(&cfg)?;
-    Recovery::begin(&cfg, "t")?
-        .recover(
-            backup.targets.first().context("target")?,
-            Some(generation),
-            || Ok(Zeroizing::new(backup.mnemonic.to_string())),
-            crate::engine::recover::CONFIRMED,
-        )
-        .await?;
+    Box::pin(Recovery::begin(&cfg, "t")?.recover(
+        backup.targets.first().context("target")?,
+        Some(generation),
+        || Ok(Zeroizing::new(backup.mnemonic.clone())),
+        crate::engine::recover::CONFIRMED,
+    ))
+    .await?;
     assert!(select(&cfg, "t", None, Some(1)).is_err());
     for (version, bytes) in [(2, b"two".as_slice()), (3, b"three".as_slice())] {
         let into = backup
@@ -593,16 +592,16 @@ async fn check_recovery(backup: &Backup, generation: u64) -> Result<()> {
             .join(format!("restore-{generation}-{version}"));
         fs::create_dir(&into)?;
         let selection = select(&cfg, "t", None, Some(version))?.context("kept version")?;
-        let result = restore(
+        let result = Box::pin(restore(
             selection,
-            &backup.mnemonic,
+            crate::engine::recipients::parse_phrase(&backup.mnemonic)?,
             &RestoreOptions {
                 into: into.clone(),
                 overwrite: false,
                 wider_modes: false,
                 temp_dir: None,
             },
-        )
+        ))
         .await?;
         let dir = into.join(backup.src.strip_prefix("/")?);
         assert!(result.is_complete(), "{result:?}");
@@ -683,29 +682,16 @@ async fn pack_delete_proves_retained_pieces_again_after_head_cleanup() -> Result
     let pass = Pass::new(&mixed.backup).await?;
     let heads = pass.clean_catalog(true).await?;
     let id = pass.first()?.id;
-    let older = pass
-        .catalog
-        .retained_closures(id)?
+    let older = *crate::engine::prune::testing::witnesses(&pass.catalog, id)?
         .last()
-        .context("older witness")?
-        .publication;
+        .context("older witness")?;
     let mut lost = None;
-    let evidence = crate::engine::publish::visit_closure_objects(
-        (&mixed.backup.cfg, "t"),
-        &pass.scratch,
-        (id, older.generation, older.state_digest, older.manifest),
-        |object| {
-            if let ObjectKey::CatalogPiece(digest) = object {
-                lost = Some(digest.hash);
-            }
-            Ok(())
-        },
-    )
-    .await?;
-    assert!(matches!(
-        evidence,
-        crate::engine::publish::Evidence::Valid(())
-    ));
+    crate::engine::prune::testing::closure(&pass.catalog, id, older, |object| {
+        if let ObjectKey::CatalogPiece(digest) = object {
+            lost = Some(digest.hash);
+        }
+        Ok(())
+    })?;
     let hash = hex::encode(lost.context("retained piece")?);
     fs::remove_file(
         namespace_dir(mixed.backup.disk()?)?
@@ -718,16 +704,11 @@ async fn pack_delete_proves_retained_pieces_again_after_head_cleanup() -> Result
     assert_eq!(report.deleted, 0, "{report:?}");
     assert!(
         report
-            .kept_reason
+            .deferred_reason
             .context("closure loss")?
             .contains("closure object is lost")
     );
-    assert!(
-        pass.catalog
-            .retained_closures(id)?
-            .iter()
-            .all(|at| !at.valid)
-    );
+    assert!(crate::engine::prune::testing::fresh(&pass.catalog, id)?);
     mixed.kept()
 }
 
@@ -744,7 +725,7 @@ async fn pack_dispatch_isolated_and_routine_commands_never_send_pack_deletes() -
     let pass = Pass::new(&mixed.backup).await?;
     let heads = pass.clean_catalog(true).await?;
     mixed.kept()?;
-    let head = ObjectKey::Head(Generation::new(1)?);
+    let head = ObjectKey::Format1Head(testing::name(&catalog, 1)?.into());
     let digest = BlobDigest {
         hash: [42; 32],
         len: 1,
@@ -776,7 +757,7 @@ async fn another_markers_failed_publication_preserves_the_retiring_pack() -> Res
     let mixed = Mixed::new(&[false, true]).await?;
     let pass = Pass::new(&mixed.backup).await?;
     let id = pass.first()?.id;
-    let publisher = pass.publisher()?;
+    let publisher = pass.publisher();
     let outlets = pass.outlets()?;
     let prefix = remote_prefix(&mixed.backup, 1)?;
     mock::shared().0.add_hook(move |request, _| {
@@ -909,8 +890,9 @@ fn watch_survivor(
 async fn a_failed_survivor_range_requires_a_whole_pack_check_before_recording_loss() -> Result<()> {
     let backup = Backup::new(&[true])?;
     let original = backup.seed(&[KEPT, DEAD]).await?;
-    let extra = rand::random::<[u8; 8192]>();
-    fs::write(backup.src.join("extra"), extra)?;
+    // One chunk that reaches into a second block, so that KEPT is read by a range.
+    let extra: Vec<u8> = (0..256 * 1024).map(|_| rand::random()).collect();
+    fs::write(backup.src.join("extra"), &extra)?;
     let survivor = backup.seed(&[KEPT, &extra]).await?;
     backup.history().await?;
     backup.retire().await?;
@@ -1091,8 +1073,8 @@ async fn live_prune_repack_allowance_is_charged_only_below_the_threshold() -> Re
     let catalog = backup.catalog()?;
     reclaimed(&catalog, mixed)?;
     let marker = dest(&catalog)?;
-    for witness in catalog.retained_closures(marker.id)? {
-        check_recovery(&backup, witness.publication.generation).await?;
+    for witness in crate::engine::prune::testing::witnesses(&catalog, marker.id)? {
+        check_recovery(&backup, witness.generation).await?;
     }
     Ok(())
 }
@@ -1123,11 +1105,12 @@ async fn live_prune_reconciles_and_removes_a_stopped_first_pack_put() -> Result<
     let catalog = backup.catalog()?;
     let place = dest(&catalog)?;
     let scratch = Scratch::new(&backup.cfg);
-    let mut builder = PackBuilder::new(&scratch)?;
-    builder.push(DEAD, &backup.keys()?.naming_key)?;
-    let public = catalog.public_key()?;
-    let (spool, proposal) = builder.finish(&[public])?;
-    let store = Store::open(place.kind, &place.target, &Namespace::of(&public))?.context("disk")?;
+    let lock = std::sync::Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
+    let public = catalog.backup_id()?;
+    let (spool, proposal) = testing::sealed(&catalog, &lock, &scratch, &[DEAD])?;
+    drop(lock);
+    let store =
+        Store::open(place.kind, &place.target, &Namespace::format1(&public))?.context("disk")?;
     catalog.propose_pack(&proposal, &[place.id])?;
     store_pack(&store, &spool).await?;
     let path = backup.path(proposal.hash)?;
@@ -1183,7 +1166,7 @@ async fn deferred_prepared_cleanup_counts_stopped_intents_without_retiring_rows(
          WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
         [original.as_bytes().as_slice()],
     )?;
-    let publisher = pass.publisher()?;
+    let publisher = pass.publisher();
     let outlets = pass.outlets()?;
     let outlet = outlets.first().context("destination")?;
     let mut report = PackDeleteReport::default();
@@ -1202,8 +1185,8 @@ async fn deferred_prepared_cleanup_counts_stopped_intents_without_retiring_rows(
     prepared.defer("waiting for peer evidence", &mut report)?;
     assert_eq!(report.deferred, 2, "{report:?}");
     Connection::open(pass.catalog.db_path())?.execute(
-        "UPDATE HeldVersions SET seal_gen = (SELECT catalog_gen + 1 FROM Generations)",
-        [],
+        "UPDATE HeldVersions SET seal_gen = ?",
+        [i64::try_from(pass.catalog.catalog_generation()?)? + 1],
     )?;
     let report = pass.packs(&heads).await?;
     assert!(report.publication_asked_for.is_some(), "{report:?}");

@@ -25,19 +25,19 @@ const NOT_WITH_RECIPIENTS: [&str; 14] = [
 const LONG_ABOUT: &str = "Edit a backup configuration: add or remove directories, files, destinations and \
              recipients. Without a change, show the configuration, the recipients and the \
              backup reference.\n\n\
-             A recipient is a co-owner of the backup, not a reader: with their own phrase and \
+             A recipient added here is a co-owner of the backup: with their own phrase and \
              the backup reference, they can recover the catalog from a destination and \
              restore, and they hold the keys that name content and authenticate catalogs, with \
-             which they can also run the backup, publish its catalog and add or remove \
-             recipients. A backup has at most 16 recipients, the founding one included.\n\n\
+             which they can also run the backup, publish its catalog and add \
+             recipients. Only the founding words authorize removing a co-owner. A backup has at most 16 recipients, the founding one included.\n\n\
              --add-recipient takes the line `backup recipient` printed on the recipient's own \
-             machine, and asks for the phrase of an active recipient (yours), never theirs. \
-             Every live pack key is wrapped to them; no pack object is sent again. They can \
+             machine, and asks for the phrase of an active co-owner (yours), never theirs. \
+             Every live session key is wrapped to them; no pack object is sent again. They can \
              recover from a destination once a fresh catalog publication succeeds there. \
              `backup run`, `backup verify --repair` or a live `backup prune` can publish it. \
              Send them only the backup reference; they keep their own phrase.\n\n\
              --rm-recipient stops giving that recipient new keys. Removing is not revocation: \
-             it can still read what it could before, and it keeps the keys that authenticate \
+             it can still read what it could before, and it keeps its keys for old \
              catalogs. A separate backup made with a new phrase has different keys; it \
              does not invalidate old keys or copies. The founding recipient cannot be \
              removed.\n\n\
@@ -122,7 +122,7 @@ pub fn command() -> Command {
                 .value_name("RECIPIENT")
                 .help(
                     "Add a recipient by the line `backup recipient` printed for them \
-                     (backup-recipient-...); asks for the phrase of an active recipient",
+                     (backup-recipient-...); asks for the phrase of an active co-owner",
                 )
                 .conflicts_with_all(NOT_WITH_RECIPIENTS)
                 .conflicts_with("rm-recipient"),

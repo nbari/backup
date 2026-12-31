@@ -3,7 +3,7 @@
 use super::live::Event;
 use crate::{
     db::sqlite::{PackChecks, PackRead, PlannedPrune},
-    engine::{publish::Outlet, run::scan_worker_count, verify::Sample},
+    engine::{prune::Outlet, run::scan_worker_count, verify::Sample},
     storage::{BlobCopy, ObjectKey, check_pack},
     utils::format::{escaped_path, escaped_text},
 };

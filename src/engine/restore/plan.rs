@@ -1,14 +1,18 @@
 //! A restore's working set in SQLite. Locations are shared by all occurrences
 //! of a chunk. File progress and the names of closed staged files live here.
 
-use super::output::{Inode, Parked};
+use super::{
+    output::{Inode, Parked},
+    packs::Sealed,
+};
 
 mod sql;
 use crate::{
     db::sqlite::{CatalogConnection, SqliteCatalog},
+    format1::chunk::{MAX_ENCODING_LEN, MIN_ENCODING_LEN},
     storage::PackHash,
     utils::{
-        chunk::{ChunkHash, MAX_CHUNK_LEN, MIN_ENCODING_LEN, framed_len},
+        chunk::ChunkHash,
         hash::{BlobDigest, ContentId},
     },
 };
@@ -47,7 +51,7 @@ CREATE TABLE RestoreChunks (
 CREATE TABLE RestoreLocations (
     pack INTEGER, offset INTEGER, encoding INTEGER, chunk INTEGER,
     len INTEGER NOT NULL, hash BLOB NOT NULL, key_id INTEGER NOT NULL, seq INTEGER NOT NULL,
-    PRIMARY KEY(pack, offset, encoding)
+    codec INTEGER NOT NULL, PRIMARY KEY(pack, offset, encoding)
 ) WITHOUT ROWID;
 CREATE INDEX restore_location_lengths ON RestoreLocations(pack, offset, len);
 CREATE INDEX restore_by_encoding ON RestoreLocations(chunk, encoding, pack);
@@ -115,8 +119,7 @@ pub(super) struct Encoding {
     pub hash: ChunkHash,
     pub size: usize,
     pub digest: BlobDigest,
-    pub key: i64,
-    pub seq: u64,
+    pub sealed: Sealed,
 }
 
 pub(super) struct Occurrence {
@@ -418,8 +421,11 @@ impl Plan {
                         len: unsigned(row, 5)?,
                         hash: row.get(6)?,
                     },
-                    key: row.get(7)?,
-                    seq: unsigned(row, 8)?,
+                    sealed: Sealed {
+                        key_id: row.get(7)?,
+                        seq: unsigned(row, 8)?,
+                        codec: row.get(9)?,
+                    },
                 })
             },
         )? {
@@ -432,7 +438,7 @@ impl Plan {
         let bounds = params![
             pack.id,
             i64::try_from(MIN_ENCODING_LEN)?,
-            i64::try_from(framed_len(MAX_CHUNK_LEN))?,
+            i64::try_from(MAX_ENCODING_LEN)?,
             i64::try_from(pack.len)?
         ];
         self.conn()
@@ -890,8 +896,8 @@ mod tests {
         let plan = Plan::new(&catalog, scratch.path())?;
         plan.conn().execute_batch(
             "INSERT INTO RestoreChunks(chunk, hash, size) VALUES (1, zeroblob(32), 32);
-             INSERT INTO RestoreLocations VALUES (1, 99, 5, 1, 30, zeroblob(32), 1, 0);
-             INSERT INTO RestoreLocations VALUES (1, 100, 6, 1, 30, zeroblob(32), 1, 0);",
+             INSERT INTO RestoreLocations VALUES (1, 99, 5, 1, 30, zeroblob(32), 1, 0, 0);
+             INSERT INTO RestoreLocations VALUES (1, 100, 6, 1, 30, zeroblob(32), 1, 0, 0);",
         )?;
         let rows = plan
             .encodings(1, (100, i64::MIN), &(100..130))?

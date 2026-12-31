@@ -1,5 +1,5 @@
-//! A legacy installation is a `new` catalog folded into a standalone DELETE
-//! database. These commands roll back the original catalog in place.
+//! Interrupt a DELETE-journal transaction or the first switch to WAL.
+//! These commands must roll back the original catalog in place.
 #[path = "rollback_commands/crash.rs"]
 mod crash;
 #[path = "rollback_commands/terminal.rs"]
@@ -80,7 +80,7 @@ impl Backup {
             self.check_readers(false).await?;
         }
         let expected = crash::reference(&self.cfg, &self.root)?;
-        fs::remove_file(self.cfg.join("t.wkey"))?;
+        fs::remove_file(self.cfg.join("t.writer"))?;
         // Unlock reads only, after named admission and before the run opens
         // the writable pool. While this very run waits at its prompt, compare
         // the entire recovered file (all rows, including SQLite's own).
@@ -172,7 +172,7 @@ impl Backup {
 }
 
 #[tokio::test]
-async fn run_recovers_spilled_legacy_catalog_and_restores_both_versions() -> Result<()> {
+async fn run_recovers_spilled_catalog_and_restores_both_versions() -> Result<()> {
     let backup = Backup::new()?;
     success(&mut command(&backup.cfg, &["run", "t"]))?;
     fs::write(&backup.source, b"second and longer version")?;
@@ -194,7 +194,7 @@ async fn run_recovers_interrupted_first_wal_switch_through_linked_parent() -> Re
 }
 
 #[tokio::test]
-async fn run_recovers_first_wal_switch_of_legacy_recovery_installation() -> Result<()> {
+async fn run_recovers_first_wal_switch_of_recovered_catalog() -> Result<()> {
     let mut backup = Backup::new()?;
     success(&mut command(&backup.cfg, &["run", "t"]))?;
     backup.cfg = backup.root.join("recovered");
@@ -244,25 +244,25 @@ fn destination_enrollment_checks_the_matching_reader_gate() -> Result<()> {
 #[test]
 fn show_lists_other_backups_beside_an_unmarked_catalog_in_either_mode() -> Result<()> {
     let backup = Backup::new()?;
-    let legacy = backup.cfg.join("legacy.db");
-    Connection::open(&legacy)?.execute_batch("CREATE TABLE BackupVersions (version_id INTEGER)")?;
+    let unmarked = backup.cfg.join("unmarked.db");
+    Connection::open(&unmarked)?.execute_batch("CREATE TABLE unrelated (id INTEGER)")?;
     for mode in ["delete", "wal"] {
-        Connection::open(&legacy)?.pragma_update(None, "journal_mode", mode)?;
-        let before = fs::read(&legacy)?;
+        Connection::open(&unmarked)?.pragma_update(None, "journal_mode", mode)?;
+        let before = fs::read(&unmarked)?;
         let out = command(&backup.cfg, &["show"]).output()?;
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(String::from_utf8(out.stdout)?.contains("Backup: t"));
         let error = String::from_utf8(out.stderr)?;
         assert!(
-            error.contains("legacy.db") && error.contains("Not a backup catalog."),
+            error.contains("unmarked.db") && error.contains("Not a backup catalog."),
             "{error}"
         );
-        assert_eq!(fs::read(&legacy)?, before);
+        assert_eq!(fs::read(&unmarked)?, before);
         for sidecar in [
-            "legacy.db-wal",
-            "legacy.db-shm",
-            "legacy.db-journal",
-            "legacy.read",
+            "unmarked.db-wal",
+            "unmarked.db-shm",
+            "unmarked.db-journal",
+            "unmarked.read",
         ] {
             assert!(!backup.cfg.join(sidecar).try_exists()?, "{mode}, {sidecar}");
         }

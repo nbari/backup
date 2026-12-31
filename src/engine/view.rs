@@ -202,6 +202,75 @@ pub(crate) fn snapshot_in(
     })
 }
 
+/// List only the names authenticated by a browse credential. A names image
+/// contains neither destination holdings nor any path to a usable pack key.
+pub(crate) fn browse_snapshot(
+    names: &crate::format1::image::NamesImage,
+    wanted: Option<i64>,
+    scope: Option<(&Path, Reading)>,
+    file_id: Option<i64>,
+) -> Result<Snapshot> {
+    use anyhow::Context as _;
+    let mut selected = None;
+    for version in names.versions()?.rows() {
+        let version = version?;
+        if version.completed_at.is_some() && wanted.is_none_or(|id| id == version.id) {
+            selected = Some(version);
+        }
+    }
+    let v = selected.context("The names image has no such completed version")?;
+    let mut entries = Vec::new();
+    for item in names.entries(v.id)?.rows() {
+        let item = item?;
+        if item.kind == "file" && file_id.is_none_or(|id| id == item.id) {
+            entries.push(ViewEntry {
+                id: item.id,
+                path: item.path,
+                state: item.state,
+                torn: matches!(item.state, 1 | 3),
+                size: i64::try_from(item.size.context("File has no size")?)?,
+            });
+            if file_id.is_some() {
+                break;
+            }
+        }
+    }
+    let root = scope
+        .map(|(typed, reading)| {
+            path_named(typed, reading, |path| {
+                Ok(entries
+                    .iter()
+                    .any(|e| e.path.parent().is_some_and(|p| p.starts_with(path))))
+            })
+        })
+        .transpose()?;
+    if let Some(path) = &root {
+        entries.retain(|e| e.path.parent().is_some_and(|p| p.starts_with(path)));
+    }
+    let timestamp = v.effective_time();
+    Ok(Snapshot {
+        version: v.id,
+        timestamp,
+        history: Some(crate::db::sqlite::VersionDetails {
+            started_at: v.started_at,
+            scanned_at: v.scanned_at.context("Completed version not scanned")?,
+            completed_at: v.completed_at.context("Version not completed")?,
+            as_of: v.as_of,
+            label: v.label,
+            pinned: v.pinned,
+            system: v.system,
+            files_read: v.files_read.try_into()?,
+            files_carried: v.files_carried.try_into()?,
+            files_unread: v.files_unread.try_into()?,
+            files_torn: v.files_torn.try_into()?,
+            meta_omitted: v.meta_omitted.try_into()?,
+        }),
+        entries,
+        seals: Vec::new(),
+        root,
+    })
+}
+
 /// Whether each configured destination holds all the data of a version and
 /// has a published catalog that can restore it. `version` defaults to the
 /// latest completed one.
@@ -701,10 +770,9 @@ mod tests {
     // --- DB-backed integration tests ---
 
     use crate::db::sqlite::{ScanRecord, ScannedFile};
-    use x25519_dalek::{PublicKey, StaticSecret};
-
-    fn public_key() -> PublicKey {
-        PublicKey::from(&StaticSecret::from([7u8; 32]))
+    fn save_identity(catalog: &SqliteCatalog) -> Result<()> {
+        let db = rusqlite::Connection::open(catalog.db_path())?;
+        crate::db::sqlite::save_backup_id_in(&db, &crate::format1::sign::BackupId::parse(&[7; 32])?)
     }
 
     fn scanned(catalog: &SqliteCatalog, path: &str, hash: &str) -> Result<ScannedFile> {
@@ -720,7 +788,7 @@ mod tests {
     fn view_entries_returns_ids_and_scopes_to_subtree() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
-        catalog.save_public_key(&public_key())?;
+        save_identity(&catalog)?;
 
         let version = catalog.create_version()?;
         catalog.record_scan(
@@ -758,7 +826,7 @@ mod tests {
     fn a_version_is_looked_at_where_nothing_can_be_written() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
-        catalog.save_public_key(&public_key())?;
+        save_identity(&catalog)?;
         let version = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {
@@ -788,7 +856,7 @@ mod tests {
     fn file_path_at_version_is_version_aware() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
-        catalog.save_public_key(&public_key())?;
+        save_identity(&catalog)?;
 
         // v1: the file exists.
         let v1 = catalog.create_version()?;
@@ -844,7 +912,7 @@ mod tests {
     fn a_version_that_was_not_completed_is_not_shown() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
-        catalog.save_public_key(&public_key())?;
+        save_identity(&catalog)?;
         let v1 = catalog.create_version()?;
         catalog.record_scan(
             &ScanRecord {

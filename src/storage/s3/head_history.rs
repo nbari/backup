@@ -2,7 +2,7 @@
 //! tip nor a typed inventory (which skips foreign names) suffices here.
 
 use super::{S3Store, canary::valid_id, error::Op, names::Root, proof_xml::check_listing_proof};
-use crate::{storage::Generation, utils::format::escaped_text};
+use crate::utils::format::escaped_text;
 use anyhow::{Context, Result, bail, ensure};
 use jiff::Timestamp;
 use s3m_core::s3::actions::ListObjectVersions;
@@ -18,7 +18,7 @@ pub(crate) use archive::Version;
 mod tests;
 
 pub(crate) struct Head {
-    pub generation: Generation,
+    pub name: String,
     pub size: u64,
     pub modified: Timestamp,
     pub etag: String,
@@ -149,11 +149,11 @@ impl Entry {
                 "delete marker or extra version at {}",
                 escaped_text(key)
             );
-            let generation = root
-                .generation(key)
+            let name = root
+                .head_name(key)
                 .map_err(|_| anyhow::anyhow!("unrecognized head name"))?;
             Ok(Observation::Version(Head {
-                generation,
+                name: name.to_string(),
                 size: item.size.context("missing head size")?,
                 modified,
                 etag: item
@@ -276,10 +276,11 @@ impl S3Store {
                 return self
                     .current_heads(&prefix, |entry| {
                         observe(Observation::Current(Head {
-                            generation: self
+                            name: self
                                 .root()
-                                .generation(&entry.key)
-                                .map_err(|_| anyhow::anyhow!("unrecognized current head name"))?,
+                                .head_name(&entry.key)
+                                .map_err(|_| anyhow::anyhow!("unrecognized current head name"))?
+                                .to_string(),
                             size: entry.size,
                             modified: entry.modified.parse()?,
                             etag: entry.etag,

@@ -154,7 +154,7 @@ impl Backup {
         fs::create_dir(&into)?;
         let report = restore(
             select(&self.cfg, "t", None, Some(2))?.context("kept version")?,
-            &bip39::Mnemonic::parse(&self.phrase)?,
+            crate::engine::recipients::parse_phrase(&self.phrase)?,
             &RestoreOptions {
                 temp_dir: None,
                 into: into.clone(),

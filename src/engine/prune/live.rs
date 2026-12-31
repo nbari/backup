@@ -11,7 +11,7 @@ use crate::{
     db::sqlite::{OrphanSummary, PackChecks, PackRead, PlannedPrune, RepackLimits, SqliteCatalog},
     engine::{
         lock::CatalogLock,
-        publish::{self, Evidence, Outlet, Published, Publisher, Troubles},
+        prune::{Context as PruneContext, Outlet, Published, Troubles},
         write::Recorder,
     },
     storage::spool::Scratch,
@@ -80,6 +80,7 @@ pub(crate) struct DestinationSummary {
     pub cancelled: u64,
     pub bytes: u64,
     pub kept_packs: u64,
+    pub preserved_packs: u64,
     pub deferred_packs: u64,
     pub locked: Option<String>,
     pub locked_count: usize,
@@ -152,6 +153,16 @@ impl Summary {
         Ok(())
     }
 
+    fn report_refused(&mut self, refused: &[preflight::Refused]) {
+        self.destinations
+            .extend(refused.iter().map(|at| DestinationSummary {
+                id: at.id,
+                label: at.label.clone(),
+                reasons: vec![format!("nothing deleted there: {}", at.reason)],
+                ..Default::default()
+            }));
+    }
+
     fn pending(&self) -> bool {
         self.retention_pending.is_some()
             || self.destinations.iter().any(|at| !at.reasons.is_empty())
@@ -186,14 +197,15 @@ pub(crate) async fn abandon(
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
     mut emit: impl FnMut(Event<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut recipient = sweep::Recipient::new(ask);
-    let mut admitted = preflight::open(
+    // Making the missing file again needs the words; the rest does not.
+    super::super::wkey::restored_writer(&lock.read_catalog()?, &lock, request.name, ask)
+        .map(drop)?;
+    let mut admitted = Box::pin(preflight::open(
         request.config,
         request.name,
         request.admin,
         lock.clone(),
-        |catalog| recipient.unlock(request.name, catalog),
-    )
+    ))
     .await?;
     let directory = scratch_directory(request.config)?;
     let clock: crate::storage::retention::Clock = Arc::new(std::time::SystemTime::now);
@@ -209,12 +221,12 @@ pub(crate) async fn abandon(
     ensure!(gate.binding(dest).is_some(), "{} is not versioned", at.name);
     let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
     crate::db::sqlite::pack_reads::ingest(catalog.db_path());
-    let publisher = Publisher {
+    let publisher = PruneContext {
+        prior: None,
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: request.config,
         name: request.name,
         key: &admitted.key,
-        public_key: admitted.public,
         scratch: &Scratch::ready(directory.path())?,
     };
     let site = super::delete::Qualified::new(&catalog, &publisher, at, Some(&gate))?
@@ -266,7 +278,7 @@ pub(crate) async fn run(
     ) {
         emit(Event::Phase(&format!(
             "Unfinished or unreadable canary attempt: keep {} and retry prune. \
-             If it cannot resume, see \"Prune canary journal\" in the README.",
+             If it cannot resume, see https://backup.sh/docs/guides/keep-versions/#keep-the-prune-journal.",
             crate::utils::format::escaped_path(&staging)
         )))?;
     }
@@ -292,6 +304,19 @@ fn authorize(
     Ok(window)
 }
 
+/// The request without its policy when a destination was refused: a policy
+/// needs every destination. What earlier prunes and publications left can
+/// still go where nothing stands in the way.
+fn without_policy<'a>(
+    request: &Request<'a>,
+    admitted: &preflight::Admitted,
+    policy: &'a Retention,
+    now: Timestamp,
+) -> Option<Request<'a>> {
+    let waits = !admitted.refused.is_empty() && Selection::new(request.policy, now).active();
+    waits.then_some(Request { policy, ..*request })
+}
+
 async fn run_locked(
     request: &Request<'_>,
     lock: Arc<CatalogLock>,
@@ -308,29 +333,30 @@ async fn run_locked(
         ..Default::default()
     };
     let window = authorize(request, &lock.read_catalog()?, now, &mut summary, &mut emit)?;
-    let mut recipient = sweep::Recipient::new(ask);
+    let prior = super::PriorReader::with_writer(&lock, request.name, ask)?;
     emit(Event::Phase("Checking prune destinations"))?;
-    let mut admitted = preflight::open(
-        request.config,
-        request.name,
-        request.admin,
-        lock.clone(),
-        |catalog| recipient.unlock(request.name, catalog),
-    )
-    .await?;
+    let opened = preflight::open(request.config, request.name, request.admin, lock.clone());
+    let mut admitted = Box::pin(opened).await?;
     let directory = scratch_directory(request.config)?;
     let scratch = Scratch::ready(directory.path())?;
     let inspected = admitted.inspect(directory.path(), &clock).await?;
     let key = admitted.key.clone();
-    let publisher = Publisher {
+    let publisher = PruneContext {
+        prior: Some(&prior),
         recorder: &Recorder::new(admitted.catalog.clone(), lock.clone()),
         config_dir: request.config,
         name: request.name,
         key: &key,
-        public_key: admitted.public,
         scratch: &scratch,
     };
     let mut prepared_mark = None;
+    admitted.note_versioned(&lock);
+    // Even an otherwise clean prune must discover a pack that has come back
+    // before treating a recorded loss as accepted for this invocation.
+    probe_returned(&mut admitted, &publisher).await?;
+    let postponed = Retention::default();
+    let limited = without_policy(request, &admitted, &postponed, now);
+    let request = limited.as_ref().unwrap_or(request);
     let clean = already_clean(
         request,
         &admitted,
@@ -342,11 +368,7 @@ async fn run_locked(
     .await?;
     describe_buckets(&admitted, inspected.as_ref(), clean.is_some(), &mut emit)?;
     if let Some(clean) = clean {
-        crate::db::sqlite::pack_reads::ingest(admitted.catalog.db_path());
-        summary.report_selection(admitted.catalog.retained_selection()?, false, &mut emit)?;
-        summary.destinations = clean.destinations;
-        report_zero_reads(&admitted, &mut summary, &mut emit)?;
-        return emit(Event::Summary(&summary));
+        return report_clean(&admitted, &mut summary, clean, &mut emit);
     }
     emit(Event::BeforePackChecks)?;
     let check_file = tempfile::NamedTempFile::new_in(directory.path())?;
@@ -357,6 +379,7 @@ async fn run_locked(
     prove_content(
         ContentPreflight {
             request,
+            publisher: &publisher,
             admitted: &admitted,
             directory: directory.path(),
             now,
@@ -378,28 +401,86 @@ async fn run_locked(
     )
     .await?
     else {
-        return Ok(());
+        return preflight::refusal(&admitted.refused).map_or(Ok(()), Err);
     };
+    note_create_proofs(&admitted, &lock)?;
+    if limited.is_some() {
+        summary.retention_pending = Some("a destination was refused; retention not applied".into());
+    }
     // Read dates are advisory. Leave their journal and the catalog alone
     // until prune has passed the deletion preflight.
     admitted.recheck().await?;
     let catalog = admitted.open_for_prune()?;
     let recorder = Recorder::new(catalog.clone(), lock);
-    let publisher = Publisher {
+    let publisher = PruneContext {
         recorder: &recorder,
         key: &admitted.key,
         ..publisher
     };
     let outlets = admitted.outlets()?;
-    let mut prune = Prune::new(&publisher, &outlets, &catalog, recipient);
+    let mut prune = Prune::new(&publisher, &outlets, &catalog);
     summary.destinations = std::mem::take(&mut prune.summary.destinations);
     prune.summary = summary;
     prune.checks = checks.as_ref();
+    prune.refused = &admitted.refused;
     // What was removed before a later step failed is still told.
-    let done = prune
-        .execute(request, now, &mut emit, prepared_mark, history.as_ref())
-        .await;
+    let done =
+        Box::pin(prune.execute(request, now, &mut emit, prepared_mark, history.as_ref())).await;
     prune.finish(history.as_ref(), done, &mut emit)
+}
+
+/// A canary is created under the same condition as a probe: the publications
+/// of this prune need none where it was not locked.
+fn note_create_proofs(admitted: &preflight::Admitted, lock: &CatalogLock) -> Result<()> {
+    for at in admitted.outlets()? {
+        if !matches!(at.store, crate::storage::Store::S3(s3) if s3.canary_lock().is_some()) {
+            at.store.note_create_proof(&lock.create_proofs);
+        }
+    }
+    Ok(())
+}
+
+fn report_clean(
+    admitted: &preflight::Admitted,
+    summary: &mut Summary,
+    clean: Summary,
+    emit: &mut impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
+    crate::db::sqlite::pack_reads::ingest(admitted.catalog.db_path());
+    summary.report_selection(admitted.catalog.retained_selection()?, false, emit)?;
+    summary.destinations = clean.destinations;
+    report_zero_reads(admitted, summary, emit)?;
+    emit(Event::Summary(summary))
+}
+
+async fn probe_returned(
+    admitted: &mut preflight::Admitted,
+    publisher: &PruneContext<'_>,
+) -> Result<()> {
+    if admitted.catalog.any_prune_loss()? {
+        let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
+        if crate::engine::write::probe_losses(&catalog, publisher.recorder.lock.clone()).await? {
+            // A rediscovered copy can complete a version again: seal it
+            // before the publication that credits it.
+            let ids = catalog
+                .destinations()?
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>();
+            catalog.hold_complete_versions(&ids)?;
+            let publication = PruneContext {
+                recorder: &Recorder::new(catalog.clone(), publisher.recorder.lock.clone()),
+                ..*publisher
+            }
+            .publish(false)
+            .await?;
+            // Without a confirmed publication of these copies nothing goes
+            // at that destination, and no policy applies anywhere.
+            admitted.refuse(publication.troubles)?;
+            admitted.refresh_after_publication().await?;
+        }
+    }
+    Ok(())
 }
 
 fn report_plan(
@@ -480,6 +561,7 @@ async fn check_canaries(
             }
         }
         let counted = count_all(&admitted.catalog, &outlets, Some(&gate), summary);
+        summary.report_refused(&admitted.refused);
         summary.selection_deferred = Selection::new(request.policy, now).active();
         emit(Event::Summary(summary))?;
         ensure!(!summary.pending(), "Cannot prove deletion.");
@@ -492,6 +574,7 @@ async fn check_canaries(
 }
 
 struct ContentPreflight<'a> {
+    publisher: &'a PruneContext<'a>,
     request: &'a Request<'a>,
     admitted: &'a preflight::Admitted,
     directory: &'a Path,
@@ -508,6 +591,7 @@ async fn prove_content(
     let ContentPreflight {
         request,
         admitted,
+        publisher,
         directory,
         now,
         checks,
@@ -548,6 +632,8 @@ async fn prove_content(
                         .needs_pack_proof(&outlets, &mut summary.orphans)
                         .await?
                 {
+                    heads::witness_losses(&admitted.catalog, publisher, &outlets, &proof.plan)
+                        .await?;
                     content::prove(&proof.plan, checks, &outlets, resuming, content, emit).await?;
                     proof.verified = true;
                 }
@@ -699,12 +785,12 @@ impl PreparedMark {
 async fn already_clean(
     request: &Request<'_>,
     admitted: &preflight::Admitted,
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     now: Timestamp,
     expired: u64,
     prepared_mark: &mut Option<PreparedMark>,
 ) -> Result<Option<Summary>> {
-    if admitted.raised_tip()
+    if !admitted.refused.is_empty()
         || !preflight::qualified::only_receipts(&preflight::staging(request.config, request.name))?
     {
         return Ok(None);
@@ -753,21 +839,20 @@ async fn already_clean(
 }
 
 pub(super) struct Prune<'a> {
-    publisher: &'a Publisher<'a>,
+    publisher: &'a PruneContext<'a>,
     outlets: &'a [Outlet<'a>],
     r2: BTreeSet<i64>,
     catalog: &'a SqliteCatalog,
     pub(super) summary: Summary,
-    recipient: sweep::Recipient<'a>,
     checks: Option<&'a PackChecks>,
+    refused: &'a [preflight::Refused],
 }
 
 impl<'a> Prune<'a> {
     pub(super) fn new(
-        publisher: &'a Publisher<'a>,
+        publisher: &'a PruneContext<'a>,
         outlets: &'a [Outlet<'a>],
         catalog: &'a SqliteCatalog,
-        recipient: sweep::Recipient<'a>,
     ) -> Self {
         Self {
             publisher,
@@ -778,8 +863,8 @@ impl<'a> Prune<'a> {
                 .map(|at| at.dest_id)
                 .collect(),
             catalog,
-            recipient,
             checks: None,
+            refused: &[],
             summary: Summary {
                 destinations: outlets.iter().map(DestinationSummary::at).collect(),
                 ..Default::default()
@@ -800,8 +885,12 @@ impl<'a> Prune<'a> {
             }
         }
         let counted = count_all(self.catalog, self.outlets, history, &mut self.summary);
+        self.summary.report_refused(self.refused);
         emit(Event::Summary(&self.summary))?;
         done?;
+        if let Some(error) = preflight::refusal(self.refused) {
+            return Err(error);
+        }
         anyhow::ensure!(!self.summary.pending(), "Prune has work pending.");
         counted
     }
@@ -868,7 +957,12 @@ impl<'a> Prune<'a> {
             // A version-bound attempt cannot be superseded under this
             // lock. Only settlement removes it from the pending set.
             // Nothing may remain except this pass's exact R2 refusals.
-            if !may_continue
+            if (!may_continue
+                && !self
+                    .summary
+                    .destinations
+                    .iter()
+                    .any(|d| d.preserved_packs > 0))
                 || !super::delete::pending_matches_locks(self.catalog, self.outlets)?
                 || !self.work_settled()?
                 || self.summary.pending()
@@ -885,12 +979,18 @@ impl<'a> Prune<'a> {
                 self.summary.retention_pending = Some(format!("{error:#}"));
                 return Ok(());
             }
-            if let Err(error) = self.retire(request, now, prepared_mark, emit).await {
+            if let Err(error) = Box::pin(self.retire(request, now, prepared_mark, emit)).await {
                 self.summary.retention_pending = Some(format!("{error:#}"));
-                return Ok(());
+                // The others still clean up what earlier work left, unless
+                // this invocation has done so already.
+                match error.downcast::<repack::BaselineRefused>() {
+                    Ok(refused) if !old_work => stopped.extend(refused.0),
+                    _ => return Ok(()),
+                }
+            } else {
+                #[cfg(test)]
+                super::fault::check(super::fault::Point::AfterMark)?;
             }
-            #[cfg(test)]
-            super::fault::check(super::fault::Point::AfterMark)?;
         }
         emit(Event::Phase(
             "Publishing retention barriers and reclaiming objects",
@@ -913,6 +1013,7 @@ impl<'a> Prune<'a> {
             &RepackLimits::default(),
             now,
         )?;
+        heads::witness_losses(self.catalog, self.publisher, self.outlets, &plan.plan).await?;
         checks.use_for_resume(&plan.plan)?;
         for at in self.outlets {
             repack::inventory(plan.plan.inventory(plan.file.path())?, at)
@@ -951,11 +1052,21 @@ impl<'a> Prune<'a> {
     }
 
     fn work_settled(&self) -> Result<bool> {
-        for at in self.outlets {
+        for (at, summary) in self.outlets.iter().zip(&self.summary.destinations) {
             if !self.r2.contains(&at.dest_id)
                 && self.catalog.prune_work_pending(at.dest_id, at.ident)?
             {
-                return Ok(false);
+                // These exact remaining retirements passed this call's
+                // proof and must stay, even if absent at the destination.
+                // No unanswered send or pending publication is exempt.
+                if summary.preserved_packs == 0
+                    || self.catalog.prune_input_pending(at.dest_id)?
+                    || self.catalog.archival_pending(at.ident)?
+                    || !self.catalog.prune_barrier_met(at.dest_id)?
+                    || self.catalog.retiring_count(at.dest_id)? != summary.preserved_packs
+                {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -1011,6 +1122,10 @@ impl<'a> Prune<'a> {
             }
         }
         let work = prepared.plan.has_work();
+        if work {
+            heads::witness_losses(self.catalog, self.publisher, self.outlets, &prepared.plan)
+                .await?;
+        }
         if work
             && let Some(checks) = self.checks
             && !prepared.verified
@@ -1043,7 +1158,7 @@ impl<'a> Prune<'a> {
             .as_mut()
             .context("Missing prune content report")?;
         content.kept_content_verified = false;
-        self.summary.versions = repack::retire(
+        self.summary.versions = Box::pin(repack::retire(
             || {
                 self.catalog
                     .resume_retention_mark(prepared.file.path(), &prepared.plan)?
@@ -1055,7 +1170,7 @@ impl<'a> Prune<'a> {
             self.checks,
             |_| Ok(()),
             &mut self.summary.orphans,
-        )
+        ))
         .await?;
         content.kept_content_verified = self.checks.is_some();
         Ok(())
@@ -1115,12 +1230,16 @@ impl<'a> Prune<'a> {
     ) -> Result<bool> {
         let headless = self.catalog.never_published()?;
         let mut failures: Vec<_> = stopped.iter().chain(publications).cloned().collect();
+        // These destinations keep their own objects, and no pack goes anywhere
+        // while there is one (`clean_packs`).
+        let mut aside: BTreeSet<i64> = failures.iter().map(|(id, _)| *id).collect();
         let base = self.publisher.scratch.directory();
         if let Some(gate) = history {
             self.check_heads(gate, &mut failures).await?;
         }
         let heads =
             heads::remove_with_history(self.publisher, self.outlets, &failures, history).await;
+        aside.extend(heads.iter().filter(|h| h.stops_here).map(|h| h.dest_id));
         #[cfg(test)]
         super::fault::check(super::fault::Point::BeforeSweep)?;
         let mut blocked = None;
@@ -1165,16 +1284,7 @@ impl<'a> Prune<'a> {
                 summary.reasons.push(reason);
                 true
             } else {
-                !headless
-                    && Self::sweep_at(
-                        self.publisher,
-                        at,
-                        head,
-                        summary,
-                        &mut self.recipient,
-                        history,
-                    )
-                    .await
+                !headless && Self::sweep_at(self.publisher, at, head, summary, history).await
             };
             if proof_failed && blocked.is_none() {
                 blocked = Some(format!("pack deletion waits for proof at {}", at.name));
@@ -1199,6 +1309,7 @@ impl<'a> Prune<'a> {
         }
         let withheld = waiting && blocked.is_none();
         if !withheld {
+            let blocked = blocked.or_else(|| self.set_aside(&aside));
             retry |= self.clean_packs(&heads, blocked, headless, history).await?;
         }
         if let Some(gate) = history {
@@ -1212,6 +1323,23 @@ impl<'a> Prune<'a> {
         Ok(retry)
     }
 
+    /// Why no pack may go anywhere: a destination that was refused at the
+    /// start of this prune, or set aside since. The credit on record from
+    /// before says nothing of what is there now. It stays on record, unused.
+    fn set_aside(&self, aside: &BTreeSet<i64>) -> Option<String> {
+        let refused = self.refused.iter().map(|at| at.label.as_str()).next();
+        refused
+            .or_else(|| {
+                self.outlets
+                    .iter()
+                    .find(|at| aside.contains(&at.dest_id))
+                    .map(|at| at.name)
+            })
+            .map(|name| format!("pack deletion waits for proof at {name}"))
+    }
+
+    /// The only way to a pack delete: a new prune, a restart and the intents
+    /// of a stopped one all pass here. `blocked` keeps every pack.
     async fn clean_packs(
         &mut self,
         heads: &[heads::HeadCleanupReport],
@@ -1222,6 +1350,7 @@ impl<'a> Prune<'a> {
         let mut retry = false;
         let mut prepared = Vec::with_capacity(self.outlets.len());
         let initial_block = blocked.clone();
+        let waits = |at: &Outlet<'_>| format!("pack deletion waits for proof at {}", at.name);
         let pack_work = self.has_pack_work()?;
         for (at, head) in self.outlets.iter().zip(heads) {
             let mut report = packs::PackDeleteReport::default();
@@ -1258,22 +1387,23 @@ impl<'a> Prune<'a> {
                 }
                 .await;
                 report.deferred_reason = match presence {
-                    Ok(None) => None,
-                    Ok(Some(failure)) => Some(failure.message),
+                    Ok(()) => None,
                     Err(error) => Some(format!("retained closure presence: {error:#}")),
                 };
             }
             if (report.kept_reason.is_some() || report.deferred_reason.is_some())
                 && blocked.is_none()
             {
-                blocked = Some(format!("pack deletion waits for proof at {}", at.name));
+                blocked = Some(waits(at));
             }
             retry |= report.publication_asked_for.is_some();
             prepared.push((plan, report));
         }
-        if let (Some(reason), Some(gate)) = (&blocked, history) {
+        if let Some(gate) = history {
             for at in self.outlets {
-                if gate.binding(at.dest_id).is_some() {
+                if gate.binding(at.dest_id).is_some()
+                    && let Some(reason) = &blocked
+                {
                     super::delete::withhold(self.catalog, at, "pack", reason)?;
                 }
             }
@@ -1296,6 +1426,7 @@ impl<'a> Prune<'a> {
             summary.given_up += report.intents_given_up;
             summary.bytes += report.deleted_bytes;
             summary.kept_packs = report.kept;
+            summary.preserved_packs = report.preserved;
             summary.deferred_packs = report.deferred;
             summary.deferred_names(&report.unbound);
             summary.reasons.extend(report.kept_reason);
@@ -1305,17 +1436,14 @@ impl<'a> Prune<'a> {
     }
 
     async fn sweep_at(
-        publisher: &Publisher<'_>,
+        publisher: &PruneContext<'_>,
         at: &Outlet<'_>,
         head: &heads::HeadCleanupReport,
         summary: &mut DestinationSummary,
-        recipient: &mut sweep::Recipient<'_>,
         history: Option<&preflight::history::Gate>,
     ) -> bool {
         let mut report = sweep::CatalogSweepReport::default();
-        if let Err(error) =
-            sweep::sweep_at(publisher, at, head, &mut report, recipient, history).await
-        {
+        if let Err(error) = sweep::sweep_at(publisher, at, head, &mut report, history).await {
             report.reason = Some(format!("{error:#}"));
         }
         summary.catalog += report.removed;
@@ -1324,9 +1452,7 @@ impl<'a> Prune<'a> {
         summary.pinned = report.kept;
         summary.young = report.deferred_young;
         summary.foreign_heads = summary.foreign_heads.max(report.deferred_heads);
-        let failed = report.reason.is_some()
-            && report.deferred_heads == 0
-            && !report.locked_closure_unreadable;
+        let failed = report.reason.is_some() && (head.kept_invalid == 0 || head.kept_newer != 0);
         if let Some(reason) = report.reason {
             summary.reasons.push(if report.started {
                 format!("catalog sweep: {reason}")
@@ -1339,7 +1465,7 @@ impl<'a> Prune<'a> {
 }
 
 pub(super) async fn publish_barriers(
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlets: &[Outlet<'_>],
     budget: &mut u8,
 ) -> Result<Published> {
@@ -1360,7 +1486,7 @@ pub(super) async fn publish_barriers(
             break;
         }
         *budget -= 1;
-        let result = publish::publish(publisher, &selected).await?;
+        let result = publisher.publish(true).await?;
         let okay = !result.reached.is_empty();
         #[cfg(test)]
         if okay {
@@ -1375,33 +1501,11 @@ pub(super) async fn publish_barriers(
     Ok(total)
 }
 
-async fn barrier_at(publisher: &Publisher<'_>, outlet: &Outlet<'_>) -> Result<bool> {
+async fn barrier_at(publisher: &PruneContext<'_>, outlet: &Outlet<'_>) -> Result<bool> {
     let id = outlet.dest_id;
-    let retained = publisher
-        .recorder
-        .call(move |catalog| catalog.retained_closures(id))
-        .await?;
-    for witness in retained.into_iter().filter(|at| at.valid) {
-        match publish::credited_closure(
-            (publisher.config_dir, publisher.name),
-            publisher.scratch,
-            witness.publication,
-        )
-        .await
-        {
-            Evidence::Valid(_) => {}
-            Evidence::Lost => {
-                let generation = witness.publication.generation;
-                publisher
-                    .recorder
-                    .call(move |catalog| catalog.invalidate_retained(id, generation))
-                    .await?;
-            }
-            Evidence::Unread(err) => return Err(err),
-        }
-    }
-    Ok(!publisher
-        .recorder
-        .call(move |catalog| catalog.prune_barrier_met(id))
-        .await?)
+    publisher.recorder.call(move|db|{
+        let pending=!db.prune_barrier_met(id)?;
+        ensure!(!pending || db.latest_version()?.is_some() || db.never_published()?,"A catalog with published heads and no completed version cannot publish a retained witness");
+        Ok(pending)
+    }).await
 }

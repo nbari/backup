@@ -69,8 +69,7 @@ impl S3Store {
             .await
     }
 
-    /// A stable name-cursor listing for head names, without requiring age metadata.
-    pub(super) async fn list_names<E: From<S3Error>>(
+    async fn list_names<E: From<S3Error>>(
         &self,
         prefix: &str,
         max_keys: u32,
@@ -435,7 +434,7 @@ impl S3Store {
 mod tests {
     use super::super::proof_xml::mixed_content;
     use super::*;
-    use crate::storage::{BlobStore, Generation, ObjectFamily};
+    use crate::storage::{BlobStore, ObjectFamily};
     use anyhow::Result;
 
     fn page(xml: &str) -> Result<ListBucketResult> {
@@ -570,12 +569,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s3_xml_contradictory_pages_fail_highest_and_inventory() -> Result<()> {
+    async fn s3_xml_contradictory_pages_fail_listing_and_inventory() -> Result<()> {
         use super::super::{mock::Reply, tests::store};
         let (mock, store) = store().await?;
-        let head = Generation::new(20)?;
-        store.put(&ObjectKey::Head(head), b"head").await?;
-        assert_eq!(store.highest().await?, Some(head));
+        let head = crate::storage::test_head(20)?;
+        store.create_bytes(&head, b"head").await?;
+        store.inventory(ObjectFamily::Heads, |_| Ok(())).await?;
         for field in [
             "<NextMarker>more</NextMarker>",
             "<NextKeyMarker>more</NextKeyMarker>",
@@ -595,7 +594,7 @@ mod tests {
                      <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>{field}</ListBucketResult>"
                 )).into())
             });
-            assert!(store.highest().await.is_err(), "{field}");
+            assert!(store.list_packs().await.is_err(), "{field}");
             assert!(
                 store
                     .inventory(ObjectFamily::Heads, |_| anyhow::bail!(

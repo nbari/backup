@@ -18,7 +18,7 @@ pub(in crate::db::sqlite) const SCHEMA: &str = "
 CREATE TABLE Format1Publications (
     gen INTEGER PRIMARY KEY CHECK (gen BETWEEN 1 AND 4611686018427387904),
     term INTEGER NOT NULL CHECK (term BETWEEN 1 AND 4294967295),
-    term_salt BLOB NOT NULL CHECK (length(term_salt) = 32),
+    term_salt BLOB CHECK (length(term_salt) = 32),
     epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295),
     parent BLOB NOT NULL CHECK (length(parent) = 32),
     published_at INTEGER NOT NULL,
@@ -38,7 +38,7 @@ CREATE TABLE Format1PublicationHeads (
     manifest_len INTEGER CHECK (manifest_len BETWEEN 114 AND 1099511627776),
     baseline_hash BLOB CHECK (length(baseline_hash) = 32),
     stage TEXT UNIQUE,
-    state TEXT NOT NULL CHECK (state IN ('pending', 'acknowledged', 'cancelled')),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'acknowledged', 'cancelled', 'adopted')),
     sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
     PRIMARY KEY (dest_id, gen),
     CHECK ((stage IS NULL) = (head IS NULL) AND (stage IS NULL) = (baseline_hash IS NULL)),
@@ -66,9 +66,9 @@ CREATE TABLE Format1Removals (
 ";
 
 pub(crate) const GENERATION_HIGHWATER: &str =
-    "SELECT max(COALESCE((SELECT max(gen) FROM Publications),0),
-                COALESCE((SELECT max(gen) FROM Format1Publications),0),
+    "SELECT max(COALESCE((SELECT max(gen) FROM Format1Publications),0),
                 COALESCE((SELECT max(floor_gen) FROM Destinations),0),
+                COALESCE((SELECT max(floor_gen) FROM RemovedDestinations),0),
                 COALESCE((SELECT seen_gen FROM Format1State WHERE one=1),0))";
 
 pub(crate) struct Reserved {
@@ -90,6 +90,16 @@ pub(crate) struct RecordedHead {
     pub stage: Option<String>,
 }
 
+/// What a head at a destination is to this catalog ([`super::SqliteCatalog::own_head`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnHead {
+    /// Its exact bytes are on record for that destination.
+    Recorded,
+    /// It is of a publication this catalog knows from elsewhere.
+    OnLine,
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DestinationFloor {
     pub id: DestinationId,
@@ -107,7 +117,121 @@ pub(crate) struct HeadIntent<'a> {
     pub pieces: &'a [(BlobDigest, bool)],
 }
 
+impl super::SqliteCatalog {
+    /// A recovered catalog contains the acknowledged line, not copies of
+    /// every old head. The authenticated publication must match *all* of
+    /// that ancestor's fields. This confers no destination credit.
+    pub(crate) fn on_publication_line<W: Copy>(
+        &self,
+        head: &crate::format1::head::AdmittedHead<'_, W>,
+    ) -> Result<bool> {
+        self.matches_ancestor(head.binding(), head.publication())
+    }
+
+    pub(crate) fn matches_ancestor(
+        &self,
+        binding: crate::format1::manifest::ManifestBinding,
+        publication: crate::format1::head::Publication,
+    ) -> Result<bool> {
+        Ok(self.pool.get()?.query_one(
+            "SELECT EXISTS(
+              SELECT 1 FROM Format1Publications
+              WHERE acknowledged AND gen=?1 AND term=?2 AND epoch=?3
+              AND image_commitment=?4 AND parent=?5 AND coalesce(latest_version,0)=?6
+            )",
+            params![
+                i64::try_from(binding.generation.get())?,
+                binding.term.get(),
+                binding.epoch.get(),
+                publication.commitment.as_bytes(),
+                publication.parent.map_or([0; 32], |hash| *hash.as_bytes()),
+                i64::try_from(publication.version)?,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// What an authenticated head found at `dest` is to this catalog: the one
+    /// comparison that the fence of a writer and a check share.
+    ///
+    /// A recovery reads one destination, so the head the same publication put
+    /// at another one is on no record there. Its publication is on the
+    /// adopted line all the same. Any record of that generation there with
+    /// other bytes decides against it.
+    pub(crate) fn own_head(
+        &self,
+        dest: i64,
+        hash: blake3::Hash,
+        binding: crate::format1::manifest::ManifestBinding,
+        publication: crate::format1::head::Publication,
+    ) -> Result<OwnHead> {
+        let recorded: Option<[u8; 32]> = self
+            .pool
+            .get()?
+            .query_row(
+                super::super::status::PUBLISHED_HEAD,
+                params![dest, i64::try_from(binding.generation.get())?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match recorded {
+            Some(recorded) if hash == recorded => OwnHead::Recorded,
+            None if self.matches_ancestor(binding, publication)? => OwnHead::OnLine,
+            _ => OwnHead::Unknown,
+        })
+    }
+
+    pub(crate) fn catalog_code(&self, dest: i64) -> Result<Option<String>> {
+        let db = self.pool.get()?;
+        db.query_row(
+            "SELECT gen,image_commitment FROM Format1PublicationHeads
+             JOIN Format1Publications USING(gen)
+             WHERE dest_id=?1 AND state='acknowledged' ORDER BY gen DESC LIMIT 1",
+            [dest],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, [u8; 32]>(1)?)),
+        )
+        .optional()?
+        .map(|(number, commitment)| {
+            let generation = Generation::new(u64::try_from(number)?)?;
+            Ok(crate::format1::text::CatalogCode::new(generation, &commitment)?.to_text()?)
+        })
+        .transpose()
+    }
+}
+
 impl Format1Writer<'_> {
+    pub(crate) fn observe_floor(
+        &self,
+        dest: i64,
+        generation: Generation,
+        hash: blake3::Hash,
+    ) -> Result<()> {
+        self.transaction(|tx, state| raise_floor(tx, dest, generation, hash, state.term))
+    }
+
+    /// A missing object invalidates inheritance, not the floor. Even an
+    /// outstanding head could refer to that object. Only a new, complete
+    /// attempt can clear this barrier.
+    pub(crate) fn require_fresh(&self, dest: i64) -> Result<()> {
+        self.transaction(|tx, _| {
+            let changed = tx.execute(
+                "UPDATE DestinationAttempts SET publication_fresh=1 WHERE dest_id=?1",
+                [dest],
+            )?;
+            ensure!(changed == 1, "Destination is not configured");
+            Ok(())
+        })
+    }
+
+    pub(crate) fn fresh_required(&self, dest: i64) -> Result<bool> {
+        let db = self.catalog.pool.get()?;
+        Ok(db.query_one(
+            "SELECT publication_fresh FROM DestinationAttempts WHERE dest_id=?1",
+            [dest],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn block_publication(&self, dest: i64, term: Term) -> Result<()> {
         self.transaction(|tx, _| {
             tx.execute(
@@ -153,10 +277,13 @@ impl Format1Writer<'_> {
 
     pub(crate) fn destination_floor(&self, dest: i64) -> Result<DestinationFloor> {
         let db = self.catalog.pool.get()?;
-        let (id, generation, head): ([u8; 16], i64, Option<[u8; 32]>) = db.query_row(
+        let (id, generation, head): (Option<[u8; 16]>, i64, Option<[u8; 32]>) = db.query_row(
             "SELECT ident,floor_gen,floor_head FROM Destinations WHERE dest_id=?1",
             [dest],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let id = id.context(
+            "The destination was never enrolled (`backup edit` removes it and adds it again)",
         )?;
         Ok(DestinationFloor {
             id: DestinationId::parse(&id)?,
@@ -165,33 +292,52 @@ impl Format1Writer<'_> {
         })
     }
 
-    pub(crate) fn knows_head(
+    /// Record a head of the adopted line that is on no record at `dest`, with
+    /// the manifest and pieces it needs, as a recovery from there would: the
+    /// floor goes up, and nothing gets credit.
+    pub(crate) fn adopt_head(
         &self,
         dest: i64,
         generation: Generation,
         hash: blake3::Hash,
-    ) -> Result<bool> {
-        let db = self.catalog.pool.get()?;
-        Ok(db.query_one(
-            "SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads WHERE dest_id=? AND gen=? AND head_hash=?)",
-            params![dest, i64::try_from(generation.get())?, hash.as_bytes()], |row| row.get(0),
-        )?)
+        manifest: ManifestExtent,
+        pieces: &[BlobDigest],
+    ) -> Result<()> {
+        self.transaction(|tx, state| {
+            raise_floor(tx, dest, generation, hash, state.term)?;
+            let number = i64::try_from(generation.get())?;
+            let len = i64::try_from(manifest.length())?;
+            tx.execute(
+                "INSERT INTO Format1PublicationHeads(dest_id,gen,head_hash,manifest_hash,manifest_len,state,sent)
+                 VALUES(?1,?2,?3,?4,?5,'adopted',1)",
+                params![dest, number, hash.as_bytes(), manifest.hash().as_bytes(), len],
+            )?;
+            tx.execute(
+                "INSERT INTO CatalogObjects(dest_id,kind,hash,len,first_gen,last_gen) VALUES(?1,'manifest',?2,?3,?4,?4)",
+                params![dest, manifest.hash().as_bytes(), len, number],
+            )?;
+            super::super::record_catalog_pieces(tx, dest, number, pieces.iter().copied().map(Ok))
+        })
+        .context("Could not record a head of the recovered catalog")
     }
 
-    pub(crate) fn floor_name(&self, generation: Generation) -> Result<HeadName> {
+    pub(crate) fn floor_name(&self, generation: Generation) -> Result<Option<HeadName>> {
         let db = self.catalog.pool.get()?;
-        let (term, salt): (u32, [u8; 32]) = db
+        let (term, salt): (u32, Option<[u8; 32]>) = db
             .query_row(
                 "SELECT term,term_salt FROM Format1Publications WHERE gen=?1",
                 [i64::try_from(generation.get())?],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .context("No publication record for the destination floor")?;
-        Ok(HeadName::new(
-            Term::new(term)?,
-            &TermSalt::parse(&salt)?,
-            generation,
-        ))
+        salt.map(|salt| {
+            Ok(HeadName::new(
+                Term::new(term)?,
+                &TermSalt::parse(&salt)?,
+                generation,
+            ))
+        })
+        .transpose()
     }
 
     pub(crate) fn publication_stages(&self) -> Result<std::collections::HashSet<String>> {
@@ -320,14 +466,37 @@ impl Format1Writer<'_> {
         dest: i64,
         generation: Generation,
     ) -> Result<Vec<BlobDigest>> {
+        self.pieces(dest, generation, true)
+    }
+
+    /// The pieces that the attempt takes over from its baseline.
+    pub(crate) fn inherited_pieces(
+        &self,
+        dest: i64,
+        generation: Generation,
+    ) -> Result<Vec<BlobDigest>> {
+        self.pieces(dest, generation, false)
+    }
+
+    fn pieces(&self, dest: i64, generation: Generation, staged: bool) -> Result<Vec<BlobDigest>> {
         let db = self.catalog.pool.get()?;
-        let mut query = db.prepare_cached("SELECT hash,len FROM Format1PublicationPieces WHERE dest_id=?1 AND gen=?2 AND staged ORDER BY hash")?;
+        let mut query = db.prepare_cached("SELECT hash,len FROM Format1PublicationPieces WHERE dest_id=?1 AND gen=?2 AND staged=?3 ORDER BY hash")?;
         Ok(query
             .query_map(
-                params![dest, i64::try_from(generation.get())?],
+                params![dest, i64::try_from(generation.get())?, staged],
                 piece_digest,
             )?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn inherits_pieces(&self, dest: i64, generation: Generation) -> Result<bool> {
+        let db = self.catalog.pool.get()?;
+        Ok(db.query_one(
+            "SELECT EXISTS(SELECT 1 FROM Format1PublicationPieces
+             WHERE dest_id=?1 AND gen=?2 AND NOT staged)",
+            params![dest, i64::try_from(generation.get())?],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn sending_head(&self, dest: i64, generation: Generation) -> Result<()> {
@@ -367,21 +536,27 @@ impl Format1Writer<'_> {
         })
     }
 
-    pub(crate) fn acknowledge_head(&self, dest: i64, ready: &RecordedHead) -> Result<()> {
+    pub(crate) fn acknowledge_head(
+        &self,
+        dest: i64,
+        ready: &RecordedHead,
+        fresh: bool,
+    ) -> Result<()> {
         self.transaction(|tx, _| {
             let number = i64::try_from(ready.generation.get())?;
-            let floor = tx.execute(
-                "UPDATE Destinations SET floor_gen=?2,floor_head=?3,term_seen=max(term_seen,?4)
-                 WHERE dest_id=?1 AND (floor_gen<?2 OR (floor_gen=?2 AND floor_head=?3))",
-                params![dest, number, ready.hash.as_bytes(), ready.term.get()],
-            )?;
-            ensure!(floor == 1, "The destination head is behind its floor");
+            raise_floor(tx, dest, ready.generation, ready.hash, ready.term)?;
             let acknowledged = tx.execute(
                 "UPDATE Format1PublicationHeads SET state='acknowledged'
                  WHERE dest_id=?1 AND gen=?2 AND head_hash=?3 AND (state='pending' OR (state='cancelled' AND sent))",
                 params![dest, number, ready.hash.as_bytes()],
             )?;
             ensure!(acknowledged == 1, "The confirmed head has no matching write intent");
+            if fresh {
+                tx.execute(
+                    "UPDATE DestinationAttempts SET publication_fresh=0 WHERE dest_id=?1",
+                    [dest],
+                )?;
+            }
             tx.execute(
                 "UPDATE Format1Publications SET acknowledged=1 WHERE gen=?1
                  AND (parent != zeroblob(32) OR NOT EXISTS(
@@ -403,26 +578,53 @@ impl Format1Writer<'_> {
                 "DELETE FROM Format1PublicationPieces WHERE dest_id=?1 AND gen=?2",
                 params![dest, number],
             )?;
+            // A detached destination does not hold a removed person here: it
+            // owes a fresh publication once it is taken back.
             tx.execute(
                 "DELETE FROM Recipients WHERE recipient_id IN (
                    SELECT r.recipient_id FROM Format1Removals r WHERE NOT EXISTS (
                      SELECT 1 FROM Destinations d LEFT JOIN Format1Publications p ON p.gen=d.floor_gen
                      LEFT JOIN Format1PublicationHeads h ON h.dest_id=d.dest_id AND h.gen=d.floor_gen
-                     WHERE p.epoch IS NULL OR p.epoch<r.epoch OR h.state IS NULL OR h.state!='acknowledged'
+                     WHERE d.kind!='detached' AND (p.epoch IS NULL OR p.epoch<r.epoch
+                       OR h.state IS NULL OR h.state!='acknowledged')
                    )
                  ) AND state='removing'",
                 [],
             )?;
+            // A prune can take the objects of an older head: only the newest
+            // one, published or adopted, keeps naming its manifest here.
             tx.execute(
                 "UPDATE Format1PublicationHeads
                  SET stage=NULL,head=NULL,baseline_hash=NULL,manifest_hash=NULL,manifest_len=NULL
-                 WHERE dest_id=?1 AND state='acknowledged' AND manifest_hash IS NOT NULL
+                 WHERE dest_id=?1 AND state IN ('acknowledged','adopted')
+                   AND manifest_hash IS NOT NULL
                    AND (gen<?2 OR (gen=?2 AND stage IS NULL))",
                 params![dest, number],
             )?;
             Ok(())
         }).context("Could not record the confirmed publication")
     }
+}
+
+fn raise_floor(
+    tx: &rusqlite::Transaction<'_>,
+    dest: i64,
+    generation: Generation,
+    hash: blake3::Hash,
+    term: Term,
+) -> Result<()> {
+    let changed = tx.execute(
+        "UPDATE Destinations SET floor_gen=?2,floor_head=?3,term_seen=max(term_seen,?4)
+         WHERE dest_id=?1 AND (floor_gen<?2 OR (floor_gen=?2 AND floor_head=?3))",
+        params![
+            dest,
+            i64::try_from(generation.get())?,
+            hash.as_bytes(),
+            term.get()
+        ],
+    )?;
+    ensure!(changed == 1, "The destination head is behind its floor");
+    Ok(())
 }
 
 fn piece_digest(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlobDigest> {

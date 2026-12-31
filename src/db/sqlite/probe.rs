@@ -254,7 +254,7 @@ mod tests {
         let before = testing::tree(home.path())?;
         for result in [
             sqlite::SqliteCatalog::open_to_read(&path).map(|_| ()),
-            sqlite::recovery_public_key(&path).map(|_| ()),
+            sqlite::recovery_backup_id(&path).map(|_| ()),
             sqlite::create_metadata_schema(&path),
         ] {
             let error = result.err().context("accepted the empty catalog")?;

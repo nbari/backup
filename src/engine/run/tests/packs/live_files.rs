@@ -255,12 +255,12 @@ async fn rename_save_reusing_inode(torn: bool) -> Result<()> {
 
 #[tokio::test]
 async fn live_files_rename_save_reusing_inode_keeps_whole_reading() -> Result<()> {
-    rename_save_reusing_inode(false).await
+    Box::pin(rename_save_reusing_inode(false)).await
 }
 
 #[tokio::test]
 async fn live_files_rename_save_reusing_inode_keeps_torn_reading_marked() -> Result<()> {
-    rename_save_reusing_inode(true).await
+    Box::pin(rename_save_reusing_inode(true)).await
 }
 
 #[tokio::test]

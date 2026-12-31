@@ -11,11 +11,11 @@ use super::{
 use crate::{
     db::sqlite::{Destination, RestoreEntry},
     engine::{
-        recover::{MAX_READER_ADVANCES, ReaderScratchFailure, read_head, stage_reader_image},
+        recover::{MAX_READER_ADVANCES, ReaderScratchFailure, newer_head, stage_head},
         scratch::ScratchDirectory,
     },
     storage::{
-        BlobStore, SinkFailed,
+        SinkFailed,
         spool::{Scratch, ScratchFileError},
     },
 };
@@ -160,7 +160,7 @@ impl Execution<'_, '_> {
     ) -> Result<()> {
         let plan = self.plan.clone();
         let mut reads = packs::Reads::new(self.context, &plan, scratch);
-        let result = self.read(&plan, &mut reads, report).await;
+        let result = Box::pin(self.read(&plan, &mut reads, report)).await;
         directory.reader_still_running = !reads.stop().await;
         result
     }
@@ -417,90 +417,78 @@ pub(super) async fn replacement(
     Ok(image)
 }
 
+/// Look at the newest head of each source above the catalog this restore
+/// started from and stage them newest first, sources in order within a
+/// generation. Only a staged image is charged, and an image already staged
+/// is never staged again; the first that still names a source is used.
 async fn stage_newer(
     context: &Context<'_>,
     advance: &mut Advance,
 ) -> Result<Option<Arc<MetadataReplacement>>> {
-    let keys = &context.identity;
-    let mut candidates = Vec::new();
+    let backup = context.metadata_catalog.backup_id()?;
+    let mut heads = Vec::new();
     for source in context.sources {
         #[cfg(test)]
         let _ =
             LIST_WATCH.try_with(|watch| watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        match source.store.highest().await {
-            Ok(Some(head)) if head.get() > context.reader_generation => {
-                let ident = context
-                    .source_destinations
-                    .iter()
-                    .find(|dest| dest.id == source.id)
-                    .and_then(|dest| dest.ident);
-                if let Some(ident) = ident {
-                    match read_head(&source.store, keys, ident, head).await {
-                        Ok((head, _)) => candidates.push((head, source)),
-                        Err(err) => tracing::debug!(destination = %source.name, error = %err,
-                            "cannot authenticate newer restore catalog"),
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(err) => tracing::debug!(destination = %source.name, error = %err,
-                "cannot list newer restore catalog"),
-        }
-    }
-    candidates.sort_by_key(|(head, _)| std::cmp::Reverse(head.generation));
-    for (head, source) in candidates {
-        let identity = (head.generation.get(), head.image_commitment);
-        if advance.tried.contains(&identity) {
-            continue;
-        }
-        let found = stage_reader_image(
+        let found = newer_head(
             &source.store,
-            keys,
-            &context.private_key,
-            &context.temp_dir,
-            context.version,
-            head,
-            crate::db::sqlite::CATALOG_FORMAT,
+            &backup,
+            &source.name,
+            context.reader.credential,
+            context.reader_generation,
         )
         .await;
         match found {
-            Ok(image) => {
-                advance.tried.insert(identity);
-                advance.used += 1;
-                #[cfg(test)]
-                let _ = STAGE_WATCH.try_with(|watch| {
-                    watch
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((identity.0, advance.used));
-                });
-                let bindings = source_bindings(context, &image.catalog.destinations()?);
-                if !bindings.is_empty() {
-                    return Ok(Some(Arc::new(MetadataReplacement {
-                        image,
-                        bindings,
-                        keys: packs::PackKeys::new(x25519_dalek::PublicKey::from(
-                            &context.private_key,
-                        )),
-                    })));
-                }
-                if advance.used >= MAX_READER_ADVANCES {
-                    break;
-                }
-            }
-            Err(err)
-                if err.is::<ReaderScratchFailure>()
-                    || err.is::<SinkFailed>()
-                    || local_scratch_error(&err) =>
-            {
-                return Err(err);
-            }
+            Ok(Some(head)) => heads.push((source, head)),
+            Ok(None) => {}
+            Err(err) if stops_restore(&err) => return Err(err),
             Err(err) => {
-                tracing::debug!(destination = %source.name, error = %err, "cannot stage newer restore catalog");
+                tracing::debug!(destination = %source.name, error = %err, "cannot read newer restore head");
             }
         }
     }
+    heads.sort_by_key(|(_, head)| std::cmp::Reverse(head.generation));
+    for (source, head) in heads {
+        if advance.used >= MAX_READER_ADVANCES {
+            break;
+        }
+        let tried = (head.generation, head.commitment);
+        if advance.tried.contains(&tried) {
+            continue;
+        }
+        let image = match stage_head(head, context.reader.credential, &context.temp_dir).await {
+            Ok(image) => image,
+            Err(err) if stops_restore(&err) => return Err(err),
+            Err(err) => {
+                tracing::debug!(destination = %source.name, error = %err, "cannot stage newer restore catalog");
+                continue;
+            }
+        };
+        advance.tried.insert(tried);
+        advance.used += 1;
+        #[cfg(test)]
+        let _ = STAGE_WATCH.try_with(|watch| {
+            watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((tried.0, advance.used));
+        });
+        let bindings = source_bindings(context, &image.catalog.destinations()?);
+        if !bindings.is_empty() {
+            return Ok(Some(Arc::new(MetadataReplacement {
+                image,
+                bindings,
+                keys: packs::PackKeys::new(context.reader.recipient),
+            })));
+        }
+    }
     Ok(None)
+}
+
+/// Local scratch and output failures end the restore; a destination's do not.
+fn stops_restore(err: &anyhow::Error) -> bool {
+    err.is::<ReaderScratchFailure>() || err.is::<SinkFailed>() || local_scratch_error(err)
 }
 
 pub(super) fn local_scratch_error(err: &anyhow::Error) -> bool {

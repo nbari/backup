@@ -58,7 +58,7 @@ async fn locked_r2_defers_then_catches_up_after_a_head_wait_without_retiring_pac
                     && destination(&doc)["waiting_for_heads"] == true
                     && destination(&doc)["earliest_retry"] == NOW + 601
                     && site(&doc)["locked_count"].as_u64().is_some_and(|n| n != 0)
-                    && retiring(&fx)?.is_empty(),
+                    && retiring_here(&fx)? == 0,
                 "t={at}: {doc}"
             );
         }

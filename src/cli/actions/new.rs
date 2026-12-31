@@ -68,12 +68,17 @@ fn handle_to<W: Write>(
         // nothing stored under its keys could ever be recovered.
         // The output is let go before anything else: what is taken back may log
         // there, from a thread of its own.
+        let mut output = out();
         let given = print_recovery_phrase(
-            &mut out(),
+            &mut output,
             created.recovery_phrase(),
             "Write these words down and keep them off this machine. Without them, or those of \
              another recipient, nobody can restore this backup.\n\nEvery version is kept and storage grows with each run.",
-        );
+        ).and_then(|()| {
+            writeln!(output, "Backup reference: {}", created.reference())?;
+            output.flush()
+        });
+        drop(output);
         if let Err(err) = given {
             return Err(created.abandon(anyhow!(
                 "The recovery phrase could not be shown ({err}): the backup was not \
@@ -91,19 +96,9 @@ pub(crate) fn print_recovery_phrase(
     recovery_phrase: &str,
     advice: &str,
 ) -> std::io::Result<()> {
-    let words: Vec<&str> = recovery_phrase.split_whitespace().collect();
-
     writeln!(out, "Your recovery phrase is:\n")?;
     writeln!(out, "[ {recovery_phrase} ]\n")?;
-
-    for (i, word) in words.iter().enumerate() {
-        write!(out, "{:2}. {:12}", i + 1, word)?;
-        if (i + 1) % 4 == 0 {
-            writeln!(out)?;
-        }
-    }
-
-    writeln!(out, "\n\n{advice}")?;
+    writeln!(out, "{advice}")?;
     out.flush()
 }
 
@@ -199,6 +194,14 @@ mod tests {
         let mut out = Vec::new();
         handle_to(new(&cfg), || &mut out, |_| {})?;
         let shown = String::from_utf8(out)?;
+        let phrase = shown
+            .lines()
+            .find_map(|line| line.strip_prefix("[ ")?.strip_suffix(" ]"))
+            .ok_or_else(|| anyhow!("missing phrase"))?;
+        assert_eq!(phrase.split_ascii_whitespace().count(), 24);
+        assert_eq!(shown.matches(phrase).count(), 1);
+        assert!(!shown.contains(" 1. "));
+        assert!(shown.contains("Backup reference: backup-ref-1"));
         assert!(shown.contains("Your recovery phrase is"));
         assert!(shown.contains("keep them off this machine"));
         assert!(shown.contains("nobody can restore this backup"));

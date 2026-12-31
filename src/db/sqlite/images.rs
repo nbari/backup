@@ -5,6 +5,7 @@ mod limits;
 mod mark;
 mod projection;
 mod publication;
+mod rebuild;
 mod verify;
 
 use std::{
@@ -26,6 +27,8 @@ use crate::{
     format1::image::{CHECK_SCRATCH_PREFIX, ImageKind, Refusal, create_empty, local_sqlite},
     utils::durability,
 };
+
+pub(crate) use rebuild::rebuild;
 
 pub(super) use mark::SCHEMA;
 #[cfg(test)]
@@ -85,7 +88,7 @@ const WORKING_ROWS: &str = "
         name,added_at,state,slot FROM main.Recipients WHERE suite=1;
     CREATE TEMP VIEW ImageSessions AS SELECT * FROM main.Sessions;
     CREATE TEMP VIEW ImageSessionWraps AS SELECT * FROM main.SessionWraps;
-    CREATE TEMP VIEW ImageKeySessions AS SELECT key_id,session_id FROM main.Keys WHERE NOT retired;";
+    CREATE TEMP VIEW ImageKeySessions AS SELECT key_id,session_id FROM main.Keys;";
 
 fn stage_working(db: &Connection, backup: &[u8; 32]) -> Result<super::format1::State> {
     let state = super::format1::State::require(db)?;
@@ -217,6 +220,7 @@ impl SqliteCatalog {
                         && request.generation >= state.first,
                     "Image publication needs the catalog's current term and epoch"
                 );
+                super::format1::check(db)?;
                 super::format1::check_founder(db, request.writer)
             },
             &mut |_, _, _| Ok(()),
@@ -409,7 +413,11 @@ fn retry_mismatch<T>(
 }
 
 fn local_error(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Local { .. }))
+    // A check that ran out of time proves nothing against the images.
+    matches!(
+        error.downcast_ref::<Refusal>(),
+        Some(Refusal::Local { .. } | Refusal::IntegrityTimeout)
+    ) || error.is::<std::collections::TryReserveError>()
         || error
             .downcast_ref::<rusqlite::Error>()
             .is_some_and(local_sqlite)
@@ -835,6 +843,22 @@ fn remove(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(local_failure("remove abandoned image file")),
+    }
+}
+
+/// Displace only the image files and their sidecars, never the directory or
+/// other entries. Called under the named recovery's writer lock.
+pub(crate) fn discard_displaced(directory: &Path) -> Result<()> {
+    match directory.symlink_metadata() {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir(),
+                "The displaced image directory is not a directory"
+            );
+            Files::new(directory)?.discard()
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

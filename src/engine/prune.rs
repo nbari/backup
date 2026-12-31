@@ -1,7 +1,7 @@
 //! Select expired completed versions from a read snapshot.
 
 use crate::db::sqlite::{PruneRecord, SqliteCatalog};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use jiff::{Timestamp, tz::TimeZone};
 use std::{path::Path, time::Duration};
 
@@ -11,13 +11,135 @@ mod delete;
 pub(super) mod fault;
 pub(crate) mod guard;
 mod heads;
+mod line;
 mod live;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Outlet<'a> {
+    pub dest_id: i64,
+    pub name: &'a str,
+    pub store: &'a crate::storage::Store,
+    pub ident: [u8; 16],
+    pub seen: u64,
+}
+
+pub(crate) struct Context<'a> {
+    pub recorder: &'a super::write::Recorder,
+    pub config_dir: &'a Path,
+    pub name: &'a str,
+    pub key: &'a crate::format1::text::WriterCredential,
+    pub scratch: &'a crate::storage::spool::Scratch,
+    prior: Option<&'a dyn Prior>,
+}
+
+/// Why a prune that cannot ask for the words stops after a change of term.
+/// The guides use the same words.
+const EARLIER_TERM: &str = "After a change of the writer term (a removed co-owner, or a recovery \
+     with the founding words) prune needs the recovery words until the destination has two \
+     publications of the new term: run the backup twice, or prune once at a terminal";
+
+type Ask<'a> = Box<dyn FnOnce() -> Result<zeroize::Zeroizing<String>> + 'a>;
+struct PriorReader<'a> {
+    ask: std::cell::RefCell<Option<Ask<'a>>>,
+    unlocked: std::cell::OnceCell<super::recipients::Unlocked>,
+}
+impl<'a> PriorReader<'a> {
+    /// Restore a missing writer file first: the words given for it also open
+    /// the catalogs of earlier terms.
+    fn with_writer(
+        lock: &super::lock::CatalogLock,
+        name: &str,
+        ask: impl FnOnce() -> Result<zeroize::Zeroizing<String>> + 'a,
+    ) -> Result<Self> {
+        let ask = super::wkey::restored_writer(&lock.read_catalog()?, lock, name, ask)?;
+        Ok(Self {
+            ask: std::cell::RefCell::new(Some(Box::new(ask))),
+            unlocked: std::cell::OnceCell::new(),
+        })
+    }
+}
+trait Prior {
+    fn read(
+        &self,
+        catalog: &SqliteCatalog,
+        name: &str,
+    ) -> Result<super::format1::ReadCredential<'_>>;
+}
+impl Prior for PriorReader<'_> {
+    fn read(
+        &self,
+        catalog: &SqliteCatalog,
+        name: &str,
+    ) -> Result<super::format1::ReadCredential<'_>> {
+        if self.unlocked.get().is_none() {
+            let ask = self.ask.borrow_mut().take().context(EARLIER_TERM)?;
+            let phrase = ask().context(EARLIER_TERM)?;
+            let key = super::recipients::unlock(
+                catalog,
+                super::recipients::parse_phrase(&phrase)?,
+                name,
+            )?;
+            self.unlocked
+                .set(key)
+                .map_err(|_| anyhow::anyhow!("Recipient changed during prune"))?;
+        }
+        let key = self
+            .unlocked
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Missing retained catalog credential"))?;
+        Ok(match key.credential() {
+            super::format1::ReadCredential::Founder(root) => {
+                super::format1::ReadCredential::Founder(root)
+            }
+            _ => super::format1::ReadCredential::Member(&key.root),
+        })
+    }
+}
+type Troubles = Vec<(i64, String)>;
+#[derive(Debug, Default)]
+struct Published {
+    reached: Vec<i64>,
+    troubles: Troubles,
+}
+impl Context<'_> {
+    /// What a destination refused is its own trouble: the caller keeps the
+    /// deletes there and goes on elsewhere.
+    async fn publish(&self, compact: bool) -> Result<Published> {
+        use super::format1::{self, PublicationStatus};
+        let catalog = self.recorder.call(|db| Ok(db.clone())).await?;
+        let report = Box::pin(format1::publish(
+            &catalog,
+            self.recorder.lock.clone(),
+            compact,
+        ))
+        .await?;
+        for (id, notice) in report.notices {
+            tracing::warn!(destination = id, "{notice}");
+        }
+        let mut outcome = Published::default();
+        for (id, status) in report.destinations {
+            match status {
+                PublicationStatus::Acknowledged { .. } => outcome.reached.push(id),
+                PublicationStatus::Pending(reason) | PublicationStatus::Refused(reason) => {
+                    outcome.troubles.push((id, reason));
+                }
+                PublicationStatus::Away => {
+                    outcome.troubles.push((id, "Destination is away".into()));
+                }
+            }
+        }
+        Ok(outcome)
+    }
+}
+
 mod packs;
 mod preflight;
 #[cfg(test)]
 pub(crate) mod r2_testing;
 mod repack;
 mod sweep;
+#[cfg(test)]
+mod testing;
 
 pub(crate) use crate::db::sqlite::RepackLimits;
 pub(crate) use live::{DestinationSummary, Event, Request, Summary, abandon, run};
@@ -30,19 +152,15 @@ use sweep::{CatalogSweepReport, sweep_catalog_objects};
 mod tests_retention;
 
 #[cfg(test)]
-async fn publish_barriers(
-    publisher: &crate::engine::publish::Publisher<'_>,
-    outlets: &[crate::engine::publish::Outlet<'_>],
-) -> Result<crate::engine::publish::Published> {
+async fn publish_barriers(publisher: &Context<'_>, outlets: &[Outlet<'_>]) -> Result<Published> {
     live::publish_barriers(publisher, outlets, &mut 3).await
 }
 
 #[cfg(test)]
 async fn remove_old_heads(
-    publisher: &crate::engine::publish::Publisher<'_>,
-    outlets: &[crate::engine::publish::Outlet<'_>],
+    publisher: &Context<'_>,
+    outlets: &[Outlet<'_>],
 ) -> Result<Vec<HeadCleanupReport>> {
-    crate::engine::publish::resume(publisher, outlets).await?;
     let mut reports = heads::remove_old_heads(publisher, outlets, &[]).await;
     if reports.iter().any(|r| {
         r.reason

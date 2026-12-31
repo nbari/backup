@@ -8,15 +8,12 @@ use crate::{
         globals::GlobalArgs,
     },
     db::sqlite::PruneRecord,
-    engine::{
-        prune::{
-            self, Event, RepackLimits, Request,
-            guard::{Window, date},
-            open_catalog, preview_scratch, preview_with_limits,
-        },
-        publish::preview_closure,
+    engine::prune::{
+        self, Event, RepackLimits, Request,
+        guard::{Window, date},
+        open_catalog, preview_scratch, preview_with_limits,
     },
-    storage::{ObjectKey, spool::Scratch},
+    storage::ObjectKey,
 };
 use anyhow::{Result, anyhow};
 use jiff::Timestamp;
@@ -397,6 +394,13 @@ fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) ->
             at.young
         )?;
     }
+    if at.preserved_packs > 0 {
+        writeln!(
+            output,
+            "  Packs protected by retained catalogs or accepted losses: {}",
+            at.preserved_packs
+        )?;
+    }
     if at.kept_packs + at.deferred_packs > 0 {
         writeln!(
             output,
@@ -466,7 +470,6 @@ fn handle_to(
     };
     let catalog = open_catalog(&globals.home, &name)?;
     let directory = preview_scratch(catalog.db_path())?;
-    let scratch = Scratch::new(directory.path());
     let mut window = Window::default();
     let now = Timestamp::now();
     writeln!(output, "Prune dry run for \"{name}\"")?;
@@ -503,7 +506,7 @@ fn handle_to(
                 }
                 _ => {}
             }
-            preview_record(record, (&globals.home, &name), &scratch, &mut output)
+            preview_record(record, &mut output)
         },
     )?;
     if window.expired == 0 {
@@ -519,16 +522,7 @@ fn handle_to(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Each retention preview record has its own output"
-)]
-fn preview_record(
-    record: PruneRecord,
-    at: (&std::path::Path, &str),
-    scratch: &Scratch,
-    output: &mut impl Write,
-) -> Result<()> {
+fn preview_record(record: PruneRecord, output: &mut impl Write) -> Result<()> {
     match record {
         PruneRecord::Selection(_)
         | PruneRecord::RetentionWindow { .. }
@@ -606,10 +600,8 @@ fn preview_record(
         }
         PruneRecord::Closure {
             label,
-            dest,
             generation,
-            state,
-            manifest,
+            key,
             evidence,
         } => {
             let label = crate::utils::format::escaped_text(&label);
@@ -617,18 +609,7 @@ fn preview_record(
                 output,
                 "{label} records a {evidence} closure at generation {generation}"
             )?;
-            let unavailable =
-                preview_closure(at, scratch, (dest, generation, state, manifest), |key| {
-                    writeln!(output, "  Closure pins {key}")?;
-                    Ok(())
-                })?;
-            if let Some(reason) = unavailable {
-                writeln!(
-                    output,
-                    "  Recorded {} ({reason})",
-                    ObjectKey::CatalogManifest(manifest)
-                )?;
-            }
+            writeln!(output, "  Closure pins {key}")?;
         }
     }
     Ok(())
@@ -717,10 +698,10 @@ mod tests {
              INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
              VALUES (1, 100, 100, 100, 1, 1, 'linux'), (2, 200, 200, 200, 1, 1, 'linux');",
         )?;
-        fs::write(cfg.path().join("t.wkey"), "key cache bytes")?;
+        fs::write(cfg.path().join("t.writer"), "key cache bytes")?;
         let _lock = CatalogLock::try_acquire(cfg.path(), "t")?;
         drop(crate::engine::lock::reader_lock(&db, false)?);
-        let names = ["t.db", "t.db-wal", "t.wkey", "t.lock", "t.read"];
+        let names = ["t.db", "t.db-wal", "t.writer", "t.lock", "t.read"];
         let read = || {
             names
                 .iter()
@@ -830,7 +811,7 @@ mod tests {
             let base = Path::new(&dir);
             let cfg = base.join("cfg");
             let packs = namespace_dir(&base.join("disk"))?.join("packs");
-            let err = handle(action(&cfg, false)?, &GlobalArgs::new(&cfg, true))
+            let err = Box::pin(handle(action(&cfg, false)?, &GlobalArgs::new(&cfg, true)))
                 .await
                 .err()
                 .context("pruned through inaccessible packs")?;
@@ -944,7 +925,7 @@ mod tests {
         let mut offline = Vec::new();
         handle_to(action(&cfg, true)?, &globals, &mut offline, &mut io::sink())?;
         assert_eq!(offline, output.as_bytes());
-        let err = handle(action(&cfg, false)?, &globals)
+        let err = Box::pin(handle(action(&cfg, false)?, &globals))
             .await
             .err()
             .context("Live prune succeeded under a held lock")?;
@@ -955,21 +936,21 @@ mod tests {
         drop(unwritable);
         drop(held);
 
-        let mnemonic = bip39::Mnemonic::parse(backup.recovery_phrase)?;
+        let mnemonic = backup.recovery_phrase;
         for (version, expected) in [(1, b"first".as_slice()), (2, b"first"), (3, b"changed")] {
             let into = tmp.path().join(format!("restore-{version}"));
             fs::create_dir(&into)?;
             let selection = select(&cfg, "t", None, Some(version))?.context("Version was lost")?;
-            let report = restore(
+            let report = Box::pin(restore(
                 selection,
-                &mnemonic,
+                crate::engine::recipients::parse_phrase(&mnemonic)?,
                 &RestoreOptions {
                     temp_dir: None,
                     into: into.clone(),
                     overwrite: false,
                     wider_modes: false,
                 },
-            )
+            ))
             .await?;
             assert_eq!((report.version, report.restored), (version, 1));
             assert_eq!(fs::read(into.join(file.strip_prefix("/")?))?, expected);

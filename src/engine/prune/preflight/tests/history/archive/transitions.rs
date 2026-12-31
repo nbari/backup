@@ -52,12 +52,10 @@ async fn retained_head_and_pinned_manifest_park_without_superseding() -> Result<
     let dest = remote(&fx)?;
     let ident = dest.ident.context("marker")?;
     let db = SqliteCatalog::open(&fx.config.join("t.db"))?;
-    let witness = db
-        .retained_closures(dest.id)?
+    let witness = crate::engine::prune::testing::witnesses(&db, dest.id)?
         .pop()
-        .context("older head")?
-        .publication;
-    let head = ObjectKey::Head(crate::storage::Generation::new(witness.generation)?);
+        .context("older head")?;
+    let head = ObjectKey::Format1Head(witness.name.into());
     let manifest = ObjectKey::CatalogManifest(witness.manifest);
     let bad = serve(&fx, |_, _| None);
     for key in [head, manifest] {

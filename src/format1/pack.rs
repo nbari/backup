@@ -8,7 +8,7 @@ use std::{
 use chacha20::{ChaCha20, KeyIvInit, cipher::StreamCipher};
 use subtle::ConstantTimeEq;
 
-use crate::{engine::pack::merge_range, utils::sealing::FRAME_LEN};
+use crate::{engine::pack::merge_range, format1::sealed_stream::FRAME_LEN};
 
 use super::{
     chunk::{MIN_ENCODING_LEN, encoding_length},
@@ -92,10 +92,7 @@ impl PackExtent {
             if range.start >= range.end || range.end > self.len {
                 return Err(invalid("invalid pack read range"));
             }
-            rounded.push(
-                range.start / RANGE_ALIGNMENT * RANGE_ALIGNMENT
-                    ..range.end.next_multiple_of(RANGE_ALIGNMENT),
-            );
+            rounded.push(round_range(&range, self.len));
         }
         rounded.sort_unstable_by_key(|range| range.start);
         let mut merged = Vec::new();
@@ -107,11 +104,16 @@ impl PackExtent {
                 merged.push(range);
             }
         }
-        if let Some(last) = merged.last_mut() {
-            last.end = last.end.min(self.len);
-        }
         Ok(merged)
     }
+}
+
+/// The 256 KiB blocks of a pack of `len` bytes that hold `range`: what a
+/// read asks for, so a provider does not see where an encoding starts or
+/// ends.
+pub(crate) fn round_range(range: &Range<u64>, len: u64) -> Range<u64> {
+    range.start / RANGE_ALIGNMENT * RANGE_ALIGNMENT
+        ..range.end.next_multiple_of(RANGE_ALIGNMENT).min(len)
 }
 
 /// The extent and full-object hash recorded for a finished pack.
@@ -174,6 +176,11 @@ impl<W: Write> PackWriter<W> {
             count: 0,
             failed: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn output(&self) -> &W {
+        &self.output
     }
 
     /// Finish after reaching the target body length or the entry limit.

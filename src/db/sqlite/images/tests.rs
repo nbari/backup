@@ -23,7 +23,7 @@ struct Fixture {
     catalog: SqliteCatalog,
     db: Connection,
     files: PathBuf,
-    lock: CatalogLock,
+    lock: std::sync::Arc<CatalogLock>,
     rows: Rows,
 }
 
@@ -64,7 +64,7 @@ impl FormatRows for Rows {
             )?;
         }
         db.execute_batch(
-            "INSERT INTO ImageKeySessions SELECT key_id,1+(key_id-1)/1024 FROM main.Keys WHERE kind='pack';
+            "INSERT INTO ImageKeySessions SELECT key_id,session_id FROM main.Keys;
              INSERT INTO ImageSessions
              SELECT DISTINCT session_id,CAST(printf('%016x',session_id) AS BLOB),-5,2,3
              FROM ImageKeySessions;
@@ -120,7 +120,7 @@ impl Fixture {
             catalog,
             db,
             files,
-            lock,
+            lock: std::sync::Arc::new(lock),
             rows: Rows {
                 founder: frozen("founder.xwing_public")?,
                 reader: frozen("reader.xwing_public")?,
@@ -551,12 +551,28 @@ fn removes_abandoned_staging_and_checker_copies() -> Result<()> {
     Ok(())
 }
 
-fn encoding(db: &Connection, chunk: i64, size: i64) -> Result<i64> {
-    let key: i64 = db.query_one(
-        "INSERT INTO Keys(ident,kind) VALUES (randomblob(16),'pack') RETURNING key_id",
-        [],
-        |r| r.get(0),
+fn synthetic_key(db: &Connection) -> Result<i64> {
+    let session: i64 =
+        db.query_one("SELECT 1+coalesce(max(key_id),0)/1024 FROM Keys", [], |r| {
+            r.get(0)
+        })?;
+    db.execute(
+        "INSERT OR IGNORE INTO SessionIdents VALUES(CAST(printf('%016x',?1) AS BLOB))",
+        [session],
     )?;
+    db.execute(
+        "INSERT OR IGNORE INTO Sessions VALUES(?1,CAST(printf('%016x',?1) AS BLOB),-5,2,3)",
+        [session],
+    )?;
+    Ok(db.query_one(
+        "INSERT INTO Keys(ident,session_id) VALUES(randomblob(16),?1) RETURNING key_id",
+        [session],
+        |r| r.get(0),
+    )?)
+}
+
+fn encoding(db: &Connection, chunk: i64, size: i64) -> Result<i64> {
+    let key = synthetic_key(db)?;
     Ok(db.query_one(
         "INSERT INTO Encodings(chunk_id,key_id,seq,codec,enc_len,enc_hash)
          VALUES(?,?,0,0,?,randomblob(32)) RETURNING enc_id",
@@ -1052,15 +1068,14 @@ fn retention_and_pack_reclamation_feed_the_next_image_build() -> Result<()> {
         f.entry(1, format!("keep-{i}").as_bytes(), kept, 0)?;
     }
     f.db.execute_batch(
-        "UPDATE Generations SET catalog_gen=1;
-         INSERT INTO Destinations(kind,target,ident,floor_gen,floor_head)
-            VALUES('filesystem','/one',zeroblob(16),1,zeroblob(32));
-         UPDATE DestinationAttempts SET acked_gen=1,acked_state_digest=zeroblob(32);
+        "INSERT INTO Destinations(kind,target,ident)
+            VALUES('filesystem','/one',zeroblob(16));
          INSERT INTO Chunks(hash,size) VALUES(randomblob(32),8),(randomblob(32),9);
          INSERT INTO Contents(form,chunk_id,size,chunks,profile) VALUES(1,1,8,1,1),(1,2,9,1,1);
          UPDATE Entries SET content_id=2,size=8 WHERE entry_id=2;
          UPDATE Entries SET content_id=3,size=9 WHERE entry_id=3;",
     )?;
+    crate::db::sqlite::tests::credit(&f.catalog, 1, 1)?;
     let enc = encoding(&f.db, 1, 8)?;
     let spare = encoding(&f.db, 2, 9)?;
     let removed_pack = pack(&f.db, &[(enc, 24)])?;
@@ -1331,40 +1346,40 @@ fn kill_every_boundary() -> Result<()> {
 }
 
 #[test]
-fn integrity_timeout_rebuilds_and_preserves_the_second_timeout() -> Result<()> {
-    for timeouts in [1, 2] {
-        let f = Fixture::new()?;
-        f.version()?;
-        f.build(1, false)?;
-        let mut checks = 0;
-        let mut replaced = Vec::new();
-        let result = f.fault(&mut |point, _, _| {
+fn an_integrity_timeout_leaves_the_images_in_place() -> Result<()> {
+    let f = Fixture::new()?;
+    f.version()?;
+    f.build(1, false)?;
+    let mut checks = 0;
+    let mut replaced = Vec::new();
+    let error = f
+        .fault(&mut |point, _, _| {
             if let Boundary::Replaced(kind) = point {
                 replaced.push(kind);
             }
             if point == Boundary::BeforeCheck {
                 checks += 1;
-                if checks <= timeouts {
-                    return Err(Refusal::IntegrityTimeout.into());
-                }
+                return Err(Refusal::IntegrityTimeout.into());
             }
             Ok(())
-        });
-        assert_eq!(checks, 2);
-        assert_eq!(replaced, KINDS);
-        if timeouts == 1 {
-            let pair = result?;
-            assert!(pair.names.rebuilt && pair.content.rebuilt);
-            assert!(f.current()?);
-        } else {
-            let error = result
-                .err()
-                .context("Expected a second integrity timeout")?;
-            assert_eq!(error.downcast_ref(), Some(&Refusal::IntegrityTimeout));
-            assert_eq!(error.to_string(), "Image integrity check timed out.");
-            assert!(!f.current()?);
-        }
-    }
+        })
+        .err()
+        .context("Expected an integrity timeout")?;
+    assert_eq!(error.downcast_ref(), Some(&Refusal::IntegrityTimeout));
+    assert_eq!(error.to_string(), "Image integrity check timed out.");
+    // No second build on a disk that is too slow for the first.
+    assert_eq!((checks, replaced), (1, Vec::new()));
+    assert!(KINDS.into_iter().all(|kind| {
+        f.files
+            .join(match kind {
+                ImageKind::Names => "names.db",
+                ImageKind::Content => "content.db",
+            })
+            .is_file()
+    }));
+    assert!(!f.current()?);
+    f.build(2, false)?;
+    assert!(f.current()?);
     Ok(())
 }
 
@@ -1433,7 +1448,7 @@ fn reopen(path: &Path) -> Result<Fixture> {
     scratch.disable_cleanup(true);
     Ok(Fixture {
         dir: scratch,
-        lock: CatalogLock::try_acquire(path, "working")?,
+        lock: std::sync::Arc::new(CatalogLock::try_acquire(path, "working")?),
         catalog: SqliteCatalog::open(&working)?,
         db: Connection::open(working)?,
         files: path.join("images"),

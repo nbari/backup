@@ -11,7 +11,9 @@ use crate::{
 };
 
 impl Namespace {
-    pub(crate) fn format1(backup: &BackupId) -> Self {
+    /// The namespace named by the first 16 bytes of the pinned backup ID.
+    #[must_use]
+    pub fn format1(backup: &BackupId) -> Self {
         Self(backup.namespace())
     }
 
@@ -133,7 +135,7 @@ impl Store {
     }
 }
 
-pub(super) fn namespace_name(name: &str) -> bool {
+pub(crate) fn namespace_name(name: &str) -> bool {
     name.len() == 32
         && name
             .bytes()

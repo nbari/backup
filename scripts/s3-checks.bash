@@ -4,6 +4,27 @@ if [[ "${BACKUP_TEST_S3_DISPOSABLE:-}" != 1 &&
   exit 1
 fi
 
+# Do not put the recovery words in an external formatter's argv.
+shown() {
+  local text
+  text="$(<"$1")"
+  printf '%s\n' "${text//"$phrase"/[the mnemonic]}"
+}
+
+# These fixtures use one uninterrupted writer in its first term. Derive
+# the directory from the observed first head, never just pick a listing row.
+first_head_directory() {
+  local key id rest directory=""
+  while read -r key id rest; do
+    [[ "$key" == "$root/heads/"* ]] || continue
+    if [[ "${key#"$root/heads/"}" =~ ^0000000001-[0-9a-f]{16}/00000000000000000001$ ]]; then
+      [[ -z "$directory" && "$id" != marker ]] || return 1
+      directory="${key%/*}"
+    fi
+  done
+  [[ -n "$directory" ]] && printf '%s\n' "$directory"
+}
+
 check_prune() {
   local name="$1" log="$2" entry
   for entry in "$cfg"/.backup-scratch-*; do

@@ -14,7 +14,6 @@ use crate::{
         progress::{Phase, Progress},
         run::{RepairTarget, cleanup_skipped_log, keep_log_private, repair_packs},
         scratch::PackPlan,
-        seal::Sealing,
         write::{Place, Wrote, pack_conflict, propose_repack, write_pack_or_repack},
     },
     storage::{
@@ -137,13 +136,15 @@ pub(super) async fn repair(
     let mut copies = PackCopiesChecked::default();
     let mut targets = Vec::with_capacity(stores.len());
     let mut checked = Vec::new();
+    // A destination whose marker was read but that was refused for writes is
+    // checked, read only, and gets nothing.
     for (dest, admitted) in stores
         .iter()
         .map(|dest| (dest, true))
         .chain(identified.iter().map(|dest| (dest, false)))
     {
         let writable = admitted && !unresolved.contains(&dest.id);
-        let repairing = Some((repair, &work));
+        let repairing = Some((&repair, &work));
         let mut outcome =
             check_destination(repair.catalog, checks, dest, repairing, writable, None).await?;
         outcome.report_site(report, dest.id, writable);
@@ -177,10 +178,7 @@ pub(super) async fn repair(
         let supplied = repair_packs(
             repair.catalog,
             repair.recorder,
-            Sealing {
-                naming_key: repair.naming_key.clone(),
-                scratch: repair.scratch.clone(),
-            },
+            (repair.sealing.clone(), repair.sessions.clone()),
             targets,
             work.clone(),
             skipped_log,
@@ -330,14 +328,14 @@ async fn check_destination(
     catalog: &SqliteCatalog,
     checks: Checks<'_>,
     dest: &Dest,
-    repair: Option<(Repair<'_>, &Arc<PackPlan>)>,
+    repair: Option<(&Repair<'_>, &Arc<PackPlan>)>,
     writable: bool,
     reads: Option<&mut PendingReads>,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     // Even a destination with no counted copies must be reachable before
     // it can be reported as lacking all its owed chunks.
-    match dest.store.head(&ObjectKey::Marker).await {
+    match dest.store.head(&ObjectKey::Format1Marker).await {
         Ok(Some(_)) => {
             let readable =
                 check_copies(catalog, checks, dest, &mut outcome, repair, writable, reads).await;
@@ -355,7 +353,7 @@ async fn check_destination(
                 outcome
                     .marker
                     .missing
-                    .push(dest.store.report_path(&ObjectKey::Marker));
+                    .push(dest.store.report_path(&ObjectKey::Format1Marker));
             }
             outcome.troubles.push(format!(
                 "{}: the destination marker is missing",
@@ -372,7 +370,7 @@ async fn check_destination(
                 outcome
                     .marker
                     .unreadable
-                    .push(dest.store.report_path(&ObjectKey::Marker));
+                    .push(dest.store.report_path(&ObjectKey::Format1Marker));
             }
             outcome
                 .troubles
@@ -391,7 +389,7 @@ async fn check_copies(
     checks: Checks<'_>,
     dest: &Dest,
     outcome: &mut Outcome,
-    repair: Option<(Repair<'_>, &Arc<PackPlan>)>,
+    repair: Option<(&Repair<'_>, &Arc<PackPlan>)>,
     mut writable: bool,
     mut pending_reads: Option<&mut PendingReads>,
 ) -> Result<bool> {
@@ -510,7 +508,7 @@ async fn check_copies(
 }
 
 async fn repair_damaged(
-    repair: Repair<'_>,
+    repair: &Repair<'_>,
     work: &Arc<PackPlan>,
     dest: &Dest,
     pack: &PackToCheck,
@@ -542,7 +540,7 @@ async fn repair_damaged(
 }
 
 async fn salvage(
-    repair: Repair<'_>,
+    repair: &Repair<'_>,
     work: &Arc<PackPlan>,
     dest: &Dest,
     pack: &PackToCheck,
@@ -582,7 +580,7 @@ async fn salvage(
     Ok(None)
 }
 
-async fn lose(repair: Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {
+async fn lose(repair: &Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {
     repair
         .recorder
         .call(move |catalog| catalog.record_pack_lost(hash, dest_id))

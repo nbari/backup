@@ -1,13 +1,8 @@
 pub(crate) mod attributes;
-pub mod catalog_code;
 pub mod chunk;
-pub mod crypto;
 pub mod cutter;
 pub(crate) mod durability;
 pub mod file_flags;
 pub mod format;
 pub mod hash;
-pub mod recipient;
-pub mod sealing;
 pub mod stat;
-pub mod tag;

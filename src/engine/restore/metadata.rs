@@ -1106,9 +1106,12 @@ async fn load_items(
             continue;
         }
         let Some(name) = catalog::native_name(item, system).filter(|_| {
-            (item.kind == XATTR || (root && item.kind == PROTECTED))
+            // A resource fork may be larger. A protected value is held in memory.
+            (item.kind == XATTR
+                || (root
+                    && item.kind == PROTECTED
+                    && item.size <= attributes::encoding::INDIRECT_BYTES as u64))
                 && system == attributes::SYSTEM
-                && item.size <= attributes::encoding::INDIRECT_BYTES as u64
         }) else {
             if item.kind == PROTECTED {
                 protected_unavailable.protected_missing(item.name);
@@ -1186,7 +1189,7 @@ fn read_existing_value(
     name: &[u8],
     size: u64,
     id: crate::utils::hash::ContentId,
-    naming_key: &[u8; 32],
+    naming_key: &crate::engine::seal::SealKeys,
     scratch: &mut File,
     offset: u64,
 ) -> Result<bool> {
@@ -1194,7 +1197,7 @@ fn read_existing_value(
     let Ok(mut input) = attributes::read_native(existing.as_fd(), name, size) else {
         return Ok(false);
     };
-    let Some(mut hasher) = id.hasher(naming_key) else {
+    let Some(mut hasher) = naming_key.hasher(id) else {
         return Ok(false);
     };
     scratch
@@ -1214,7 +1217,7 @@ fn read_existing_value(
             .context("cannot write attribute scratch")?;
         remaining -= count as u64;
     }
-    Ok(id.matches(Some(&hasher)))
+    Ok(hasher.matches(id))
 }
 
 #[cfg(test)]
@@ -1230,10 +1233,15 @@ fn a_native_value_is_reused_only_for_its_keyed_identity() -> Result<()> {
         b"user.note"
     };
     let bytes = b"contents of an existing attribute";
-    let key = [9; 32];
-    let other = [7; 32];
+    let naming = || -> Result<_> {
+        let founder = crate::format1::tree::FounderRoot::from_words(
+            crate::format1::words::Words::generate()?,
+        )?;
+        crate::engine::seal::SealKeys::new(&founder.backup_keys()?)
+    };
+    let (key, other) = (naming()?, naming()?);
     attributes::test_set_native(existing.as_fd(), name, bytes)?;
-    let id = crate::utils::hash::blake3_keyed_bytes(bytes, &key);
+    let id = crate::utils::hash::ContentId::One(key.chunk(bytes));
     let size = bytes.len() as u64;
     assert!(read_existing_value(
         &existing,

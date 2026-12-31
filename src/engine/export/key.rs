@@ -1,15 +1,12 @@
-//! The view key: 32 random bytes that open a sealed export, unrelated to the
-//! backup's mnemonic and keys. Its text is the unpadded base64url of the
-//! bytes (43 characters). It is made for an export and printed once, or kept
-//! by the user in a key file they name.
+//! A recipient made for an export. Only its 24 words leave the program.
 
 use super::made::Made;
 use crate::{
     engine::ownership::ReaderBase,
-    utils::{crypto::generate_file_key, format::escaped_path},
+    format1::{text::SecretText, tree::Root, words::Words},
+    utils::format::escaped_path,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::{
     fd::OwnedFd,
     fs::{FileType, Mode, OFlags, fstat, open, openat},
@@ -22,11 +19,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// The length of the text of a view key.
-const TEXT_LEN: usize = 43;
+/// Bound the key-file read (including whitespace and the final newline).
+const FILE_LIMIT: usize = 4096;
 
 /// A key that opens sealed exports.
-pub struct ViewKey(Zeroizing<[u8; 32]>);
+pub struct ViewKey {
+    text: SecretText,
+    pub(super) root: Root,
+}
 
 impl std::fmt::Debug for ViewKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,39 +36,34 @@ impl std::fmt::Debug for ViewKey {
 
 impl ViewKey {
     /// A fresh key from the operating system's random source.
+    ///
+    /// # Errors
+    /// Returns an error if a phrase cannot be generated.
+    pub fn random() -> Result<Self> {
+        Self::from_words(Words::generate()?)
+    }
+
+    fn from_words(words: Words) -> Result<Self> {
+        Ok(Self {
+            text: words.to_text()?,
+            root: Root::from_words(words)?,
+        })
+    }
+
+    /// The canonical export phrase.
     #[must_use]
-    pub fn random() -> Self {
-        Self(generate_file_key())
+    pub fn text(&self) -> &str {
+        self.text.expose()
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    /// The text of the key: unpadded base64url, 43 characters.
-    #[must_use]
-    pub fn text(&self) -> Zeroizing<String> {
-        Zeroizing::new(URL_SAFE_NO_PAD.encode(self.0.as_slice()))
-    }
-
-    /// The key that `text` spells, with one newline after it or none.
+    /// The recipient of these words, normalized as any other format-1 phrase.
     ///
     /// # Errors
     /// Returns an error if `text` is not the text of a key.
     pub fn parse(text: &[u8]) -> Result<Self> {
-        let text = text.strip_suffix(b"\n").unwrap_or(text);
-        let wrong = || anyhow!("not a view key (43 characters of unpadded base64url)");
-        if text.len() != TEXT_LEN {
-            return Err(wrong());
-        }
-        let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(text).map_err(|_| wrong())?);
-        let bytes: [u8; 32] = decoded.as_slice().try_into().map_err(|_| wrong())?;
-        Ok(Self(Zeroizing::new(bytes)))
+        Self::from_words(Words::parse(SecretText::new(
+            std::str::from_utf8(text)?.to_owned(),
+        ))?)
     }
 
     /// The key in the key file `path`, and whether it was made now: a file
@@ -144,10 +139,11 @@ impl ViewKey {
                 escaped_path(path)
             );
         }
-        let mut text = Zeroizing::new(Vec::with_capacity(TEXT_LEN + 1));
-        file.take(u64::try_from(TEXT_LEN)? + 2)
+        let mut text = Zeroizing::new(Vec::new());
+        file.take(u64::try_from(FILE_LIMIT)? + 1)
             .read_to_end(&mut text)
             .with_context(|| format!("Cannot read the key file {}", escaped_path(path)))?;
+        anyhow::ensure!(text.len() <= FILE_LIMIT, "The key file is too long");
         let key = Self::parse(&text)
             .with_context(|| format!("The key file {} holds no view key", escaped_path(path)))?;
         Ok(Some(key))
@@ -161,8 +157,8 @@ impl ViewKey {
         write: impl FnOnce(&File, &Self) -> io::Result<()>,
     ) -> Result<Self> {
         let trouble = || format!("Cannot make the key file {}", escaped_path(path));
+        let key = Self::random()?;
         let made = Made::create_outside(path, excluded).with_context(trouble)?;
-        let key = Self::random();
         let written = write(made.file(), &key)
             .map_err(anyhow::Error::from)
             .and_then(|()| made.sync());
@@ -186,24 +182,18 @@ mod tests {
 
     #[test]
     fn a_key_is_its_text() -> Result<()> {
-        let key = ViewKey::random();
+        let key = ViewKey::random()?;
         let text = key.text();
-        assert_eq!(text.len(), TEXT_LEN);
-        assert_eq!(ViewKey::parse(text.as_bytes())?.bytes(), key.bytes());
-        assert_eq!(
-            ViewKey::parse(format!("{}\n", text.as_str()).as_bytes())?.bytes(),
-            key.bytes()
-        );
+        assert_eq!(text.split_ascii_whitespace().count(), 24);
+        assert_eq!(ViewKey::parse(text.as_bytes())?.text(), text);
+        assert_eq!(ViewKey::parse(format!("{text}\n").as_bytes())?.text(), text);
         for wrong in [
-            format!("{}\n\n", text.as_str()),
-            format!("{}=", text.as_str()),
-            text.replace('A', "+"),
-            text.get(1..).unwrap_or_default().to_string(),
+            format!("{text} one"),
+            format!("{text}="),
+            text.split_once(' ').unwrap_or_default().1.to_owned(),
             String::new(),
         ] {
-            if wrong != text.as_str() {
-                assert!(ViewKey::parse(wrong.as_bytes()).is_err(), "{wrong:?}");
-            }
+            assert!(ViewKey::parse(wrong.as_bytes()).is_err());
         }
         Ok(())
     }
@@ -220,7 +210,7 @@ mod tests {
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         let (again, created) = ViewKey::from_file(&path)?;
         assert!(!created);
-        assert_eq!(again.bytes(), made.bytes());
+        assert_eq!(again.text(), made.text());
 
         let link = dir.path().join("link.key");
         std::os::unix::fs::symlink(&path, &link)?;
@@ -254,7 +244,7 @@ mod tests {
         fs::rename(&outside, tmp.path().join("moved"))?;
         std::os::unix::fs::symlink(&config, &outside)?;
         let found = ViewKey::read(&path, Some(&held))?.context("lost the key")?;
-        assert_eq!(found.bytes(), key.bytes());
+        assert_eq!(found.text(), key.text());
         Ok(())
     }
 

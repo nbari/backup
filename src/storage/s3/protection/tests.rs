@@ -8,7 +8,7 @@ use super::super::{
     tests::store,
 };
 use super::{FAMILIES, Lock, LockRead, Period, Probe, Protection, Retention, RetentionMode};
-use crate::storage::{Generation, ObjectKey};
+
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
 
@@ -73,7 +73,7 @@ const VERSIONS_UNREAD: &str = "; the retention of each version is not read by th
 #[tokio::test]
 async fn keys_that_may_delete_are_warned_of() -> Result<()> {
     let (mock, store) = store().await?;
-    let head = store.name(&ObjectKey::Head(Generation::new(1)?));
+    let head = store.name(&crate::storage::test_head(1)?);
     mock.state().objects.insert(head.clone(), b"head".to_vec());
     let sent = Arc::new(Mutex::new(Vec::new()));
     let seen = sent.clone();

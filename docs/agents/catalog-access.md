@@ -37,7 +37,7 @@ keeps a name until SQLite closes, the walk silently skips the live directory
 by device and file number, and cleanup removes it once it is empty.
 Scratch cleanup checks the files through the held
 directory descriptor and removes only the database it created, but SQLite
-opens the plan by path, as the catalog and the key cache are opened by path
+opens the plan by path, as the catalog and writer file are opened by path
 in the configuration directory: the temporary base, the configuration directory
 and the directories above them must be writable only by the user (a sticky
 `/tmp` is fine), or whoever can rename them can redirect what is opened.
@@ -52,8 +52,8 @@ system temp and keep the reconstructed catalog in mode-0700 scratch outside
 the configuration directory and the chosen disk destination. The mode-0600
 catalog uses DELETE journaling for private adoption. It holds
 wrapped keys. The recovery phrase and unwrapped
-keys stay in memory. The finished image is read with no reader lock or key
-cache. A restore keeps its pack plan and spools under this scratch directory.
+keys stay in memory. Readers assemble checked names and content images in
+private scratch, not the builder’s image directory. No writer file is installed. A restore keeps its pack plan and spools under this scratch directory.
 
 ## Writer Lock and Admission
 
@@ -67,6 +67,11 @@ empty main file, or beside a WAL-mode main header that fails the format
 check, stops the probe. Leave the catalog and its sidecars together.
 
 ## Catalog Installation
+
+At recovery installation, remove the displaced local `names.db` and
+`content.db` under the lock so they cannot present number floors from a
+different working state on the next build. Only the builder cleans its image
+directory during normal operation.
 
 `new` and `recover` drop their staging pools and call `finish_install`:
 fold to drain connections, switch to WAL in staging, check a full

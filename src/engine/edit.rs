@@ -15,15 +15,14 @@ use crate::{
             source_destination_warnings, stored_retention, stored_targets,
         },
         destination,
+        format1::{self, PublicationStatus},
         lock::CatalogLock,
-        publish::cleanup_after_edit,
         recipients, wkey,
-        write::Recorder,
     },
     storage::{DestinationKind, Namespace, retention::Retention},
     utils::format::{escaped_path, shell_word},
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -54,8 +53,7 @@ pub struct EditBackupRequest {
     pub size_limits: Vec<(i64, Option<u64>)>,
     pub version_edits: Vec<VersionEdit>,
     /// Asks for the recovery phrase when enrollment or a retention change
-    /// needs the catalog key and the key cache is not there. `None` where
-    /// nothing can be asked: the cache is needed then.
+    /// needs a writer and its file is missing. `None` for unattended edits.
     pub ask_phrase: Option<AskPhrase>,
 }
 
@@ -68,7 +66,7 @@ pub struct EditBackupResult {
     pub unmatched_removals: Vec<String>,
     /// The recipients, by number.
     pub recipients: Vec<recipients::Listed>,
-    /// The backup reference, absent without a cache. An error explains why
+    /// The backup reference, from the catalog. An error explains why
     /// it is unavailable and does not change the outcome of the edit.
     pub reference: Result<Option<String>>,
 }
@@ -126,7 +124,7 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
 
     let db_path = request.config_dir.join(format!("{}.db", request.name));
 
-    let lock = lock_for_edit(&request, &db_path)?;
+    let lock = lock_for_edit(&request, &db_path)?.map(Arc::new);
     // Without a change the configuration is only read.
     let catalog = if lock.is_some() {
         SqliteCatalog::open(&db_path)?
@@ -204,19 +202,22 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
         }
     }
 
-    // The recorder keeps the lock through the final read of the labels.
-    let recorder;
+    // Keep the lock through both publication and the final read of the labels.
     let mut warnings = Vec::new();
-    if let Some(lock) = lock {
+    if let Some(lock) = &lock {
+        let publish = !destinations.is_empty() && catalog.latest_version()?.is_some();
         let enrolled = enroll_added(
             (&request.config_dir, &request.name),
-            request.ask_phrase.take(),
-            &lock,
+            &mut request.ask_phrase,
+            lock,
             &catalog,
             &added,
             &destinations,
             &request.retention,
         )?;
+        if publish {
+            ensure_writer(&catalog, lock, &request.name, &mut request.ask_phrase)?;
+        }
         catalog.set_definition(
             &directories,
             &files,
@@ -236,8 +237,9 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
                 .iter()
                 .map(|dest| (dest.kind, dest.target.as_str())),
         ));
-        recorder = Recorder::new(catalog.clone(), Arc::new(lock));
-        cleanup_after_edit(&request.config_dir, &request.name, &recorder)?;
+        if publish {
+            warnings.extend(publish_edit(&catalog, lock, false)?);
+        }
     }
 
     Ok(EditBackupResult {
@@ -251,18 +253,77 @@ pub fn edit(mut request: EditBackupRequest) -> Result<EditBackupResult> {
     })
 }
 
+/// Report each outcome even when another destination refused the publication.
+pub(super) fn publish_edit(
+    catalog: &SqliteCatalog,
+    lock: &Arc<CatalogLock>,
+    report_success: bool,
+) -> Result<Vec<String>> {
+    let report = destination::on_a_thread(format1::publish(catalog, lock.clone(), false))
+        .context("Edit saved locally; catalog publication failed")?;
+    let mut notices = report
+        .notices
+        .iter()
+        .map(|(id, n)| format!("Destination {id}: {n}"))
+        .collect::<Vec<_>>();
+    let destinations = catalog.destinations()?;
+    let refused = report.ensure_not_refused().is_err();
+    if report_success && report.destinations.is_empty() {
+        notices.push("No destination received this catalog.".to_owned());
+    }
+    for (id, status) in &report.destinations {
+        let row = destinations
+            .iter()
+            .find(|d| d.id == *id)
+            .context("Destination no longer configured")?;
+        let label = escaped_path(Path::new(&row.label()));
+        match status {
+            PublicationStatus::Away => notices.push(format!("Destination {id} ({label}) is away and still holds the earlier catalog; run the backup when it is connected.")),
+            PublicationStatus::Pending(reason) => {
+                notices.push(format!("Destination {id} ({label}): publication pending: {reason}"));
+            }
+            PublicationStatus::Acknowledged { generation, .. } if report_success || refused => {
+                notices.push(format!("Destination {id} ({label}): published generation {}", generation.get()));
+            }
+            PublicationStatus::Acknowledged { .. } => {}
+            PublicationStatus::Refused(reason) => {
+                notices.push(format!("Destination {id} ({label}): publication refused: {reason}"));
+            }
+        }
+    }
+    if refused {
+        notices.insert(
+            0,
+            "Edit saved locally. Catalog publication refused.".to_owned(),
+        );
+        bail!("{}", notices.join("; "));
+    }
+    Ok(notices)
+}
+
+fn ensure_writer<'a>(
+    catalog: &'a SqliteCatalog,
+    lock: &'a CatalogLock,
+    name: &str,
+    ask: &mut Option<AskPhrase>,
+) -> Result<crate::db::sqlite::format1::Format1Writer<'a>> {
+    wkey::ensure_writer(catalog, lock, name, || {
+        ask.take().ok_or_else(|| {
+            anyhow!("Writer file is missing and the recovery phrase cannot be asked for here")
+        })?()
+    })
+}
+
 /// Make and enroll the local and S3 destinations among `added` (see
 /// [`destination::enroll`]), which go with those on record into
 /// `destinations`: their identities. One that is in the way of a destination
 /// on record (of the kind on record) is refused.
 ///
-/// Enrollment and changes to retention need the catalog key to authenticate
-/// markers and heads. The key is had before anything is
-/// made: from the key cache, or from the phrase that `ask_phrase` asks for.
+/// Obtain the certified writer before making a directory or contacting a bucket.
 fn enroll_added(
     (config_dir, name): (&Path, &str),
-    ask_phrase: Option<AskPhrase>,
-    lock: &CatalogLock,
+    ask_phrase: &mut Option<AskPhrase>,
+    lock: &Arc<CatalogLock>,
     catalog: &SqliteCatalog,
     added: &[&String],
     destinations: &[String],
@@ -288,19 +349,12 @@ fn enroll_added(
     if !added.iter().any(enrolled) && changed.is_empty() {
         return Ok(destination::Enrollment::default());
     }
-    let keys = wkey::unlock_catalog(
-        config_dir,
-        name,
-        &lock.read_catalog()?,
-        || match ask_phrase {
-            Some(ask) => ask(),
-            None => Err(anyhow!(
-                "The key cache {} is missing, and the recovery phrase cannot be asked for here",
-                escaped_path(&wkey::wkey_path(config_dir, name))
-            )),
-        },
-    )?;
-    let namespace = Namespace::of(&catalog.public_key()?);
+    // Hold the matching reader gate before opening the writer credential or
+    // touching a destination. After rollback this shares the retained gate.
+    let reader = lock.read_catalog()?;
+    let writer = ensure_writer(catalog, lock, name, ask_phrase)?;
+    let identity = writer.credential()?.certificate().identity();
+    let namespace = Namespace::format1(identity.backup());
     // Nothing is sent to open them: before a directory is made.
     // The destinations on record, by the kind on record. An S3 destination
     // that is given up is in nobody's way (one whose host is gone is given
@@ -314,29 +368,14 @@ fn enroll_added(
         .filter(|kept| stays(kept) || !DestinationKind::may_name_s3(kept.target.as_bytes()))
         .cloned()
         .collect();
-    let checked =
-        open_s3_destinations(changed.iter().map(|(row, _)| &row.target), &[], &namespace)?;
-    destination::check_retention(
-        catalog,
-        &keys.catalog_key,
-        changed
-            .into_iter()
-            .map(|(row, wanted)| {
-                let (_, store) = checked
-                    .iter()
-                    .find(|(target, _)| *target == row.target)
-                    .ok_or_else(|| anyhow!("Cannot open {} to change retention", row.label()))?;
-                Ok((row, store, wanted))
-            })
-            .collect::<Result<_>>()?,
-    )?;
+    destination::check_retention(catalog, lock, changed)?;
     let remote = open_s3_destinations(added.iter().copied(), &remote, &namespace)?;
     let mut made =
         make_destination_directories(config_dir, added.iter().copied(), &local, &namespace)?;
     made.extend(remote);
     // A detached destination is not at a disk: the disk with its marker is
     // it, at its disk again (see `SqliteCatalog::set_destinations`).
-    let active: Vec<destination::Kept> = catalog
+    let active: Vec<destination::Kept> = reader
         .destinations()?
         .into_iter()
         .filter(|kept| kept.kind != DestinationKind::Detached)
@@ -361,7 +400,7 @@ fn enroll_added(
         .collect();
     destination::enroll(
         made,
-        &keys.catalog_key,
+        identity,
         &active,
         &destination::Retentions {
             by_target: retention
@@ -373,10 +412,11 @@ fn enroll_added(
                 .iter()
                 .filter(|row| match row.kind {
                     DestinationKind::Detached => destinations.contains(&row.target),
-                    DestinationKind::S3 => !destinations.contains(&row.target),
-                    DestinationKind::Filesystem => false,
+                    DestinationKind::S3 | DestinationKind::Filesystem => {
+                        !destinations.contains(&row.target)
+                    }
                 })
-                .filter_map(|row| Some((row.ident?, (catalog, row))))
+                .filter_map(|row| Some((row.ident?, (catalog, lock, row))))
                 .collect(),
         },
         destination::OnFailure::Keep,
@@ -672,7 +712,7 @@ mod tests {
         // The directory of an added destination is made, with the backup's
         // namespace in it: a run does not make it.
         let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
-        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        let namespace = crate::storage::Namespace::format1(&catalog.backup_id()?);
         assert!(disk.join(namespace.as_str()).is_dir());
 
         let mut req = request(temp_dir.path(), &name, &[], &[], &[], &[]);
@@ -760,6 +800,56 @@ mod tests {
         Ok(())
     }
 
+    /// An edit can publish to one destination while refusing the other. Its
+    /// error neither hides the success nor rolls back the committed edit.
+    #[test]
+    fn a_refusal_does_not_hide_the_edit_published_elsewhere() -> Result<()> {
+        let (config, name) = setup(&[], &[])?;
+        let root = config.path();
+        let (first, second) = (root.join("first"), root.join("second"));
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.add_destinations = vec![
+            first.to_str().context("test path")?.to_owned(),
+            second.to_str().context("test path")?.to_owned(),
+        ];
+        edit(req)?;
+        let path = root.join(format!("{name}.db"));
+        let catalog = SqliteCatalog::open(&path)?;
+        let version = catalog.create_version()?;
+        rusqlite::Connection::open(path)?.execute("UPDATE Versions SET scanned_at=started_at, completed_at=started_at WHERE version_id=?1", [version])?;
+        let namespace = Namespace::format1(&catalog.backup_id()?);
+        fs::copy(
+            first.join(namespace.as_str()).join("destination"),
+            second.join(namespace.as_str()).join("destination"),
+        )?;
+        let mut req = request(root, &name, &[], &[], &[], &[]);
+        req.version_edits
+            .push(VersionEdit::Label(version, "kept".into()));
+        let error = edit(req).err().context("refusal did not fail the edit")?;
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("Edit saved locally")
+                && text.contains("marker changed")
+                && text.contains("published generation"),
+            "{text}"
+        );
+        let rows = catalog.destinations()?;
+        let [good, bad] = rows.as_slice() else {
+            bail!("expected two destinations")
+        };
+        assert!(good.heads.acked_gen > 0);
+        assert_eq!(bad.heads.acked_gen, 0);
+        assert_eq!(
+            catalog
+                .version_details(version)?
+                .context("missing version")?
+                .label
+                .as_deref(),
+            Some("kept")
+        );
+        Ok(())
+    }
+
     /// No destination is added where the configuration directory keeps the
     /// files of a backup (this one or another), however it leads there.
     #[test]
@@ -831,7 +921,7 @@ mod tests {
         let result = edit(req)?;
         assert_eq!(result.destinations, vec![target]);
         let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
-        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        let namespace = crate::storage::Namespace::format1(&catalog.backup_id()?);
         assert!(disk.join(namespace.as_str()).is_dir());
 
         Ok(())
@@ -899,7 +989,7 @@ mod tests {
         req.add_destinations = vec![disk.to_string_lossy().into_owned()];
         edit(req)?;
         let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
-        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        let namespace = crate::storage::Namespace::format1(&catalog.backup_id()?);
         drop(catalog);
 
         // The disk and its mount point are gone; `via` leads to `mount`.
@@ -962,7 +1052,7 @@ mod tests {
         req.add_destinations = vec![link.to_string_lossy().into_owned()];
         edit(req)?;
         let catalog = SqliteCatalog::open(&temp_dir.path().join(format!("{name}.db")))?;
-        let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+        let namespace = crate::storage::Namespace::format1(&catalog.backup_id()?);
         drop(catalog);
         let heads = disk.join(namespace.as_str()).join("heads");
         std::fs::create_dir(&heads)?;
@@ -1335,7 +1425,7 @@ mod tests {
         )?;
         if pack_copy {
             raw.execute_batch(
-                "INSERT INTO Packs (hash, len, body_len) VALUES (zeroblob(32), 22, 22)",
+                "INSERT INTO Packs (hash, len, body_len) VALUES (zeroblob(32), 33, 33)",
             )?;
             raw.execute(
                 "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)

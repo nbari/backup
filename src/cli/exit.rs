@@ -7,6 +7,7 @@
 //! | 2 | The command line could not be parsed (reported by the argument parser). |
 //! | 3 | A strict run finished with unreadable paths or torn files. |
 //! | 4 | A restore left out unreadable stored attributes or files with accepted loss. |
+//! | 5 | A restore was complete, but its catalog was admitted by its tag while a signature failed. |
 //! | 75 | Another command is at work on the same backup; nothing was changed. |
 //!
 //! 75 is `EX_TEMPFAIL` of `sysexits.h`: a temporary failure, try again later. A
@@ -47,6 +48,21 @@ impl std::fmt::Display for IncompleteRestore {
 
 impl std::error::Error for IncompleteRestore {}
 
+/// A complete restore from a head whose tag verified and whose signature
+/// did not (format 1, section 7 step 3).
+#[derive(Debug)]
+pub(crate) struct AdmittedByTag;
+
+impl std::fmt::Display for AdmittedByTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The restore is complete, but the catalog was admitted by its tag alone: a signature of its head did not verify",
+        )
+    }
+}
+
+impl std::error::Error for AdmittedByTag {}
+
 /// Another command holds the backup's lock (`EX_TEMPFAIL`).
 pub const BUSY: u8 = 75;
 
@@ -64,6 +80,8 @@ pub fn status(error: &anyhow::Error) -> u8 {
         3
     } else if error.is::<IncompleteRestore>() {
         4
+    } else if error.is::<AdmittedByTag>() {
+        5
     } else {
         FAILURE
     }
@@ -87,6 +105,15 @@ mod tests {
         assert_eq!(status(&busy.context("while starting the run")), BUSY);
 
         Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_or_unsigned_result_has_its_own_status() {
+        assert_eq!(status(&IncompleteScan.into()), 3);
+        assert_eq!(status(&IncompleteRestore("left out".into()).into()), 4);
+        assert_eq!(status(&AdmittedByTag.into()), 5);
+        let context = anyhow::Error::from(AdmittedByTag).context("while finishing");
+        assert_eq!(status(&context), 5);
     }
 
     #[test]

@@ -776,10 +776,10 @@ mod tests {
 
     #[test]
     fn only_live_entries_require_their_attribute_set_to_exist() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("t.db");
         let catalog = SqliteCatalog::initialize(&path)?;
-        catalog.save_public_key(&super::super::tests::public_key())?;
+        super::super::packs::initialize_test_writer(&catalog)?;
         let db = Connection::open(&path)?;
         db.execute_batch(
             "PRAGMA foreign_keys = OFF;

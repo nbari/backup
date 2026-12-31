@@ -49,7 +49,7 @@ TYPES = {
     "EXTRACTED_BINARY": REL + r"/backup",
     "NAME": r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}",
     "ADDRESS": ABS + rf"|s3://{PART}(?:/{PART})+",
-    "REFERENCE": r"backup-ref-[a-f0-9]{104}",
+    "REFERENCE": r"backup-ref-1[a-z2-7]{60}",
     "VERSION": r"[1-9][0-9]{0,18}",
     "OUTPUT": ABS,
     "RESTORED_SOURCE": ABS,

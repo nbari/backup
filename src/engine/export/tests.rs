@@ -9,14 +9,14 @@ use crate::{
         testing::TempRoot,
         wkey,
     },
-    utils::{crypto::backup_keys, stat::Unchecked},
+    format1::text::KeyFile,
+    utils::stat::Unchecked,
 };
 use anyhow::Context;
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use bip39::Mnemonic;
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use std::fmt::Write as _;
 use std::{
@@ -32,7 +32,6 @@ use std::{
 
 /// Run backup `t` of `cfg` once.
 pub(crate) async fn run(cfg: &Path) -> Result<()> {
-    let keys = wkey::cached_keys(cfg, "t")?;
     run_backup(RunBackupRequest {
         label: None,
         name: "t".into(),
@@ -46,8 +45,6 @@ pub(crate) async fn run(cfg: &Path) -> Result<()> {
         allow_absent: false,
         temp_dir: None,
         progress: None,
-        naming_key: keys.naming_key,
-        catalog_key: keys.catalog_key,
         lock: CatalogLock::try_acquire(cfg, "t")?,
     })
     .await?;
@@ -72,7 +69,7 @@ pub(crate) fn sealed_export(path: &Path, key: &ViewKey) -> Result<()> {
             build::EXPORT_FORMAT
         ))?;
     }
-    fs::write(path, seal::seal(fs::File::open(&db)?, Vec::new(), key)?)?;
+    fs::write(path, seal::seal_test(fs::File::open(&db)?, key)?)?;
     Ok(())
 }
 
@@ -85,7 +82,7 @@ struct Backup {
     root: TempRoot,
     cfg: PathBuf,
     src: PathBuf,
-    mnemonic: Mnemonic,
+    phrase: String,
 }
 
 impl Backup {
@@ -112,7 +109,7 @@ impl Backup {
             destinations,
         })?;
         Ok(Self {
-            mnemonic: Mnemonic::parse(made.recovery_phrase)?,
+            phrase: made.recovery_phrase,
             root,
             cfg,
             src,
@@ -318,21 +315,20 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
     for (sql, required) in [
         ("SELECT value FROM Config", true),
         ("SELECT public_key FROM Recipients", true),
-        ("SELECT wrapped FROM KeyWraps", true),
-        ("SELECT ephemeral_public_key FROM KeyWraps", true),
+        ("SELECT wrapped FROM SessionWraps", true),
+        ("SELECT enc FROM SessionWraps", true),
+        ("SELECT ident FROM Sessions", true),
         ("SELECT ident FROM Keys", true),
         ("SELECT target FROM Destinations", true),
         ("SELECT ident FROM Destinations", true),
-        ("SELECT ident FROM ArchivedPublicationHeads", false),
         ("SELECT hash FROM Contents WHERE form = 2", true),
         ("SELECT hash FROM Chunks", true),
         ("SELECT hash FROM Packs", true),
         ("SELECT enc_hash FROM Encodings", true),
-        ("SELECT head_digest FROM PublicationHeads", true),
-        ("SELECT manifest_digest FROM PublicationHeads", true),
-        ("SELECT state_digest FROM PublicationHeads", false),
-        ("SELECT image_commitment FROM Publications", true),
-        ("SELECT acked_state_digest FROM DestinationState", false),
+        ("SELECT head_hash FROM Format1PublicationHeads", true),
+        ("SELECT manifest_hash FROM Format1PublicationHeads", true),
+        ("SELECT image_commitment FROM Format1Publications", true),
+        ("SELECT hash FROM CatalogObjects", true),
         ("SELECT floor_head FROM Destinations", false),
     ] {
         must_have(sql, required)?;
@@ -341,15 +337,17 @@ fn secrets(backup: &Backup) -> Result<Vec<(String, Vec<u8>)>> {
     for destination in catalog.destinations()? {
         secrets.push(("label".into(), destination.label().into_bytes()));
     }
+    secrets.push(("backup ID".into(), catalog.backup_id()?.as_bytes().to_vec()));
+    let file = KeyFile::load(&wkey::writer_path(&backup.cfg, "t"))?;
+    let keys = file.current().backup_keys();
     secrets.push((
-        "public key".into(),
-        catalog.public_key()?.to_bytes().to_vec(),
+        "writer".into(),
+        file.current().to_text()?.expose().as_bytes().to_vec(),
     ));
-    let keys = backup_keys(&backup.mnemonic)?;
-    secrets.push(("private key".into(), keys.private_key.to_bytes().to_vec()));
-    secrets.push(("naming key".into(), keys.naming_key.to_vec()));
-    secrets.push(("catalog key".into(), keys.catalog_key.as_bytes().to_vec()));
-    secrets.push(("mnemonic".into(), backup.mnemonic.to_string().into_bytes()));
+    let [content, chunk] = keys.naming_secrets()?;
+    secrets.push(("content id key".into(), content.to_vec()));
+    secrets.push(("chunk id key".into(), chunk.to_vec()));
+    secrets.push(("words".into(), backup.phrase.as_bytes().to_vec()));
     Ok(secrets)
 }
 
@@ -361,7 +359,7 @@ async fn no_secret_and_no_pruned_path_is_exported() -> Result<()> {
     let s3 = format!("s3://mock/bucket/t{:016x}", rand::random::<u64>());
     let backup = history(&[s3]).await?;
     // Keep a multi-chunk digest among the secrets alongside the single chunks.
-    let bytes = vec![0x96; crate::utils::chunk::MAX_CHUNK_LEN + 1];
+    let bytes = vec![0x96; crate::format1::chunk::MAX_CHUNK_LEN + 1];
     fs::write(backup.src.join("multi.txt"), bytes)?;
     run(&backup.cfg).await?;
     let plain = backup.export("plain.db", None, Sealing::Plain)?;
@@ -374,8 +372,16 @@ async fn no_secret_and_no_pruned_path_is_exported() -> Result<()> {
     assert!(matches!(sealed.sealed, Sealed::FreshKey));
     let key = given.context("no key was given")?;
     let plain_bytes = fs::read(backup.at("plain.db"))?;
-    let sealed_bytes = fs::read(backup.at("sealed.bkv"))?;
+    let mut sealed_bytes = fs::read(backup.at("sealed.bkv"))?;
     assert_eq!(open(&sealed_bytes, &key)?, plain_bytes);
+    // §5.7 deliberately binds this envelope to its public backup ID. The
+    // browse database and the rest of the envelope must remain free of it.
+    let catalog = SqliteCatalog::open_to_read(&backup.cfg.join("t.db"))?;
+    assert_eq!(
+        sealed_bytes.get(10..42),
+        Some(catalog.backup_id()?.as_bytes())
+    );
+    sealed_bytes.drain(10..42);
 
     let secrets = secrets(&backup)?;
     for (what, value) in &secrets {
@@ -750,7 +756,7 @@ async fn the_output_is_new_private_and_gone_on_failure() -> Result<()> {
         ("open.bkv", None, Sealing::KeyFile(backup.at("open.key"))),
     ] {
         if let Sealing::KeyFile(path) = &sealing {
-            fs::write(path, ViewKey::random().text().as_bytes())?;
+            fs::write(path, ViewKey::random()?.text().as_bytes())?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
         }
         assert!(backup.export(file, version, sealing).is_err(), "{file}");
@@ -978,7 +984,10 @@ fn a_large_catalog_exports_to_a_fifth_of_it() -> Result<()> {
                                   mode, uid, gid, mtime_sec, mtime_nsec, state)
              SELECT (i * 10 - 1) % 50000 + 1, CAST('file-' || (i * 10) || '.txt' AS BLOB),
                     'file', 1000000 + i, 2, 4096, 420, 1000, 1000, 1700086000, 0, 0 FROM n;
-             INSERT INTO Keys (key_id, ident, kind) VALUES (1, randomblob(16), 'pack');
+             INSERT INTO SessionIdents (ident) VALUES (randomblob(16));
+             INSERT INTO Sessions (session_id, ident, created_at, term, epoch)
+             SELECT 1, ident, 1700000000, 1, 1 FROM SessionIdents;
+             INSERT INTO Keys (key_id, ident, session_id) VALUES (1, randomblob(16), 1);
              INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
              SELECT chunk_id, chunk_id, 1, chunk_id, 1, 4096, randomblob(32) FROM Chunks;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100)

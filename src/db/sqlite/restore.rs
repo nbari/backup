@@ -37,6 +37,18 @@ fn file_columns() -> String {
 }
 
 impl SqliteCatalog {
+    /// The newest publication of this catalog's own line: what a restore
+    /// already has. Heads only seen elsewhere (`seen_gen`) or floors raised
+    /// by evidence are not in it, so they can still offer newer copies.
+    pub(crate) fn restore_generation(&self) -> Result<u64> {
+        let conn = self.pool.get()?;
+        Ok(u64::try_from(conn.query_row(
+            "SELECT COALESCE(max(gen), 0) FROM Format1Publications",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?)?)
+    }
+
     pub(crate) fn restore_snapshot(
         &self,
         name: &str,

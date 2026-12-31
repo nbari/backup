@@ -5,7 +5,7 @@ See the [overview](../README.md) and the [command reference](commands.md).
 
 ## Quick start
 
-**Write down the 12 words `backup new` prints and keep them off this machine.**
+**Write down the 24 words `backup new` prints and keep them off this machine.**
 Every restore of file contents needs a recipient's phrase; the configuration
 directory alone cannot open the backup's files, but it lets you read file names
 and history and lets scheduled backups continue without the words. With the

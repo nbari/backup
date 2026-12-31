@@ -10,13 +10,11 @@ use crate::{
         verify::{VerifyReport, verify},
         view::load_snapshot,
         walk::IgnoreRules,
-        wkey,
     },
     storage::PackHash,
     utils::stat::{RACY_MARGIN, Unchecked},
 };
 use anyhow::Context;
-use bip39::Mnemonic;
 use rusqlite::{Connection, OptionalExtension};
 use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
@@ -25,7 +23,7 @@ struct Backup {
     cfg: PathBuf,
     src: PathBuf,
     dest: PathBuf,
-    mnemonic: Mnemonic,
+    mnemonic: String,
 }
 
 impl Backup {
@@ -44,7 +42,7 @@ impl Backup {
             files: Vec::new(),
             destinations: vec![dest.to_str().context("non-UTF-8 destination")?.into()],
         })?;
-        let mnemonic = Mnemonic::parse(backup.recovery_phrase)?;
+        let mnemonic = backup.recovery_phrase;
         Ok(Self {
             root,
             cfg,
@@ -56,8 +54,7 @@ impl Backup {
 
     async fn run(&self) -> Result<RunBackupResult> {
         let lock = CatalogLock::try_acquire(&self.cfg, "t")?;
-        let keys = wkey::cached_keys(&self.cfg, "t")?;
-        run(RunBackupRequest {
+        Box::pin(run(RunBackupRequest {
             label: None,
             name: "t".into(),
             config_dir: self.cfg.clone(),
@@ -70,10 +67,8 @@ impl Backup {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock,
-        })
+        }))
         .await
     }
 
@@ -98,16 +93,16 @@ impl Backup {
         let selection = select(&self.cfg, "t", None, Some(version))?.context("missing version")?;
         let into = self.root.path().join(format!("output-{version}"));
         fs::create_dir(&into)?;
-        let report = restore(
+        let report = Box::pin(restore(
             selection,
-            &self.mnemonic,
+            crate::engine::recipients::parse_phrase(&self.mnemonic)?,
             &RestoreOptions {
                 into: into.clone(),
                 overwrite: false,
                 wider_modes: false,
                 temp_dir: None,
             },
-        )
+        ))
         .await?;
         assert!(report.is_complete(), "{report:?}");
         let restored = into.join(self.src.strip_prefix("/")?);
@@ -164,7 +159,7 @@ async fn retention_keeps_restores_and_the_latest_scan_cache() -> Result<()> {
         assert!(select(&fx.cfg, "t", None, Some(version)).is_err());
         assert!(load_snapshot(&fx.cfg, "t", Some(version), None).is_err());
     }
-    let check = verify(&fx.cfg, "t", None, None).await?;
+    let check = Box::pin(verify(&fx.cfg, "t", None)).await?;
     assert_eq!(check.retention_pending.len(), 1);
     assert_pending_seal_gap(&check);
     fx.check_restore(1, Some(b"original")).await?;
@@ -176,7 +171,9 @@ async fn retention_keeps_restores_and_the_latest_scan_cache() -> Result<()> {
         (6, 4, 0)
     );
     assert_eq!(
-        verify(&fx.cfg, "t", None, None).await?.retention_pending,
+        Box::pin(verify(&fx.cfg, "t", None))
+            .await?
+            .retention_pending,
         [] as [String; 0]
     );
     check_reseal(&fx, &db).await
@@ -241,7 +238,14 @@ async fn retention_refuses_a_checked_replacement_newer_than_the_credited_head() 
             hash,
             len: pack.len,
             entries: catalog.pack_entries(pack.id, dest.id, Supply::All)?,
-            wraps: Vec::new(),
+            keys: None,
+            body_len: Connection::open(catalog.db_path())?
+                .query_one(
+                    "SELECT body_len FROM Packs WHERE pack_id=?",
+                    [pack.id],
+                    |r| r.get::<_, u32>(0),
+                )?
+                .into(),
         },
         &[dest.id],
     )?;
@@ -267,14 +271,14 @@ async fn retention_refuses_a_checked_replacement_newer_than_the_credited_head() 
     )?;
     assert_eq!(generations, (2, 2, 3));
     let before = fx.root.path().join("before.db");
-    catalog.paged_snapshot_into(&before)?;
+    crate::engine::prune::testing::snapshot(&catalog, &before)?;
     let err = fx
         .retain(Timestamp::from_second(100)?)
         .err()
         .context("unpublished replacement was accepted")?;
     assert!(err.to_string().contains("needs a catalog publication"));
     let after = fx.root.path().join("after.db");
-    catalog.paged_snapshot_into(&after)?;
+    crate::engine::prune::testing::snapshot(&catalog, &after)?;
     assert_eq!(fs::read(before)?, fs::read(after)?);
     Ok(())
 }
@@ -283,7 +287,7 @@ async fn retention_refuses_a_checked_replacement_newer_than_the_credited_head() 
 /// catalog has: `verify` names both.
 #[tokio::test]
 async fn verify_reports_a_latest_version_behind_a_pending_retention() -> Result<()> {
-    use crate::engine::publish::paged_testing::{Event, with_hook};
+    use crate::engine::format1::with_stop;
 
     let fx = Backup::new()?;
     let file = fx.src.join("file");
@@ -301,23 +305,16 @@ async fn verify_reports_a_latest_version_behind_a_pending_retention() -> Result<
     let dest: i64 = db.query_row("SELECT dest_id FROM Destinations", [], |row| row.get(0))?;
     // Expiring history alone retires no pack and raises no seal.
     assert_eq!(catalog.without_latest_catalog(&[dest])?, [] as [i64; 0]);
-    let check = verify(&fx.cfg, "t", None, None).await?;
+    let check = Box::pin(verify(&fx.cfg, "t", None)).await?;
     assert_eq!(check.retention_pending.len(), 1);
     assert_eq!(check.lost_catalogs, [] as [String; 0]);
 
     // The next run records a version with new content and stops before its
     // catalog is published.
     fs::write(&file, b"changed")?;
-    let stopped = with_hook(
-        |event| match event {
-            Event::Reserved => anyhow::bail!("stopped at the reservation"),
-            _ => Ok(()),
-        },
-        fx.run(),
-    )
-    .await;
+    let stopped = with_stop("reservation", fx.run()).await;
     assert!(stopped.is_err());
-    let check = verify(&fx.cfg, "t", None, None).await?;
+    let check = Box::pin(verify(&fx.cfg, "t", None)).await?;
     assert_eq!(check.retention_pending.len(), 1);
     assert_pending_seal_gap(&check);
     // The seal check stays as it was while the retention is pending.

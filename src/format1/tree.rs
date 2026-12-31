@@ -408,6 +408,13 @@ impl ContentHasher {
 }
 
 impl ChunkIdKey {
+    /// Start hashing one chunk's bytes in order, as for a whole file of
+    /// one chunk read a part at a time.
+    #[must_use]
+    pub fn hasher(&self) -> ContentHasher {
+        ContentHasher(Zeroizing::new(blake3::Hasher::new_keyed(self.bytes())))
+    }
+
     #[must_use]
     pub fn identify(&self, uncompressed_chunk: &[u8]) -> blake3::Hash {
         Zeroizing::new(blake3::Hasher::new_keyed(self.bytes()))
@@ -417,6 +424,11 @@ impl ChunkIdKey {
 }
 
 pub struct GearTable(Zeroizing<[u64; 256]>);
+
+#[cfg(test)]
+pub(crate) fn test_gear(key: &[u8; 32]) -> [u64; 256] {
+    *ChunkerKey::from_bytes(key).gear_words().0
+}
 
 impl GearTable {
     #[must_use]

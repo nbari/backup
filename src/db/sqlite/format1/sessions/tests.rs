@@ -1,4 +1,4 @@
-use std::{os::unix::process::ExitStatusExt as _, path::Path, process::Command};
+use std::{cell::RefCell, os::unix::process::ExitStatusExt as _, path::Path, process::Command};
 
 use anyhow::Context as _;
 
@@ -8,10 +8,12 @@ use crate::{
     db::sqlite::SqliteCatalog,
     engine::{lock::CatalogLock, testing::crash},
 };
+use std::sync::Arc;
 
 const ROOT: &str = "BACKUP_TEST_SESSION_CRASH_ROOT";
 const POINT: &str = "BACKUP_TEST_SESSION_CRASH_POINT";
 const CHILD: &str = "db::sqlite::format1::sessions::tests::crash_child";
+
 const PROPOSAL: [Boundary; 6] = [
     Boundary::Session,
     Boundary::Wraps,
@@ -21,8 +23,20 @@ const PROPOSAL: [Boundary; 6] = [
     Boundary::Committed,
 ];
 
+type Hook = Box<dyn Fn(Boundary) -> Result<()>>;
+
+thread_local! {
+    static CHECKPOINT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+pub(super) fn checkpoint(at: Boundary) -> Result<()> {
+    CHECKPOINT.with(|hook| hook.borrow().as_ref().map_or(Ok(()), |hook| hook(at)))
+}
+
 #[test]
 fn first_proposal_is_atomic_after_process_kills() -> Result<()> {
+    // Points: before the session, after it, after the pack, then each
+    // boundary of the proposal on its running path, the last after commit.
     for point in 0..=PROPOSAL.len() + 2 {
         let Fixture {
             dir,
@@ -43,7 +57,7 @@ fn first_proposal_is_atomic_after_process_kills() -> Result<()> {
             Some(libc::SIGKILL),
             "Crash boundary {point}"
         );
-        let lock = CatalogLock::try_acquire(dir.path(), "t")?;
+        let lock = Arc::new(CatalogLock::try_acquire(dir.path(), "t")?);
         let catalog = SqliteCatalog::open(&dir.path().join("t.db"))?;
         let committed = i64::from(point == PROPOSAL.len() + 2);
         let counts: [i64; 7] = db.query_one(
@@ -75,7 +89,7 @@ fn first_proposal_is_atomic_after_process_kills() -> Result<()> {
             .optional()?;
         assert_eq!(spent.is_some(), point != 0);
         let writer = catalog.format1_writer(&lock)?;
-        let mut retry = writer.open_session(42)?;
+        let retry = writer.session_sealer(&lock, 42)?;
         assert_ne!(spent.as_deref(), Some(retry.ident().as_bytes()));
         let mut pack = retry.begin_pack(Vec::new())?;
         pack.append(b"crash proof")?;
@@ -95,13 +109,13 @@ fn crash_child() -> Result<()> {
     let root = std::env::var_os(ROOT).context("Missing crash directory")?;
     let root = Path::new(&root);
     let point: usize = std::env::var(POINT)?.parse()?;
-    let lock = CatalogLock::try_acquire(root, "t")?;
+    let lock = Arc::new(CatalogLock::try_acquire(root, "t")?);
     let catalog = SqliteCatalog::open(&root.join("t.db"))?;
     let writer = catalog.format1_writer(&lock)?;
     if point == 0 {
         crash();
     }
-    let mut session = writer.open_session(29)?;
+    let session = writer.session_sealer(&lock, 29)?;
     if point == 1 {
         crash();
     }
@@ -111,15 +125,19 @@ fn crash_child() -> Result<()> {
     if point == 2 {
         crash();
     }
-    let boundary = PROPOSAL
-        .get(point - 3)
+    let boundary = *point
+        .checked_sub(3)
+        .and_then(|at| PROPOSAL.get(at))
         .context("Missing proposal crash boundary")?;
-    session.propose_with(&pack, &[1], |at| {
-        if &at == boundary {
-            crash();
-        }
-        Ok(())
-    })?;
+    CHECKPOINT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |at| {
+            if at == boundary {
+                crash();
+            }
+            Ok(())
+        }));
+    });
+    session.propose(&pack, &[1])?;
     anyhow::bail!("Process survived the requested crash boundary")
 }
 
@@ -127,7 +145,7 @@ fn crash_child() -> Result<()> {
 fn failed_seals_spend_sequences_and_new_packs_spend_keys() -> Result<()> {
     let f = Fixture::new()?;
     let writer = f.writer()?;
-    let mut session = writer.open_session(41)?;
+    let session = writer.session_sealer(&f.lock, 41)?;
     let mut first = session.begin_pack(Vec::new())?;
     assert!(first.append(b"").is_err());
     first.append(b"first chunk")?;
@@ -138,19 +156,87 @@ fn failed_seals_spend_sequences_and_new_packs_spend_keys() -> Result<()> {
     let mut second = session.begin_pack(Vec::new())?;
     second.append(b"second chunk")?;
     let (_, second) = second.finish()?;
-    assert_ne!(first.key.as_bytes(), second.key.as_bytes());
-    assert_eq!(second.entries.first().context("Missing encoding")?.seq, 2);
+    assert!(first.keys.keys() != second.keys.keys());
+    assert_eq!(second.entries.first().context("Missing encoding")?.seq, 0);
     session.propose(&second, &[f.dest])?;
     assert_eq!(
         f.db.query_one("SELECT count(*) FROM Sessions", [], |r| r.get::<_, i64>(0))?,
         1
     );
-    for _ in 2..MAX_SESSION_KEYS {
-        session.begin_pack(std::io::sink())?;
-    }
-    assert!(session.begin_pack(Vec::new()).is_err());
     writer.end_session()?;
     assert!(session.propose(&second, &[f.dest]).is_err());
     assert!(session.begin_pack(Vec::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn the_last_key_of_a_session_opens_the_next_one_and_earlier_keys_stay_valid() -> Result<()> {
+    let f = Fixture::new()?;
+    let writer = f.writer()?;
+    let session = writer.session_sealer(&f.lock, 43)?;
+    let first = session.ident();
+    let mut keys = (0..MAX_SESSION_KEYS)
+        .map(|_| session.pack_key())
+        .collect::<Result<Vec<_>>>()?;
+    assert!(session.ident() == first);
+    let next = session.pack_key()?;
+    let second = session.ident();
+    assert!(second != first);
+    assert!(next.new_keys().session() == &second);
+    let open: Vec<u8> =
+        f.db.query_one("SELECT open_ident FROM Format1State", [], |r| r.get(0))?;
+    assert_eq!(open, second.as_bytes());
+
+    // A key of the ended session is still recorded with its own session.
+    let mut db = f.catalog.pool.get()?;
+    let tx = db.transaction()?;
+    let early = keys.pop().context("Missing key")?.new_keys();
+    let mut merged = keys.pop().context("Missing key")?.new_keys();
+    assert!(merged.extend(next.new_keys()).is_err());
+    merged.extend(early)?;
+    let recorded = record_new_keys(&tx, Some(&merged))?;
+    assert_eq!(recorded.len(), 2);
+    assert!(record_new_keys(&tx, Some(&merged)).is_err());
+    record_new_keys(&tx, Some(&next.new_keys()))?;
+    let sessions: i64 = tx.query_one("SELECT count(*) FROM Sessions", [], |r| r.get(0))?;
+    assert_eq!(sessions, 2);
+    Ok(())
+}
+
+#[test]
+fn a_sealer_needs_the_lock_of_its_writer_and_keeps_a_share() -> Result<()> {
+    let f = Fixture::new()?;
+    let writer = f.writer()?;
+    let other = Arc::new(CatalogLock::try_acquire(f.dir.path(), "other")?);
+    refusal_of(
+        writer.session_sealer(&other, 45),
+        "needs the lock its writer holds",
+    )?;
+    let session = writer.session_sealer(&f.lock, 45)?;
+    assert_eq!(Arc::strong_count(&f.lock), 2);
+    drop(session);
+    assert_eq!(Arc::strong_count(&f.lock), 1);
+    Ok(())
+}
+
+fn refusal_of<T>(result: Result<T>, expected: &str) -> Result<()> {
+    let error = result.err().context("Expected a refusal")?;
+    assert!(format!("{error:#}").contains(expected), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn keys_of_an_earlier_epoch_are_refused() -> Result<()> {
+    let f = Fixture::new()?;
+    let writer = f.writer()?;
+    let session = writer.session_sealer(&f.lock, 44)?;
+    let key = session.pack_key()?;
+    writer.rotate_epoch()?;
+    let mut db = f.catalog.pool.get()?;
+    let tx = db.transaction()?;
+    let refused = record_new_keys(&tx, Some(&key.new_keys()));
+    assert!(matches!(refused, Err(err) if err.to_string().contains("session has ended")));
+    assert!(session.pack_key().is_err());
+    assert!(record_new_keys(&tx, None)?.is_empty());
     Ok(())
 }

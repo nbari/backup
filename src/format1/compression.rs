@@ -4,7 +4,7 @@ use std::io;
 
 use zstd::zstd_safe::{get_dict_id_from_frame, get_frame_content_size};
 
-use crate::utils::sealing::WINDOW_LOG_MAX;
+pub(super) const WINDOW_LOG_MAX: u32 = 23;
 
 use super::sealed_stream::invalid;
 

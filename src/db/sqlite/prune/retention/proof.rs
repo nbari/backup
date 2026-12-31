@@ -36,6 +36,7 @@ pub(super) const SCHEMA: &str = "
     ) WITHOUT ROWID;
     CREATE INDEX mark.unfilled_seals ON Seals(dest_id, version_id) WHERE gen IS NULL;
     CREATE TABLE mark.ContentSeals (content_id INTEGER PRIMARY KEY, gen INTEGER);
+    CREATE TABLE mark.Partial(dest_id INTEGER,version_id INTEGER,PRIMARY KEY(dest_id,version_id)) WITHOUT ROWID;
     CREATE TABLE mark.Intervals (
         gen INTEGER, first_version INTEGER, last_version INTEGER,
         PRIMARY KEY (gen DESC, first_version, last_version)
@@ -43,7 +44,7 @@ pub(super) const SCHEMA: &str = "
 
 // Use the earliest checked copy that will still count after retirement.
 pub(super) const CHUNK_GENERATION: &str = "
-    SELECT min(pc.recorded_gen) FROM Encodings AS e
+    SELECT coalesce((SELECT min(pc.recorded_gen) FROM Encodings AS e
     CROSS JOIN PackEntries AS pe USING (enc_id)
     CROSS JOIN PackCopies AS pc USING (pack_id)
     CROSS JOIN mark.CheckedCopies AS checked
@@ -53,7 +54,7 @@ pub(super) const CHUNK_GENERATION: &str = "
       AND NOT EXISTS (
           SELECT 1 FROM mark.Retire AS r
           WHERE r.dest_id = pc.dest_id AND r.pack_id = pc.pack_id
-      )";
+      )), (SELECT 0 FROM mark.Accepted a JOIN LostChunks l USING(chunk_id) WHERE a.dest_id=?1 AND a.chunk_id=live.chunk_id))";
 
 pub(super) fn build(tx: &Transaction<'_>) -> Result<()> {
     let mut destinations = tx.prepare(
@@ -97,8 +98,17 @@ pub(super) fn build(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn seal_requirements(tx: &Transaction<'_>, dest: i64) -> Result<()> {
+    tx.execute("WITH gaps AS MATERIALIZED (
+       SELECT DISTINCT m.content_id FROM mark.Coverage c CROSS JOIN ContentMap m USING(chunk_id)
+       WHERE c.dest_id=?1 AND c.recorded_gen=0
+    ), intervals AS MATERIALIZED (
+       SELECT e.first_version,coalesce(x.last_version,9223372036854775807) AS last_version
+       FROM gaps g CROSS JOIN EntryContents ec USING(content_id) CROSS JOIN Entries e USING(entry_id)
+       LEFT JOIN Ends x USING(entry_id)
+    ) INSERT INTO mark.Partial SELECT ?1,k.version_id FROM mark.Kept k WHERE EXISTS(
+       SELECT 1 FROM intervals i WHERE k.version_id BETWEEN i.first_version AND i.last_version)",[dest])?;
     let remaining = tx.execute(
-        "INSERT INTO mark.Seals (dest_id, version_id) SELECT ?1, version_id FROM mark.Kept",
+        "INSERT INTO mark.Seals (dest_id, version_id) SELECT ?1, version_id FROM mark.Kept k WHERE NOT EXISTS(SELECT 1 FROM mark.Partial p WHERE p.dest_id=?1 AND p.version_id=k.version_id)",
         [dest],
     )?;
     if remaining == 0 {
@@ -152,6 +162,7 @@ pub(super) fn recheck(tx: &Transaction<'_>) -> Result<()> {
 }
 
 pub(super) fn apply(tx: &Transaction<'_>) -> Result<bool> {
+    let cleared=tx.execute("DELETE FROM HeldVersions WHERE (dest_id,version_id) IN (SELECT dest_id,version_id FROM mark.Partial)",[])?;
     Ok(tx.execute(
         "INSERT INTO HeldVersions (version_id, dest_id, seal_gen)
          SELECT s.version_id, s.dest_id, max(v.needs_gen, coalesce(s.gen, 0))
@@ -160,7 +171,8 @@ pub(super) fn apply(tx: &Transaction<'_>) -> Result<bool> {
          ON CONFLICT(version_id, dest_id) DO UPDATE SET seal_gen = excluded.seal_gen
          WHERE HeldVersions.seal_gen < excluded.seal_gen",
         [],
-    )? != 0)
+    )? != 0
+        || cleared != 0)
 }
 
 fn publication_credit(row: &rusqlite::Row<'_>, column: usize) -> Result<i64> {

@@ -38,6 +38,10 @@ pub(in crate::engine) const PREFIX: &str = ".format1-publication-";
 const ATTEMPT: &str = "stage-";
 const MANIFEST: &str = "manifest";
 const BASELINE: &str = "baseline";
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 pub(super) struct Staged {
     directory: tempfile::TempDir,
@@ -106,7 +110,7 @@ impl Staged {
     }
 }
 
-pub(super) fn directory(catalog: &Path) -> Result<PathBuf> {
+pub(in crate::engine) fn directory(catalog: &Path) -> Result<PathBuf> {
     let mut name = OsString::from(PREFIX);
     name.push(catalog.file_name().context("Catalog has no file name")?);
     Ok(catalog.with_file_name(name))
@@ -118,11 +122,27 @@ pub(super) fn prepare(base: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    private_directory(base)?;
+    open_private(base)?;
     crate::utils::durability::sync(File::open(
-        base.parent().context("Publication staging has no parent")?,
+        base.parent().context("Private directory has no parent")?,
     )?)?;
     Ok(())
+}
+
+/// Open a private directory of this user, or nothing where there is none. A
+/// copy to another machine can lose its mode, which is given back. What is in
+/// it is private by itself, or is checked before use.
+fn open_private(base: &Path) -> Result<Option<OwnedFd>> {
+    let directory = match open(base, DIRECTORY, Mode::empty()) {
+        Ok(directory) => directory,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| not_private(base)),
+    };
+    if !private(&directory)? {
+        ensure!(ours(&fstat(&directory)?), not_private(base));
+        fchmod(&directory, Mode::RWXU).with_context(|| not_private(base))?;
+    }
+    Ok(Some(directory))
 }
 
 fn attempt_name(name: &str) -> bool {
@@ -134,7 +154,9 @@ fn attempt_name(name: &str) -> bool {
 fn private_directory(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
-        meta.is_dir() && meta.mode().trailing_zeros() >= 6,
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode().trailing_zeros() >= 6,
         not_private(path)
     );
     Ok(())
@@ -142,7 +164,7 @@ fn private_directory(path: &Path) -> Result<()> {
 
 fn not_private(path: &Path) -> String {
     format!(
-        "The publication staging directory {} is not a private directory of this user",
+        "{} is not a private directory of this user",
         escaped_path(path)
     )
 }
@@ -156,18 +178,9 @@ pub(super) fn path(base: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub(super) fn sweep(base: &Path, keep: &HashSet<String>) -> Result<()> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let directory = match open(base, flags, Mode::empty()) {
-        Ok(directory) => directory,
-        Err(Errno::NOENT) => return Ok(()),
-        Err(error) => return Err(error).with_context(|| not_private(base)),
+    let Some(directory) = open_private(base)? else {
+        return Ok(());
     };
-    // A copy to another machine can lose its mode. What is in it is private
-    // by itself or is not used.
-    if !private(&directory)? {
-        ensure!(ours(&fstat(&directory)?), not_private(base));
-        fchmod(&directory, Mode::RWXU).with_context(|| not_private(base))?;
-    }
     for entry in Dir::read_from(&directory)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -175,7 +188,7 @@ pub(super) fn sweep(base: &Path, keep: &HashSet<String>) -> Result<()> {
             && attempt_name(text)
             && !keep.contains(text)
         {
-            let attempt = match openat(&directory, name, flags, Mode::empty()) {
+            let attempt = match openat(&directory, name, DIRECTORY, Mode::empty()) {
                 Ok(attempt) => attempt,
                 // FreeBSD calls a link `EMLINK`.
                 Err(Errno::NOTDIR | Errno::LOOP | Errno::MLINK | Errno::NOENT) => continue,

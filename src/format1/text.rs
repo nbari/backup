@@ -723,6 +723,7 @@ impl KeyFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CatalogCode {
     pub generation: Generation,
     commitment: [u8; 32],

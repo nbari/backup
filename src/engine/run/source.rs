@@ -6,7 +6,7 @@ use retry::RetryList;
 pub(super) use retry::RetryScan;
 
 use super::{
-    AttributeLook, ContentId, LockShare, NamingKey, ScanCtx, Scanned, ScannedFile, StatCacheReader,
+    AttributeLook, ContentId, LockShare, ScanCtx, Scanned, ScannedFile, SealKeys, StatCacheReader,
     Stop, Unchecked, Volumes, log_key_cache, log_skipped_entry, packs::ScanPacking, wkey,
 };
 use crate::engine::walk::{CacheTag, Listed, MountIdentity, UnreadReason, open_plainly};
@@ -38,7 +38,7 @@ pub(super) struct SourceScan {
     rehash: bool,
     supply_indirect: bool,
     key_caches: HashSet<(u64, u64)>,
-    naming_key: NamingKey,
+    naming_key: Arc<SealKeys>,
     packing: Option<Arc<ScanPacking>>,
     meter: Option<Arc<Progress>>,
     stop: Stop,

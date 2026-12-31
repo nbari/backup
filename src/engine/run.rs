@@ -6,6 +6,7 @@ pub(super) use packs::testing as pack_testing;
 pub(super) use packs::{RepairPacks, RepairTarget, repair as repair_packs};
 pub(crate) use unmounted::check_before_keys;
 
+use super::progress::{Phase, Progress};
 use crate::{
     db::sqlite::{
         AttributeLook, CachedFiles, Carried, Destination, DestinationSeal, LatestVersion,
@@ -14,9 +15,10 @@ use crate::{
     },
     engine::{
         destination,
+        format1::{self, PublicationStatus},
         lock::CatalogLock,
-        publish::{Outlet, Publisher, Troubles, publish, resume},
         reserved_work_name, scratch as work_scratch,
+        seal::{SealKeys, Sealing},
         verify::Sample,
         walk::{
             DiskNamespaces, Listed, MissingMount, MountIdentity, Mounts, UnreadReason, Volume,
@@ -28,11 +30,9 @@ use crate::{
     },
     storage::{Namespace, Store, spool::Scratch},
     utils::{
-        catalog_code::CatalogCode,
         format::escaped_path,
         hash::{ContentId, open_plain},
         stat::{Observed, Special, Unchecked},
-        tag::CatalogKey,
     },
 };
 use anyhow::{Context, Result, anyhow};
@@ -54,12 +54,6 @@ use tokio::{
     sync::Semaphore,
 };
 use tracing::{debug, instrument, warn};
-use zeroize::Zeroizing;
-
-/// Per-backup naming key shared across scan workers to key content identifiers.
-pub type NamingKey = Arc<Zeroizing<[u8; 32]>>;
-
-use super::progress::{Phase, Progress};
 
 pub type ProgressCallback = Arc<dyn Fn(RunProgress) + Send + Sync>;
 
@@ -127,10 +121,6 @@ pub struct RunBackupRequest {
     /// the configuration directory when there is none.
     pub temp_dir: Option<PathBuf>,
     pub progress: Option<ProgressCallback>,
-    pub naming_key: NamingKey,
-    /// Authenticates the markers of the destinations (and the catalogs that
-    /// are published there).
-    pub catalog_key: Arc<CatalogKey>,
     /// The backup's lock, taken by the caller before anything else is done for
     /// the run (the command line takes it before it asks for the mnemonic). The
     /// run keeps it until its last write is done.
@@ -204,6 +194,7 @@ pub struct RunBackupResult {
     pub(crate) scanned: bool,
     pub(crate) supplied: bool,
     pub(crate) stop_reason: &'static str,
+    pub(crate) publication_refusal: Option<String>,
     pub(crate) completed_at: Option<i64>,
     started_at: i64,
     pub(crate) history: Option<crate::db::sqlite::VersionDetails>,
@@ -259,7 +250,7 @@ pub struct DestinationReport {
     /// The number `backup recover --at-least` takes.
     pub generation: Option<u64>,
     /// The code of the newest authenticated and confirmed catalog there.
-    pub catalog_code: Option<CatalogCode>,
+    pub catalog_code: Option<String>,
     pub outcome: DestinationOutcome,
     pub(crate) latest_sealed: Option<i64>,
     pub(crate) reason: Option<&'static str>,
@@ -302,9 +293,6 @@ struct Target {
     store: Store,
     /// The identity in its marker.
     ident: Option<[u8; 16]>,
-    /// The highest generation found there when it was admitted.
-    seen: u64,
-    admitted_tip: Option<destination::Tip>,
 }
 
 /// What went wrong at the targets (by index).
@@ -313,6 +301,8 @@ struct Trouble {
     /// The first admission or write error of each failed target.
     failed: HashMap<usize, String>,
     admission_reasons: HashMap<usize, &'static str>,
+    /// The disks refused at admission for not being mounted.
+    not_mounted: HashSet<usize>,
     publication_failed: HashSet<usize>,
     /// The first confirmed pack loss at each target that has one. It takes
     /// precedence in the report so the repair command is visible.
@@ -599,21 +589,26 @@ pub(crate) async fn run_with_probes(
         outage_warning,
         meter,
         (false, metadata_only),
+        None,
         &mut report,
     )
     .await?;
     let mut report = report.ok_or_else(|| anyhow!("The run ended without a report"))?;
     probes.append(&mut report.mount_warnings);
+    if let Some(why) = &report.publication_refusal {
+        anyhow::bail!("{why}");
+    }
     Ok(report)
 }
 
-#[instrument(name = "run", skip(request, probes, meter, report))]
+#[instrument(name = "run", skip(request, probes, meter, preview, report))]
 pub(crate) async fn run_reported(
     mut request: RunBackupRequest,
     probes: &mut Vec<String>,
     outage_warning: Option<crate::storage::s3::OutageWarning>,
     meter: Option<&Arc<Progress>>,
     options: (bool, bool),
+    preview: Option<Arc<SealKeys>>,
     report: &mut Option<RunBackupResult>,
 ) -> Result<()> {
     // Absolute from here on, as the lock is: the run works on the backup the lock
@@ -628,6 +623,7 @@ pub(crate) async fn run_reported(
         },
         meter,
         options,
+        preview,
         report,
     )
     .await
@@ -649,6 +645,7 @@ async fn run_inner(
     warnings: RunWarnings<'_>,
     meter: Option<&Arc<Progress>>,
     (details, metadata_only): (bool, bool),
+    preview_hashes: Option<Arc<SealKeys>>,
     report: &mut Option<RunBackupResult>,
 ) -> Result<()> {
     use crate::db::space;
@@ -688,13 +685,19 @@ async fn run_inner(
     let temp = std::path::absolute(request.temp_dir.as_deref().unwrap_or(&request.config_dir))?;
     let scratch = scratch_of(&temp, request.dry_run)
         .map_err(|err| space::unrecorded(space::temporary(err, &temp)))?;
-    // The key caches are left out of the sources. One that cannot be looked
+    // The writer files are left out of the sources. One that cannot be looked
     // at is told before anything is changed too.
     let mut key_caches = KeyCaches::of(&request.config_dir).await?;
     key_caches.scratch_base = tokio::fs::canonicalize(scratch.directory()).await.ok();
     let scratch_warnings =
         work_scratch::existing_warnings(&request.config_dir, scratch.directory());
 
+    let keys = if request.dry_run {
+        preview_hashes.map_or_else(|| preview_keys(&catalog), Ok)?
+    } else {
+        let writer = catalog.format1_writer(&lock)?;
+        SealKeys::new(writer.credential()?.backup_keys())?
+    };
     let stop = Stop::default();
     let ctx = ScanCtx {
         catalog: &catalog,
@@ -712,20 +715,11 @@ async fn run_inner(
         key_caches: &key_caches,
         live_scratch: None,
         excluded_destinations,
-        naming_key: &request.naming_key,
+        naming_key: &keys,
         packing: None,
         supply_indirect: false,
         stop: &stop,
         lock: &lock,
-    };
-    let recorder = Recorder::new(catalog.clone(), lock.clone());
-    let publisher = Publisher {
-        recorder: &recorder,
-        config_dir: &request.config_dir,
-        name: &request.name,
-        key: &request.catalog_key,
-        public_key: catalog.public_key()?,
-        scratch: &scratch,
     };
     let report = report.insert(RunBackupResult {
         details,
@@ -735,17 +729,17 @@ async fn run_inner(
         skipped_entries: nothing_to_let_go.len(),
         ..RunBackupResult::default()
     });
-    let work = scan_and_store(
+    let work = Box::pin(scan_and_store(
         ctx,
-        &publisher,
+        &scratch,
         &temp,
         (request.dry_run, request.allow_absent),
         &nothing_to_let_go,
         warnings,
         report,
-    )
+    ))
     .await;
-    report.finish_capacity(&publisher, &catalog);
+    report.finish_capacity(&request.config_dir, &request.name, &catalog);
     work?;
 
     if !request.dry_run && report.skipped_entries == 0 {
@@ -753,6 +747,15 @@ async fn run_inner(
         cleanup_skipped_log(&skipped_files_log).await?;
     }
     Ok(())
+}
+
+fn preview_keys(catalog: &SqliteCatalog) -> Result<Arc<SealKeys>> {
+    let key = wkey::load_writer(&catalog.format1_key_path())?;
+    anyhow::ensure!(
+        key.current().backup().matches(&catalog.backup_id()?),
+        "Writer file belongs to another backup"
+    );
+    SealKeys::new(key.current().backup_keys())
 }
 
 fn prepare_run_catalog(
@@ -781,7 +784,7 @@ fn prepare_run_catalog(
 )]
 async fn scan_and_store(
     mut ctx: ScanCtx<'_>,
-    publisher: &Publisher<'_>,
+    scratch: &Scratch,
     temp: &Path,
     (dry_run, allow_absent): (bool, bool),
     nothing_to_let_go: &[PathBuf],
@@ -809,15 +812,13 @@ async fn scan_and_store(
     // Destinations are admitted before the skipped-files log is started and
     // the scan database is made: a run that can write at none of them, one
     // at least for a head this catalog did not publish, stops here and
-    // leaves both as they were. So an admitted destination's reconciliation
-    // of stopped writes and its resumed publication can complete before a
-    // local setup error below (the log or the scan database cannot be
-    // opened) stops the run: both are work the next run would do, and
-    // doing it again changes nothing.
-    let ready = ready_targets(
+    // leaves both as they were. Reconciliation of stopped pack writes may
+    // complete before a local log or scan database error; retry is safe.
+    let recorder = Recorder::new(catalog.clone(), lock.clone());
+    let mut ready = ready_targets(
         catalog,
         lock,
-        publisher,
+        (&recorder, scratch),
         allow_absent,
         RunWarnings {
             probes: &mut *warnings.probes,
@@ -828,6 +829,35 @@ async fn scan_and_store(
     )
     .await
     .map_err(unrecorded)?;
+    let resumed = Box::pin(crate::engine::format1::resume(
+        catalog,
+        lock.clone(),
+        ready.turned_away.clone(),
+    ))
+    .await
+    .map_err(unrecorded)?;
+    report.record_refusal(&resumed);
+    warnings
+        .probes
+        .extend(resumed.notices.into_iter().map(|(_, notice)| notice));
+    ready.resumed = resumed.destinations;
+    for (dest, status) in &ready.resumed {
+        match status {
+            PublicationStatus::Pending(reason) => warnings.probes.push(format!(
+                "Destination {dest}: earlier catalog publication is still pending: {reason}"
+            )),
+            PublicationStatus::Away => warnings.probes.push(format!(
+                "Destination {dest} is away; earlier catalog publication was not retried"
+            )),
+            PublicationStatus::Refused(reason) => warnings.probes.push(format!(
+                "Destination {dest}: earlier catalog publication was refused: {reason}"
+            )),
+            PublicationStatus::Acknowledged { .. } => (),
+        }
+    }
+    Box::pin(crate::engine::write::probe_losses(catalog, lock.clone()))
+        .await
+        .map_err(unrecorded)?;
     catalog.prepare_chunk_reuse().map_err(unrecorded)?;
     let skipped_files_log = skipped_files_log.context("Missing live skipped-files log path")?;
     start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go)
@@ -835,7 +865,15 @@ async fn scan_and_store(
         .map_err(unrecorded)?;
     let files = ScanWork::open(temp, lock.clone()).map_err(unrecorded)?;
     ctx.live_scratch = files.directory_identity;
-    let packs = packs::for_scan(&ready, publisher, naming_key, catalog);
+    let writer = catalog.format1_writer(lock)?;
+    let sessions = writer
+        .session_sealer(lock, report.started_at)
+        .map_err(unrecorded)?;
+    let sealing = Sealing {
+        keys: naming_key.clone(),
+        scratch: scratch.clone(),
+    };
+    let packs = packs::for_scan(&ready, &recorder, sealing, sessions, catalog);
     ctx.supply_indirect = !catalog
         .latest_unheld(&ready.admitted)
         .map_err(unrecorded)?
@@ -880,7 +918,6 @@ async fn scan_and_store(
             meter,
             stop,
         },
-        publisher,
         &ready,
         &packs,
         catalog,
@@ -1111,11 +1148,11 @@ struct ScanCtx<'a> {
     progress: Option<&'a ProgressCallback>,
     meter: Option<&'a Arc<Progress>>,
     skipped_files_log: Option<&'a Path>,
-    /// The key caches, which are never scanned.
+    /// The writer files, which are never scanned.
     key_caches: &'a KeyCaches,
     live_scratch: Option<(u64, u64)>,
     excluded_destinations: DiskNamespaces,
-    naming_key: &'a NamingKey,
+    naming_key: &'a Arc<SealKeys>,
     packing: Option<Arc<packs::ScanPacking>>,
     supply_indirect: bool,
     stop: &'a Stop,
@@ -1530,7 +1567,6 @@ struct UploadCtx<'a> {
 /// version can commit once its newly live chunks have confirmed pack copies.
 async fn store_and_record(
     ctx: UploadCtx<'_>,
-    publisher: &Publisher<'_>,
     ready: &PreparedTargets,
     packs: &Arc<packs::PackRun>,
     catalog: &SqliteCatalog,
@@ -1610,31 +1646,37 @@ async fn store_and_record(
 
     // The version is on record: the catalog that has it is published at the
     // destinations, and seals there what they hold of it.
-    // What was left pending of an earlier one and could not be taken up is
-    // told only where this one did not take its place.
+    // The retry of the previous version was reported before the scan; this
+    // outcome describes the new version.
     if let Some(meter) = ctx.meter {
         meter.start(Phase::Publish, None, None);
     }
     report.stop_reason = "Catalog publication did not finish";
     let publish_start = std::time::Instant::now();
-    let publication = publish(publisher, &outlets(&ready.targets, &ready.admitted)).await;
+    let publication = Box::pin(format1::publish_beside(
+        catalog,
+        lock.clone(),
+        false,
+        ready.turned_away.clone(),
+    ))
+    .await;
     debug!("Published the catalog in {:?}", publish_start.elapsed());
     match publication {
         Ok(outcome) => {
-            note_troubles(
-                &ready.targets,
-                &ready.failures,
-                outcome.outstanding(ready.resumed.clone()),
-            );
-            note_troubles(&ready.targets, &ready.failures, outcome.troubles);
+            report
+                .warnings
+                .extend(outcome.notices.iter().map(|(_, notice)| notice.clone()));
+            ready.note_publication(&outcome);
+            report.replace_refusals(&ready.resumed, &outcome);
             report.stop_reason = "Destination results could not be read from the catalog";
-            ready.report(catalog, version, &upload.copies, report)
+            ready.report(catalog, version, &upload.copies, report)?;
+            Ok(())
         }
         Err(error) => {
-            if report.details {
-                let _ = ready.report(catalog, version, &upload.copies, report);
-            }
-            Err(error)
+            let _ = ready.report(catalog, version, &upload.copies, report);
+            Err(error).with_context(|| {
+                format!("Version {version} was recorded, but catalog publication did not finish")
+            })
         }
     }
 }
@@ -1644,17 +1686,19 @@ struct PreparedTargets {
     targets: Arc<Vec<Target>>,
     unopened: Vec<(i64, String)>,
     admitted: Vec<i64>,
+    /// What publication reports of the destinations refused at admission.
+    turned_away: Vec<(i64, PublicationStatus)>,
+    /// What became of earlier publications before the scan.
+    resumed: Vec<(i64, PublicationStatus)>,
     failures: Failures,
-    resumed: Troubles,
 }
 
-/// Admit destinations, reconcile stopped writes, and resume pending
-/// publications before the scan reads any source. Exclude the namespaces held
+/// Admit destinations and reconcile stopped pack writes before reading any source. Exclude the namespaces held
 /// open during admission, which may differ from the ones seen during preflight.
 async fn ready_targets(
     catalog: &SqliteCatalog,
     lock: &LockShare,
-    publisher: &Publisher<'_>,
+    (recorder, scratch): (&Recorder, &Scratch),
     allow_absent: bool,
     warnings: RunWarnings<'_>,
     report: &mut RunBackupResult,
@@ -1667,13 +1711,16 @@ async fn ready_targets(
         .unwrap_or(Ok(()))?;
     let destinations = catalog.destinations()?;
     let failures = Failures::default();
-    let (mut targets, unopened) =
-        usable_targets(&destinations, &Namespace::of(&publisher.public_key), lock);
+    let (mut targets, unopened) = usable_targets(
+        &destinations,
+        &Namespace::format1(&catalog.backup_id()?),
+        lock,
+    );
     let newer = admit_targets(
         catalog,
         &destinations,
         &mut targets,
-        publisher.key,
+        lock,
         &failures,
         allow_absent,
     )
@@ -1684,13 +1731,15 @@ async fn ready_targets(
             .filter_map(|at| destination::probe_warning(&at.store)),
     );
     let admitted = active_target_ids(&targets, &failures);
-    let mut ready = PreparedTargets {
+    let turned_away = turned_away(&targets, &failures);
+    let ready = PreparedTargets {
         destinations,
         targets: Arc::new(targets),
         unopened,
         admitted,
-        failures,
+        turned_away,
         resumed: Vec::new(),
+        failures,
     };
     report
         .disk_probes
@@ -1728,15 +1777,7 @@ async fn ready_targets(
     {
         target.store.admitted_for_writes(warnings.outage_warning);
     }
-    reconcile_targets(
-        publisher.recorder,
-        targets,
-        admitted,
-        publisher.scratch,
-        failures,
-    )
-    .await?;
-    ready.resumed = resume(publisher, &outlets(targets, admitted)).await?;
+    reconcile_targets(recorder, targets, admitted, scratch, failures).await?;
     report.stop_reason = "Scan could not be prepared";
     ready.exclude_held_namespaces(excluded)?;
     Ok(ready)
@@ -1758,7 +1799,7 @@ fn stopped(
         "No destination could be written, and one at least holds a catalog head this catalog \
          did not publish, so the run stopped before its scan: nothing was scanned, no version \
          was recorded, and no pack or catalog was published at any destination. What ran \
-         before the stop: the command's setup (its lock, the key cache) and an attempt to \
+         before the stop: the command's setup (its lock, the writer file) and an attempt to \
          admit each destination, which, as far as it got there, read its marker and newest \
          head and, at S3, made the create-only probe.{refused}"
     )
@@ -1785,37 +1826,6 @@ fn destination_failure_details(
             Some(format!("\n  {}: {why}", destination.display_label()))
         }))
         .collect()
-}
-
-/// The admitted targets, as a publication reaches them.
-fn outlets<'a>(targets: &'a [Target], admitted: &[i64]) -> Vec<Outlet<'a>> {
-    targets
-        .iter()
-        .filter(|target| admitted.contains(&target.id))
-        .filter_map(|target| {
-            Some(Outlet {
-                dest_id: target.id,
-                name: &target.name,
-                store: &target.store,
-                ident: target.ident?,
-                seen: target.seen,
-            })
-        })
-        .collect()
-}
-
-/// Note at each target why it did not get what it was owed, of `troubles`.
-fn note_troubles(targets: &[Target], failures: &Failures, troubles: Troubles) {
-    for (dest_id, trouble) in troubles {
-        if let Some(index) = targets.iter().position(|target| target.id == dest_id) {
-            note_incomplete(failures, index, &trouble);
-            failures
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .publication_failed
-                .insert(index);
-        }
-    }
 }
 
 /// What [`record_version`] records: a [`ScanRecord`] that owns what it has.
@@ -1913,8 +1923,6 @@ fn usable_targets(
                     .for_owner(rustix::process::geteuid().as_raw())
                     .holding(lock.clone()),
                 ident: destination.ident,
-                seen: 0,
-                admitted_tip: None,
             }),
             Ok(None) => warn!("{}", crate::storage::skipped(&destination.label())),
             Err(err) => unopened.push((destination.id, format!("{err:#}"))),
@@ -1927,6 +1935,39 @@ fn usable_targets(
 /// What each configured destination got from the run, and whether it now holds
 /// the whole version; with the generation on record there `now`.
 impl PreparedTargets {
+    fn note_publication(&self, report: &format1::PublicationReport) {
+        for (id, status) in &report.destinations {
+            let Some(index) = self.targets.iter().position(|at| at.id == *id) else {
+                continue;
+            };
+            let reason = match status {
+                PublicationStatus::Pending(reason) => {
+                    format!("Catalog publication pending: {reason}")
+                }
+                PublicationStatus::Refused(reason) => {
+                    format!("Catalog publication refused: {reason}")
+                }
+                PublicationStatus::Away => {
+                    "Destination was away during catalog publication".to_owned()
+                }
+                PublicationStatus::Acknowledged { .. } => continue,
+            };
+            if matches!(status, PublicationStatus::Refused(_)) {
+                self.failures
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .absent
+                    .remove(&index);
+            }
+            note_incomplete(&self.failures, index, &reason);
+            self.failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .publication_failed
+                .insert(index);
+        }
+    }
+
     /// A store still writes to its admitted directory if its path changes.
     fn exclude_held_namespaces(&self, excluded: &mut DiskNamespaces) -> Result<()> {
         for target in self.targets.iter() {
@@ -1948,15 +1989,13 @@ impl PreparedTargets {
         let seals = catalog.version_seals(version)?;
         self.snapshot(catalog, &now, copies, Some(&seals), report);
         for site in &mut report.destinations {
+            // While a publication is pending its head may be the newest one
+            // there: the code of the one before it would name the wrong one.
             if self.admitted.contains(&site.id)
-                && let Some(destination) = now.iter().find(|dest| dest.id == site.id)
-                && let Some(target) = self.targets.iter().find(|target| target.id == site.id)
+                && site.generation.is_some()
+                && !catalog.has_pending_publication(site.id)?
             {
-                site.catalog_code = destination::catalog_code_after_writes(
-                    catalog,
-                    destination,
-                    target.admitted_tip,
-                )?;
+                site.catalog_code = catalog.catalog_code(site.id)?;
             }
         }
         Ok(())
@@ -2117,7 +2156,7 @@ impl Trouble {
 }
 
 /// Admit each destination before anything recorded of it is trusted (see
-/// [`destination::admit`]): one that is not mounted, is not the destination on
+/// [`format1::admit`]): one that is not mounted, is not the destination on
 /// record, or holds heads that this catalog does not know is out of the run.
 /// What it holds cannot be told, so it is neither written to nor read from,
 /// its copies stay on record (and keep their keys), and the run reports it as
@@ -2130,7 +2169,7 @@ impl Trouble {
 /// destination, is a failure as without it.
 ///
 /// Returns whether a destination was refused for a head newer than this
-/// catalog knows of ([`destination::newer_head`]): one this catalog did not
+/// catalog knows of ([`format1::FenceError::Unknown`]): one this catalog did not
 /// publish. It is refused as any other, and the others are still admitted;
 /// only a run that is left with no destination stops for it.
 ///
@@ -2141,24 +2180,29 @@ async fn admit_targets(
     catalog: &SqliteCatalog,
     destinations: &[Destination],
     targets: &mut [Target],
-    key: &CatalogKey,
+    lock: &LockShare,
     failures: &Failures,
     allow_absent: bool,
 ) -> Result<bool> {
     let mut newer = false;
+    let mut blocked = None;
     for (index, target) in targets.iter_mut().enumerate() {
         let Some(destination) = destinations.iter().find(|d| d.id == target.id) else {
             fail(failures, index, "it is not configured any more");
             continue;
         };
-        match destination::admit(catalog, destination, &target.store, key).await {
+        match Box::pin(destination::admit(catalog, lock.clone(), destination)).await {
             Ok(admitted) => {
                 target.store = admitted.store;
-                target.seen = admitted.seen;
-                target.admitted_tip = admitted.tip;
             }
             Err(err) => {
-                let newer_head = destination::newer_head(&err).is_some();
+                if let Some(store) = destination::identified_store(&err) {
+                    target.store = store;
+                }
+                let newer_head = matches!(
+                    err.downcast_ref::<format1::FenceError>(),
+                    Some(format1::FenceError::Unknown(_))
+                );
                 let not_mounted = destination.kind == crate::storage::DestinationKind::Filesystem
                     && crate::storage::not_mounted(&err);
                 let reason = destination::admission_reason(&err);
@@ -2169,6 +2213,13 @@ async fn admit_targets(
                     .unwrap_or_else(PoisonError::into_inner)
                     .admission_reasons
                     .insert(index, reason);
+                if not_mounted {
+                    failures
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .not_mounted
+                        .insert(index);
+                }
                 if allow_absent && not_mounted {
                     let last_sealed = catalog.latest_sealed(destination.id)?;
                     failures
@@ -2177,10 +2228,31 @@ async fn admit_targets(
                         .absent
                         .insert(index, last_sealed);
                 }
+                if err.is::<format1::WriterBlocked>() {
+                    blocked.get_or_insert(err);
+                }
             }
         }
     }
-    Ok(newer)
+    blocked.map_or(Ok(newer), Err)
+}
+
+/// The outcome that publication has for each target refused at admission.
+fn turned_away(targets: &[Target], failures: &Failures) -> Vec<(i64, PublicationStatus)> {
+    let failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
+    targets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, target)| {
+            let reason = failures.failed.get(&index)?;
+            let status = if failures.not_mounted.contains(&index) {
+                PublicationStatus::Away
+            } else {
+                PublicationStatus::Refused(reason.clone())
+            };
+            Some((target.id, status))
+        })
+        .collect()
 }
 
 /// Record the first failure that stops writing data at a target.
@@ -2512,7 +2584,7 @@ async fn queue_configured_file(
         }
     }
     match configured_file_state(file, parent_mount).await {
-        // Known to be a regular file now: whether it is a key cache is
+        // Known to be a regular file now: whether it is a writer file is
         // told from what is there now too.
         ConfiguredFile::Regular(parent) => {
             if leave_out_configured(key_caches, file, skipped_files_log, queued).await? {
@@ -2827,15 +2899,15 @@ fn observe_other_at(
 /// changing.
 const OBSERVATIONS_OF_A_LINK: usize = 3;
 
-/// The key caches of the configuration directory ([`wkey`]), which a run
+/// The writer files of the configuration directory ([`wkey`]), which a run
 /// never stores, not even sealed: they hold the keys a run needs.
 struct KeyCaches {
     /// The canonical configuration directory. The scan reaches a source by its
-    /// canonical path, so a file in it is a key cache by its name
+    /// canonical path, so a file in it is a writer file by its name
     /// ([`wkey::is_local_key_name`]).
     directory: PathBuf,
     scratch_base: Option<PathBuf>,
-    /// The device and file number of each key cache in it when the run
+    /// The device and file number of each writer file in it when the run
     /// started, to know one by another name: a hard link, or the directory
     /// reached another way (a bind mount). A cache made during the run is
     /// known by its own name only.
@@ -2872,7 +2944,7 @@ impl KeyCaches {
                 let path = entry.path();
                 let cannot = |err: &io::Error| {
                     anyhow!(
-                        "Cannot look at the key cache {}, to leave it out of the sources: {err}",
+                        "Cannot look at the writer file {}, to leave it out of the sources: {err}",
                         escaped_path(&entry.path())
                     )
                 };
@@ -2899,7 +2971,7 @@ impl KeyCaches {
     }
 
     /// Whether the file the walk reached at `path`, whose `metadata` the run
-    /// has just read, is a key cache.
+    /// has just read, is a writer file.
     fn holds(&self, path: &Path, identity: Option<(u64, u64)>) -> bool {
         (path.parent() == Some(self.directory.as_path())
             && path.file_name().is_some_and(wkey::is_local_key_name))
@@ -2916,7 +2988,7 @@ impl KeyCaches {
                 .map(std::path::Component::as_os_str)
         {
             if wkey::is_local_key_name(name) {
-                return Some("Key cache left out");
+                return Some("Writer file left out");
             }
             if let Some(reason) = reserved_work_name(name.as_encoded_bytes()) {
                 return Some(reason);
@@ -2938,7 +3010,7 @@ impl KeyCaches {
     }
 
     /// Whether a configured file, which was just found to be a regular file,
-    /// is a key cache, whichever way it is named. What cannot be told (its
+    /// is a writer file, whichever way it is named. What cannot be told (its
     /// directory or the file cannot be looked at, or the file is not there any
     /// more) is not scanned: the message says why.
     async fn holds_configured(&self, file: &Path) -> Result<bool, String> {
@@ -3041,7 +3113,7 @@ fn identity_of(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
 }
 
 impl KeyCaches {
-    /// Nothing is a key cache.
+    /// Nothing is a writer file.
     #[cfg(test)]
     fn none() -> Self {
         let directory = PathBuf::from("/no/configuration/directory");
@@ -3054,7 +3126,7 @@ impl KeyCaches {
     }
 }
 
-/// Leave a configured file out if it is a key cache, or if that cannot be
+/// Leave a configured file out if it is a writer file, or if that cannot be
 /// told, and log it; whether it was left out.
 async fn leave_out_configured(
     key_caches: &KeyCaches,
@@ -3102,7 +3174,7 @@ async fn log_reserved(
 }
 
 async fn log_key_cache(skipped_files_log: Option<&Path>, path: &Path) -> Result<()> {
-    let message = format!("Key cache left out: {}", escaped_path(path));
+    let message = format!("Writer file left out: {}", escaped_path(path));
     log_skipped_entry(skipped_files_log, &message).await
 }
 
@@ -3301,7 +3373,44 @@ fn configured_unread(code: i32, detail: String) -> ConfiguredFile {
 }
 
 impl RunBackupResult {
-    fn finish_capacity(&mut self, publisher: &Publisher<'_>, catalog: &SqliteCatalog) {
+    fn record_refusal(&mut self, publication: &format1::PublicationReport) {
+        if let Err(error) = publication.ensure_not_refused() {
+            self.publication_refusal = Some(error.to_string());
+        }
+    }
+
+    /// Say what the publication of this version refused. A refusal from
+    /// before the scan stays where this one had no answer: a destination that
+    /// took the newer catalog no longer lacks the earlier one.
+    fn replace_refusals(
+        &mut self,
+        earlier: &[(i64, PublicationStatus)],
+        outcome: &format1::PublicationReport,
+    ) {
+        let unanswered = |id: i64| {
+            !outcome.destinations.iter().any(|(at, status)| {
+                *at == id
+                    && matches!(
+                        status,
+                        PublicationStatus::Acknowledged { .. } | PublicationStatus::Refused(_)
+                    )
+            })
+        };
+        let refused = earlier
+            .iter()
+            .filter(|(id, _)| unanswered(*id))
+            .chain(&outcome.destinations)
+            .filter(|(_, status)| matches!(status, PublicationStatus::Refused(_)))
+            .cloned()
+            .collect();
+        self.publication_refusal = None;
+        self.record_refusal(&format1::PublicationReport {
+            destinations: refused,
+            notices: Vec::new(),
+        });
+    }
+
+    fn finish_capacity(&mut self, config_dir: &Path, name: &str, catalog: &SqliteCatalog) {
         use super::capacity::{self, Capacity, Shortages};
         use crate::storage::DestinationKind;
 
@@ -3329,7 +3438,7 @@ impl RunBackupResult {
         let devices =
             capacity::disk_growth(&spaces, growth.iter().map(|(&id, &written)| (id, written)));
 
-        let mut shortages = Shortages::read(publisher.config_dir, publisher.name);
+        let mut shortages = Shortages::read(config_dir, name);
         let mut changed = false;
         for (&id, &(ident, fresh)) in &records {
             if let Some(fresh) = fresh {
@@ -3374,7 +3483,7 @@ impl RunBackupResult {
                 DestinationKind::Detached => None,
             };
         }
-        if changed && let Err(err) = shortages.write(publisher.config_dir, publisher.name) {
+        if changed && let Err(err) = shortages.write(config_dir, name) {
             self.warnings.push(format!(
                 "Could not save destination shortages for status: {err}"
             ));
@@ -3929,17 +4038,24 @@ mod tests {
     use super::*;
     use crate::engine::walk::BACKUP_IGNORE_FILE;
     use crate::engine::walk::walk;
+    use crate::format1::words::Words;
     use crate::{
         db::sqlite::{RestoreEntry, SqliteCatalog},
         engine::testing::{TempRoot, first_pack, pack_path, record_test_contents},
         storage::PackHash,
-        utils::{
-            crypto::{backup_keys, generate_file_key},
-            hash::blake3_keyed_bytes,
-        },
+        utils::hash::blake3_keyed_bytes,
     };
     use anyhow::Context;
-    use bip39::{Language, Mnemonic};
+    use zeroize::Zeroizing;
+
+    fn words(phrase: &str) -> Result<Words> {
+        crate::engine::recipients::parse_phrase(phrase)
+    }
+
+    fn file_keys(cfg: &Path, name: &str) -> Result<Arc<SealKeys>> {
+        let key = crate::format1::text::KeyFile::load(&wkey::writer_path(cfg, name))?;
+        SealKeys::new(key.current().backup_keys())
+    }
     use std::{collections::BTreeMap, fs, sync::atomic::AtomicUsize};
 
     /// Queue the scan of `directories` and `files` the way a run does.
@@ -3949,7 +4065,7 @@ mod tests {
         files: &[PathBuf],
         ignore_rules: IgnoreRules,
         log: &Path,
-        naming_key: &NamingKey,
+        naming_key: &Arc<SealKeys>,
     ) -> Result<QueuedScan> {
         let catalog = SqliteCatalog::initialize(&log.with_extension("db"))?;
         let ctx = ScanCtx {
@@ -4200,7 +4316,7 @@ mod tests {
         assert_eq!(meter.snapshot().map(|s| s.active_bytes), Some(10));
     }
 
-    fn hash_content(naming_key: &NamingKey, content: &str) -> ContentId {
+    fn hash_content(naming_key: &Arc<SealKeys>, content: &str) -> ContentId {
         blake3_keyed_bytes(content.as_bytes(), naming_key)
     }
 
@@ -4208,7 +4324,7 @@ mod tests {
         expected: &mut BTreeMap<PathBuf, ContentId>,
         path: &Path,
         content: &str,
-        naming_key: &NamingKey,
+        naming_key: &Arc<SealKeys>,
     ) -> Result<()> {
         let parent = path
             .parent()
@@ -4250,7 +4366,6 @@ mod tests {
         label: &'static str,
         expected: &BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
-        naming_key: &NamingKey,
     ) -> Result<()> {
         let result = run(RunBackupRequest {
             label: None,
@@ -4266,8 +4381,6 @@ mod tests {
             temp_dir: None,
             lock: CatalogLock::try_acquire(config_dir, name)?,
             progress: None,
-            naming_key: naming_key.clone(),
-            catalog_key: wkey::cached_keys(config_dir, name)?.catalog_key,
         })
         .await?;
         let expected_version = i64::try_from(expected_versions.len() + 1)?;
@@ -4344,7 +4457,7 @@ mod tests {
         paths: &TestPaths,
         expected: &mut BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
-        naming_key: &NamingKey,
+        naming_key: &Arc<SealKeys>,
     ) -> Result<()> {
         write_test_file(expected, &paths.alpha, "alpha original\n", naming_key)?;
         write_test_file(
@@ -4367,19 +4480,10 @@ mod tests {
             "initial files with duplicate content",
             expected,
             expected_versions,
-            naming_key,
         )
         .await?;
 
-        run_and_record_expected(
-            root,
-            name,
-            "unchanged scan",
-            expected,
-            expected_versions,
-            naming_key,
-        )
-        .await
+        run_and_record_expected(root, name, "unchanged scan", expected, expected_versions).await
     }
 
     async fn record_changed_versions(
@@ -4388,18 +4492,10 @@ mod tests {
         paths: &TestPaths,
         expected: &mut BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
-        naming_key: &NamingKey,
+        naming_key: &Arc<SealKeys>,
     ) -> Result<()> {
         write_test_file(expected, &paths.alpha, "alpha modified\n", naming_key)?;
-        run_and_record_expected(
-            root,
-            name,
-            "alpha modified",
-            expected,
-            expected_versions,
-            naming_key,
-        )
-        .await?;
+        run_and_record_expected(root, name, "alpha modified", expected, expected_versions).await?;
 
         remove_test_file(expected, &paths.duplicate_b)?;
         run_and_record_expected(
@@ -4408,20 +4504,11 @@ mod tests {
             "duplicate removed from source-b",
             expected,
             expected_versions,
-            naming_key,
         )
         .await?;
 
         write_test_file(expected, &paths.new_file, "new file content\n", naming_key)?;
-        run_and_record_expected(
-            root,
-            name,
-            "new file added",
-            expected,
-            expected_versions,
-            naming_key,
-        )
-        .await?;
+        run_and_record_expected(root, name, "new file added", expected, expected_versions).await?;
 
         write_test_file(
             expected,
@@ -4435,7 +4522,6 @@ mod tests {
             "duplicate restored with original content",
             expected,
             expected_versions,
-            naming_key,
         )
         .await?;
 
@@ -4457,7 +4543,6 @@ mod tests {
             "both duplicates modified to matching content",
             expected,
             expected_versions,
-            naming_key,
         )
         .await
     }
@@ -4468,18 +4553,10 @@ mod tests {
         paths: &TestPaths,
         expected: &mut BTreeMap<PathBuf, ContentId>,
         expected_versions: &mut Vec<ExpectedVersion>,
-        naming_key: &NamingKey,
+        naming_key: &Arc<SealKeys>,
     ) -> Result<()> {
         remove_test_file(expected, &paths.alpha)?;
-        run_and_record_expected(
-            root,
-            name,
-            "alpha deleted",
-            expected,
-            expected_versions,
-            naming_key,
-        )
-        .await?;
+        run_and_record_expected(root, name, "alpha deleted", expected, expected_versions).await?;
 
         write_test_file(expected, &paths.alpha, "alpha original\n", naming_key)?;
         run_and_record_expected(
@@ -4488,7 +4565,6 @@ mod tests {
             "alpha restored with original content",
             expected,
             expected_versions,
-            naming_key,
         )
         .await?;
 
@@ -4500,7 +4576,6 @@ mod tests {
             "both duplicates deleted",
             expected,
             expected_versions,
-            naming_key,
         )
         .await
     }
@@ -4528,9 +4603,8 @@ mod tests {
             destinations: vec![escaped_path(&root.join("destination"))],
         })?;
         let catalog = SqliteCatalog::open(&cfg.join(format!("{name}.db")))?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-        let keys = backup_keys(&mnemonic)?;
-        let naming_key: NamingKey = Arc::new(keys.identity.naming_key);
+        let mnemonic = created.recovery_phrase;
+        let naming_key = file_keys(&cfg, name)?;
         let mut expected = BTreeMap::new();
         let mut expected_versions = Vec::new();
 
@@ -4586,8 +4660,8 @@ mod tests {
     async fn assert_restored_snapshot(
         cfg: &Path,
         name: &str,
-        mnemonic: &Mnemonic,
-        naming_key: &NamingKey,
+        mnemonic: &str,
+        naming_key: &Arc<SealKeys>,
         expected: &ExpectedVersion,
         into: PathBuf,
     ) -> Result<()> {
@@ -4597,7 +4671,7 @@ mod tests {
             select(cfg, name, None, Some(expected.version))?.context("no completed version")?;
         let report = restore(
             selection,
-            mnemonic,
+            words(mnemonic)?,
             &RestoreOptions {
                 temp_dir: None,
                 into: into.clone(),
@@ -4929,10 +5003,7 @@ mod tests {
     #[tokio::test]
     async fn an_unchanged_file_is_not_read_again() -> Result<()> {
         use crate::{
-            engine::{
-                create::{CreateBackupRequest, created as create},
-                wkey,
-            },
+            engine::create::{CreateBackupRequest, created as create},
             utils::stat::RACY_MARGIN,
         };
 
@@ -4950,10 +5021,9 @@ mod tests {
             files: Vec::new(),
             destinations: vec![escaped_path(&tmp.path().join("destination"))],
         })?;
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let naming_key = file_keys(&cfg, "t")?;
         let read = |rehash: bool| {
-            let (cfg, naming_key) = (cfg.clone(), naming_key.clone());
+            let cfg = cfg.clone();
             async move {
                 let result = run(RunBackupRequest {
                     label: None,
@@ -4969,8 +5039,6 @@ mod tests {
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
                     progress: None,
-                    naming_key,
-                    catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
                 })
                 .await?;
                 anyhow::Ok((result.scanned_files, result.read_files))
@@ -5045,7 +5113,7 @@ mod tests {
         _tmp: TempRoot,
         cfg: PathBuf,
         src: PathBuf,
-        naming_key: NamingKey,
+        naming_key: Arc<SealKeys>,
     }
 
     impl CacheBackup {
@@ -5067,9 +5135,7 @@ mod tests {
                 files: Vec::new(),
                 destinations: vec![escaped_path(&tmp.path().join("destination"))],
             })?;
-            let naming_key: NamingKey = Arc::new(
-                wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?,
-            );
+            let naming_key = file_keys(&cfg, "t")?;
             Ok(Self {
                 _tmp: tmp,
                 cfg,
@@ -5099,8 +5165,6 @@ mod tests {
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress: None,
-                naming_key: self.naming_key.clone(),
-                catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
             })
             .await?;
             Ok((result.scanned_files, result.read_files))
@@ -5369,10 +5433,7 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_contradicts_its_cache_is_read_by_the_next_run() -> Result<()> {
         use crate::{
-            engine::{
-                create::{CreateBackupRequest, created as create},
-                wkey,
-            },
+            engine::create::{CreateBackupRequest, created as create},
             utils::stat::RACY_MARGIN,
         };
 
@@ -5394,10 +5455,9 @@ mod tests {
             files: Vec::new(),
             destinations: vec![dest.to_string_lossy().into_owned()],
         })?;
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let naming_key = file_keys(&cfg, "t")?;
         let once = || {
-            let (cfg, naming_key) = (cfg.clone(), naming_key.clone());
+            let cfg = cfg.clone();
             async move {
                 run(RunBackupRequest {
                     label: None,
@@ -5413,8 +5473,6 @@ mod tests {
                     temp_dir: None,
                     lock: CatalogLock::try_acquire(&cfg, "t")?,
                     progress: None,
-                    naming_key,
-                    catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
                 })
                 .await
             }
@@ -5507,7 +5565,7 @@ mod tests {
                 .ok_or_else(|| anyhow!("no version {version}"))?;
             let report = crate::engine::restore::restore(
                 selection,
-                &backup.mnemonic,
+                words(&backup.mnemonic)?,
                 &crate::engine::restore::RestoreOptions {
                     temp_dir: None,
                     into: into.clone(),
@@ -5525,30 +5583,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_burns_a_pending_paged_publication_with_missing_state() -> Result<()> {
-        use crate::engine::{
-            publish::tests::stage_paged,
-            restore::{RestoreOptions, restore, select},
-        };
+    async fn run_burns_a_pending_publication_with_missing_staging() -> Result<()> {
+        use crate::engine::restore::{RestoreOptions, restore, select};
 
         let backup = FileBackup::new()?;
         CacheBackup::settle();
         let first = backup.run().await?;
         let catalog = backup.catalog()?;
-        let credits = catalog.credited_publications()?;
-        assert!(matches!(credits.as_slice(), [credit] if credit.generation == 1));
-        let (paged, path) = stage_paged(&backup.cfg, 2, false).await?;
-        fs::remove_file(path)?;
+        let db = rusqlite::Connection::open(catalog.db_path())?;
+        let state = |generation: i64| -> Result<String> {
+            Ok(db.query_one(
+                "SELECT state FROM Format1PublicationHeads WHERE gen=?",
+                [generation],
+                |row| row.get(0),
+            )?)
+        };
+        assert_eq!(state(1)?, "acknowledged");
+        db.execute_batch(
+            "CREATE TRIGGER lost_ack BEFORE UPDATE OF state ON Format1PublicationHeads
+            WHEN NEW.state='acknowledged' BEGIN SELECT RAISE(ABORT,'lost reply'); END",
+        )?;
+        let lock = Arc::new(backup.request(None)?.lock);
+        let attempt = format1::publish(&catalog, lock, false).await?;
+        assert!(matches!(
+            attempt.destinations.as_slice(),
+            [(_, PublicationStatus::Pending(_))]
+        ));
+        let (directory, hash): (String, Vec<u8>) = db.query_one(
+            "SELECT stage,head_hash FROM Format1PublicationHeads WHERE gen=2 AND state='pending'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        db.execute_batch("DROP TRIGGER lost_ack")?;
+        let (certificate, _) = catalog.certificate()?;
+        let pending = crate::format1::object_name::HeadName::new(
+            certificate.term(),
+            certificate.salt(),
+            crate::format1::tree::Generation::new(2)?,
+        );
+        fs::remove_file(
+            crate::engine::testing::namespace_dir(&backup.dest)?.join(pending.to_string()),
+        )?;
+        fs::remove_dir_all(format1::stage::directory(catalog.db_path())?.join(directory))?;
         let unchanged = backup.run().await?;
         assert_eq!(unchanged.version, first.version + 1);
         assert_eq!((unchanged.read_files, unchanged.stored_packs), (0, 0));
-        assert_eq!(catalog.pending_paged_publications()?, []);
-        assert_eq!(
-            catalog.head_evidence(paged.dest_id, 2)?.ours,
-            Some(paged.head)
-        );
-        let credits = catalog.credited_publications()?;
-        assert!(matches!(credits.as_slice(), [credit] if credit.generation == 3));
+        assert_eq!(state(2)?, "cancelled");
+        let retained: Vec<u8> = db.query_one(
+            "SELECT head_hash FROM Format1PublicationHeads WHERE gen=2",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retained, hash);
+        assert_eq!(state(3)?, "acknowledged");
 
         fs::write(backup.src.join("a.txt"), b"changed")?;
         let changed = backup.run().await?;
@@ -5563,7 +5650,7 @@ mod tests {
                 select(&backup.cfg, "t", None, Some(version))?.context("missing version")?;
             let restored = restore(
                 selection,
-                &backup.mnemonic,
+                words(&backup.mnemonic)?,
                 &RestoreOptions {
                     temp_dir: None,
                     into: into.clone(),
@@ -5578,6 +5665,130 @@ mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_pack_supply_reports_both_destinations_and_fails() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let second = backup.tmp.path().join("second");
+        backup.set_destinations(&[&backup.dest, &second])?;
+        let first = backup.run().await?;
+        fs::write(backup.src.join("a.txt"), b"latest contents")?;
+        let marker = crate::engine::testing::namespace_dir(&second)?.join("destination");
+        let progress: ProgressCallback = Arc::new(move |event| {
+            if matches!(event, RunProgress::MetadataWriteStarted(_)) {
+                assert!(fs::write(&marker, b"replaced marker").is_ok());
+            }
+        });
+        let mut report = None;
+        run_reported(
+            backup.request(Some(progress))?,
+            &mut Vec::new(),
+            None,
+            None,
+            (true, false),
+            None,
+            &mut report,
+        )
+        .await?;
+        let report = report.context("missing run report")?;
+        let [healthy, refused] = report.destinations.as_slice() else {
+            anyhow::bail!("missing destination");
+        };
+        assert!(
+            report
+                .publication_refusal
+                .as_deref()
+                .is_some_and(|why| why.contains("refused"))
+        );
+        assert_eq!(report.version, first.version + 1);
+        assert!(healthy.held && healthy.sealed && healthy.catalog_code.is_some());
+        assert!(
+            refused.held
+                && !refused.sealed
+                && matches!(&refused.outcome, DestinationOutcome::Failed(why) if why.contains("publication refused"))
+        );
+        let error = backup
+            .run()
+            .await
+            .err()
+            .context("reported a successful run after refusal")?;
+        assert!(
+            error.to_string().contains("publication refused"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_publication_settles_only_the_refusals_it_answers() -> Result<()> {
+        let refused = |id: i64, why: &str| (id, PublicationStatus::Refused(why.into()));
+        let earlier = [
+            refused(1, "earlier 1"),
+            refused(2, "earlier 2"),
+            refused(3, "earlier 3"),
+        ];
+        let mut report = RunBackupResult::default();
+        report.record_refusal(&format1::PublicationReport {
+            destinations: earlier.to_vec(),
+            notices: Vec::new(),
+        });
+        let mut outcome = format1::PublicationReport {
+            destinations: vec![
+                (
+                    1,
+                    PublicationStatus::Acknowledged {
+                        generation: crate::format1::tree::Generation::new(2)?,
+                        bytes: 1,
+                    },
+                ),
+                (2, PublicationStatus::Pending("no answer".into())),
+                refused(3, "later 3"),
+            ],
+            notices: Vec::new(),
+        };
+        report.replace_refusals(&earlier, &outcome);
+        let why = report.publication_refusal.take().context("no refusal")?;
+        assert!(
+            why.contains("earlier 2") && why.contains("later 3"),
+            "{why}"
+        );
+        assert!(
+            !why.contains("earlier 1") && !why.contains("earlier 3"),
+            "{why}"
+        );
+        outcome.destinations.truncate(1);
+        report.replace_refusals(&earlier[..1], &outcome);
+        assert_eq!(report.publication_refusal, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_image_directory_that_lost_its_mode_is_closed_and_used() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let backup = FileBackup::new()?;
+        backup.run().await?;
+        let images = format1::image_directory(&backup.cfg.join("t.db"));
+        fs::set_permissions(&images, fs::Permissions::from_mode(0o755))?;
+        fs::write(backup.src.join("a.txt"), b"after a copy")?;
+        let report = backup.run().await?;
+        assert!(report.destinations.iter().all(|dest| dest.sealed));
+        assert_eq!(fs::metadata(&images)?.permissions().mode() & 0o7777, 0o700);
+
+        // A link to a directory is not taken for it.
+        let away = backup.cfg.join("away");
+        fs::rename(&images, &away)?;
+        std::os::unix::fs::symlink(&away, &images)?;
+        let error = backup.run().await.err().context("followed the link")?;
+        assert!(
+            format!("{error:#}").contains(&format!(
+                "{} is not a private directory of this user",
+                escaped_path(&images)
+            )),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -5615,36 +5826,11 @@ mod tests {
             .into_iter()
             .next()
             .context("missing destination")?;
-        let public_key = catalog.public_key()?;
-        let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
-            .context("missing store")?
-            .for_owner(rustix::process::geteuid().as_raw())
-            .holding(lock.clone())
-            .pinned()
-            .await?;
-        catalog.require_fresh_publication(dest.id)?;
-        let recorder = Recorder::new(catalog.clone(), lock);
-        let scratch = scratch_of(backup.tmp.path(), false)?;
-        let outcome = publish(
-            &Publisher {
-                recorder: &recorder,
-                config_dir: &backup.cfg,
-                name: "t",
-                key: &request.catalog_key,
-                public_key,
-                scratch: &scratch,
-            },
-            &[Outlet {
-                dest_id: dest.id,
-                name: "disk",
-                store: &store,
-                ident: dest.ident.context("missing destination identity")?,
-                seen: dest.heads.floor.map_or(0, |(generation, _)| generation),
-            }],
-        )
-        .await?;
-        assert_eq!(outcome.reached, [dest.id], "{outcome:?}");
-        assert!(outcome.troubles.is_empty(), "{outcome:?}");
+        catalog.format1_writer(&lock)?.require_fresh(dest.id)?;
+        let published = format1::publish(&catalog, lock, false).await?;
+        assert!(
+            matches!(published.destinations.as_slice(), [(id, PublicationStatus::Acknowledged { .. })] if *id == dest.id)
+        );
         catalog.check()
     }
 
@@ -5658,11 +5844,11 @@ mod tests {
             let db = rusqlite::Connection::open(catalog.db_path())?;
             db.execute(
                 "INSERT INTO Versions(system, created_gen, needs_gen)
-                 SELECT ?1, catalog_gen + 1, catalog_gen + 1 FROM Generations",
-                [&system],
+                 VALUES(?1, ?2, ?2)",
+                rusqlite::params![system, i64::try_from(catalog.catalog_generation()? + 1)?],
             )?;
         } else {
-            let key = wkey::cached_naming_key(cfg, "t")?.context("missing naming key")?;
+            let key = file_keys(cfg, "t")?;
             let file = ScannedFile::of("/src/file", blake3_keyed_bytes(b"in the directory", &key));
             let files = ScanFiles::of_slice(&[file])?;
             let stop = |_| {
@@ -5847,16 +6033,13 @@ mod tests {
         src: PathBuf,
         configured_file: PathBuf,
         dest: PathBuf,
-        naming_key: NamingKey,
-        mnemonic: Mnemonic,
+        naming_key: Arc<SealKeys>,
+        mnemonic: Zeroizing<String>,
     }
 
     impl FileBackup {
         fn new() -> Result<Self> {
-            use crate::engine::{
-                create::{CreateBackupRequest, created as create},
-                wkey,
-            };
+            use crate::engine::create::{CreateBackupRequest, created as create};
 
             let tmp = TempRoot::new()?;
             let cfg = tmp.path().join("cfg");
@@ -5878,11 +6061,8 @@ mod tests {
                 files: vec![configured_file.clone()],
                 destinations: vec![dest.to_string_lossy().into_owned()],
             })?;
-            let mnemonic =
-                Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-            let naming_key: NamingKey = Arc::new(
-                wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?,
-            );
+            let mnemonic = Zeroizing::new(created.recovery_phrase);
+            let naming_key = file_keys(&cfg, "t")?;
 
             Ok(Self {
                 tmp,
@@ -5903,6 +6083,32 @@ mod tests {
             run(self.request(progress)?).await
         }
 
+        /// A run that fails because a destination refused the publication,
+        /// with what it did at the others.
+        async fn refused(&self) -> Result<RunBackupResult> {
+            let mut report = None;
+            run_reported(
+                self.request(None)?,
+                &mut Vec::new(),
+                None,
+                None,
+                (false, false),
+                None,
+                &mut report,
+            )
+            .await?;
+            let report = report.context("missing run report")?;
+            anyhow::ensure!(
+                report
+                    .publication_refusal
+                    .as_deref()
+                    .is_some_and(|why| why.contains("publication refused")),
+                "the run did not fail: {:?}",
+                report.publication_refusal
+            );
+            Ok(report)
+        }
+
         /// A run of the backup, with the lock taken for it.
         fn request(&self, progress: Option<ProgressCallback>) -> Result<RunBackupRequest> {
             Ok(RunBackupRequest {
@@ -5919,8 +6125,6 @@ mod tests {
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
                 progress,
-                naming_key: self.naming_key.clone(),
-                catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
             })
         }
 
@@ -5989,8 +6193,8 @@ mod tests {
             let store = crate::storage::local::LocalStore::new(
                 crate::engine::testing::namespace_dir(destination)?,
             );
-            let keys = backup_keys(&self.mnemonic)?;
-            let mut hasher = id.hasher(&self.naming_key);
+            let keys = crate::engine::recipients::unlock(&catalog, words(&self.mnemonic)?, "t")?;
+            let mut hasher = self.naming_key.hasher(id);
             let mut next = 0;
             while next < manifest.chunks {
                 let page = catalog.manifest_page(&manifest, next)?;
@@ -6015,23 +6219,30 @@ mod tests {
                         entry.offset..entry.offset + length,
                     )
                     .await?;
-                    let wrap = catalog.pack_key_wrap(entry.key_id, &keys.public_key)?;
-                    let opened = crate::utils::chunk::PackKey::unwrap(&wrap, &keys.private_key)?
-                        .open(
-                            entry.seq,
-                            &self.naming_key,
-                            chunk.hash,
-                            usize::try_from(chunk.size)?,
-                            &encoding,
-                        )?;
-                    assert_eq!(opened.digest, entry.digest);
+                    let key = catalog.key_opening(entry.key_id, keys.recipient)?;
+                    let session =
+                        keys.backup_keys()
+                            .open_session(&keys.root, &key.session, &key.wrap)?;
+                    let opened = crate::format1::chunk::Encoding {
+                        id: blake3::Hash::from_bytes(*chunk.hash.as_bytes()),
+                        sequence: entry.seq,
+                        codec: entry.codec.try_into()?,
+                        plain_len: usize::try_from(chunk.size)?,
+                        sealed_len: usize::try_from(entry.digest.len)?,
+                        hash: blake3::Hash::from_bytes(entry.digest.hash),
+                    }
+                    .open(
+                        &encoding,
+                        &session.pack_key(&key.key)?,
+                        &keys.backup_keys().chunk_id_key()?,
+                    )?;
                     if let Some(hasher) = &mut hasher {
-                        hasher.update(&opened.plaintext);
+                        hasher.update(&opened);
                     }
                     next += 1;
                 }
             }
-            Ok(id.matches(hasher.as_ref()))
+            Ok(hasher.map_or(id == ContentId::Empty, |hash| hash.matches(id)))
         }
 
         /// For each configured destination, whether it holds every blob of
@@ -6654,8 +6865,6 @@ mod tests {
             allow_absent: false,
             temp_dir: None,
             progress: Some(progress),
-            naming_key: backup.naming_key.clone(),
-            catalog_key: wkey::cached_keys(&backup.cfg, "t")?.catalog_key,
             lock: lock()?,
         }));
 
@@ -6703,8 +6912,6 @@ mod tests {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: backup.naming_key.clone(),
-            catalog_key: wkey::cached_keys(&backup.cfg, "t")?.catalog_key,
             lock: CatalogLock::try_acquire(&backup.cfg, "other")?,
         })
         .await;
@@ -6955,7 +7162,7 @@ mod tests {
         Ok(())
     }
 
-    /// A configuration directory below a source: its key caches are not
+    /// A configuration directory below a source: its writer files are not
     /// stored, whether a directory walk reaches them or they are configured
     /// files, or a hard link to one under another name, and the log says so.
     /// What else is there is backed up as usual.
@@ -6984,18 +7191,16 @@ mod tests {
             name: "t".to_string(),
             config_dir: cfg.clone(),
             directories: vec![src.clone()],
-            files: vec![cfg.join("t.wkey"), linked.join("other.wkey")],
+            files: vec![cfg.join("t.writer"), linked.join("other.writer")],
             destinations: vec![dest.to_string_lossy().into_owned()],
         })?;
         // A file of that name elsewhere is an ordinary file; a hard link to a
         // cache, whatever its name, is the cache.
-        fs::write(src.join("elsewhere.wkey"), b"not a cache")?;
+        fs::write(src.join("elsewhere.writer"), b"not a cache")?;
         fs::write(cfg.join("t.reads"), b"pack read journal")?;
         fs::create_dir(src.join("sub"))?;
-        fs::hard_link(cfg.join("t.wkey"), src.join("sub").join("keys"))?;
+        fs::hard_link(cfg.join("t.writer"), src.join("sub").join("keys"))?;
 
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
         let result = run(RunBackupRequest {
             label: None,
             name: "t".to_string(),
@@ -7010,8 +7215,6 @@ mod tests {
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
-            naming_key,
-            catalog_key: wkey::cached_keys(&cfg, "t")?.catalog_key,
         })
         .await?;
 
@@ -7022,10 +7225,10 @@ mod tests {
             .map(|entry| entry.path)
             .collect();
         assert!(stored.contains(&src.join("a.txt")), "{stored:?}");
-        assert!(stored.contains(&src.join("elsewhere.wkey")), "{stored:?}");
+        assert!(stored.contains(&src.join("elsewhere.writer")), "{stored:?}");
         assert!(stored.contains(&cfg.join("t.db")), "{stored:?}");
         assert!(!stored.contains(&cfg.join("t.reads")), "{stored:?}");
-        for cache in ["t.wkey", "other.wkey"] {
+        for cache in ["t.writer", "other.writer"] {
             assert!(!stored.contains(&cfg.join(cache)), "{stored:?}");
             assert!(!stored.contains(&linked.join(cache)), "{stored:?}");
         }
@@ -7035,19 +7238,19 @@ mod tests {
         );
         let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
         for cache in [
-            cfg.join("t.wkey"),
-            cfg.join("other.wkey"),
+            cfg.join("t.writer"),
+            cfg.join("other.writer"),
             src.join("sub").join("keys"),
         ] {
             assert!(
-                log.contains(&format!("Key cache left out: {}", cache.display())),
+                log.contains(&format!("Writer file left out: {}", cache.display())),
                 "{log}"
             );
         }
         // A configured file whose directory leads through a link is not the
         // configured file, whatever it is, and is not scanned.
         assert!(
-            log.contains(&linked.join("other.wkey").display().to_string()),
+            log.contains(&linked.join("other.writer").display().to_string()),
             "{log}"
         );
         Ok(())
@@ -7055,13 +7258,7 @@ mod tests {
 
     #[tokio::test]
     async fn writer_files_are_left_out_of_a_home_backup() -> Result<()> {
-        use crate::{
-            engine::create::{CreateBackupRequest, created as create},
-            format1::{
-                tree::{FounderRoot, Generation, Term, TermSalt},
-                words::Words,
-            },
-        };
+        use crate::engine::create::{CreateBackupRequest, created as create};
 
         let tmp = TempRoot::new()?;
         let home = tmp.path().join("home");
@@ -7080,16 +7277,6 @@ mod tests {
         })?;
         let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
         let lock = CatalogLock::try_acquire(&cfg, "t")?;
-        let root = FounderRoot::from_words(Words::generate()?)?;
-        catalog.initialize_format1(
-            &lock,
-            root.issue_writer(
-                Term::new(1)?,
-                TermSalt::parse(&[11; 32])?,
-                Generation::new(1)?,
-            )?,
-            0,
-        )?;
         let writer = catalog.format1_key_path();
         let leftover = cfg.join(".t.tmp.writer");
         // Interrupted before it had enough bytes to match the prefix.
@@ -7097,7 +7284,7 @@ mod tests {
         fs::copy(&writer, &copy)?;
         let ordinary_data = b"my own file with a .writer name";
         fs::write(&ordinary, ordinary_data)?;
-        let keys = wkey::cached_keys(&cfg, "t")?;
+        let keys = file_keys(&cfg, "t")?;
         let result = run(RunBackupRequest {
             label: None,
             name: "t".to_owned(),
@@ -7112,8 +7299,6 @@ mod tests {
             temp_dir: None,
             lock,
             progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key,
         })
         .await?;
         let stored = catalog.restore_entries(result.version)?;
@@ -7126,7 +7311,7 @@ mod tests {
             .collect();
         assert!(leaked.is_empty(), "Stored writer files: {leaked:?}");
         for path in excluded {
-            let message = format!("Key cache left out: {}", escaped_path(path));
+            let message = format!("Writer file left out: {}", escaped_path(path));
             assert_eq!(
                 log.lines().filter(|line| *line == message).count(),
                 1,
@@ -7139,7 +7324,7 @@ mod tests {
             .context("Missing the user's .writer file")?;
         assert_eq!(
             personal.hash,
-            crate::utils::hash::blake3_keyed_bytes(ordinary_data, &keys.naming_key)
+            crate::utils::hash::blake3_keyed_bytes(ordinary_data, &keys)
         );
         Ok(())
     }
@@ -7176,7 +7361,6 @@ mod tests {
         })?;
         SqliteCatalog::open(&cfg.join("t.db"))?.set_files(&[work.join("plan.sqlite")])?;
         let run_backup = || async {
-            let keys = wkey::cached_keys(&cfg, "t")?;
             run(RunBackupRequest {
                 label: None,
                 name: "t".to_string(),
@@ -7191,8 +7375,6 @@ mod tests {
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
                 progress: None,
-                naming_key: keys.naming_key,
-                catalog_key: keys.catalog_key,
             })
             .await
         };
@@ -7256,15 +7438,19 @@ mod tests {
         let tmp = TempRoot::new()?;
         let src = std::fs::canonicalize(tmp.path())?.join("src");
         let cfg = src.join(".backup");
-        let publishing = cfg.join(".other.publish");
+        let publishing = format1::stage::directory(&cfg.join("other.db"))?;
         crate::engine::create::make_config_dir(&cfg)?;
         fs::create_dir_all(&publishing)?;
         fs::write(publishing.join("snapshot"), b"a catalog being sealed")?;
         fs::write(publishing.join("4.1.manifest"), b"a sealed manifest")?;
-        let short_publication = cfg.join(".publish");
-        let empty_backup_name = cfg.join("..publish");
+        let images = format1::image_directory(&cfg.join("other.db"));
+        fs::create_dir(&images)?;
+        let names = images.join("names.db");
+        fs::write(&names, b"private names image")?;
+        let short_publication = cfg.join(format1::stage::PREFIX.trim_end_matches('-'));
+        let ordinary_images = cfg.join(".images");
         let bare_scratch_prefix = cfg.join(".backup-scratch-");
-        for path in [&short_publication, &empty_backup_name, &bare_scratch_prefix] {
+        for path in [&short_publication, &ordinary_images, &bare_scratch_prefix] {
             fs::write(path, b"before")?;
         }
         create(CreateBackupRequest {
@@ -7276,9 +7462,9 @@ mod tests {
             destinations: vec![escaped_path(&tmp.path().join("destination"))],
         })?;
 
-        SqliteCatalog::open(&cfg.join("t.db"))?.set_files(&[publishing.join("snapshot")])?;
+        SqliteCatalog::open(&cfg.join("t.db"))?
+            .set_files(&[publishing.join("snapshot"), names.clone()])?;
         let run_backup = || async {
-            let keys = wkey::cached_keys(&cfg, "t")?;
             run(RunBackupRequest {
                 label: None,
                 name: "t".to_string(),
@@ -7293,8 +7479,6 @@ mod tests {
                 temp_dir: None,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
                 progress: None,
-                naming_key: keys.naming_key,
-                catalog_key: keys.catalog_key,
             })
             .await
         };
@@ -7318,21 +7502,31 @@ mod tests {
             hash(&before, &short_publication)?,
             hash(&after, &short_publication)?
         );
-        for path in [&empty_backup_name, &bare_scratch_prefix] {
+        for path in [&ordinary_images, &bare_scratch_prefix] {
             assert_eq!(hash(&before, path)?, hash(&after, path)?);
         }
         for entries in [&before, &after] {
             assert!(
                 entries
                     .iter()
-                    .all(|entry| !entry.path.starts_with(&publishing))
+                    .all(|entry| !entry.path.starts_with(&publishing)
+                        && !entry.path.starts_with(&images))
             );
         }
         let log = fs::read_to_string(cfg.join("t-skipped_files.log"))?;
+        for entry in [names, images] {
+            assert!(
+                log.contains(&format!(
+                    "Private catalog images left out: {}",
+                    escaped_path(&entry)
+                )),
+                "{log}"
+            );
+        }
         for entry in [publishing.join("snapshot"), publishing] {
             assert!(
                 log.contains(&format!(
-                    "Catalog being published left out: {}",
+                    "Private catalog publication left out: {}",
                     escaped_path(&entry)
                 )),
                 "{log}"
@@ -7349,9 +7543,9 @@ mod tests {
         let tmp = TempRoot::new()?;
         let cfg = tmp.path().join("cfg");
         fs::create_dir(&cfg)?;
-        fs::write(cfg.join("t.wkey"), b"keys")?;
+        fs::write(cfg.join("t.writer"), b"keys")?;
         let alias = tmp.path().join("alias");
-        fs::hard_link(cfg.join("t.wkey"), &alias)?;
+        fs::hard_link(cfg.join("t.writer"), &alias)?;
         let ordinary = tmp.path().join("ordinary");
         fs::write(&ordinary, b"data")?;
 
@@ -7361,8 +7555,8 @@ mod tests {
         assert!(!caches.holds(&ordinary, metadata(&ordinary)));
 
         // The cache is replaced, as a write of it does.
-        fs::write(cfg.join(".t.tmp.wkey"), b"keys")?;
-        fs::rename(cfg.join(".t.tmp.wkey"), cfg.join("t.wkey"))?;
+        fs::write(cfg.join(".t.tmp.writer"), b"keys")?;
+        fs::rename(cfg.join(".t.tmp.writer"), cfg.join("t.writer"))?;
         assert!(caches.holds(&alias, metadata(&alias)));
         assert_eq!(caches.holds_configured(&alias).await, Ok(true));
         assert_eq!(caches.holds_configured(&ordinary).await, Ok(false));
@@ -7373,14 +7567,14 @@ mod tests {
         }
         assert!(
             caches
-                .holds_configured(&tmp.path().join("missing").join("t.wkey"))
+                .holds_configured(&tmp.path().join("missing").join("t.writer"))
                 .await
                 .is_err()
         );
         Ok(())
     }
 
-    /// A key cache that cannot be looked at fails the run before it changes
+    /// A writer file that cannot be looked at fails the run before it changes
     /// anything: the last log is kept and no version is started.
     #[tokio::test]
     async fn a_cache_that_cannot_be_looked_at_stops_the_run_first() -> Result<()> {
@@ -7389,7 +7583,7 @@ mod tests {
         let backup = FileBackup::new()?;
         let skipped = backup.cfg.join("t-skipped_files.log");
         fs::write(&skipped, b"skipped by the last run\n")?;
-        let other = backup.cfg.join("other.wkey");
+        let other = backup.cfg.join("other.writer");
         fs::write(&other, b"keys")?;
         fs::set_permissions(&other, fs::Permissions::from_mode(0o000))?;
         if fs::File::open(&other).is_ok() {
@@ -7400,14 +7594,14 @@ mod tests {
         let refused = backup.run().await;
         fs::set_permissions(&other, fs::Permissions::from_mode(0o600))?;
         let Err(err) = refused else {
-            return Err(anyhow!("ran without looking at every key cache"));
+            return Err(anyhow!("ran without looking at every writer file"));
         };
         let message = format!("{err:#}");
         assert!(
-            message.contains("Cannot look at the key cache"),
+            message.contains("Cannot look at the writer file"),
             "{message}"
         );
-        assert!(message.contains("other.wkey"), "{message}");
+        assert!(message.contains("other.writer"), "{message}");
         assert_eq!(fs::read(&skipped)?, b"skipped by the last run\n");
         // No version was started, finished or not: the next run is version 1.
         backup.run().await?;
@@ -7496,9 +7690,11 @@ mod tests {
                 matches!(&holder.outcome, DestinationOutcome::Failed(why) if why.contains("is damaged"))
             );
             assert_eq!((recipient.held, recipient.sealed), (grown, grown));
-            let credits = backup.catalog()?.credited_publications()?;
-            assert!(matches!(credits.as_slice(), [first, second]
-                if [first, second].iter().all(|credit| credit.generation == 3)));
+            // The edit that added the second disk published generation 3.
+            assert_eq!(
+                (holder.generation, recipient.generation),
+                (Some(4), Some(4))
+            );
             if !grown {
                 assert!(matches!(recipient.outcome, DestinationOutcome::Failed(_)));
             }
@@ -7699,7 +7895,7 @@ mod tests {
         let kept = backup.tmp.path().join("marker");
         fs::rename(&marker, &kept)?;
 
-        let second = backup.run().await?;
+        let second = backup.refused().await?;
         let [refused, healthy] = second.destinations.as_slice() else {
             return Err(anyhow!("expected two destinations"));
         };
@@ -7736,7 +7932,7 @@ mod tests {
         );
         fs::rename(&marker, &kept)?;
 
-        let second = backup.run().await?;
+        let second = backup.refused().await?;
         assert_eq!(second.version, first.version + 1);
         assert_eq!((second.read_files, second.stored_packs), (0, 0));
         let [refused, healthy] = second.destinations.as_slice() else {
@@ -7795,7 +7991,7 @@ mod tests {
         let into = backup.tmp.path().join("restored");
         let report = restore(
             selection,
-            &backup.mnemonic,
+            words(&backup.mnemonic)?,
             &RestoreOptions {
                 temp_dir: None,
                 into: into.clone(),
@@ -7820,7 +8016,7 @@ mod tests {
 
     /// A destination that cannot be written to does not stop the run: the other
     /// one is supplied and holds the version, the failed one is reported and does
-    /// not. Once it works again, the next run brings it up to date.
+    /// not, and the command fails in the end. Once it works again, the next run brings it up to date.
     #[tokio::test]
     async fn a_destination_that_fails_leaves_the_other_sealed() -> Result<()> {
         let backup = FileBackup::new()?;
@@ -7831,7 +8027,7 @@ mod tests {
         fs::rename(&broken, &away)?;
         fs::write(&broken, "in the way")?;
 
-        let first = backup.run().await?;
+        let first = backup.refused().await?;
         assert!(first.stored_packs > 0);
         assert_eq!(first.stored_packs, backup.recorded_packs()?.len());
         assert_eq!(first.destination_count, 1);
@@ -8455,7 +8651,7 @@ mod tests {
         let link_to_file = tmp.path().join("link-to-file");
         symlink(real.join("f.txt"), &link_to_file)?;
         let log = tmp.path().join("skipped.log");
-        let naming_key: NamingKey = Arc::new(generate_file_key());
+        let naming_key: Arc<SealKeys> = crate::utils::hash::test_keys()?;
 
         let rejected = [
             (link, "now resolves to"),
@@ -9037,7 +9233,7 @@ mod tests {
 
     fn mark_publication_recovered(backup: &FileBackup, version: i64) -> Result<()> {
         let changed = rusqlite::Connection::open(backup.cfg.join("t.db"))?.execute(
-            "UPDATE Publications SET recovered = 1 WHERE latest_version = ?1",
+            "INSERT OR REPLACE INTO Config(name,value) VALUES ('recovered_version',CAST(?1 AS TEXT))",
             [version],
         )?;
         assert_eq!(changed, 1);
@@ -9935,11 +10131,11 @@ mod tests {
         let backup = FileBackup::new()?;
         let catalog = backup.catalog()?;
         let archive = backup.src.join("nested/archive");
-        let namespace = archive.join(Namespace::of(&catalog.public_key()?).as_str());
+        let namespace = archive.join(Namespace::format1(&catalog.backup_id()?).as_str());
         let old_pack = namespace.join("packs/old-pack");
         let ordinary = archive.join("ordinary");
         let other = archive
-            .join(Namespace::of(&x25519_dalek::PublicKey::from([7; 32])).as_str())
+            .join(Namespace::format1(&crate::format1::sign::BackupId::parse(&[7; 32])?).as_str())
             .join("ordinary");
         fs::create_dir_all(old_pack.parent().context("missing pack directory")?)?;
         fs::create_dir_all(other.parent().context("missing other directory")?)?;
@@ -10286,7 +10482,7 @@ mod tests {
         let below_a_file = src.join("kept.txt").join("child");
         // Never looked up, so it does not matter what the working directory holds.
         let relative = PathBuf::from("relative.txt");
-        let naming_key: NamingKey = Arc::new(generate_file_key());
+        let naming_key: Arc<SealKeys> = crate::utils::hash::test_keys()?;
 
         // kept.txt is reached by the walk as well, ignored.txt is listed twice, src
         // is the directory walked (recorded as one), absent.txt was deleted from a

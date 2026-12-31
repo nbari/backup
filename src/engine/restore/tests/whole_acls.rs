@@ -195,7 +195,7 @@ async fn different_whole_directory_lists_are_refused_even_with_wider_modes() -> 
     let selection = select(&fx.cfg, "t", None, None)?.context("version")?;
     let report = restore(
         selection,
-        &fx.mnemonic,
+        fx.words()?,
         &RestoreOptions {
             into: out.clone(),
             wider_modes: true,

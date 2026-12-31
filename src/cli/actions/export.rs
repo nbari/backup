@@ -57,7 +57,7 @@ fn handle_with(
             made_at: jiff::Timestamp::now().as_second(),
         },
         |key| {
-            writeln!(out, "{}", key.text().as_str())?;
+            writeln!(out, "{}", key.text())?;
             out.flush()?;
             Ok(())
         },
@@ -87,7 +87,7 @@ fn tell(err: &mut impl Write, name: &str, file: &Path, exported: &Exported) -> s
     {
         writeln!(
             err,
-            "Made the key file {} with a new view key.",
+            "Made the key file {} with a new 24-word export phrase.",
             escaped_path(path)
         )?;
     }
@@ -119,9 +119,9 @@ fn tell(err: &mut impl Write, name: &str, file: &Path, exported: &Exported) -> s
         Sealed::Plain => {
             "Not sealed: whoever stores or receives this file can read it.".to_string()
         }
-        Sealed::FreshKey => sealed_with("the view key printed above"),
+        Sealed::FreshKey => sealed_with("the 24-word export phrase printed above"),
         Sealed::KeyFile { path, .. } => {
-            sealed_with(&format!("the view key in {}", escaped_path(path)))
+            sealed_with(&format!("the export phrase in {}", escaped_path(path)))
         }
     };
     writeln!(err, "{sealing}")?;
@@ -141,8 +141,9 @@ fn counted(count: u64, one: &str) -> String {
 
 fn sealed_with(key: &str) -> String {
     format!(
-        "Sealed: it opens only with {key}. A web page you give that key to can read all of \
-         it; sealing protects the file where it is stored, not from the page that opens it."
+        "Sealed: it opens only with {key}. Its header shows the public backup ID even without \
+         the phrase. A web page you give the phrase to can read all of it; sealing protects \
+         the file where it is stored, not from the page that opens it."
     )
 }
 
@@ -219,8 +220,11 @@ mod tests {
             &ViewKey::parse(key.as_bytes())?,
         )?;
         assert!(opened.starts_with(b"SQLite format 3\0"));
-        assert!(err.contains("Sealed: it opens only with the view key printed above."));
+        assert!(
+            err.contains("Sealed: it opens only with the 24-word export phrase printed above.")
+        );
         assert!(err.contains("Anyone who can read it sees all of that."));
+        assert!(err.contains("public backup ID"));
         // What the names spell is said, a destination's path included.
         assert!(err.contains("a link to a destination spells its path"));
         assert!(!err.contains("no destination address"));
@@ -228,7 +232,7 @@ mod tests {
         let quiet = GlobalArgs::new(&globals.home, true);
         let second = dir.path().join("second.bkv");
         let (out, err) = exported(&quiet, action(second.clone(), false, None))?;
-        assert_eq!(out.len(), 44, "{out:?}");
+        assert_eq!(out.split_ascii_whitespace().count(), 24);
         assert!(ViewKey::parse(out.as_bytes()).is_ok());
         assert_eq!(err, "");
         Ok(())
@@ -245,7 +249,7 @@ mod tests {
         )?;
         assert_eq!(out, "");
         assert!(err.contains("Made the key file"));
-        assert!(err.contains(&format!("the view key in {}", escaped_path(&key_file))));
+        assert!(err.contains(&format!("the export phrase in {}", escaped_path(&key_file))));
 
         let (out, err) = exported(&globals, action(dir.path().join("b.db"), true, None))?;
         assert_eq!(out, "");

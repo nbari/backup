@@ -9,8 +9,8 @@ use crate::{
         globals::GlobalArgs,
     },
     engine::recover::{
-        AfterAnswer, Contradicted, InstallFailed, ReadBackup, ReadFrom, Recovered, Recovery,
-        Trusted, Witness, Witnessed,
+        AfterAnswer, Contradicted, InstallFailed, Onward, ReadBackup, ReadFrom, Recovered,
+        Recovery, Trusted, Witness, Witnessed,
     },
     storage::DestinationKind,
     utils::format::escaped_path,
@@ -38,7 +38,7 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         return Ok(());
     };
     // The name is checked, and held, before the phrase is asked for.
-    let recovery = Recovery::begin(&globals.home, &name)?;
+    let recovery = Recovery::begin(&globals.home, &name)?.with_people(confirm_person);
     let recovery =
         recovery.with_progress(progress.as_ref().map(|display| display.counts().clone()));
     let mut out = Output::stdout();
@@ -61,6 +61,26 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     drop(progress);
     let recovered =
         recovered.inspect_err(|err| told_before_refusal(&mut std::io::stderr().lock(), err))?;
+    if recovered.accepted_losses != 0 {
+        writeln!(
+            std::io::stderr(),
+            "The recovered catalog records {} chunks with accepted loss.",
+            recovered.accepted_losses
+        )?;
+        for (version, paths) in &recovered.given_up {
+            writeln!(
+                io::stderr(),
+                "Version {version}: accepted losses affect {} paths (file or attribute data).",
+                paths.len()
+            )?;
+            for path in paths {
+                writeln!(io::stderr(), "  {}", escaped_path(path))?;
+            }
+            if paths.more() != 0 {
+                writeln!(io::stderr(), "  and {} more", paths.more())?;
+            }
+        }
+    }
     // Found only in the look after the answer: told also to a quiet command.
     warn_damaged(
         &mut std::io::stderr().lock(),
@@ -84,6 +104,25 @@ pub(super) async fn read_from(
     temp_dir: Option<&Path>,
     progress: Option<&crate::engine::progress::Progress>,
 ) -> Result<ReadBackup> {
+    read_from_with(
+        from,
+        globals,
+        name,
+        temp_dir,
+        progress,
+        ask(name, from.reference.is_some()),
+    )
+    .await
+}
+
+pub(super) async fn read_from_with(
+    from: &ReadFrom,
+    globals: &GlobalArgs,
+    name: &str,
+    temp_dir: Option<&Path>,
+    progress: Option<&crate::engine::progress::Progress>,
+    phrase: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<ReadBackup> {
     if !globals.quiet
         && globals
             .home
@@ -101,34 +140,8 @@ pub(super) async fn read_from(
             &globals.home,
             temp_dir,
             progress,
-            ask(name, from.reference.is_some()),
-            async |trusted| {
-                let terminal = without_line(|| {
-                    let console = Console {
-                        out: std::io::stderr(),
-                        out_is_terminal: std::io::stderr().is_terminal(),
-                        err: std::io::stderr(),
-                        quiet: globals.quiet,
-                    };
-                    let terminal = confirmation_terminal(
-                        console,
-                        name,
-                        trusted,
-                        || Tty::open(Purpose::Read),
-                        Purpose::Read,
-                    )?;
-                    terminal
-                        .map(|mut terminal| {
-                            question(&mut terminal, Purpose::Read)?;
-                            Ok::<_, anyhow::Error>(terminal)
-                        })
-                        .transpose()
-                })?;
-                match terminal {
-                    Some(terminal) => terminal.answer_async().await,
-                    None => Ok(true),
-                }
-            },
+            phrase,
+            async |trusted| confirm_read(globals, name, trusted).await,
             |warning| {
                 let _ = writeln!(io::stderr(), "{warning}");
             },
@@ -152,6 +165,38 @@ pub(super) async fn read_from(
     Ok(read)
 }
 
+pub(super) async fn confirm_read(
+    globals: &GlobalArgs,
+    name: &str,
+    trusted: &Trusted,
+) -> Result<bool> {
+    let terminal = without_line(|| {
+        let console = Console {
+            out: std::io::stderr(),
+            out_is_terminal: std::io::stderr().is_terminal(),
+            err: std::io::stderr(),
+            quiet: globals.quiet,
+        };
+        let terminal = confirmation_terminal(
+            console,
+            name,
+            trusted,
+            || Tty::open(Purpose::Read),
+            Purpose::Read,
+        )?;
+        terminal
+            .map(|mut terminal| {
+                question(&mut terminal, Purpose::Read)?;
+                Ok::<_, anyhow::Error>(terminal)
+            })
+            .transpose()
+    })?;
+    match terminal {
+        Some(terminal) => terminal.answer_async().await,
+        None => Ok(true),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Purpose {
     Install,
@@ -167,13 +212,33 @@ impl Purpose {
     }
 }
 
+fn confirm_person(person: &str) -> Result<bool> {
+    without_line(|| {
+        let mut terminal = Tty::open(Purpose::Install)?;
+        require_foreground(&terminal.0)?;
+        writeln!(terminal, "Recipient: {person}")?;
+        let answer = PromptInterrupt::default().ask(
+            &mut terminal.0,
+            b"Keep this recipient? Type yes or no: ",
+            u64::MAX,
+        )?;
+        match answer.trim() {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            _ => Err(anyhow!(
+                "Nothing was installed: recipient choice must be yes or no"
+            )),
+        }
+    })
+}
+
 /// Ask for the phrase to recover with: the founding recipient's, or that of
 /// any recipient.
-fn ask(name: &str, recipient: bool) -> impl FnOnce() -> Result<Zeroizing<String>> + '_ {
+pub(super) fn ask(name: &str, recipient: bool) -> impl FnOnce() -> Result<Zeroizing<String>> + '_ {
     let what = if recipient {
-        format!("Enter the recovery phrase of a recipient of \"{name}\": ")
+        format!("Enter the 24 recovery words of a recipient of \"{name}\": ")
     } else {
-        format!("Enter the recovery mnemonic for \"{name}\": ")
+        format!("Enter the 24 founding recovery words for \"{name}\": ")
     };
     move || {
         rpassword::prompt_password(what)
@@ -420,6 +485,9 @@ fn told(
     trusted: &Trusted,
     purpose: Purpose,
 ) -> std::io::Result<()> {
+    for person in &trusted.people {
+        writeln!(out, "Retain recipient: {person}")?;
+    }
     let (verb, command, past) = match purpose {
         Purpose::Install => ("install", "recover", "installed"),
         Purpose::Read => ("use", "read", "used"),
@@ -456,11 +524,19 @@ fn told(
             witnessed(&witness.seen, trusted.generation)
         )?;
     }
+    if matches!(purpose, Purpose::Install)
+        && let Some(newer) = trusted.newer
+    {
+        let at = escaped_path(Path::new(&trusted.at));
+        let onward = beside_newer(&at, trusted.generation, newer, trusted.onward);
+        writeln!(out, "{onward}")?;
+    }
     writeln!(
         out,
         "Nothing here proves this is the newest catalog: a destination can show an older one."
     )?;
     if let Some(code) = trusted.exactly {
+        let code = code.to_text().map_err(io::Error::other)?;
         writeln!(
             out,
             "It matches the catalog code {code} given with --exactly and is {past} without asking."
@@ -480,6 +556,28 @@ fn told(
     out.flush()
 }
 
+/// What follows from recovering `generation` at `at`, where the newer
+/// generation `newer` still is.
+fn beside_newer(at: &str, generation: u64, newer: u64, onward: Onward) -> String {
+    let holds = format!("{at} holds generation {newer}, newer than generation {generation}.");
+    match onward {
+        Onward::NewTerm => format!(
+            "{holds} The next run publishes a new writer term from generation {generation}, and \
+             later recoveries take that one: the versions only in the newer generations are then \
+             reached only with `--generation {newer}`. Prune deletes nothing at that destination \
+             until the newer head is given up."
+        ),
+        Onward::SameTerm => format!(
+            "{holds} A co-owner stays in the same writer term, so the next run is refused there: \
+             this catalog is behind that head. To go on from generation {generation}, the \
+             founder recovers it with the founding words."
+        ),
+        Onward::ReadOnly => {
+            format!("{holds} This catalog does not list the versions only that one has.")
+        }
+    }
+}
+
 /// What another destination shows, in words, against `generation`, the one
 /// about to be installed.
 fn witnessed(seen: &Witnessed, generation: u64) -> String {
@@ -491,6 +589,9 @@ fn witnessed(seen: &Witnessed, generation: u64) -> String {
         ),
         Witnessed::Older(older) => format!("newest head generation {older} (older)"),
         Witnessed::Newer(newer) => format!("newest head generation {newer} (NEWER)"),
+        Witnessed::OtherTerm { term, generation } => {
+            format!("generation {generation} in conflicting or newer writer term {term}")
+        }
         Witnessed::RolledBack { found, floor } => format!(
             "ROLLED BACK: it holds {}, below generation {floor} this catalog knows of there \
              (the next run refuses it)",
@@ -531,11 +632,8 @@ fn report(out: &mut impl Write, name: &str, recovered: &Recovered) -> std::io::R
         )?,
     }
     if let Some(newer) = recovered.newer {
-        writeln!(
-            out,
-            "{at} holds generation {newer} of the catalog, newer than the one recovered: runs \
-             and repairs of this catalog write nothing there (restores read from it)."
-        )?;
+        let onward = beside_newer(&at, recovered.generation, newer, recovered.onward);
+        writeln!(out, "{onward}")?;
     }
     if let Some(moved_from) = &recovered.rebound.moved_from {
         let moved_from = crate::utils::format::escaped_text(moved_from);
@@ -599,7 +697,6 @@ mod tests {
         recover::Witness,
         run::{IgnoreRules, RunBackupRequest, run},
         testing::TempRoot,
-        wkey,
     };
     use std::fs;
 
@@ -715,9 +812,12 @@ mod tests {
     /// What a recovery that has just been staged trusts, with `witnesses`.
     fn trusted(ask: bool, witnesses: Vec<Witness>) -> Trusted {
         Trusted {
+            people: Vec::new(),
             exactly: None,
             at: "/mnt/a".to_string(),
             generation: 4,
+            newer: None,
+            onward: Onward::NewTerm,
             version: 3,
             completed_at: Some(0),
             completed_versions: 3,
@@ -736,6 +836,32 @@ mod tests {
         let mut told_out = Vec::new();
         told(&mut told_out, "t", trusted, Purpose::Install)?;
         Ok(String::from_utf8(told_out)?)
+    }
+
+    /// What follows from an older generation is told before the question:
+    /// the founder goes on in a new term, a co-owner is refused.
+    #[test]
+    fn an_older_generation_tells_how_it_goes_on_before_the_question() -> Result<()> {
+        let mut asked = trusted(true, Vec::new());
+        assert!(!report_of(&asked)?.contains("newer than generation"));
+        asked.newer = Some(7);
+        let founder = report_of(&asked)?;
+        for part in [
+            "/mnt/a holds generation 7, newer than generation 4.",
+            "The next run publishes a new writer term from generation 4",
+            "`--generation 7`",
+            "Prune deletes nothing at that destination until the newer head is given up.",
+        ] {
+            assert!(founder.contains(part), "{part:?}: {founder}");
+        }
+        asked.onward = Onward::SameTerm;
+        let co_owner = report_of(&asked)?;
+        assert!(
+            co_owner.contains("the next run is refused there")
+                && !co_owner.contains("publishes a new writer term"),
+            "{co_owner}"
+        );
+        Ok(())
     }
 
     /// A question is asked on the terminal, after the report written there,
@@ -1030,7 +1156,6 @@ mod tests {
             destinations: vec![dest.to_string_lossy().into_owned()],
         })?
         .recovery_phrase;
-        let keys = wkey::cached_keys(&cfg, "t")?;
         run(RunBackupRequest {
             label: None,
             name: "t".to_string(),
@@ -1044,8 +1169,6 @@ mod tests {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
         })
         .await?;

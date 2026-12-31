@@ -96,8 +96,15 @@ async fn binding_releases_unsent_head_and_only_parks_started_batch_members() -> 
     let dest = remote(&fx)?;
     let ident = dest.ident.context("marker")?;
     let db = SqliteCatalog::open(&fx.config.join("t.db"))?;
-    let tip = crate::storage::Generation::new(dest.heads.floor.context("tip")?.0)?;
-    let head = db.record_archival_deletes(dest.id, ident, &[ObjectKey::Head(tip)], 0)?;
+    let tip = dest.heads.floor.context("tip")?.0;
+    let head = db.record_archival_deletes(
+        dest.id,
+        ident,
+        &[ObjectKey::Format1Head(
+            crate::engine::prune::testing::name(&db, tip)?.into(),
+        )],
+        0,
+    )?;
     let unsent = piece(&fx, b"unsent")?;
     let keys = [
         ObjectKey::CatalogPiece(BlobDigest::of(b"unsent")),

@@ -1,13 +1,13 @@
 //! Supply a pack catalog from recorded packs and from the scanned sources.
 
 use super::{
-    Carried, ContentId, Failures, HashMap, NamingKey, PathBuf, PreparedTargets, Publisher,
-    Recorder, Result, RunProgress, ScanFiles, ScanWork, ScannedEntry, Special, SqliteCatalog, Stop,
-    Target, Tasks, UnreadRoot, UploadCtx, UploadOutcome, Wrote, active_target_ids, escaped_path,
-    fail, log_skipped_entry, note_incomplete, settle,
+    Carried, ContentId, Failures, HashMap, PathBuf, PreparedTargets, Recorder, Result, RunProgress,
+    ScanFiles, ScanWork, ScannedEntry, Special, SqliteCatalog, Stop, Target, Tasks, UnreadRoot,
+    UploadCtx, UploadOutcome, Wrote, active_target_ids, escaped_path, fail, log_skipped_entry,
+    note_incomplete, settle,
 };
 use crate::{
-    db::sqlite::Recorded,
+    db::sqlite::{Recorded, format1::SessionSealer},
     engine::{
         pack::pool::{FinishedPack, PackPool, PackReceiver},
         scratch::PackPlan,
@@ -18,7 +18,7 @@ use crate::{
         write::{DESTINATION_WRITES, Place, write_pack_or_repack},
     },
     storage::{PackHash, spool::Spooled},
-    utils::{chunk::ChunkHash, cutter::gear_table},
+    utils::chunk::ChunkHash,
 };
 use anyhow::{Context, anyhow, ensure};
 use futures::{StreamExt, future::join_all};
@@ -26,14 +26,13 @@ use std::{
     collections::HashSet,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
 };
 use tokio::{runtime::Handle, sync::oneshot};
-use zeroize::Zeroizing;
 
 mod backfill;
 mod repair;
@@ -53,6 +52,8 @@ pub(super) struct PackRun {
     recorder: Recorder,
     targets: Arc<Vec<Target>>,
     sealing: Sealing,
+    /// Every new pack draws a fresh key of the run's sealing session.
+    sessions: Arc<SessionSealer>,
     failures: Failures,
     repair: bool,
     repair_details: bool,
@@ -82,19 +83,20 @@ struct PackWrites {
     unreadable_sources: crate::engine::verify::Sample<PathBuf>,
 }
 
+/// The packs of one run: `sealing` names and cuts its chunks, and
+/// `sessions` gives each new pack its key. The caller keeps the writer
+/// lock until the run has finished.
 pub(super) fn for_scan(
     ready: &PreparedTargets,
-    publisher: &Publisher<'_>,
-    naming_key: &NamingKey,
+    recorder: &Recorder,
+    sealing: Sealing,
+    sessions: Arc<SessionSealer>,
     catalog: &SqliteCatalog,
 ) -> Arc<PackRun> {
     Arc::new(PackRun::new(
-        publisher.recorder.clone(),
+        recorder.clone(),
         ready.targets.clone(),
-        Sealing {
-            naming_key: naming_key.clone(),
-            scratch: publisher.scratch.clone(),
-        },
+        (sealing, sessions),
         ready.failures.clone(),
         catalog.clone(),
         &ready.admitted,
@@ -212,7 +214,7 @@ impl PackRun {
     fn new(
         recorder: Recorder,
         targets: Arc<Vec<Target>>,
-        sealing: Sealing,
+        (sealing, sessions): (Sealing, Arc<SessionSealer>),
         failures: Failures,
         catalog: SqliteCatalog,
         admitted: &[i64],
@@ -225,6 +227,7 @@ impl PackRun {
             recorder,
             targets,
             sealing,
+            sessions,
             failures,
             catalog,
             admitted: Arc::from(admitted),
@@ -753,7 +756,6 @@ impl PackRun {
 
 pub(super) struct ScanPacking {
     run: Arc<PackRun>,
-    gear: OnceLock<Zeroizing<[u64; 256]>>,
     pool: Arc<PackPool>,
     sender: mpsc::Sender<SealJob>,
     handle: Handle,
@@ -791,16 +793,11 @@ impl ScanPacking {
                     .handle
                     .block_on(self.run.copy_chunk(hash, lacking, source))?
             {
-                worker.seal(hash, bytes, &self.run.sealing.naming_key, |hash| {
-                    self.run.need_encoding(hash)
-                })?;
+                worker.seal(hash, bytes, |hash| self.run.need_encoding(hash))?;
             }
             Ok(())
         };
-        let gear = self
-            .gear
-            .get_or_init(|| Zeroizing::new(gear_table(&self.run.sealing.naming_key)));
-        let chunked = self.run.sealing.chunk_opened(file, gear, supply, stop)?;
+        let chunked = self.run.sealing.chunk_opened(file, supply, stop)?;
         worker.check_in();
         Ok(chunked)
     }
@@ -880,7 +877,6 @@ impl PackWriters {
     pub(super) fn files(&self) -> Arc<ScanPacking> {
         Arc::new(ScanPacking {
             run: self.run.clone(),
-            gear: OnceLock::new(),
             pool: self.pool.clone(),
             sender: self.sealers.send.clone(),
             handle: Handle::current(),
@@ -927,7 +923,7 @@ impl PackRun {
     fn start_writers(self: &Arc<Self>, workers: usize, stop: Option<&Stop>) -> Result<PackWriters> {
         let (pool, receiver) = PackPool::new(
             self.sealing.scratch.clone(),
-            self.catalog.wrap_recipients()?.into(),
+            Arc::clone(&self.sessions),
             workers,
             QUEUED_PACKS,
         );

@@ -17,8 +17,7 @@ from pathlib import Path
 from drill_disk_session import DISK, NAME, QUESTION, Result, require
 
 DAY_NS = 24 * 60 * 60 * 10**9
-CREDIT = "This catalog was recovered and has no publication credit at 1 destination(s) yet."
-RETENTION = "Retention publication is pending at 1 destination(s)."
+CREDIT = "This catalog was recovered and has published nothing at 1 destination(s) since."
 
 
 @dataclass(frozen=True)
@@ -51,16 +50,11 @@ class Tip:
 
 def verify_report(result: Result, tip: Tip, packs: int, *, reason: str, deep: bool, address: str = DISK) -> None:
     if reason == CREDIT:
-        detail = (f"{CREDIT} The newest catalog head there is one this catalog knows, but the catalog it "
-                  "names there was not checked: this check checks only a catalog it has credit for. "
+        detail = (f"{CREDIT} The newest catalog head there is the one the recovery adopted. "
                   f"`backup run {NAME}` or `backup verify {NAME} --repair` publishes this catalog "
-                  f"there, and a check after that checks it:\n  {address}: this catalog was recovered "
-                  f"from generation {tip.generation} and has no publication credit there yet; the newest "
-                  f"head there, generation {tip.generation}, is one this catalog knows, and the catalog "
-                  "it names there (its manifest and pieces) was not checked\n")
-    elif reason == RETENTION:
-        detail = (f"  {address}: retention publication is pending; recovering the latest version "
-                  "from there alone is not confirmed until it is published.\n")
+                  f"there:\n  {address}: this catalog was recovered from generation {tip.generation} "
+                  f"and has published nothing there since; the newest head there, generation "
+                  f"{tip.generation}, is the one on record\n")
     else:
         require(reason == "", "unexpected verify contract")
         detail = ""
@@ -69,10 +63,12 @@ def verify_report(result: Result, tip: Tip, packs: int, *, reason: str, deep: bo
            f"(version {tip.version}), as on record\n")
     error = (f"Error: {reason}\nRun `backup verify {NAME} --repair"
              f"{' --deep' if deep else ''}` to repair the destination(s).\n") if reason else ""
-    # Rehearsals can use a release from before catalog codes were printed.
-    code_line = rb"Catalog code backup-catalog-%d-[0-9a-f]{40} \(%s\)\n" % (
+    code_line = rb"Catalog code backup-catalog-%d-(?:[a-z2-7]{4}-){13}[a-z2-7]{4} \(%s\)\n" % (
         tip.generation, re.escape(address.encode()))
-    expected_out = re.escape(out.encode()) + b"(?:" + code_line + b")?"
+    if reason == CREDIT:
+        error = (f"Warning: {address}: no confirmed catalog code. Keep the last code you recorded "
+                 "and run the backup again.\n" + error)
+    expected_out = re.escape(out.encode()) + (b"" if reason == CREDIT else code_line)
     require(packs > 0 and re.fullmatch(expected_out, result.out) is not None
             and result.status == int(bool(reason)) and result.err == error.encode(),
             "verify output differs from its sole expected deficiency and exact head/pack counts"
@@ -104,14 +100,28 @@ def heads(objects: dict[str, list[int | str]]) -> dict[int, str]:
     result = {}
     for name in objects:
         if "/heads/" in name:
-            number = name.rsplit("/", 1)[-1]
-            require(re.fullmatch(r"[1-9][0-9]*", number) is not None, "unexpected head name")
-            result[int(number)] = name
+            match = re.fullmatch(r"([0-9]{10})-[0-9a-f]{16}/([0-9]{20})", name.split("/heads/", 1)[1])
+            require(match is not None, "unexpected head name")
+            term, generation = map(int, match.groups())
+            require(0 < term < 2**32 and 0 < generation <= 2**62 and generation not in result,
+                    "out-of-range or ambiguous drill head")
+            result[generation] = name
     return result
 
 
 def packs(objects: dict[str, list[int | str]]) -> int:
     return sum("/packs/" in name for name in objects)
+
+
+def handoff_term(objects: dict, before: int, after: int, *, founder: bool) -> None:
+    locations = heads(objects)
+    require(before in locations and after in locations, "handoff publication history is incomplete")
+    old, new = (locations[g].rsplit("/", 2)[-2] for g in (before, after))
+    if founder:
+        require(int(new[:10]) == int(old[:10]) + 1 and new[11:] != old[11:],
+                "founder handoff did not publish a fresh writer term")
+    else:
+        require(new == old, "co-owner handoff changed the writer term")
 
 
 def swept_objects(before: dict[str, list[int | str]], after: dict[str, list[int | str]],
@@ -150,15 +160,15 @@ def recovery_refusal(result: Result, expected: bytes) -> None:
 
 
 def manifest_named_by(root: Path, name: str) -> str:
-    # The layout is the fixed public header written by catalog_pages::head.
+    # The manifest hash occupies bytes 50..82 in the public head.
     # Authorization is separately proved by recover/verify, not this parse.
     with (root / name).open("rb") as stream:
-        return manifest_from_head(name, stream.read(81))
+        return manifest_from_head(name, stream.read(8957))
 
 
 def manifest_from_head(name: str, head: bytes) -> str:
-    require(len(head) == 81 and head[:9] == b"backuph\0\x03", "unexpected head framing")
-    digest = head[49:81].hex()
+    require(len(head) == 8956 and head[:10] == b"backuph\0\x04\x01", "unexpected head framing")
+    digest = head[50:82].hex()
     return f"{name.rsplit('/heads/', 1)[0]}/catalog-manifests/{digest[:2]}/{digest}"
 
 

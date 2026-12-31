@@ -1,41 +1,94 @@
 direction: down
+style.fill: transparent
 
 classes: {
+  frame: {
+    style.fill: transparent
+    style.stroke: "#788292"
+    style.stroke-width: 2
+    style.stroke-dash: 5
+    style.border-radius: 10
+    style.font-size: 18
+  }
+  plain: {
+    style.fill: transparent
+    style.stroke: "#788292"
+    style.stroke-width: 2
+    style.font-size: 17
+  }
   step: {
+    style.fill: transparent
+    style.stroke: "#788292"
+    style.stroke-width: 2
     style.border-radius: 8
+    style.font-size: 17
   }
-  store: {
-    shape: cylinder
-  }
-  checkpoint: {
-    style.border-radius: 8
+  key: {
+    style.fill: transparent
+    style.stroke: "#788292"
     style.stroke-width: 3
+    style.border-radius: 8
+    style.font-size: 17
+  }
+  locked: {
+    style.fill: "#0f766e"
+    style.stroke: "#0d9488"
+    style.stroke-width: 2
+    style.border-radius: 8
+    style.font-color: "#ffffff"
+    style.font-size: 17
   }
 }
 
-destination: "One destination with a whole version" {
-  copy: "Encrypted copy\nof the catalog"
-  packs: "Encrypted packs"
+bucket: "Access to the bucket or disk\nEncrypted catalog & packs" {
+  class: locked
 }
-words: "The 12 words of backup new\nThey open the catalog\nand the packs" {
-  class: checkpoint
+
+words: "Your 24 words\nUnlock catalog & packs" {
+  class: key
 }
+
 machine: "Another machine" {
+  class: frame
   label.near: bottom-center
+
   recover: "backup recover" {
     class: step
-  }
-  catalog: "Catalog" {
-    class: store
   }
   restore: "backup restore" {
     class: step
   }
-  files: "Your files\nFrom a version you choose"
-  recover -> catalog -> restore -> files
+  files: "Your files" {
+    class: plain
+  }
+
+  recover -> restore: "local catalog" {
+    style.stroke: "#788292"
+    style.stroke-width: 2
+    style.font-size: 15
+  }
+  restore -> files {
+    style.stroke: "#788292"
+    style.stroke-width: 2
+  }
 }
 
-destination.copy -> machine.recover
-destination.packs -> machine.restore
-words -> machine.recover
-words -> machine.restore
+words -> machine.recover {
+  style.stroke: "#788292"
+  style.stroke-width: 2
+}
+words -> machine.restore {
+  style.stroke: "#788292"
+  style.stroke-width: 2
+}
+
+bucket -> machine.recover: "catalog" {
+  style.stroke: "#0d9488"
+  style.stroke-width: 2
+  style.font-size: 15
+}
+bucket -> machine.restore: "packs" {
+  style.stroke: "#0d9488"
+  style.stroke-width: 2
+  style.font-size: 15
+}

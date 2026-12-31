@@ -8,12 +8,12 @@ pub fn command() -> Command {
             "Recover a backup from one of its destinations when its catalog is lost, \
              with the host or the configuration directory.\n\n\
              For founding recovery, give the name and destination, then enter the \
-             founding recovery phrase. It gives the keys that authenticate the catalog.\n\n\
+             24 founding recovery words. These authenticate the selected publication.\n\n\
              To recover as an added recipient, also give the backup reference with \
-             --reference, then enter your own recovery phrase. The keys it opens at \
-             the destination are checked against the reference before they are used \
-             to authenticate the catalog. The recovered catalog is installed with \
-             its key cache in either case.\n\n\
+             --reference, then enter your own 24 words. The reference identifies the backup; \
+             the authenticated manifest carries your grant. The founder starts a new writer \
+             term, a co-owner keeps the admitted term, and a reader gets no writer file. \
+             Confirm each added recipient before retaining access.\n\n\
              The destination must hold a catalog that a run or a repair published \
              there. Nothing is written at the destination. The name must be free in \
              the configuration directory.\n\n\

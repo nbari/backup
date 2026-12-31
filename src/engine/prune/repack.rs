@@ -1,15 +1,10 @@
 //! Prepare checked survivors, publish their baseline and commit retention.
 
 use crate::{
-    db::sqlite::{
-        CreditedPublication, Destination, OrphanSummary, PackChecks, PackToCheck, RepackLimits,
-        RetentionMark, SqliteCatalog,
-    },
+    db::sqlite::{OrphanSummary, PackChecks, PackToCheck, RepackLimits, RetentionMark},
     engine::{
-        destination::{Tip, pin_for_prune},
         pack::repack::{Repack, Repacked, prune::gather},
-        publish::{Outlet, Publisher, publish},
-        verify::checked_retention_credit,
+        prune::{Context as PruneContext, Outlet},
         write::{Place, Wrote, propose_repack, reconcile_for_retention, write_pack_or_repack},
     },
     storage::{BlobCopy, BlobStore, ObjectFamily, ObjectKey, PackHash, check_pack},
@@ -23,7 +18,7 @@ mod tests;
 pub(super) async fn retire(
     build_mark: impl FnOnce() -> Result<RetentionMark>,
     limits: &RepackLimits,
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlets: &[Outlet<'_>],
     checks: Option<&PackChecks>,
     before_write: impl Fn(PackHash) -> Result<()>,
@@ -53,7 +48,7 @@ pub(super) async fn retire(
         checks,
     };
     for outlet in outlets {
-        replacing.at(&mut mark, outlet).await?;
+        Box::pin(replacing.at(&mut mark, outlet)).await?;
     }
     baseline(&mut mark, publisher, outlets).await?;
     #[cfg(test)]
@@ -69,9 +64,9 @@ pub(super) async fn retire(
 }
 
 pub(super) async fn settle(
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlets: &[Outlet<'_>],
-) -> Result<crate::engine::publish::Troubles> {
+) -> Result<super::Troubles> {
     let mut troubles = Vec::new();
     for at in outlets {
         let place = Place {
@@ -85,8 +80,14 @@ pub(super) async fn settle(
             troubles.push((at.dest_id, format!("stopped pack write: {error:#}")));
         }
     }
-    for (id, reason) in crate::engine::publish::resume(publisher, outlets).await? {
-        troubles.push((id, reason));
+    let db = publisher.recorder.lock.read_catalog()?;
+    if outlets
+        .iter()
+        .map(|at| Ok(db.has_pending_publication(at.dest_id)? || db.prune_late_head(at.dest_id)?))
+        .collect::<Result<Vec<_>>>()?
+        .contains(&true)
+    {
+        troubles.extend(publisher.publish(false).await?.troubles);
     }
     Ok(troubles)
 }
@@ -156,7 +157,7 @@ async fn recheck_inventory(mark: &RetentionMark, outlet: &Outlet<'_>) -> Result<
 }
 
 struct Replacing<'a, F> {
-    publisher: &'a Publisher<'a>,
+    publisher: &'a PruneContext<'a>,
     outlets: &'a [Outlet<'a>],
     before_write: F,
     checks: Option<&'a PackChecks>,
@@ -190,7 +191,7 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
             !mark.needs_repack()?,
             "The kept versions lack checked pack coverage at {label}. Run verify --deep --repair."
         );
-        if let Some(pack) = builder.and_then(Repack::finish) {
+        if let Some(pack) = builder.map(Repack::finish).transpose()?.flatten() {
             self.write(mark, outlet, pack).await?;
         }
         Ok(())
@@ -232,13 +233,13 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
     ) -> Result<()> {
         let entries = mark.replacement_entries(source.id)?;
         if !entries.is_empty() {
-            let gathered = gather(
+            let gathered = Box::pin(gather(
                 reader.store,
                 source,
                 self.publisher.scratch,
                 &entries,
                 builder.take(),
-            )
+            ))
             .await?;
             mark.supplied(gathered.chunks)?;
             *builder = gathered.builder;
@@ -295,85 +296,57 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
     }
 }
 
+/// Destinations that did not take the baseline of a new mark. Nothing of the
+/// mark is committed.
+#[derive(Debug)]
+pub(super) struct BaselineRefused(pub(super) super::Troubles);
+
+impl std::fmt::Display for BaselineRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, (_, reason)) in self.0.iter().enumerate() {
+            let before = if at == 0 { "" } else { "; " };
+            write!(f, "{before}{reason}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BaselineRefused {}
+
 async fn baseline(
     mark: &mut RetentionMark,
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlets: &[Outlet<'_>],
 ) -> Result<()> {
     let catalog = publisher.recorder.lock.read_catalog()?;
-    let credits = catalog.credited_publications()?;
-    let destinations = catalog.destinations()?;
-    let mut needed = Vec::new();
-    for outlet in outlets {
-        let Some(too_old) = mark.publication_needed(outlet.dest_id)? else {
-            continue;
-        };
-        let credit = credits
-            .iter()
-            .find(|credit| credit.dest_id == outlet.dest_id);
-        let tip = fenced_tip(&catalog, publisher, &destinations, outlet).await?;
-        let current = credit
-            .zip(tip.as_ref())
-            .filter(|(credit, tip)| tip_matches(credit, tip) && !credit.fresh_required);
-        if too_old
-            || !checked_retention_credit(publisher, outlet, current.map(|(credit, _)| credit))
-                .await?
-        {
-            needed.push(Outlet {
-                seen: tip.as_ref().map_or(0, |tip| tip.generation.get()),
-                ..*outlet
-            });
+    let mut publish = false;
+    for at in outlets {
+        if let Some(too_old) = mark.publication_needed(at.dest_id)? {
+            let dest = super::heads::fence_at(&catalog, publisher, at).await?;
+            if too_old || dest.heads.floor.is_none() {
+                publish = true;
+            }
         }
     }
-    if needed.is_empty() {
-        return Ok(());
-    }
-    mark.check_current()?;
-    mark.generation_room(3)?;
-    for at in &needed {
-        let dest = at.dest_id;
-        publisher
-            .recorder
-            .call(move |catalog| catalog.require_fresh_publication(dest))
-            .await?;
-    }
-    let reported = publish(publisher, &needed).await?;
-    if let Some((_, err)) = reported.troubles.first() {
-        anyhow::bail!("{err}");
-    }
-    ensure!(
-        reported.reached.len() == needed.len(),
-        "Retention needs a confirmed baseline publication"
-    );
-    let credits = catalog.credited_publications()?;
-    let destinations = catalog.destinations()?;
-    for at in needed {
-        let tip = fenced_tip(&catalog, publisher, &destinations, &at).await?;
+    if publish {
+        mark.check_current()?;
+        mark.generation_room(3)?;
+        let outcome = publisher.publish(false).await?;
+        if !outcome.troubles.is_empty() {
+            return Err(BaselineRefused(outcome.troubles).into());
+        }
         ensure!(
-            tip.as_ref().is_some_and(|tip| credits
+            outlets
                 .iter()
-                .any(|credit| credit.dest_id == at.dest_id && tip_matches(credit, tip))),
-            "The baseline is no longer the highest catalog at {}",
-            crate::utils::format::escaped_text(at.name)
+                .all(|at| outcome.reached.contains(&at.dest_id)),
+            "Retention needs a confirmed baseline publication"
         );
+        mark.after_repack_writes()?;
     }
-    mark.after_repack_writes()
-}
-
-fn tip_matches(credit: &CreditedPublication, tip: &Tip) -> bool {
-    credit.generation == tip.generation.get() && credit.head == tip.digest
-}
-
-async fn fenced_tip(
-    catalog: &SqliteCatalog,
-    publisher: &Publisher<'_>,
-    destinations: &[Destination],
-    outlet: &Outlet<'_>,
-) -> Result<Option<Tip>> {
-    let dest = destinations
-        .iter()
-        .find(|dest| dest.id == outlet.dest_id)
-        .context("Retention destination disappeared")?;
-    let (_, tip) = pin_for_prune(catalog, dest, outlet.store, publisher.key).await?;
-    Ok(tip)
+    for at in outlets {
+        if mark.publication_needed(at.dest_id)?.is_some() {
+            super::heads::verify_latest(&catalog, publisher, at).await?;
+        }
+    }
+    Ok(())
 }

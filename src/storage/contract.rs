@@ -2,10 +2,10 @@
 //! its own that holds nothing yet.
 
 use super::{
-    AlreadyThere, BlobCopy, BlobStore, CatalogObjects, Generation, NotItsEncoding, ObjectFamily,
-    ObjectKey, ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
+    AlreadyThere, BlobCopy, BlobStore, CatalogObjects, NotItsEncoding, ObjectFamily, ObjectKey,
+    ObjectMeta, OtherLength, PackHash, SinkFailed, check_pack, read_pack, read_range,
     spool::{Scratch, Spooled},
-    store_pack,
+    store_pack, test_head,
 };
 use crate::utils::hash::{BlobDigest, BlobDigester};
 use anyhow::Result;
@@ -21,7 +21,6 @@ pub(crate) async fn check<S: BlobStore>(store: &S, durable_on_read: bool) -> Res
     assert_eq!(store.complete_read_confirms_durable(), durable_on_read);
     nothing_is_there(store).await?;
     each_kind_of_object_round_trips(store).await?;
-    put_replaces(store).await?;
     ranges_are_read_exactly(store).await?;
     a_whole_object_is_read_by_its_length(store).await?;
     a_whole_object_goes_to_a_sink(store).await?;
@@ -32,12 +31,23 @@ pub(crate) async fn check<S: BlobStore>(store: &S, durable_on_read: bool) -> Res
     delete_removes_once(store).await?;
     inventory_and_confirmed_delete(store).await?;
     create_never_replaces(store).await?;
-    a_pack_is_only_its_encoding(store).await?;
-    the_highest_generation_is_found(store).await
-}
-
-pub(crate) fn generation(number: u64) -> Result<Generation> {
-    Generation::new(number)
+    for length in [15, 16, 17] {
+        let blob = Spooled::of(vec![7; length]);
+        let key = ObjectKey::PruneCanary(blob.digest());
+        if length == 16 {
+            store.create_spooled(&key, &blob).await?;
+            store.delete(&key).await?;
+        } else {
+            assert!(
+                store
+                    .create_spooled(&key, &blob)
+                    .await
+                    .is_err_and(|err| err.is::<NotItsEncoding>())
+            );
+            assert!(store.head(&key).await?.is_none());
+        }
+    }
+    a_pack_is_only_its_encoding(store).await
 }
 
 pub(super) fn pack(bytes: &[u8]) -> (PackHash, u64) {
@@ -61,19 +71,6 @@ fn holding(key: &ObjectKey, bytes: &[u8]) -> ObjectKey {
     }
 }
 
-/// Create a pack under the key that names its bytes, or put another object
-/// at its key.
-async fn store_bytes<S: BlobStore>(store: &S, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
-    match key {
-        ObjectKey::Pack(..) | ObjectKey::CatalogPiece(_) | ObjectKey::CatalogManifest(_) => {
-            store
-                .create_spooled(key, &Spooled::of(bytes.to_vec()))
-                .await
-        }
-        _ => store.put(key, bytes).await,
-    }
-}
-
 /// The bytes the round trips put under the key of `index`: the first one is
 /// empty; the others differ in length and in bytes.
 fn content(index: usize) -> Vec<u8> {
@@ -86,10 +83,10 @@ fn content(index: usize) -> Vec<u8> {
 /// [`content`] of their index.
 fn keys() -> Result<Vec<ObjectKey>> {
     Ok(vec![
-        ObjectKey::Marker,
+        ObjectKey::Format1Marker,
         pack_key(&content(1)),
-        ObjectKey::Head(generation(Generation::MAX)?),
-        ObjectKey::Head(generation(1)?),
+        test_head(1 << 62)?,
+        test_head(1)?,
         ObjectKey::CatalogManifest(BlobDigest::of(&content(4))),
         pack_key(&content(5)),
         ObjectKey::CatalogPiece(BlobDigest::of(&content(6))),
@@ -115,7 +112,7 @@ async fn nothing_is_there<S: BlobStore>(store: &S) -> Result<()> {
 async fn each_kind_of_object_round_trips<S: BlobStore>(store: &S) -> Result<()> {
     let keys = keys()?;
     for (index, key) in keys.iter().enumerate() {
-        store_bytes(store, key, &content(index)).await?;
+        store.create_bytes(key, &content(index)).await?;
     }
     for (index, key) in keys.iter().enumerate() {
         let expected = content(index);
@@ -135,31 +132,6 @@ async fn each_kind_of_object_round_trips<S: BlobStore>(store: &S) -> Result<()> 
     Ok(())
 }
 
-/// A second `put` under a key takes the place of the first, shorter or longer.
-/// A pack is never replaced (its key names its bytes): only the other objects
-/// are.
-async fn put_replaces<S: BlobStore>(store: &S) -> Result<()> {
-    let replaced = keys()?
-        .into_iter()
-        .filter(|key| key.encoding_digest().is_none());
-    for key in replaced {
-        for bytes in [&b"first"[..], b"a second one that is longer", b"3rd", b""] {
-            store.put(&key, bytes).await?;
-            assert_eq!(store.get(&key, None).await?, bytes, "{key:?}");
-            assert_eq!(
-                store.head(&key).await?,
-                Some(ObjectMeta {
-                    size: u64::try_from(bytes.len())?
-                }),
-                "{key:?}"
-            );
-        }
-        store.delete(&key).await?;
-    }
-
-    Ok(())
-}
-
 /// A range gives exactly its bytes. One that is not within the object is an
 /// error, never fewer bytes than were asked for.
 async fn ranges_are_read_exactly<S: BlobStore>(store: &S) -> Result<()> {
@@ -169,9 +141,9 @@ async fn ranges_are_read_exactly<S: BlobStore>(store: &S) -> Result<()> {
     for key in [
         pack_key(&bytes),
         ObjectKey::CatalogManifest(BlobDigest::of(&bytes)),
-        ObjectKey::Head(generation(1)?),
+        test_head(1)?,
     ] {
-        store_bytes(store, &key, &bytes).await?;
+        store.create_bytes(&key, &bytes).await?;
 
         let within = [
             0..size,
@@ -216,7 +188,7 @@ async fn ranges_are_read_exactly<S: BlobStore>(store: &S) -> Result<()> {
         // An empty object has one range: the empty one.
         store.delete(&key).await?;
         let key = holding(&key, b"");
-        store_bytes(store, &key, b"").await?;
+        store.create_bytes(&key, b"").await?;
         assert!(store.get(&key, Some(0..0)).await?.is_empty(), "{key:?}");
         assert!(store.get(&key, Some(0..1)).await.is_err(), "{key:?}");
 
@@ -235,7 +207,7 @@ async fn a_whole_object_is_read_by_its_length<S: BlobStore>(store: &S) -> Result
     for key in [
         pack_key(&bytes),
         ObjectKey::CatalogManifest(BlobDigest::of(&bytes)),
-        ObjectKey::Head(generation(1)?),
+        test_head(1)?,
     ] {
         // Nothing is there yet: an error, and not one that says that an
         // object of another length is.
@@ -247,7 +219,7 @@ async fn a_whole_object_is_read_by_its_length<S: BlobStore>(store: &S) -> Result
             );
         }
 
-        store_bytes(store, &key, &bytes).await?;
+        store.create_bytes(&key, &bytes).await?;
         assert_eq!(store.get_whole(&key, size).await?, bytes, "{key:?}");
         for other in [0, 1, size - 1, size + 1, u64::MAX] {
             let error = store.get_whole(&key, other).await.err();
@@ -260,7 +232,7 @@ async fn a_whole_object_is_read_by_its_length<S: BlobStore>(store: &S) -> Result
 
         store.delete(&key).await?;
         let key = holding(&key, b"");
-        store_bytes(store, &key, b"").await?;
+        store.create_bytes(&key, b"").await?;
         assert!(store.get_whole(&key, 0).await?.is_empty(), "{key:?}");
         let error = store.get_whole(&key, 1).await.err();
         assert!(
@@ -307,7 +279,7 @@ async fn a_whole_object_goes_to_a_sink<S: BlobStore>(store: &S) -> Result<()> {
         taken: Vec::new(),
         room,
     };
-    store_bytes(store, &key, &bytes).await?;
+    store.create_bytes(&key, &bytes).await?;
 
     let filled = store.get_whole_into(&key, size, sink(bytes.len())).await?;
     assert_eq!(filled.taken, bytes);
@@ -344,7 +316,7 @@ async fn a_whole_object_goes_to_a_sink<S: BlobStore>(store: &S) -> Result<()> {
 async fn a_spooled_object_is_stored_as_its_bytes<S: BlobStore>(store: &S) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let scratch = Scratch::new(dir.path()).keeping_in_memory(1000);
-    let replaced = ObjectKey::Head(generation(5)?);
+    let head = test_head(5)?;
 
     for len in [0, 1000, 1001, 300_000] {
         let bytes: Vec<u8> = (0..=250_u8).cycle().take(len).collect();
@@ -356,10 +328,9 @@ async fn a_spooled_object_is_stored_as_its_bytes<S: BlobStore>(store: &S) -> Res
         assert_eq!(spooled.in_memory().is_some(), len <= 1000, "{len}");
 
         let created = pack_key(&bytes);
-        store.put(&replaced, b"what was there before").await?;
-        store.put_spooled(&replaced, &spooled).await?;
+        store.create_spooled(&head, &spooled).await?;
         store.create_spooled(&created, &spooled).await?;
-        for key in [&replaced, &created] {
+        for key in [&head, &created] {
             assert_eq!(
                 store.head(key).await?,
                 Some(ObjectMeta {
@@ -370,13 +341,14 @@ async fn a_spooled_object_is_stored_as_its_bytes<S: BlobStore>(store: &S) -> Res
             assert_eq!(store.get(key, None).await?, bytes, "{len}");
         }
         store.delete(&created).await?;
+        store.delete(&head).await?;
     }
     store
-        .put_spooled(&replaced, &Spooled::of(b"at hand".to_vec()))
+        .create_spooled(&head, &Spooled::of(b"at hand".to_vec()))
         .await?;
-    assert_eq!(store.get(&replaced, None).await?, b"at hand");
+    assert_eq!(store.get(&head, None).await?, b"at hand");
 
-    store.delete(&replaced).await
+    store.delete(&head).await
 }
 
 /// A range from `start` back to `end`.
@@ -386,8 +358,8 @@ fn reversed(start: u64, end: u64) -> Range<u64> {
 
 /// A pack listing contains only packs, even when heads and catalogs are present.
 async fn only_packs_are_listed<S: BlobStore>(store: &S) -> Result<()> {
-    let head = ObjectKey::Head(generation(1)?);
-    store.put(&head, b"head").await?;
+    let head = test_head(1)?;
+    store.create_bytes(&head, b"head").await?;
 
     let mut expected = Vec::new();
     for payload in [b"one".as_slice(), b"two", b"three", b"last"] {
@@ -413,8 +385,8 @@ async fn catalog_digest_objects<S: BlobStore>(store: &S) -> Result<()> {
     let piece = ObjectKey::CatalogPiece(digest);
     let manifest = ObjectKey::CatalogManifest(digest);
     let pack = pack_key(b"sealed object");
-    let head = ObjectKey::Head(generation(7)?);
-    store.put(&head, b"head").await?;
+    let head = test_head(7)?;
+    store.create_bytes(&head, b"head").await?;
     store.create_spooled(&pack, &sealed).await?;
     for (key, kind, other) in [
         (&piece, CatalogObjects::Pieces, CatalogObjects::Manifests),
@@ -422,8 +394,6 @@ async fn catalog_digest_objects<S: BlobStore>(store: &S) -> Result<()> {
     ] {
         assert_eq!(store.list_catalog_objects(kind).await?, Vec::new());
         assert_eq!(store.list_catalog_objects(other).await?, Vec::new());
-        assert!(store.put(key, b"sealed object").await.is_err());
-        assert!(store.put_spooled(key, &sealed).await.is_err());
         let wrong = Spooled::of(b"foreign bytes".to_vec());
         for bytes in [&wrong, &Spooled::of(b"short".to_vec())] {
             let err = store.create_spooled(key, bytes).await.err();
@@ -447,7 +417,7 @@ async fn catalog_digest_objects<S: BlobStore>(store: &S) -> Result<()> {
                 ObjectMeta { size: digest.len }
             )]
         );
-        assert_eq!(store.highest().await?, Some(generation(7)?));
+        assert_eq!(store.get(&head, None).await?, b"head");
         store.delete(key).await?;
     }
     // Identical digests in all three directories can coexist.
@@ -502,9 +472,7 @@ pub(super) async fn catalog_conflict<S: BlobStore>(store: &S, key: &ObjectKey) -
 }
 
 async fn pack_ranges_are_bounded<S: BlobStore>(store: &S) -> Result<()> {
-    use crate::utils::chunk::{MAX_CHUNK_LEN, framed_len};
-
-    let limit = framed_len(MAX_CHUNK_LEN);
+    let limit = crate::format1::chunk::MAX_ENCODING_LEN;
     let mut bytes = vec![1; limit];
     bytes.extend_from_slice(b"end");
     let (hash, len) = pack(&bytes);
@@ -576,26 +544,23 @@ pub(super) async fn pack_conflicts<S: BlobStore>(
 /// not an error.
 async fn delete_removes_once<S: BlobStore>(store: &S) -> Result<()> {
     let (gone, kept) = (pack_key(b"gone"), pack_key(b"kept"));
-    store_bytes(store, &gone, b"gone").await?;
-    store_bytes(store, &kept, b"kept").await?;
-    store.put(&ObjectKey::Head(generation(1)?), b"one").await?;
-    store.put(&ObjectKey::Head(generation(2)?), b"two").await?;
+    store.create_bytes(&gone, b"gone").await?;
+    store.create_bytes(&kept, b"kept").await?;
+    store.create_bytes(&test_head(1)?, b"one").await?;
+    store.create_bytes(&test_head(2)?, b"two").await?;
 
     store.delete(&gone).await?;
-    store.delete(&ObjectKey::Head(generation(1)?)).await?;
-    for key in [&gone, &ObjectKey::Head(generation(1)?)] {
+    store.delete(&test_head(1)?).await?;
+    for key in [&gone, &test_head(1)?] {
         assert_eq!(store.head(key).await?, None, "{key:?}");
         assert!(store.get(key, None).await.is_err(), "{key:?}");
         store.delete(key).await?;
     }
     assert_eq!(store.get(&kept, None).await?, b"kept");
-    assert_eq!(
-        store.get(&ObjectKey::Head(generation(2)?), None).await?,
-        b"two"
-    );
+    assert_eq!(store.get(&test_head(2)?, None).await?, b"two");
 
     store.delete(&kept).await?;
-    store.delete(&ObjectKey::Head(generation(2)?)).await?;
+    store.delete(&test_head(2)?).await?;
 
     Ok(())
 }
@@ -604,7 +569,7 @@ async fn delete_removes_once<S: BlobStore>(store: &S) -> Result<()> {
 /// for it, other bytes are [`AlreadyThere`] and leave it as it is, also when
 /// they are as long. A spooled object of any size is created whole.
 async fn create_never_replaces<S: BlobStore>(store: &S) -> Result<()> {
-    let head = ObjectKey::Head(generation(3)?);
+    let head = test_head(3)?;
     let bytes = Spooled::of(b"the head".to_vec());
     store.create_spooled(&head, &bytes).await?;
     assert_eq!(store.get(&head, None).await?, b"the head");
@@ -650,8 +615,8 @@ async fn create_never_replaces<S: BlobStore>(store: &S) -> Result<()> {
     let pack = ObjectKey::Pack(hash, len);
     store_pack(store, &spooled).await?;
     store_pack(store, &spooled).await?;
-    assert!(store.put(&pack, b"replacement").await.is_err());
-    assert!(store.put_spooled(&pack, &bytes).await.is_err());
+    assert!(store.create_bytes(&pack, b"replacement").await.is_err());
+    assert!(store.create_spooled(&pack, &bytes).await.is_err());
     assert!(matches!(
         check_pack(store, hash, len).await?,
         BlobCopy::Blob(())
@@ -665,49 +630,13 @@ async fn create_never_replaces<S: BlobStore>(store: &S) -> Result<()> {
 
     // The marker is one object like the others.
     store
-        .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
+        .create_spooled(&ObjectKey::Format1Marker, &Spooled::of(b"marker".to_vec()))
         .await?;
-    assert_eq!(store.get(&ObjectKey::Marker, None).await?, b"marker");
+    assert_eq!(store.get(&ObjectKey::Format1Marker, None).await?, b"marker");
 
-    for key in [head, catalog, pack, ObjectKey::Marker] {
+    for key in [head, catalog, pack, ObjectKey::Format1Marker] {
         store.delete(&key).await?;
     }
-    Ok(())
-}
-
-/// The highest generation of the heads: by
-/// number, not by name (10 is above 9), and none when there is none.
-async fn the_highest_generation_is_found<S: BlobStore>(store: &S) -> Result<()> {
-    assert_eq!(store.highest().await?, None);
-
-    for number in [9, 10, 2] {
-        store
-            .create_spooled(&ObjectKey::Head(generation(number)?), &Spooled::of(vec![1]))
-            .await?;
-    }
-    // A manifest whose head was never written does not affect the tip.
-    let manifest = ObjectKey::CatalogManifest(BlobDigest::of(&[2]));
-    store
-        .create_spooled(&manifest, &Spooled::of(vec![2]))
-        .await?;
-    // Packs and the marker are not numbered.
-    let numbered_not = pack_key(b"pack");
-    store_bytes(store, &numbered_not, b"pack").await?;
-    store.put(&ObjectKey::Marker, b"marker").await?;
-
-    assert_eq!(store.highest().await?, Some(generation(10)?));
-
-    for key in [
-        ObjectKey::Head(generation(9)?),
-        ObjectKey::Head(generation(10)?),
-        ObjectKey::Head(generation(2)?),
-        manifest,
-        numbered_not,
-        ObjectKey::Marker,
-    ] {
-        store.delete(&key).await?;
-    }
-    assert_eq!(store.highest().await?, None);
     Ok(())
 }
 
@@ -751,11 +680,7 @@ async fn inventory_and_confirmed_delete<S: BlobStore>(store: &S) -> Result<()> {
     let samples = [
         (ObjectFamily::Packs, pack_key(&content(1)), content(1)),
         (ObjectFamily::Packs, pack_key(&content(5)), content(5)),
-        (
-            ObjectFamily::Heads,
-            ObjectKey::Head(generation(17)?),
-            content(3),
-        ),
+        (ObjectFamily::Heads, test_head(17)?, content(3)),
         (
             ObjectFamily::Catalog(CatalogObjects::Manifests),
             ObjectKey::CatalogManifest(BlobDigest::of(&content(4))),
@@ -768,7 +693,7 @@ async fn inventory_and_confirmed_delete<S: BlobStore>(store: &S) -> Result<()> {
         ),
     ];
     for (_, key, bytes) in &samples {
-        store_bytes(store, key, bytes).await?;
+        store.create_bytes(key, bytes).await?;
     }
     for (family, key, bytes) in &samples {
         let found = Arc::new(Mutex::new(false));
@@ -798,8 +723,8 @@ async fn inventory_and_confirmed_delete<S: BlobStore>(store: &S) -> Result<()> {
         );
     }
     let keys: Vec<_> = samples.into_iter().map(|(_, key, _)| key).collect();
-    let untouched = ObjectKey::Head(generation(18)?);
-    store_bytes(store, &untouched, b"untouched").await?;
+    let untouched = test_head(18)?;
+    store.create_bytes(&untouched, b"untouched").await?;
     store.delete_batch(&keys).await?;
     store.delete_batch(&keys).await?;
     for key in &keys {

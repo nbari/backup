@@ -4,24 +4,31 @@
 use super::*;
 use crate::{
     engine::{
-        catalog_pages::head::unauthenticated_slots,
         create::{CreateBackupRequest, created as create},
         recover::{Recovered, Recovery},
         restore::{RestoreOptions, restore, select},
         run::{IgnoreRules, RunBackupRequest, run},
         testing::{TempRoot, namespace_dir},
     },
-    utils::{chunk::PackKeyWrap, crypto::content_keypair, recipient::Reference},
+    format1::{
+        head::{self, Authority, Operation, SelectedHead},
+        hpke::SessionWrap,
+        manifest::Manifest,
+        marker::Marker,
+        sign::BackupId,
+        text::{CatalogCode, KeyFile},
+        tree::SessionIdent,
+    },
 };
 use rusqlite::{Connection, params};
 use std::{fs, path::PathBuf, sync::Arc};
-use x25519_dalek::{PublicKey, StaticSecret};
+
+mod after_recovery;
+mod writer_file;
 
 /// The phrases of the recipients the tests add.
-pub(crate) const PHRASE_B: &str =
-    "legal winner thank year wave sausage worth useful legal winner thank yellow";
-pub(crate) const PHRASE_C: &str =
-    "letter advice cage absurd amount doctor acoustic avoid letter advice cage above";
+pub(crate) const PHRASE_B: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+pub(crate) const PHRASE_C: &str = "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless";
 
 pub(crate) struct Fixture {
     pub(crate) tmp: TempRoot,
@@ -31,17 +38,12 @@ pub(crate) struct Fixture {
     pub(crate) phrase: String,
 }
 
-pub(crate) fn mnemonic(phrase: &str) -> Result<Mnemonic> {
-    Ok(Mnemonic::parse_in_normalized(Language::English, phrase)?)
-}
-
-/// The keypair of a recipient's phrase.
-pub(crate) fn keypair(phrase: &str) -> Result<(StaticSecret, PublicKey)> {
-    content_keypair(&mnemonic(phrase)?)
+fn key(phrase: &str) -> Result<RecipientKey> {
+    Ok(Root::from_words(parse_phrase(phrase)?)?.recipient_key()?)
 }
 
 pub(crate) fn string_of(phrase: &str) -> Result<String> {
-    Ok(recipient_string(&keypair(phrase)?.1))
+    Ok(key(phrase)?.to_recipient_text()?)
 }
 
 /// A phrase given as an answer.
@@ -85,7 +87,7 @@ impl Fixture {
         Ok(fx)
     }
 
-    /// Run the backup with its cached keys.
+    /// Run the backup with its certified writer.
     pub(crate) async fn run(&self) -> Result<()> {
         run_in(&self.cfg).await
     }
@@ -129,72 +131,67 @@ impl Fixture {
 
     /// The number of the recipient of `phrase`.
     pub(crate) fn recipient_id(&self, phrase: &str) -> Result<i64> {
+        self.raw()?
+            .query_one(
+                "SELECT recipient_id FROM Recipients WHERE public_key=?1",
+                [key(phrase)?.as_bytes()],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    fn state(&self, phrase: &str) -> Result<Option<RecipientState>> {
+        let key = key(phrase)?;
         Ok(self
             .catalog()?
-            .recipient(&keypair(phrase)?.1)?
-            .context("not a recipient")?
-            .id)
+            .people()?
+            .into_iter()
+            .find(|p| p.key.as_bytes() == key.as_bytes())
+            .map(|p| p.state))
     }
 
-    /// How many live keys have no wrap for the recipient `id`, and how many
-    /// wraps it has.
-    pub(crate) fn wraps(&self, id: i64) -> Result<(i64, i64)> {
-        Ok(self.raw()?.query_row(
-            "SELECT (SELECT count(*) FROM Keys AS k WHERE k.retired = 0 AND NOT EXISTS (
-                        SELECT 1 FROM KeyWraps AS w
-                        WHERE w.key_id = k.key_id AND w.recipient_id = ?1)),
-                    (SELECT count(*) FROM KeyWraps WHERE recipient_id = ?1)",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
+    fn wraps(&self, id: i64) -> Result<(i64, i64)> {
+        Ok(self.raw()?.query_one("SELECT (SELECT count(*) FROM Sessions s WHERE NOT EXISTS (SELECT 1 FROM SessionWraps w WHERE w.session_id=s.session_id AND w.recipient_id=?1)), (SELECT count(*) FROM SessionWraps WHERE recipient_id=?1)",[id],|r|Ok((r.get(0)?,r.get(1)?)))?)
     }
 
-    /// `count` more live keys, each wrapped to the founding recipient, as
-    /// a long history of runs leaves them.
-    pub(crate) fn more_keys(&self, count: usize) -> Result<()> {
-        let founding = self.catalog()?.public_key()?;
-        let mut conn = self.raw()?;
-        let tx = conn.transaction()?;
+    fn more_keys(&self, count: usize) -> Result<()> {
+        let file = KeyFile::load(&self.catalog()?.format1_key_path())?;
+        let writer = file.current();
+        let mut db = self.raw()?;
+        let tx = db.transaction()?;
         for _ in 0..count {
-            let sealer = crate::utils::chunk::Sealer::new();
-            let PackKeyWrap {
-                key_id,
-                wrapped,
-                ephemeral_public_key,
-            } = sealer.wrap_key(&founding)?;
-            let id: i64 = tx.query_row(
-                "INSERT INTO Keys (ident, kind) VALUES (?1, 'pack') RETURNING key_id",
-                [key_id.as_slice()],
-                |row| row.get(0),
-            )?;
+            let session = writer.new_session()?;
+            let wrap =
+                writer.seal_session(writer.certificate().identity().recipient_key(), &session)?;
+            let ident = session.ident().as_bytes();
+            tx.execute("INSERT INTO SessionIdents VALUES(?1)", [ident])?;
+            let id:i64 = tx.query_one("INSERT INTO Sessions(ident,created_at,term,epoch) SELECT ?1,0,term,epoch FROM Format1State RETURNING session_id",[ident], |r|r.get(0))?;
             tx.execute(
-                "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
-                 VALUES (?1, 1, ?2, ?3)",
-                params![id, ephemeral_public_key.as_slice(), wrapped],
+                "INSERT INTO Keys(ident,session_id) VALUES(zeroblob(16),?1)",
+                [id],
+            )?;
+            let (enc, sealed) = wrap.as_bytes().split_at(1120);
+            tx.execute(
+                "INSERT INTO SessionWraps VALUES(?1,0,?2,?3)",
+                params![id, enc, sealed],
             )?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// The newest head at destination `index`, as its bytes.
-    pub(crate) fn newest_head(&self, index: usize) -> Result<Vec<u8>> {
-        Ok(fs::read(self.newest_head_path(index)?)?)
-    }
-
-    /// Where the newest head at destination `index` is.
-    pub(crate) fn newest_head_path(&self, index: usize) -> Result<PathBuf> {
+    fn newest_head(&self, index: usize) -> Result<PathBuf> {
         let heads = namespace_dir(self.dest(index)?)?.join("heads");
-        fs::read_dir(&heads)?
-            .map(|entry| Ok(entry?.path()))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max_by_key(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.parse::<u64>().ok())
-            })
-            .context("no head")
+        let mut newest = None;
+        for term in fs::read_dir(heads)? {
+            for item in fs::read_dir(term?.path())? {
+                let path = item?.path();
+                if newest.as_ref().is_none_or(|p| &path > p) {
+                    newest = Some(path);
+                }
+            }
+        }
+        newest.context("no head")
     }
 
     /// Every pack object at destination `index`, by its name, with its
@@ -214,8 +211,7 @@ impl Fixture {
 }
 
 pub(crate) async fn run_in(cfg: &Path) -> Result<()> {
-    let keys = wkey::cached_keys(cfg, "t")?;
-    run(RunBackupRequest {
+    Box::pin(run(RunBackupRequest {
         label: None,
         name: "t".to_string(),
         config_dir: cfg.to_path_buf(),
@@ -228,10 +224,8 @@ pub(crate) async fn run_in(cfg: &Path) -> Result<()> {
         allow_absent: false,
         temp_dir: None,
         progress: None,
-        naming_key: keys.naming_key.clone(),
-        catalog_key: keys.catalog_key.clone(),
         lock: CatalogLock::try_acquire(cfg, "t")?,
-    })
+    }))
     .await?;
     Ok(())
 }
@@ -239,16 +233,47 @@ pub(crate) async fn run_in(cfg: &Path) -> Result<()> {
 /// The phrases a test sees asked for.
 type Asked = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// Whether the head `bytes` carries a slot that opens with the private key
-/// of `phrase` to the keys of the backup of `reference`.
-pub(crate) fn has_slot_for(bytes: &[u8], phrase: &str, reference: &str) -> Result<bool> {
-    let reference = Reference::parse(reference)?;
-    let namespace = Namespace::of(reference.public_key());
-    let (private, _) = keypair(phrase)?;
-    Ok(unauthenticated_slots(bytes)?.iter().any(|slot| {
-        slot.open(&private, &namespace)
-            .is_ok_and(|keys| reference.matches(&keys.naming_key, keys.catalog_key.as_bytes()))
-    }))
+/// Open the manifest whose digest and extent are signed by this head.
+fn manifest_at(
+    path: &Path,
+    reference: &str,
+    visit: impl FnOnce(&Manifest<'_, '_>, &Marker, &Path) -> Result<bool>,
+) -> Result<bool> {
+    let namespace = path.ancestors().nth(3).context("no namespace")?;
+    let relative = path
+        .strip_prefix(namespace)?
+        .to_str()
+        .context("bad head name")?;
+    let marker = Marker::parse(
+        &fs::read(namespace.join("destination"))?,
+        &BackupId::from_reference_text(reference)?,
+    )?;
+    let bytes = fs::read(path)?;
+    let head = head::inspect(
+        &bytes,
+        relative,
+        &marker,
+        Authority::Public,
+        Operation::ReadOnly,
+    )
+    .admission?
+    .require_clean()?;
+    let code = CatalogCode::new(
+        head.binding().generation,
+        head.publication().commitment.as_bytes(),
+    )?;
+    let object = namespace.join(head.manifest_extent().name().to_string());
+    let selected = SelectedHead::select_by_exact_code(head, &code)?;
+    let wire = fs::read(&object)?;
+    let manifest = Manifest::parse(&wire, &selected)?;
+    visit(&manifest, &marker, &object)
+}
+
+fn has_slot_for(path: &Path, phrase: &str, reference: &str) -> Result<bool> {
+    let root = Root::from_words(parse_phrase(phrase)?)?;
+    manifest_at(path, reference, |m, marker, _| {
+        Ok(m.open_member(marker, &root).is_ok())
+    })
 }
 
 fn refused<T: std::fmt::Debug>(result: Result<T>, told: &str) -> Result<()> {
@@ -280,25 +305,23 @@ async fn recover_as(
     let recovery = Recovery::begin(cfg, "t")?;
     match reference {
         Some(reference) => {
-            recovery
-                .recover_recipient(
-                    &from.to_string_lossy(),
-                    reference,
-                    None,
-                    tell,
-                    crate::engine::recover::CONFIRMED,
-                )
-                .await
+            Box::pin(recovery.recover_recipient(
+                &from.to_string_lossy(),
+                reference,
+                None,
+                tell,
+                crate::engine::recover::CONFIRMED,
+            ))
+            .await
         }
         None => {
-            recovery
-                .recover(
-                    &from.to_string_lossy(),
-                    None,
-                    tell,
-                    crate::engine::recover::CONFIRMED,
-                )
-                .await
+            Box::pin(recovery.recover(
+                &from.to_string_lossy(),
+                None,
+                tell,
+                crate::engine::recover::CONFIRMED,
+            ))
+            .await
         }
     }
 }
@@ -313,17 +336,17 @@ async fn restored(
     phrase: &str,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let selection = select(cfg, "t", None, version)?.ok_or_else(|| anyhow!("no version"))?;
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)?;
-    let report = restore(
+    let words = parse_phrase(phrase)?;
+    let report = Box::pin(restore(
         selection,
-        &mnemonic,
+        words,
         &RestoreOptions {
             temp_dir: None,
             into: out.to_path_buf(),
             overwrite: false,
             wider_modes: false,
         },
-    )
+    ))
     .await?;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     let at = out.join(fx.src.strip_prefix("/")?);
@@ -359,13 +382,15 @@ async fn each_recipient_restores_with_its_own_phrase_alone() -> Result<()> {
     )
     .await?;
 
-    assert_eq!(
-        *asked
+    assert!(
+        asked
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        vec![fx.phrase.clone(), PHRASE_B.to_string()]
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(String::as_str)
+            .eq([fx.phrase.as_str(), PHRASE_B])
     );
-    // Each restores from its own catalog and its own key cache, and the
+    // Each restores from its own catalog and its own writer file, and the
     // bytes are the source's.
     for (cfg, out, phrase) in [
         (&for_a, fx.tmp.path().join("out-a"), fx.phrase.as_str()),
@@ -373,7 +398,7 @@ async fn each_recipient_restores_with_its_own_phrase_alone() -> Result<()> {
     ] {
         let (a, b) = restored(&fx, cfg, &out, None, phrase).await?;
         assert_eq!((a, b), (first.clone(), second.clone()));
-        assert!(wkey::wkey_path(cfg, "t").is_file());
+        assert!(wkey::writer_path(cfg, "t").is_file());
     }
     Ok(())
 }
@@ -383,34 +408,38 @@ async fn a_recipient_recovers_the_exact_catalog_with_a_reference() -> Result<()>
     let fx = Fixture::new().await?;
     let added = fx.add(PHRASE_B, &fx.phrase)?;
     fx.run().await?;
-    let report = crate::engine::verify::verify(&fx.cfg, "t", None, None).await?;
+    let report = crate::engine::verify::verify(&fx.cfg, "t", None).await?;
     let code = report
         .heads
         .first()
-        .and_then(|head| head.catalog_code)
+        .and_then(|head| head.catalog_code.as_deref())
         .context("no confirmed code")?;
     fx.run().await?;
 
     let cfg = fx.tmp.path().join("recipient-exact");
     crate::engine::create::make_config_dir(&cfg)?;
-    let recovered = Recovery::begin(&cfg, "t")?
-        .recover_recipient(
-            &fx.dest(0)?.to_string_lossy(),
-            &added.reference,
-            crate::engine::recover::Selection {
-                exactly: Some(code),
-                ..Default::default()
-            },
-            || Ok(Zeroizing::new(PHRASE_B.to_string())),
-            |trusted| {
-                assert!(!trusted.ask);
-                assert!(matches!(trusted.witnesses.as_slice(), [witness]
-                if matches!(witness.seen, crate::engine::recover::Witnessed::Newer(3))));
-                Ok(true)
-            },
-        )
-        .await?;
-    assert_eq!((recovered.generation, recovered.newer), (2, Some(3)));
+    let recovery = Recovery::begin(&cfg, "t")?.with_people(|description| {
+        assert!(description.contains(&key(PHRASE_B)?.fingerprint().to_string()));
+        Ok(true)
+    });
+    let recovered = Box::pin(recovery.recover_recipient(
+        &fx.dest(0)?.to_string_lossy(),
+        &added.reference,
+        crate::engine::recover::Selection {
+            exactly: Some(CatalogCode::parse(code)?),
+            ..Default::default()
+        },
+        || Ok(Zeroizing::new(PHRASE_B.to_string())),
+        |trusted| {
+            assert!(!trusted.ask);
+            assert!(matches!(trusted.witnesses.as_slice(), [witness]
+                if matches!(witness.seen, crate::engine::recover::Witnessed::Newer(4))));
+            Ok(true)
+        },
+    ))
+    .await?;
+    // The add published generation 2, each run one more.
+    assert_eq!((recovered.generation, recovered.newer), (3, Some(4)));
     Ok(())
 }
 
@@ -438,7 +467,7 @@ async fn a_recipient_recovers_from_one_destination_alone() -> Result<()> {
         &std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     )
     .await?;
-    assert_eq!((recovered.version, recovered.generation), (2, 2));
+    assert_eq!((recovered.version, recovered.generation), (2, 3));
     let (a, b) = restored(&fx, &cfg, &fx.tmp.path().join("out"), None, PHRASE_B).await?;
     assert_eq!((a, b), (first, second));
     Ok(())
@@ -474,23 +503,20 @@ async fn a_recipient_recovery_refuses_what_is_not_the_backup() -> Result<()> {
         "No backup of this reference is at",
     )?;
     // The phrase of a recipient of no backup here.
-    let unrelated = "abandon abandon abandon abandon abandon abandon abandon abandon abandon \
-                     abandon abandon about";
+    let unrelated = UNRELATED;
     refused(
         recover(&cfg, fx.dest(1)?, &added.reference, unrelated).await,
-        "running again will not help with a different backup's phrase",
+        "slot",
     )?;
     // A reference that commits to other keys than the destination offers:
     // a slot sealed to this phrase cannot make them match.
-    let forged = Reference::of(&Identity {
-        public_key: fx.catalog()?.public_key()?,
-        naming_key: Zeroizing::new([3; 32]),
-        catalog_key: crate::utils::tag::CatalogKey::from(Zeroizing::new([4; 32])),
-    })
-    .to_string();
+    let forged = FounderRoot::from_words(parse_phrase(UNRELATED)?)?
+        .identity()?
+        .backup()
+        .to_reference_text()?;
     refused(
         recover(&cfg, fx.dest(1)?, &forged, PHRASE_B).await,
-        "do not match the reference",
+        "reference",
     )?;
     Ok(())
 }
@@ -502,9 +528,8 @@ async fn a_recipient_recovery_refuses_what_is_not_the_backup() -> Result<()> {
 #[tokio::test]
 async fn adding_needs_the_phrase_of_an_active_recipient() -> Result<()> {
     let fx = Fixture::new().await?;
-    let wrong = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo";
-    let unrelated = "abandon abandon abandon abandon abandon abandon abandon abandon abandon \
-                     abandon abandon about";
+    let wrong = ["zoo"; 24].join(" ");
+    let unrelated = UNRELATED;
     let rows = || -> Result<i64> {
         Ok(fx
             .raw()?
@@ -516,7 +541,7 @@ async fn adding_needs_the_phrase_of_an_active_recipient() -> Result<()> {
         "no terminal",
     )?;
     refused(
-        fx.add(PHRASE_B, wrong),
+        fx.add(PHRASE_B, &wrong),
         "enter the complete phrase, all its words in order",
     )?;
     for phrase in [unrelated, PHRASE_B] {
@@ -558,14 +583,14 @@ async fn adding_needs_the_phrase_of_an_active_recipient() -> Result<()> {
 async fn adding_refuses_what_is_not_a_new_recipient() -> Result<()> {
     let fx = Fixture::new().await?;
     let not_asked = || -> AskPhrase { Box::new(|| Err(anyhow!("asked"))) };
-    let reference = reference(&fx.cfg, "t", &fx.catalog()?)?.context("no key cache")?;
+    let reference = reference(&fx.cfg, "t", &fx.catalog()?)?.context("no public identity")?;
     refused(
         add((&fx.cfg, "t"), &reference, not_asked(), &|_| {}),
         "This is a backup reference, not a recipient string",
     )?;
     refused(
         add((&fx.cfg, "t"), "backup-recipient-00", not_asked(), &|_| {}),
-        "A recipient string is 89 characters long",
+        "was not made by `backup recipient`",
     )?;
     refused(
         fx.add(&fx.phrase, &fx.phrase),
@@ -584,29 +609,53 @@ async fn adding_refuses_what_is_not_a_new_recipient() -> Result<()> {
 #[tokio::test]
 async fn a_recipient_whose_phrase_could_not_open_the_backup_is_not_added() -> Result<()> {
     let backup = Fixture::new().await?;
-    let mut bytes = keypair(PHRASE_B)?.1.to_bytes();
-    bytes[31] |= 0x80;
-    let other_spelling = PublicKey::from(bytes);
-    let string = recipient_string(&other_spelling);
+    let mut bytes = key(PHRASE_B)?.as_bytes().to_vec();
+    *bytes.last_mut().context("empty public key")? |= 0x80;
+    assert!(RecipientKey::parse(&bytes).is_err());
+    // Make an otherwise valid recipient string for those bytes, including its checksum.
+    let prefix = "backup-recipient-1";
+    let mut payload = vec![1];
+    payload.extend_from_slice(&bytes);
+    let sum = blake3::hash(&[prefix.as_bytes(), &payload].concat());
+    payload.extend_from_slice(&sum.as_bytes()[..4]);
+    let mut string = prefix.to_owned();
+    let mut bits = 0_u16;
+    let mut count = 0;
+    let digit = |value: u16| {
+        b"abcdefghijklmnopqrstuvwxyz234567"
+            .get(usize::from(value & 31))
+            .copied()
+            .map(char::from)
+            .context("invalid base32 digit")
+    };
+    for byte in payload {
+        bits = (bits << 8) | u16::from(byte);
+        count += 8;
+        while count >= 5 {
+            count -= 5;
+            string.push(digit(bits >> count)?);
+        }
+    }
+    if count > 0 {
+        string.push(digit(bits << (5 - count))?);
+    }
+
     let not_asked: AskPhrase = Box::new(|| bail!("the phrase was asked for"));
     refused(
         add((&backup.cfg, "t"), &string, not_asked, &|_| {}),
         "was not made by `backup recipient`",
     )?;
-    assert!(backup.catalog()?.recipient(&other_spelling)?.is_none());
-
-    // Why: what is wrapped to that spelling does not open with the phrase.
-    let (wrapped, ephemeral) = crate::utils::crypto::encrypt(&[7; 32], &other_spelling, b"test")?;
-    let (private, _) = keypair(PHRASE_B)?;
-    assert!(crate::utils::crypto::unwrap_key(&wrapped, &ephemeral, &private, b"test").is_err());
-
+    assert_eq!(backup.state(PHRASE_B)?, None);
     backup.add(PHRASE_B, &backup.phrase)?;
     refused(
-        remove((&backup.cfg, "t"), &string),
+        remove((&backup.cfg, "t"), &string, given(&backup.phrase)),
         "was not made by `backup recipient`",
     )?;
     let canonical = string_of(PHRASE_B)?;
-    assert_eq!(remove((&backup.cfg, "t"), &canonical)?.string, canonical);
+    assert_eq!(
+        remove((&backup.cfg, "t"), &canonical, given(&backup.phrase))?.string,
+        canonical
+    );
     Ok(())
 }
 
@@ -617,11 +666,9 @@ async fn a_recipient_whose_phrase_could_not_open_the_backup_is_not_added() -> Re
 async fn an_add_stopped_at_each_point_resumes() -> Result<()> {
     let fx = Fixture::new().await?;
     fx.more_keys(3 * PAGE)?;
-    let live: i64 =
-        fx.raw()?
-            .query_row("SELECT count(*) FROM Keys WHERE retired = 0", [], |row| {
-                row.get(0)
-            })?;
+    let live: i64 = fx
+        .raw()?
+        .query_row("SELECT count(*) FROM Sessions", [], |row| row.get(0))?;
     for stop in [Stop::Begun, Stop::Pages(1), Stop::Pages(3), Stop::Wrapped] {
         STOP_AT.set(Some(stop));
         refused(
@@ -631,12 +678,7 @@ async fn an_add_stopped_at_each_point_resumes() -> Result<()> {
         let id = fx.recipient_id(PHRASE_B)?;
         let (missing, wrapped) = fx.wraps(id)?;
         assert_eq!(missing + wrapped, live, "{stop:?}");
-        assert_eq!(
-            fx.catalog()?
-                .recipient(&keypair(PHRASE_B)?.1)?
-                .map(|it| it.state),
-            Some(RecipientState::Adding)
-        );
+        assert_eq!(fx.state(PHRASE_B)?, Some(RecipientState::Adding));
     }
     let seen = std::cell::RefCell::new(Vec::new());
     let added = add(
@@ -656,13 +698,18 @@ async fn an_add_stopped_at_each_point_resumes() -> Result<()> {
     }
     // Every key has a wrap for B that opens with B's key (under the key's
     // own identity, which the wrap binds), and none that opens with another.
-    let (b, b_public) = keypair(PHRASE_B)?;
-    let (c, _) = keypair(PHRASE_C)?;
     let catalog = fx.catalog()?;
-    for key_id in 1..=live {
-        let theirs = catalog.pack_key_wrap(key_id, &b_public)?;
-        PackKey::unwrap(&theirs, &b)?;
-        assert!(PackKey::unwrap(&theirs, &c).is_err());
+    let b = unlock(&catalog, parse_phrase(PHRASE_B)?, "t")?;
+    let c = Root::from_words(parse_phrase(PHRASE_C)?)?;
+    let db = fx.raw()?;
+    let mut stmt = db.prepare("SELECT s.ident,w.enc,w.wrapped FROM SessionWraps w JOIN Sessions s USING(session_id) WHERE w.recipient_id=?1")?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let ident = SessionIdent::parse(row.get_ref(0)?.as_blob()?)?;
+        let wrap =
+            SessionWrap::parse(&[row.get_ref(1)?.as_blob()?, row.get_ref(2)?.as_blob()?].concat())?;
+        b.backup_keys().open_session(&b.root, &ident, &wrap)?;
+        assert!(b.backup_keys().open_session(&c, &ident, &wrap).is_err());
     }
     catalog.check()?;
     Ok(())
@@ -702,20 +749,20 @@ async fn a_run_during_adding_wraps_new_keys_to_it() -> Result<()> {
     let id = fx.recipient_id(PHRASE_B)?;
     let before: i64 = fx
         .raw()?
-        .query_row("SELECT max(key_id) FROM Keys", [], |row| row.get(0))?;
+        .query_row("SELECT max(session_id) FROM Sessions", [], |row| row.get(0))?;
     fs::write(fx.src.join("new.txt"), b"written while B is being added")?;
     fx.run().await?;
     let (new_keys, wrapped_to_b): (i64, i64) = fx.raw()?.query_row(
-        "SELECT count(*), count(w.key_id) FROM Keys AS k
-         LEFT JOIN KeyWraps AS w ON w.key_id = k.key_id AND w.recipient_id = ?2
-         WHERE k.key_id > ?1",
+        "SELECT count(*), count(w.session_id) FROM Sessions AS k
+         LEFT JOIN SessionWraps AS w ON w.session_id = k.session_id AND w.recipient_id = ?2
+         WHERE k.session_id > ?1",
         params![before, id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert!(new_keys > 0);
     assert_eq!(new_keys, wrapped_to_b);
     // The heads published meanwhile carry no slot for B.
-    let reference = reference(&fx.cfg, "t", &fx.catalog()?)?.context("no key cache")?;
+    let reference = reference(&fx.cfg, "t", &fx.catalog()?)?.context("no public identity")?;
     assert!(!has_slot_for(&fx.newest_head(0)?, PHRASE_B, &reference)?);
     fx.add(PHRASE_B, &fx.phrase)?;
     assert_eq!(fx.wraps(id)?.0, 0);
@@ -735,7 +782,7 @@ async fn an_add_while_the_backup_is_busy_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// After an add, no pack object changes, the next run publishes at both
+/// After an add, no pack object changes, the edit publishes at both
 /// disks a head with the recipient's slot, which opens to the keys of the
 /// reference, and catalog objects wrapped to both recipients.
 #[tokio::test]
@@ -744,18 +791,10 @@ async fn an_add_is_published_with_the_slot_and_sends_no_pack_again() -> Result<(
     let packs = [fx.packs(0)?, fx.packs(1)?];
     let added = fx.add(PHRASE_B, &fx.phrase)?;
     assert_eq!(fx.packs(0)?, packs[0]);
-    for index in 0..2 {
-        assert!(!has_slot_for(
-            &fx.newest_head(index)?,
-            PHRASE_B,
-            &added.reference
-        )?);
-    }
-    fx.run().await?;
     for (index, before) in packs.iter().enumerate() {
         assert_eq!(&fx.packs(index)?, before);
         let head = fx.newest_head(index)?;
-        assert_eq!(head.len(), 146 + 186);
+        assert_eq!(fs::metadata(&head)?.len(), u64::try_from(head::HEAD_LEN)?);
         assert!(has_slot_for(&head, PHRASE_B, &added.reference)?);
         assert!(!has_slot_for(&head, PHRASE_C, &added.reference)?);
     }
@@ -776,44 +815,42 @@ async fn a_removal_stops_the_new_keys_and_is_not_revocation() -> Result<()> {
     let id = fx.recipient_id(PHRASE_B)?;
     let last_key: i64 = fx
         .raw()?
-        .query_row("SELECT max(key_id) FROM Keys", [], |row| row.get(0))?;
+        .query_row("SELECT max(session_id) FROM Sessions", [], |row| row.get(0))?;
     assert!(has_slot_for(&fx.newest_head(1)?, PHRASE_B, &reference)?);
 
     // Stopped once its state is set: the next attempt finds it and goes on.
     STOP_AT.set(Some(Stop::Removing));
-    refused(remove((&fx.cfg, "t"), &added.string), "stopped at Removing")?;
-    assert_eq!(
-        fx.catalog()?
-            .recipient(&keypair(PHRASE_B)?.1)?
-            .map(|row| row.state),
-        Some(RecipientState::Removing)
-    );
+    refused(
+        remove((&fx.cfg, "t"), &added.string, given(&fx.phrase)),
+        "stopped at Removing",
+    )?;
+    assert_eq!(fx.state(PHRASE_B)?, Some(RecipientState::Removing));
+    for index in 0..2 {
+        assert!(has_slot_for(&fx.newest_head(index)?, PHRASE_B, &reference)?);
+    }
+    let removed = remove((&fx.cfg, "t"), &added.string, given(&fx.phrase))?;
+    assert_eq!(removed.string, added.string);
+    for index in 0..2 {
+        assert!(!has_slot_for(
+            &fx.newest_head(index)?,
+            PHRASE_B,
+            &reference
+        )?);
+    }
     // A run meanwhile wraps nothing new to it, and publishes without its
     // slot.
     fs::write(fx.src.join("later.txt"), b"written after B was removed")?;
     fx.run().await?;
     assert!(!has_slot_for(&fx.newest_head(1)?, PHRASE_B, &reference)?);
-    let new_keys: Vec<i64> = fx
-        .raw()?
-        .prepare("SELECT key_id FROM Keys WHERE key_id > ?1")?
-        .query_map([last_key], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    assert_ne!(new_keys, Vec::<i64>::new());
-    for key_id in &new_keys {
-        assert!(
-            fx.catalog()?
-                .pack_key_wrap(*key_id, &keypair(PHRASE_B)?.1)
-                .is_err()
-        );
-    }
-
-    // The removal finished by the same command, and the rows are gone.
-    let removed = remove((&fx.cfg, "t"), &added.string)?;
-    assert_eq!(removed.string, added.string);
-    assert!(fx.catalog()?.recipient(&keypair(PHRASE_B)?.1)?.is_none());
+    let db = fx.raw()?;
+    let (sessions,wraps):(i64,i64) = db.query_one("SELECT count(*),count(w.recipient_id) FROM Sessions s LEFT JOIN SessionWraps w ON w.session_id=s.session_id AND w.recipient_id=?2 WHERE s.session_id>?1",params![last_key,id], |r|Ok((r.get(0)?,r.get(1)?)))?;
+    assert!(sessions > 0);
+    assert_eq!(wraps, 0);
+    // Only after every destination acknowledges the removal epoch is the row gone.
+    assert_eq!(fx.state(PHRASE_B)?, None);
     assert_eq!(
         fx.raw()?.query_row(
-            "SELECT count(*) FROM KeyWraps WHERE recipient_id = ?1",
+            "SELECT count(*) FROM SessionWraps WHERE recipient_id = ?1",
             [id],
             |row| row.get::<_, i64>(0)
         )?,
@@ -823,12 +860,12 @@ async fn a_removal_stops_the_new_keys_and_is_not_revocation() -> Result<()> {
 
     // The founding recipient cannot be removed.
     refused(
-        remove((&fx.cfg, "t"), &string_of(&fx.phrase)?),
+        remove((&fx.cfg, "t"), &string_of(&fx.phrase)?, given(&fx.phrase)),
         "This is the founding recipient",
     )?;
     // One that is not a recipient at all.
     refused(
-        remove((&fx.cfg, "t"), &string_of(PHRASE_C)?),
+        remove((&fx.cfg, "t"), &string_of(PHRASE_C)?, given(&fx.phrase)),
         "is not a recipient of the backup",
     )?;
     Ok(())
@@ -844,7 +881,25 @@ async fn a_removed_recipient_keeps_what_it_could_read() -> Result<()> {
     fx.run().await?;
     let before = fx.newest_head(1)?;
     assert!(has_slot_for(&before, PHRASE_B, &added.reference)?);
-    remove((&fx.cfg, "t"), &added.string)?;
+    let cfg = fx.tmp.path().join("co-owner");
+    crate::engine::create::make_config_dir(&cfg)?;
+    recover_as(
+        &cfg,
+        fx.dest(1)?,
+        Some(&added.reference),
+        PHRASE_B,
+        &Asked::default(),
+    )
+    .await?;
+    remove((&fx.cfg, "t"), &added.string, given(&fx.phrase))?;
+    let error = run_in(&cfg)
+        .await
+        .err()
+        .context("former co-owner could run")?;
+    assert!(
+        error.is::<crate::engine::format1::WriterBlocked>(),
+        "{error:#}"
+    );
 
     // What was published before stays readable with the removed phrase.
     assert!(has_slot_for(&before, PHRASE_B, &added.reference)?);
@@ -859,88 +914,83 @@ async fn a_removed_recipient_keeps_what_it_could_read() -> Result<()> {
 }
 
 /// The phrase of a recipient of no backup here.
-const UNRELATED: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon \
-                         abandon abandon about";
+const UNRELATED: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 
-/// A removal stopped once its state is set, after a page of wraps, or once
-/// every wrap is gone, goes on when it is given again: the catalog checks at
-/// every stop, the wraps only go, and in the end the row and every wrap of
-/// it are gone. A recipient whose add was stopped is removed the same way,
-/// which abandons the add.
+/// Repeating a committed co-owner removal never rotates the term twice. A
+/// pending co-owner can be removed without finishing its interrupted grant.
 #[tokio::test]
 async fn a_removal_stopped_at_each_point_resumes() -> Result<()> {
     let fx = Fixture::new().await?;
     fx.more_keys(3 * PAGE)?;
     let added = fx.add(PHRASE_B, &fx.phrase)?;
     let id = fx.recipient_id(PHRASE_B)?;
-    let mut left = fx.wraps(id)?.1;
-    assert!(left > i64::try_from(2 * PAGE)?);
-    for stop in [
-        Stop::Removing,
-        Stop::Pages(1),
-        Stop::Pages(2),
-        Stop::Cleared,
-    ] {
-        STOP_AT.set(Some(stop));
-        refused(
-            remove((&fx.cfg, "t"), &added.string),
-            &format!("stopped at {stop:?}"),
-        )?;
-        assert_eq!(
-            fx.catalog()?
-                .recipient(&keypair(PHRASE_B)?.1)?
-                .map(|row| row.state),
-            Some(RecipientState::Removing),
-            "{stop:?}"
-        );
-        let now = fx.wraps(id)?.1;
-        match stop {
-            Stop::Removing => assert_eq!(now, left),
-            Stop::Cleared => assert_eq!(now, 0),
-            _ => assert!(now < left, "{stop:?}: {now} of {left}"),
-        }
-        left = now;
-        fx.catalog()?.check()?;
-    }
-    remove((&fx.cfg, "t"), &added.string)?;
-    assert!(fx.catalog()?.recipient(&keypair(PHRASE_B)?.1)?.is_none());
-
+    assert!(fx.wraps(id)?.1 > i64::try_from(PAGE)?);
+    // A co-owner cannot issue a removal term, even with the local writer.
+    refused(
+        remove((&fx.cfg, "t"), &added.string, given(PHRASE_B)),
+        "founding recovery phrase",
+    )?;
+    assert_eq!(fx.state(PHRASE_B)?, Some(RecipientState::Active));
+    STOP_AT.set(Some(Stop::Removing));
+    refused(
+        remove((&fx.cfg, "t"), &added.string, given(&fx.phrase)),
+        "stopped",
+    )?;
+    assert_eq!(fx.wraps(id)?.1, 0);
+    let (term, _) = fx.catalog()?.certificate()?;
+    remove((&fx.cfg, "t"), &added.string, given(&fx.phrase))?;
+    assert_eq!(fx.catalog()?.certificate()?.0.term(), term.term());
     // An add stopped half-way, then removed: the row and its wraps go.
     STOP_AT.set(Some(Stop::Pages(1)));
     refused(fx.add(PHRASE_C, &fx.phrase), "stopped at Pages(1)")?;
     let c = fx.recipient_id(PHRASE_C)?;
     assert!(fx.wraps(c)?.1 > 0);
-    remove((&fx.cfg, "t"), &string_of(PHRASE_C)?)?;
-    assert!(fx.catalog()?.recipient(&keypair(PHRASE_C)?.1)?.is_none());
+    remove((&fx.cfg, "t"), &string_of(PHRASE_C)?, given(&fx.phrase))?;
+    // Both disks acknowledged the removal epoch, so the row is settled.
+    assert_eq!(fx.state(PHRASE_C)?, None);
     assert_eq!(fx.wraps(c)?.1, 0);
     fx.catalog()?.check()?;
     Ok(())
 }
 
 /// A publication stopped once its bytes are kept, then an add: the
-/// activation gives the pending attempts up (they were sealed without the
-/// recipient), and the next run publishes afresh with its slot everywhere.
+/// next run confirms the old heads are absent before giving up those
+/// attempts, and publishes afresh with the new recipient’s slot everywhere.
 #[tokio::test]
 async fn an_add_gives_up_a_pending_publication() -> Result<()> {
-    use crate::engine::publish::paged_testing::{Event, with_hook};
-
     let fx = Fixture::new().await?;
     fs::write(fx.src.join("more.txt"), b"a change to publish")?;
-    let ran = with_hook(
-        |event| {
-            anyhow::ensure!(event != Event::Kept, "stopped after keep");
-            Ok(())
-        },
-        fx.run(),
-    )
-    .await;
-    refused(ran, "stopped after keep")?;
-    assert_eq!(fx.catalog()?.pending_paged_publications()?.len(), 2);
-
+    // Fail manifest PUT after its intent and pinned bytes exist, not during admission.
+    let mut blocked = Vec::new();
+    for index in 0..2 {
+        let dir = namespace_dir(fx.dest(index)?)?.join("catalog-manifests");
+        let keep = fx.tmp.path().join(format!("manifests{index}"));
+        fs::rename(&dir, &keep)?;
+        fs::write(&dir, b"not a directory")?;
+        blocked.push((dir, keep));
+    }
+    let _reported = fx.run().await;
+    let pending = || -> Result<i64> {
+        Ok(fx.raw()?.query_one(
+            "SELECT count(*) FROM Format1PublicationHeads WHERE state='pending'",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    assert_eq!(pending()?, 2);
     let added = fx.add(PHRASE_B, &fx.phrase)?;
-    assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+    for (dir, keep) in blocked {
+        fs::remove_file(&dir)?;
+        fs::rename(keep, dir)?;
+    }
     fx.run().await?;
-    assert_eq!(fx.catalog()?.pending_paged_publications()?, []);
+    assert_eq!(pending()?, 0);
+    let cancelled: i64 = fx.raw()?.query_one(
+        "SELECT count(*) FROM Format1PublicationHeads WHERE state='cancelled'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cancelled, 2);
     for index in 0..2 {
         assert!(has_slot_for(
             &fx.newest_head(index)?,
@@ -957,10 +1007,9 @@ async fn an_add_gives_up_a_pending_publication() -> Result<()> {
 #[tokio::test]
 async fn a_destination_away_gets_the_slot_when_it_is_back() -> Result<()> {
     let fx = Fixture::new().await?;
-    let added = fx.add(PHRASE_B, &fx.phrase)?;
     let away = fx.tmp.path().join("away");
     fs::rename(fx.dest(1)?, &away)?;
-    fx.run().await?;
+    let added = fx.add(PHRASE_B, &fx.phrase)?;
     assert!(has_slot_for(
         &fx.newest_head(0)?,
         PHRASE_B,
@@ -985,10 +1034,71 @@ async fn a_destination_away_gets_the_slot_when_it_is_back() -> Result<()> {
     Ok(())
 }
 
-/// A slot changed at the destination is refused before anything is staged:
-/// a byte of it flipped opens for nobody, and a slot sealed to the phrase
-/// with other keys, as anyone who can write there can make one, does not
-/// match the reference. With the head put back, the recovery goes ahead.
+#[tokio::test]
+async fn a_removal_retries_the_returning_disk_without_rotating_again() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let added = fx.add(PHRASE_B, &fx.phrase)?;
+    let away = fx.tmp.path().join("away");
+    fs::rename(fx.dest(1)?, &away)?;
+    remove((&fx.cfg, "t"), &added.string, given(&fx.phrase))?;
+    assert!(!has_slot_for(
+        &fx.newest_head(0)?,
+        PHRASE_B,
+        &added.reference
+    )?);
+    let (cert, epoch) = fx.catalog()?.certificate()?;
+    assert_eq!(fx.state(PHRASE_B)?, Some(RecipientState::Removing));
+    fs::rename(away, fx.dest(1)?)?;
+    assert!(has_slot_for(
+        &fx.newest_head(1)?,
+        PHRASE_B,
+        &added.reference
+    )?);
+    remove(
+        (&fx.cfg, "t"),
+        &added.string,
+        Box::new(|| bail!("asked again")),
+    )?;
+    assert_eq!(fx.catalog()?.certificate()?.0.term(), cert.term());
+    assert_eq!(fx.catalog()?.certificate()?.1, epoch);
+    assert_eq!(fx.state(PHRASE_B)?, None);
+    for index in 0..2 {
+        let head = fx.newest_head(index)?;
+        assert!(!has_slot_for(&head, PHRASE_B, &added.reference)?);
+        assert!(manifest_at(&head, &added.reference, |m, _, _| Ok(m
+            .slots()
+            .is_empty()))?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recipient_edit_reports_the_disk_that_refused_and_the_disk_that_published() -> Result<()>
+{
+    let fx = Fixture::new().await?;
+    let added = fx.add(PHRASE_B, &fx.phrase)?;
+    let second = namespace_dir(fx.dest(1)?)?.join("destination");
+    fs::copy(namespace_dir(fx.dest(0)?)?.join("destination"), &second)?;
+    let error = remove((&fx.cfg, "t"), &added.string, given(&fx.phrase))
+        .err()
+        .context("a refused publication passed")?;
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("dest0") && text.contains("published generation"),
+        "{text}"
+    );
+    assert!(text.contains("dest1") && text.contains("refused"), "{text}");
+    assert!(!has_slot_for(
+        &fx.newest_head(0)?,
+        PHRASE_B,
+        &added.reference
+    )?);
+    assert_eq!(fx.state(PHRASE_B)?, Some(RecipientState::Removing));
+    Ok(())
+}
+
+/// An altered slot changes the digest of the manifest named by the signed
+/// head. Recovery refuses it before installation and accepts the original.
 #[tokio::test]
 async fn a_slot_tampered_with_at_the_destination_is_refused() -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -996,42 +1106,34 @@ async fn a_slot_tampered_with_at_the_destination_is_refused() -> Result<()> {
     let fx = Fixture::new().await?;
     let added = fx.add(PHRASE_B, &fx.phrase)?;
     fx.run().await?;
-    let path = fx.newest_head_path(1)?;
-    let bytes = fs::read(&path)?;
-    // The one slot, just before the tag.
-    let at = bytes.len() - 32 - 186;
-    let write = |bytes: &[u8]| -> Result<()> {
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        Ok(fs::write(&path, bytes)?)
-    };
+    let head = fx.newest_head(1)?;
+    let mut object = PathBuf::new();
+    let mut slot = Vec::new();
+    manifest_at(&head, &added.reference, |m, _, path| {
+        object = path.to_owned();
+        slot = m.slots().first().context("missing slot")?.to_vec();
+        Ok(true)
+    })?;
+    let bytes = fs::read(&object)?;
+    let offset = bytes
+        .windows(slot.len())
+        .position(|w| w == slot)
+        .context("slot not in manifest")?;
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600))?;
+    let mut damaged = bytes.clone();
+    *damaged.get_mut(offset).context("short manifest")? ^= 1;
+    fs::write(&object, &damaged)?;
     let cfg = fx.tmp.path().join("host-b");
     crate::engine::create::make_config_dir(&cfg)?;
     let asked: Asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-
-    let mut flipped = bytes.clone();
-    *flipped.get_mut(at + 40).context("short head")? ^= 1;
-    write(&flipped)?;
-    refused(
-        recover_as(&cfg, fx.dest(1)?, Some(&added.reference), PHRASE_B, &asked).await,
-        "no slot this phrase opens",
-    )?;
-
-    let forged = crate::engine::catalog_pages::slot::Slot::seal(
-        &keypair(PHRASE_B)?.1,
-        &[3; 32],
-        &crate::utils::tag::CatalogKey::from(Zeroizing::new([4; 32])),
-        &Namespace::of(&fx.catalog()?.public_key()?),
-    )?;
-    let mut replaced = bytes.clone();
-    replaced.splice(at..at + 186, forged.0);
-    write(&replaced)?;
-    refused(
-        recover_as(&cfg, fx.dest(1)?, Some(&added.reference), PHRASE_B, &asked).await,
-        "do not match the reference",
-    )?;
+    assert!(
+        recover_as(&cfg, fx.dest(1)?, Some(&added.reference), PHRASE_B, &asked)
+            .await
+            .is_err()
+    );
     assert!(!cfg.join("t.db").exists());
 
-    write(&bytes)?;
+    fs::write(&object, &bytes)?;
     recover_as(&cfg, fx.dest(1)?, Some(&added.reference), PHRASE_B, &asked).await?;
     Ok(())
 }
@@ -1044,17 +1146,15 @@ async fn the_founding_phrase_recovers_with_the_reference() -> Result<()> {
     let added = fx.add(PHRASE_B, &fx.phrase)?;
     fx.run().await?;
     let asked: Asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let altered = Reference::of(&Identity {
-        public_key: fx.catalog()?.public_key()?,
-        naming_key: Zeroizing::new([3; 32]),
-        catalog_key: crate::utils::tag::CatalogKey::from(Zeroizing::new([4; 32])),
-    })
-    .to_string();
+    let altered = FounderRoot::from_words(parse_phrase(UNRELATED)?)?
+        .identity()?
+        .backup()
+        .to_reference_text()?;
     let cfg = fx.tmp.path().join("host-a");
     crate::engine::create::make_config_dir(&cfg)?;
     refused(
         recover_as(&cfg, fx.dest(0)?, Some(&altered), &fx.phrase, &asked).await,
-        "other keys than the reference commits to",
+        "reference",
     )?;
     let recovered = recover_as(
         &cfg,
@@ -1064,54 +1164,62 @@ async fn the_founding_phrase_recovers_with_the_reference() -> Result<()> {
         &asked,
     )
     .await?;
-    assert_eq!(recovered.generation, 2);
+    assert_eq!(recovered.generation, 3);
     let (a, _) = restored(&fx, &cfg, &fx.tmp.path().join("out"), None, &fx.phrase).await?;
     assert_eq!(a, fs::read(fx.src.join("a.txt"))?);
     Ok(())
 }
 
-/// The key cache is made again with the phrase of any active recipient, and
-/// holds the keys the founding phrase gave. The phrase of no recipient, and
+/// The writer file is made again with the phrase of an active co-owner, and
+/// holds the certified keys. The phrase of no recipient, and
 /// that of one being added or removed, is refused with its state named, by
-/// the cache as by a restore, and nothing is written.
+/// writer-file recovery as by a restore, and nothing is written.
 #[tokio::test]
-async fn a_recipient_phrase_unlocks_the_key_cache() -> Result<()> {
+async fn a_recipient_phrase_reinstalls_the_writer_file() -> Result<()> {
     let fx = Fixture::new().await?;
     let added = fx.add(PHRASE_B, &fx.phrase)?;
-    let cached = wkey::cached_keys(&fx.cfg, "t")?;
+    let catalog = fx.catalog()?;
+    let path = catalog.format1_key_path();
+    let original = KeyFile::load(&path)?.into_current();
     STOP_AT.set(Some(Stop::Begun));
-    refused(fx.add(PHRASE_C, &fx.phrase), "stopped at Begun")?;
-    fs::remove_file(wkey::wkey_path(&fx.cfg, "t"))?;
-
+    refused(fx.add(PHRASE_C, &fx.phrase), "stopped")?;
+    fs::remove_file(&path)?;
     let out = fx.tmp.path().join("out");
     for (phrase, told) in [
-        (
-            UNRELATED,
-            "Incorrect mnemonic for backup \"t\". Use an active recipient's phrase",
-        ),
-        (PHRASE_C, "is still being added"),
+        (UNRELATED, "Incorrect mnemonic"),
+        (PHRASE_C, "still being added"),
     ] {
-        refused(wkey::unlock(&fx.cfg, "t", given(phrase)).map(drop), told)?;
+        let lock = CatalogLock::try_acquire(&fx.cfg, "t")?;
+        refused(
+            wkey::ensure_writer(&catalog, &lock, "t", given(phrase)).map(drop),
+            told,
+        )?;
+        drop(lock);
         refused(restored(&fx, &fx.cfg, &out, None, phrase).await, told)?;
     }
-    assert!(!wkey::wkey_path(&fx.cfg, "t").exists());
-    assert!(!out.exists());
-
-    let unlocked = wkey::unlock(&fx.cfg, "t", given(PHRASE_B))?;
-    assert_eq!(**unlocked.naming_key, **cached.naming_key);
-    assert_eq!(
-        unlocked.catalog_key.as_bytes(),
-        cached.catalog_key.as_bytes()
-    );
-    assert!(wkey::wkey_path(&fx.cfg, "t").is_file());
-
-    // The phrase of a recipient being removed: refused.
+    assert!(!path.exists() && !out.exists());
+    {
+        let writable = SqliteCatalog::open(&fx.cfg.join("t.db"))?;
+        let lock = CatalogLock::try_acquire(&fx.cfg, "t")?;
+        let writer = wkey::ensure_writer(&writable, &lock, "t", given(PHRASE_B))?;
+        assert!(
+            writer
+                .credential()?
+                .to_text()?
+                .expose()
+                .eq(original.to_text()?.expose())
+        );
+    }
     STOP_AT.set(Some(Stop::Removing));
-    refused(remove((&fx.cfg, "t"), &added.string), "stopped at Removing")?;
-    fs::remove_file(wkey::wkey_path(&fx.cfg, "t"))?;
     refused(
-        wkey::unlock(&fx.cfg, "t", given(PHRASE_B)).map(drop),
-        "that is being removed",
+        remove((&fx.cfg, "t"), &added.string, given(&fx.phrase)),
+        "stopped",
+    )?;
+    fs::remove_file(&path)?;
+    let lock = CatalogLock::try_acquire(&fx.cfg, "t")?;
+    refused(
+        wkey::ensure_writer(&catalog, &lock, "t", given(PHRASE_B)).map(drop),
+        "being removed",
     )?;
     Ok(())
 }

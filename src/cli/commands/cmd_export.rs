@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 pub fn command() -> Command {
     Command::new("export")
-        .about("Write a browse-only copy of a backup's history, sealed to a view key")
+        .about("Write a browse-only copy of a backup's history, sealed to an export phrase")
         .long_about(
             "Write a browse-only copy of a backup's history: a new SQLite file with the \
              paths, names, kinds, sizes, permissions and times of the entries of every \
@@ -18,10 +18,10 @@ pub fn command() -> Command {
              to the nanosecond, the shape of the tree and its changes between versions \
              tell when the machine is used and can identify known files; the times of the \
              runs and of the export are in it.\n\n\
-             By default it is sealed to a view key, which is printed once on standard \
+             By default it is sealed to a fresh 24-word export phrase, printed once on standard \
              output, or kept in the file given with --key-file (made owner-only when it is \
-             missing). Anyone with the key, and any web page it is given to, can read all \
-             of it. `backup unseal` gives back the SQLite file, to look at with sqlite3 \
+             missing). Its header shows the public backup ID. Anyone with the phrase, and \
+             any web page it is given to, can read all of it. `backup unseal` gives back the SQLite file, to look at with sqlite3 \
              before you share it. --plain writes the SQLite file as it is.\n\n\
              The file is made new, readable by its owner alone: one that exists is never \
              replaced. Write it outside the backup's sources.",
@@ -57,7 +57,7 @@ pub fn command() -> Command {
                 .long("key-file")
                 .value_name("PATH")
                 .help(
-                    "Seal to the view key in this file, which is made with a fresh key when \
+                    "Seal to the export phrase in this file, which is made with a fresh phrase when \
                      it does not exist; one that group or others can reach is refused",
                 )
                 .value_parser(value_parser!(PathBuf)),

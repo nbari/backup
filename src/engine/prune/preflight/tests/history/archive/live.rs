@@ -71,6 +71,52 @@ fn status(fx: &Fixture, delta: i64) -> Result<Value> {
         .context("missing status")
 }
 
+/// Copies found again are published before the canaries. At a versioned bucket
+/// that sends no delete without a version ID either, whoever signs it: no
+/// sweep of temporary storage, and the probe stays there.
+#[tokio::test]
+async fn copies_found_again_are_published_without_a_key_only_delete() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let prefix = fx.prefix.clone();
+    let leftover = format!("{prefix}.tmp/{}/left-by-another", fx.namespace);
+    shared()
+        .0
+        .state()
+        .objects
+        .insert(leftover.clone(), b"old".to_vec());
+    let bad = serve(&fx, |_, _| None);
+    let unnamed = Arc::new(AtomicUsize::new(0));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (deletes, puts) = (unnamed.clone(), probes.clone());
+    shared().0.add_hook(move |r, _| {
+        let q = &r.query;
+        let one = r.method == "DELETE"
+            && r.key.starts_with(&prefix)
+            && !q.contains_key("uploadId")
+            && !q.contains_key("versionId");
+        let many =
+            q.contains_key("delete") && String::from_utf8_lossy(&r.body).contains(prefix.as_str());
+        deletes.fetch_add(usize::from(one || many), Ordering::Relaxed);
+        let probe = r.method == "PUT" && r.key.starts_with(&prefix) && r.key.contains("/probe-");
+        puts.fetch_add(usize::from(probe), Ordering::Relaxed);
+        None
+    });
+    rusqlite::Connection::open(fx.catalog()?.db_path())?.execute(
+        "INSERT INTO LostChunks (chunk_id, accepted_at)
+         SELECT chunk_id, 1 FROM PackEntries JOIN Encodings USING (enc_id) LIMIT 1",
+        [],
+    )?;
+    let (status, doc) = command(&fx, 1, &["--keep-last", "1"]).await?;
+    assert_eq!(status, 0, "{doc}");
+    assert!(!fx.catalog()?.any_prune_loss()?, "nothing was found again");
+    assert!(probes.load(Ordering::Relaxed) > 0);
+    assert_eq!(unnamed.load(Ordering::Relaxed), 0, "{doc}");
+    assert_eq!(bad.load(Ordering::Relaxed), 0, "{doc}");
+    assert!(shared().0.state().objects.contains_key(&leftover));
+    Ok(())
+}
+
 #[tokio::test]
 async fn legal_holds_fail_alone_and_alongside_dated_waits_until_released() -> Result<()> {
     let fx = retired().await?;
@@ -198,6 +244,17 @@ async fn abandon_cancels_a_parked_batch_without_any_remote_mutation() -> Result<
     let (retry, last) = command(&fx, 2, &[]).await?;
     // Cancellation has a deterministic summary. Pin the entire schema 2
     // document, including fields that are empty for this command.
+    let destination = json!({
+        "id": dest.id, "label": fx.target,
+        "heads": 0, "witnesses": 0, "foreign_heads": 0, "locked_heads": 0,
+        "catalog": 0, "pinned": 0, "young": 0,
+        "packs": 0, "settled": 0, "given_up": 0, "cancelled": 1, "bytes": 0,
+        "kept_packs": 0, "preserved_packs": 0, "deferred_packs": 0,
+        "locked": null, "locked_count": 0,
+        "timed": 0, "held": 0, "confirmations": 0, "uncertain": 1, "blockers": 0,
+        "waiting_for_heads": false, "canary": null, "earliest_retry": null,
+        "delete_samples": [], "reasons": []
+    });
     assert_eq!(
         cancelled,
         json!({
@@ -206,16 +263,7 @@ async fn abandon_cancels_a_parked_batch_without_any_remote_mutation() -> Result<
                 "versions": 0, "retention_pending": null, "retention_warning": null,
                 "selection_deferred": false,
                 "orphans": {"without_survivors": 0, "unidentified": 0},
-                "destinations": [{
-                    "id": dest.id, "label": fx.target,
-                    "heads": 0, "witnesses": 0, "foreign_heads": 0, "locked_heads": 0,
-                    "catalog": 0, "pinned": 0, "young": 0,
-                    "packs": 0, "settled": 0, "given_up": 0, "cancelled": 1, "bytes": 0,
-                    "kept_packs": 0, "deferred_packs": 0, "locked": null, "locked_count": 0,
-                    "timed": 0, "held": 0, "confirmations": 0, "uncertain": 1, "blockers": 0,
-                    "waiting_for_heads": false, "canary": null, "earliest_retry": null,
-                    "delete_samples": [], "reasons": []
-                }]
+                "destinations": [destination]
             }
         })
     );
@@ -385,8 +433,8 @@ async fn canary_wait_and_hold_are_distinct_and_neither_applies_retention() -> Re
     assert!(
         blocked_code == 1
             && notice.contains(&path)
-            && notice.contains("README")
-            && !notice.contains("docs/")
+            && notice
+                .contains("https://backup.sh/docs/guides/keep-versions/#keep-the-prune-journal")
             && quiet_hold == 1
             && silent.is_empty(),
         "{notice}, {silent}"

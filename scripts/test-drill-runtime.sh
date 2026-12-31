@@ -94,7 +94,7 @@ def planted(run):
     saved = entry.with_name("original_guest.py")
     entry.rename(saved)
     call = run.runtime.call
-    for path in ("/drill-config/stale.db", "/drill-config/NAME.wkey",
+    for path in ("/drill-config/stale.db", "/drill-config/NAME.writer",
                  "/drill-config/.NAME.publish", "/drill-output/previous",
                  "/drill-home/file", "/root/.backup", "/drill-data/source"):
         def with_test_root(*args, **kwargs):

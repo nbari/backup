@@ -1,6 +1,6 @@
 mod repair;
 
-use super::super::{Began, published_last, usable_stores, verify_to};
+use super::super::{Began, published::published_last, tell_changes, usable_stores, verify_to};
 use super::*;
 use crate::{
     engine::{
@@ -10,21 +10,16 @@ use crate::{
         run::{
             DestinationOutcome, IgnoreRules, RunBackupRequest, RunBackupResult,
             pack_testing::{HOOKS, Hooks},
-            run,
+            run, run_reported,
         },
+        seal::{SealKeys, Sealing},
         testing::{TempRoot, namespace_dir, set_destinations},
-        wkey,
     },
-    storage::{
-        PackHash,
-        local::LocalStore,
-        s3::mock::Answer,
-        spool::{Scratch, Spooled},
-    },
+    format1::text::KeyFile,
+    storage::{PackHash, local::LocalStore, s3::mock::Answer, spool::Spooled},
     utils::{format::escaped_path, stat::Unchecked},
 };
 use anyhow::Context;
-use bip39::{Language, Mnemonic};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rusqlite::{Connection, params};
 use std::{
@@ -39,7 +34,8 @@ struct Backup {
     root: TempRoot,
     source: PathBuf,
     dests: Vec<PathBuf>,
-    mnemonic: Mnemonic,
+    /// The 24 words `new` showed.
+    words: String,
 }
 
 impl Backup {
@@ -71,12 +67,12 @@ impl Backup {
                 .chain(remote.map(str::to_owned))
                 .collect(),
         })?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
+        let words = created.recovery_phrase.clone();
         Ok(Self {
             root,
             source,
             dests,
-            mnemonic,
+            words,
         })
     }
 
@@ -84,8 +80,16 @@ impl Backup {
         self.root.path()
     }
 
+    /// The keys that name chunks and contents, from the writer file.
+    fn keys(&self) -> Result<Arc<SealKeys>> {
+        SealKeys::new(
+            KeyFile::load(&self.root().join("t.writer"))?
+                .current()
+                .backup_keys(),
+        )
+    }
+
     fn request(&self) -> Result<RunBackupRequest> {
-        let keys = wkey::cached_keys(self.root(), "t")?;
         Ok(RunBackupRequest {
             label: None,
             name: "t".into(),
@@ -99,8 +103,6 @@ impl Backup {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock: CatalogLock::try_acquire(self.root(), "t")?,
         })
     }
@@ -110,7 +112,7 @@ impl Backup {
     }
 
     async fn verify(&self, depth: Depth) -> Result<VerifyReport> {
-        verify_to(self.root(), "t", None, None, depth, None).await
+        verify_to(self.root(), "t", None, depth, None).await
     }
 
     fn catalog(&self) -> Result<SqliteCatalog> {
@@ -119,6 +121,18 @@ impl Backup {
 
     fn raw(&self) -> Result<Connection> {
         Ok(Connection::open(self.root().join("t.db"))?)
+    }
+
+    /// Where the body of the pack `hash` ends: its last chunk encoding ends
+    /// there and its padding begins. Damage meant for an encoding goes
+    /// before it; damage after it changes only the stored object.
+    fn body_end(&self, hash: PackHash) -> Result<usize> {
+        let body: i64 = self.raw()?.query_row(
+            "SELECT body_len FROM Packs WHERE hash = ?1",
+            [hash.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(body)?)
     }
 
     fn dest(&self) -> Result<&Path> {
@@ -142,6 +156,28 @@ impl Backup {
                 .join(name),
         ))
     }
+}
+
+/// Change the last byte of the last chunk encoding of the pack in `bytes`,
+/// whose body ends at `end`: that encoding no longer opens.
+fn damage_last_encoding(bytes: &mut [u8], end: usize) -> Result<()> {
+    let last = end.checked_sub(1).context("an empty pack body")?;
+    *bytes
+        .get_mut(last)
+        .context("a pack shorter than its body")? ^= 1;
+    Ok(())
+}
+
+/// The heads at the disk `dest`, by their paths, in order.
+fn head_files(dest: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for directory in fs::read_dir(namespace_dir(dest)?.join("heads"))? {
+        for head in fs::read_dir(directory?.path())? {
+            found.push(head?.path());
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 fn counts(report: &VerifyReport) -> (usize, usize, usize, usize) {
@@ -319,7 +355,7 @@ async fn uncopied_chunks_of_old_and_new_versions_are_owed_once_each() -> Result<
         fs::create_dir(&into)?;
         let report = restore(
             selection,
-            &backup.mnemonic,
+            crate::engine::recipients::parse_phrase(&backup.words)?,
             &RestoreOptions {
                 temp_dir: None,
                 into: into.clone(),
@@ -390,23 +426,19 @@ const INVALID_CATALOGS: &[(bool, &str, &str)] = &[
         "UPDATE Packs SET body_len = body_len - 1",
         "extents end at",
     ),
-    (false, "DELETE FROM KeyWraps", "has no wrap"),
+    // The session of the packs loses the wrap of the founder: its keys open
+    // for nobody.
     (
         false,
-        "INSERT INTO Recipients (public_key) VALUES (zeroblob(32))",
-        "2 recipients have no slot",
+        "DELETE FROM SessionWraps",
+        "missing an active recipient's wrap",
     ),
+    // A session that claims an epoch the writer never had.
     (
         false,
-        "INSERT INTO Recipients (public_key, slot) VALUES (zeroblob(32), zeroblob(186))",
-        "no wrap for an active recipient",
+        "UPDATE Sessions SET epoch = epoch + 1",
+        "session term or epoch is invalid",
     ),
-    (
-        false,
-        "UPDATE Recipients SET public_key = zeroblob(32)",
-        "not the backup's public key",
-    ),
-    (false, "UPDATE Keys SET retired = 1", "still has encodings"),
 ];
 
 #[tokio::test]
@@ -438,32 +470,79 @@ async fn invalid_catalogs_fail_verify_and_publication_at_every_destination() -> 
                 1
             );
         }
-        let store = LocalStore::new(namespace_dir(backup.dest()?)?);
-        let original = store.highest().await?;
-        assert!(original.is_some());
+        let original = head_files(backup.dest()?)?;
+        assert_ne!(original, Vec::<PathBuf>::new());
 
-        assert_eq!(backup.raw()?.execute(sql, [])?, 1, "{sql}");
+        let raw = backup.raw()?;
+        raw.pragma_update(None, "foreign_keys", false)?;
+        assert_eq!(raw.execute(sql, [])?, 1, "{sql}");
+        drop(raw);
+        let refused = backup.verify(Depth::Size).await.err().context(sql)?;
+        let refused = format!("{refused:#}");
         assert!(
-            matches!(
-                backup.verify(Depth::Size).await,
-                Err(err) if format!("{err:#}").contains(reason)
-                    && format!("{err:#}").contains("Catalog check failed")
-            ),
-            "{sql}"
+            refused.contains(reason) && refused.contains("Catalog check failed"),
+            "{sql}: {refused}"
         );
-        let result = backup.run().await?;
+        let mut report = None;
+        run_reported(
+            backup.request()?,
+            &mut Vec::new(),
+            None,
+            None,
+            (false, false),
+            None,
+            &mut report,
+        )
+        .await?;
+        let result = report.context("missing run report")?;
+        // The refusal that makes the command fail.
+        assert!(
+            result.publication_refusal.is_some(),
+            "{sql}: {:?}",
+            result
+                .destinations
+                .iter()
+                .map(|dest| &dest.outcome)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(result.destinations.len(), 2);
         for dest in result.destinations {
             assert!(
                 matches!(&dest.outcome, DestinationOutcome::Failed(why)
-                if why.contains("cannot publish the catalog") && why.contains(reason)),
+                if why.starts_with("Catalog publication refused")),
                 "{sql}: {:?}",
                 dest.outcome
             );
             assert!(!dest.sealed);
         }
-        assert_eq!(store.highest().await?, original);
+        assert_eq!(head_files(backup.dest()?)?, original);
     }
+    Ok(())
+}
+
+/// The founder's row is not the founder's: a run stops before it writes.
+#[tokio::test]
+async fn a_changed_founder_row_fails_verify_and_stops_a_run() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.run().await?;
+    let original = head_files(backup.dest()?)?;
+    backup.raw()?.execute(
+        "UPDATE Recipients SET public_key = zeroblob(1216) WHERE recipient_id = 0",
+        [],
+    )?;
+    let refused = backup.verify(Depth::Size).await.err().context("verify")?;
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains("Catalog check failed: invalid public key"),
+        "{refused}"
+    );
+    let stopped = backup.run().await.err().context("run")?;
+    let stopped = format!("{stopped:#}");
+    assert!(
+        stopped.contains("founder does not match the certified writer"),
+        "{stopped}"
+    );
+    assert_eq!(head_files(backup.dest()?)?, original);
     Ok(())
 }
 
@@ -498,7 +577,7 @@ async fn an_empty_file_and_an_empty_source_pass_and_seal() -> Result<()> {
             let output = TempRoot::new()?;
             let report = restore(
                 selection,
-                &backup.mnemonic,
+                crate::engine::recipients::parse_phrase(&backup.words)?,
                 &RestoreOptions {
                     temp_dir: None,
                     into: output.path().to_path_buf(),
@@ -635,15 +714,8 @@ async fn a_destination_removed_during_a_check_owes_no_chunks() -> Result<()> {
     .await?;
     assert_eq!(report.destinations, 1);
     assert_eq!(counts(&report), (1, 0, 0, 0));
-    published_last(
-        &catalog,
-        (&stores, stores.iter()),
-        Checks::plain(),
-        &began,
-        &mut report,
-        ((backup.root(), "t"), &Scratch::new(backup.root())),
-    )
-    .await?;
+    published_last(&catalog, &stores, Checks::plain(), &mut report).await?;
+    tell_changes(&catalog, &began, &mut report)?;
     assert_eq!(report.troubles.len(), 1);
     assert!(
         report

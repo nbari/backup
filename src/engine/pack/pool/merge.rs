@@ -3,18 +3,14 @@
 use super::{FinishedPack, PackClaims, PackPool, PackWriterStopped};
 use crate::{
     engine::pack::{
-        PACK_MAX_ENCODINGS, PACK_TARGET, SALT_LEN,
+        SALT_LEN,
         repack::{Repack, Repacked},
     },
+    format1::pack::{MAX_ENCODINGS, PACK_TARGET},
     utils::hash::BlobDigester,
 };
 use anyhow::{Context, Result, ensure};
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-    mem,
-    sync::Arc,
-};
+use std::{cmp::Reverse, collections::HashSet, mem, sync::Arc};
 
 pub(super) fn send(
     pool: &PackPool,
@@ -24,11 +20,13 @@ pub(super) fn send(
     if partials.len() <= 1 {
         return partials.pop().map_or(Ok(()), |pack| pool.send(pack));
     }
-    let batches = plan(
-        partials
-            .iter()
-            .map(|pack| (pack.proposal.len, pack.proposal.entries.len())),
-    );
+    let batches = plan(partials.iter().map(|pack| {
+        (
+            pack.proposal.body_len,
+            pack.proposal.entries.len(),
+            session_of(pack, &partials),
+        )
+    }));
     if batches.len() == partials.len() {
         return partials.into_iter().try_for_each(|pack| pool.send(pack));
     }
@@ -112,23 +110,39 @@ fn check_original(pack: &FinishedPack) -> Result<()> {
     Ok(())
 }
 
+/// The first partial of the same sealing session: only packs of one
+/// session merge, as a proposal brings the keys of one session.
+fn session_of(pack: &FinishedPack, partials: &[FinishedPack]) -> usize {
+    partials
+        .iter()
+        .position(|other| match (&pack.proposal.keys, &other.proposal.keys) {
+            (Some(keys), Some(others)) => keys.of_same_session(others),
+            _ => false,
+        })
+        .unwrap_or_default()
+}
+
 struct Batch {
     sources: Vec<usize>,
     len: u64,
     encodings: usize,
+    session: usize,
 }
 
-fn plan(originals: impl IntoIterator<Item = (u64, usize)>) -> Vec<Batch> {
+/// Plan merges from the body length, encoding count and session of each
+/// original.
+fn plan(originals: impl IntoIterator<Item = (u64, usize, usize)>) -> Vec<Batch> {
     let mut originals: Vec<_> = originals.into_iter().enumerate().collect();
-    originals.sort_unstable_by_key(|(_, (len, _))| Reverse(*len));
+    originals.sort_unstable_by_key(|(_, (len, _, _))| Reverse(*len));
 
     let mut batches: Vec<Batch> = Vec::new();
-    for (source, (len, encodings)) in originals {
+    for (source, (len, encodings, session)) in originals {
         // Each batch uses one salt, regardless of how many originals it holds.
-        let payload = len - SALT_LEN as u64;
+        let payload = len - SALT_LEN;
         if let Some(batch) = batches.iter_mut().find(|batch| {
-            batch.encodings + encodings <= PACK_MAX_ENCODINGS
-                && batch.len + payload <= PACK_TARGET as u64
+            batch.session == session
+                && batch.encodings + encodings <= MAX_ENCODINGS
+                && batch.len + payload <= PACK_TARGET
         }) {
             batch.len += payload;
             batch.encodings += encodings;
@@ -138,6 +152,7 @@ fn plan(originals: impl IntoIterator<Item = (u64, usize)>) -> Vec<Batch> {
                 sources: vec![source],
                 len,
                 encodings,
+                session,
             });
         }
     }
@@ -151,30 +166,31 @@ fn copy(
     before_copy: &impl Fn() -> Result<()>,
 ) -> Result<Repacked> {
     let mut pack = Repack::new(&pool.scratch)?;
-    let mut wraps = HashMap::with_capacity(sources.len());
+    let mut keys = None;
     for &index in sources {
         let source = partials
             .get(index)
             .and_then(Option::as_ref)
             .context("Missing partial pack")?;
-        // A partial pack has one key, wrapped to each recipient.
+        // A partial pack brings the one key it was sealed under.
         let key = source
             .proposal
-            .wraps
-            .first()
-            .context("Missing partial pack wrap")?
-            .wrap
-            .key_id;
-        wraps.entry(key).or_insert(&source.proposal.wraps);
+            .keys
+            .clone()
+            .context("Missing partial pack key")?;
+        match &mut keys {
+            None => keys = Some(key),
+            Some(keys) => keys.extend(key)?,
+        }
         for &entry in &source.proposal.entries {
             before_copy()?;
             pack.append_for_merge(entry, &source.spool)?;
         }
     }
-    let (spool, mut proposal) = pack.finish().context("No encodings to merge")?;
-    // The original maps checked lengths and headers. The copy checks each
-    // digest, and the proposal validates the new extents and key wraps.
-    proposal.wraps = wraps.into_values().flatten().cloned().collect();
+    let (spool, mut proposal) = pack.finish()?.context("No encodings to merge")?;
+    // The copy checks each digest, and the proposal brings every key of
+    // the originals.
+    proposal.keys = keys;
     Ok((spool, proposal))
 }
 
@@ -182,22 +198,19 @@ fn copy(
 mod tests {
     use super::*;
     use crate::{
-        engine::testing::TempRoot,
+        engine::{pack::testing::Writing, testing::TempRoot},
+        format1::padding::padme,
         storage::spool::{Scratch, Spooled},
-        utils::chunk::ChunkHash,
     };
     use std::cell::Cell;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
-    fn pool(scratch: Scratch) -> (Arc<PackPool>, super::super::PackReceiver) {
-        let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
-        PackPool::new(scratch, Arc::from([recipient]), 1, 3)
+    fn pool(w: &Writing, scratch: Scratch) -> (Arc<PackPool>, super::super::PackReceiver) {
+        PackPool::new(scratch, Arc::clone(&w.sessions), 1, 3)
     }
 
-    fn partial(pool: &Arc<PackPool>, bytes: &[u8]) -> Result<FinishedPack> {
+    fn partial(w: &Writing, pool: &Arc<PackPool>, bytes: &[u8]) -> Result<FinishedPack> {
         let mut worker = pool.checkout().context("Missing worker")?;
-        let naming = [7; 32];
-        worker.seal(ChunkHash::of(bytes, &naming), bytes, &naming, |_| Ok(true))?;
+        worker.seal(w.keys.chunk(bytes), bytes, |_| Ok(true))?;
         let builder = worker.builder.take().context("Missing builder")?;
         pool.finish_builder(builder)?
             .context("Missing partial pack")
@@ -206,41 +219,54 @@ mod tests {
     fn damage(pack: &mut FinishedPack) -> Result<()> {
         let mut bytes = Vec::new();
         pack.spool.write_to(&mut bytes)?;
-        *bytes.last_mut().context("Missing encoding")? ^= 1;
+        let offset = usize::try_from(pack.proposal.body_len - 1)?;
+        *bytes.get_mut(offset).context("Missing encoding")? ^= 1;
         pack.spool = Spooled::of(bytes);
         Ok(())
     }
 
     #[test]
-    fn merge_batches_respect_the_byte_and_encoding_limits() {
-        let salt = SALT_LEN as u64;
+    fn merge_batches_respect_the_byte_and_encoding_limits_and_sessions() {
         let mib = 1 << 20;
         for (sizes, groups) in [
             (
-                [(8 * mib + salt, 8), (12 * mib + salt, 12), (24 * mib, 24)],
-                [vec![2, 0], vec![1]],
+                [
+                    (8 * mib + SALT_LEN, 8, 0),
+                    (12 * mib + SALT_LEN, 12, 0),
+                    (24 * mib, 24, 0),
+                ],
+                &[vec![2, 0], vec![1]][..],
             ),
             (
-                [(4 * mib, 32_770), (6 * mib, 32_769), (8 * mib, 32_767)],
-                [vec![2, 1], vec![0]],
+                [
+                    (4 * mib, 32_770, 0),
+                    (6 * mib, 32_769, 0),
+                    (8 * mib, 32_767, 0),
+                ],
+                &[vec![2, 1], vec![0]][..],
+            ),
+            (
+                [(4 * mib, 1, 0), (6 * mib, 1, 1), (8 * mib, 1, 0)],
+                &[vec![2, 0], vec![1]][..],
             ),
         ] {
             let batches = plan(sizes);
             assert_eq!(batches.len(), groups.len());
             for (batch, group) in batches.into_iter().zip(groups) {
-                assert_eq!(batch.sources, group);
-                assert!(batch.len <= PACK_TARGET as u64);
-                assert!(batch.encodings <= PACK_MAX_ENCODINGS);
+                assert_eq!(&batch.sources, group);
+                assert!(batch.len <= PACK_TARGET);
+                assert!(batch.encodings <= MAX_ENCODINGS);
             }
         }
     }
 
     #[test]
     fn a_damaged_partial_is_refused_but_the_other_original_is_sent() -> Result<()> {
+        let w = Writing::new()?;
         let root = TempRoot::new()?;
-        let (pool, mut receiver) = pool(Scratch::with_pack_budget(root.path(), 0));
-        let mut damaged = partial(&pool, b"damaged")?;
-        let intact = partial(&pool, b"intact")?;
+        let (pool, mut receiver) = pool(&w, Scratch::with_pack_budget(root.path(), 0));
+        let mut damaged = partial(&w, &pool, b"damaged")?;
+        let intact = partial(&w, &pool, b"intact")?;
         let intact_hash = intact.proposal.hash;
         damage(&mut damaged)?;
 
@@ -256,10 +282,11 @@ mod tests {
 
     #[test]
     fn fallback_reports_a_bad_original_and_a_stopped_writer() -> Result<()> {
+        let w = Writing::new()?;
         let root = TempRoot::new()?;
-        let (pool, receiver) = pool(Scratch::with_pack_budget(root.path(), 0));
-        let mut damaged = partial(&pool, b"damaged")?;
-        let intact = partial(&pool, b"intact")?;
+        let (pool, receiver) = pool(&w, Scratch::with_pack_budget(root.path(), 0));
+        let mut damaged = partial(&w, &pool, b"damaged")?;
+        let intact = partial(&w, &pool, b"intact")?;
         damage(&mut damaged)?;
         drop(receiver);
 
@@ -275,19 +302,73 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_pack_brings_the_keys_of_its_originals() -> Result<()> {
+        let w = Writing::new()?;
+        let root = TempRoot::new()?;
+        let (pool, mut receiver) = pool(&w, Scratch::with_pack_budget(root.path(), 64 << 20));
+        let partials = (0..3)
+            .map(|i| partial(&w, &pool, &[i]))
+            .collect::<Result<Vec<_>>>()?;
+        let mut keys = partials
+            .iter()
+            .map(|pack| {
+                let keys = pack.proposal.keys.as_ref().context("Missing key")?;
+                Ok(keys
+                    .keys()
+                    .first()
+                    .context("Missing key")?
+                    .as_bytes()
+                    .to_vec())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        send(&pool, partials, || Ok(()))?;
+        let merged = receiver.try_recv()?;
+        assert!(receiver.try_recv().is_err());
+        let proposal = &merged.proposal;
+        assert_eq!(proposal.entries.len(), 3);
+        let mut brought = proposal
+            .keys
+            .as_ref()
+            .context("Missing merged keys")?
+            .keys()
+            .iter()
+            .map(|key| key.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        keys.sort();
+        brought.sort();
+        assert_eq!(brought, keys);
+        assert_eq!(proposal.len, padme(proposal.body_len)?);
+        assert!(proposal.entries.iter().all(|entry| entry.seq == 0));
+        merged.claims.release();
+        assert!(!receiver.lost());
+        Ok(())
+    }
+
+    #[test]
     fn a_single_source_batch_keeps_its_pack_and_copied_sources_release_memory() -> Result<()> {
+        let w = Writing::new()?;
         let root = TempRoot::new()?;
         let scratch = Scratch::with_pack_budget(root.path(), 64 << 20);
-        let (pool, mut receiver) = pool(scratch.clone());
+        let (pool, mut receiver) = pool(&w, scratch.clone());
         let partials = (0..5)
-            .map(|i| partial(&pool, &[i]))
+            .map(|i| partial(&w, &pool, &[i]))
             .collect::<Result<Vec<_>>>()?;
         let original = partials.first().context("Missing original")?.proposal.hash;
+        let original_len =
+            usize::try_from(partials.first().context("Missing original")?.proposal.len)?;
+        let encoding_len = partials
+            .first()
+            .and_then(|pack| pack.proposal.entries.first())
+            .context("Missing encoding")?
+            .digest
+            .len;
+        let merged_len = usize::try_from(padme(SALT_LEN + 2 * encoding_len)?)?;
         let batches = [vec![0], vec![1, 2], vec![3, 4]]
             .into_iter()
             .map(|sources| Batch {
                 len: 0,
                 encodings: sources.len(),
+                session: 0,
                 sources,
             })
             .collect();
@@ -295,9 +376,12 @@ mod tests {
         let calls = Cell::new(0);
         send_batches(&pool, partials, batches, &|| {
             if calls.get() == 2 {
-                // Two originals were replaced by one output with just one salt.
-                // The next output has reserved only its salt so far.
-                assert_eq!(scratch.pack_memory_left(), before);
+                // Two originals were replaced by one padded output. The next
+                // output has reserved only its salt so far.
+                assert_eq!(
+                    scratch.pack_memory_left(),
+                    before + 2 * original_len - merged_len - usize::try_from(SALT_LEN).unwrap_or(0)
+                );
             }
             calls.set(calls.get() + 1);
             Ok(())

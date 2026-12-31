@@ -5,12 +5,86 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use super::{FINISH_TERM, Format1Writer, MAX_RECIPIENTS, OUTRANKED, State, TermChange};
 use crate::format1::{
-    hpke::{Role, SessionWrap},
+    hpke::{Role, SessionWrap, Slot},
     kem::RecipientKey,
     sign::BackupId,
     text::{Fingerprint, KeyFile, WriterCredential},
-    tree::{Epoch, SessionIdent},
+    tree::{Epoch, FounderRoot, Generation, SessionIdent},
 };
+
+/// Membership state of a recipient in the working catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipientState {
+    Adding,
+    Active,
+    Removing,
+}
+
+impl RecipientState {
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Adding => "being added",
+            Self::Active => "active",
+            Self::Removing => "being removed",
+        }
+    }
+}
+
+pub(crate) struct Person {
+    pub id: i64,
+    pub key: RecipientKey,
+    pub role: Option<Role>,
+    pub state: RecipientState,
+    pub slot: Option<Slot>,
+}
+
+impl super::super::SqliteCatalog {
+    pub(crate) fn can_replace_writer(&self) -> Result<()> {
+        State::require(&*self.pool.get()?)?.require_ready()?;
+        Ok(())
+    }
+
+    pub(crate) fn people(&self) -> Result<Vec<Person>> {
+        let db = self.pool.get()?;
+        let mut stmt = db.prepare_cached(
+            "SELECT recipient_id,public_key,role,state,slot FROM Recipients ORDER BY recipient_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let role = row.get::<_, u8>(2)?;
+            let state = match row.get_ref(3)?.as_str()? {
+                "active" => RecipientState::Active,
+                "pending" => RecipientState::Adding,
+                "removing" => RecipientState::Removing,
+                _ => anyhow::bail!("Invalid recipient state"),
+            };
+            let role = if id == 0 {
+                ensure!(
+                    role == 0 && state == RecipientState::Active,
+                    "Invalid founding recipient"
+                );
+                None
+            } else {
+                Some(recipient_role(role)?)
+            };
+            result.push(Person {
+                id,
+                role,
+                state,
+                key: RecipientKey::parse(row.get_ref(1)?.as_blob()?)?,
+                slot: row
+                    .get::<_, Option<Vec<u8>>>(4)?
+                    .as_deref()
+                    .map(Slot::parse)
+                    .transpose()?,
+            });
+        }
+        Ok(result)
+    }
+}
 
 /// Rewrap answer fields already decoded by the caller. The host can check
 /// their coverage and binding. The recipient's test restore checks the wraps.
@@ -70,12 +144,20 @@ impl Format1Writer<'_> {
     /// Refuses a stale writer, a recipient that is not pending, or unavailable
     /// founder or co-owner wraps.
     pub fn sessions_to_rewrap(&self, id: i64) -> Result<(Fingerprint, Vec<MissingSession>)> {
+        self.missing_page(id, i64::MAX)
+    }
+
+    pub(crate) fn missing_page(
+        &self,
+        id: i64,
+        limit: i64,
+    ) -> Result<(Fingerprint, Vec<MissingSession>)> {
         let mut db = self.catalog.pool.get()?;
         let tx = db.transaction()?;
         self.state(&tx)?;
         let (key, _) = pending(&tx, id)?;
-        let mut missing = tx.prepare_cached(MISSING)?;
-        let mut sessions = missing.query([id])?;
+        let mut missing = tx.prepare_cached(&format!("{MISSING} LIMIT ?2"))?;
+        let mut sessions = missing.query([id, limit])?;
         let mut wraps = tx.prepare_cached(
             "SELECT r.public_key,w.enc,w.wrapped FROM Recipients r
              LEFT JOIN SessionWraps w ON w.recipient_id=r.recipient_id AND w.session_id=?1
@@ -134,6 +216,46 @@ impl Format1Writer<'_> {
             rotate(tx, state, &self.credential, Some(id))?;
             Ok(())
         })
+    }
+
+    /// Save a page under the writer lock without granting the pending recipient a slot.
+    pub(crate) fn save_wrap_page(
+        &self,
+        id: i64,
+        page: &[(SessionIdent, SessionWrap)],
+    ) -> Result<()> {
+        self.transaction(|tx, _| {
+            pending(tx, id)?;
+            let mut session =
+                tx.prepare_cached("SELECT session_id FROM Sessions WHERE ident=?1")?;
+            for (ident, wrap) in page {
+                let session = session.query_one([ident.as_bytes()], |r| r.get(0))?;
+                insert_wrap(tx, session, id, wrap)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Issue the next term even when retrying an interrupted co-owner removal.
+    pub(crate) fn replacement(&self, founder: &FounderRoot) -> Result<WriterCredential> {
+        let db = self.catalog.pool.get()?;
+        let state = State::require(&db)?.require_unblocked()?;
+        ensure!(
+            state.matches(&self.credential) && !self.outranked,
+            "{OUTRANKED}"
+        );
+        ensure!(
+            state.backup.matches(founder.identity()?.backup()),
+            "Removing a co-owner requires the founding recovery phrase"
+        );
+        let high: i64 =
+            db.query_one(super::publications::GENERATION_HIGHWATER, [], |r| r.get(0))?;
+        let first = Generation::new(state.first.get().max(u64::try_from(high)?))?.next()?;
+        Ok(founder.issue_writer(
+            state.term.next()?,
+            crate::format1::random::term_salt()?,
+            first,
+        )?)
     }
 
     /// Rotate the catalog keys and reissue slots for all active recipients.
@@ -304,7 +426,7 @@ fn rotate(
         let slot = writer.seal_slot(&key, recipient_role(row.get(2)?)?, epoch)?;
         update.execute(params![row.get::<_, i64>(0)?, slot.as_bytes()])?;
     }
-    State { epoch, ..state }.write(tx)?;
+    super::install_certificate(tx, writer.certificate(), epoch)?;
     super::super::images::invalidate_grants(tx)?;
     Ok(epoch)
 }

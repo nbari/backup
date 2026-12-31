@@ -128,13 +128,10 @@ them as serde escapes them.
 `--json` prints one object and nothing else on standard output, also with
 `-q`, with the same exit status. On an error before the object (a missing
 backup, a busy or unreadable catalog, a wrong command line) standard output
-is empty. `schema` is 1; a change of a field's name or
-meaning takes a new number. Numbers are JSON numbers and a fact the catalog
+is empty. A change of a field's name or meaning takes a new schema number. Numbers are JSON numbers and a fact the catalog
 does not have is `null`, never left out. At a destination that is detached
-or was never enrolled the four coverage numbers are `null` also where it
-holds the latest version on record; an earlier build of this step gave `0`
-owed there. The fields are listed in the
-README; the test `the_json_object_is_the_documented_one` compares the whole
+or was never enrolled the four coverage numbers are `null`. The fields are
+listed in [Monitoring](../monitoring.md); the test `the_json_object_is_the_documented_one` compares the whole
 object for a catalog written row by row.
 
 ## What it does not do
@@ -145,7 +142,7 @@ object for a catalog written row by row.
 - It keeps no log of failed runs and adds nothing to the catalog: no format
   change.
 - It takes no writer lock. The shared reader lock excludes live rollback.
-- It asks for no mnemonic and uses no scratch; the catalog and the key cache
+- It asks for no mnemonic and uses no scratch; the catalog and the writer file
   are left as they are. As the first reader it can create the empty file of
   the readers' lock (`{name}.read`, kept for the next reader), and beside a
   catalog in write-ahead-log mode `SQLite` can make the shared-memory file

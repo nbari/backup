@@ -1,5 +1,7 @@
-//! Format 1 writer state beside the running CLI's existing format.
+//! Catalog identity, public term evidence and the locked writer.
 
+mod identity;
+mod loss;
 mod people;
 pub(crate) mod publications;
 mod sessions;
@@ -19,8 +21,14 @@ use crate::{
     },
 };
 
-pub use people::{MissingSession, SessionGrant};
-pub use sessions::{Format1Pack, Format1PackWriter, Format1Session};
+pub(crate) use identity::{initialize_in, install_certificate};
+pub use people::{MissingSession, RecipientState, SessionGrant};
+pub(in crate::db::sqlite) use sessions::record_new_keys;
+#[cfg(test)]
+pub(in crate::db::sqlite) use sessions::{Boundary, probe};
+#[cfg(test)]
+pub use sessions::{Format1Pack, Format1PackWriter};
+pub use sessions::{NewKeys, PackKeySealer, SessionRecord, SessionSealer};
 
 pub(super) const MAX_RECIPIENTS: usize = 16;
 
@@ -50,7 +58,7 @@ impl TermChange {
     fn new(recipient: i64, writer: &WriterCredential) -> Self {
         Self {
             recipient,
-            certificate: blake3::hash(writer.certificate().signature().as_bytes()),
+            certificate: writer.certificate().description_digest(),
         }
     }
 }
@@ -108,13 +116,17 @@ impl State {
     }
 
     fn from_writer(writer: &WriterCredential, epoch: Epoch) -> Self {
+        Self::from_certificate(writer.certificate(), epoch)
+    }
+
+    fn from_certificate(cert: &crate::format1::sign::CertifiedTerm, epoch: Epoch) -> Self {
         Self {
-            backup: *writer.backup(),
-            term: writer.term(),
-            salt: *writer.certificate().salt(),
-            first: writer.certificate().first_generation(),
+            backup: *cert.identity().backup(),
+            term: cert.term(),
+            salt: *cert.salt(),
+            first: cert.first_generation(),
             epoch,
-            writer_digest: writer_digest(writer),
+            writer_digest: blake3::hash(cert.writer_key().as_bytes()),
             change: None,
             outranked: false,
         }
@@ -167,38 +179,21 @@ impl SqliteCatalog {
         after_key_file: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.ensure_writer_lock(lock)?;
-        let state = State::from_writer(&writer, Epoch::new(1)?);
-        ensure!(
-            state.term.get() == 1 && state.first.get() == 1,
-            "Expected the first format 1 term"
-        );
         let mut db = self.pool.get()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            State::read(&tx)?.is_none(),
-            "Format 1 writer state already exists"
-        );
+        initialize_in(&tx, &writer, now)?;
         let path = self.format1_key_path();
         match path.symlink_metadata() {
             Ok(_) => {
                 let existing = KeyFile::load(&path)?;
                 ensure!(
-                    state.matches(existing.current()),
+                    State::require(&tx)?.matches(existing.current()),
                     "A different format 1 key file exists"
                 );
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        tx.execute(
-            "INSERT INTO Recipients(recipient_id, suite, public_key, role, added_at)
-             VALUES(0,1,?1,0,?2)",
-            params![
-                writer.certificate().identity().recipient_key().as_bytes(),
-                now
-            ],
-        )?;
-        state.write(&tx)?;
         KeyFile::new(writer, None)?.save(&path)?;
         after_key_file()?;
         tx.commit()?;
@@ -216,7 +211,7 @@ impl SqliteCatalog {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state = State::require(&tx)?;
         let path = self.format1_key_path();
-        let file = KeyFile::load(&path)?;
+        let file = crate::engine::wkey::load_writer(&path)?;
         let (current, previous) = file.into_credentials();
         let (credential, outranked) = if state.matches(&current) {
             (current, false)
@@ -250,7 +245,7 @@ impl SqliteCatalog {
         self.db_path.with_extension("writer")
     }
 
-    pub(super) fn ensure_writer_lock(&self, lock: &CatalogLock) -> Result<()> {
+    pub(crate) fn ensure_writer_lock(&self, lock: &CatalogLock) -> Result<()> {
         let covered = self
             .db_path
             .parent()
@@ -287,6 +282,10 @@ pub struct Format1Writer<'a> {
 }
 
 impl Format1Writer<'_> {
+    pub(crate) fn catalog(&self) -> &SqliteCatalog {
+        self.catalog
+    }
+
     /// Get the credential only while this writer can write.
     ///
     /// # Errors

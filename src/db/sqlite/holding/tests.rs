@@ -2,7 +2,8 @@ use super::*;
 use crate::{
     db::sqlite::{
         ManifestChunk, ScanRecord, ScannedFile, SqliteCatalog,
-        tests::{idents_of, restored, vm_steps},
+        packs::insert_test_key,
+        tests::{credit, idents_of, raise_generation, restored, vm_steps},
     },
     storage::PackHash,
     utils::{chunk::ChunkHash, hash::ContentId},
@@ -100,21 +101,18 @@ fn pack_in_states<'a>(
         "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, ?2, 100, 100)",
         params![pack, pack_hash(pack).as_bytes().as_slice()],
     )?;
-    tx.execute(
-        "INSERT INTO Keys (key_id, ident, kind) VALUES (?1, ?2, 'pack')",
-        params![pack, [pack; 16].as_slice()],
-    )?;
+    insert_test_key(&tx, i64::from(pack), [pack; 16])?;
     for (seq, &chunk) in (0_i64..).zip(chunks) {
         let enc_id: i64 = tx.query_row(
             "INSERT INTO Encodings (chunk_id, key_id, seq, codec, enc_len, enc_hash)
-             SELECT chunk_id, ?1, ?2, 0, 21, zeroblob(32) FROM Chunks WHERE hash = ?3
+             SELECT chunk_id, ?1, ?2, 0, 17, zeroblob(32) FROM Chunks WHERE hash = ?3
              RETURNING enc_id",
             params![pack, seq, chunk_hash(chunk).as_bytes().as_slice()],
             |row| row.get(0),
         )?;
         tx.execute(
             "INSERT INTO PackEntries (pack_id, offset, enc_id) VALUES (?1, ?2, ?3)",
-            params![pack, 16 + seq * 21, enc_id],
+            params![pack, 16 + seq * 17, enc_id],
         )?;
     }
     for (dest, generation, state) in copies {
@@ -124,23 +122,6 @@ fn pack_in_states<'a>(
             params![pack, dest, state, generation],
         )?;
     }
-    tx.commit()?;
-    Ok(())
-}
-
-fn ack(conn: &Connection, dest: i64, generation: i64) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL WHERE dest_id = ?1",
-        [dest],
-    )?;
-    tx.execute(
-        "UPDATE Destinations SET floor_gen = ?2, floor_head = zeroblob(32) WHERE dest_id = ?1",
-        params![dest, generation],
-    )?;
-    tx.execute("UPDATE DestinationAttempts SET acked_gen = ?2, acked_state_digest = zeroblob(32) WHERE dest_id = ?1",
-        params![dest, generation],
-    )?;
     tx.commit()?;
     Ok(())
 }
@@ -279,7 +260,7 @@ fn incremental_holding_agrees_with_the_set_query_and_definition() -> Result<()> 
             let v = catalog.create_version()?;
             if rng.random_bool(0.6) {
                 generation += 1;
-                conn.execute("UPDATE Generations SET catalog_gen = ?1", [generation])?;
+                raise_generation(&catalog, generation)?;
             }
             let a = rng.random_range(1..=4);
             let b = rng.random_range(1..=4);
@@ -297,7 +278,7 @@ fn incremental_holding_agrees_with_the_set_query_and_definition() -> Result<()> 
             pack_in_states(&catalog, next, &[a, b], copies)?;
             let mut lost = Vec::new();
             for &d in &dests {
-                ack(&conn, d, rng.random_range(1..=generation + 1))?;
+                credit(&catalog, d, rng.random_range(1..=generation + 1))?;
                 if rng.random_bool(0.4) && assert_loss(&catalog, rng.random_range(1..=next), d)? {
                     lost.push(d);
                 }
@@ -358,7 +339,7 @@ fn empty_version_and_chunks_without_encodings() -> Result<()> {
         BTreeMap::from([((empty, 1), 1), ((empty, 2), 1), ((empty, 3), 1)])
     );
     for dest in 1..=3 {
-        ack(&conn, dest, 1)?;
+        credit(&catalog, dest, 1)?;
         assert!(sealed(&conn, empty, dest)?);
     }
     let missing = scan(&catalog, &[(b"/ab", "ab")])?;
@@ -387,8 +368,8 @@ fn pack_loss_atomically_revokes_or_delays_seals() -> Result<()> {
     let late = scan(&catalog, &[(b"/file", "a")])?;
     let same = scan(&catalog, &[(b"/file", "a")])?;
     let conn = catalog.pool.get()?;
-    ack(&conn, 1, 1)?;
-    ack(&conn, 2, 1)?;
+    credit(&catalog, 1, 1)?;
+    credit(&catalog, 2, 1)?;
     for v in [early, late, same] {
         assert!(sealed(&conn, v, 1)?);
         assert_eq!(
@@ -418,14 +399,16 @@ fn pack_loss_atomically_revokes_or_delays_seals() -> Result<()> {
     assert!(sealed(&conn, early, 2)?);
 
     // Deletions can leave a conservative bound when the preceding version
-    // is held. A destination without it gets the exact threshold.
+    // is held. A destination without it gets the exact threshold: the
+    // generation after the acknowledged one, which the version needs.
     let empty = scan(&catalog, &[])?;
     assert_eq!(holdings(&conn)?.get(&(empty, 1)), Some(&3));
-    assert_eq!(holdings(&conn)?.get(&(empty, 3)), Some(&1));
+    assert_eq!(holdings(&conn)?.get(&(empty, 3)), Some(&2));
+    assert_eq!(definition(&conn, empty, 3)?, Some(2));
     assert_eq!(version_chunks_gen(&conn, empty, 1)?, Some(0));
     assert_eq!(definition(&conn, late, 1)?, Some(3));
     assert_eq!(definition(&conn, early, 1)?, None);
-    ack(&conn, 1, 3)?;
+    credit(&catalog, 1, 3)?;
     assert!(sealed(&conn, late, 1)?);
     assert!(!sealed(&conn, early, 1)?);
 
@@ -459,12 +442,12 @@ fn latest_catalog_requires_credit_for_the_surviving_pack_copy() -> Result<()> {
     pack(&catalog, 1, &[1], &[(1, 1)])?;
     let older = scan(&catalog, &[(b"/file", "a")])?;
     let latest = scan(&catalog, &[(b"/file", "a")])?;
-    ack(&conn, 1, 1)?;
-    ack(&conn, 2, 1)?;
+    credit(&catalog, 1, 1)?;
+    credit(&catalog, 2, 1)?;
     assert!(sealed(&conn, latest, 1)?);
     assert_eq!(catalog.without_latest_catalog(&[1, 2, 3])?, [3]);
 
-    conn.execute("UPDATE Generations SET catalog_gen = 1", [])?;
+    raise_generation(&catalog, 1)?;
     pack(&catalog, 2, &[1], &[(1, 2)])?;
     catalog.record_pack_lost(pack_hash(1), 1)?;
     for version in [older, latest] {
@@ -474,17 +457,17 @@ fn latest_catalog_requires_credit_for_the_surviving_pack_copy() -> Result<()> {
     }
     assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [1]);
 
-    conn.execute("UPDATE Generations SET catalog_gen = 2", [])?;
-    ack(&conn, 1, 2)?;
+    raise_generation(&catalog, 2)?;
+    credit(&catalog, 1, 2)?;
     assert!(sealed(&conn, older, 1)?);
     assert!(sealed(&conn, latest, 1)?);
     assert_eq!(catalog.without_latest_catalog(&[1, 2])?, [] as [i64; 0]);
 
-    conn.execute("UPDATE Generations SET catalog_gen = 3", [])?;
+    raise_generation(&catalog, 3)?;
     let unfinished = catalog.create_version()?;
     assert_eq!(definition(&conn, unfinished, 1)?, None);
-    ack(&conn, 1, 3)?;
-    ack(&conn, 2, 3)?;
+    credit(&catalog, 1, 3)?;
+    credit(&catalog, 2, 3)?;
     assert!(sealed(&conn, older, 1)?);
     assert!(sealed(&conn, latest, 1)?);
     assert!(!sealed(&conn, latest, 2)?);
@@ -543,9 +526,9 @@ fn losing_a_pack_visits_each_entry_of_a_shared_attribute_set_once() -> Result<()
              VALUES (1, 1, 1, 1, 1, 'linux');
              INSERT INTO HeldVersions (version_id, dest_id, seal_gen) VALUES (1, 1, 1), (1, 2, 1);
              INSERT INTO Paths VALUES (1, x'2f');
-             INSERT INTO AttributeSets VALUES (1, zeroblob(32), x'01');
-             INSERT INTO Keys (key_id, ident, kind) VALUES (1, zeroblob(16), 'pack');",
+             INSERT INTO AttributeSets VALUES (1, zeroblob(32), x'01');",
         )?;
+        insert_test_key(&conn, 1, [0; 16])?;
         conn.execute(
             "WITH RECURSIVE ids(id) AS (VALUES (1) UNION ALL SELECT id + 1 FROM ids WHERE id < ?1)
              INSERT INTO Chunks SELECT id, randomblob(32), 65537 FROM ids",

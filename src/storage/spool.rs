@@ -99,10 +99,6 @@ impl Scratch {
         &self.directory
     }
 
-    pub(crate) fn memory_limit(&self) -> usize {
-        self.in_memory
-    }
-
     /// Objects are kept in files of `directory`, which is checked: a file
     /// without a name is made there and dropped, so a directory that is not
     /// there or cannot be written to is told before any work is done.
@@ -406,31 +402,6 @@ impl Spool {
             return share.grow(bytes, needed);
         }
         true
-    }
-
-    /// Append one complete encoding at the committed end of a pack. On
-    /// failure the digest and logical length still describe its valid prefix.
-    /// Pack encodings always use positional writes, so a partial write can
-    /// be overwritten on retry and any tail past the digest stays unread.
-    pub(crate) fn append_encoding(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.body {
-            Body::Memory(held, Some(share))
-                if held.len().saturating_add(bytes.len()) <= share.len =>
-            {
-                held.extend_from_slice(bytes);
-            }
-            Body::Memory(held, _) => {
-                let file = self.scratch.file()?;
-                file.write_all_at(held, 0)
-                    .and_then(|()| file.write_all_at(bytes, offset))
-                    .map_err(|err| self.scratch.trouble(err))?;
-                self.body = Body::File(file);
-            }
-            Body::File(file) => file
-                .write_all_at(bytes, offset)
-                .map_err(|err| self.scratch.trouble(err))?,
-        }
-        self.digest_bytes(bytes)
     }
 
     fn digest_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {

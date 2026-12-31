@@ -4,16 +4,16 @@ use crate::{
         globals::GlobalArgs,
     },
     engine::recipients::parse_phrase,
-    utils::{crypto::content_keypair, recipient::recipient_string},
+    format1::{tree::Root, words::Words},
 };
 use anyhow::{Result, anyhow};
-use bip39::{Language, Mnemonic};
 use std::io::Write;
 use zeroize::Zeroizing;
 
 /// What the recipient is told to do with the line.
-const ADVICE: &str = "Give this line to the owner of the backup. Keep your phrase offline; \
-                      never type it on their machine.";
+const ADVICE: &str = "Give the backup-recipient line to the owner of the backup, and compare the \
+                      fingerprint with them another way, such as by phone. Keep your phrase \
+                      offline; never type it on their machine.";
 
 /// Handle the recipient action.
 ///
@@ -41,24 +41,22 @@ fn handle_to(
     out: &mut impl Write,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<()> {
-    let phrase = if new {
-        let mnemonic = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
-        let phrase = Zeroizing::new(mnemonic.to_string());
+    let words = if new {
+        let words = Words::generate()?;
         print_recovery_phrase(
             out,
-            &phrase,
-            "Write these words down and keep them off this machine. You need them to use \
-             this recipient's access.",
+            words.to_text()?.expose(),
+            "Write these words down and keep them off this machine. You need them to use this recipient's access.",
         )?;
         writeln!(out)?;
-        phrase
+        words
     } else {
-        ask()?
+        parse_phrase(&ask()?)?
     };
-    let mnemonic = parse_phrase(&phrase)?;
-    let (_, public_key) = content_keypair(&mnemonic)?;
-    writeln!(out, "{}", recipient_string(&public_key))?;
+    let key = Root::from_words(words)?.recipient_key()?;
+    writeln!(out, "{}", key.to_recipient_text()?)?;
     if !quiet {
+        writeln!(out, "Fingerprint: {}", key.fingerprint())?;
         writeln!(out, "{ADVICE}")?;
     }
     out.flush()?;
@@ -79,10 +77,9 @@ fn ask_own_phrase() -> Result<Zeroizing<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::recipient::parse_recipient;
+    use crate::format1::kem::RecipientKey;
 
-    const PHRASE: &str =
-        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
 
     fn given(phrase: &str) -> impl FnOnce() -> Result<Zeroizing<String>> {
         let phrase = Zeroizing::new(phrase.to_string());
@@ -98,11 +95,17 @@ mod tests {
         let out = String::from_utf8(out)?;
         let mut lines = out.lines();
         let line = lines.next().ok_or_else(|| anyhow!("nothing printed"))?;
-        let (_, public_key) =
-            content_keypair(&Mnemonic::parse_in_normalized(Language::English, PHRASE)?)?;
-        assert_eq!(parse_recipient(line)?, public_key);
+        let public_key = Root::from_words(parse_phrase(PHRASE)?)?.recipient_key()?;
+        assert_eq!(
+            RecipientKey::from_recipient_text(line)?.as_bytes(),
+            public_key.as_bytes()
+        );
+        assert_eq!(
+            lines.next(),
+            Some(format!("Fingerprint: {}", public_key.fingerprint()).as_str())
+        );
         assert_eq!(lines.next(), Some(ADVICE));
-        assert!(!out.contains("legal"), "{out}");
+        assert!(!out.contains("legal"));
 
         // Quiet: the line alone.
         let mut quiet = Vec::new();
@@ -120,17 +123,19 @@ mod tests {
         let phrase = out
             .lines()
             .find_map(|line| line.strip_prefix("[ ")?.strip_suffix(" ]"))
-            .ok_or_else(|| anyhow!("no phrase printed: {out}"))?;
-        assert_eq!(phrase.split_whitespace().count(), 12);
+            .ok_or_else(|| anyhow!("no phrase printed"))?;
+        assert_eq!(phrase.split_whitespace().count(), 24);
         assert!(out.contains("You need them to use this recipient's access."));
         assert!(!out.contains("this backup"));
-        let (_, public_key) =
-            content_keypair(&Mnemonic::parse_in_normalized(Language::English, phrase)?)?;
+        let public_key = Root::from_words(parse_phrase(phrase)?)?.recipient_key()?;
         let line = out
             .lines()
             .find(|line| line.starts_with("backup-recipient-"))
-            .ok_or_else(|| anyhow!("no recipient string: {out}"))?;
-        assert_eq!(parse_recipient(line)?, public_key);
+            .ok_or_else(|| anyhow!("no recipient string"))?;
+        assert_eq!(
+            RecipientKey::from_recipient_text(line)?.as_bytes(),
+            public_key.as_bytes()
+        );
         Ok(())
     }
 

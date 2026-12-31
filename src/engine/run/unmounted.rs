@@ -99,7 +99,7 @@ pub(super) fn walk_unread(
     }
 }
 
-/// The check before the command line can create or tidy the key cache.
+/// The check before the command line can restore the writer file.
 pub(crate) fn check_before_keys(lock: &CatalogLock, accept: &[PathBuf], carry: bool) -> Result<()> {
     if !carry {
         let catalog = lock.read_catalog()?;

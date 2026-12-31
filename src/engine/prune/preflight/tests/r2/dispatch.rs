@@ -12,21 +12,20 @@ async fn another_barrier_pass_does_not_retry_a_locked_head() -> Result<()> {
         .into_iter()
         .find(|at| at.kind == DestinationKind::Filesystem)
         .context("disk")?;
-    let older = catalog
-        .retained_closures(disk.id)?
+    let older = crate::engine::prune::testing::witnesses(&catalog, disk.id)?
         .last()
         .context("older witness")?
-        .publication
         .generation;
-    catalog.invalidate_retained(disk.id, older)?;
-    let requests = Arc::new(AtomicUsize::new(0));
+    catalog.advance_prune_barrier(disk.id, older + 1)?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     answers(move |request, _| {
         let name = deleted_name(request)?;
-        name.contains("/heads/").then(|| {
-            seen.fetch_add(1, Ordering::Relaxed);
-            locked(name)
-        })
+        if !name.contains("/heads/") {
+            return None;
+        }
+        seen.lock().ok()?.push(name.to_owned());
+        Some(locked(name))
     });
 
     let (result, summary) = fx.prune(None, 0).await?;
@@ -43,10 +42,16 @@ async fn another_barrier_pass_does_not_retry_a_locked_head() -> Result<()> {
         .context("R2 report")?;
     assert_eq!(remote.heads, 0, "{summary:?}");
     // The disk can only remove its two old heads on the second pass.
+    // Its replacement went to R2 as well and made a second head old there.
+    let asked = requests
+        .lock()
+        .map_err(|_| anyhow::anyhow!("requests"))?
+        .clone();
+    assert_eq!(cleaned.heads, 2, "{summary:?}");
     assert_eq!(
-        (cleaned.heads, requests.load(Ordering::Relaxed)),
-        (2, 1),
-        "{summary:?}"
+        asked.iter().collect::<BTreeSet<_>>().len(),
+        asked.len(),
+        "a locked head was tried twice: {asked:?}"
     );
     let ident = catalog
         .destinations()?
@@ -54,13 +59,14 @@ async fn another_barrier_pass_does_not_retry_a_locked_head() -> Result<()> {
         .find(|at| at.target == fx.target)
         .and_then(|at| at.ident)
         .context("R2 marker")?;
-    let pending = catalog.delete_intents_name_page(ident, None, 2)?;
-    let [head] = pending.as_slice() else {
-        anyhow::bail!("expected the locked head to remain pending: {pending:?}");
-    };
-    let name = format!("{}/{}/{}", fx.prefix, fx.namespace, head.name);
-    assert!(matches!(head.key, ObjectKey::Head(_)) && !head.confirmed);
-    assert!(objects(cloud(), &name).contains_key(&name));
+    let pending = catalog.delete_intents_name_page(ident, None, 10)?;
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    for head in &pending {
+        let name = format!("{}/{}/{}", fx.prefix, fx.namespace, head.name);
+        assert!(matches!(head.key, ObjectKey::Format1Head(_)) && !head.confirmed);
+        assert!(asked.contains(&name));
+        assert!(objects(cloud(), &name).contains_key(&name));
+    }
     Ok(())
 }
 
@@ -68,6 +74,14 @@ async fn another_barrier_pass_does_not_retry_a_locked_head() -> Result<()> {
 async fn locked_heads_do_not_hide_a_pack_delete_denial() -> Result<()> {
     let _guard = BUCKET.lock().await;
     let fx = history(&["cloud"]).await?;
+    // The first prune removes the old heads and leaves the delete of a pack
+    // that no later head needs.
+    answers(|request, state| state.r2_rule(request, |key| key.contains("/packs/")));
+    fx.prune(None, 2).await?.0?;
+    for bytes in [b"fourth".as_slice(), b"fifth"] {
+        fs::write(&fx.file, bytes)?;
+        fx.run().await?;
+    }
     answers(|request, _| {
         let name = deleted_name(request)?;
         if name.contains("/heads/") {
@@ -76,7 +90,7 @@ async fn locked_heads_do_not_hide_a_pack_delete_denial() -> Result<()> {
         name.contains("/packs/")
             .then(|| Reply::error(403, "AccessDenied").into())
     });
-    let (result, summary) = fx.prune(None, 2).await?;
+    let (result, summary) = fx.prune(None, 0).await?;
     let remote = summary
         .destinations
         .iter()
@@ -110,7 +124,7 @@ async fn a_lock_on_the_first_page_does_not_stop_later_pages() -> Result<()> {
         .context("R2")?;
     let ident = dest.ident.context("marker")?;
     let store = open_store(&dest, &fx.namespace, None)?;
-    let cache = wkey::cached_keys(&fx.config, "t")?;
+    let cache = fx.catalog()?.prune_writer()?;
     // Three journal pages in name order, all under the same fence.
     let pieces = (0..2005_u32)
         .map(|id| {
@@ -128,14 +142,7 @@ async fn a_lock_on_the_first_page_does_not_stop_later_pages() -> Result<()> {
     let refused = first.clone();
     answers(move |request, state| state.r2_rule(request, |key| key == refused));
     cloud().state().log.clear();
-    crate::engine::prune::delete::resume_family(
-        &catalog,
-        &dest,
-        &store,
-        &cache.catalog_key,
-        "piece",
-    )
-    .await?;
+    crate::engine::prune::delete::resume_family(&catalog, &dest, &store, &cache, "piece").await?;
     let posts = cloud()
         .state()
         .log

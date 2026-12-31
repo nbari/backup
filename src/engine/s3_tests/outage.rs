@@ -4,7 +4,7 @@ use crate::{
     db::sqlite::SqliteCatalog,
     engine::{
         create::{CreateBackupRequest, created},
-        run::{DestinationOutcome, run_with_probes},
+        run::{DestinationOutcome, run_reported},
         testing::TempRoot,
     },
     storage::s3::mock::{self, Answer, RETRY_TIME, Reply, RetryTime},
@@ -122,12 +122,11 @@ async fn exercise(fault: Fault, cli: Option<bool>) -> Result<()> {
     if let Some(quiet) = cli {
         return run_cli(&cfg, &prefix, time, fault, quiet).await;
     }
-    let mut probes = Vec::new();
-    let result = RETRY_TIME
-        .scope(time.clone(), async {
-            run_with_probes(run_request(&cfg)?, &mut probes, Some(warn), None, false).await
-        })
-        .await?;
+    let result = run_during_outage(&cfg, &time).await?;
+    assert_eq!(
+        result.publication_refusal.is_some(),
+        matches!(fault, Fault::BeforeAdmission | Fault::Dead)
+    );
     let remote = result
         .destinations
         .iter()
@@ -188,6 +187,29 @@ async fn exercise(fault: Fault, cli: Option<bool>) -> Result<()> {
         quiet_repeat(&cfg, &src, &prefix, result.version).await?;
     }
     Ok(())
+}
+
+async fn run_during_outage(
+    cfg: &Path,
+    time: &Arc<RetryTime>,
+) -> Result<crate::engine::run::RunBackupResult> {
+    let mut probes = Vec::new();
+    let mut result = None;
+    RETRY_TIME
+        .scope(time.clone(), async {
+            run_reported(
+                run_request(cfg)?,
+                &mut probes,
+                Some(warn),
+                None,
+                (true, false),
+                None,
+                &mut result,
+            )
+            .await
+        })
+        .await?;
+    result.context("missing run report")
 }
 
 async fn run_cli(

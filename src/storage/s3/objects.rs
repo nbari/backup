@@ -8,8 +8,8 @@ use super::{
     proof_xml::{Field, INVALID_LISTING, check_listing},
 };
 use crate::storage::{
-    BlobStore, CatalogObjects, Generation, InventoryEntry, ObjectFamily, ObjectKey, ObjectMeta,
-    PACK_DIR, PackHash, pack_listing, spool::Spooled,
+    BlobStore, CatalogObjects, InventoryEntry, ObjectFamily, ObjectKey, ObjectMeta, PACK_DIR,
+    PackHash, pack_listing, spool::Spooled,
 };
 use crate::utils::hash::BlobDigest;
 use anyhow::Result;
@@ -47,11 +47,6 @@ impl S3Store {
 }
 
 impl BlobStore for S3Store {
-    async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
-        super::write::replaceable(key)?;
-        self.replace(key, &Spooled::of(bytes.to_vec())).await
-    }
-
     async fn get(&self, key: &ObjectKey, range: Option<Range<u64>>) -> Result<Vec<u8>> {
         self.read(key, range).await
     }
@@ -67,10 +62,6 @@ impl BlobStore for S3Store {
         sink: W,
     ) -> Result<W> {
         self.read_range_into(key, range, sink).await
-    }
-
-    async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        self.replace(key, blob).await
     }
 
     async fn get_whole_into<W: Write + Send + 'static>(
@@ -138,25 +129,6 @@ impl BlobStore for S3Store {
         true
     }
 
-    async fn highest(&self) -> Result<Option<Generation>> {
-        let what = Listing("the heads");
-        let root = self.root();
-        let mut highest = None;
-        self.list(&root.heads(), self.inner.policy.page, &what, |entry| {
-            let generation = root.generation(&entry.key).map_err(|_| {
-                self.error(
-                    Op::List,
-                    &what,
-                    Kind::Protocol("a name that is not a generation where only generations are"),
-                )
-            })?;
-            highest = highest.max(Some(generation));
-            Ok(())
-        })
-        .await?;
-        Ok(highest)
-    }
-
     /// Abort every multipart upload of an object this store names: under the
     /// one-writer rule (the backup's lock), each is a write of this backup that
     /// stopped. Then delete the probes that were left. `idle` is for a disk's
@@ -187,7 +159,7 @@ impl BlobStore for S3Store {
             None,
             |entry| {
                 let name = if matches!(family, ObjectFamily::Heads) {
-                    entry.key.strip_prefix(&prefix)
+                    entry.key.strip_prefix(self.root().as_str())
                 } else {
                     super::names::Root::sharded_hash(&prefix, &entry.key)
                         .and_then(|_| entry.key.rsplit('/').next())
@@ -207,27 +179,6 @@ impl BlobStore for S3Store {
                     })?;
                 }
                 Ok(())
-            },
-        )
-        .await
-    }
-
-    async fn head_names(
-        &self,
-        mut visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        let prefix = self.root().sharded_prefix("heads");
-        self.list_names(
-            &prefix,
-            self.inner.policy.page,
-            &Listing("heads"),
-            |entry| {
-                visit(
-                    entry
-                        .key
-                        .strip_prefix(&prefix)
-                        .and_then(|name| Generation::from_name(name).ok()),
-                )
             },
         )
         .await

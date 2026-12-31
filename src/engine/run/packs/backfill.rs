@@ -396,21 +396,21 @@ impl PackRun {
             }
             #[cfg(test)]
             self.count_read();
-            match repack::fetch(
+            match Box::pin(repack::fetch(
                 &holder.store,
                 source.hash,
                 source.len,
                 &selection.entries,
                 scratch,
-            )
+            ))
             .await?
             {
                 Fetched::Ranges {
-                    pack,
+                    packs,
                     remaining,
                     failure: found,
                 } => {
-                    if let Some((spool, proposal)) = pack {
+                    for (spool, proposal) in packs {
                         self.batch_selection(
                             batches,
                             &spool,
@@ -599,7 +599,7 @@ impl PackRun {
 
     pub(super) async fn flush_selected(&self, batches: &mut Batches) -> Result<()> {
         for (dest, builder) in batches.builders.drain() {
-            if let Some((spool, proposal)) = builder.finish() {
+            if let Some((spool, proposal)) = builder.finish()? {
                 self.write_repack(&[dest], spool, proposal).await?;
             }
         }

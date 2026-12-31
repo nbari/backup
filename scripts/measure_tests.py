@@ -52,7 +52,7 @@ if "new" in sys.argv:
     with sqlite3.connect(config / "scale.db") as db:
         db.execute("CREATE TABLE Versions(version_id, completed_at)")
         db.execute("CREATE TABLE StatCache(racy)")
-    print("[ " + " ".join(["private"] * 12) + " ]")
+    print("[ " + " ".join(["private"] * 24) + " ]")
     sys.exit()
 if "run" in sys.argv and Path(__file__).name == "interrupt":
     Path(__file__).with_name("child").write_text(str(os.getpid()))
@@ -65,7 +65,7 @@ if "run" in sys.argv and Path(__file__).name in {"racy", "bad-version"}:
         if Path(__file__).name == "bad-version":
             db.execute("INSERT INTO Versions VALUES (2, 1)")
     sys.exit()
-print("command failed: " + " ".join(["private"] * 12), file=sys.stderr)
+print("command failed: " + " ".join(["private"] * 24), file=sys.stderr)
 sys.exit(17)
 """
 

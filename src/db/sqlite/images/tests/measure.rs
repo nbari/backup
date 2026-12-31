@@ -133,11 +133,7 @@ pub(super) fn change_files(f: &Fixture, n: i64, files: i64) -> Result<()> {
 }
 
 fn batch(db: &Connection, first: i64, count: i64) -> Result<()> {
-    let key: i64 = db.query_one(
-        "INSERT INTO Keys(ident,kind) VALUES(randomblob(16),'pack') RETURNING key_id",
-        [],
-        |r| r.get(0),
-    )?;
+    let key = synthetic_key(db)?;
     db.execute(
         "INSERT INTO Encodings(chunk_id,key_id,seq,codec,enc_len,enc_hash)
         SELECT chunk_id,?1,chunk_id-?2,0,4112,randomblob(32) FROM Chunks

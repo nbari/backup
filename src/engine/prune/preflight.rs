@@ -2,9 +2,7 @@
 
 use crate::{
     db::sqlite::{Destination, SqliteCatalog},
-    engine::{
-        destination, lock::CatalogLock, publish::Outlet, scratch::PRUNE_JOURNAL_PREFIX, wkey,
-    },
+    engine::{destination, lock::CatalogLock, prune::Outlet, scratch::PRUNE_JOURNAL_PREFIX},
     storage::{
         BlobStore, DestinationKind, Namespace, ObjectKey, Store,
         retention::Retention,
@@ -16,10 +14,9 @@ use crate::{
         },
         spool::Spooled,
     },
-    utils::{format::escaped_path, hash::BlobDigest, tag::CatalogKey},
+    utils::{format::escaped_path, hash::BlobDigest},
 };
 use anyhow::{Context, Result, ensure};
-use rand::Rng;
 use std::{
     ffi::OsString,
     fs::{self, DirBuilder, File},
@@ -37,10 +34,32 @@ pub(super) mod qualified;
 
 pub(super) struct Admitted {
     pub(super) catalog: SqliteCatalog,
-    pub(super) key: Arc<CatalogKey>,
-    pub(super) public: x25519_dalek::PublicKey,
-    entries: Vec<(Destination, String, Store, Option<destination::Tip>)>,
+    pub(super) key: Arc<crate::format1::text::WriterCredential>,
+    entries: Vec<(Destination, String, Store, Option<u64>)>,
     versioned: std::collections::BTreeSet<i64>,
+    /// Destinations where a head, or a refused publication of copies found
+    /// again, stops every deletion.
+    pub(super) refused: Vec<Refused>,
+}
+
+pub(super) struct Refused {
+    pub(super) id: i64,
+    pub(super) label: String,
+    pub(super) reason: String,
+}
+
+/// The refusals as one error, `None` without any.
+pub(super) fn refusal(refused: &[Refused]) -> Option<anyhow::Error> {
+    (!refused.is_empty()).then(|| {
+        anyhow::anyhow!(
+            "{}",
+            refused
+                .iter()
+                .map(|at| format!("Cannot admit {}: {}", at.label, at.reason))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    })
 }
 
 impl Admitted {
@@ -85,6 +104,18 @@ impl Admitted {
         Ok(Some(gate))
     }
 
+    /// A publication can come before the canaries: it must send no key-only
+    /// delete to a versioned bucket either.
+    pub(super) fn note_versioned(&self, lock: &CatalogLock) {
+        for (dest, _, store, _) in &self.entries {
+            if let Store::S3(s3) = store
+                && self.versioned.contains(&dest.id)
+            {
+                s3.note_versioned(&lock.create_proofs);
+            }
+        }
+    }
+
     pub(super) fn outlets(&self) -> Result<Vec<Outlet<'_>>> {
         self.entries
             .iter()
@@ -94,20 +125,10 @@ impl Admitted {
                     name: label,
                     store,
                     ident: dest.ident.context("missing authenticated marker")?,
-                    seen: tip.as_ref().map_or(0, |tip| tip.generation.get()),
+                    seen: tip.unwrap_or(0),
                 })
             })
             .collect()
-    }
-
-    pub(super) fn raised_tip(&self) -> bool {
-        self.entries.iter().any(|(dest, _, _, tip)| {
-            tip.as_ref().is_some_and(|tip| {
-                dest.heads
-                    .floor
-                    .is_none_or(|(floor, _)| floor < tip.generation.get())
-            })
-        })
     }
 
     pub(super) async fn prove_unversioned(&self, config: &Path, name: &str) -> Result<()> {
@@ -133,14 +154,45 @@ impl Admitted {
         Ok(())
     }
 
+    /// Set these destinations aside: nothing is deleted there any more.
+    pub(super) fn refuse(&mut self, troubles: super::Troubles) -> Result<()> {
+        for (id, reason) in troubles {
+            if let Some(at) = self.entries.iter().position(|(dest, ..)| dest.id == id) {
+                let (_, label, ..) = self.entries.remove(at);
+                self.refused.push(Refused { id, label, reason });
+            }
+        }
+        match refusal(&self.refused) {
+            Some(error) if self.entries.is_empty() => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) async fn refresh_after_publication(&mut self) -> Result<()> {
+        let updated = self.catalog.destinations()?;
+        ensure!(
+            updated.len() == self.entries.len() + self.refused.len(),
+            "Configured destinations changed"
+        );
+        for (dest, _, _, tip) in &mut self.entries {
+            let current = updated
+                .iter()
+                .find(|d| {
+                    d.id == dest.id
+                        && d.ident == dest.ident
+                        && d.target == dest.target
+                        && d.kind == dest.kind
+                        && d.retention == dest.retention
+                })
+                .context("Prune destination changed")?;
+            *dest = current.clone();
+            *tip = dest.heads.floor.map(|(g, _)| g);
+        }
+        self.recheck().await
+    }
     pub(super) async fn recheck(&mut self) -> Result<()> {
-        for (dest, _, store, tip) in &mut self.entries {
-            *tip = destination::pin_for_prune(&self.catalog, dest, store, &self.key)
-                .await
-                .with_context(|| {
-                    format!("Cannot recheck {} after preflight", dest.display_label())
-                })?
-                .1;
+        for (dest, _, store, _) in &self.entries {
+            super::line::preflight(&self.catalog, dest, store, &self.key).await?;
         }
         for (dest, label, store, _) in &self.entries {
             if let Store::S3(s3) = store {
@@ -161,16 +213,6 @@ impl Admitted {
 
     pub(super) fn open_for_prune(&self) -> Result<SqliteCatalog> {
         let catalog = SqliteCatalog::open(self.catalog.db_path())?;
-        for (dest, _, _, tip) in &self.entries {
-            if let Some(tip) = tip
-                && dest
-                    .heads
-                    .floor
-                    .is_none_or(|(floor, _)| floor < tip.generation.get())
-            {
-                catalog.raise_floor(dest.id, tip.generation.get(), &tip.digest)?;
-            }
-        }
         crate::db::sqlite::pack_reads::ingest(catalog.db_path());
         Ok(catalog)
     }
@@ -188,12 +230,11 @@ async fn check(
     lock: Arc<CatalogLock>,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<()> {
-    open(config, name, admin, lock, |catalog| {
-        Ok(wkey::derive_keys(name, catalog, ask)?.catalog_key)
-    })
-    .await?
-    .prove(config, name)
-    .await
+    let _ = ask;
+    open(config, name, admin, lock)
+        .await?
+        .prove(config, name)
+        .await
 }
 
 pub(super) async fn open(
@@ -201,13 +242,19 @@ pub(super) async fn open(
     name: &str,
     admin: Option<&Path>,
     lock: Arc<CatalogLock>,
-    unlock: impl FnOnce(&SqliteCatalog) -> Result<CatalogKey>,
 ) -> Result<Admitted> {
     lock.ensure_covers(config, name)?;
+    if let Some(admin) = admin {
+        let admin = std::path::absolute(admin)?;
+        ensure!(
+            *lock.s3_admin.get_or_init(|| admin.clone()) == admin,
+            "One prune cannot use two S3 admin configurations"
+        );
+    }
     let catalog = lock.read_catalog()?;
     let destinations = catalog.destinations()?;
-    let public = catalog.public_key()?;
-    let namespace = Namespace::of(&public);
+    let key = Arc::new(catalog.prune_writer()?);
+    let namespace = Namespace::format1(key.backup());
     let owner = rustix::fs::stat(catalog.db_path())?.st_uid;
     let stores = open_stores(
         &destinations,
@@ -217,24 +264,38 @@ pub(super) async fn open(
                 .map(|store| store.for_owner(owner).holding(lock.clone()))
         },
     )?;
-    let key = match wkey::load_keys(config, name, &public)? {
-        Some(keys) => keys.catalog_key,
-        None => unlock(&catalog)?,
-    };
     let mut entries = Vec::with_capacity(stores.len());
+    let mut refused = Vec::new();
     for (dest, store) in destinations.into_iter().zip(stores) {
         let label = dest.label();
-        let (store, tip) = destination::pin_for_prune(&catalog, &dest, &store, &key)
-            .await
-            .with_context(|| format!("Cannot admit {}", dest.display_label()))?;
-        entries.push((dest, label, store, tip));
+        let store = match super::line::preflight(&catalog, &dest, &store, &key).await {
+            Ok(store) => store,
+            Err(error) if error.is::<super::line::StopsHere>() => {
+                refused.push(Refused {
+                    id: dest.id,
+                    label,
+                    reason: format!("{error:#}"),
+                });
+                continue;
+            }
+            Err(error) => {
+                return Err(error.context(format!("Cannot admit {}", dest.display_label())));
+            }
+        };
+        let seen = dest.heads.floor.map(|(generation, _)| generation);
+        entries.push((dest, label, store, seen));
+    }
+    if entries.is_empty()
+        && let Some(error) = refusal(&refused)
+    {
+        return Err(error);
     }
     let mut admitted = Admitted {
         catalog,
-        key: Arc::new(key),
-        public,
+        key,
         entries,
         versioned: std::collections::BTreeSet::new(),
+        refused,
     };
     admitted.check_buckets().await?;
     Ok(admitted)
@@ -392,8 +453,7 @@ async fn prove_journaled(store: &Store, journal: &Path, dir: &File) -> Result<()
         settle_canary(store, &canary, journal, dir, false).await?;
     }
 
-    let mut bytes = [0; CANARY_LEN];
-    rand::rng().fill_bytes(&mut bytes);
+    let bytes: [u8; CANARY_LEN] = crate::format1::random::canary()?.as_bytes().try_into()?;
     let blob = Spooled::of(bytes.to_vec());
     let hash = blob.digest().hash;
     let state = match store {

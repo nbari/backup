@@ -227,7 +227,7 @@ def pinned_history(entries: list[Version], objects: dict,
         if not latest[0].marker:
             present.add(name)
         if name in probes or latest[0].marker:
-            require(re.fullmatch(r"b[a-f0-9]{32}/\.tmp/probe-[a-f0-9]{32}", name) is not None,
+            require(re.fullmatch(r"[a-f0-9]{32}/\.tmp/probe-[a-f0-9]{32}", name) is not None,
                     "unexpected AWS delete marker name")
             # Latest changes when one member of the pair expires; the
             # version ID and its kind must not change.

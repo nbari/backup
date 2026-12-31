@@ -2,31 +2,23 @@ use super::*;
 use crate::engine::prune::preflight::history::inventory as head_inventory;
 use std::sync::atomic::AtomicBool;
 
-async fn unique_closure(
+fn unique_closure(
     fx: &Fixture,
     remote: &Destination,
     original: &BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
-    use crate::engine::publish::{Evidence, visit_closure_objects};
     let store = open_store(remote, &fx.namespace, None)?;
-    let pair = fx.catalog()?.retained_closures(remote.id)?;
+    let pair = crate::engine::prune::testing::witnesses(&fx.catalog()?, remote.id)?;
     ensure!(pair.len() == 2, "missing retained pair");
     for witness in pair {
-        let at = witness.publication;
-        let proof = visit_closure_objects(
-            (&fx.config, "t"),
-            &Scratch::new(&fx.config),
-            (remote.id, at.generation, at.state_digest, at.manifest),
-            |key| {
-                ensure!(
-                    !original.contains_key(&store.object_name(&key)),
-                    "shared object"
-                );
-                Ok(())
-            },
-        )
-        .await?;
-        ensure!(matches!(proof, Evidence::Valid(())), "invalid witness");
+        let at = witness;
+        crate::engine::prune::testing::closure(&fx.catalog()?, remote.id, at, |key| {
+            ensure!(
+                !original.contains_key(&store.object_name(&key)),
+                "shared object"
+            );
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -38,7 +30,7 @@ async fn hidden_generation_preserves_its_unique_closure_and_retiring_data() -> R
     let mock = &shared().0;
     let root = format!("{}/{}/", fx.prefix, fx.namespace);
     let original = objects(mock, &root);
-    let name = format!("{root}heads/1");
+    let name = fx.head_name(1)?;
     let head = original.get(&name).context("head 1")?.clone();
     let remote = fx
         .catalog()?
@@ -46,13 +38,15 @@ async fn hidden_generation_preserves_its_unique_closure_and_retiring_data() -> R
         .into_iter()
         .find(|d| d.target == fx.target)
         .context("remote")?;
-    SqliteCatalog::open(&fx.config.join("t.db"))?.require_fresh_publication(remote.id)?;
+    SqliteCatalog::open(&fx.config.join("t.db"))?
+        .format1_writer(&CatalogLock::try_acquire(&fx.config, "t")?)?
+        .require_fresh(remote.id)?;
     fs::write(&fx.file, b"second")?;
     fx.run().await?;
     fs::write(&fx.file, b"third")?;
     fx.run().await?;
     stopped(&fx, false).await?;
-    unique_closure(&fx, &remote, &original).await?;
+    unique_closure(&fx, &remote, &original)?;
     let debt = retiring(&fx)?;
     ensure!(
         debt.iter().any(|(id, hash)| *id == remote.id
@@ -64,8 +58,9 @@ async fn hidden_generation_preserves_its_unique_closure_and_retiring_data() -> R
     let old = head.clone();
     let reinstated = Arc::new(AtomicUsize::new(0));
     let copied = reinstated.clone();
+    let physical = name.clone();
     bucket(&fx, move |state, prefix| {
-        let key = format!("{prefix}1");
+        let key = physical.clone();
         let rows = current(state, prefix);
         if copied.load(Ordering::Relaxed) == 1 {
             let latest = data(&key, &old, true);
@@ -158,10 +153,11 @@ async fn a_new_marker_before_sweep_or_pack_cleanup_stops_dependent_work() -> Res
             }
             Ok(())
         };
+        let first = fx.head_name(1)?;
         bucket(&fx, move |state, prefix| {
             let rows = current(state, prefix);
             if hidden.load(Ordering::Relaxed) {
-                marker(&format!("{prefix}1"), "hidden", true) + &rows
+                marker(&first, "hidden", true) + &rows
             } else {
                 rows
             }

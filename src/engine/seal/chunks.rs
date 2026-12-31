@@ -8,7 +8,7 @@ use crate::{
     utils::{
         chunk::{ChunkHash, MAX_CHUNK_LEN},
         cutter::{Cutter, FastCdc},
-        hash::{ContentHash, ContentId, open_plain_at},
+        hash::{ContentId, open_plain_at},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -67,7 +67,7 @@ impl Sealing {
         let mut needed = needed;
         let input = prefix.as_slice().chain(&file);
         self.match_opened(input, id, catalog, |hash, bytes| {
-            worker.seal(hash, bytes, &self.naming_key, &mut needed)
+            worker.seal(hash, bytes, &mut needed)
         })
     }
 
@@ -90,7 +90,7 @@ impl Sealing {
         }
         scratch.seek(SeekFrom::Start(0))?;
         self.match_opened(scratch, id, catalog, |hash, bytes| {
-            worker.seal(hash, bytes, &self.naming_key, &mut needed)
+            worker.seal(hash, bytes, &mut needed)
         })
     }
 
@@ -102,11 +102,10 @@ impl Sealing {
         mut matched_chunk: impl FnMut(ChunkHash, &[u8]) -> Result<()>,
     ) -> Result<Resealed> {
         let manifest = catalog.content_manifest(id)?;
-        let mut hasher = if matches!(id, ContentId::Many(_)) {
-            id.hasher(&self.naming_key)
-        } else {
-            None
-        };
+        // A content of one chunk is named by that chunk, checked below.
+        let mut hasher = matches!(id, ContentId::Many(_))
+            .then(|| self.keys.hasher(*id))
+            .flatten();
         let mut buffer = Zeroizing::new(Vec::new());
         let (mut seq, mut offset) = (0, 0_u64);
         let mut matched = true;
@@ -141,7 +140,7 @@ impl Sealing {
                 if let Some(hasher) = &mut hasher {
                     hasher.update(&buffer);
                 }
-                if ChunkHash::of(&buffer, &self.naming_key) == chunk.hash {
+                if self.keys.chunk(&buffer) == chunk.hash {
                     matched_chunk(chunk.hash, &buffer)?;
                 } else {
                     matched = false;
@@ -153,7 +152,8 @@ impl Sealing {
         ensure!(offset == manifest.size, "Incomplete manifest for {id}");
         match file.read_exact(&mut [0]) {
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                if matched && (!matches!(id, ContentId::Many(_)) || id.matches(hasher.as_ref())) {
+                let named = hasher.is_none_or(|hasher| hasher.matches(*id));
+                if matched && named {
                     Ok(Resealed::Matched)
                 } else {
                     Ok(Resealed::Changed)
@@ -170,12 +170,11 @@ impl Sealing {
     pub(crate) fn chunk_opened(
         &self,
         mut file: impl io::Read,
-        gear: &[u64; 256],
         mut supply: impl FnMut(ChunkHash, &[u8]) -> Result<()>,
         stop: &AtomicBool,
     ) -> Result<io::Result<(ContentId, Manifest)>> {
         let mut spool = self.scratch.bounded_spool(MANIFEST_MEMORY);
-        let mut cutter = FastCdc::new(gear);
+        let mut cutter = FastCdc::new(self.keys.gear());
         let mut size = 0_u64;
         let mut identity = ContentId::Empty;
         let mut hasher = None;
@@ -197,12 +196,12 @@ impl Sealing {
                 // The cutter already knows a second chunk follows by read-ahead.
                 // Its first chunk is still in the same buffer, so start the whole
                 // hash here before advancing the cutter and reusing that buffer.
-                hasher = Some(ContentHash::hasher(&self.naming_key));
+                hasher = Some(self.keys.content_hasher());
             }
             if let Some(hasher) = &mut hasher {
                 hasher.update(chunk);
             }
-            let hash = ChunkHash::of(chunk, &self.naming_key);
+            let hash = self.keys.chunk(chunk);
             let len = chunk.len() as u64;
             let mut row = [0; ROW_LEN];
             let (name, length) = row.split_at_mut(32);

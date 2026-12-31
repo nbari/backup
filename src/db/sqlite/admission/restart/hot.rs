@@ -2,10 +2,25 @@ use super::{WRITER, interrupt, interrupt_test, seed};
 use crate::{
     cli::{actions, actions::Action, commands, dispatch, exit, globals::GlobalArgs},
     db::sqlite::{self, SqliteCatalog, admission::tests::refusal},
-    engine::{catalog_pages::testing::FOUNDING_PHRASE, lock::reader_lock, recover, testing, wkey},
+    engine::{lock::reader_lock, recover, testing},
 };
 use anyhow::{Result, anyhow};
 use std::{fs, path::Path};
+
+/// The founding words a refused recovery is given: never read.
+const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon art";
+
+/// A valid recipient string for the edits that are refused before using it.
+fn recipient() -> Result<String> {
+    use crate::format1::{text::SecretText, tree::Root, words::Words};
+    Ok(
+        Root::from_words(Words::parse(SecretText::new(WORDS.to_owned()))?)?
+            .recipient_key()?
+            .to_recipient_text()?,
+    )
+}
 
 pub(super) async fn command(dir: &Path, args: &str) -> Result<()> {
     let globals = GlobalArgs::new(dir, true);
@@ -18,7 +33,7 @@ pub(super) async fn command(dir: &Path, args: &str) -> Result<()> {
         Action::Status { .. } => actions::status::handle(action, &globals),
         Action::Verify { .. } => actions::verify::handle(action, &globals).await,
         Action::View { .. } => actions::view::handle(action, &globals).await,
-        Action::Restore { .. } => actions::restore::handle(action, &globals).await,
+        Action::Restore { .. } => Box::pin(actions::restore::handle(action, &globals)).await,
         Action::Recover { .. } => actions::recover::handle(action, &globals).await,
         Action::Export { .. } => actions::export::handle(action, &globals),
         Action::Edit { .. } => actions::edit::handle(action, &globals),
@@ -63,8 +78,7 @@ fn unsupported_format(err: &anyhow::Error, case: &str) {
 async fn commands_refuse_unsupported_catalogs_without_changes() -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let recipient =
-        crate::utils::recipient::recipient_string(&x25519_dalek::PublicKey::from([5; 32]));
+    let recipient = recipient()?;
     let original = testing::temp_config()?;
     seed(original.path(), "delete")?;
     let original_path = original.path().join("t.db");
@@ -123,7 +137,7 @@ async fn commands_refuse_unsupported_catalogs_without_changes() -> Result<()> {
             Ok((testing::tree(dir)?, metadata))
         };
         let before = image()?;
-        let listed = command(dir, "show").await;
+        let listed = Box::pin(command(dir, "show")).await;
         assert_eq!(listed.is_ok(), message == unsupported, "{case}, show");
         assert_eq!(image()?, before, "{case}, show");
         for args in [
@@ -145,7 +159,7 @@ async fn commands_refuse_unsupported_catalogs_without_changes() -> Result<()> {
             "new t",
             "recover t --from /unused",
         ] {
-            let err = refusal(command(dir, args).await)?;
+            let err = refusal(Box::pin(command(dir, args)).await)?;
             assert_eq!(exit::status(&err), 1, "{case}, {args}");
             let occupied = args.starts_with("new ") || args.starts_with("recover ");
             assert_eq!(
@@ -193,7 +207,7 @@ async fn discover_hot_peer(dir: &Path) -> Result<anyhow::Error> {
         .recover(
             from,
             None,
-            || Ok(zeroize::Zeroizing::new(FOUNDING_PHRASE.to_owned())),
+            || Ok(zeroize::Zeroizing::new(WORDS.to_owned())),
             recover::CONFIRMED,
         )
         .await;
@@ -239,7 +253,10 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         Ok(())
     };
     let held = reader_lock(&path, false)?;
-    assert_eq!(exit::status(&refusal(command(dir, "run t").await)?), 75);
+    assert_eq!(
+        exit::status(&refusal(Box::pin(command(dir, "run t")).await)?),
+        75
+    );
     let mut waiting = std::pin::pin!(command(dir, "run t --wait"));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     assert_eq!(
@@ -257,7 +274,7 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
     let decoy = dir.join("independent.db");
     sqlite::create_metadata_schema(&decoy)?;
     unsupported_format(
-        &refusal(command(dir, "run t").await)?,
+        &refusal(Box::pin(command(dir, "run t")).await)?,
         "with another catalog",
     );
     unchanged("with another catalog")?;
@@ -272,12 +289,11 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         "run t --dry-run",
         "edit t",
     ] {
-        let err = refusal(command(dir, args).await)?;
+        let err = refusal(Box::pin(command(dir, args)).await)?;
         unchanged(args)?;
         owner_advice(&err, args);
     }
-    let recipient =
-        crate::utils::recipient::recipient_string(&x25519_dalek::PublicKey::from([5; 32]));
+    let recipient = recipient()?;
     for args in [
         "run t",
         "verify t --repair",
@@ -286,25 +302,22 @@ async fn hot_journal_stops_readers_and_writers_without_changing_either_file() ->
         &format!("edit t --add-recipient {recipient}"),
         &format!("edit t --rm-recipient {recipient}"),
     ] {
-        let err = refusal(command(dir, args).await)?;
+        let err = refusal(Box::pin(command(dir, args)).await)?;
         unchanged(args)?;
         unsupported_format(&err, args);
     }
     let private = refusal(SqliteCatalog::open_private_writable(&path))?;
     assert!(sqlite::needs_rollback(&private), "{private:#}");
-    let ask = || Err(anyhow!("unexpected phrase request"));
-    owner_advice(&refusal(wkey::unlock(dir, "t", ask))?, "unlock");
-    owner_advice(&refusal(wkey::preview_keys(dir, "t", ask))?, "preview");
     owner_advice(&refusal(SqliteCatalog::open(&path))?, "pool probe");
-    owner_advice(&refusal(sqlite::get_public_key(&path))?, "get_public_key");
+    owner_advice(&refusal(sqlite::get_backup_id(&path))?, "get_backup_id");
     owner_advice(
-        &refusal(sqlite::recovery_public_key(&path))?,
+        &refusal(sqlite::recovery_backup_id(&path))?,
         "recovery peer",
     );
     let _unwritable = testing::Unwritable::new(dir)?;
     owner_advice(&refusal(SqliteCatalog::open_to_read(&path))?, "unwritable");
     owner_advice(
-        &refusal(sqlite::recovery_public_key(&path))?,
+        &refusal(sqlite::recovery_backup_id(&path))?,
         "unwritable peer",
     );
     unchanged("key and unwritable reads")
@@ -316,12 +329,12 @@ async fn busy_and_unsupported_are_not_rollback_refusals() -> Result<()> {
     let dir = home.path();
     seed(dir, "delete")?;
     let gate = reader_lock(&dir.join("t.db"), true)?;
-    let busy = refusal(command(dir, "status t").await)?;
+    let busy = refusal(Box::pin(command(dir, "status t")).await)?;
     assert_eq!(exit::status(&busy), 75);
     assert!(!format!("{busy:#}").contains("rollback processing"));
     drop(gate);
     rusqlite::Connection::open(dir.join("t.db"))?.pragma_update(None, "user_version", 31)?;
-    let err = refusal(command(dir, "status t").await)?;
+    let err = refusal(Box::pin(command(dir, "status t")).await)?;
     assert!(err.is::<sqlite::UnsupportedFormat>(), "{err:#}");
     assert!(!format!("{err:#}").contains("rollback processing"));
     Ok(())

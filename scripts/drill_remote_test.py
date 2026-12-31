@@ -45,7 +45,7 @@ MARKER = "exampleMarker+%/="
 UPLOAD = "exampleUpload+%/="
 INITIATED = "exampleInitiated+%/="
 REQUEST = "example-distinctive-request"
-NAMESPACE = "b" + "a" * 32
+NAMESPACE = "a" * 32
 ENABLED = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
 LOCKED = b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>"
 DENIED = b"<Error><Code>AccessDenied</Code><RequestId>" + REQUEST.encode() + b"</RequestId></Error>"
@@ -481,7 +481,7 @@ def interrupted_upload():
                     store = Remote.start(run, p, KEYS)
                     wire.initiate = lambda key: wire.uploads.update(listing(wire, key))
                     wire.fail = case
-                    head = store.prefix + NAMESPACE + "/heads/5"
+                    head = store.prefix + NAMESPACE + "/heads/0000000001-aaaaaaaaaaaaaaaa/00000000000000000005"
 
                     def control():
                         multipart_control(store, Tip(5, 5, 5), {head.removeprefix(store.prefix): [1, 1, "x"]})

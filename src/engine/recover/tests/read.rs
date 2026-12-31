@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::engine::{
-    catalog_pages::recovery::{PiecePause, READER_PIECE_PAUSE},
     restore::{restore_from_publication, restore_to_writer, select_in},
     testing::tree,
     view::{Reading, snapshot_in},
@@ -19,6 +18,51 @@ fn at(dest: &Path) -> Result<ReadFrom> {
 fn empty(dir: &Path) -> Result<()> {
     assert!(fs::read_dir(dir)?.next().is_none(), "scratch is not empty");
     Ok(())
+}
+
+/// A read of an older generation goes on when the newest head cannot be
+/// looked at, and says that a newer catalog may be there.
+#[tokio::test]
+async fn a_read_of_a_generation_says_that_newer_heads_could_not_be_read() -> Result<()> {
+    let fx = fixture().await?;
+    fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
+    run_in(&fx.cfg).await?;
+    let scratch = fx.other_host("scratch")?;
+    let cfg = fx.tmp.path().join("absent");
+    let from = ReadFrom {
+        selection: Some(1).into(),
+        ..at(fx.dest(0)?)?
+    };
+    let latest = head_dir(&namespace_dir(fx.dest(0)?)?)?.join(format!("{:020}", 2));
+    for unreadable in [false, true] {
+        if unreadable {
+            let aside = fx.tmp.path().join("aside");
+            fs::rename(&latest, &aside)?;
+            std::os::unix::fs::symlink(&aside, &latest)?;
+        }
+        let mut warnings = Vec::new();
+        let backup = from
+            .read(
+                &cfg,
+                Some(&scratch),
+                None,
+                || Ok(Zeroizing::new(fx.phrase.clone())),
+                async |trusted| {
+                    assert_eq!(trusted.generation, 1);
+                    assert_eq!(trusted.newer, (!unreadable).then_some(2));
+                    Ok(true)
+                },
+                |warning| warnings.push(warning),
+            )
+            .await?;
+        backup.finish(Ok(()))?;
+        let told = warnings.iter().any(|warning| {
+            warning.contains("holds a newer catalog than generation 1 could not be told")
+                && warning.contains(&format!("{:020}", 2))
+        });
+        assert_eq!(told, unreadable, "{warnings:?}");
+    }
+    empty(&scratch)
 }
 
 #[tokio::test]
@@ -131,6 +175,7 @@ async fn restore_from_checks_witness_and_generation_before_using_scratch() -> Re
     fs::rename(away, fx.dest(0)?)?;
     let before = tree(fx.dest(0)?)?;
     let peer = tree(fx.dest(1)?)?;
+    let other = crate::format1::words::Words::generate()?.to_text()?;
     for (minimum, phrase, reason) in [
         (Some(1), fx.phrase.as_str(), "newer than generation 1"),
         (
@@ -138,11 +183,7 @@ async fn restore_from_checks_witness_and_generation_before_using_scratch() -> Re
             fx.phrase.as_str(),
             "below generation 2 given with --at-least",
         ),
-        (
-            None,
-            crate::engine::catalog_pages::testing::FOUNDING_PHRASE,
-            "of this recovery phrase",
-        ),
+        (None, other.expose(), "of this recovery phrase"),
     ] {
         from.selection.at_least = minimum;
         let report = from

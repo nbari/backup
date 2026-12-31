@@ -11,11 +11,10 @@ Create a backup definition:
 backup new mybackup -d /home/user1 -d /home/user2 --to /mnt/backup/mybackup
 ```
 
-Creating a backup prints a **12-word recovery mnemonic once**. Write it down and
-store it offline: it is the only secret that can recover the backup, and it is
-never written to disk: the keys of the backup are derived from it. Creation
-also writes a `<name>.wkey` cache of the two keys that routine runs need (see
-[Security model](security.md)). The backup counts only once the mnemonic is
+Creating a backup prints **24 recovery words once**. Write them down offline:
+the founding words recover this backup without a local catalog or writer file.
+Creation also installs the certified writer credentials in `<name>.writer` for
+unattended runs (see [Security model](security.md)). The backup counts only once the mnemonic is
 printed and `new` has finished: if `new` stops before that (or cannot print it),
 no command uses the backup, and running `backup new` with the same name again
 makes it anew. Only the mnemonic that the `new` which finished printed applies.
@@ -262,33 +261,25 @@ the pack maps and keys needed to restore it. The version is then sealed there. `
 Stored 1 pack(s).
   /mnt/disk-a: 1 pack(s) stored, version 1 can be recovered from here alone, catalog generation 1
   /mnt/disk-b: 1 pack(s) stored, version 1 can be recovered from here alone, catalog generation 1
-Catalog code backup-catalog-1-ed6ec6e49afdde5a7dc031b8201a114abf8fdf3b (/mnt/disk-a, /mnt/disk-b)
+Catalog code backup-catalog-1-… (/mnt/disk-a, /mnt/disk-b)
 ```
 
-Note the code from a healthy run for [exact recovery](recovery.md).
+The example abbreviates the code. Note the complete code from a healthy run for [exact recovery](recovery.md).
 Destinations with the same confirmed catalog share one line. If they
 hold different confirmed catalogs, each line names the destinations it covers.
 
-Every run publishes the catalog at each destination it could use, once the
-version is recorded. It uploads the SQLite pages that changed since that
-destination's last confirmed publication, sometimes repacking unchanged pages
-to keep recovery bounded. A first publication sends every page.
-`verify --repair` publishes when needed too.
+A publication is a restorable pair of SQLite images. The names image records
+paths and versions; the content image records how to locate and decrypt their
+chunks. The writer checks both against the working catalog, seals changed
+pages as pieces, and writes the pieces first, then their manifest, then a
+signed head under `heads/<term>-<salt mark>/<generation>`. A retry uses the
+same sealed bytes. Only confirmation of the head gives the destination credit.
 
-The pages are batched into pieces under `catalog-pieces/<shard>/<hash>`. A
-manifest under `catalog-manifests/<shard>/<hash>` maps the whole catalog to
-its pieces. Both are sealed to the backup's public key. A tagged head at
-`heads/<n>` names the manifest, and `<n>` grows with each publication. The
-head is written last and every object keeps its original bytes. Publication
-credit relies on the prior confirmation of inherited pieces.
-
-In the configuration directory, `.<name>.publish/` keeps the page maps used
-to decide what each destination needs, and the sealed pieces and manifests
-of unfinished publications. Leave it alone. The next `run`, `verify --repair`
-or `prune` takes up an unfinished publication before writing anything new
-there. Missing kept bytes mean a new publication, and a missing
-confirmed map means sending every page again. A run skips this directory
-when backing up a source.
+Leave the builder's image files and pending publication bytes in the
+configuration directory alone. If the local images cannot be reused, the
+writer rebuilds them from the working catalog. If a publication conflicts
+with an immutable object it does not overwrite that object. Its next attempt
+must use a fresh generation. `verify --repair` can publish where needed.
 
 `backup verify` checks the credited head by its bytes (every head has the
 same length), and the manifest and pieces by size, or reads and checks their
@@ -311,9 +302,8 @@ A destination path is stored as an absolute path (`-t store` means `store` below
 the directory you are in when you add it), so it is the same place wherever
 `run` is started from. `new` and `edit` make the directory when the destination
 is added, with the backup's own directory in it (see below); a run never does.
-They also write a small marker there that names the destination, tagged with a
-key of the backup: `edit` takes it from the key cache, or asks for the recovery
-phrase when the cache is not there (and fails where it cannot ask). A disk that
+They also create a marker with a random destination identity and the founder's
+public keys. It must match the backup identity and the marker on record. A disk that
 holds the marker of a destination of the backup (a copy of one) is not added as
 another destination; a disk that was a destination before and is added again
 keeps its marker.
@@ -349,7 +339,7 @@ destination is refused like any other and the run goes on with the others; a
 run that can write at **no** destination, one at least for such a head, stops
 before its scan and says why (status 1): nothing is scanned, no version is
 recorded, and no pack or catalog is published at any destination. What ran
-before the stop still ran: the command's setup (its lock, the key cache) and
+before the stop still ran: the command's setup (its lock, the writer file) and
 an attempt to admit each destination, which, as far as it got there (a disk
 that is not mounted has nothing read, and a refused head ends it before the
 probe), read its marker and newest head and, at S3, made the create-only
@@ -363,21 +353,11 @@ latest version and time before it installs anything) and stop the runs of
 the other host for good; to go on from the other host, stop the runs of this
 one. If you do not know, do not recover it: code on a compromised host has
 the backup's keys and publishes heads that authenticate too; see "After an
-attack" under [A protected S3 bucket](protected-bucket.md). After a
-deliberate recovery of an older generation (`recover --generation`), each
-destination that holds a newer head stays refused until those heads (the
-objects `heads/<generation>` above the recovered one, in the backup's
-directory there) are gone: removed by hand on a disk, or hidden by an
-administrator at S3 (a delete without a version ID, which on a versioned
-bucket writes a delete marker and keeps the version; "After an attack", step
-9). A backup whose every destination holds one stops its runs. Removing the
-destination and adding it again does not help: the head stays unknown to this
-catalog. Something in the place of a head that is not one (of another
-length, or a tag that does not authenticate) makes `run` and `verify
---repair` refuse the destination too, with the error of the read or of the
-tag, until that object is removed or the right head is back in its place:
-first find out what put it there, from the provider's history where it keeps
-one (`backup verify` shows it as `NOT A HEAD`). A
+attack" under [A protected S3 bucket](protected-bucket.md). When a destination reports a different writer line or a head outside this
+catalog's record, do not remove objects to force another run through. Stop
+writers, preserve the evidence, and compare the exact keys and catalog code
+with a known-good copy first. See [After an attack](protected-bucket.md#after-an-attack).
+A
 destination that is the directory of another one (a link to it), lies inside it
 or holds it is refused, like one whose path goes through a link to what is not
 there or goes up (`..`) below what is not there. The names of the directories
@@ -386,9 +366,8 @@ be written to and not read (mode `0300`).
 Run `backup verify` after a destination was away.
 
 Each backup keeps its objects in a directory of its own at a destination, named
-after its public key (`b` and 32 hex digits), so several backups can share one
-destination, and a machine that has only the recovery phrase finds its backup
-there.
+by the first 16 bytes of its backup ID in hexadecimal. The founder's words
+identify it; an added person uses the public backup reference.
 
 ## Runs, interruption and locking
 
@@ -404,19 +383,11 @@ a complete pack that a stopped run left in place. Content stored for a file
 that is gone by the next run can remain unused until `prune` applies a
 retention rule.
 
-Routine runs read the local `<name>.wkey` cache and need no secret, so they work
-unattended (for example from `cron`). If that cache file is missing, `run` (and
-`verify --repair`) asks for the recovery mnemonic, takes it only if it is the
-phrase of a recipient of the backup (the founding one, or one that is active;
-see [Recipients](recipients.md)), and writes the cache again. If the catalog's owner can read their
-cache but it is damaged, belongs to another backup, or has any group or
-other permission bit set, it is refused with a message that says to remove
-it (the phrase gives it again); one the owner cannot read is refused with
-its path; a cache of another user beside the catalog is
-refused with whose it is and the path to give back, before its mode or
-content is looked at. A run
-never stores a `.wkey` file of the configuration directory, even when that
-directory is below a source: the skipped-files log says "Key cache left out".
+Routine runs use `<name>.writer`, an owner-only file containing a certified
+writer credential. They need no phrase for ordinary unattended publication.
+The file authorizes a writer; it does **not** replace the words for restoring
+encrypted file data. Keep it and its temporary file out of your source data
+and never share either. See [Recipients](recipients.md).
 
 **One command at a time.** Every command that changes a backup (`run`,
 `verify --repair`, live `prune`, an `edit` that adds or removes something,
@@ -605,8 +576,8 @@ UTF-8.
 
 ## Where the catalog is
 
-Metadata is stored in SQLite under `~/.backup/<name>.db`, with the key
-cache alongside it as `~/.backup/<name>.wkey`. Scan errors and skipped entries
+Metadata is stored in SQLite under `~/.backup/<name>.db`, with the writer
+file alongside it as `~/.backup/<name>.writer`. Scan errors and skipped entries
 are written to `~/.backup/<name>-skipped_files.log` when needed.
 `~/.backup/<name>.lock` is the file that commands lock while they change the
 backup.

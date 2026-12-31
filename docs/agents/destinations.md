@@ -21,7 +21,7 @@ that give it its name. Backends pass the contract tests in
 cannot give a complete answer.
 A destination string is classified by `DestinationKind::of_target`.
 A store is opened under the backup's `Namespace`
-(derived from its public key); the filesystem backend never makes the
+(from the first 16 bytes of its backup ID); the filesystem backend never makes the
 destination's own directory or the namespace in it (`new` and `edit` do), and
 a missing one is a disk that is not mounted: an error for a look as for a
 write, never "absent". A local destination is enrolled when it is added
@@ -56,7 +56,7 @@ other refusal, and the run goes on with the others; only when no destination
 is admitted and one at least was refused for such a head does `run` stop
 before its scan (`ready_targets`, before the skipped-files log is reset and
 the scan scratch made), record no version, publish no pack or catalog
-anywhere and say why; its setup (lock, key cache) and an attempt to admit
+anywhere and say why; its setup (lock, writer credential) and an attempt to admit
 each destination (as far as it got: marker and head read, the S3
 create-only probe) ran before. An
 admitted destination's reconciliation and resumed publication can complete
@@ -68,9 +68,9 @@ identities for scan exclusions and reads no destination objects. `run`
 reports the generation on record at each destination it supplied. Below a destination's own directory nothing is opened through a
 link: a link there is not an object. Heads, catalog manifests, catalog pieces and
 the destination marker are written only with `create_spooled`, which never
-replaces an object (`AlreadyThere`). The marker (`engine::published`) and
-head (`catalog_pages::head`) are tagged with the catalog key. A head is
-named by generation. A manifest or piece is named by the BLAKE3 of its
+replaces an object (`AlreadyThere`). The format-2 marker pins the founder public keys and destination ID;
+the format-4 head binds that ID, its writer term and its manifest. Its path
+contains the term, salt mark and generation. A manifest or piece is named by the BLAKE3 of its
 sealed bytes. Its typed key carries the hash and length
 (`ObjectKey::CatalogManifest`, `ObjectKey::CatalogPiece`).
 
@@ -203,12 +203,10 @@ currently admitted policy. `show` and `status` tell the setting on record.
 ## Protection Checks
 
 `verify --protection` (`engine::verify::protection`,
-`storage::s3::protection`) reads the destinations and the key cache (the
-catalog's reader lock for a moment, no writer lock, no mnemonic), lets the
-catalog go, and asks each enrolled S3 destination what its keys were
-allowed to do just now at a few names. First the marker is read whole and
-judged with `destination::judge_marker` when the key cache is there (of a
-marker's length when it is not); when that read fails for any reason no
+`storage::s3::protection`) reads the destination records under the catalog's reader lock (no writer lock or
+mnemonic), releases the catalog, then asks each enrolled S3 destination what
+its storage key may do. First read the whole marker and compare it with the
+pinned backup and destination identities; when that read fails for any reason no
 probe is sent and the destination could not be checked. Then the bucket's
 default retention (`delete::object_lock`, sharing the parser with
 `delete::prune_lock`; never the lock of an object), a delete at

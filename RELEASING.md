@@ -237,6 +237,10 @@ update both versions and render its SVG from the D2 source. For example, from
 the diagram directory run
 `d2 --layout dagre --theme 0 --dark-theme 200 --pad 24 --scale 1 overview.d2 overview.svg`.
 
+For the two README diagrams in [`.github/diagrams/overview`](.github/diagrams/overview),
+edit the D2 source and render its SVG with the same options, using `backup`
+or `recovery` as the basename. The README embeds the SVGs only.
+
 ## Settings
 
 - **Branches.** Make `main` the default branch. Require `CI OK` from GitHub

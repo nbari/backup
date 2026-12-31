@@ -15,8 +15,12 @@ fn large_catalog(cfg: &Path) -> Result<()> {
         "INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
             (1, 'filesystem', '/mnt/a', randomblob(16), 2, zeroblob(32)),
             (2, 'filesystem', '/mnt/b', randomblob(16), 2, zeroblob(32));
-        UPDATE DestinationAttempts SET acked_gen = 2, acked_state_digest = zeroblob(32) WHERE dest_id IN (1, 2);
-         UPDATE Generations SET catalog_gen = 2, copies_changed_gen = 1;
+         UPDATE Generations SET copies_changed_gen = 1;
+         INSERT INTO Format1Publications (gen, term, term_salt, epoch, parent, published_at,
+                                          latest_version, image_commitment, acknowledged)
+             VALUES (2, 1, zeroblob(32), 1, zeroblob(32), 0, 1, randomblob(32), 1);
+         INSERT INTO Format1PublicationHeads (dest_id, gen, head_hash, state)
+             VALUES (1, 2, zeroblob(32), 'acknowledged'), (2, 2, zeroblob(32), 'acknowledged');
          INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system)
              VALUES (1, 1700000000, 1700000000, 1700000000, 1, 1, 'linux');
          INSERT INTO Paths (path_id, path) VALUES (1, CAST('/src' AS BLOB));
@@ -30,9 +34,12 @@ fn large_catalog(cfg: &Path) -> Result<()> {
                               uid, gid, mtime_sec, mtime_nsec, state)
              SELECT 1, CAST(chunk_id AS BLOB), 'file', chunk_id, 1, size, 420, 0, 0, 0, 0, 0
              FROM Chunks;
+         INSERT INTO SessionIdents (ident) VALUES (x'03030303030303030303030303030303');
+         INSERT INTO Sessions (session_id, ident, created_at, term, epoch)
+             VALUES (1, x'03030303030303030303030303030303', 0, 1, 1);
          WITH RECURSIVE n(i) AS (
              SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ENTRIES} / {PER_PACK})
-         INSERT INTO Keys (key_id, ident, kind) SELECT i, randomblob(16), 'pack' FROM n;
+         INSERT INTO Keys (key_id, ident, session_id) SELECT i, randomblob(16), 1 FROM n;
          INSERT INTO Packs (pack_id, hash, len, body_len) SELECT key_id, randomblob(32), 1000000, 1000000 FROM Keys;
          INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
              SELECT chunk_id, chunk_id, (chunk_id - 1) / {PER_PACK} + 1,

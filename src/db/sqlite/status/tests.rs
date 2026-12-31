@@ -1,7 +1,7 @@
 use super::*;
 use crate::db::sqlite::{
-    CREDITED, OWED_GENERATION, VERSION_SEALS, assert_indexed_queries, owed_destinations,
-    tests::{catalog_with, scan_storing},
+    OWED_GENERATION, VERSION_SEALS, assert_indexed_queries, owed_destinations,
+    tests::{catalog_with, credit, raise_generation, scan_storing},
 };
 use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,7 @@ fn configured_limits_count_distinct_catalog_pieces_at_each_destination() -> Resu
            (2, 'piece', zeroblob(32), 400000, 3, 3),
            (2, 'piece', zeroblob(32), 400000, 5, 5);",
     )?;
-    let marker = crate::engine::published::MARKER_LEN as u64;
+    let marker = MARKER_LEN as u64;
     let used = catalog.known_s3_bytes(1, true)?;
     assert_eq!(used, marker + 1_100_000);
     assert_eq!(catalog.known_s3_bytes(2, true)?, marker + 400_000);
@@ -131,11 +131,12 @@ fn editing_old_versions_keeps_growth_and_advances_the_seal_requirement() -> Resu
     };
 
     let (_dir, catalog, dest, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    // Generation 3 is the newest allocated: an edit seals at the next one.
+    raise_generation(&catalog, 3)?;
     let db = catalog.pool.get()?;
     db.execute_batch(
         "INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
          VALUES (1, 1, 1, 1, 1, 'linux'), (2, 2, 2, 2, 2, 'linux'), (3, 3, 3, 3, 3, 'linux');
-         UPDATE Generations SET catalog_gen = 3;
          INSERT INTO Packs (pack_id, hash, len, body_len)
          VALUES (1, randomblob(32), 10000, 10000), (2, randomblob(32), 2000, 2000),
                 (3, randomblob(32), 600, 600);",
@@ -218,7 +219,7 @@ fn growth_uses_recent_nonempty_generations_and_leaves_out_the_first_full_run() -
     for generation in 4_i64..=12 {
         let pack = generation + 10;
         conn.execute(
-            "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, randomblob(32), 30, 30)",
+            "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, randomblob(32), 40, 40)",
             [pack],
         )?;
         conn.execute(
@@ -260,14 +261,17 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
         ("owed destinations", owed_destinations(), true, HELD_PATH),
         ("destinations", destinations_sql(), true, HELD_PATH),
         ("latest sealed", LATEST_SEALED.to_owned(), true, HELD_PATH),
-        ("credited evidence", CREDITED.to_owned(), true, HELD_PATH),
+        (
+            "published floors",
+            PUBLISHED_FLOORS.to_owned(),
+            true,
+            HELD_PATH,
+        ),
+        ("published head", PUBLISHED_HEAD.to_owned(), true, HELD_PATH),
         ("pack copies", COPIES.to_owned(), true, HELD_PATH),
         ("pack writes", WRITES.to_owned(), true, HELD_PATH),
         ("deletes", DELETES.to_owned(), true, HELD_PATH),
         ("refusals", REFUSALS.to_owned(), true, HELD_PATH),
-        // One row per generation, asked only where a destination has a floor
-        // and neither credit nor a retained head.
-        ("recovered", RECOVERED.to_owned(), false, &["Publications"]),
         // What `verify` asks of a destination behind the latest version.
         ("since recovery", SINCE_RECOVERY.to_owned(), true, HELD_PATH),
     ]
@@ -278,8 +282,7 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
 /// through `Entries`, `ContentChunks` or `PackEntries`: what is scanned
 /// there is `Destinations` and `Versions`, one row per destination or run,
 /// and the one row of `Generations`.
-/// The chunk count for a lagging destination is tested separately. The
-/// question whether the catalog was recovered goes through `Publications`.
+/// The chunk count for a lagging destination is tested separately.
 #[test]
 fn status_statements_are_indexed() -> Result<()> {
     let (_dir, catalog, _, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
@@ -518,19 +521,7 @@ fn the_latest_sealed_version_follows_the_credit() -> Result<()> {
         &[(b"/src/one", "alpha")],
         &[("alpha", a), ("alpha", b)],
     )?;
-    let credit = |dest: i64| -> Result<()> {
-        let db = catalog.pool.get()?;
-        db.execute(
-            "UPDATE Destinations SET floor_gen = 1000, floor_head = zeroblob(32) WHERE dest_id = ?1",
-            [dest],
-        )?;
-        db.execute(
-            "UPDATE DestinationAttempts SET acked_gen = 1000, acked_state_digest = zeroblob(32) WHERE dest_id = ?1",
-            [dest],
-        )?;
-        Ok(())
-    };
-    credit(a)?;
+    credit(&catalog, a, 1000)?;
     let status = catalog.status()?;
     let seals: Vec<_> = status
         .destinations
@@ -555,7 +546,7 @@ fn the_latest_sealed_version_follows_the_credit() -> Result<()> {
     };
     assert_eq!(at_a.publication.credited_gen, Some(1000));
     assert!(!at_a.publication.owed && at_b.publication.owed);
-    assert!(!at_b.publication.credit_withdrawn());
+    assert_eq!(at_a.publication.recovered_gen, None);
     Ok(())
 }
 
@@ -728,5 +719,95 @@ fn missing_attempt_state_leaves_the_unsealed_destination_visible() -> Result<()>
             .owed_chunks,
         1
     );
+    Ok(())
+}
+
+/// A floor above the credit is a head a recovery adopted: the destination
+/// is told as not published since the recovery, until a publication of
+/// this catalog is acknowledged there.
+#[test]
+fn a_floor_above_the_credit_is_one_a_recovery_adopted() -> Result<()> {
+    let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    scan_storing(
+        &catalog,
+        &[(b"/src/one", "alpha")],
+        &[("alpha", a), ("alpha", b)],
+    )?;
+    credit(&catalog, a, 7)?;
+    catalog.pool.get()?.execute(
+        "UPDATE Destinations SET floor_gen = 9, floor_head = zeroblob(32) WHERE dest_id = ?1",
+        [b],
+    )?;
+    let status = catalog.status()?;
+    let [at_a, at_b] = status.destinations.as_slice() else {
+        return Err(anyhow!("expected two destinations"));
+    };
+    assert_eq!(
+        (
+            at_a.publication.credited_gen,
+            at_a.publication.recovered_gen
+        ),
+        (Some(7), None)
+    );
+    assert_eq!(
+        (
+            at_b.publication.credited_gen,
+            at_b.publication.recovered_gen
+        ),
+        (None, Some(9))
+    );
+    assert_eq!(catalog.unpublished_since_recovery(a)?, None);
+    assert_eq!(catalog.unpublished_since_recovery(b)?, Some(9));
+    credit(&catalog, b, 10)?;
+    assert_eq!(catalog.unpublished_since_recovery(b)?, None);
+    Ok(())
+}
+
+/// The names a chunk given up reaches are listed for every kept version
+/// that has them, through the content or a large attribute value, and only
+/// those; without a `LostChunks` row nothing is listed.
+#[test]
+fn given_up_names_follow_their_versions() -> Result<()> {
+    let (_dir, catalog, a, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+    let first = scan_storing(
+        &catalog,
+        &[(b"/src/one", "alpha"), (b"/src/two", "bravo bravo")],
+        &[("alpha", a), ("bravo bravo", a)],
+    )?;
+    let second = scan_storing(&catalog, &[(b"/src/one", "alpha")], &[])?;
+    assert_eq!(catalog.given_up()?, Vec::new());
+    assert!(catalog.status()?.given_up.is_empty());
+
+    let conn = catalog.pool.get()?;
+    conn.execute(
+        "INSERT INTO LostChunks (chunk_id, accepted_at)
+         SELECT chunk_id, 1 FROM Chunks WHERE size = 5",
+        [],
+    )?;
+    let given_up = catalog.given_up()?;
+    let versions: Vec<i64> = given_up.iter().map(|(version, _)| *version).collect();
+    assert_eq!(versions, [first, second]);
+    for (_, paths) in &given_up {
+        assert_eq!(paths.as_slice(), [PathBuf::from("/src/one")]);
+    }
+    assert_eq!(
+        catalog.status()?.given_up.as_slice(),
+        [PathBuf::from("/src/one")]
+    );
+
+    // A chunk only an ended name used is listed with that version alone.
+    conn.execute("DELETE FROM LostChunks", [])?;
+    conn.execute(
+        "INSERT INTO LostChunks (chunk_id, accepted_at)
+         SELECT chunk_id, 1 FROM Chunks WHERE size = 11",
+        [],
+    )?;
+    let given_up = catalog.given_up()?;
+    assert!(
+        matches!(given_up.as_slice(), [(version, paths)]
+            if *version == first && paths.as_slice() == [PathBuf::from("/src/two")]),
+        "{given_up:?}"
+    );
+    assert!(catalog.status()?.given_up.is_empty());
     Ok(())
 }

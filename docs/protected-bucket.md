@@ -202,10 +202,7 @@ packs and heads.
 
 **Checking it.** `backup verify mybackup --protection` asks each S3
 destination how its key is answered there right now, at a few new names.
-Before any probe it reads the destination marker whole: the one on record
-(judged with the key cache when there is one), or, without a key cache, a
-marker's length only (the report says it was read whole and has a marker's
-length, and that it was not judged). Reading the marker shows that the key
+Before any probe it reads the destination marker and checks its identity. Reading the marker shows that the key
 can read there, not that it can run a backup. If that read fails for any
 reason (a wrong secret, an unknown or expired key, a clock too far off, a
 bucket that is not there), nothing is probed and the destination "could
@@ -222,7 +219,7 @@ bucket above, with RustFS, it says:
 
 ```
   s3://rustfs/BUCKET/PREFIX:
-    marker: read whole, the one on record
+    marker: read whole, of this backup and the destination on record
     configured retention: none recorded: new objects inherit the bucket default, if any
     Object Lock: on, default retention COMPLIANCE, 30 days; the retention of each version is not read by this command
     versioning: on (Object Lock needs it)
@@ -277,123 +274,37 @@ it; this check does not request bucket versioning.
 
 ## After an attack
 
-backup never reads earlier versions of an object
-itself; that is done with an administrator's key. Before you need it,
-write down, somewhere other than the backup host, a generation you know to
-be good: `run` reports the generation on record at each destination it
-supplied, and one after which `backup verify mybackup --deep` passed is a
-good one. Write it down with the version ID of its head object
-(`PREFIX/NAMESPACE/heads/N` in the version listing), not the number alone:
-a number can be published a second time after a rollback (step 9). The
-steps below start from that generation, N, because the note
-is evidence that does not come from the attacked host. If code may have
-run on the backup host, it had the catalog key (`NAME.wkey`), and every
-head it published authenticates: the newest generation is not to be
-trusted because it authenticates, and you need not recover it. Going on
-from generation N loses the versions recorded after it.
+If an account, host or writer credential may have been compromised, stop the
+scheduled writer, revoke the affected storage credentials and preserve the
+bucket, its version history, the local catalog and the writer files for
+investigation. Do not let a repair or prune change the evidence. A store
+credential alone cannot sign a catalog; code on the writer host can.
 
-1. Revoke the routine key (and any other key that could write there), and
-   stop the runs until you are done.
-2. Work on a machine you trust, from a catalog and key cache you trust.
-   If code may have run on the backup host, its catalog and key cache are
-   not: code that ran there could change them. Then use a copy from
-   before the attack or none (step 7 recovers one from the recovery
-   phrase, into an empty configuration directory).
-3. On that machine, give backup a new key that can read the destination
-   (the read and list grants of the routine policy) in s3m's `config.yml`.
-   With the revoked key every read is refused and `verify` checks nothing.
-4. Find what was replaced. backup writes each archival name once, so list
-   the versions under `PREFIX/NAMESPACE/` (outside `.tmp/`) with the
-   administrator's key: a name there with more than one version was
-   written over by someone else. With a catalog, `backup verify mybackup
-   --deep` also names each damaged or gone pack copy by its object
-   (`TARGET: PREFIX/NAMESPACE/packs/xx/HASH (damaged)`, the first 20, then
-   how many more) and tells a replaced newest head
-   (`REPLACED: head G there is not the one on record`). It does not name
-   catalog pieces or manifests one by one, a replaced marker shows as a
-   destination that is not the one on record, and it reads no head but
-   the newest and the credited one.
-5. Reinstate the packs, catalog pieces and catalog manifests that were
-   replaced. Each is named by the plain BLAKE3 of its stored bytes: the
-   right version is the one whose `b3sum` equals the last part of its
-   name. To reinstate a version, GET it (`?versionId=`) and PUT it back at
-   its name, or use CopyObject with its `versionId`, with a key no policy
-   stops from writing there (at AWS S3 with `Content-MD5` or a checksum,
-   which a bucket with a default retention requires). Leave the attacker's
-   versions; they may be locked.
-6. Reinstate the marker (`PREFIX/NAMESPACE/destination`) if it was
-   replaced, the same way, with its newest version written before the
-   attack. With a catalog, run `backup verify mybackup`: until the marker
-   is the one on record, `verify` does not compare the newest head; if
-   the marker is still not the one on record, put back the version before
-   it. Without a catalog, the recovery of step 7 checks that the marker is
-   one of this backup.
-7. Test generation N. If its head (`PREFIX/NAMESPACE/heads/N`) was
-   replaced, put back the version whose version ID is in your note (with
-   only the number noted: its newest version written before the attack,
-   which is a guess, since another publication can have had that name).
-   Then
-   recover that generation into an empty configuration directory and
-   restore some files from it:
-   `backup -c /tmp/check recover mybackup --from TARGET --generation N`,
-   then `backup -c /tmp/check restore mybackup --into /tmp/check-out`.
-   The recovery authenticates the marker, that head, and the manifest and
-   pieces it names. If it is refused, read what it names before you change
-   anything: only a head that does not authenticate (or is not a head) is
-   a reason to empty `/tmp/check`, put back the version of the head before
-   the one you tried, and recover again. A refusal that names the marker,
-   a manifest, a piece or an access error leaves the head as it is: that
-   object is the one to reinstate (steps 5 and 6) or that key the one to
-   fix (step 3). Never take the earliest version just because it is the
-   earliest. `backup verify` cannot tell which version of an older head is
-   right: it reads no head but the newest and the credited one, so it can
-   pass with head N damaged.
-8. Choose the catalog the runs go on with: the backup host's own if no
-   code ran there, else generation N recovered into the configuration
-   directory the runs will use (as in step 7). Put a new routine key in
-   s3m's `config.yml` there.
-9. Only when you go on from generation N and heads above N are at the
-   destination: decide about them before anything is written. A head
-   newer than any the chosen catalog published or was recovered from
-   makes `run`, `verify --repair` and `verify` refuse that destination
-   (`NEWER`, not admitted; a run with no other destination admitted stops
-   before its scan) for as long as it is the current object at its name. Two ways on:
-   - Hide each head above N with the administrator's key: a DELETE at its
-     name without a version ID. On a versioned bucket that writes a delete
-     marker and removes nothing; the version stays, locked as it was, and
-     can be read by its version ID. This is a rollback you decide: what
-     was recorded after N is not in the catalog the runs go on with, and
-     the next publications can take numbers used before (N+1 and above),
-     so from then on a generation number alone does not tell an old
-     publication from a new one (their version IDs do). Deleting a version for good is
-     another request (with its version ID) and is refused while it is
-     retained or on legal hold.
-   - Or leave this destination as it is, for restores and as evidence,
-     and make a new backup at another prefix with `backup new`.
-10. From the chosen catalog, publish and check before the runs resume. A
-   catalog just recovered has no publication credit at the destination
-   yet: `backup verify mybackup --repair` publishes it (after step 9, not
-   before: it is refused while a newer head is there). Then `backup
-   verify mybackup --deep` must exit 0. It checks the marker, the newest
-   head, the credited catalog (its head, manifest and pieces; the
-   credited head can be another than the newest) and the pack copies; it
-   reads no other head. Before resuming runs, use `backup show mybackup` and a
-   dry run to check the source mounts. Repair publishes the catalog but does
-   not lift the source-mount check on the first run after recovery.
-11. Write down the generation the repair reports, with the version ID of
-   its head, in place of the note you started from.
-
-`backup recover NAME --from TARGET --generation N` selects head N by its name
-and reads the *current* version of that head and of what it names: it
-works only once those are the originals again (steps 5 to 7).
-`scripts/test-s3-protected.sh` runs part of this against RustFS, with the
-backup host's own catalog: it replaces a pack and the newest head, sees
-`verify --deep` fail and name both, finds the versions written before the
-replacement in the version listing, reinstates them with plain S3 requests,
-sees `verify --deep` pass, and recovers the newest generation into an empty
-configuration directory with the routine key (which can read) and restores
-from it. It does not revoke a key, replace or reinstate the marker, or
-recover an older generation.
+1. On a trusted machine, arrange read-only access to a separate unaffected
+   destination or to the bucket. Use an empty private configuration directory.
+   Do not reuse the suspect writer file or run two writers.
+2. Identify a catalog code saved independently while the backup was healthy.
+   A head has a term, salt mark **and** generation. Record its exact object key
+   (`PREFIX/NAMESPACE/heads/<term>-<salt mark>/<generation>`) and, where
+   available, its provider version ID. A generation or date offered by the
+   affected store is not independent evidence of the catalog's identity.
+3. If normal object reads return missing or replaced bytes, use the provider's
+   version inventory and an administrator account to find the original objects.
+   Preserve their copies and restore a complete set in isolation. Packs,
+   manifests and pieces have names given by the BLAKE3 hash of **all stored
+   bytes**. A known-good head must still have its matching marker, manifest
+   and every referenced piece. Keep its original key, not just its generation.
+4. Recover with `backup -c DIR recover NAME --from TARGET --exactly CODE`
+   using the independently recorded code and trusted words. Check the reported
+   version, other destinations, and any recorded or discovered losses. Restore
+   to a new directory and compare files before relying on what you recovered.
+   `--exactly` pins a catalog; it does not prove all the packs are still there.
+5. If the words or writer host were exposed, start a **separate backup with
+   fresh words on a trusted machine**. Keep the original evidence and good
+   copies. Restoring access to the bucket alone does not invalidate copied
+   credentials or old grants. If only storage credentials were exposed, use
+   new, narrowly scoped keys. Resume writes only after checking the destination,
+   sources and retained history, and after stopping all other writers.
 
 **What this does not guarantee.**
 - RustFS tests do not establish that AWS accepts the checksummed requests
@@ -407,14 +318,9 @@ recover an older generation.
   add new names, take the names of future heads and fill the bucket.
   Locked garbage costs money for the whole retention; only provider quotas
   or billing alarms help there.
-- Someone who runs code on the backup host also has the catalog key (in
-  `NAME.wkey`). They can publish a forged but authentic newer catalog. The
-  true host's next `run` and `verify` refuse it as newer than they know of.
-  The older heads stay in the bucket, and
-  `backup recover NAME --from TARGET --generation <a known good one>` works
-  as long as the current versions of that head and of what it names are the
-  originals (else reinstate them first, as above); going on from it loses
-  the versions recorded after it.
+- Someone who acquires the writer credential and storage write access can
+  publish signed catalogs for that term. A valid signature identifies the
+  writer, not whether that writer was compromised.
 - Whoever can change the bucket's settings (the account's root user, the
   provider's administrators), and whether the provider honors its own
   locks, are outside what backup can check.

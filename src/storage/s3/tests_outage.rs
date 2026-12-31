@@ -367,7 +367,7 @@ async fn ordinary_head_keeps_status_first_and_probes_only_denials() -> Result<()
     let (mock, store) = RETRY_TIME
         .scope(time, store_with(Policy::default()))
         .await?;
-    let key = ObjectKey::Marker;
+    let key = ObjectKey::Format1Marker;
     let conflicting = |status| {
         Reply::new(status)
             .header("ETag", "one")
@@ -509,10 +509,13 @@ async fn a_stalled_diagnostic_head_returns_the_original_denial() -> Result<()> {
         }
         answer.take().map(Answer::Await)
     });
-    let err = tokio::time::timeout(Duration::from_secs(11), store.head(&ObjectKey::Marker))
-        .await?
-        .err()
-        .context("expected the original denial")?;
+    let err = tokio::time::timeout(
+        Duration::from_secs(11),
+        store.head(&ObjectKey::Format1Marker),
+    )
+    .await?
+    .err()
+    .context("expected the original denial")?;
     assert_eq!(kind(&err), Some(Kind::AccessDenied));
     assert!(err.to_string().contains("check the credentials"));
     assert_eq!(mock.state().log.len(), 2);

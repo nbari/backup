@@ -43,10 +43,7 @@ pub(super) fn versioned_sites(mocks: &[&Mock]) -> Result<(TempRoot, PathBuf, Adm
     let fx = Fixture::with_hosts(hosts)?;
     let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
     let catalog = fx.catalog()?;
-    let public = catalog.public_key()?;
-    let key = wkey::load_keys(&fx.config, "t", &public)?
-        .context("missing key")?
-        .catalog_key;
+    let key = catalog.prune_writer()?;
     let mut entries = Vec::new();
     let mut servers = mocks.iter();
     for dest in catalog.destinations()? {
@@ -64,7 +61,7 @@ pub(super) fn versioned_sites(mocks: &[&Mock]) -> Result<(TempRoot, PathBuf, Adm
                 config
             };
             let s3 = S3Store::for_prune(&target, &fx.namespace, &config, None)?;
-            let marker = s3.name(&ObjectKey::Marker);
+            let marker = s3.name(&ObjectKey::Format1Marker);
             let original = if target.host() == "mock" {
                 &shared().0
             } else {
@@ -93,10 +90,10 @@ pub(super) fn versioned_sites(mocks: &[&Mock]) -> Result<(TempRoot, PathBuf, Adm
         fx.root,
         staging,
         Admitted {
+            refused: Vec::new(),
             versioned: BTreeSet::new(),
             catalog,
             key: Arc::new(key),
-            public,
             entries,
         },
     ))
@@ -201,7 +198,7 @@ impl Fixture {
             destinations,
         })?;
         let namespace =
-            Namespace::of(&SqliteCatalog::open_to_read(&cfg.join("t.db"))?.public_key()?);
+            Namespace::format1(&SqliteCatalog::open_to_read(&cfg.join("t.db"))?.backup_id()?);
         Ok(Self {
             root: tmp,
             config: cfg,
@@ -215,7 +212,7 @@ impl Fixture {
     }
 
     async fn run(&self) -> Result<()> {
-        actions::run::handle(
+        Box::pin(actions::run::handle(
             Action::Run {
                 label: None,
                 strict: false,
@@ -237,7 +234,7 @@ impl Fixture {
                 wait: false,
             },
             GlobalArgs::new(&self.config, true),
-        )
+        ))
         .await
     }
 
@@ -250,7 +247,7 @@ impl Fixture {
         admin: Option<&Path>,
         allow_large: Option<u64>,
     ) -> Result<()> {
-        actions::prune::handle(
+        Box::pin(actions::prune::handle(
             Action::Prune {
                 yes: true,
                 abandon: None,
@@ -269,7 +266,7 @@ impl Fixture {
                 dry_run: false,
             },
             &GlobalArgs::new(&self.config, true),
-        )
+        ))
         .await
     }
 
@@ -285,27 +282,26 @@ async fn restore_head(fx: &Fixture, generation: u64, expected: &[u8]) -> Result<
     };
     let config = fx.root.path().join(format!("recovered-{generation}"));
     crate::engine::create::make_config_dir(&config)?;
-    Recovery::begin(&config, "t")?
-        .recover(
-            &fx.target,
-            Some(generation),
-            || Ok(Zeroizing::new(fx.phrase.clone())),
-            crate::engine::recover::CONFIRMED,
-        )
-        .await?;
+    Box::pin(Recovery::begin(&config, "t")?.recover(
+        &fx.target,
+        Some(generation),
+        || Ok(Zeroizing::new(fx.phrase.clone())),
+        crate::engine::recover::CONFIRMED,
+    ))
+    .await?;
     let into = fx.root.path().join(format!("out-{generation}"));
     fs::create_dir(&into)?;
     let selected = select(&config, "t", None, None)?.context("recovered version")?;
-    let restored = restore(
+    let restored = Box::pin(restore(
         selected,
-        &bip39::Mnemonic::parse(&fx.phrase)?,
+        crate::engine::recipients::parse_phrase(&fx.phrase)?,
         &RestoreOptions {
             into: into.clone(),
             overwrite: false,
             wider_modes: false,
             temp_dir: None,
         },
-    )
+    ))
     .await?;
     assert_eq!(fs::read(into.join(fx.file.strip_prefix("/")?))?, expected);
     assert!(restored.is_complete(), "{restored:?}");
@@ -337,7 +333,7 @@ type CatalogFiles = Vec<(&'static str, Option<Vec<u8>>)>;
 /// The bytes of the catalog of `t` in `config`, of its WAL where there is
 /// one, and of its key cache: what a refused prune leaves as it was.
 fn catalog_files(config: &Path) -> Result<CatalogFiles> {
-    ["t.db", "t.db-wal", "t.wkey"]
+    ["t.db", "t.db-wal", "t.writer"]
         .into_iter()
         .map(|name| match fs::read(config.join(name)) {
             Ok(bytes) => Ok((name, Some(bytes))),
@@ -399,7 +395,7 @@ async fn run_and_verify(fx: &Fixture) -> Result<()> {
     fs::write(&fx.file, b"changed")?;
     fx.run().await?;
     for repair in [false, true] {
-        actions::verify::handle(
+        Box::pin(actions::verify::handle(
             Action::Verify {
                 json: false,
                 name: "t".into(),
@@ -410,7 +406,7 @@ async fn run_and_verify(fx: &Fixture) -> Result<()> {
                 protection: false,
             },
             &GlobalArgs::new(&fx.config, true),
-        )
+        ))
         .await?;
     }
     Ok(())
@@ -578,8 +574,8 @@ async fn prune_mixed_delete_settles_only_confirmed_keys_and_reports_both_refusal
             )).into()
         })
     });
-    let cache = wkey::cached_keys(&fx.config, "t")?;
-    let err = crate::engine::prune::delete::resume(&catalog, &dest, &store, &cache.catalog_key)
+    let cache = catalog.prune_writer()?;
+    let err = crate::engine::prune::delete::resume(&catalog, &dest, &store, &cache)
         .await
         .err()
         .context("mixed delete passed")?;
@@ -674,11 +670,16 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
     assert_eq!(catalog_files(&fx.config)?, catalog_before);
     fs::rename(&offline, &fx.disk)?;
 
-    let key = wkey::cached_keys(&fx.config, "t")?;
+    let key = fx.catalog()?.prune_writer()?;
     let marker = format!("{}/{}/destination", fx.prefix, fx.namespace);
     mock.state().objects.insert(
         marker,
-        crate::engine::published::marker(&key.catalog_key, &[42; 16]),
+        crate::format1::marker::Marker::new(
+            crate::format1::tree::DestinationId::parse(&[42; 16])?,
+            key.certificate().identity().clone(),
+        )
+        .encode()
+        .to_vec(),
     );
     let remote_before = objects(mock, &prefix);
     let err = fx
@@ -687,7 +688,7 @@ async fn prune_refuses_same_key_endpoint_marker_offline_and_detached() -> Result
         .err()
         .context("wrong marker passed")?;
     assert!(
-        format!("{err:#}").contains("its marker is that of another"),
+        format!("{err:#}").contains("Destination marker does not match"),
         "{err:#}"
     );
     assert!(!fx.staging().exists());
@@ -776,7 +777,7 @@ fn prune_rejects_bare_hash_canary_journals() -> Result<()> {
 }
 
 #[tokio::test]
-async fn prune_can_derive_the_catalog_key_without_writing_a_cache() -> Result<()> {
+async fn prune_refuses_a_missing_writer_without_touching_the_destination() -> Result<()> {
     let tmp = TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
@@ -791,15 +792,18 @@ async fn prune_can_derive_the_catalog_key_without_writing_a_cache() -> Result<()
         files: Vec::new(),
         destinations: vec![disk.to_str().context("non-text disk path")?.into()],
     })?;
-    let cache = wkey::wkey_path(&cfg, "t");
+    let cache = cfg.join("t.writer");
     fs::remove_file(&cache)?;
     let lock = Arc::new(CatalogLock::try_acquire(&cfg, "t")?);
     let before = fs::read(&backup.db_path)?;
     let disk_before = disk_tree(&disk)?;
-    check(&cfg, "t", None, lock, || {
+    let told = check(&cfg, "t", None, lock, || {
         Ok(Zeroizing::new(backup.recovery_phrase))
     })
-    .await?;
+    .await
+    .err()
+    .context("went on without a writer")?;
+    assert!(told.to_string().contains("t.writer is missing"), "{told:#}");
     assert_eq!(fs::read(&backup.db_path)?, before);
     assert!(!cache.exists());
     assert_eq!(disk_tree(&disk)?, disk_before);
@@ -1348,7 +1352,7 @@ async fn prune_missing_routine_keys_require_config_even_with_an_override() -> Re
         fs::read_to_string(&routine)?.replace("private-secret", "''"),
     )?;
     let target = S3Target::parse("s3://mock/bucket")?;
-    let namespace = Namespace::of(&x25519_dalek::PublicKey::from([1; 32]));
+    let namespace = Namespace::format1(&crate::format1::sign::BackupId::parse(&[1; 32])?);
     let ordinary = S3Store::open(&target, &namespace, &routine)
         .err()
         .context("missing routine secret passed")?
@@ -1478,6 +1482,14 @@ impl Fixture {
         SqliteCatalog::open_to_read(&self.config.join("t.db"))
     }
 
+    fn head_name(&self, n: u64) -> Result<String> {
+        Ok(format!(
+            "{}/{}/{}",
+            self.prefix,
+            self.namespace,
+            crate::engine::prune::testing::name(&self.catalog()?, n)?
+        ))
+    }
     fn admin(&self) -> Result<PathBuf> {
         config(
             &self.config,
@@ -1494,7 +1506,7 @@ impl Fixture {
         use crate::engine::prune::{Event, RepackLimits, Request, Retention, run};
         let mut summary = None;
         let lock = Arc::new(CatalogLock::try_acquire(&self.config, "t")?);
-        let result = run(
+        let result = Box::pin(run(
             &Request {
                 config: &self.config,
                 name: "t",
@@ -1508,14 +1520,14 @@ impl Fixture {
                 allow_large: None,
             },
             lock,
-            || anyhow::bail!("missing cached key"),
+            || anyhow::bail!("unexpected request for previous-term recovery words"),
             |event| {
                 if let Event::Summary(value) = event {
                     summary = Some(value.clone());
                 }
                 Ok(())
             },
-        )
+        ))
         .await;
         if let Some(summary) = summary {
             Ok((result, summary))
@@ -1563,14 +1575,13 @@ impl Fixture {
         };
         let config = self.root.path().join(slot);
         crate::engine::create::make_config_dir(&config)?;
-        let recovered = Recovery::begin(&config, "t")?
-            .recover(
-                target,
-                None,
-                || Ok(Zeroizing::new(self.phrase.clone())),
-                crate::engine::recover::CONFIRMED,
-            )
-            .await?;
+        let recovered = Box::pin(Recovery::begin(&config, "t")?.recover(
+            target,
+            None,
+            || Ok(Zeroizing::new(self.phrase.clone())),
+            crate::engine::recover::CONFIRMED,
+        ))
+        .await?;
         assert_eq!(recovered.version, 3);
         assert!(select(&config, "t", None, Some(1)).is_err());
         // Leave only the chosen destination available to the reader.
@@ -1584,7 +1595,6 @@ impl Fixture {
                 )?;
             }
         }
-        let mnemonic = bip39::Mnemonic::parse(&self.phrase)?;
         for (version, expected) in [(2, b"second".as_slice()), (3, b"third")] {
             if version < first {
                 assert!(select(&config, "t", None, Some(version)).is_err());
@@ -1593,16 +1603,16 @@ impl Fixture {
             let into = self.root.path().join(format!("{slot}-restore-{version}"));
             fs::create_dir(&into)?;
             let selection = select(&config, "t", None, Some(version))?.context("kept version")?;
-            let report = restore(
+            let report = Box::pin(restore(
                 selection,
-                &mnemonic,
+                crate::engine::recipients::parse_phrase(&self.phrase)?,
                 &RestoreOptions {
                     into: into.clone(),
                     overwrite: false,
                     wider_modes: false,
                     temp_dir: None,
                 },
-            )
+            ))
             .await?;
             assert!(report.is_complete(), "{report:?}");
             let src = into.join(self.file.parent().context("source")?.strip_prefix("/")?);
@@ -1642,7 +1652,7 @@ async fn live_prune_with_routine_key_reclaims_both_destinations_and_restores_kep
         disk_tree(&fx.disk)?,
         objects(&shared().0, &prefix),
     );
-    actions::prune::handle(
+    Box::pin(actions::prune::handle(
         Action::Prune {
             yes: true,
             abandon: None,
@@ -1661,7 +1671,7 @@ async fn live_prune_with_routine_key_reclaims_both_destinations_and_restores_kep
             dry_run: true,
         },
         &GlobalArgs::new(&fx.config, true),
-    )
+    ))
     .await?;
     assert_eq!(traffic.reads.load(Ordering::Relaxed), 0);
     assert_eq!(
@@ -1718,7 +1728,7 @@ async fn live_prune_with_routine_key_reclaims_both_destinations_and_restores_kep
 }
 
 async fn run_verify(fx: &Fixture, deep: bool) -> Result<()> {
-    actions::verify::handle(
+    Box::pin(actions::verify::handle(
         Action::Verify {
             json: false,
             name: "t".into(),
@@ -1733,7 +1743,7 @@ async fn run_verify(fx: &Fixture, deep: bool) -> Result<()> {
             protection: false,
         },
         &GlobalArgs::new(&fx.config, true),
-    )
+    ))
     .await
 }
 
@@ -1822,7 +1832,7 @@ async fn live_prune_refuses_aws_overrides_with_either_config_before_s3_requests(
     const CHILD: &str = "BACKUP_PRUNE_REFUSAL_CONFIG";
     if let Some(cfg) = std::env::var_os(CHILD) {
         let cfg = PathBuf::from(cfg);
-        let rejected = actions::prune::handle(
+        let rejected = Box::pin(actions::prune::handle(
             Action::Prune {
                 yes: true,
                 abandon: None,
@@ -1838,7 +1848,7 @@ async fn live_prune_refuses_aws_overrides_with_either_config_before_s3_requests(
                 wait: false,
             },
             &GlobalArgs::new(&cfg, true),
-        )
+        ))
         .await
         .err()
         .context("prune unexpectedly succeeded")?;
@@ -2064,7 +2074,7 @@ async fn live_prune_refuses_a_recorded_retention_at_an_unlocked_bucket() -> Resu
     let admin = fx.admin()?;
     let traffic = Traffic::watch(&fx);
     for last in [1, 0] {
-        let result = crate::engine::prune::run(
+        let result = Box::pin(crate::engine::prune::run(
             &crate::engine::prune::Request {
                 config: &fx.config,
                 name: "t",
@@ -2080,7 +2090,7 @@ async fn live_prune_refuses_a_recorded_retention_at_an_unlocked_bucket() -> Resu
             Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
             || anyhow::bail!("missing key"),
             |_| Ok(()),
-        )
+        ))
         .await;
         let error = result.err().context("prune accepted the unlocked bucket")?;
         let words = format!("{error:#}");
@@ -2148,7 +2158,7 @@ async fn live_prune_clean_s3_path_checks_object_lock_without_a_version_canary() 
     assert_eq!(checks.load(Ordering::Relaxed), 1);
     assert_eq!(traffic.writes.load(Ordering::Relaxed), 0);
     deny.store(1, Ordering::Relaxed);
-    let refusal = crate::engine::prune::run(
+    let refusal = Box::pin(crate::engine::prune::run(
         &crate::engine::prune::Request {
             config: &fx.config,
             name: "t",
@@ -2161,7 +2171,7 @@ async fn live_prune_clean_s3_path_checks_object_lock_without_a_version_canary() 
         Arc::new(CatalogLock::try_acquire(&fx.config, "t")?),
         || anyhow::bail!("missing key"),
         |_| Ok(()),
-    )
+    ))
     .await;
     assert!(refusal.is_err());
     assert_eq!(checks.load(Ordering::Relaxed), 2);

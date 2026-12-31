@@ -407,7 +407,7 @@ mod tests {
         tests::{kind, quick, store, store_with},
     };
     use super::*;
-    use crate::storage::{BlobStore, Generation};
+    use crate::storage::{BlobStore, test_head};
 
     #[test]
     fn key_only_history_allows_only_the_inert_top_level_text() {
@@ -432,7 +432,7 @@ mod tests {
         // AWS, 2026-12-20. VersionId alone signals a versioned result;
         // there was no DeleteMarker element. Substitute the loopback name.
         let (mock, store) = store().await?;
-        let key = ObjectKey::Head(Generation::new(10)?);
+        let key = test_head(10)?;
         let xml = include_str!("../../../tests/fixtures/s3/aws-delete-version.xml")
             .replace("ci/20261220T214500Z-delete-version/obj", &store.name(&key));
         mock.hook(move |r, _| {
@@ -580,16 +580,16 @@ mod tests {
     -> Result<()> {
         use crate::storage::ObjectFamily;
         let (mock, store) = store_with(super::super::Policy { page: 1, ..quick() }).await?;
-        let head = ObjectKey::Head(Generation::new(1)?);
-        let other = ObjectKey::Head(Generation::new(2)?);
+        let head = test_head(1)?;
+        let other = test_head(2)?;
         let prefix = store.root().heads();
         for name in ["01", "1/foreign", "é", "extra"] {
             mock.state()
                 .objects
                 .insert(format!("{prefix}{name}"), b"foreign".to_vec());
         }
-        store.put(&head, b"first").await?;
-        store.put(&other, b"second").await?;
+        store.create_bytes(&head, b"first").await?;
+        store.create_bytes(&other, b"second").await?;
         let inventory = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let output = inventory.clone();
         store
@@ -625,12 +625,10 @@ mod tests {
     #[tokio::test]
     async fn prune_batch_checks_every_key_and_confirms_absence_by_list() -> Result<()> {
         let (mock, store) = store_with(super::super::Policy { page: 2, ..quick() }).await?;
-        let first = ObjectKey::Head(Generation::new(10)?);
-        let last = ObjectKey::Head(Generation::new(20)?);
+        let first = test_head(10)?;
+        let last = test_head(20)?;
         for n in 10..=20 {
-            store
-                .put(&ObjectKey::Head(Generation::new(n)?), b"head")
-                .await?;
+            store.create_bytes(&test_head(n)?, b"head").await?;
         }
         let first_name = store.name(&first);
         let last_name = store.name(&last);
@@ -676,13 +674,9 @@ mod tests {
     #[tokio::test]
     async fn a_per_key_denial_preserves_only_the_denied_key() -> Result<()> {
         let (mock, store) = store().await?;
-        let keys = [
-            ObjectKey::Head(Generation::new(30)?),
-            ObjectKey::Head(Generation::new(31)?),
-            ObjectKey::Head(Generation::new(32)?),
-        ];
+        let keys = [test_head(30)?, test_head(31)?, test_head(32)?];
         for key in &keys {
-            store.put(key, b"head").await?;
+            store.create_bytes(key, b"head").await?;
         }
         let [first, middle, last] = keys.each_ref().map(|key| store.name(key));
         let denied = middle.clone();
@@ -719,18 +713,20 @@ mod tests {
             let mut state = mock.state();
             for n in 1000..=3000 {
                 if [1250, 1750, 2250, 2750].contains(&n) {
-                    state.objects.insert(
-                        store.name(&ObjectKey::Head(Generation::new(n)?)),
-                        b"keep".to_vec(),
-                    );
+                    state
+                        .objects
+                        .insert(store.name(&test_head(n)?), b"keep".to_vec());
                 } else {
-                    keys.push(ObjectKey::Head(Generation::new(n)?));
+                    keys.push(test_head(n)?);
                 }
             }
         }
-        keys.sort_by_key(|key| match key {
-            ObjectKey::Head(n) => (n.get() % 3, n.get()),
-            _ => (0, 0),
+        keys.sort_by_cached_key(|key| {
+            let n = store
+                .root()
+                .head_name(&store.name(key))
+                .map_or(0, |h| h.generation.get());
+            (n % 3, n)
         });
         // 1,997 unique names should use two batches despite these repeats.
         keys.extend_from_within(..20);
@@ -754,8 +750,8 @@ mod tests {
     #[tokio::test]
     async fn prune_delete_does_not_accept_absence_from_a_list_with_v1_markers() -> Result<()> {
         let (mock, store) = store().await?;
-        let key = ObjectKey::Head(Generation::new(10)?);
-        store.put(&key, b"live").await?;
+        let key = test_head(10)?;
+        store.create_bytes(&key, b"live").await?;
         for field in [
             "<NextMarker>more</NextMarker>",
             "<EncodingType>url</EncodingType>",
@@ -791,10 +787,10 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_time_past_the_window_does_not_confirm_absence() -> Result<()> {
         let (mock, store) = store().await?;
-        let key = ObjectKey::Head(Generation::new(10)?);
-        store.put(&key, b"live").await?;
+        let key = test_head(10)?;
+        store.create_bytes(&key, b"live").await?;
         let name = store.name(&key);
-        let later = store.name(&ObjectKey::Head(Generation::new(11)?));
+        let later = store.name(&test_head(11)?);
         mock.hook(move |request, _| {
             if request.query.contains_key("delete") {
                 return Some(Reply::new(200).body(format!(
@@ -827,8 +823,8 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
         let (mock, store) = store().await?;
-        let key = ObjectKey::Head(Generation::new(19)?);
-        store.put(&key, b"live").await?;
+        let key = test_head(19)?;
+        store.create_bytes(&key, b"live").await?;
         let sent = Arc::new(AtomicUsize::new(0));
         let seen = sent.clone();
         mock.hook(move |request, _| {

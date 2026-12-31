@@ -6,7 +6,7 @@ See the [overview](../README.md) and the [command reference](commands.md).
 Browse a backup's history in a SQLite export:
 
 ```bash
-# Sealed to the view key in a key file, made readable by you alone when missing
+# Sealed to the 24-word export phrase in a key file, made readable by you alone when missing
 backup export mybackup mybackup.bkv --key-file ~/.backup/mybackup.view
 # Look at what you are about to share: the SQLite file the sealed one holds
 backup unseal mybackup.bkv mybackup.db --key-file ~/.backup/mybackup.view
@@ -116,51 +116,33 @@ version. If its first read still finds a catalog left with a rollback journal,
 writer holds it exclusively for rollback or the work that follows, it
 exits 75. Neither case creates the export.
 
-By default the export is **sealed to a view key**: 32 random bytes, unrelated
-to the recovery mnemonic. With `--key-file PATH` the key is kept in that file:
-a missing one is made, readable by you alone, with a fresh key, and one that
-group or others can reach, or that is a link, is refused; one key file can seal
-every export. Without it, a key is made for the export and printed once as 43
-characters of base64url on standard output (also with `-q`; the summary and a
-warning go to standard error). To keep a key in a file, use `--key-file`: a
-file you redirect the printed key to is made by the shell, not by `backup`,
-with your umask (commonly 022: anyone on the machine can read it), and one
-that exists keeps the mode it has.
+By default `export` makes a **24-word export phrase**, independent of the
+backup's recovery words. Without `--key-file`, those words are printed once
+on stdout, even with `-q`; do not log that output. With `--key-file PATH`,
+`export` uses the phrase in that file, or creates it owner-only with fresh
+words if absent. It refuses links, non-regular files, and files accessible
+to group or others. Reusing the file lets one phrase open several exports.
+Use a separate export phrase, never your backup recovery words.
 
-The sealed file is `backupV\0`, a version byte (1) and a 32-byte salt, then
-the export compressed as one zstd frame and sealed in ChaCha20-Poly1305 frames
-of 64 KiB, as blobs are, under HKDF-SHA256 of the view key with that salt and
-the label `backup browse export v1`; every frame's associated data is the
-41-byte header. `tests/fixtures/export/sealed-1.kat` is a known answer to test
-another implementation against.
+Each sealed file has its own random export ID and data key. The data key is
+wrapped with X-Wing to the export recipient; the database is compressed,
+padded and encrypted. The header exposes the **public backup ID** even without
+the phrase, so a store can associate exports from the same backup. The listing
+is not signed: anyone with the public recipient key can seal a file to it.
 
-`backup unseal SEALED FILE [--key-file PATH]` writes the SQLite file a sealed
-export holds to `FILE`, byte for byte what `--plain` would have written. It
-reads the view key from the key file (which has to exist), or asks for it on
-the terminal without showing it. It reads the sealed file a frame at a time,
-so memory does not grow with the export. `FILE` is made as `export` makes its
-output (new, mode 0600, never over what exists), and it is removed again, or
-the error says it could not be, when the key does not open the file, the file
-is damaged, cut short or longer than what was sealed, or what it holds is not
-marked as an export of a format this release reads. It reads those marks in the header of the
-file and nothing else of the database: the view key seals as well as it
-opens, so a sealed file tells a holder of the key nothing about who made it,
-and a program that reads an export treats it as input from any holder of the
-key. `FILE` is written as the frames open, as `export` writes its output as
-it goes: a command that is killed leaves what it wrote so far (readable by
-you alone), and only one that exits with 0 made a whole file. It needs no
-backup, no configuration directory and no lock; it exits with 0, 1 when it
-fails, and 2 for a command line it cannot parse.
+`backup unseal SEALED FILE` asks for the export phrase on the terminal, or
+reads it from an existing private `--key-file`. It authenticates and
+decompresses into anonymous staging beside the output, checks the SQLite
+application mark and export format, then copies the listing to a new mode-0600
+file. Only those header marks, not the database's contents or its author, are
+checked. No backup, configuration directory or lock is needed. Existing files
+are never replaced. On error the command removes the file it made or tells you
+why it could not. A killed command may leave an empty or partial output: use
+it only after exit status 0.
 
-What sealing does and does not do: whoever stores the sealed file (a hosted
-dashboard, its backups, its logs) cannot read it without the key, but **a web
-page you give the key to can read all of it** — sealing protects the file
-where it is stored, not from the page that opens it. `--plain` writes a file
-that whoever stores or receives it can read. Either way, look at what you share
-with `sqlite3` first (`backup unseal` for a sealed one). Nothing in a view key
-opens content or a catalog the tool trusts: the export is the only thing it
-opens. It also seals: whoever you give it to can seal a file of their own
-that opens with it. A key that leaked keeps opening what was sealed to it for as long as a
-copy exists, so delete old uploads where they are stored and seal new exports
-to a new key (a new key file, or the fresh key of each export). Write exports
-outside the backup's sources: the next run would back them up.
+An export is **not** a recovery catalog or either archive image. Its phrase
+opens listings made for that export recipient, not the backed-up files. Check
+the unsealed database before sharing it. A site given the phrase can read
+every name in the export; someone who copied a phrase and sealed file can
+still open them after you switch to another phrase. `--plain` offers no
+confidentiality. Write exports outside the backup's sources.

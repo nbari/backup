@@ -17,11 +17,11 @@ use crate::{
         Destination as Configured, SqliteCatalog,
         format1::{
             Format1Writer,
-            publications::{HeadIntent, RecordedHead, Reserved},
+            publications::{HeadIntent, OwnHead, RecordedHead, Reserved},
         },
         images::{Metadata, PublicationRequest},
     },
-    engine::lock::CatalogLock,
+    engine::{destination, lock::CatalogLock},
     format1::{
         head::{self, Authority, HeadDraft, Operation, Publication},
         marker::Marker,
@@ -30,8 +30,9 @@ use crate::{
         tree::Generation,
     },
     storage::{
-        AlreadyThere, BlobCopy, BlobStore as _, Namespace, ObjectKey, Store, check_object,
-        not_mounted,
+        AlreadyThere, BlobCopy, BlobStore as _, DestinationKind, Namespace, ObjectKey, Store,
+        check_object, not_mounted,
+        s3::{S3Store, target::S3Target},
         spool::{Scratch, Spooled},
     },
     utils::hash::BlobDigest,
@@ -39,8 +40,32 @@ use crate::{
 
 const COLLISION_ATTEMPTS: usize = 4;
 
-/// Outcome at one configured destination.
 #[derive(Debug)]
+pub(crate) enum FenceError {
+    Marker,
+    Behind,
+    Changed,
+    Unknown(u64),
+}
+
+impl std::fmt::Display for FenceError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Marker => out.write_str("Destination marker changed"),
+            Self::Behind => out.write_str("Destination is behind its recorded floor"),
+            Self::Changed => out.write_str("Destination head differs from its recorded floor"),
+            Self::Unknown(n) => write!(
+                out,
+                "Destination has a newer head {n} this catalog did not publish"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FenceError {}
+
+/// Outcome at one configured destination.
+#[derive(Clone, Debug)]
 pub enum PublicationStatus {
     Acknowledged { generation: Generation, bytes: u64 },
     Away,
@@ -85,7 +110,9 @@ impl Publish<'_> {
             "Destination already has a publication floor"
         );
         let marker = Marker::new(floor.id, credential.certificate().identity().clone());
-        let store = self.store(&configured, credential)?.pinned().await?;
+        let store = store(&configured, credential, self.lock.clone())?
+            .pinned()
+            .await?;
         store.prove_create_only().await?;
         let blob = Spooled::of(marker.encode().to_vec());
         Box::pin(store.create_spooled(&ObjectKey::Format1Marker, &blob)).await
@@ -99,6 +126,16 @@ impl Publish<'_> {
     /// unanswered writes and what could not be prepared appear in the report,
     /// for each destination: a caller has to look at all of them.
     pub async fn run(&self) -> Result<PublicationReport> {
+        Box::pin(self.execute(false, Vec::new())).await
+    }
+
+    /// Destinations in `turned_away` keep the outcome given for them and are
+    /// not contacted.
+    pub(super) async fn execute(
+        &self,
+        resume_only: bool,
+        turned_away: Vec<(i64, PublicationStatus)>,
+    ) -> Result<PublicationReport> {
         let writer = self.catalog.format1_writer(&self.lock)?;
         let credential = writer.credential()?;
         let base = self
@@ -110,40 +147,35 @@ impl Publish<'_> {
         if let Err(error) = sweep(&stages, &writer) {
             tracing::warn!(%error, "Cannot sweep private publication staging");
         }
-        let work = tempfile::Builder::new()
-            .prefix(super::super::scratch::SCRATCH_PREFIX)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(base)?;
+        let mut report = PublicationReport {
+            destinations: turned_away,
+            notices: Vec::new(),
+        };
+        let admitted =
+            Box::pin(self.admit_destinations(&writer, credential, &mut report, resume_only))
+                .await?;
+        if admitted.is_empty() {
+            report.destinations.sort_by_key(|(id, _)| *id);
+            return Ok(report);
+        }
+        let Some(work) =
+            publication_scratch(base, admitted.iter().map(|(site, _)| site.id), &mut report)
+        else {
+            return Ok(report);
+        };
         let scratch = Scratch::new(work.path());
-        let mut report = PublicationReport::default();
-        let admitted = Box::pin(self.admit_destinations(&writer, credential, &mut report)).await?;
-        let mut outlets = Vec::new();
-        for (mut outlet, retention) in admitted {
-            let id = outlet.id;
-            match Box::pin(for_writes(outlet.store, retention)).await {
-                Ok(store) => outlet.store = store,
-                Err(error) => {
-                    report
-                        .destinations
-                        .push((id, PublicationStatus::Refused(error.to_string())));
-                    continue;
-                }
-            }
-            match Box::pin(settle_previous(
-                &stages,
-                &scratch,
-                &writer,
-                &mut outlet,
-                &mut report.notices,
-            ))
-            .await
-            {
-                Ok(None) => outlets.push(outlet),
-                Ok(Some(status)) => report.destinations.push((id, status)),
-                Err(error) => report
-                    .destinations
-                    .push((id, PublicationStatus::Pending(error.to_string()))),
-            }
+        let mut outlets = Box::pin(settle_admitted(
+            &stages,
+            &scratch,
+            &writer,
+            admitted,
+            &self.lock,
+            &mut report,
+        ))
+        .await;
+        if resume_only {
+            report.destinations.sort_by_key(|(id, _)| *id);
+            return Ok(report);
         }
         for _ in 0..COLLISION_ATTEMPTS {
             if outlets.is_empty() {
@@ -191,17 +223,44 @@ impl Publish<'_> {
         writer: &Format1Writer<'_>,
         credential: &WriterCredential,
         report: &mut PublicationReport,
+        resume_only: bool,
     ) -> Result<Vec<(Outlet, Option<crate::storage::retention::Retention>)>> {
         let mut admitted = Vec::new();
         let mut blocked = None;
         for configured in self.catalog.destinations()? {
             let id = configured.id;
-            let outlet =
-                Box::pin(self.admit(&configured, writer, credential, &mut report.notices)).await;
+            if report
+                .destinations
+                .iter()
+                .any(|(settled, _)| *settled == id)
+                || (resume_only && writer.recorded_head(id, "pending", None)?.is_none())
+            {
+                continue;
+            }
+            let outlet = Box::pin(Self::admit(
+                &configured,
+                writer,
+                credential,
+                self.lock.clone(),
+                &mut report.notices,
+            ))
+            .await;
             match outlet {
-                Ok(outlet) => admitted.push((outlet, configured.retention)),
+                Ok((destination, at)) => admitted.push((
+                    Outlet {
+                        id,
+                        store: destination.store,
+                        marker: destination.marker,
+                        at,
+                        label: crate::storage::label(configured.kind, id, &configured.target),
+                    },
+                    configured.retention,
+                )),
                 Err(err) if err.is::<WriterBlocked>() => {
                     let proof = err.downcast::<WriterBlocked>()?;
+                    report
+                        .destinations
+                        .push((id, PublicationStatus::Refused(proof.to_string())));
                     if blocked
                         .as_ref()
                         .is_none_or(|(_, prior): &(i64, WriterBlocked)| proof.0 > prior.0)
@@ -217,44 +276,58 @@ impl Publish<'_> {
                 }
                 Err(err) => report
                     .destinations
-                    .push((id, PublicationStatus::Refused(err.to_string()))),
+                    .push((id, PublicationStatus::Refused(format!("{err:#}")))),
             }
         }
         if let Some((id, blocked)) = blocked {
             writer.block_publication(id, blocked.0)?;
-            return Err(blocked.into());
+            for (outlet, _) in admitted.drain(..) {
+                report
+                    .destinations
+                    .push((outlet.id, PublicationStatus::Refused(blocked.to_string())));
+            }
         }
         Ok(admitted)
     }
 
-    fn store(&self, configured: &Configured, credential: &WriterCredential) -> Result<Store> {
-        let namespace = Namespace::format1(credential.backup());
-        let store = Store::open(configured.kind, &configured.target, &namespace)?
-            .context("Destination is detached")?
-            .holding(self.lock.clone());
-        Ok(store)
-    }
-
     async fn admit(
-        &self,
         configured: &Configured,
         writer: &Format1Writer<'_>,
         credential: &WriterCredential,
+        lock: Arc<CatalogLock>,
         notices: &mut Vec<(i64, String)>,
-    ) -> Result<Outlet> {
+    ) -> Result<(Destination, Option<(Generation, blake3::Hash)>)> {
         let id = configured.id;
         let floor = writer.destination_floor(id)?;
         let label = crate::storage::label(configured.kind, id, &configured.target);
         let destination = Destination::from_store(
-            self.store(configured, credential)?,
+            store(configured, credential, lock)?,
             credential.backup(),
             label.clone(),
         )
         .await?;
-        ensure!(
-            *destination.marker().destination() == floor.id,
-            "Destination marker changed at {label}"
-        );
+        if *destination.marker().destination() != floor.id {
+            return Err(FenceError::Marker).with_context(|| {
+                format!(
+                    "{label} is not the destination on record: its marker is that of another \
+                     destination of this backup (are two disks swapped?)"
+                )
+            });
+        }
+        let at = Self::fence(&destination, writer, id, floor, notices)
+            .await
+            .map_err(|error| destination::identified(error, &destination.store))?;
+        Ok((destination, at))
+    }
+
+    async fn fence(
+        destination: &Destination,
+        writer: &Format1Writer<'_>,
+        id: i64,
+        floor: crate::db::sqlite::format1::publications::DestinationFloor,
+        notices: &mut Vec<(i64, String)>,
+    ) -> Result<Option<(Generation, blake3::Hash)>> {
+        let credential = writer.credential()?;
         let authority = Authority::Writer(credential);
         let mut older = WriterHeads::default();
         let remote = destination
@@ -266,9 +339,14 @@ impl Publish<'_> {
             writer.note_seen_generation(seen)?;
         }
         let remote = remote?;
-        for (name, hash) in older.heads {
+        let mut prior_floor = None;
+        for (name, hash, binding, publication) in older.heads {
+            if name.generation.get() == floor.generation && Some(hash) == floor.head {
+                prior_floor = Some(name);
+                continue;
+            }
             if name.generation >= credential.certificate().first_generation()
-                || !writer.knows_head(id, name.generation, hash)?
+                || writer.catalog().own_head(id, hash, binding, publication)? == OwnHead::Unknown
             {
                 notices.push((
                     id,
@@ -282,40 +360,74 @@ impl Publish<'_> {
         let at = if let Some(head) = remote {
             let selected = head.selected(destination.marker())?;
             let binding = selected.admitted().binding();
+            let publication = selected.admitted().publication();
+            let manifest = selected.admitted().manifest_extent();
             let hash = blake3::hash(head.bytes());
             if binding.generation.get() == floor.generation {
-                ensure!(
-                    floor.head == Some(hash),
-                    "Destination head differs from its recorded floor at {label}"
-                );
+                if floor.head != Some(hash) {
+                    return Err(FenceError::Changed).context(destination::FENCE_ADVICE);
+                }
             } else {
-                ensure!(
-                    binding.generation.get() > floor.generation
-                        && writer.knows_head(id, binding.generation, hash)?,
-                    "Destination {label} is behind its floor or has a head this catalog did not publish"
-                );
+                if binding.generation.get() < floor.generation {
+                    return Err(Self::below_floor(destination, writer, id).await?)
+                        .context(destination::FENCE_ADVICE);
+                }
+                match writer.catalog().own_head(id, hash, binding, publication)? {
+                    OwnHead::Recorded => writer.observe_floor(id, binding.generation, hash)?,
+                    OwnHead::OnLine => {
+                        let base = writer.catalog().db_path().parent();
+                        let base = base.context("Catalog has no directory")?;
+                        match Box::pin(destination.manifest_pieces(&head, credential, base)).await?
+                        {
+                            Some(pieces) => {
+                                writer.adopt_head(
+                                    id,
+                                    binding.generation,
+                                    hash,
+                                    manifest,
+                                    &pieces,
+                                )?;
+                            }
+                            // The head is of this line, its catalog is lost: the
+                            // floor counts, and the next publication, which
+                            // takes nothing over from it, is the way out.
+                            None => writer.observe_floor(id, binding.generation, hash)?,
+                        }
+                    }
+                    OwnHead::Unknown => {
+                        return Err(FenceError::Unknown(binding.generation.get()))
+                            .context(destination::FENCE_ADVICE);
+                    }
+                }
             }
             Some((binding.generation, hash))
         } else if floor.generation == 0 {
             None
         } else {
             let generation = Generation::new(floor.generation)?;
-            let name = writer.floor_name(generation)?;
-            ensure!(
-                name.directory.term < credential.term(),
-                "Destination {label} has lost its recorded head"
-            );
+            let Some(name) = prior_floor.or(writer.floor_name(generation)?) else {
+                return Err(FenceError::Behind).context(destination::FENCE_ADVICE);
+            };
+            if name.directory.term >= credential.term() {
+                return Err(Self::below_floor(destination, writer, id).await?)
+                    .context(destination::FENCE_ADVICE);
+            }
             let hash = floor.head.context("Destination floor has no hash")?;
             destination.floor_matches(name, hash, authority).await?;
             Some((generation, hash))
         };
-        Ok(Outlet {
-            id,
-            store: destination.store,
-            marker: destination.marker,
-            at,
-            label,
-        })
+        Ok(at)
+    }
+
+    async fn below_floor(
+        destination: &Destination,
+        writer: &Format1Writer<'_>,
+        id: i64,
+    ) -> Result<FenceError> {
+        let floors = writer.catalog().published_floors()?;
+        let floor = floors.into_iter().find(|floor| floor.dest_id == id);
+        let floor = floor.context("Destination floor has no hash")?;
+        destination.below_floor(floor.name, floor.head).await
     }
 
     async fn new_generation(
@@ -329,18 +441,24 @@ impl Publish<'_> {
     ) -> Result<Vec<Outlet>> {
         let reserved = writer.reserve_publication(self.now)?;
         #[cfg(test)]
-        stopped("reservation");
+        stopped("reservation")?;
         let epoch = writer.epoch()?;
         let mut prepared = Vec::with_capacity(outlets.len());
         let mut commitment = None;
         let mut compact = self.compact;
         for outlet in outlets {
-            let previous = match writer.recorded_head(outlet.id, "acknowledged", None) {
+            let previous = match writer.fresh_required(outlet.id).and_then(|fresh| {
+                if fresh {
+                    Ok(None)
+                } else {
+                    writer.recorded_head(outlet.id, "acknowledged", None)
+                }
+            }) {
                 Ok(previous) => previous,
                 Err(error) => {
                     report
                         .destinations
-                        .push((outlet.id, PublicationStatus::Refused(error.to_string())));
+                        .push((outlet.id, PublicationStatus::Refused(format!("{error:#}"))));
                     continue;
                 }
             }
@@ -361,20 +479,23 @@ impl Publish<'_> {
                     compact = false;
                     prepared.push((outlet, stage));
                 }
-                Err(error) => report.destinations.push((
-                    outlet.id,
-                    PublicationStatus::Refused(format!(
-                        "Cannot stage publication at {} ({error})",
-                        outlet.label
-                    )),
-                )),
+                Err(error) => {
+                    let error = crate::db::space::publication_plan(error, &self.images);
+                    report.destinations.push((
+                        outlet.id,
+                        PublicationStatus::Refused(format!(
+                            "Cannot stage publication at {} ({error})",
+                            outlet.label
+                        )),
+                    ));
+                }
             }
         }
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
         #[cfg(test)]
-        stopped("staging");
+        stopped("staging")?;
         record(
             writer,
             &reserved,
@@ -389,7 +510,7 @@ impl Publish<'_> {
             })
             .collect();
         #[cfg(test)]
-        stopped("intents");
+        stopped("intents")?;
         Ok(Box::pin(deliver_prepared(base, scratch, writer, outlets, report)).await)
     }
 
@@ -402,6 +523,9 @@ impl Publish<'_> {
         reserved: &Reserved,
         images: Option<blake3::Hash>,
     ) -> Result<(Staged, blake3::Hash)> {
+        // As when the images do not fit in their directory.
+        #[cfg(test)]
+        stopped("plan").map_err(|_| std::io::Error::from_raw_os_error(libc::ENOSPC))?;
         let (_, publication) = self.catalog.build_image_publication(
             &self.lock,
             &self.images,
@@ -429,6 +553,79 @@ impl Publish<'_> {
     }
 }
 
+fn publication_scratch(
+    base: &Path,
+    destinations: impl Iterator<Item = i64>,
+    report: &mut PublicationReport,
+) -> Option<tempfile::TempDir> {
+    match tempfile::Builder::new()
+        .prefix(super::super::scratch::SCRATCH_PREFIX)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(base)
+    {
+        Ok(work) => Some(work),
+        Err(err) => {
+            for id in destinations {
+                report.destinations.push((
+                    id,
+                    PublicationStatus::Refused(format!(
+                        "Cannot prepare publication scratch ({err})"
+                    )),
+                ));
+            }
+            report.destinations.sort_by_key(|(id, _)| *id);
+            None
+        }
+    }
+}
+
+fn store(
+    configured: &Configured,
+    credential: &WriterCredential,
+    lock: Arc<CatalogLock>,
+) -> Result<Store> {
+    let namespace = Namespace::format1(credential.backup());
+    let opened = match lock.s3_admin.get() {
+        Some(admin) if configured.kind == DestinationKind::S3 => Store::S3(S3Store::for_prune(
+            &S3Target::parse(&configured.target)?,
+            &namespace,
+            &crate::storage::s3::open::config_file(),
+            Some(admin),
+        )?),
+        _ => Store::open(configured.kind, &configured.target, &namespace)?
+            .context("Destination is detached")?,
+    };
+    Ok(opened
+        .for_owner(rustix::process::geteuid().as_raw())
+        .holding(lock))
+}
+
+pub(crate) async fn admit(
+    catalog: &SqliteCatalog,
+    lock: Arc<CatalogLock>,
+    configured: &Configured,
+) -> Result<Destination> {
+    let writer = catalog.format1_writer(&lock)?;
+    let mut notices = Vec::new();
+    let result = Box::pin(Publish::admit(
+        configured,
+        &writer,
+        writer.credential()?,
+        lock.clone(),
+        &mut notices,
+    ))
+    .await;
+    for (_, notice) in notices {
+        tracing::warn!("{notice}");
+    }
+    if let Err(err) = &result
+        && let Some(blocked) = err.downcast_ref::<WriterBlocked>()
+    {
+        writer.block_publication(configured.id, blocked.0)?;
+    }
+    result.map(|(destination, _)| destination)
+}
+
 async fn deliver_prepared(
     base: &Path,
     scratch: &Scratch,
@@ -437,18 +634,30 @@ async fn deliver_prepared(
     report: &mut PublicationReport,
 ) -> Vec<Outlet> {
     let mut retry = Vec::new();
-    for outlet in outlets {
-        match Box::pin(deliver_new(base, scratch, writer, &outlet)).await {
-            Ok(Delivery::Status(status)) => report.destinations.push((outlet.id, status)),
-            Ok(Delivery::Retry(reason)) => {
-                report
-                    .notices
-                    .push((outlet.id, format!("{} {reason}", outlet.label)));
-                retry.push(outlet);
+    let (disk, bucket): (Vec<_>, Vec<_>) = outlets
+        .into_iter()
+        .partition(|outlet| matches!(outlet.store, Store::Local(_)));
+    for group in [disk, bucket] {
+        let mut remaining = group.into_iter();
+        while remaining.len() > 0 {
+            let batch = remaining.by_ref().take(4).map(|outlet| async move {
+                let status = Box::pin(deliver_new(base, scratch, writer, &outlet)).await;
+                (outlet, status)
+            });
+            for (outlet, status) in futures::future::join_all(batch).await {
+                match status {
+                    Ok(Delivery::Status(status)) => report.destinations.push((outlet.id, status)),
+                    Ok(Delivery::Retry(reason)) => {
+                        report
+                            .notices
+                            .push((outlet.id, format!("{} {reason}", outlet.label)));
+                        retry.push(outlet);
+                    }
+                    Err(error) => report
+                        .destinations
+                        .push((outlet.id, PublicationStatus::Pending(format!("{error:#}")))),
+                }
             }
-            Err(error) => report
-                .destinations
-                .push((outlet.id, PublicationStatus::Pending(error.to_string()))),
         }
     }
     retry
@@ -493,15 +702,6 @@ struct Outlet {
     at: Option<(Generation, blake3::Hash)>,
 }
 
-async fn for_writes(
-    store: Store,
-    retention: Option<crate::storage::retention::Retention>,
-) -> Result<Store> {
-    store.prove_create_only().await?;
-    store.admitted_for_writes(None);
-    store.with_write_settings(retention).await
-}
-
 fn record(
     writer: &Format1Writer<'_>,
     reserved: &Reserved,
@@ -534,6 +734,22 @@ enum Delivery {
     Retry(String),
 }
 
+/// A piece that the attempt takes over is lost or damaged at the destination.
+#[derive(Debug)]
+struct InheritedLost(BlobDigest);
+
+impl std::error::Error for InheritedLost {}
+
+impl std::fmt::Display for InheritedLost {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "{} is lost or damaged",
+            ObjectKey::CatalogPiece(self.0)
+        )
+    }
+}
+
 #[derive(Debug)]
 struct StageUnavailable;
 
@@ -543,6 +759,52 @@ impl std::fmt::Display for StageUnavailable {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str("Cannot load private publication staging")
     }
+}
+
+/// Settle the pending attempt of each admitted destination, and give back
+/// those that can take a new generation.
+async fn settle_admitted(
+    stages: &Path,
+    scratch: &Scratch,
+    writer: &Format1Writer<'_>,
+    admitted: Vec<(Outlet, Option<crate::storage::retention::Retention>)>,
+    lock: &CatalogLock,
+    report: &mut PublicationReport,
+) -> Vec<Outlet> {
+    let mut outlets = Vec::new();
+    for (mut outlet, retention) in admitted {
+        let id = outlet.id;
+        match Box::pin(destination::for_writes(outlet.store, retention, lock)).await {
+            Ok(store) => {
+                let left = destination::probe_warning(&store);
+                report.notices.extend(left.map(|notice| (id, notice)));
+                store.admitted_for_writes(None);
+                outlet.store = store;
+            }
+            Err(error) => {
+                report
+                    .destinations
+                    .push((id, PublicationStatus::Refused(format!("{error:#}"))));
+                continue;
+            }
+        }
+        match Box::pin(settle_previous(
+            stages,
+            scratch,
+            writer,
+            &mut outlet,
+            &mut report.notices,
+        ))
+        .await
+        {
+            Ok(None) => outlets.push(outlet),
+            Ok(Some(status)) => report.destinations.push((id, status)),
+            Err(error) => report
+                .destinations
+                .push((id, PublicationStatus::Pending(format!("{error:#}")))),
+        }
+    }
+    outlets
 }
 
 async fn settle_previous(
@@ -559,7 +821,7 @@ async fn settle_previous(
         && late.hash == hash
     {
         confirm_present(outlet, &late).await?;
-        writer.acknowledge_head(id, &late)?;
+        writer.acknowledge_head(id, &late, false)?;
     }
     let Some(ready) = writer.recorded_head(id, "pending", None)? else {
         return Ok(None);
@@ -573,6 +835,7 @@ async fn settle_previous(
                 id,
                 &ready,
                 &writer.staged_pieces(id, ready.generation)?,
+                !writer.inherits_pieces(id, ready.generation)?,
             )?;
             outlet.at = Some((ready.generation, ready.hash));
         }
@@ -589,7 +852,10 @@ async fn settle_previous(
             ));
         }
         BlobCopy::Gone
-            if ready.term != writer.credential()?.term() || ready.epoch != writer.epoch()? =>
+            if ready.term != writer.credential()?.term()
+                || ready.epoch != writer.epoch()?
+                || (writer.fresh_required(id)?
+                    && writer.inherits_pieces(id, ready.generation)?) =>
         {
             writer.cancel_head(id, ready.generation, false)?;
         }
@@ -646,8 +912,9 @@ fn acknowledge(
     id: i64,
     ready: &RecordedHead,
     pieces: &[BlobDigest],
+    fresh: bool,
 ) -> Result<()> {
-    writer.acknowledge_head(id, ready)?;
+    writer.acknowledge_head(id, ready, fresh)?;
     if let Some(name) = &ready.stage
         && let Ok(dir) = stage::path(base, name)
     {
@@ -656,7 +923,7 @@ fn acknowledge(
         }
     }
     #[cfg(test)]
-    stopped("acknowledgement");
+    stopped("acknowledgement")?;
     Ok(())
 }
 
@@ -683,7 +950,7 @@ async fn deliver(
     let result = Box::pin(send(base, scratch, writer, outlet, ready, &pieces)).await;
     let status = match result {
         Ok(bytes) => {
-            acknowledge(base, writer, outlet.id, ready, &pieces)?;
+            acknowledge(base, writer, outlet.id, ready, &pieces, true)?;
             PublicationStatus::Acknowledged {
                 generation: ready.generation,
                 bytes,
@@ -699,8 +966,16 @@ async fn deliver(
                 ready.generation.get()
             )));
         }
+        Err(error) if error.is::<InheritedLost>() => {
+            writer.require_fresh(outlet.id)?;
+            writer.cancel_head(outlet.id, ready.generation, false)?;
+            return Ok(Delivery::Retry(format!(
+                "Gave up generation {} ({error:#}); a full catalog follows",
+                ready.generation.get()
+            )));
+        }
         Err(error) if not_mounted(&error) => PublicationStatus::Away,
-        Err(error) => PublicationStatus::Pending(error.to_string()),
+        Err(error) => PublicationStatus::Pending(format!("{error:#}")),
     };
     Ok(Delivery::Status(status))
 }
@@ -734,13 +1009,24 @@ async fn send(
         bytes += piece.len;
     }
     #[cfg(test)]
-    stopped("pieces");
+    stopped("pieces")?;
+    // A prune deletes older catalogs on the strength of this one, so what it
+    // takes over from them is read before its head is sent.
+    if !writer.catalog().prune_barrier_met(outlet.id)? {
+        for piece in writer.inherited_pieces(outlet.id, ready.generation)? {
+            match check_object(&outlet.store, &ObjectKey::CatalogPiece(piece), piece).await? {
+                BlobCopy::Blob(()) => (),
+                BlobCopy::Damaged | BlobCopy::Gone => return Err(InheritedLost(piece).into()),
+                BlobCopy::Unread(error) => return Err(error),
+            }
+        }
+    }
     outlet
         .store
         .create_spooled(&ObjectKey::CatalogManifest(manifest.digest()), &manifest)
         .await?;
     #[cfg(test)]
-    stopped("manifest");
+    stopped("manifest")?;
     // A request to a bucket can still take effect after the writer gets no answer.
     // The disk writer holds the lock until its blocking operation has finished.
     if matches!(outlet.store, Store::S3(_)) {
@@ -748,13 +1034,28 @@ async fn send(
     }
     outlet.store.create_spooled(&head_key(ready), &head).await?;
     #[cfg(test)]
-    stopped("head");
+    stopped("head")?;
     Ok(bytes + manifest.digest().len + head.digest().len)
 }
 
 #[cfg(test)]
-fn stopped(at: &str) {
+tokio::task_local! {
+    static STOP: &'static str;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_stop<F: Future>(at: &'static str, future: F) -> F::Output {
+    STOP.scope(at, future).await
+}
+
+#[cfg(test)]
+fn stopped(at: &str) -> Result<()> {
     if std::env::var("BACKUP_TEST_FORMAT1_STOP_AT").as_deref() == Ok(at) {
         std::process::exit(73);
     }
+    ensure!(
+        !STOP.try_with(|stop| *stop == at).unwrap_or(false),
+        "Stopped at {at}"
+    );
+    Ok(())
 }

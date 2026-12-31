@@ -1,6 +1,10 @@
 use super::{DestinationKind, SqliteCatalog};
 use crate::storage::PackHash;
-use crate::utils::hash::BlobDigest;
+use crate::{
+    format1::{object_name::HeadName, text::WriterCredential},
+    storage::ObjectKey,
+    utils::hash::BlobDigest,
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction, params};
 
@@ -198,6 +202,15 @@ fn selection_summary(conn: &Connection, planned: bool) -> Result<SelectionSummar
 }
 
 impl PlannedPrune {
+    pub(crate) fn record_witnessed_loss(&self, dest: i64, id: i64) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO mark.Accepted SELECT ?1,chunk_id FROM LostChunks WHERE chunk_id=?2",params![dest,id])?;
+        Ok(())
+    }
+    pub(crate) fn forget_witnessed_losses(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM mark.Accepted", [])?;
+        Ok(())
+    }
+
     pub(crate) fn selection_summary(&self) -> Result<SelectionSummary> {
         let tx = self.conn.unchecked_transaction()?;
         selection_summary(&tx, true)
@@ -231,12 +244,12 @@ const VERSIONS_BY_COMPLETION: &str = "SELECT version_id, coalesce(as_of, complet
 const DESTINATION_WORK: &str = "SELECT d.dest_id, d.kind, d.target, h.gen,
         (SELECT count(*) FROM WriteIntents w
          WHERE w.dest_id = d.dest_id AND w.state = 'intended'),
-        (SELECT count(*) FROM PublicationHeads p
+        (SELECT count(*) FROM Format1PublicationHeads p
          WHERE p.dest_id = d.dest_id AND p.state = 'pending'), d.prune_barrier_gen
     FROM DestinationState d
-    LEFT JOIN PublicationHeads h
+    LEFT JOIN Format1PublicationHeads h
       ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
-      AND h.state_digest = d.acked_state_digest
+      AND h.head_hash = d.floor_head AND h.gen = d.floor_gen
     WHERE d.kind != 'detached'
     ORDER BY d.dest_id";
 
@@ -250,7 +263,7 @@ const PENDING_PACK: &str = "SELECT prune_barrier_gen > 0 OR EXISTS (
 ) FROM DestinationState WHERE dest_id = ?1";
 const PENDING_PRUNE_INPUT: &str = "SELECT
     EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1 AND state = 'intended')
-    OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1 AND state = 'pending')";
+    OR EXISTS (SELECT 1 FROM Format1PublicationHeads WHERE dest_id = ?1 AND state = 'pending')";
 
 // Count the intersection by pack identity. Each active name is unique,
 // as is each pack hash. A stopped mark can have retiring copies for which
@@ -272,7 +285,7 @@ const NO_HISTORY_OR_HEADS: &str = "SELECT
     NOT EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL
                 UNION ALL SELECT 1 FROM PrunedVersions)
     AND NOT EXISTS (SELECT 1 FROM Destinations WHERE floor_gen > 0)
-    AND NOT EXISTS (SELECT 1 FROM PublicationHeads)";
+    AND NOT EXISTS (SELECT 1 FROM Format1PublicationHeads)";
 
 pub(crate) enum PruneRecord {
     Selection(SelectionSummary),
@@ -311,15 +324,169 @@ pub(crate) enum PruneRecord {
     },
     Closure {
         label: String,
-        dest: i64,
         generation: u64,
-        state: [u8; 32],
-        manifest: BlobDigest,
+        key: ObjectKey,
         evidence: &'static str,
     },
 }
 
 impl SqliteCatalog {
+    pub(crate) fn prune_writer(&self) -> Result<WriterCredential> {
+        let db = self.pool.get()?;
+        let state = super::format1::State::require(&db)?.require_ready()?;
+        let writer = crate::engine::wkey::load_writer(&self.format1_key_path())?.into_current();
+        anyhow::ensure!(
+            state.matches(&writer),
+            "Writer file does not match this catalog"
+        );
+        super::format1::check_founder(&db, &writer)?;
+        Ok(writer)
+    }
+
+    pub(crate) fn any_prune_loss(&self) -> Result<bool> {
+        Ok(self
+            .pool
+            .get()?
+            .query_one("SELECT EXISTS(SELECT 1 FROM LostChunks)", [], |r| r.get(0))?)
+    }
+    pub(crate) fn prune_loss(&self, chunk: i64) -> Result<bool> {
+        Ok(self.pool.get()?.query_one(
+            "SELECT EXISTS(SELECT 1 FROM LostChunks WHERE chunk_id=?)",
+            [chunk],
+            |r| r.get(0),
+        )?)
+    }
+    /// Whether a head cancelled after it was sent is above the floor: it may
+    /// have landed late, and a publication has to observe it first.
+    pub(crate) fn prune_late_head(&self, dest: i64) -> Result<bool> {
+        Ok(self.pool.get()?.query_one("SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads h JOIN DestinationState d USING(dest_id) WHERE h.dest_id=? AND h.state='cancelled' AND h.sent=1 AND h.gen>d.floor_gen)",[dest],|r|r.get(0))?)
+    }
+    /// Whether a tip above the floor is the very head this catalog sent.
+    pub(crate) fn prune_sent_tip(&self, dest: i64, name: HeadName, hash: [u8; 32]) -> Result<bool> {
+        Ok(self.pool.get()?.query_one("SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads WHERE dest_id=? AND gen=? AND head_hash=? AND (state='pending' OR (state='cancelled' AND sent=1)))",params![dest,i64::try_from(name.generation.get())?,hash],|r|r.get(0))?)
+    }
+    pub(crate) fn prune_known_name(&self, dest: i64, name: HeadName) -> Result<bool> {
+        use crate::format1::tree::{Term, TermSalt};
+        use rusqlite::OptionalExtension;
+        let found=self.pool.get()?.query_row("SELECT p.term,p.term_salt FROM Format1PublicationHeads h JOIN Format1Publications p USING(gen) WHERE h.dest_id=?1 AND h.gen=?2 AND h.state IN ('acknowledged','adopted')",params![dest,i64::try_from(name.generation.get())?],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,Option<[u8;32]>>(1)?))).optional()?;
+        match found {
+            Some((term, Some(salt))) => Ok(HeadName::new(
+                Term::new(term)?,
+                &TermSalt::parse(&salt)?,
+                name.generation,
+            ) == name),
+            // Recovery does not invent salts for earlier terms. The caller
+            // authenticates any present head and checks its manifest coverage.
+            _ => Ok(false),
+        }
+    }
+    pub(crate) fn recorded_prune_head(
+        &self,
+        dest: i64,
+        generation: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .pool
+            .get()?
+            .query_row(
+                "SELECT head_hash FROM Format1PublicationHeads WHERE dest_id=? AND gen=?",
+                params![dest, i64::try_from(generation)?],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub(crate) fn prune_acknowledged(
+        &self,
+        dest: i64,
+        generation: u64,
+        hash: [u8; 32],
+    ) -> Result<bool> {
+        Ok(self.pool.get()?.query_one("SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads WHERE dest_id=? AND gen=? AND head_hash=? AND state='acknowledged')",params![dest,i64::try_from(generation)?,hash],|r|r.get(0))?)
+    }
+    pub(crate) fn prune_late_pins(
+        &self,
+        dest: i64,
+        mut visit: impl FnMut(ObjectKey) -> Result<()>,
+    ) -> Result<()> {
+        let db = self.pool.get()?;
+        let mut q=db.prepare_cached("SELECT 'manifest',manifest_hash,manifest_len FROM Format1PublicationHeads WHERE dest_id=?1 AND state='cancelled' AND sent=1
+            UNION ALL SELECT 'piece',p.hash,p.len FROM Format1PublicationPieces p CROSS JOIN Format1PublicationHeads h USING(dest_id,gen)
+            WHERE p.dest_id=?1 AND h.state='cancelled' AND h.sent=1")?;
+        let mut rows = q.query([dest])?;
+        while let Some(r) = rows.next()? {
+            let digest = BlobDigest {
+                hash: r.get(1)?,
+                len: u64::try_from(r.get::<_, i64>(2)?)?,
+            };
+            visit(if r.get_ref(0)?.as_str()? == "manifest" {
+                ObjectKey::CatalogManifest(digest)
+            } else {
+                ObjectKey::CatalogPiece(digest)
+            })?;
+        }
+        Ok(())
+    }
+    pub(crate) fn prune_witnesses(&self, dest: i64) -> Result<Vec<(u64, [u8; 32])>> {
+        let db = self.pool.get()?;
+        let mut query = db.prepare_cached(
+            "SELECT h.gen,h.head_hash FROM Format1PublicationHeads h
+             JOIN Format1Publications p USING(gen)
+             WHERE h.dest_id=? AND (h.state='adopted' OR (h.state='acknowledged' AND p.acknowledged))
+             ORDER BY h.gen DESC LIMIT 2",
+        )?;
+        query
+            .query_and_then([dest], |r| {
+                Ok::<_, anyhow::Error>((u64::try_from(r.get::<_, i64>(0)?)?, r.get(1)?))
+            })?
+            .collect::<Result<_>>()
+    }
+
+    /// The manifest proves this exact generation is covered (§6.3). A
+    /// dispatch fence need not enumerate every piece of it again.
+    pub(crate) fn check_prune_manifest(
+        &self,
+        dest: i64,
+        name: HeadName,
+        manifest: BlobDigest,
+    ) -> Result<()> {
+        anyhow::ensure!(self.pool.get()?.query_one("SELECT EXISTS(SELECT 1 FROM CatalogObjects WHERE dest_id=?1 AND kind='manifest' AND hash=?2 AND len=?3 AND first_gen=?4 AND last_gen=?4)",params![dest,manifest.hash,i64::try_from(manifest.len)?,i64::try_from(name.generation.get())?],|r|r.get::<_,bool>(0))?,"CatalogObjects does not cover {name}");
+        Ok(())
+    }
+    pub(crate) fn prune_objects(
+        &self,
+        dest: i64,
+        name: HeadName,
+        manifest: BlobDigest,
+        mut visit: impl FnMut(ObjectKey) -> Result<()>,
+    ) -> Result<()> {
+        let db = self.pool.get()?;
+        let generation = i64::try_from(name.generation.get())?;
+        let mut q = db.prepare_cached(super::CATALOG_RANGES_AT)?;
+        let mut rows = q.query(params![dest, generation])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let digest = BlobDigest {
+                hash: row.get(1)?,
+                len: u64::try_from(row.get::<_, i64>(2)?)?,
+            };
+            match row.get_ref(0)?.as_str()? {
+                "manifest"
+                    if digest == manifest
+                        && row.get::<_, i64>(3)? == generation
+                        && row.get::<_, i64>(4)? == generation =>
+                {
+                    found = true;
+                    visit(ObjectKey::CatalogManifest(digest))?;
+                }
+                "piece" => visit(ObjectKey::CatalogPiece(digest))?,
+                _ => anyhow::bail!("CatalogObjects does not match {name}"),
+            }
+        }
+        anyhow::ensure!(found, "CatalogObjects does not cover {name}");
+        Ok(())
+    }
+
     pub(crate) fn only_dated_waits(&self, dest: i64, ident: [u8; 16]) -> Result<bool> {
         Ok(self
             .pool
@@ -327,6 +494,13 @@ impl SqliteCatalog {
             .query_row(ONLY_DATED_WAITS, params![dest, ident], |r| r.get(0))?)
     }
 
+    pub(crate) fn retiring_count(&self, dest: i64) -> Result<u64> {
+        Ok(u64::try_from(self.pool.get()?.query_one(
+            "SELECT count(*) FROM PackCopies WHERE dest_id=? AND state='retiring'",
+            [dest],
+            |r| r.get::<_, i64>(0),
+        )?)?)
+    }
     pub(crate) fn pack_cleanup_pending(&self, dest: i64, ident: [u8; 16]) -> Result<bool> {
         Ok(self
             .pool
@@ -559,13 +733,10 @@ const PACK_WRITES: &str = "SELECT p.hash, p.len, 0,
     FROM WriteIntents AS w CROSS JOIN Packs AS p USING (pack_id) WHERE w.dest_id = ?1";
 const INTENTS: &str = "SELECT name, reason FROM DeleteIntents
     WHERE ident = ?1 AND active = 1 AND state = 'pending' ORDER BY intent_id";
-const CLOSURES: &str = "SELECT gen, state_digest, manifest_digest, manifest_len,
-    CASE WHEN retained = 1 THEN 'retained' WHEN state = 'pending' THEN 'pending' ELSE 'reuse base' END,
-    closure_valid FROM PublicationHeads AS h WHERE dest_id = ?1 AND state_digest IS NOT NULL
-      AND (retained = 1 OR state = 'pending' OR EXISTS (
-        SELECT 1 FROM PublicationHeads AS p WHERE p.dest_id = h.dest_id AND p.state = 'pending'
-          AND p.base_gen = h.gen AND p.base_state_digest = h.state_digest))
-    ORDER BY gen";
+const CLOSURES: &str = "SELECT kind,hash,len,first_gen,'retained' FROM CatalogObjects WHERE dest_id=?1
+    UNION ALL SELECT 'manifest',manifest_hash,manifest_len,gen,'pending' FROM Format1PublicationHeads
+    WHERE dest_id=?1 AND state='pending'
+    UNION ALL SELECT 'piece',hash,len,gen,'pending' FROM Format1PublicationPieces WHERE dest_id=?1";
 const DETAILS_DESTS: &str =
     "SELECT dest_id, kind, target, ident FROM Destinations ORDER BY dest_id";
 
@@ -640,22 +811,24 @@ fn visit_closures(
     let mut query = tx.prepare_cached(CLOSURES)?;
     let mut rows = query.query([dest])?;
     while let Some(row) = rows.next()? {
-        let evidence = match (row.get_ref(4)?.as_str()?, row.get::<_, bool>(5)?) {
-            ("retained", true) => "retained",
-            ("retained", false) => "invalid retained",
-            ("pending", _) => "pending",
-            _ => "reuse base",
+        let digest = BlobDigest {
+            hash: row.get(1)?,
+            len: u64::try_from(row.get::<_, i64>(2)?)?,
+        };
+        let key = match row.get_ref(0)?.as_str()? {
+            "manifest" => ObjectKey::CatalogManifest(digest),
+            "piece" => ObjectKey::CatalogPiece(digest),
+            _ => anyhow::bail!("Invalid catalog object kind"),
         };
         visit(PruneRecord::Closure {
             label: label.into(),
-            dest,
-            generation: u64::try_from(row.get::<_, i64>(0)?)?,
-            state: super::digest_of(row.get(1)?)?,
-            manifest: BlobDigest {
-                hash: super::digest_of(row.get(2)?)?,
-                len: u64::try_from(row.get::<_, i64>(3)?)?,
+            generation: u64::try_from(row.get::<_, i64>(3)?)?,
+            key,
+            evidence: if row.get_ref(4)?.as_str()? == "pending" {
+                "pending"
+            } else {
+                "retained"
             },
-            evidence,
         })?;
     }
     Ok(())
@@ -758,11 +931,9 @@ mod tests {
              INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (1, zeroblob(32), 1000, 1000);
              INSERT INTO WriteIntents (pack_id, dest_id, state, attempt)
              VALUES (1, 1, 'intended', 1);
-             INSERT INTO Publications (gen, image_commitment, latest_version, state)
-             VALUES (1, zeroblob(32), 1, 'pending');
-             INSERT INTO PublicationHeads
-                 (gen, dest_id, head_digest, state, manifest_len, manifest_digest, state_digest)
-             VALUES (1, 1, zeroblob(32), 'pending', 100, zeroblob(32), zeroblob(32));",
+             INSERT INTO Format1Publications (gen,term,term_salt,epoch,parent,published_at) VALUES(1,1,zeroblob(32),1,zeroblob(32),0);
+             INSERT INTO Format1PublicationHeads(gen,dest_id,head,head_hash,state,manifest_len,manifest_hash,stage,baseline_hash)
+             VALUES(1,1,zeroblob(8956),zeroblob(32),'pending',114,zeroblob(32),'stage',zeroblob(32));",
         )?;
         let reader = SqliteCatalog::open_to_read(&path)?;
         let mut destinations = Vec::new();
@@ -783,7 +954,7 @@ mod tests {
                      INSERT INTO Destinations (kind, target, ident)
                      VALUES ('filesystem', '/two', randomblob(16));
                      UPDATE WriteIntents SET state = 'conflict';
-                     UPDATE PublicationHeads SET state = 'cancelled';
+                     DELETE FROM Format1PublicationHeads;
                      COMMIT;",
                     )?,
                     PruneRecord::Version { id, .. } => anyhow::bail!("Unexpected version {id}"),

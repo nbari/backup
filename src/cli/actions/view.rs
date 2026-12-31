@@ -1,7 +1,11 @@
 use super::output::Output;
 use crate::{
     cli::{
-        actions::{Action, progress::Display, recover::read_from},
+        actions::{
+            Action,
+            progress::Display,
+            recover::{ask, confirm_read, read_from_with},
+        },
         globals::GlobalArgs,
     },
     db::sqlite::{DestinationSeal, ViewEntry},
@@ -37,37 +41,67 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         let reading = Reading::from_literal(literal);
         let target = target.as_deref().map(parse_target).transpose()?;
         if let Some(from) = from {
-            let backup = read_from(
+            if let Some(reference) = &from.reference {
+                crate::format1::sign::BackupId::from_reference_text(reference)?;
+            }
+            let mut phrase = ask(&name, from.reference.is_some())()?;
+            if phrase
+                .trim_start()
+                .get(..13)
+                .is_some_and(|p| p.eq_ignore_ascii_case("backup-browse"))
+            {
+                let key = crate::format1::text::BrowseCredential::parse(
+                    crate::format1::text::SecretText::new(std::mem::take(&mut *phrase)),
+                )?;
+                let root = match target.as_ref() {
+                    Some(ViewTarget::Path(root)) => Some((root.as_path(), reading)),
+                    _ => None,
+                };
+                let id = if let Some(ViewTarget::Id(id)) = &target {
+                    Some(*id)
+                } else {
+                    None
+                };
+                let snapshot = Box::pin(from.browse(
+                    &globals.home,
+                    temp_dir.as_deref(),
+                    key,
+                    async |t| confirm_read(globals, &name, t).await,
+                    |names| crate::engine::view::browse_snapshot(names, version, root, id),
+                ))
+                .await?;
+                drop(progress);
+                if let Some(ViewTarget::Id(id)) = target {
+                    print_file(
+                        &mut out,
+                        id,
+                        snapshot.version,
+                        snapshot.entries.iter().find(|e| e.id == id),
+                    )?;
+                } else {
+                    print_tree(&mut out, &name, depth, &snapshot, globals.quiet, false)?;
+                }
+                return out.finish(Ok(()));
+            }
+            let backup = read_from_with(
                 &from,
                 globals,
                 &name,
                 temp_dir.as_deref(),
                 progress.as_ref().map(|display| display.counts().as_ref()),
+                || Ok(phrase),
             )
             .await?;
             drop(progress);
-            let result = (|| {
-                let version = version_in(&backup.catalog, &name, version)?
-                    .context("The published catalog has no completed version")?;
-                if let Some(warning) = backup.version_notice(version)? {
-                    let _ = writeln!(io::stderr(), "{warning}");
-                }
-                match target {
-                    Some(ViewTarget::Id(id)) => {
-                        let entry = backup.catalog.view_entry_at_version(id, version)?;
-                        print_file(&mut out, id, version, entry.as_ref())?;
-                    }
-                    path => {
-                        let root = match &path {
-                            Some(ViewTarget::Path(root)) => Some((root.as_path(), reading)),
-                            _ => None,
-                        };
-                        let snapshot = snapshot_in(&backup.catalog, version, root)?;
-                        print_tree(&mut out, &name, depth, &snapshot, globals.quiet, false)?;
-                    }
-                }
-                Ok(())
-            })();
+            let result = print_published(
+                &backup,
+                &mut out,
+                globals,
+                &name,
+                depth,
+                target.as_ref(),
+                (version, reading),
+            );
             return out.finish(backup.finish(result));
         }
         match target {
@@ -87,6 +121,37 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     }
 
     out.finish(Ok(()))
+}
+
+fn print_published(
+    backup: &crate::engine::recover::ReadBackup,
+    out: &mut Output,
+    globals: &GlobalArgs,
+    name: &str,
+    depth: usize,
+    target: Option<&ViewTarget>,
+    (version, reading): (Option<i64>, Reading),
+) -> Result<()> {
+    let version = version_in(&backup.catalog, name, version)?
+        .context("The published catalog has no completed version")?;
+    if let Some(warning) = backup.version_notice(version)? {
+        let _ = writeln!(io::stderr(), "{warning}");
+    }
+    match target {
+        Some(ViewTarget::Id(id)) => {
+            let entry = backup.catalog.view_entry_at_version(*id, version)?;
+            print_file(out, *id, version, entry.as_ref())?;
+        }
+        path => {
+            let root = match path {
+                Some(ViewTarget::Path(root)) => Some((root.as_path(), reading)),
+                _ => None,
+            };
+            let snapshot = snapshot_in(&backup.catalog, version, root)?;
+            print_tree(out, name, depth, &snapshot, globals.quiet, false)?;
+        }
+    }
+    Ok(())
 }
 
 fn list_tree(

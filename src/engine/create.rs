@@ -1,15 +1,20 @@
 use crate::{
     db::sqlite::{Destination, SqliteCatalog, validate_source},
     engine::{destination, lock::CatalogLock, wkey},
+    format1::{
+        random,
+        text::{KeyFile, WriterCredential},
+        tree::{FounderRoot, Generation, Term},
+        words::Words,
+    },
     storage::{
         DestinationKind, Namespace, Store,
         local::{Existing, LocalStore, existing_part},
         retention::Retention,
     },
-    utils::{crypto::backup_keys, durability, format::escaped_path},
+    utils::{durability, format::escaped_path},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use bip39::{Language, Mnemonic};
 use rustix::{
     fd::OwnedFd,
     fs::{Mode, OFlags, open},
@@ -20,7 +25,6 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-use tracing::debug;
 
 /// Make the configuration directory `config_dir` (and what is missing above
 /// it) the owner's alone, whatever the umask: the catalog in it holds every
@@ -147,6 +151,7 @@ pub struct CreateBackupRequest {
 }
 
 pub struct CreateBackupResult {
+    pub reference: String,
     pub recovery_phrase: String,
     pub db_path: PathBuf,
     pub warnings: Vec<String>,
@@ -155,13 +160,13 @@ pub struct CreateBackupResult {
 /// A backup that `new` made and has not finished: its catalog whole, with its
 /// destinations, but in a directory of its own (the staging directory) where
 /// no command looks for a backup, until [`Created::finish`] puts it in place
-/// and writes its key cache, which the caller does once it has given the
+/// and writes its writer file, which the caller does once it has given the
 /// recovery phrase. It holds the backup's lock and the keys until then: a
 /// `new` that stops leaves no key anywhere.
 pub struct Created {
     result: CreateBackupResult,
     staging: Staging,
-    keys: crate::utils::crypto::BackupKeys,
+    writer: WriterCredential,
     /// The markers written at the destinations: of no backup until the
     /// catalog is in place.
     written: destination::Written,
@@ -169,13 +174,19 @@ pub struct Created {
 }
 
 impl Created {
+    /// The public reference to keep with the founding words.
+    #[must_use]
+    pub fn reference(&self) -> &str {
+        &self.result.reference
+    }
+
     /// The recovery phrase, to be given before the backup is finished.
     #[must_use]
     pub fn recovery_phrase(&self) -> &str {
         &self.result.recovery_phrase
     }
 
-    /// Finish the backup: put its catalog in place, then write its key cache.
+    /// Finish the backup: put its catalog in place, then write its writer file.
     /// From then on it is one that commands take. A `new` that stops before
     /// leaves only its staging directory, which the next `new` of the name
     /// removes.
@@ -183,13 +194,13 @@ impl Created {
     /// # Errors
     /// Returns an error if something came to be where the catalog goes, or if
     /// a file cannot be moved. Once the catalog is in place the backup is
-    /// one: an error after that leaves only the key cache out, which the
+    /// one: an error after that leaves only the writer file out, which the
     /// phrase gives again.
     pub fn finish(self) -> Result<CreateBackupResult> {
         match put_in_place(
             &self.staging,
             &self.result.db_path,
-            &self.keys,
+            Some(self.writer),
             PlaceFor::New,
         ) {
             Ok(()) => Ok(self.result),
@@ -225,7 +236,7 @@ impl std::fmt::Display for NotPlaced {
 impl std::error::Error for NotPlaced {}
 
 /// Put the catalog in `staging` in place as the catalog of its backup, at
-/// `db_path`, then write its key cache with `keys`, under the backup's lock.
+/// `db_path`, then install its writer when provided, under the backup's lock.
 /// From then on it is a backup that commands take. A command that stops
 /// before leaves only its staging directory, which the next `new` or
 /// `recover` of the name removes; one that fails before removes it.
@@ -234,19 +245,19 @@ impl std::error::Error for NotPlaced {}
 /// Returns an error if something came to be where the catalog goes, or if a
 /// file cannot be moved: nothing is in place then. Once the catalog is in
 /// place the backup is one: an error after that says so, and leaves only the
-/// key cache out, which the phrase gives again.
+/// writer file out, which the phrase gives again.
 pub(crate) fn put_in_place(
     staging: &Staging,
     db_path: &Path,
-    keys: &crate::utils::crypto::BackupKeys,
+    writer: Option<WriterCredential>,
     command: PlaceFor,
 ) -> Result<()> {
     let config_dir = db_path.parent().unwrap_or_else(|| Path::new("/"));
     let name = &staging.name;
     // Under the lock, and looked at again: nothing is replaced, and the
     // catalog goes in place only where no file of another is beside it.
-    let wkey_path = wkey::wkey_path(config_dir, name);
-    let placed = ensure_names_free(db_path, &wkey_path, name, command).and_then(|()| {
+    let writer_path = wkey::writer_path(config_dir, name);
+    let placed = ensure_names_free(db_path, &writer_path, name, command).and_then(|()| {
         super::lock::prepare_reader_lock(db_path, &staging.catalog())?;
         std::fs::rename(staging.catalog(), db_path)
             .map_err(|err| anyhow!("Cannot put {} in place: {err}", escaped_path(db_path)))
@@ -264,30 +275,21 @@ pub(crate) fn put_in_place(
     let made = |err: anyhow::Error| {
         anyhow!(
             "The backup '{name}' is in place, but {err:#}: a run asks for the recovery phrase \
-             if its key cache {} is not there",
-            escaped_path(&wkey_path)
+             if its writer file {} is not there",
+            escaped_path(&writer_path)
         )
     };
     sync_directory(config_dir).map_err(made)?;
-    // The catalog keeps the public key only. The naming key and the
-    // catalog key are cached in {name}.wkey so cron runs stay unattended;
-    // the phrase gives them again.
-    let installed = is_absent(&wkey_path).and_then(|absent| {
-        if absent {
-            wkey::write_keys(
-                config_dir,
-                name,
-                &keys.public_key,
-                &keys.naming_key,
-                &keys.catalog_key,
-            )
-        } else {
-            Err(anyhow!("something is there already"))
-        }
-    });
-    installed
-        .map_err(|err| err.context("its key cache could not be written"))
-        .map_err(made)?;
+    if let Some(writer) = writer {
+        let install = || -> Result<()> {
+            anyhow::ensure!(is_absent(&writer_path)?, "something is there already");
+            KeyFile::new(writer, None)?.save(&writer_path)?;
+            Ok(())
+        };
+        install()
+            .context("its writer file could not be written")
+            .map_err(made)?;
+    }
     Ok(())
 }
 
@@ -301,9 +303,12 @@ pub(crate) fn created(request: CreateBackupRequest) -> Result<CreateBackupResult
     create(request)?.finish()
 }
 
-/// The longest name of a backup: the longest file it names after itself,
-/// `{name}-skipped_files.log`, fits in the 255 bytes of a file name.
-pub const NAME_MAX_LEN: usize = 255 - "-skipped_files.log".len();
+/// Leave room for both the skipped-files log and the private publication staging directory.
+pub const NAME_MAX_LEN: usize = {
+    let log = "-skipped_files.log".len();
+    let stage = crate::engine::format1::stage::PREFIX.len() + ".db".len();
+    255 - if stage > log { stage } else { log }
+};
 
 /// Accept a backup name of ASCII alphanumerics and underscores (but not a lone
 /// underscore, nor nothing), of at most [`NAME_MAX_LEN`] bytes: every command
@@ -636,7 +641,7 @@ pub(crate) fn make_destination_directories<'a>(
     if added.is_empty() {
         return Ok(Vec::new());
     }
-    // The configuration directory holds the catalogs, the key caches and what
+    // The configuration directory holds the catalogs, the writer files and what
     // goes with them: no destination is made at one of their names, however
     // it is reached.
     let config = {
@@ -715,7 +720,7 @@ fn is_kept_through(path: &Path, config: (u64, u64)) -> bool {
 
 /// Whether `path` is at or below a name in `config_dir` that the files of a
 /// backup have, whatever the case of its letters (a file system can take one
-/// for another): its catalog and journal files, its key cache and the one
+/// for another): its catalog and journal files, its writer file and the one
 /// being written, its lock, its list of skipped files, or a staging directory.
 fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
     path.strip_prefix(config_dir)
@@ -730,7 +735,8 @@ fn is_kept_by_a_backup(path: &Path, config_dir: &Path) -> bool {
                     ".db-journal",
                     ".db-wal",
                     ".db-shm",
-                    ".wkey",
+                    ".writer",
+                    ".images",
                     ".lock",
                     "-skipped_files.log",
                 ]
@@ -756,18 +762,13 @@ pub(crate) fn create_with_probes(
     request: CreateBackupRequest,
     probes: impl FnOnce(&[String]),
 ) -> Result<Created> {
-    create_with_mnemonic(request, probes, || {
-        Ok(Mnemonic::generate_in(
-            Language::English,
-            bip39::WordCount::Words12,
-        )?)
-    })
+    create_with_words(request, probes, || Ok(Words::generate()?))
 }
 
-fn create_with_mnemonic(
+fn create_with_words(
     mut request: CreateBackupRequest,
     probes: impl FnOnce(&[String]),
-    mnemonic: impl FnOnce() -> Result<Mnemonic>,
+    words: impl FnOnce() -> Result<Words>,
 ) -> Result<Created> {
     check_name(&request.name).map_err(|err| anyhow!("{err}"))?;
     for path in request.directories.iter().chain(&request.files) {
@@ -786,12 +787,12 @@ fn create_with_mnemonic(
             crate::storage::label(DestinationKind::S3, 0, target)
         );
     }
-    // Resolved once: the lock, the catalog and the key cache are in one directory,
+    // Resolved once: the lock, the catalog and the writer file are in one directory,
     // wherever the working directory goes meanwhile.
     request.config_dir = std::path::absolute(&request.config_dir)?;
     let db_path = request.config_dir.join(format!("{}.db", request.name));
-    let wkey_path = wkey::wkey_path(&request.config_dir, &request.name);
-    ensure_names_free(&db_path, &wkey_path, &request.name, PlaceFor::New)?;
+    let writer_path = wkey::writer_path(&request.config_dir, &request.name);
+    ensure_names_free(&db_path, &writer_path, &request.name, PlaceFor::New)?;
 
     // Held from before the name is checked again until the definition is complete, so
     // a `run` cannot find a catalog that has no sources or destinations yet, and
@@ -805,16 +806,16 @@ fn create_with_mnemonic(
 
     // Whatever is there under a name this backup would use (a link to a
     // catalog included) is not this `new`'s: it is not taken over.
-    ensure_names_free(&db_path, &wkey_path, &request.name, PlaceFor::New)?;
+    ensure_names_free(&db_path, &writer_path, &request.name, PlaceFor::New)?;
 
     // A backup that could not be made whole is not left half made: a `new`
     // of the same name can be tried again.
     let staging = Staging::make(&request.config_dir, &request.name)?;
-    match mnemonic().and_then(|phrase| initialize(&staging, request, db_path, probes, &phrase)) {
-        Ok((result, keys, written)) => Ok(Created {
+    match words().and_then(|phrase| initialize(&staging, request, db_path, probes, phrase)) {
+        Ok((result, writer, written)) => Ok(Created {
             result,
             staging,
-            keys,
+            writer,
             written,
             _lock: lock,
         }),
@@ -833,19 +834,16 @@ fn initialize(
     mut request: CreateBackupRequest,
     final_path: PathBuf,
     probes: impl FnOnce(&[String]),
-    mnemonic: &Mnemonic,
-) -> Result<(
-    CreateBackupResult,
-    crate::utils::crypto::BackupKeys,
-    destination::Written,
-)> {
-    let keys = backup_keys(mnemonic)?;
-
-    debug!("Public Key: {:?}", hex::encode(keys.public_key.as_bytes()));
-
+    words: Words,
+) -> Result<(CreateBackupResult, WriterCredential, destination::Written)> {
+    let phrase = words.to_text()?;
+    let founder = FounderRoot::from_words(words)?;
+    let writer = founder.issue_writer(Term::new(1)?, random::term_salt()?, Generation::new(1)?)?;
+    let identity = writer.certificate().identity();
+    let namespace = Namespace::format1(identity.backup());
+    let reference = identity.backup().to_reference_text()?;
     let db_path = staging.catalog();
     let catalog = SqliteCatalog::initialize(&db_path)?;
-    let namespace = Namespace::of(&keys.public_key);
     // Nothing is sent to open them: before a directory is made.
     let remote = open_s3_destinations(&request.destinations, &[], &namespace)?;
     let mut made =
@@ -862,7 +860,7 @@ fn initialize(
     };
     let (mut enrolled, written) = destination::enroll_written(
         made,
-        &keys.catalog_key,
+        identity,
         &[],
         &retention,
         destination::OnFailure::Remove,
@@ -884,7 +882,7 @@ fn initialize(
     request.directories.sort();
     let recorded = catalog
         .save_definition(
-            &keys.public_key,
+            &writer,
             &request.directories,
             &request.files,
             &request.destinations,
@@ -900,11 +898,12 @@ fn initialize(
     }
 
     let result = CreateBackupResult {
-        recovery_phrase: mnemonic.to_string(),
+        reference,
+        recovery_phrase: phrase.expose().to_owned(),
         db_path: final_path,
         warnings: enrolled.warnings,
     };
-    Ok((result, keys, written))
+    Ok((result, writer, written))
 }
 
 /// Where a `new` makes a backup until it is finished: a directory of its own
@@ -1139,7 +1138,7 @@ pub(crate) enum PlaceFor {
 /// Returns an error that names what is there, or says that it cannot be told.
 pub(crate) fn ensure_names_free(
     db_path: &Path,
-    wkey_path: &Path,
+    writer_path: &Path,
     name: &str,
     command: PlaceFor,
 ) -> Result<()> {
@@ -1164,12 +1163,13 @@ pub(crate) fn ensure_names_free(
         ));
     }
     // What a backup of the name published from is not this one's either.
-    let publication = db_path
-        .parent()
-        .map(|config_dir| crate::engine::publish::publication_dir(config_dir, name));
-    for left in made_paths(db_path, wkey_path)
+    let publication = crate::engine::format1::stage::directory(db_path)?;
+    let image =
+        matches!(command, PlaceFor::New).then(|| crate::engine::format1::image_directory(db_path));
+    for left in made_paths(db_path, writer_path)
         .into_iter()
-        .chain(publication)
+        .chain([KeyFile::temporary_path(writer_path)?, publication])
+        .chain(image)
     {
         if !is_absent(&left)? {
             return Err(anyhow!(
@@ -1213,9 +1213,9 @@ fn is_absent(path: &Path) -> Result<bool> {
     }
 }
 
-/// What a `new` makes: the catalog, its journal files and the key cache.
+/// What a `new` makes: the catalog, its journal files and the writer file.
 /// None of them is there when it starts.
-fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 6] {
+fn made_paths(db_path: &Path, writer_path: &Path) -> [PathBuf; 6] {
     let journal = |suffix: &str| {
         let mut path = db_path.as_os_str().to_owned();
         path.push(suffix);
@@ -1227,7 +1227,7 @@ fn made_paths(db_path: &Path, wkey_path: &Path) -> [PathBuf; 6] {
         journal("-wal"),
         journal("-shm"),
         crate::db::sqlite::pack_reads::journal_path(db_path),
-        wkey_path.to_path_buf(),
+        writer_path.to_path_buf(),
     ]
 }
 
@@ -1259,18 +1259,21 @@ mod tests {
         Ok(())
     }
 
-    const UNSUPPORTED_MARKER: &str = "Destination marker format 97 is not supported.";
+    const UNSUPPORTED_MARKER: &str = "The destination marker format is unsupported.";
 
-    fn test_mnemonic() -> Result<Mnemonic> {
-        Ok(Mnemonic::parse_in_normalized(
-            Language::English,
-            crate::engine::catalog_pages::testing::FOUNDING_PHRASE,
-        )?)
+    fn test_words() -> Result<Words> {
+        super::super::recipients::parse_phrase(crate::engine::recipients::tests::PHRASE_B)
+    }
+
+    fn test_identity() -> Result<crate::format1::sign::FounderIdentity> {
+        Ok(FounderRoot::from_words(test_words()?)?.identity()?)
     }
 
     fn unsupported_marker() -> Result<Vec<u8>> {
-        let keys = backup_keys(&test_mnemonic()?)?;
-        let mut bytes = crate::engine::published::marker(&keys.identity.catalog_key, &[1; 16]);
+        let mut bytes =
+            crate::format1::marker::Marker::new(random::destination_id()?, test_identity()?)
+                .encode()
+                .to_vec();
         *bytes.get_mut(b"backupd\0".len()).context("marker format")? = 97;
         Ok(bytes)
     }
@@ -1293,18 +1296,13 @@ mod tests {
         let cfg = tmp.path().join("cfg");
         make_config_dir(&cfg)?;
         let disk = tmp.path().join("disk");
-        let public_key = backup_keys(&test_mnemonic()?)?.public_key;
-        let namespace = disk.join(Namespace::of(&public_key).as_str());
+        let namespace = disk.join(Namespace::format1(test_identity()?.backup()).as_str());
         fs::create_dir_all(namespace.join("heads"))?;
         fs::write(namespace.join("destination"), unsupported_marker()?)?;
         fs::write(namespace.join("heads/1"), b"head stays in place")?;
         let before = super::super::testing::tree(&disk)?;
         let target = disk.to_str().context("Test path")?.to_owned();
-        let new = create_with_mnemonic(
-            in_namespace(&cfg, vec![target.clone()]),
-            |_| {},
-            test_mnemonic,
-        );
+        let new = create_with_words(in_namespace(&cfg, vec![target.clone()]), |_| {}, test_words);
         let err = new
             .err()
             .context("new enrolled a destination with an unsupported marker")?;
@@ -1312,7 +1310,7 @@ mod tests {
         assert!(!cfg.join("t.db").exists());
         assert_eq!(super::super::testing::tree(&disk)?, before);
 
-        create_with_mnemonic(in_namespace(&cfg, Vec::new()), |_| {}, test_mnemonic)?.finish()?;
+        create_with_words(in_namespace(&cfg, Vec::new()), |_| {}, test_words)?.finish()?;
         let edit = edit(EditBackupRequest {
             name: "t".into(),
             config_dir: cfg.clone(),
@@ -1342,19 +1340,28 @@ mod tests {
 
     #[test]
     fn new_enrolls_another_namespace_beside_an_unsupported_marker() -> Result<()> {
-        use crate::storage::{Generation, ObjectKey, s3::mock};
+        use crate::storage::{ObjectKey, s3::mock};
 
         let tmp = crate::engine::testing::TempRoot::new()?;
         make_config_dir(tmp.path())?;
         let remote = format!("s3://mock/bucket/refusal-{:016x}", rand::random::<u64>());
-        let public_key = backup_keys(&test_mnemonic()?)?.public_key;
-        let namespace = Namespace::of(&public_key);
+        let namespace = Namespace::format1(test_identity()?.backup());
         let stores = open_s3_destinations(std::slice::from_ref(&remote), &[], &namespace)?;
         let (_, store) = stores.first().context("Expected one bucket")?;
         let before = [
-            (store.object_name(&ObjectKey::Marker), unsupported_marker()?),
             (
-                store.object_name(&ObjectKey::Head(Generation::new(1)?)),
+                store.object_name(&ObjectKey::Format1Marker),
+                unsupported_marker()?,
+            ),
+            (
+                store.object_name(&ObjectKey::Format1Head(
+                    crate::format1::object_name::HeadName::new(
+                        Term::new(1)?,
+                        &random::term_salt()?,
+                        Generation::new(1)?,
+                    )
+                    .into(),
+                )),
                 b"head stays in place".to_vec(),
             ),
         ];
@@ -1362,18 +1369,18 @@ mod tests {
         for (name, bytes) in &before {
             mock.state().objects.insert(name.clone(), bytes.clone());
         }
-        let err = create_with_mnemonic(
+        let err = create_with_words(
             in_namespace(tmp.path(), vec![remote.clone()]),
             |_| {},
-            test_mnemonic,
+            test_words,
         )
         .err()
         .context("new enrolled the existing namespace")?;
         assert!(format!("{err:#}").contains(UNSUPPORTED_MARKER), "{err:#}");
 
         create(in_namespace(tmp.path(), vec![remote.clone()]))?.finish()?;
-        let fresh_key = SqliteCatalog::open_to_read(&tmp.path().join("t.db"))?.public_key()?;
-        let fresh = Namespace::of(&fresh_key);
+        let fresh_key = SqliteCatalog::open_to_read(&tmp.path().join("t.db"))?.backup_id()?;
+        let fresh = Namespace::format1(&fresh_key);
         assert_ne!(fresh.as_str(), namespace.as_str());
         let stores = open_s3_destinations(&[remote], &[], &fresh)?;
         let (_, fresh_store) = stores.first().context("Expected fresh store")?;
@@ -1384,7 +1391,7 @@ mod tests {
         assert!(
             state
                 .objects
-                .contains_key(&fresh_store.object_name(&ObjectKey::Marker))
+                .contains_key(&fresh_store.object_name(&ObjectKey::Format1Marker))
         );
         Ok(())
     }
@@ -1415,7 +1422,7 @@ mod tests {
         assert_eq!(fs::read(&path)?, before);
         assert_eq!(fs::read(&sidecar)?, b"keep this file");
         assert!(!config.path().join("t.db-shm").try_exists()?);
-        assert!(!config.path().join("t.wkey").try_exists()?);
+        assert!(!config.path().join("t.writer").try_exists()?);
         Ok(())
     }
 
@@ -1541,13 +1548,14 @@ mod tests {
     }
 
     #[test]
-    fn new_refuses_leftover_key_cache() -> Result<()> {
-        refuses_leftover("t.wkey")
+    fn new_refuses_leftover_writer() -> Result<()> {
+        refuses_leftover("t.writer")?;
+        refuses_leftover(".t.tmp.writer")
     }
 
     #[test]
     fn new_refuses_leftover_publication() -> Result<()> {
-        refuses_leftover(".t.publish")
+        refuses_leftover(&format!("{}t.db", crate::engine::format1::stage::PREFIX))
     }
 
     #[test]
@@ -1558,12 +1566,9 @@ mod tests {
     #[test]
     fn destination_names_reserve_publications_and_scratch_with_names() {
         let config = Path::new("/config");
-        for name in [
-            ".t.publish",
-            ".T.PUBLISH",
-            ".backup-scratch-job",
-            ".BACKUP-SCRATCH-job",
-        ] {
+        let stage = format!("{}t.db", crate::engine::format1::stage::PREFIX);
+        let upper = stage.to_ascii_uppercase();
+        for name in [&stage, &upper, ".backup-scratch-job", ".BACKUP-SCRATCH-job"] {
             assert!(is_kept_by_a_backup(
                 &config.join(name).join("child"),
                 config
@@ -1576,7 +1581,7 @@ mod tests {
             ));
         }
         assert!(!is_kept_by_a_backup(
-            &config.join("other/.t.publish"),
+            &config.join("other").join(stage),
             config
         ));
     }
@@ -1650,11 +1655,11 @@ mod tests {
         let first = stopped.recovery_phrase().to_string();
         let staged = entries(&cfg)?;
         assert!(
-            !db_path.exists() && !cfg.join("t.wkey").exists(),
+            !db_path.exists() && !cfg.join("t.writer").exists(),
             "{staged:?}"
         );
         // A `new` that stops: what it made stays in its staging directory,
-        // which holds no key cache, and no catalog that a command pointed at
+        // which holds no writer file, and no catalog that a command pointed at
         // it would take for a backup.
         drop(stopped);
         let mut found = Vec::new();
@@ -1672,7 +1677,7 @@ mod tests {
         found.sort();
         assert_eq!(found, ["backup", "catalog", "t.lock"]);
         assert!(SqliteCatalog::open(&db_path).is_err());
-        let keys = backup_keys(&Mnemonic::parse_in_normalized(Language::English, &first)?)?;
+
         let ran = run(RunBackupRequest {
             label: None,
             name: "t".to_string(),
@@ -1687,21 +1692,22 @@ mod tests {
             temp_dir: None,
             lock: CatalogLock::try_acquire(&cfg, "t")?,
             progress: None,
-            naming_key: std::sync::Arc::new(keys.identity.naming_key),
-            catalog_key: std::sync::Arc::new(keys.identity.catalog_key),
         })
         .await;
         assert!(ran.is_err());
 
         let made = created(request())?;
-        assert_ne!(made.recovery_phrase, first);
+        assert!(
+            made.recovery_phrase != first,
+            "a second new reused the first phrase"
+        );
         SqliteCatalog::open(&db_path)?;
         // But for what SQLite keeps beside the catalog that was just opened.
         let kept: Vec<String> = entries(&cfg)?
             .into_iter()
             .filter(|entry| !entry.starts_with("t.db-"))
             .collect();
-        assert_eq!(kept, ["t.db", "t.lock", "t.read", "t.wkey"]);
+        assert_eq!(kept, ["t.db", "t.lock", "t.read", "t.writer"]);
 
         // A finished backup is never made anew.
         let Err(err) = created(request()) else {
@@ -1780,12 +1786,12 @@ mod tests {
 
         // Files where a backup is kept, without its catalog, are left as
         // they are.
-        std::fs::write(cfg.join("v.wkey"), b"left")?;
+        std::fs::write(cfg.join("v.writer"), b"left")?;
         let Err(err) = created(request("v")) else {
-            return Err(anyhow!("a key cache in the way was taken over"));
+            return Err(anyhow!("a writer file in the way was taken over"));
         };
         assert!(err.to_string().contains("is left from a backup"), "{err:#}");
-        assert_eq!(std::fs::read(cfg.join("v.wkey"))?, b"left");
+        assert_eq!(std::fs::read(cfg.join("v.writer"))?, b"left");
 
         // Nor is a destination made in the configuration directory, however
         // it leads there: through `..`, or through a link.
@@ -1795,7 +1801,7 @@ mod tests {
         for target in [
             cfg.join("w.db"),
             cfg.join("w.db-wal").join("disk"),
-            cfg.join(".w.tmp.wkey"),
+            cfg.join(".w.tmp.writer"),
             cfg.join("w-skipped_files.log"),
             cfg.join("W.DB"),
             cfg.join(".NEW-0123456789abcdef"),
@@ -1852,7 +1858,8 @@ mod tests {
         assert_eq!(entries(tmp.path())?, Vec::<String>::new());
 
         let longest = "n".repeat(NAME_MAX_LEN);
-        created(request(longest.clone()))?;
+        let created = created(request(longest.clone()))?;
+        std::fs::create_dir(crate::engine::format1::stage::directory(&created.db_path)?)?;
         std::fs::write(tmp.path().join(format!("{longest}-skipped_files.log")), b"")?;
         Ok(())
     }
@@ -1867,7 +1874,7 @@ mod tests {
     }
 
     #[test]
-    fn create_writes_wkey_and_naming_key_recovers_from_mnemonic() -> Result<()> {
+    fn create_installs_the_writer_certified_by_its_words() -> Result<()> {
         let temp_dir = crate::engine::testing::temp_config()?;
         let name = "demo";
 
@@ -1880,19 +1887,21 @@ mod tests {
             destinations: Vec::new(),
         })?;
 
-        // The catalog keeps the public key of the phrase, and the cache the
-        // keys the phrase gives: a fresh machine gets them again from it.
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &result.recovery_phrase)?;
-        let keys = backup_keys(&mnemonic)?;
         let catalog = SqliteCatalog::open(&result.db_path)?;
-        assert_eq!(catalog.public_key()?, keys.public_key);
-        let cached = wkey::load_keys(temp_dir.path(), name, &keys.public_key)?
-            .ok_or_else(|| anyhow!("wkey cache should exist after create"))?;
-        assert_eq!(*cached.naming_key, *keys.naming_key);
-        assert_eq!(cached.catalog_key.as_bytes(), keys.catalog_key.as_bytes());
-        // Nothing secret is in the catalog.
+        let words = super::super::recipients::parse_phrase(&result.recovery_phrase)?;
+        let founder = FounderRoot::from_words(words)?;
+        assert!(founder.identity()?.backup().matches(&catalog.backup_id()?));
+        let installed = KeyFile::load(&catalog.format1_key_path())?.into_current();
+        let (cert, epoch) = catalog.certificate()?;
+        let derived = founder.recover_writer(&cert)?;
+        assert_eq!(epoch.get(), 1);
+        assert!(
+            derived
+                .to_text()?
+                .expose()
+                .eq(installed.to_text()?.expose())
+        );
         assert_eq!(catalog.recovery_secret_count()?, 0);
-
         Ok(())
     }
 
@@ -1936,7 +1945,7 @@ mod tests {
             "demo.db-journal",
             "demo.db-wal",
             "demo.db-shm",
-            "demo.wkey",
+            "demo.writer",
         ] {
             let path = temp_dir.path().join(left);
             if left == "demo.db" {
@@ -1993,7 +2002,7 @@ mod tests {
         };
         assert!(err.downcast_ref::<CatalogBusy>().is_some(), "{err:#}");
         assert!(!temp_dir.path().join("demo.db").exists());
-        assert!(!wkey::wkey_path(temp_dir.path(), "demo").exists());
+        assert!(!wkey::writer_path(temp_dir.path(), "demo").exists());
 
         drop(lock);
         created(request())?;

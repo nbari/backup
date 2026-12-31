@@ -7,7 +7,14 @@ use super::{
 };
 use crate::{
     engine::verify::Sample,
+    format1::{
+        head::HEAD_LEN,
+        marker::MARKER_LEN,
+        object_name::HeadName,
+        tree::{Generation, Term, TermSalt},
+    },
     storage::{DestinationKind, retention::Retention},
+    utils::hash::BlobDigest,
 };
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -127,9 +134,6 @@ fn read_destinations(
         None => Vec::new(),
     };
     let owed = owed_publication_in(conn)?;
-    // A scan of `Destinations` with keyed lookups of the head and the
-    // publication of each credit, as `verify` asks it.
-    let inconsistent = SqliteCatalog::credited_in(conn)?.inconsistent;
 
     let mut destinations = Vec::new();
     let mut stmt = conn.prepare(&destinations_sql())?;
@@ -157,11 +161,7 @@ fn read_destinations(
             Some(ident) => deletes(conn, ident, now)?,
             None => Deletes::default(),
         };
-        let mut publication = publication(conn, row, owed.contains(&dest_id))?;
-        publication.credit_without_evidence = inconsistent
-            .iter()
-            .find(|(id, _)| *id == dest_id)
-            .map(|(_, generation)| *generation);
+        let publication = publication(row, owed.contains(&dest_id))?;
         let mut destination = DestinationStatus {
             dest_id,
             kind,
@@ -186,8 +186,8 @@ fn read_destinations(
             publication,
             deletes,
             retention: row
-                .get::<_, Option<String>>(11)?
-                .zip(row.get::<_, Option<i64>>(12)?)
+                .get::<_, Option<String>>(10)?
+                .zip(row.get::<_, Option<i64>>(11)?)
                 .map(|(mode, days)| Retention::from_record(&mode, days))
                 .transpose()?,
         };
@@ -207,11 +207,13 @@ fn read_destinations(
 /// The published catalog at a destination.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Publication {
-    /// The generation of the published catalog it has the credit of.
+    /// The newest generation this catalog published there and saw
+    /// acknowledged: its credit.
     pub credited_gen: Option<u64>,
-    /// The newest head known to be there.
+    /// The newest head known to be there (its floor, which never goes
+    /// down).
     pub floor_gen: Option<u64>,
-    /// The newest publication sent there and not acknowledged.
+    /// The publication sent there and not acknowledged.
     pub pending_gen: Option<u64>,
     /// The next publication there must not reuse what is there.
     pub fresh_required: bool,
@@ -219,26 +221,10 @@ pub struct Publication {
     pub owed: bool,
     /// Prune waits for a publication there before it removes anything.
     pub prune_barrier_pending: bool,
-    /// The credited generation where no acknowledged head of it with the
-    /// credited state digest is on record, which `verify` tells as
-    /// inconsistent publication evidence ([`SqliteCatalog::credited_in`]).
-    pub credit_without_evidence: Option<u64>,
-    /// The generation of the published catalog this catalog was recovered
-    /// from, where it has not published since: a recovery clears every
-    /// credit and the mark of every head it retained, and only an
-    /// acknowledged publication marks one again, while `verify` withdrawing
-    /// credit leaves the mark.
+    /// The floor this catalog adopted when it was recovered, where it has
+    /// not published since: a floor above the credit, which only a recovery
+    /// sets.
     pub recovered_gen: Option<u64>,
-}
-
-impl Publication {
-    /// A catalog was confirmed there (a floor) and no credit stands now,
-    /// and not because the catalog was recovered: `verify` withdrew it after
-    /// a loss.
-    #[must_use]
-    pub const fn credit_withdrawn(&self) -> bool {
-        self.credited_gen.is_none() && self.floor_gen.is_some() && self.recovered_gen.is_none()
-    }
 }
 
 /// The deletes prune recorded at a destination and has not settled.
@@ -267,6 +253,9 @@ pub struct CatalogStatus {
     pub oldest_restorable: Option<i64>,
     pub(crate) unreadable: UnreadPaths,
     pub(crate) torn: Sample<PathBuf>,
+    /// The files and other names of the latest version that use a chunk
+    /// whose loss a person accepted (`LostChunks`), attributes included.
+    pub(crate) given_up: Sample<PathBuf>,
     /// In destination order.
     pub destinations: Vec<DestinationStatus>,
 }
@@ -379,6 +368,83 @@ impl SqliteCatalog {
         latest_sealed_in(&conn, dest_id)
     }
 
+    /// For each kept version, the names that use a chunk whose loss a person
+    /// accepted (`LostChunks`), by their content or by a large attribute
+    /// value: what a restore of that version cannot make. Versions without
+    /// such a name are left out.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub(crate) fn given_up(&self) -> Result<Vec<(i64, Sample<PathBuf>)>> {
+        given_up_in(&*self.pool.get()?, None)
+    }
+
+    /// The publication each destination's floor names, where it has one: the
+    /// head on record there by its exact bytes, and the manifest its
+    /// `CatalogObjects` record for that generation.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub(crate) fn published_floors(&self) -> Result<Vec<PublishedFloor>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(PUBLISHED_FLOORS)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, [u8; 32]>(2)?,
+                row.get::<_, Option<u32>>(3)?,
+                row.get::<_, Option<[u8; 32]>>(4)?,
+                row.get::<_, Option<[u8; 32]>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (dest_id, floor, head, term, salt, manifest, len, credit) = row?;
+            let generation = Generation::new(u64::try_from(floor)?)?;
+            let name = match (term, salt) {
+                (Some(term), Some(salt)) => Some(HeadName::new(
+                    Term::new(term)?,
+                    &TermSalt::parse(&salt)?,
+                    generation,
+                )),
+                _ => None,
+            };
+            Ok(PublishedFloor {
+                dest_id,
+                generation,
+                head,
+                name,
+                manifest: manifest
+                    .zip(len)
+                    .map(|(hash, len)| {
+                        Ok::<_, anyhow::Error>(BlobDigest {
+                            hash,
+                            len: u64::try_from(len)?,
+                        })
+                    })
+                    .transpose()?,
+                credited: credit == floor,
+            })
+        })
+        .collect()
+    }
+
+    /// The latest version of the catalog published as `generation`, when
+    /// this catalog made or adopted that publication.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub(crate) fn published_version(&self, generation: u64) -> Result<Option<u64>> {
+        let conn = self.pool.get()?;
+        let version: Option<Option<i64>> = conn
+            .prepare_cached("SELECT latest_version FROM Format1Publications WHERE gen = ?1")?
+            .query_row([i64::try_from(generation)?], |row| row.get(0))
+            .optional()?;
+        Ok(version.flatten().map(u64::try_from).transpose()?)
+    }
+
     pub(crate) fn latest_seals(
         &self,
         destinations: impl Iterator<Item = (i64, Option<[u8; 16]>)>,
@@ -403,31 +469,108 @@ impl SqliteCatalog {
         Ok((latest, seals))
     }
 
-    /// The generation this catalog was recovered from, when the destination
-    /// `dest_id` has had no publication of it since: no credit and no
-    /// retained head, in a catalog that was recovered. It is the rule `status`
-    /// tells it by ([`Publication::recovered_gen`]) but for the floor, which
-    /// a destination lacks where the image recovered was made before any
-    /// head was confirmed there.
+    /// The floor this catalog adopted at the destination `dest_id` when it
+    /// was recovered, while it has published nothing there since: the rule
+    /// `status` tells it by ([`Publication::recovered_gen`]).
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
     pub fn unpublished_since_recovery(&self, dest_id: i64) -> Result<Option<u64>> {
         let conn = self.pool.get()?;
-        let waiting: Option<bool> = conn
-            .prepare_cached(SINCE_RECOVERY)?
-            .query_row([dest_id], |row| row.get(0))
-            .optional()?;
-        if waiting != Some(true) {
-            return Ok(None);
-        }
         Ok(conn
-            .prepare_cached(RECOVERED)?
-            .query_row([], |row| row.get::<_, i64>(0))
+            .prepare_cached(SINCE_RECOVERY)?
+            .query_row([dest_id], |row| row.get::<_, i64>(0))
             .optional()?
             .map(u64::try_from)
             .transpose()?)
     }
+
+    /// Whether a recovery installed this catalog: it adopted the head that
+    /// it was read from, at whatever destination.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog cannot be read.
+    pub fn adopted_a_head(&self) -> Result<bool> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads WHERE state='adopted')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+/// The publication a destination's floor names ([`SqliteCatalog::published_floors`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublishedFloor {
+    pub dest_id: i64,
+    pub generation: Generation,
+    /// The plain BLAKE3 of the exact head bytes.
+    pub head: [u8; 32],
+    /// Where the head lies, when the term and salt of that publication are
+    /// on record.
+    pub name: Option<HeadName>,
+    /// The manifest the head names, as `CatalogObjects` records it.
+    pub manifest: Option<BlobDigest>,
+    /// This catalog published it there and saw it acknowledged; otherwise a
+    /// recovery adopted it.
+    pub credited: bool,
+}
+
+/// Each destination with a floor, the term and salt of that publication and
+/// the manifest `CatalogObjects` records for it there.
+pub(super) const PUBLISHED_FLOORS: &str = "SELECT d.dest_id, d.floor_gen, d.floor_head,
+        p.term, p.term_salt, o.hash, o.len, d.acked_gen
+    FROM DestinationState AS d
+    LEFT JOIN Format1Publications AS p ON p.gen = d.floor_gen
+    LEFT JOIN CatalogObjects AS o ON o.dest_id = d.dest_id AND o.kind = 'manifest'
+        AND o.first_gen = d.floor_gen
+    WHERE d.floor_gen > 0
+    ORDER BY d.dest_id";
+
+/// The hash of the exact bytes of the head on record there for that
+/// generation, sent or adopted, acknowledged or not.
+pub(super) const PUBLISHED_HEAD: &str = "SELECT head_hash FROM Format1PublicationHeads
+    WHERE dest_id = ?1 AND gen = ?2";
+
+/// The names of each kept version (or of version `?1` alone) that reach a
+/// chunk in `LostChunks`, through their content or the large values of their
+/// attributes, by version.
+pub(super) const GIVEN_UP: &str = "WITH lost_contents AS (
+        SELECT f.content_id FROM LostChunks AS l
+        CROSS JOIN Contents AS f ON f.chunk_id = l.chunk_id AND f.form = 1
+        UNION
+        SELECT cc.content_id FROM LostChunks AS l
+        CROSS JOIN ContentChunks AS cc ON cc.chunk_id = l.chunk_id
+    ), lost_entries AS (
+        SELECT e.entry_id FROM lost_contents AS c
+        CROSS JOIN Entries AS e ON e.content_id = c.content_id
+        UNION
+        SELECT e.entry_id FROM lost_contents AS c
+        CROSS JOIN AttributeContents AS ac ON ac.content_id = c.content_id
+        CROSS JOIN Entries AS e ON e.attrs_id = ac.set_id
+    )
+    SELECT v.version_id, p.path, e.name FROM lost_entries AS l
+    CROSS JOIN Entries AS e ON e.entry_id = l.entry_id
+    CROSS JOIN Paths AS p ON p.path_id = e.path_id
+    LEFT JOIN Ends AS x ON x.entry_id = e.entry_id
+    CROSS JOIN Versions AS v ON v.completed_at IS NOT NULL
+        AND v.version_id BETWEEN e.first_version
+            AND coalesce(x.last_version, 9223372036854775807)
+    WHERE ?1 IS NULL OR v.version_id = ?1";
+
+fn given_up_in(conn: &Connection, version: Option<i64>) -> Result<Vec<(i64, Sample<PathBuf>)>> {
+    let mut stmt = conn.prepare_cached(GIVEN_UP)?;
+    let mut rows = stmt.query([version])?;
+    let mut versions: std::collections::BTreeMap<i64, Sample<PathBuf>> =
+        std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        versions
+            .entry(row.get(0)?)
+            .or_default()
+            .push(joined_path(row.get(1)?, row.get(2)?));
+    }
+    Ok(versions.into_iter().collect())
 }
 
 // The copy and the version get the next publication generation. Group by
@@ -463,14 +606,11 @@ fn recent_growth(conn: &Connection, dest_id: i64) -> Result<Option<u64>> {
     Ok(bytes.map(u64::try_from).transpose()?)
 }
 
-/// Whether the destination `?1` has no credit and no retained head: what a
-/// recovery leaves at every destination until a publication there is
-/// acknowledged. One row by its key, and the retained heads by their index.
-pub(super) const SINCE_RECOVERY: &str = "SELECT d.acked_gen = 0
-        AND NOT EXISTS (SELECT 1 FROM PublicationHeads AS r
-                        INDEXED BY idx_publicationheads_retained
-                        WHERE r.dest_id = d.dest_id AND r.retained = 1)
-    FROM DestinationState AS d WHERE d.dest_id = ?1";
+/// The floor of the destination `?1` where it is above the credit: a head
+/// that a recovery adopted there, and no publication of this catalog
+/// acknowledged since. One row by its key.
+pub(super) const SINCE_RECOVERY: &str = "SELECT d.floor_gen FROM DestinationState AS d
+    WHERE d.dest_id = ?1 AND d.floor_gen > d.acked_gen";
 
 /// The newest completed version sealed at the destination `?1` (by the rule
 /// of the `VersionSeals` view), with its completion time. It goes down the
@@ -513,25 +653,14 @@ pub(super) fn destinations_sql() -> String {
                      SELECT 1 FROM Versions AS v
                      WHERE v.version_id = h.version_id AND v.completed_at IS NOT NULL)
                  ORDER BY h.version_id DESC LIMIT 1),
-                (SELECT max(p.gen) FROM PublicationHeads AS p
+                (SELECT p.gen FROM Format1PublicationHeads AS p
+                 INDEXED BY idx_format1_pending
                  WHERE p.dest_id = d.dest_id AND p.state = 'pending'),
-                EXISTS (SELECT 1 FROM PublicationHeads AS r
-                        INDEXED BY idx_publicationheads_retained
-                        WHERE r.dest_id = d.dest_id AND r.retained = 1),
                 d.s3_retention_mode, d.s3_retention_days
          FROM DestinationState AS d
          ORDER BY d.dest_id"
     )
 }
-
-/// The generation this catalog was last recovered from, if it was:
-/// `adopt_recovered` records the publication it came from. It goes back from
-/// the newest generation (the key, so with no sort) to the first recovered;
-/// there is one row per generation and no index on the mark, so it is asked
-/// only where a destination has a floor, no credit and no retained head,
-/// never on the path of a healthy backup.
-pub(super) const RECOVERED: &str =
-    "SELECT gen FROM Publications WHERE recovered = 1 ORDER BY gen DESC LIMIT 1";
 
 pub(super) const COPIES: &str = "SELECT
         count(*) FILTER (WHERE pc.state IN ('uploaded', 'verified')),
@@ -595,15 +724,13 @@ fn s3_bytes(
     packs: Tally,
     retiring: Tally,
 ) -> Result<u64> {
+    // One manifest row for each head kept there.
     let (manifests, heads): (i64, i64) = conn.query_row(
-        "SELECT coalesce(sum(len), 0), coalesce(sum(heads), 0) FROM (
-            SELECT max(manifest_len) AS len, count(*) AS heads FROM PublicationHeads
-            WHERE dest_id = ?1 AND state = 'acknowledged' GROUP BY manifest_digest
-        )",
+        "SELECT coalesce(sum(len), 0), count(*) FROM CatalogObjects
+         WHERE dest_id = ?1 AND kind = 'manifest'",
         [dest_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let head_min = crate::engine::catalog_pages::head::head_len(0) as u64;
     let mut pieces = conn.prepare_cached(
         "SELECT max(len) FROM CatalogObjects
          WHERE dest_id = ?1 AND kind = 'piece' GROUP BY hash",
@@ -618,12 +745,8 @@ fn s3_bytes(
         .saturating_add(retiring.bytes)
         .saturating_add(u64::try_from(manifests)?)
         .saturating_add(piece_bytes)
-        .saturating_add(u64::try_from(heads)?.saturating_mul(head_min))
-        .saturating_add(if enrolled {
-            crate::engine::published::MARKER_LEN as u64
-        } else {
-            0
-        }))
+        .saturating_add(u64::try_from(heads)?.saturating_mul(HEAD_LEN as u64))
+        .saturating_add(if enrolled { MARKER_LEN as u64 } else { 0 }))
 }
 
 fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
@@ -665,28 +788,21 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
         } else {
             Sample::default()
         },
+        given_up: match latest {
+            Some(latest) => given_up_in(conn, Some(latest.version))?
+                .pop()
+                .map_or_else(Sample::default, |(_, paths)| paths),
+            None => Sample::default(),
+        },
         destinations: read_destinations(conn, now, latest)?,
     })
 }
 
 /// The published catalog at the destination of `row` (of
-/// [`destinations_sql`]). The generation the catalog was recovered from is
-/// asked only for a destination with a floor, no credit and no retained head.
-fn publication(conn: &Connection, row: &rusqlite::Row<'_>, owed: bool) -> Result<Publication> {
-    let credit: Option<i64> = row.get(4)?;
-    let credited_gen = generation(credit.unwrap_or(0))?;
+/// [`destinations_sql`]).
+fn publication(row: &rusqlite::Row<'_>, owed: bool) -> Result<Publication> {
+    let credited_gen = generation(row.get::<_, Option<i64>>(4)?.unwrap_or(0))?;
     let floor_gen = generation(row.get(5)?)?;
-    let retained: bool = row.get(10)?;
-    let recovered_gen =
-        if credit.is_some() && credited_gen.is_none() && floor_gen.is_some() && !retained {
-            conn.prepare_cached(RECOVERED)?
-                .query_row([], |row| row.get::<_, i64>(0))
-                .optional()?
-                .map(u64::try_from)
-                .transpose()?
-        } else {
-            None
-        };
     Ok(Publication {
         credited_gen,
         floor_gen,
@@ -697,8 +813,7 @@ fn publication(conn: &Connection, row: &rusqlite::Row<'_>, owed: bool) -> Result
         fresh_required: row.get::<_, Option<bool>>(6)?.unwrap_or(true),
         owed,
         prune_barrier_pending: row.get(7)?,
-        recovered_gen,
-        credit_without_evidence: None,
+        recovered_gen: floor_gen.filter(|floor| credited_gen.is_none_or(|credit| *floor > credit)),
     })
 }
 

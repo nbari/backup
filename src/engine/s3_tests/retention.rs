@@ -135,7 +135,7 @@ async fn check_override(detached: bool) -> Result<()> {
         .err()
         .ok_or_else(|| anyhow!("missing head accepted"))?;
     assert!(
-        format!("{error:#}").contains("holds no head, below generation 1"),
+        format!("{error:#}").contains("behind its recorded floor"),
         "{error:#}"
     );
     assert_eq!(retentions(&db)?, before);

@@ -63,20 +63,13 @@ async fn exactly_rejects_a_different_authenticated_head_before_fetching_the_mani
     let fx = fixture_of(1).await?;
     let from = fx.dest(0)?;
     let namespace = namespace_dir(from)?;
-    let keys = crate::engine::catalog_pages::testing::keys(&fx.phrase)?;
-    let ident = read_marker(&keys.catalog_key, &fs::read(namespace.join("destination"))?)?;
-    let head_path = namespace.join("heads/1");
-    let generation = Generation::new(1)?;
-    let head = Head::decode(&keys.catalog_key, &fs::read(&head_path)?, generation, ident)?;
     let selection = Selection {
-        exactly: Some(CatalogCode::of(generation, &head.image_commitment)),
+        exactly: Some(CatalogCode::new(
+            crate::format1::tree::Generation::new(1)?,
+            &[0; 32],
+        )?),
         ..Selection::default()
     };
-    let other = Head {
-        image_commitment: Head::commit_image(&keys.catalog_key, generation, &[0; 32]),
-        ..head
-    };
-    overwrite(&head_path, &other.encode(&keys.catalog_key, &[])?)?;
     fs::rename(
         namespace.join("catalog-manifests"),
         fx.tmp.path().join("manifests-away"),
@@ -96,29 +89,30 @@ async fn exactly_rejects_a_different_authenticated_head_before_fetching_the_mani
 #[tokio::test]
 async fn exactly_pins_the_noted_catalog_before_and_after_staging() -> Result<()> {
     let fx = fixture_of(1).await?;
-    let snapshot = fx.tmp.path().join("other-image");
-    crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &snapshot)?;
+    let fork = fx.tmp.path().join("fork");
+    copy_tree(&fx.cfg, &fork)?;
     fs::write(fx.src.join("a.txt"), b"another version")?;
     run_in(&fx.cfg).await?;
-    let checked = verify(&fx.cfg, "t", None, None).await?;
+    let checked = verify(&fx.cfg, "t", None).await?;
     let code = checked
         .heads
         .first()
-        .and_then(|head| head.catalog_code)
+        .and_then(|head| head.catalog_code.as_deref())
         .context("no confirmed code")?;
+    let code = CatalogCode::parse(code)?;
     let exact = Selection {
         exactly: Some(code),
         ..Selection::default()
     };
     let minimum = Selection {
-        at_least: Some(code.generation().get()),
+        at_least: Some(code.generation.get()),
         ..Selection::default()
     };
 
     // Both alternatives are complete publications authenticated by the same key.
     run_in(&fx.cfg).await?;
     let from = fx.dest(0)?;
-    let heads = namespace_dir(from)?.join("heads");
+    let heads = head_dir(&namespace_dir(from)?)?;
     let noted = fx.tmp.path().join("noted-head");
     let higher = fx.tmp.path().join("higher-head");
     let other = fx.tmp.path().join("other-head");
@@ -134,7 +128,7 @@ async fn exactly_pins_the_noted_catalog_before_and_after_staging() -> Result<()>
         (result.generation, result.version, result.newer),
         (2, 2, Some(3))
     );
-    fs::rename(heads.join("2"), &noted)?;
+    fs::rename(heads.join("00000000000000000002"), &noted)?;
     let cfg = fx.other_host("higher-exact")?;
     let error = fx
         .recover_with(&cfg, from, exact, |_| anyhow::bail!("asked"))
@@ -154,9 +148,10 @@ async fn exactly_pins_the_noted_catalog_before_and_after_staging() -> Result<()>
             .generation,
         3
     );
-    fs::rename(heads.join("3"), &higher)?;
+    fs::rename(heads.join("00000000000000000003"), &higher)?;
 
-    super::paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
+    fs::write(fx.src.join("a.txt"), b"forked version")?;
+    run_in(&fork).await?;
     let cfg = fx.other_host("same-generation")?;
     let (seen, confirm) = kept(true);
     let error = fx
@@ -176,15 +171,15 @@ async fn exactly_pins_the_noted_catalog_before_and_after_staging() -> Result<()>
         fx.recover_with(&cfg, from, minimum, CONFIRMED)
             .await?
             .version,
-        1
+        2
     );
 
-    fs::rename(heads.join("2"), &other)?;
-    fs::rename(&noted, heads.join("2"))?;
+    fs::rename(heads.join("00000000000000000002"), &other)?;
+    fs::rename(&noted, heads.join("00000000000000000002"))?;
     let cfg = fx.other_host("changed-after-staging")?;
     let error = fx
         .recover_with(&cfg, from, exact, |_| {
-            fs::rename(&other, heads.join("2"))?;
+            fs::rename(&other, heads.join("00000000000000000002"))?;
             Ok(true)
         })
         .await
@@ -260,9 +255,9 @@ async fn an_older_genuine_head_is_found_by_verify_and_refused_by_recovery_at_lea
     let fx = fixture().await?;
     fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
     run_in(&fx.cfg).await?;
-    fs::remove_file(namespace_dir(fx.dest(0)?)?.join("heads").join("2"))?;
+    fs::remove_file(head_dir(&namespace_dir(fx.dest(0)?)?)?.join("00000000000000000002"))?;
 
-    let report = verify(&fx.cfg, "t", None, None).await?;
+    let report = verify(&fx.cfg, "t", None).await?;
     let first = report
         .heads
         .first()
@@ -414,8 +409,8 @@ async fn a_witness_below_its_floor_is_told_rolled_back() -> Result<()> {
         fs::write(fx.src.join("a.txt"), change)?;
         run_in(&fx.cfg).await?;
     }
-    let heads = namespace_dir(fx.dest(1)?)?.join("heads");
-    fs::remove_file(heads.join("3"))?;
+    let heads = head_dir(&namespace_dir(fx.dest(1)?)?)?;
+    fs::remove_file(heads.join("00000000000000000003"))?;
     let cfg = fx.other_host("older-host")?;
     let (seen, confirm) = kept(true);
     fx.recover_with(&cfg, fx.dest(0)?, Selection::default(), confirm)
@@ -429,7 +424,7 @@ async fn a_witness_below_its_floor_is_told_rolled_back() -> Result<()> {
         vec![&Witnessed::Older(2)]
     );
 
-    fs::remove_file(heads.join("2"))?;
+    fs::remove_file(heads.join("00000000000000000002"))?;
     let cfg = fx.other_host("rolled-back-host")?;
     let (seen, confirm) = kept(true);
     fx.recover_with(&cfg, fx.dest(0)?, Selection::default(), confirm)
@@ -519,31 +514,20 @@ async fn a_fork_at_the_same_generation_refuses_a_recovery() -> Result<()> {
 #[tokio::test]
 async fn a_replaced_witness_head_is_told() -> Result<()> {
     let fx = fixture().await?;
-    fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
+    let fork = fx.tmp.path().join("fork");
+    copy_tree(&fx.cfg, &fork)?;
+    fs::write(fx.src.join("a.txt"), b"original")?;
     run_in(&fx.cfg).await?;
-    // The catalog of generation 2 knows generation 1 at the second disk.
-    let second = fx.dest(1)?.to_string_lossy().into_owned();
-    let ident = SqliteCatalog::open(&fx.cfg.join("t.db"))?
-        .destinations()?
-        .into_iter()
-        .find(|dest| dest.target == second)
-        .and_then(|dest| dest.ident)
-        .ok_or_else(|| anyhow!("the second disk is not enrolled"))?;
-    let heads = namespace_dir(fx.dest(1)?)?.join("heads");
-    fs::remove_file(heads.join("2"))?;
-    let other = Head {
-        generation: Generation::new(1)?,
-        version: 9,
-        destination: ident,
-        manifest: BlobDigest {
-            len: 4096,
-            hash: [5; 32],
-        },
-        image_commitment: [6; 32],
+    run_in(&fx.cfg).await?;
+    let heads = head_dir(&namespace_dir(fx.dest(1)?)?)?;
+    for n in [2, 3] {
+        fs::remove_file(heads.join(format!("{n:020}")))?;
     }
-    .encode(&wkey::cached_keys(&fx.cfg, "t")?.catalog_key, &[])?;
-    overwrite(&heads.join("1"), &other)?;
-
+    let away = fx.tmp.path().join("away");
+    fs::rename(fx.dest(0)?, &away)?;
+    fs::write(fx.src.join("a.txt"), b"another history")?;
+    run_in(&fork).await?;
+    fs::rename(&away, fx.dest(0)?)?;
     let cfg = fx.other_host("new-host")?;
     let (seen, confirm) = kept(true);
     fx.recover_with(&cfg, fx.dest(0)?, Selection::default(), confirm)
@@ -554,7 +538,7 @@ async fn a_replaced_witness_head_is_told() -> Result<()> {
             .iter()
             .map(|w| &w.seen)
             .collect::<Vec<_>>(),
-        vec![&Witnessed::Replaced(1)]
+        vec![&Witnessed::Replaced(2)]
     );
     Ok(())
 }
@@ -632,15 +616,15 @@ async fn a_head_that_moves_during_the_answer_installs_nothing() -> Result<()> {
     // The second disk is away (it would be a newer witness), and the newest
     // head of the first is put aside, to come back during the answer.
     fs::rename(fx.dest(1)?, fx.tmp.path().join("away"))?;
-    let heads = namespace_dir(fx.dest(0)?)?.join("heads");
+    let heads = head_dir(&namespace_dir(fx.dest(0)?)?)?;
     let aside = fx.tmp.path().join("head-2");
-    fs::rename(heads.join("2"), &aside)?;
+    fs::rename(heads.join("00000000000000000002"), &aside)?;
 
     let cfg = fx.other_host("new-host")?;
     let Err(err) = fx
         .recover_with(&cfg, fx.dest(0)?, Selection::default(), |trusted| {
             assert_eq!(trusted.generation, 1);
-            fs::rename(&aside, heads.join("2"))?;
+            fs::rename(&aside, heads.join("00000000000000000002"))?;
             Ok(true)
         })
         .await
@@ -666,7 +650,7 @@ async fn a_head_removed_during_the_answer_says_nothing_was_installed() -> Result
     let fx = fixture().await?;
     fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
     run_in(&fx.cfg).await?;
-    let head = namespace_dir(fx.dest(0)?)?.join("heads").join("1");
+    let head = head_dir(&namespace_dir(fx.dest(0)?)?)?.join("00000000000000000001");
 
     let cfg = fx.other_host("new-host")?;
     let Err(err) = fx
@@ -700,10 +684,10 @@ async fn a_witness_that_advances_during_the_answer_installs_nothing() -> Result<
     run_in(&fx.cfg).await?;
     // Both disks show generation 1 at the question: their heads 2 are put
     // aside, and the second disk's comes back during the answer.
-    fs::remove_file(namespace_dir(fx.dest(0)?)?.join("heads").join("2"))?;
-    let heads = namespace_dir(fx.dest(1)?)?.join("heads");
+    fs::remove_file(head_dir(&namespace_dir(fx.dest(0)?)?)?.join("00000000000000000002"))?;
+    let heads = head_dir(&namespace_dir(fx.dest(1)?)?)?;
     let aside = fx.tmp.path().join("head-2");
-    fs::rename(heads.join("2"), &aside)?;
+    fs::rename(heads.join("00000000000000000002"), &aside)?;
 
     let cfg = fx.other_host("new-host")?;
     let Err(err) = fx
@@ -717,7 +701,7 @@ async fn a_witness_that_advances_during_the_answer_installs_nothing() -> Result<
                     .collect::<Vec<_>>(),
                 vec![&Witnessed::Same]
             );
-            fs::rename(&aside, heads.join("2"))?;
+            fs::rename(&aside, heads.join("00000000000000000002"))?;
             Ok(true)
         })
         .await
@@ -757,9 +741,9 @@ async fn a_refused_recovery_carries_the_damaged_witnesses() -> Result<()> {
     fs::rename(&away, fx.dest(0)?)?;
     // The third disk goes below what generation 2 knows of it (generation
     // 1, the head on record when that catalog was sealed): no head at all.
-    let heads = namespace_dir(fx.dest(2)?)?.join("heads");
-    for generation in ["3", "2", "1"] {
-        fs::remove_file(heads.join(generation))?;
+    let heads = head_dir(&namespace_dir(fx.dest(2)?)?)?;
+    for generation in [3, 2, 1] {
+        fs::remove_file(heads.join(format!("{generation:020}")))?;
     }
 
     let cfg = fx.other_host("new-host")?;
@@ -846,7 +830,7 @@ async fn a_witness_rolled_back_during_the_answer_is_told_when_installed() -> Res
     let fx = fixture().await?;
     fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
     run_in(&fx.cfg).await?;
-    let heads = namespace_dir(fx.dest(1)?)?.join("heads");
+    let heads = head_dir(&namespace_dir(fx.dest(1)?)?)?;
     let remove_heads = || -> Result<()> {
         for head in fs::read_dir(&heads)? {
             fs::remove_file(head?.path())?;
@@ -907,12 +891,12 @@ async fn a_witness_rolled_back_during_the_answer_is_told_when_refused() -> Resul
     run_in(&fx.cfg).await?;
     fs::rename(&away, fx.dest(0)?)?;
     let (second, third) = (
-        namespace_dir(fx.dest(1)?)?.join("heads"),
-        namespace_dir(fx.dest(2)?)?.join("heads"),
+        head_dir(&namespace_dir(fx.dest(1)?)?)?,
+        head_dir(&namespace_dir(fx.dest(2)?)?)?,
     );
     let aside = fx.tmp.path().join("head-3");
-    fs::rename(second.join("3"), &aside)?;
-    fs::remove_file(third.join("3"))?;
+    fs::rename(second.join("00000000000000000003"), &aside)?;
+    fs::remove_file(third.join("00000000000000000003"))?;
 
     let cfg = fx.other_host("new-host")?;
     let Err(err) = fx
@@ -925,7 +909,7 @@ async fn a_witness_rolled_back_during_the_answer_is_told_when_refused() -> Resul
                     .collect::<Vec<_>>(),
                 vec![&Witnessed::Same, &Witnessed::Same]
             );
-            fs::rename(&aside, second.join("3"))?;
+            fs::rename(&aside, second.join("00000000000000000003"))?;
             for head in fs::read_dir(&third)? {
                 fs::remove_file(head?.path())?;
             }
@@ -962,6 +946,7 @@ async fn a_witness_rolled_back_during_the_answer_is_told_when_refused() -> Resul
 /// Copy the tree at `from` to `to`, which is not there yet.
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir(to)?;
+    fs::set_permissions(to, fs::metadata(from)?.permissions())?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (from, to) = (entry.path(), to.join(entry.file_name()));
@@ -1103,7 +1088,7 @@ async fn a_witness_rolled_back_during_the_answer_is_told_when_installing_fails()
     let fx = fixture().await?;
     fs::write(fx.src.join("a.txt"), b"the first file, changed")?;
     run_in(&fx.cfg).await?;
-    let heads = namespace_dir(fx.dest(1)?)?.join("heads");
+    let heads = head_dir(&namespace_dir(fx.dest(1)?)?)?;
     let cfg = fx.other_host("new-host")?;
     let Err(err) = fx
         .recover_with(&cfg, fx.dest(0)?, Selection::default(), |_| {
@@ -1140,6 +1125,6 @@ async fn a_witness_rolled_back_during_the_answer_is_told_when_installing_fails()
         "{err:#}"
     );
     assert!(cfg.join("t.db").is_dir());
-    assert!(!cfg.join("t.wkey").exists());
+    assert!(!cfg.join("t.writer").exists());
     Ok(())
 }

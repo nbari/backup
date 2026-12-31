@@ -1,7 +1,7 @@
 //! Check catalog invariants that span rows.
 
-use super::{MAX_PATH_BYTES, SqliteCatalog, public_key_in};
-use crate::utils::chunk::PACK_MAX_ENCODINGS;
+use super::{MAX_PATH_BYTES, SqliteCatalog, backup_id_in};
+use crate::format1::{chunk, pack::MAX_ENCODINGS};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Rows, params};
 
@@ -27,7 +27,7 @@ fn check(conn: &Connection) -> Result<()> {
     allocation_counters(conn)?;
     check_history(conn)?;
     super::attributes::check(conn)?;
-    check_recipients(conn)?;
+    check_identity(conn)?;
     super::format1::check(conn)?;
     check_packs(conn)?;
     check_history_rows(conn)?;
@@ -124,7 +124,7 @@ pub(super) fn allocation_counters(conn: &Connection) -> Result<()> {
             UNION ALL SELECT max(first_version) FROM Entries
             UNION ALL SELECT max(last_version) FROM Ends
             UNION ALL SELECT max(first_version) FROM LinkGroups
-            UNION ALL SELECT max(latest_version) FROM Publications
+            UNION ALL SELECT max(latest_version) FROM Format1Publications
         )
         UNION ALL SELECT 'Paths', max(path_id) FROM Paths
         UNION ALL SELECT 'Names', max(name_id) FROM Names
@@ -156,63 +156,21 @@ fn check_allocation(conn: &Connection, sql: &str) -> Result<()> {
     Ok(())
 }
 
-use super::recipients::MAX_RECIPIENTS;
-/// How many recipients there are, and how many have no slot. At most a
-/// few rows, read whole.
-pub(super) const RECIPIENT_COUNTS: &str =
-    "SELECT count(*), count(*) FILTER (WHERE slot IS NULL) FROM Recipients WHERE suite = 0";
-/// The recipient without a slot.
-pub(super) const FOUNDING_RECIPIENT: &str =
-    "SELECT public_key, state FROM Recipients WHERE suite = 0 AND slot IS NULL";
-/// The first current key in a range that lacks a wrap for an active recipient.
-/// LIMIT keeps the recipient scan correlated instead of building an automatic
-/// index over the at most 16 recipients.
-pub(super) const INVALID_KEY: &str = "SELECT k.key_id FROM Keys AS k NOT INDEXED
-    WHERE k.key_id BETWEEN ?1 AND ?2
-      AND k.session_id IS NULL AND k.retired = 0 AND EXISTS (
-          SELECT 1 FROM Recipients AS r
-          WHERE r.suite = 0 AND r.state = 'active' AND NOT EXISTS (
-              SELECT 1 FROM KeyWraps AS w
-              WHERE w.key_id = k.key_id AND w.recipient_id = r.recipient_id
-          )
-          LIMIT 1
-      )
-    ORDER BY k.key_id LIMIT 1";
-
-/// One recipient has no slot: the founding one, whose key is the backup's
-/// public key, and which is active. Every other has its slot, and there are
-/// at most 16.
-fn check_recipients(conn: &Connection) -> Result<()> {
-    let (count, without_slot): (i64, i64) =
-        conn.query_row(RECIPIENT_COUNTS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    if count == 0
-        && super::format1::State::read(conn)?.is_some()
-        && !conn.query_one(
-            "SELECT EXISTS(SELECT 1 FROM Config WHERE name='public_key')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
-        return Ok(());
+/// The identity on record is the backup ID of the writer state: both are
+/// there or neither (a catalog whose definition is not saved yet).
+fn check_identity(conn: &Connection) -> Result<()> {
+    let identity: bool = conn.query_one(
+        "SELECT EXISTS(SELECT 1 FROM Config WHERE name = ?1)",
+        [super::IDENTITY],
+        |row| row.get(0),
+    )?;
+    match super::format1::State::read(conn)? {
+        Some(state) => ensure!(
+            identity && backup_id_in(conn)?.matches(&state.backup),
+            "The catalog's identity is not the backup ID of its writer"
+        ),
+        None => ensure!(!identity, "The catalog has an identity and no writer"),
     }
-    ensure!(
-        usize::try_from(count)? <= MAX_RECIPIENTS,
-        "The catalog has {count} recipients, more than {MAX_RECIPIENTS}"
-    );
-    ensure!(
-        without_slot == 1,
-        "{without_slot} recipients have no slot: only the founding one has none"
-    );
-    let (key, state): (Vec<u8>, String) =
-        conn.query_row(FOUNDING_RECIPIENT, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    ensure!(
-        key.as_slice() == public_key_in(conn)?.as_bytes().as_slice(),
-        "The recipient without a slot is not the backup's public key"
-    );
-    ensure!(
-        state == "active",
-        "The founding recipient is {state}, not active"
-    );
     Ok(())
 }
 
@@ -347,8 +305,8 @@ const HISTORY_CHECKS: &[(&str, &str)] = &[
     (
         "Invalid destination publication state",
         "SELECT EXISTS (
-            SELECT 1 FROM Destinations AS d LEFT JOIN DestinationAttempts AS a USING (dest_id)
-            WHERE a.dest_id IS NULL OR a.acked_gen > d.floor_gen
+            SELECT 1 FROM DestinationState AS d
+            WHERE d.prune_barrier_gen IS NULL OR d.acked_gen > d.floor_gen
         )",
     ),
     (
@@ -368,11 +326,12 @@ const HISTORY_CHECKS: &[(&str, &str)] = &[
     (
         "A retained head lacks matching catalog manifest coverage",
         "SELECT EXISTS (
-            SELECT 1 FROM PublicationHeads AS h
-            WHERE h.retained = 1 AND h.state = 'acknowledged' AND NOT EXISTS (
+            SELECT 1 FROM Format1PublicationHeads AS h
+            WHERE h.state IN ('acknowledged', 'adopted') AND h.manifest_hash IS NOT NULL
+              AND NOT EXISTS (
                 SELECT 1 FROM CatalogObjects AS o
                 WHERE o.dest_id = h.dest_id AND o.kind = 'manifest'
-                  AND o.hash = h.manifest_digest AND o.len = h.manifest_len
+                  AND o.hash = h.manifest_hash AND o.len = h.manifest_len
                   AND o.first_gen = h.gen AND o.last_gen = h.gen
             )
         )",
@@ -510,47 +469,30 @@ fn check_packs(conn: &Connection) -> Result<()> {
         "A given-up chunk is not used by any completed version"
     );
     content_extents(conn, None)?;
-    let mut lengths = conn.prepare(
-        "SELECT e.enc_id, e.codec, e.enc_len, k.session_id IS NOT NULL
-         FROM Encodings e LEFT JOIN Keys k USING(key_id)",
-    )?;
+    let mut lengths = conn.prepare("SELECT enc_id, enc_len, codec FROM Encodings")?;
     let mut rows = lengths.query([])?;
     while let Some(row) = rows.next()? {
-        let len = usize::try_from(row.get::<_, i64>(2)?)?;
+        let len = usize::try_from(row.get::<_, i64>(1)?)?;
+        let codec: u8 = row.get(2)?;
         ensure!(
-            if row.get(3)? {
-                crate::format1::chunk::encoding_length(len).is_ok()
-            } else {
-                crate::utils::chunk::valid_encoding_extent(row.get(1)?, len)
-            },
+            chunk::encoding_length(len).is_ok_and(|extent| {
+                codec == 0 || extent.plain() < crate::utils::chunk::MAX_CHUNK_LEN as u64
+            }),
             "Encoding {} has an invalid framed length",
             row.get::<_, i64>(0)?
         );
     }
     pack_extents(conn)?;
 
-    check_live_encodings(conn)?;
-
-    pages(conn, "Keys", "key_id", |first, last| {
-        // A current key needs a wrap for each active recipient. A key used
-        // only for coverage may be retired or absent.
-        let invalid: Option<i64> = conn
-            .prepare_cached(INVALID_KEY)?
-            .query_row(params![first, last], |row| row.get(0))
-            .optional()?;
-        if let Some(id) = invalid {
-            anyhow::bail!("Live key {id} has no wrap for an active recipient");
-        }
-        Ok(())
-    })?;
-    Ok(())
+    check_live_encodings(conn)
 }
 
+/// Every encoding of a live chunk in a present pack has its chunk and a
+/// session key, and the framed length of its chunk.
 fn check_live_encodings(conn: &Connection) -> Result<()> {
-    use crate::utils::chunk::valid_encoding_length;
     let mut live = conn.prepare(
         "WITH live AS MATERIALIZED (SELECT chunk_id FROM LiveChunks)
-         SELECT e.enc_id, e.codec, c.size, e.enc_len, k.kind, k.retired, k.session_id IS NOT NULL FROM live
+         SELECT e.enc_id, e.codec, c.size, e.enc_len, k.session_id FROM live
          CROSS JOIN Encodings AS e USING (chunk_id)
          LEFT JOIN Chunks AS c USING (chunk_id)
          LEFT JOIN Keys AS k USING (key_id)
@@ -561,25 +503,14 @@ fn check_live_encodings(conn: &Connection) -> Result<()> {
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let size: Option<i64> = row.get(2)?;
-        let kind: Option<String> = row.get(4)?;
-        let retired: Option<bool> = row.get(5)?;
-        ensure!(
-            retired != Some(true),
-            "A retired key still has encodings for a live chunk"
-        );
-        let size = size
-            .filter(|_| kind.as_deref() == Some("pack"))
-            .with_context(|| {
-                format!("A live pack encoding has a missing chunk or unusable key (encoding {id})")
-            })?;
+        let session: Option<i64> = row.get(4)?;
+        let size = size.filter(|_| session.is_some()).with_context(|| {
+            format!("A live pack encoding has a missing chunk or unusable key (encoding {id})")
+        })?;
         let size = usize::try_from(size)?;
         let len = usize::try_from(row.get::<_, i64>(3)?)?;
         ensure!(
-            if row.get(6)? {
-                crate::format1::chunk::valid_encoding_length(row.get(1)?, size, len)
-            } else {
-                valid_encoding_length(row.get(1)?, size, len)
-            },
+            chunk::valid_encoding_length(row.get(1)?, size, len),
             "Live encoding {id} has an invalid length"
         );
     }
@@ -676,7 +607,7 @@ impl Extents {
     fn finish(&self, kind: &str) -> Result<()> {
         let id = self.id;
         if !self.count.map_or_else(
-            || usize::try_from(self.seen).is_ok_and(|n| (1..=PACK_MAX_ENCODINGS).contains(&n)),
+            || usize::try_from(self.seen).is_ok_and(|n| (1..=MAX_ENCODINGS).contains(&n)),
             |count| self.seen == count,
         ) {
             return Err(

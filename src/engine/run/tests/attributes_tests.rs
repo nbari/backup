@@ -1,4 +1,4 @@
-use super::{FileBackup, fs, run};
+use super::{FileBackup, fs, run, words};
 use crate::engine::run::packs::testing::{HOOKS, Hooks};
 use crate::utils::{attributes::encoding, stat::RACY_MARGIN};
 use anyhow::Result;
@@ -133,7 +133,7 @@ async fn a_real_path_limit_report_preserves_the_directory_and_sibling_acls() -> 
         .context("missing selection")?;
     let report = restore(
         selection,
-        &backup.mnemonic,
+        words(&backup.mnemonic)?,
         &RestoreOptions {
             into: out.clone(),
             temp_dir: None,

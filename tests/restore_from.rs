@@ -25,6 +25,32 @@ fn restore_and_view_from_the_published_catalog() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restores_and_views_every_kept_version_from_disk_and_s3_as_either_recipient()
 -> anyhow::Result<()> {
+    history("both").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_random_version_restores_from_a_bucket_alone() -> anyhow::Result<()> {
+    history("bucket").await
+}
+
+#[test]
+fn every_random_version_restores_from_a_disk_alone() -> anyhow::Result<()> {
+    let output = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/restore_from.py"
+        ))
+        .args([env!("CARGO_BIN_EXE_backup"), "", "disk"])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+async fn history(layout: &str) -> anyhow::Result<()> {
     let bucket = s3_mock::Mock::start().await;
     let s3_config = tempfile::tempdir()?;
     std::fs::write(
@@ -41,7 +67,7 @@ async fn restores_and_views_every_kept_version_from_disk_and_s3_as_either_recipi
             "/tests/restore_from.py"
         ))
         .arg(env!("CARGO_BIN_EXE_backup"))
-        .arg("s3://mock/bucket/kept")
+        .args(["s3://mock/bucket/kept", layout])
         .env("S3M_HOME", s3_config.path())
         .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")

@@ -1,27 +1,24 @@
 //! `verify --protection`: what the keys of each S3 destination were allowed
 //! to do there just now, at a few names (see [`S3Store::protection`]). It
 //! reads the destinations from the catalog (the shared reader lock for a
-//! moment, no writer lock, no mnemonic; the key cache when it is there) and
-//! lets the catalog go before it sends a request. Before any probe it shows
-//! that the keys work at that destination: the marker read whole, the one
-//! on record when the key cache can tell (`destination::judge_marker`), of a
-//! marker's length when it cannot. Where that read fails for any reason, no
-//! probe is sent. A disk is not checked: what may be deleted there is the
+//! moment, no writer lock, no words) and lets the catalog go before it sends
+//! a request. Before any probe it shows that the keys work at that
+//! destination: the marker read whole, of this backup (format 1 pins its ID)
+//! and of the destination on record. Where that read fails for any reason,
+//! no probe is sent. A disk is not checked: what may be deleted there is the
 //! OS's to say.
 
 use super::open_catalog;
 use crate::{
-    engine::{
-        destination::{MarkerVerdict, judge_marker},
-        published::MARKER_LEN,
-        wkey,
+    format1::{
+        marker::{MARKER_LEN, Marker},
+        sign::BackupId,
     },
     storage::{
         BlobStore, DestinationKind, Namespace, ObjectKey, OtherLength,
         retention::Retention,
         s3::{S3Store, open::config_file, protection::Protection, target::S3Target},
     },
-    utils::tag::CatalogKey,
 };
 use anyhow::Result;
 use std::path::Path;
@@ -41,19 +38,9 @@ pub struct Protected {
     pub found: Found,
 }
 
-/// How the marker was shown to be the destination's before the probes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum MarkerRead {
-    /// Read whole and judged with the key cache: the one on record.
-    OnRecord,
-    /// Read whole, of a marker's length; not judged, for want of a usable
-    /// key cache (why, when there is one that could not be read).
-    OfItsLength(Option<String>),
-}
-
 pub enum Found {
-    /// The marker was read, and the probes were sent.
-    S3(MarkerRead, Protection),
+    /// The marker on record was read whole, and the probes were sent.
+    S3(Protection),
     /// A disk: not checked.
     Disk,
     /// At no place: not checked.
@@ -76,7 +63,7 @@ impl Found {
     #[must_use]
     pub fn not_checked(&self) -> bool {
         match self {
-            Self::S3(_, found) => found.summary().is_none(),
+            Self::S3(found) => found.summary().is_none(),
             Self::Unopened(_) | Self::Unread(_) | Self::NotOnRecord(_) => true,
             Self::Disk | Self::Detached | Self::NotEnrolled => false,
         }
@@ -90,15 +77,10 @@ impl Found {
 /// What a probe finds, a failure included, is in the report.
 pub async fn protection(config_dir: &Path, name: &str) -> Result<ProtectionReport> {
     let (catalog, _) = open_catalog(config_dir, name, None)?;
-    let public_key = catalog.public_key()?;
-    let namespace = Namespace::of(&public_key);
+    let backup = catalog.backup_id()?;
+    let namespace = Namespace::format1(&backup);
     let configured = catalog.destinations()?;
     drop(catalog);
-    // The catalog key from the key cache, which is never asked for: none
-    // when there is none, or why it could not be read.
-    let key = wkey::load_keys(config_dir, name, &public_key)
-        .map(|keys| keys.map(|keys| keys.catalog_key))
-        .map_err(|err| format!("{err:#}"));
     let mut destinations = Vec::with_capacity(configured.len());
     for destination in configured {
         let found = match (destination.kind, destination.ident) {
@@ -108,7 +90,7 @@ pub async fn protection(config_dir: &Path, name: &str) -> Result<ProtectionRepor
             (DestinationKind::S3, Some(ident)) => match S3Target::parse(&destination.target) {
                 Err(err) => Found::Unopened(format!("its target is not a valid S3 target: {err}")),
                 Ok(target) => match S3Store::open(&target, &namespace, &config_file()) {
-                    Ok(store) => probed(&store, ident, &key).await,
+                    Ok(store) => probed(&store, ident, &backup).await,
                     Err(err) => Found::Unopened(err.to_string()),
                 },
             },
@@ -122,15 +104,11 @@ pub async fn protection(config_dir: &Path, name: &str) -> Result<ProtectionRepor
     Ok(ProtectionReport { destinations })
 }
 
-/// The marker of `store` read whole and judged with `key` when there is
-/// one; then, and only then, the probes.
-async fn probed(
-    store: &S3Store,
-    ident: [u8; 16],
-    key: &Result<Option<CatalogKey>, String>,
-) -> Found {
+/// The marker of `store` read whole and matched with the backup and the
+/// destination on record; then, and only then, the probes.
+async fn probed(store: &S3Store, ident: [u8; 16], backup: &BackupId) -> Found {
     let len = u64::try_from(MARKER_LEN).unwrap_or(u64::MAX);
-    let bytes = match store.get_whole(&ObjectKey::Marker, len).await {
+    let bytes = match store.get_whole(&ObjectKey::Format1Marker, len).await {
         Ok(bytes) => bytes,
         Err(err) if err.is::<OtherLength>() => {
             return Found::NotOnRecord(format!(
@@ -139,24 +117,13 @@ async fn probed(
         }
         Err(err) => return Found::Unread(format!("{err:#}")),
     };
-    let read = match key {
-        Ok(Some(key)) => match judge_marker(key, ident, &bytes) {
-            MarkerVerdict::Same => MarkerRead::OnRecord,
-            MarkerVerdict::NotThisBackup(err) => {
-                return Found::NotOnRecord(format!(
-                    "its marker is not one of this backup: {err:#}"
-                ));
-            }
-            MarkerVerdict::Another => {
-                return Found::NotOnRecord(
-                    "its marker is that of another destination of this backup".to_string(),
-                );
-            }
-        },
-        Ok(None) => MarkerRead::OfItsLength(None),
-        Err(why) => MarkerRead::OfItsLength(Some(why.clone())),
-    };
-    Found::S3(read, store.protection().await)
+    match Marker::parse(&bytes, backup) {
+        Err(err) => Found::NotOnRecord(format!("its marker is not one of this backup: {err}")),
+        Ok(marker) if marker.destination().as_bytes() != ident.as_slice() => Found::NotOnRecord(
+            "its marker is that of another destination of this backup".to_string(),
+        ),
+        Ok(_) => Found::S3(store.protection().await),
+    }
 }
 
 #[cfg(test)]
@@ -234,8 +201,8 @@ mod tests {
 
     /// A backup with a disk and an S3 destination whose key is refused
     /// every delete and unconditional PUT: the disk is not checked, the marker is read
-    /// whole and judged with the key cache before the probes, every probe is
-    /// refused, and neither destination is a failure.
+    /// whole and matched with the backup and the destination before the
+    /// probes, every probe is refused, and neither destination is a failure.
     #[tokio::test]
     async fn each_destination_is_told_and_a_disk_is_not_checked() -> Result<()> {
         let tmp = TempRoot::new()?;
@@ -253,10 +220,9 @@ mod tests {
             anyhow::bail!("not two destinations");
         };
         assert!(matches!(disk_found.found, Found::Disk) && !disk_found.found.not_checked());
-        let Found::S3(marker, found) = &bucket.found else {
+        let Found::S3(found) = &bucket.found else {
             anyhow::bail!("the bucket was not probed");
         };
-        assert_eq!(*marker, MarkerRead::OnRecord);
         assert!(
             found
                 .deletes
@@ -266,12 +232,13 @@ mod tests {
         assert_eq!(found.overwrite, Probe::Refused);
         assert!(!bucket.found.not_checked());
 
-        // Without the key cache the marker is read, and only its length told.
-        fs::remove_file(wkey::wkey_path(&cfg, "t"))?;
+        // No writer file is needed: the marker is judged by the backup ID
+        // the catalog pins.
+        fs::remove_file(cfg.join("t.writer"))?;
         let report = protection(&cfg, "t").await?;
         assert!(matches!(
             report.destinations.get(1).map(|bucket| &bucket.found),
-            Some(Found::S3(MarkerRead::OfItsLength(None), _))
+            Some(Found::S3(_))
         ));
         assert!(protection(&cfg, "missing").await.is_err());
         Ok(())

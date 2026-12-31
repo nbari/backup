@@ -6,9 +6,9 @@ pub(super) use version::{Candidate, Qualified, Reproof};
 
 use crate::{
     db::sqlite::{DeleteMode, DeleteWait, Destination, SqliteCatalog},
-    engine::{destination, publish::Outlet},
+    engine::prune::Outlet,
+    format1::text::WriterCredential,
     storage::{BlobStore, Store},
-    utils::tag::CatalogKey,
 };
 use anyhow::{Result, ensure};
 
@@ -22,7 +22,7 @@ pub(crate) async fn resume(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
-    key: &CatalogKey,
+    key: &WriterCredential,
 ) -> Result<()> {
     resume_for(catalog, dest, store, key, None).await
 }
@@ -36,7 +36,7 @@ pub(crate) async fn resume_heads(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
-    key: &CatalogKey,
+    key: &WriterCredential,
     older: u64,
 ) -> Result<()> {
     let ident = dest
@@ -61,7 +61,7 @@ pub(crate) async fn resume_family(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
-    key: &CatalogKey,
+    key: &WriterCredential,
     family: &str,
 ) -> Result<()> {
     ensure!(
@@ -76,7 +76,7 @@ pub(super) async fn resume_packs(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
-    key: &CatalogKey,
+    key: &WriterCredential,
 ) -> Result<()> {
     resume_for(catalog, dest, store, key, Some("pack")).await
 }
@@ -141,7 +141,7 @@ async fn resume_for(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
-    key: &CatalogKey,
+    key: &WriterCredential,
     family: Option<&str>,
 ) -> Result<()> {
     let ident = dest
@@ -155,7 +155,15 @@ async fn resume_for(
         if first.is_empty() {
             break;
         }
-        let pinned = match fence(catalog, dest, &held, key).await {
+        let pinned = match dispatch_fence(
+            catalog,
+            dest,
+            &held,
+            key,
+            family.is_some_and(|kind| kind != "head"),
+        )
+        .await
+        {
             Ok(pinned) => pinned,
             Err(error) => {
                 note_all(catalog, ident, &format!("{error:#}"), family)?;
@@ -174,48 +182,17 @@ async fn resume_for(
                 break;
             };
             cursor = Some(cursor_of(last));
-            check_unversioned(catalog, dest, &pinned, &page).await?;
-            let keys: Vec<_> = page.iter().map(|intent| intent.key.clone()).collect();
-            #[cfg(test)]
-            if family == Some("pack") {
-                super::fault::check(super::fault::Point::BeforePackRequest)?;
-            }
-            catalog.start_delete_page(&page)?;
-            let outcomes = match pinned.delete_batch_reasons(&keys).await {
-                Ok(outcomes) => outcomes,
-                Err(error) => {
-                    catalog.note_delete_page(&page, &format!("{error:#}"))?;
-                    return Err(error);
-                }
-            };
-            #[cfg(test)]
-            if family == Some("pack") {
-                super::fault::check(super::fault::Point::AfterPackRequest)?;
-            }
-            if outcomes.len() != page.len() {
-                catalog
-                    .note_delete_page(&page, "store returned the wrong number of delete results")?;
-                anyhow::bail!("store returned the wrong number of delete results");
-            }
-            catalog.mark_delete_page(&page, &outcomes)?;
-            // S3 reasons come from a fixed vocabulary. Keep each once so a
-            // later denial isn't hidden. Disk errors can vary with every name.
-            for (object, reason) in keys.iter().zip(&outcomes) {
-                let Some(reason) = reason else { continue };
-                if matches!(&pinned, Store::S3(s3) if s3.locked(object)) {
-                    // Its journal row names the object. Report locks together
-                    // after dispatch, without hiding other kinds of refusal.
-                    continue;
-                }
-                if !denied.is_empty() && matches!(store, Store::Local(_)) {
-                    break;
-                }
-                if !denied.contains(reason) {
-                    denied.push(reason.clone());
-                }
-            }
+            dispatch_page(catalog, dest, &pinned, key, family, page, &mut denied).await?;
         }
-        if let Err(error) = fence(catalog, dest, &pinned, key).await {
+        if let Err(error) = dispatch_fence(
+            catalog,
+            dest,
+            &pinned,
+            key,
+            family.is_some_and(|kind| kind != "head"),
+        )
+        .await
+        {
             note_all(catalog, ident, &format!("{error:#}"), family)?;
             return Err(error);
         }
@@ -233,6 +210,13 @@ async fn resume_for(
                 break;
             };
             settling = Some(cursor_of(last));
+            if family == Some("head") {
+                for row in page.iter().filter(|r| r.confirmed) {
+                    if matches!(row.key, crate::storage::ObjectKey::Format1Head(_)) {
+                        super::line::reprove_head(catalog, dest, &pinned, key, row).await?;
+                    }
+                }
+            }
             let outcomes: Vec<_> = page.iter().map(|intent| intent.confirmed).collect();
             catalog.settle_delete_page(dest.id, &page, &outcomes)?;
         }
@@ -243,6 +227,69 @@ async fn resume_for(
             dest.display_label(),
             denied.join("; ")
         );
+    }
+    Ok(())
+}
+
+async fn dispatch_page(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    pinned: &Store,
+    key: &WriterCredential,
+    family: Option<&str>,
+    page: Vec<crate::db::sqlite::DeleteIntent>,
+    denied: &mut Vec<String>,
+) -> Result<()> {
+    let mut page = page;
+    if let Store::S3(s) = pinned {
+        page.retain(|row| !s.locked(&row.key));
+    }
+    if page.is_empty() {
+        return Ok(());
+    }
+    check_unversioned(catalog, dest, pinned, &page).await?;
+    if family == Some("head") {
+        for intent in &page {
+            super::line::reprove_head(catalog, dest, pinned, key, intent).await?;
+        }
+    }
+    let keys: Vec<_> = page.iter().map(|intent| intent.key.clone()).collect();
+    #[cfg(test)]
+    if family == Some("pack") {
+        super::fault::check(super::fault::Point::BeforePackRequest)?;
+    }
+    catalog.start_delete_page(&page)?;
+    let outcomes = match pinned.delete_batch_reasons(&keys).await {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            catalog.note_delete_page(&page, &format!("{error:#}"))?;
+            return Err(error);
+        }
+    };
+    #[cfg(test)]
+    if family == Some("pack") {
+        super::fault::check(super::fault::Point::AfterPackRequest)?;
+    }
+    if outcomes.len() != page.len() {
+        catalog.note_delete_page(&page, "store returned the wrong number of delete results")?;
+        anyhow::bail!("store returned the wrong number of delete results");
+    }
+    catalog.mark_delete_page(&page, &outcomes)?;
+    // S3 reasons come from a fixed vocabulary. Keep each once so a
+    // later denial isn't hidden. Disk errors can vary with every name.
+    for (object, reason) in keys.iter().zip(&outcomes) {
+        let Some(reason) = reason else { continue };
+        if matches!(pinned, Store::S3(s3) if s3.locked(object)) {
+            // Its journal row names the object. Report locks together
+            // after dispatch, without hiding other kinds of refusal.
+            continue;
+        }
+        if !denied.is_empty() && matches!(pinned, Store::Local(_)) {
+            break;
+        }
+        if !denied.contains(reason) {
+            denied.push(reason.clone());
+        }
     }
     Ok(())
 }
@@ -280,7 +327,7 @@ fn kind_of(key: &crate::storage::ObjectKey) -> &'static str {
     use crate::storage::ObjectKey;
     match key {
         ObjectKey::Pack(..) => "pack",
-        ObjectKey::Head(..) => "head",
+        ObjectKey::Format1Head(..) => "head",
         ObjectKey::CatalogManifest(..) => "manifest",
         ObjectKey::CatalogPiece(..) => "piece",
         _ => "",
@@ -500,17 +547,27 @@ pub(super) async fn fence(
     catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
-    key: &CatalogKey,
+    key: &WriterCredential,
 ) -> Result<Store> {
-    let (pinned, tip) = destination::pin_for_prune(catalog, dest, store, key).await?;
-    let found = tip.map(|tip| tip.digest);
-    let expected = dest.heads.floor.map(|(_, digest)| digest);
+    dispatch_fence(catalog, dest, store, key, false).await
+}
+async fn dispatch_fence(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    key: &WriterCredential,
+    heads_done: bool,
+) -> Result<Store> {
+    let current = catalog
+        .destinations()?
+        .into_iter()
+        .find(|at| at.id == dest.id && at.ident == dest.ident)
+        .ok_or_else(|| anyhow::anyhow!("Destination identity changed"))?;
     ensure!(
-        found == expected,
-        "{}: the tip moved during deletion",
-        dest.display_label()
+        current.heads.floor == dest.heads.floor,
+        "Destination floor changed during cleanup"
     );
-    Ok(pinned)
+    super::line::dispatch(catalog, &current, store, key, heads_done).await
 }
 
 #[cfg(test)]
@@ -520,7 +577,6 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, created},
             testing::TempRoot,
-            wkey,
         },
         storage::{
             Namespace, ObjectKey,
@@ -570,7 +626,7 @@ mod tests {
                 .collect::<Result<Vec<_>>>()?;
             catalog.record_delete_intents(dest.id, ident, &keys, 1, 0)?;
         }
-        let namespace = Namespace::of(&catalog.public_key()?);
+        let namespace = Namespace::format1(&catalog.backup_id()?);
         let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
         let deletes = Arc::new(AtomicUsize::new(0));
         let lists = Arc::new(AtomicUsize::new(0));
@@ -596,8 +652,8 @@ mod tests {
             }
             None
         });
-        let keys = wkey::cached_keys(&cfg, "t")?;
-        resume(&catalog, &dest, &store, &keys.catalog_key).await?;
+        let keys = catalog.prune_writer()?;
+        resume(&catalog, &dest, &store, &keys).await?;
         assert_eq!(deletes.load(Ordering::Relaxed), 6);
         assert_eq!(lists.load(Ordering::Relaxed), 6);
         assert!(
@@ -661,17 +717,21 @@ mod tests {
         // Five heads and five manifests wait; five thousand pieces, which
         // sort between them at the destination, are none of the deletes'.
         let mut keys = Vec::new();
+        let writer = catalog.prune_writer()?;
+        let journal = rusqlite::Connection::open(catalog.db_path())?;
         for slot in 1..=5_u8 {
-            keys.push(ObjectKey::Head(crate::storage::Generation::new(
-                u64::from(slot),
-            )?));
+            journal.execute("INSERT INTO Format1Publications(gen,term,term_salt,epoch,parent,published_at) VALUES(?,1,?,1,zeroblob(32),0)",rusqlite::params![slot,writer.certificate().salt().as_bytes()])?;
+            journal.execute("INSERT INTO Format1PublicationHeads(dest_id,gen,state,head_hash) VALUES(?,?,'adopted',zeroblob(32))",rusqlite::params![dest.id,slot])?;
+            keys.push(ObjectKey::Format1Head(
+                crate::engine::prune::testing::name(&catalog, u64::from(slot))?.into(),
+            ));
             let mut hash = [0; 32];
             *hash.first_mut().context("hash")? = slot;
             keys.push(ObjectKey::CatalogManifest(BlobDigest { hash, len: 1 }));
         }
         catalog.record_delete_intents(dest.id, ident, &keys, 1, 0)?;
         live_pieces(&prefix, 5000)?;
-        let namespace = Namespace::of(&catalog.public_key()?);
+        let namespace = Namespace::format1(&catalog.backup_id()?);
         let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
         let deletes = Arc::new(AtomicUsize::new(0));
         let windows = Arc::new(AtomicUsize::new(0));
@@ -696,10 +756,10 @@ mod tests {
             }
             None
         });
-        let keys = wkey::cached_keys(&cfg, "t")?;
+        let keys = catalog.prune_writer()?;
         // The dispatch of everything else never sends a head, though heads
         // come first in the journal's order.
-        resume(&catalog, &dest, &store, &keys.catalog_key).await?;
+        resume(&catalog, &dest, &store, &keys).await?;
         assert_eq!(deletes.load(Ordering::Relaxed), 1);
         assert_eq!(windows.load(Ordering::Relaxed), 1);
         assert_eq!(catalog.pending_head_deletes(ident)?, 5);
@@ -710,7 +770,7 @@ mod tests {
             5
         );
         // The dispatch of heads sends those below the older retained one.
-        resume_heads(&catalog, &dest, &store, &keys.catalog_key, 6).await?;
+        resume_heads(&catalog, &dest, &store, &keys, 6).await?;
         assert!(
             catalog
                 .delete_intents_page(ident, "pending", true, 0, 1)?
@@ -759,7 +819,7 @@ mod tests {
             .find(|dest| dest.target.contains(&one))
             .context("first destination")?;
         let ident = dest.ident.context("marker")?;
-        let namespace = Namespace::of(&catalog.public_key()?);
+        let namespace = Namespace::format1(&catalog.backup_id()?);
         let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
         let piece = ObjectKey::CatalogPiece(BlobDigest::of(b"piece"));
         store
@@ -809,19 +869,11 @@ mod tests {
             state.objects.remove(&piece_name);
             Some(Reply::new(200).body("<DeleteResult/>").into())
         });
-        let keys = wkey::cached_keys(&cfg, "t")?;
-        assert!(
-            resume(&catalog, &dest, &store, &keys.catalog_key)
-                .await
-                .is_err()
-        );
+        let keys = catalog.prune_writer()?;
+        assert!(resume(&catalog, &dest, &store, &keys).await.is_err());
         assert_eq!(posts.load(Ordering::Relaxed), 1);
         assert!(store.head(&piece).await?.is_some());
-        assert!(
-            resume(&catalog, &dest, &store, &keys.catalog_key)
-                .await
-                .is_err()
-        );
+        assert!(resume(&catalog, &dest, &store, &keys).await.is_err());
         assert_eq!(posts.load(Ordering::Relaxed), 1);
         assert_eq!(
             catalog
@@ -856,7 +908,7 @@ mod tests {
                 .next()
                 .context("destination")?;
             let ident = dest.ident.context("marker")?;
-            let namespace = Namespace::of(&catalog.public_key()?);
+            let namespace = Namespace::format1(&catalog.backup_id()?);
             let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
             let bytes = b"old sealed piece";
             let object = ObjectKey::CatalogPiece(BlobDigest::of(bytes));
@@ -876,8 +928,8 @@ mod tests {
                     1
                 );
             }
-            let keys = wkey::cached_keys(&cfg, "t")?;
-            resume(&catalog, &dest, &store, &keys.catalog_key).await?;
+            let keys = catalog.prune_writer()?;
+            resume(&catalog, &dest, &store, &keys).await?;
             assert!(store.head(&object).await?.is_none());
             assert!(
                 catalog
@@ -917,7 +969,7 @@ mod tests {
             .next()
             .context("destination")?;
         let ident = dest.ident.context("marker")?;
-        let namespace = Namespace::of(&catalog.public_key()?);
+        let namespace = Namespace::format1(&catalog.backup_id()?);
         let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
         // One piece is there to delete; a directory has the name of another.
         let bytes = b"old sealed piece";
@@ -933,7 +985,7 @@ mod tests {
         std::fs::create_dir_all(shard.join(&hex))?;
         let blocked = ObjectKey::CatalogPiece(blocked);
         catalog.record_delete_intents(dest.id, ident, &[piece.clone(), blocked], 1, 0)?;
-        let keys = wkey::cached_keys(&cfg, "t")?;
+        let keys = catalog.prune_writer()?;
         let at = Outlet {
             dest_id: dest.id,
             name: &dest.target,
@@ -943,7 +995,7 @@ mod tests {
         };
         // Neither is sent yet.
         assert_eq!(count_uncertain(&catalog, &at, false)?, 0);
-        let Err(error) = resume(&catalog, &dest, &store, &keys.catalog_key).await else {
+        let Err(error) = resume(&catalog, &dest, &store, &keys).await else {
             anyhow::bail!("a delete that was refused is not done")
         };
         // The one that is left was sent and refused. A versioned bucket

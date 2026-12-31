@@ -12,8 +12,12 @@ const SCHEMA: &str = "
         hash BLOB PRIMARY KEY, pack_id INTEGER NOT NULL, len INTEGER NOT NULL,
         gen INTEGER NOT NULL, pending INTEGER NOT NULL DEFAULT 0
     ) WITHOUT ROWID;
+    CREATE TABLE Losses (chunk_id INTEGER PRIMARY KEY);
+    CREATE TABLE Pinned (hash BLOB PRIMARY KEY, retained INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
     CREATE TABLE Live (chunk_id INTEGER PRIMARY KEY);
     CREATE TABLE Coverage (chunk_id INTEGER PRIMARY KEY, gen INTEGER);
+    CREATE TABLE PartialContents(content_id INTEGER PRIMARY KEY);
+    CREATE TABLE PartialVersions(version_id INTEGER PRIMARY KEY);
     CREATE TABLE Needed (chunk_id INTEGER PRIMARY KEY);
     CREATE TABLE Chosen (chunk_id INTEGER PRIMARY KEY, pack_id INTEGER NOT NULL);
     CREATE TABLE Extents (
@@ -35,21 +39,26 @@ const STOPPED_OUTSIDE_RETIREMENT: &str = "SELECT count(*)
       AND intent.kind = 'pack'
       AND NOT EXISTS (SELECT 1 FROM Retiring WHERE hash = intent.hash)";
 
-const LIVE: &str = "INSERT INTO Live SELECT chunk_id FROM catalog.LiveChunks";
+const LIVE: &str = "INSERT INTO Live SELECT chunk_id FROM catalog.LiveChunks WHERE chunk_id NOT IN (SELECT chunk_id FROM Losses JOIN catalog.LostChunks USING(chunk_id))";
 
-const CREDIT: &str = "SELECT coalesce(min(coalesce(p.gen, 0)), 0)
-    FROM catalog.DestinationState AS d
-    LEFT JOIN catalog.PublicationHeads AS h ON h.dest_id = d.dest_id AND h.gen = d.acked_gen
-      AND h.state = 'acknowledged' AND h.state_digest = d.acked_state_digest
-      AND h.retained = 1 AND h.closure_valid = 1 AND d.publication_fresh = 0
-    LEFT JOIN catalog.Publications AS p ON p.gen = h.gen
-    WHERE d.kind != 'detached'";
+const CREDIT: &str = "SELECT coalesce(min(CASE WHEN h.gen = d.floor_gen AND h.head_hash = d.floor_head THEN h.gen ELSE 0 END), 0)
+    FROM catalog.DestinationState d LEFT JOIN catalog.Format1PublicationHeads h
+    ON h.dest_id=d.dest_id AND h.gen=d.acked_gen AND h.state='acknowledged' WHERE d.kind!='detached'";
 
-const SEALS: &str = "SELECT
-    coalesce(sum(h.seal_gen IS NULL OR h.seal_gen < v.needs_gen), 0),
-    coalesce(max(h.seal_gen), 0)
-    FROM catalog.Versions AS v LEFT JOIN catalog.HeldVersions AS h
-      ON h.version_id = v.version_id AND h.dest_id = ?1
+const PARTIAL_CONTENTS:&str="INSERT OR IGNORE INTO PartialContents SELECT map.content_id
+    FROM Losses l CROSS JOIN catalog.LostChunks accepted USING(chunk_id)
+    CROSS JOIN catalog.ContentMap map USING(chunk_id) WHERE NOT EXISTS(
+        SELECT 1 FROM catalog.Encodings e CROSS JOIN catalog.PackEntries pe USING(enc_id)
+        CROSS JOIN catalog.PackCopies pc USING(pack_id) WHERE e.chunk_id=l.chunk_id AND pc.dest_id=?1
+          AND pc.state IN ('uploaded','verified') AND pc.pack_id NOT IN Rejected)";
+const PARTIAL_VERSIONS:&str="INSERT OR IGNORE INTO PartialVersions SELECT v.version_id FROM PartialContents pc
+    CROSS JOIN catalog.EntryContents ec USING(content_id) CROSS JOIN catalog.Entries e USING(entry_id)
+    LEFT JOIN catalog.Ends x USING(entry_id) CROSS JOIN catalog.Versions v
+    WHERE v.version_id BETWEEN e.first_version AND coalesce(x.last_version,9223372036854775807)
+      AND v.completed_at IS NOT NULL";
+const SEALS: &str = "SELECT coalesce(sum((h.seal_gen IS NULL OR h.seal_gen<v.needs_gen) AND v.version_id NOT IN PartialVersions),0),
+        coalesce(max(max(v.needs_gen,coalesce(h.seal_gen,0))),0)
+    FROM catalog.Versions v LEFT JOIN catalog.HeldVersions h ON h.version_id=v.version_id AND h.dest_id=?1
     WHERE v.completed_at IS NOT NULL";
 
 const COVERAGE: &str = "INSERT INTO Coverage
@@ -70,7 +79,7 @@ const NEEDED: &str = "INSERT OR IGNORE INTO Needed
     CROSS JOIN catalog.PackEntries AS pe USING (pack_id)
     CROSS JOIN catalog.Encodings AS e USING (enc_id)
     CROSS JOIN Live AS live USING (chunk_id)
-    WHERE r.gen <= ?1";
+    WHERE r.gen <= ?1 AND r.hash NOT IN (SELECT hash FROM Pinned)";
 
 const CHOOSE: &str = "INSERT INTO Chosen
     SELECT n.chunk_id, (
@@ -100,12 +109,12 @@ const ENTRIES: &str = "EXISTS (
 )";
 
 const ACCEPT: &str = "UPDATE Retiring SET pending = 1
-    WHERE hash = ?1 AND len = ?2 AND gen <= ?3";
+    WHERE hash = ?1 AND len = ?2 AND gen <= ?3 AND hash NOT IN (SELECT hash FROM Pinned)";
 
 const CANDIDATES: &str = "SELECT hash, len FROM Retiring
-    WHERE hash > ?1 AND gen <= ?2 AND pending = 0 ORDER BY hash LIMIT 1000";
+    WHERE hash > ?1 AND gen <= ?2 AND pending = 0 AND hash NOT IN (SELECT hash FROM Pinned) ORDER BY hash LIMIT 1000";
 
-const RETIREMENT_COUNTS: &str = "SELECT count(*), coalesce(sum(gen <= ?1), 0) FROM Retiring";
+const RETIREMENT_COUNTS: &str = "SELECT count(*), coalesce(sum(gen <= ?1 AND hash NOT IN (SELECT hash FROM Pinned)), 0) FROM Retiring";
 
 const DELETED: &str = "SELECT count(*), coalesce(sum(r.len), 0) FROM Retiring AS r
     WHERE NOT EXISTS (SELECT 1 FROM catalog.PackCopies AS pc
@@ -132,11 +141,27 @@ impl SqliteCatalog {
         )?;
         db.execute_batch(SCHEMA)?;
         db.execute(RETIRING, [dest])?;
+        db.execute_batch(
+            "INSERT OR IGNORE INTO Pinned(hash) SELECT r.hash FROM Retiring r WHERE EXISTS(
+            SELECT 1 FROM catalog.PackEntries pe CROSS JOIN catalog.Encodings e USING(enc_id)
+            CROSS JOIN catalog.LostChunks l USING(chunk_id) WHERE pe.pack_id=r.pack_id)",
+        )?;
         Ok(PackRetirements(db))
     }
 }
 
 impl PackRetirements {
+    pub(crate) fn pin(&self, hash: PackHash) -> Result<()> {
+        self.0
+            .execute("INSERT INTO Pinned(hash,retained) VALUES(?,1) ON CONFLICT(hash) DO UPDATE SET retained=1", [hash.as_bytes()])?;
+        Ok(())
+    }
+    pub(crate) fn witness_loss(&self, id: i64) -> Result<()> {
+        self.0
+            .execute("INSERT OR IGNORE INTO Losses VALUES(?)", [id])?;
+        Ok(())
+    }
+
     pub(crate) fn exclude_failed_reads(&self, checks: &PackChecks, dest: i64) -> Result<()> {
         checks.attach(&self.0)?;
         self.0.execute(
@@ -166,7 +191,7 @@ impl PackRetirements {
         };
         let (pack, generation) = self.pair(
             "SELECT pack_id, gen FROM Retiring
-             WHERE hash = ?1 AND len = ?2 AND gen <= ?3 AND pending = 0",
+             WHERE hash = ?1 AND len = ?2 AND gen <= ?3 AND pending = 0 AND hash NOT IN (SELECT hash FROM Pinned)",
             params![hash.as_bytes(), i64::try_from(*len)?, barrier],
         )?;
         let mut conn = catalog.pool.get()?;
@@ -180,7 +205,7 @@ impl PackRetirements {
                AND NOT EXISTS (SELECT 1 FROM DeleteIntents WHERE ident = ?4 AND active = 1
                    AND state = 'pending' AND kind = 'pack' AND name = ?7)",
             params![dest.id, pack, generation, dest.ident, hash.as_bytes(), i64::try_from(*len)?,
-                super::super::delete_intents::physical_name("pack", hash.as_bytes(), 0)],
+                super::super::delete_intents::physical_name(key)?],
         )?;
         anyhow::ensure!(
             changed == 1,
@@ -202,6 +227,14 @@ impl PackRetirements {
         Ok(self.0.query_row(CREDIT, [], |row| row.get(0))?)
     }
 
+    /// These bytes remain retiring, not credited or settled. The hash
+    /// passed a retained-image proof or protects a three-way accepted loss.
+    pub(crate) fn preserved(&self, barrier: i64) -> Result<u64> {
+        Ok(u64::try_from(self.0.query_one("SELECT count(*) FROM Retiring r JOIN Pinned p USING(hash) WHERE r.gen<=? AND
+            (p.retained OR EXISTS(SELECT 1 FROM catalog.PackEntries pe CROSS JOIN catalog.Encodings e USING(enc_id)
+                CROSS JOIN Losses accepted USING(chunk_id) CROSS JOIN catalog.LostChunks current USING(chunk_id)
+                WHERE pe.pack_id=r.pack_id))",[barrier],|r|r.get::<_,i64>(0))?)?)
+    }
     pub(crate) fn counts(&self, generation: i64) -> Result<(u64, u64)> {
         let (total, ready) = self.pair(RETIREMENT_COUNTS, [generation])?;
         Ok((u64::try_from(total)?, u64::try_from(ready)?))
@@ -217,6 +250,8 @@ impl PackRetirements {
     }
 
     pub(crate) fn seals(&self, dest: i64) -> Result<(i64, i64)> {
+        self.0.execute(PARTIAL_CONTENTS, [dest])?;
+        self.0.execute(PARTIAL_VERSIONS, [])?;
         self.pair(SEALS, [dest])
     }
 

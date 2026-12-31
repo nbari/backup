@@ -176,17 +176,19 @@ fn foreign_leftovers_are_named_separately_and_left_alone() -> Result<()> {
     fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700))?;
     fs::write(cfg.join("t.db"), "")?;
     for name in [
-        ".t.publish",
-        "t.wkey",
+        ".format1-publication-t.db",
+        "t.images",
+        "t.writer",
         "t.lock",
-        ".t.tmp.wkey",
-        ".t.publish/1.1.state",
+        ".t.tmp.writer",
+        "t.images/names.db",
+        ".format1-publication-t.db/stage-123456",
     ] {
         let path = cfg.join(name);
-        if name.contains('/') {
-            fs::create_dir(cfg.join(".t.publish"))?;
+        if let Some((parent, _)) = name.split_once('/') {
+            fs::create_dir(cfg.join(parent))?;
         }
-        if name == ".t.publish" {
+        if name.starts_with(".format1-publication-") || name == "t.images" {
             fs::create_dir(&path)?;
         } else {
             fs::write(&path, "cache")?;
@@ -242,7 +244,7 @@ async fn denied_as_reader(cfg: &Path) -> Result<()> {
         )) && !message.contains("chown"), "{message}");
     let disk = cfg.join("disk");
     let store = LocalStore::new(&disk).for_owner(catalog_uid(cfg, "t")?);
-    let marker = ObjectKey::Marker;
+    let marker = ObjectKey::Format1Marker;
     let object = store.object_path(&marker);
     let reader = LocalStore::new(&disk).for_owner(catalog_uid(cfg, "other")?);
     let denied = reader
@@ -278,8 +280,15 @@ async fn denied_as_reader(cfg: &Path) -> Result<()> {
     );
     check(
         store
-            .put(
-                &ObjectKey::Head(crate::storage::Generation::new(1)?),
+            .create_bytes(
+                &ObjectKey::Format1Head(
+                    crate::format1::object_name::HeadName::new(
+                        crate::format1::tree::Term::new(1)?,
+                        &crate::format1::tree::TermSalt::parse(&[7; 32])?,
+                        crate::format1::tree::Generation::new(1)?,
+                    )
+                    .into(),
+                ),
                 b"head",
             )
             .await
@@ -296,7 +305,7 @@ fn shared_parents_are_not_backup_leftovers() -> Result<()> {
 
     const CHILD: &str = "BACKUP_TEST_SHARED_PARENT";
     const OWNER: u32 = 1000;
-    let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7; 32]));
+    let namespace = Namespace::format1(&crate::format1::sign::BackupId::parse(&[7; 32])?);
     if let Some(dir) = std::env::var_os(CHILD) {
         let shared = Path::new(&dir).join("share\nd");
         let disk = shared.join("disk");
@@ -421,7 +430,7 @@ async fn denied_root_leftovers_name_the_entry_for_the_owner() -> Result<()> {
     let disk = cfg.join("disk");
     fs::create_dir(&disk)?;
     fs::set_permissions(&disk, fs::Permissions::from_mode(0o755))?;
-    let object = LocalStore::new(&disk).object_path(&ObjectKey::Marker);
+    let object = LocalStore::new(&disk).object_path(&ObjectKey::Format1Marker);
     fs::write(&object, [1])?;
     fs::set_permissions(&object, fs::Permissions::from_mode(0o600))?;
     run_as(65534, CHILD, tmp.path())?;

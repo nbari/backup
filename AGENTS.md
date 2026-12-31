@@ -9,7 +9,7 @@ with shared modules exported from `src/lib.rs`.
 - `src/cli/dispatch`: command-to-action mapping.
 - `src/cli/actions`: thin CLI adapters and terminal output.
 - `src/engine`: backup workflows such as create, run, verify, restore, and show.
-- `src/format1`: format 1 keys and credentials, tested through the backup library.
+- `src/format1`: format 1 credentials, object codecs, publication framing and archived image checks.
 - `tests/fixtures/format1`: frozen format 1 vectors included in the published crate.
 - `fuzz`: standalone format 1 parser targets and seeds, outside the normal build and crate archive.
 - `src/db`: SQLite metadata catalog and schema logic.
@@ -17,8 +17,7 @@ with shared modules exported from `src/lib.rs`.
   of a backup at a destination, the spool that keeps a sealed pack while it is
   on its way, the filesystem backend, and the S3 backend (`storage::s3`, on
   s3m-core).
-- `src/utils`: crypto, chunk encodings, catalog framing and tags, hashing,
-  recipient strings and backup references, formatting, and small helpers.
+- `src/utils`: hashing, path and terminal formatting, and common utilities.
 
 Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
@@ -65,13 +64,13 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
 `docs/commands.md` is the command reference. When an option is added, removed
 or changed, update its table there; a test in `src/cli/commands/mod.rs`
-compares the option names. Keep `README.md` short: the details live in one page
-per topic under `docs/`, which the README and `llms.txt` list. Messages of the
-program name "After an attack" and "Prune canary journal" in the README, so
-it keeps links by those names. The recovery scripts compile the marked blocks
-of `docs/recovery.md`. The README's own diagrams are in
-`.github/diagrams/overview`: edit the D2 source and the Mermaid version
-together, and render the SVG with the command in `RELEASING.md`.
+compares the option names. Keep `README.md` short; it links to the guides on
+backup.sh. `llms.txt` indexes the local guides. The destination refusal links
+to [After suspected deletion or replacement](https://backup.sh/docs/guides/protect-a-bucket/#after-suspected-deletion-or-replacement);
+the prune refusal links to [Keep the prune journal](https://backup.sh/docs/guides/keep-versions/#keep-the-prune-journal).
+Keep those links in step with the site. The recovery scripts compile the marked
+blocks of `docs/recovery.md`. For the README diagrams, edit the D2 source in
+`.github/diagrams/overview` and render its SVG as described in `RELEASING.md`.
 
 Tracing is off by default. Use `RUST_LOG=backup=debug cargo run -- run
 mybackup` for internal diagnostics.
@@ -104,14 +103,16 @@ catalog stores its bytes in `Contents.hash` through `ToSql` and `FromSql` in
 
 Only catalog format 60 opens. Refuse an unsupported format in one plain
 sentence before changing the catalog or its sidecars. Keep the catalog
-mark, `Config(name, value)` and the base64 encoding of its 32-byte
-`public_key` fixed. Recovery checks identity only in current-format
+mark, `Config(name, value)` and the base64 encoding of the 32-byte
+backup ID in `public_key` fixed. Recovery checks identity only in current-format
 catalogs. An occupied name stays occupied.
 Until 0.6.0 is released, a step that changes the schema renews
 `tests/fixtures/catalog/schema-60.sql` in the same commit. After release,
 a schema change needs a new catalog format number.
 
-Read the current destination marker, head layout and envelope framing.
+Archive format 1 has a format-2 marker, format-4 signed head, format-3
+manifest and pieces, and format-4 chunk encodings. Publish checked names and
+content images; never serialize the working database as an archive.
 Refuse an unsupported marker without changing its namespace. The name rule of an
 encoding never changes. Classify new tables and columns in
 `engine::export::inventory`. An export format change bumps `EXPORT_FORMAT`
@@ -153,7 +154,7 @@ you change; the documents below have the details:
 - Read [Source scanning](docs/agents/scanning.md) for walk, cache, mount, ignore, and hard-link behavior.
 - Read [Packs and copies](docs/agents/packs.md) for chunk manifests, holdings, seals, pack writes, backfill, and repair.
 - Read [Destinations](docs/agents/destinations.md) for storage contracts, admission, destination edits, S3, R2, and Object Lock.
-- Read [Catalog publication, recovery, and recipients](docs/agents/publication-and-recovery.md) for framing, snapshots, head credit, recovery, and recipient changes.
+- Read [Catalog publication, recovery, and recipients](docs/agents/publication-and-recovery.md) for image pairs, head credit, recovery, and recipient changes.
 - Read [Restore and export](docs/agents/restore-and-export.md) for restore planning, output, and browse-only export.
 - Read [Prune](docs/agents/prune.md) for retention, deletion journals, versioned cleanup, and survivor proofs.
 - Read [Verification and status](docs/agents/verification-and-status.md) for pack and head checks, publication credit, and status reporting.

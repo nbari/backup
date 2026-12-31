@@ -1,5 +1,8 @@
 //! Helpers shared by the engine's tests.
 
+mod packs;
+pub(crate) use packs::seal_pack;
+
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -160,15 +163,14 @@ pub(crate) fn make_namespace(
     destination: &Path,
     catalog: &crate::db::sqlite::SqliteCatalog,
 ) -> Result<PathBuf> {
-    let namespace = crate::storage::Namespace::of(&catalog.public_key()?);
+    let namespace = crate::storage::Namespace::format1(&catalog.backup_id()?);
     let directory = destination.join(namespace.as_str());
     std::fs::create_dir(&directory)?;
     Ok(directory)
 }
 
 /// Make the local destinations of the backup `name` the targets `targets`,
-/// as `backup edit` does: those that are added are made and enrolled (with
-/// the key cache), those that are left out are removed.
+/// as `backup edit` does: added targets are enrolled, omitted ones removed.
 ///
 /// # Errors
 /// Returns an error if the edit fails.
@@ -213,18 +215,13 @@ pub(crate) fn set_destinations(config_dir: &Path, name: &str, targets: &[&Path])
 /// # Errors
 /// Returns an error if there is not exactly one namespace there.
 pub(crate) fn namespace_dir(destination: &Path) -> Result<PathBuf> {
-    let is_namespace = |name: &str| {
-        name.len() == 33
-            && name.starts_with('b')
-            && name
-                .bytes()
-                .skip(1)
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    };
     let mut found = Vec::new();
     for entry in std::fs::read_dir(destination)? {
         let name = entry?.file_name();
-        if name.to_str().is_some_and(is_namespace) {
+        if name
+            .to_str()
+            .is_some_and(crate::storage::format1::namespace_name)
+        {
             found.push(destination.join(name));
         }
     }

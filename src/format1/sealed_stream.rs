@@ -9,7 +9,8 @@ use std::{
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag, aead::inout::InOutBuf};
 use zeroize::Zeroizing;
 
-use crate::utils::sealing::{FRAME_LEN, SEALED_FRAME_LEN};
+pub(crate) const FRAME_LEN: usize = 64 * 1024;
+pub(crate) const SEALED_FRAME_LEN: usize = FRAME_LEN + 16;
 
 use super::{
     Result,

@@ -1,9 +1,9 @@
 use crate::cli::actions::Action;
 use crate::{
     engine::recover::{ReadFrom, Selection},
-    utils::catalog_code::CatalogCode,
+    format1::text::CatalogCode,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use clap::ArgMatches;
 
 pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
@@ -39,6 +39,7 @@ fn selection(matches: &ArgMatches) -> Result<Selection> {
         exactly: matches
             .get_one::<String>("exactly")
             .map(|text| CatalogCode::parse(text))
-            .transpose()?,
+            .transpose()
+            .context("Invalid catalog code: check for a typing error")?,
     })
 }

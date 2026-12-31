@@ -489,11 +489,13 @@ async fn an_unset_retention_sends_no_lock_header() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_replaced_object_carries_the_lock_too() -> Result<()> {
+async fn a_marker_carries_the_lock_too() -> Result<()> {
     let (mock, store, _now) =
         with_retention(1 << 20, NO_DEFAULT, days(RetentionMode::Governance, 2)).await?;
     let seen = watch(&mock, |_, _| None);
-    store.put(&ObjectKey::Marker, b"replaced").await?;
+    store
+        .create_bytes(&ObjectKey::Format1Marker, b"marker")
+        .await?;
     let puts = requests(&seen, |request| {
         is_put(request) && !request.key.contains(".tmp/")
     });

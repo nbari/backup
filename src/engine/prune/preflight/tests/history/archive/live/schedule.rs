@@ -55,7 +55,7 @@ async fn a_date_after_an_uncertain_dispatch_does_not_clear_the_restart() -> Resu
 #[tokio::test]
 async fn scheduled_prune_applies_the_policy_as_soon_as_dated_packs_settle() -> Result<()> {
     let fx = single_site("scheduled").await?;
-    let oldest = format!("{}/{}/heads/1", fx.prefix, fx.namespace);
+    let oldest = fx.head_name(1)?;
     let held_name = oldest.clone();
     let hold = Arc::new(AtomicBool::new(true));
     let active = hold.clone();

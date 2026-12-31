@@ -10,7 +10,15 @@ mod current;
 
 const PROBE: &str = "protection-0123456789abcdef0123456789abcdef";
 
+fn suffix(name: &str) -> String {
+    match name.parse::<u64>() {
+        Ok(n) => format!("0000000001-0000000000000000/{n:020}"),
+        Err(_) => name.to_owned(),
+    }
+}
+
 fn entry(name: &str, id: &str, latest: bool, data: bool) -> String {
+    let name = suffix(name);
     let (kind, fields) = if data {
         ("Version", "<Size>7</Size><ETag>\"tag\"</ETag>")
     } else {
@@ -27,11 +35,14 @@ fn listing(rows: &str, after: Option<(&str, &str)>, next: Option<(&str, &str)>) 
     let key = if key.is_empty() {
         String::new()
     } else {
-        format!("ROOT{key}")
+        format!("ROOT{}", suffix(key))
     };
-    let more = next.map_or_else(String::new, |(name, id)| format!(
-        "<NextKeyMarker>ROOT{name}</NextKeyMarker><NextVersionIdMarker>{id}</NextVersionIdMarker>"
-    ));
+    let more = next.map_or_else(String::new, |(name, id)| {
+        format!(
+            "<NextKeyMarker>ROOT{}</NextKeyMarker><NextVersionIdMarker>{id}</NextVersionIdMarker>",
+            suffix(name)
+        )
+    });
     format!(
         "<ListVersionsResult><Name>bucket</Name><Prefix>ROOT</Prefix><KeyMarker>{key}</KeyMarker>\
          <VersionIdMarker>{id}</VersionIdMarker>{more}<MaxKeys>1000</MaxKeys>\
@@ -66,7 +77,12 @@ async fn scan(s3: &S3Store) -> Result<Vec<String>> {
     let mut found = Vec::new();
     s3.head_history(|row| {
         match row {
-            Observation::Version(head) => found.push(head.generation.to_string()),
+            Observation::Version(head) => found.push(
+                crate::format1::object_name::HeadName::parse(&head.name)?
+                    .generation
+                    .get()
+                    .to_string(),
+            ),
             Observation::Diagnostic { id, .. } => found.push(id),
             Observation::Current(_) => bail!("unexpected current entry"),
         }
@@ -74,6 +90,28 @@ async fn scan(s3: &S3Store) -> Result<Vec<String>> {
     })
     .await?;
     Ok(found)
+}
+
+#[tokio::test]
+async fn head_history_preserves_the_term_path_of_each_generation() -> Result<()> {
+    let (mock, s3) = store().await?;
+    let first = suffix("1");
+    let other = first.replacen("0000000001-", "0000000002-", 1);
+    let rows = entry(&first, "a", true, true) + &entry(&other, "b", true, true);
+    pages(&mock, &s3.root().heads(), [listing(&rows, None, None)]);
+    let mut versions = Vec::new();
+    s3.head_history(|row| {
+        if let Observation::Version(head) = row {
+            versions.push(head.name);
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        versions,
+        [format!("heads/{first}"), format!("heads/{other}")]
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -142,8 +180,8 @@ async fn both_cursors_follow_the_last_row_in_wire_order() -> Result<()> {
     let latest = entry(PROBE, "z+/=", true, false);
     let older = entry(PROBE, "a", false, false);
     let rows = entry("1", "a", true, true)
-        + &entry("10", "a", true, true)
-        + &entry("2", "b", true, true)
+        + &entry("2", "a", true, true)
+        + &entry("10", "b", true, true)
         + &latest;
     let boundary = (PROBE, "z+/=");
     let first = listing(&rows, None, Some(boundary));
@@ -162,7 +200,7 @@ async fn both_cursors_follow_the_last_row_in_wire_order() -> Result<()> {
         None
     });
     pages(&mock, &root, [first.clone(), last.clone(), check]);
-    assert_eq!(scan(&s3).await?, ["1", "10", "2", "z+/=", "a"]);
+    assert_eq!(scan(&s3).await?, ["1", "2", "10", "z+/=", "a"]);
     for bad in [
         listing(&rows, None, Some(("2", "b"))),
         listing(&rows, None, Some((PROBE, "b"))),

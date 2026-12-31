@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -393,40 +393,47 @@ async fn at_most_four_pack_writes_start_together() -> Result<()> {
     Ok(())
 }
 
+fn acknowledged(db: &rusqlite::Connection) -> Result<usize> {
+    let settled: i64 = db.query_row(
+        "SELECT count(*) FROM DestinationState WHERE acked_gen > 0",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(settled)?)
+}
+
 #[tokio::test]
 async fn at_most_four_publications_finish_together() -> Result<()> {
-    use crate::engine::publish::paged_testing::{Event, with_hook};
     let prefixes: Vec<_> = (0..5).map(|_| prefix()).collect();
     let backup = Backup::new(&prefixes, false)?;
-    let [first @ .., fifth] = backup.ids.as_slice() else {
-        return Err(anyhow!("expected five destinations"));
-    };
-    let (count, fifth) = (first.len(), *fifth);
-    let acknowledged = |db: &rusqlite::Connection| -> Result<usize> {
-        let settled: i64 = db.query_row(
-            "SELECT count(*) FROM DestinationState WHERE acked_gen > 0",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(settled)?)
-    };
+    let fifth = prefixes.last().context("missing fifth prefix")?.clone();
     let db = backup.db()?;
     let path = backup.cfg.join("t.db");
     let heads = hold_puts(
         prefixes.into_iter().take(4).map(|p| (p, Reply::Store)),
         "/heads/",
     );
-    let run = with_hook(
-        move |event| {
-            if event == Event::Finishing(fifth) {
-                let settled = acknowledged(&rusqlite::Connection::open(&path)?)?;
-                ensure!(settled == count, "fifth started after {settled} of {count}");
-            }
-            Ok(())
-        },
-        run(run_request(&backup.cfg)?),
-    );
-    let (result, gate) = tokio::join!(run, async {
+    // Check before the first archival PUT of the fifth destination, not just before its head.
+    let fifth_started = Arc::new(AtomicUsize::new(usize::MAX));
+    let observed = fifth_started.clone();
+    let fifth = format!("{fifth}/");
+    mock::shared().0.add_hook(move |request, _| {
+        if request.method == "PUT"
+            && request.key.starts_with(&fifth)
+            && (request.key.contains("/catalog-pieces/")
+                || request.key.contains("/catalog-manifests/")
+                || request.key.contains("/heads/"))
+            && observed.load(Ordering::SeqCst) == usize::MAX
+        {
+            let count = rusqlite::Connection::open(&path)
+                .ok()
+                .and_then(|db| acknowledged(&db).ok())
+                .unwrap_or(usize::MAX - 1);
+            observed.store(count, Ordering::SeqCst);
+        }
+        None
+    });
+    let (result, gate) = tokio::join!(run(run_request(&backup.cfg)?), async {
         let mut heads = heads;
         let mut held = Vec::new();
         for _ in 0..4 {
@@ -441,6 +448,7 @@ async fn at_most_four_publications_finish_together() -> Result<()> {
     });
     result?;
     gate?;
+    assert_eq!(fifth_started.load(Ordering::SeqCst), 4);
     assert_eq!(seals(&backup.cfg, 1)?, [(true, true); 5]);
     Ok(())
 }

@@ -237,8 +237,8 @@ async fn old_catalog_copies_and_reader_locks_are_reserved_in_a_run() -> Result<(
 }
 
 #[test]
-fn recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
-    use crate::db::sqlite::recovery_public_key;
+fn recovery_identity_keeps_the_frozen_config_contract() -> Result<()> {
+    use crate::{db::sqlite::recovery_backup_id, format1::sign::BackupId};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("t.db");
     crate::db::sqlite::create_metadata_schema(&path)?;
@@ -255,10 +255,10 @@ fn recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
             .join(" "),
         "CREATE TABLE Config ( name TEXT PRIMARY KEY, value TEXT NOT NULL ) STRICT",
     );
-    let key = x25519_dalek::PublicKey::from([0; 32]);
+    let backup = BackupId::parse(&[0; 32])?;
     let mut conn = conn;
     let tx = conn.transaction()?;
-    crate::db::sqlite::save_public_key_in(&tx, &key)?;
+    crate::db::sqlite::save_backup_id_in(&tx, &backup)?;
     let stored: String = tx.query_row(
         "SELECT value FROM Config WHERE name='public_key'",
         [],
@@ -266,17 +266,17 @@ fn recovery_key_keeps_the_frozen_config_contract() -> Result<()> {
     )?;
     assert_eq!(stored, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
     tx.commit()?;
-    assert_eq!(recovery_public_key(&path)?, Some(key));
+    assert!(recovery_backup_id(&path)?.is_some_and(|found| found.matches(&backup)));
     for format in [31, 97] {
         conn.pragma_update(None, "user_version", format)?;
         let expected = fs::read(&path)?;
-        assert_eq!(recovery_public_key(&path)?, None);
+        assert!(recovery_backup_id(&path)?.is_none());
         assert_eq!(fs::read(&path)?, expected);
         assert!(!path.with_extension("read").exists());
     }
     conn.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     conn.pragma_update(None, "application_id", 0)?;
-    assert!(recovery_public_key(&path).is_err());
+    assert!(recovery_backup_id(&path).is_err());
     Ok(())
 }
 

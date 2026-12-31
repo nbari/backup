@@ -15,11 +15,21 @@ fn compare_history(seed: u64) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(seed);
     let dir = tempfile::tempdir()?;
     let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
-    catalog.save_public_key(&x25519_dalek::PublicKey::from([3; 32]))?;
+    catalog.save_definition(
+        test_writer()?,
+        &[],
+        &[],
+        &[],
+        &std::collections::BTreeMap::default(),
+        &[],
+    )?;
     let db = catalog.pool.get()?;
     let latest = rng.random_range(3..=10);
     let cutoff = rng.random_range(2..=9);
     let versions = populate_history(&db, &mut rng, latest)?;
+    for id in [1, 2] {
+        credit(&catalog, id, 10)?;
+    }
     populate_packs(&db, &mut rng)?;
     catalog.check()?;
 
@@ -64,11 +74,11 @@ fn compare_history(seed: u64) -> Result<()> {
 
 fn populate_history(db: &Connection, rng: &mut StdRng, latest: i64) -> Result<Vec<(i64, i64)>> {
     db.execute_batch(
-        "UPDATE Generations SET catalog_gen = 10;
+        "
          INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
              (1, 'filesystem', '/one', randomblob(16), 10, zeroblob(32)),
              (2, 'filesystem', '/two', randomblob(16), 10, zeroblob(32));
-         UPDATE DestinationAttempts SET acked_gen = 10, acked_state_digest = zeroblob(32) WHERE dest_id IN (1, 2);
+         
          INSERT INTO Paths VALUES (1, x'2f61'), (2, x'2f62ff'), (3, x'2f63');
          INSERT INTO LinkGroups VALUES (1, 1);
          INSERT INTO Contents (content_id, form, size, chunks, profile) VALUES (1, 0, 0, 0, 1);
@@ -155,10 +165,9 @@ fn random_intervals(
 fn populate_packs(db: &Connection, rng: &mut StdRng) -> Result<()> {
     db.execute_batch(
         "INSERT INTO Chunks SELECT value, randomblob(32), 1 FROM json_each('[1,2,3,4,5,6,7,8]');
-         INSERT INTO Keys (key_id, ident, kind)
-         SELECT value, randomblob(16), 'pack' FROM json_each('[1,2,3]');
-         INSERT INTO KeyWraps SELECT key_id, recipient_id, zeroblob(32), zeroblob(61)
-         FROM Keys CROSS JOIN Recipients;",
+         INSERT INTO SessionIdents VALUES(zeroblob(16)); INSERT INTO Sessions VALUES(1,zeroblob(16),1,1,1); INSERT INTO Keys (key_id, ident, session_id)
+         SELECT value, randomblob(16), 1 FROM json_each('[1,2,3]');
+         INSERT INTO SessionWraps SELECT 1,recipient_id,zeroblob(1120),zeroblob(48) FROM Recipients;",
     )?;
     for content in 2..=6 {
         let size = rng.random_range(2..=3);
@@ -185,7 +194,7 @@ fn populate_packs(db: &Connection, rng: &mut StdRng) -> Result<()> {
             let key = rng.random_range(1..=3);
             let enc = chunk * 2 + seq;
             db.execute(
-                "INSERT INTO Encodings VALUES (?1, ?2, ?3, ?1, 0, 19, randomblob(32))",
+                "INSERT INTO Encodings VALUES (?1, ?2, ?3, ?1, 0, 17, randomblob(32))",
                 params![enc, chunk, key],
             )?;
             // Each chunk starts with one copy at both markers. Other packs
@@ -215,13 +224,19 @@ fn add_pack(
     both: bool,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, randomblob(32), ?2, ?2)",
-        params![pack, 16 + 19 * i64::try_from(encodings.len())?],
+        "INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (?1, randomblob(32), ?3, ?2)",
+        params![
+            pack,
+            16 + 17 * i64::try_from(encodings.len())?,
+            i64::try_from(crate::format1::padding::padme(
+                16 + 17 * u64::try_from(encodings.len())?
+            )?)?
+        ],
     )?;
     for (seq, enc) in encodings.iter().enumerate() {
         db.execute(
             "INSERT INTO PackEntries VALUES (?1, ?2, ?3)",
-            params![pack, 16 + 19 * i64::try_from(seq)?, enc],
+            params![pack, 16 + 17 * i64::try_from(seq)?, enc],
         )?;
     }
     for dest in [1, 2] {
@@ -254,7 +269,7 @@ fn check_coverage(db: &Connection) -> Result<()> {
             SELECT e.chunk_id, pc.dest_id, min(pc.recorded_gen) AS gen
             FROM Encodings AS e JOIN PackEntries AS pe USING (enc_id)
             JOIN PackCopies AS pc USING (pack_id) JOIN Keys AS k USING (key_id)
-            WHERE pc.state IN ('uploaded', 'verified') AND NOT k.retired
+            WHERE pc.state IN ('uploaded', 'verified')
             GROUP BY e.chunk_id, pc.dest_id
         )
         SELECT 1 FROM Entries AS e WHERE e.entry_id NOT IN (SELECT entry_id FROM Active)

@@ -153,12 +153,23 @@ impl Tries {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 enum Multipart {
     #[default]
     Unproved,
     Proved,
     Ignored,
+}
+
+/// The buckets a command has proved to refuse a create over an object, and
+/// what the proof found of completions. A command that opens a bucket more
+/// than once probes it once.
+#[derive(Debug, Default)]
+pub struct CreateProofs {
+    found: Mutex<std::collections::BTreeMap<String, Multipart>>,
+    /// The places that a prune found versioned: a key-only delete there
+    /// leaves a delete marker, and its key may not allow one.
+    versioned: Mutex<std::collections::BTreeSet<String>>,
 }
 
 struct Inner {

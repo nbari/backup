@@ -21,7 +21,7 @@ use std::{ffi::OsString, io::Write, path::PathBuf};
 
 fn print_catalog_codes<'a>(
     out: &mut output::Output,
-    destinations: impl Iterator<Item = (&'a str, crate::utils::catalog_code::CatalogCode)>,
+    destinations: impl Iterator<Item = (&'a str, &'a str)>,
 ) {
     let mut by_code = std::collections::BTreeMap::<_, Vec<_>>::new();
     for (label, code) in destinations {

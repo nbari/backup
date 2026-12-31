@@ -12,7 +12,6 @@ use crate::{
         lock::CatalogLock,
         run::{DestinationOutcome, IgnoreRules, RunBackupRequest, run},
         verify::verify,
-        wkey,
     },
     storage::{ObjectKey, s3::mock},
 };
@@ -32,11 +31,6 @@ fn prefix() -> String {
 
 #[tokio::test]
 async fn disk_and_s3_report_the_same_confirmed_catalog_code() -> Result<()> {
-    use crate::engine::{
-        publish::paged_testing::{Event, with_hook},
-        run::run_reported,
-    };
-
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
@@ -71,14 +65,15 @@ async fn disk_and_s3_report_the_same_confirmed_catalog_code() -> Result<()> {
     };
     let code = local
         .catalog_code
+        .as_deref()
         .ok_or_else(|| anyhow!("disk has no code"))?;
-    assert_eq!(remote.catalog_code, Some(code));
-    let checked = verify(&cfg, "t", None, None).await?;
+    assert_eq!(remote.catalog_code.as_deref(), Some(code));
+    let checked = verify(&cfg, "t", None).await?;
     assert_eq!(
         checked
             .heads
             .iter()
-            .map(|head| head.catalog_code)
+            .map(|head| head.catalog_code.as_deref())
             .collect::<Vec<_>>(),
         [Some(code); 2]
     );
@@ -86,43 +81,22 @@ async fn disk_and_s3_report_the_same_confirmed_catalog_code() -> Result<()> {
     check_repair_code(&cfg, &prefix, remote_id, code).await?;
 
     // Both heads reach storage before the run stops short of acknowledging them.
-    let mut partial = None;
-    let error = with_hook(
-        |event| {
-            anyhow::ensure!(
-                !matches!(event, Event::Head(_)),
-                "stopped before acknowledgment"
-            );
-            Ok(())
-        },
-        run_reported(
-            run_request(&cfg)?,
-            &mut Vec::new(),
-            None,
-            None,
-            (true, false),
-            &mut partial,
-        ),
-    )
-    .await
-    .err()
-    .ok_or_else(|| anyhow!("publication did not stop"))?;
-    assert!(format!("{error:#}").contains("stopped before acknowledgment"));
-    let partial = partial.ok_or_else(|| anyhow!("missing run report"))?;
+    let partial = crate::engine::format1::with_stop("head", run(run_request(&cfg)?)).await?;
+    assert_eq!(pending_heads(&cfg.join("t.db"))?.len(), 2);
     assert_eq!(
         partial
             .destinations
             .iter()
-            .map(|site| site.catalog_code)
+            .map(|site| site.catalog_code.as_deref())
             .collect::<Vec<_>>(),
         [None; 2]
     );
-    let checked = verify(&cfg, "t", None, None).await?;
+    let checked = verify(&cfg, "t", None).await?;
     assert_eq!(
         checked
             .heads
             .iter()
-            .map(|head| head.catalog_code)
+            .map(|head| head.catalog_code.as_deref())
             .collect::<Vec<_>>(),
         [None; 2]
     );
@@ -133,13 +107,13 @@ async fn check_repair_code(
     cfg: &std::path::Path,
     prefix: &str,
     remote_id: i64,
-    code: crate::utils::catalog_code::CatalogCode,
+    code: &str,
 ) -> Result<()> {
     // With nothing new to publish, repair uses the head matched at admission.
     let before = mock::shared().0.state().log.len();
     let lock = CatalogLock::try_acquire(cfg, "t")?;
-    let keys = wkey::cached_keys(cfg, "t")?;
-    let repaired = verify(cfg, "t", Some(lock), Some(keys)).await?;
+
+    let repaired = verify(cfg, "t", Some(lock)).await?;
     assert_eq!(
         requests_under(prefix, before)
             .iter()
@@ -152,7 +126,7 @@ async fn check_repair_code(
             .heads
             .iter()
             .find(|head| head.id == remote_id)
-            .and_then(|head| head.catalog_code),
+            .and_then(|head| head.catalog_code.as_deref()),
         Some(code)
     );
     Ok(())
@@ -164,41 +138,40 @@ async fn run_without_s3_reads_after_ack(
     prefix: &str,
     remote_id: i64,
 ) -> Result<crate::engine::run::RunBackupResult> {
-    use crate::engine::publish::paged_testing::{Event, with_hook};
-
-    let acknowledged = Arc::new(AtomicBool::new(false));
+    let path = request.config_dir.join("t.db");
+    let active = Arc::new(AtomicBool::new(true));
     let after_ack = Arc::new(AtomicUsize::new(0));
     mock::shared().0.add_hook({
-        let acknowledged = acknowledged.clone();
+        let active = active.clone();
         let after_ack = after_ack.clone();
         let prefix = format!("{prefix}/");
         move |request, _| {
-            if acknowledged.load(Ordering::Relaxed)
+            if active.load(Ordering::Relaxed)
                 && (request.key.starts_with(&prefix)
                     || request
                         .query
                         .get("prefix")
                         .is_some_and(|key| key.starts_with(&prefix)))
             {
-                after_ack.fetch_add(1, Ordering::Relaxed);
+                let credited: i64 = rusqlite::Connection::open(&path)
+                    .and_then(|db| {
+                        db.query_one(
+                            "SELECT acked_gen FROM DestinationState WHERE dest_id=?",
+                            [remote_id],
+                            |row| row.get(0),
+                        )
+                    })
+                    .unwrap_or(-1);
+                assert!(credited >= 0, "could not read S3 destination credit");
+                if credited > 0 {
+                    after_ack.fetch_add(1, Ordering::Relaxed);
+                }
             }
             None
         }
     });
-    let report = with_hook(
-        {
-            let acknowledged = acknowledged.clone();
-            move |event| {
-                if event == Event::Acknowledged(remote_id) {
-                    acknowledged.store(true, Ordering::Relaxed);
-                }
-                Ok(())
-            }
-        },
-        run(request),
-    )
-    .await?;
-    assert!(acknowledged.swap(false, Ordering::Relaxed));
+    let report = run(request).await?;
+    active.store(false, Ordering::Relaxed);
     assert_eq!(after_ack.load(Ordering::Relaxed), 0);
     Ok(report)
 }
@@ -215,23 +188,7 @@ async fn new_edit_run_and_repair_accept_ignored_but_not_unknown_completion() -> 
     let second = prefix();
     let refused = prefix();
     let unknown = Arc::new(AtomicBool::new(false));
-    let targets = [first.clone(), second.clone(), refused.clone()].map(|p| format!("{p}/"));
-    let (mock, _) = mock::shared();
-    mock.add_hook({
-        let unknown = unknown.clone();
-        move |request, state| {
-            let which = targets.iter().position(|p| request.key.starts_with(p))?;
-            if request.method != "POST" || !request.query.contains_key("uploadId") {
-                return None;
-            }
-            if which == 2 || unknown.load(Ordering::Relaxed) {
-                return Some(mock::Reply::error(403, "AccessDenied").into());
-            }
-            let mut forwarded = request.clone();
-            forwarded.headers.remove("if-none-match");
-            Some(state.answer(&forwarded).into())
-        }
-    });
+    completion_policy([&first, &second, &refused], unknown.clone());
     let create = |name: &str, at: &str| {
         created(CreateBackupRequest {
             retention: Vec::new(),
@@ -266,30 +223,38 @@ async fn new_edit_run_and_repair_accept_ignored_but_not_unknown_completion() -> 
     assert!(add(&refused).is_err());
     assert_eq!(names_under(&refused), Vec::<String>::new());
     add(&second)?;
-    let checked = || {
-        Ok::<_, anyhow::Error>((
-            CatalogLock::try_acquire(&cfg, "t")?,
-            wkey::cached_keys(&cfg, "t")?,
-        ))
-    };
+    let checked = || CatalogLock::try_acquire(&cfg, "t");
     let backed_up = run(run_request(&cfg)?).await?;
     assert_eq!(backed_up.destinations.len(), 2);
     assert!(backed_up.destinations.iter().all(|at| at.sealed));
-    let (lock, keys) = checked()?;
-    let repaired = verify(&cfg, "t", Some(lock), Some(keys)).await?;
+    let lock = checked()?;
+    let repaired = verify(&cfg, "t", Some(lock)).await?;
     assert!(repaired.troubles.is_empty(), "{:?}", repaired.troubles);
 
     let before = [names_under(&first), names_under(&second)];
     unknown.store(true, Ordering::Relaxed);
-    let backed_up = run(run_request(&cfg)?).await?;
+    let backed_up = refused_run(&cfg).await?;
     assert_eq!(backed_up.destinations.len(), 2);
     assert!(backed_up.destinations.iter().all(|at| {
         !at.sealed
             && matches!(&at.outcome, DestinationOutcome::Failed(error) if
             error.contains("probe of the create condition"))
     }));
-    let (lock, keys) = checked()?;
-    let refused = verify(&cfg, "t", Some(lock), Some(keys)).await?;
+    let lock = checked()?;
+    let mut refused = crate::engine::verify::VerifyReport::of(0);
+    let result = crate::engine::verify::verify_reporting(
+        &cfg,
+        "t",
+        Some(lock),
+        crate::engine::verify::Depth::Size,
+        None,
+        crate::engine::verify::Reporting {
+            report: Some(&mut refused),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(result.is_err(), "refused repair succeeded");
     assert_eq!(refused.republished, Vec::<String>::new());
     assert_eq!(
         refused
@@ -301,6 +266,23 @@ async fn new_edit_run_and_repair_accept_ignored_but_not_unknown_completion() -> 
     );
     assert_eq!([names_under(&first), names_under(&second)], before);
     Ok(())
+}
+
+fn completion_policy(prefixes: [&str; 3], unknown: Arc<AtomicBool>) {
+    let targets = prefixes.map(|p| format!("{p}/"));
+    let (mock, _) = mock::shared();
+    mock.add_hook(move |request, state| {
+        let which = targets.iter().position(|p| request.key.starts_with(p))?;
+        if request.method != "POST" || !request.query.contains_key("uploadId") {
+            return None;
+        }
+        if which == 2 || unknown.load(Ordering::Relaxed) {
+            return Some(mock::Reply::error(403, "AccessDenied").into());
+        }
+        let mut forwarded = request.clone();
+        forwarded.headers.remove("if-none-match");
+        Some(state.answer(&forwarded).into())
+    });
 }
 
 fn hold_manifest(mock: &mock::Mock, prefix: &str) -> Arc<AtomicBool> {
@@ -338,11 +320,11 @@ fn hold_manifest(mock: &mock::Mock, prefix: &str) -> Arc<AtomicBool> {
 #[tokio::test]
 async fn a_pending_manifest_at_an_ignoring_provider_resumes_by_conditional_put() -> Result<()> {
     use crate::{
-        engine::{destination, publish, write::Recorder},
+        engine::destination,
         storage::{
-            Namespace, Store,
+            BlobStore as _, Namespace, Store,
             s3::{S3Store, target::S3Target},
-            spool::Scratch,
+            spool::Spooled,
         },
     };
     let tmp = crate::engine::testing::TempRoot::new()?;
@@ -369,58 +351,69 @@ async fn a_pending_manifest_at_an_ignoring_provider_resumes_by_conditional_put()
 
     let lock = Arc::new(CatalogLock::try_acquire(&cfg, "t")?);
     let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
-    let public = catalog.public_key()?;
     let dest = catalog
         .destinations()?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("no destination"))?;
-    let pending = catalog.pending_paged_publications()?;
-    let [pending] = pending.as_slice() else {
-        return Err(anyhow!("expected one pending publication"));
+    let (ready, blob) = {
+        let writer = catalog.format1_writer(&lock)?;
+        let pending = writer
+            .recorded_head(dest.id, "pending", None)?
+            .ok_or_else(|| anyhow!("no pending manifest"))?;
+        let stage = crate::engine::format1::stage::directory(catalog.db_path())?.join(
+            pending
+                .stage
+                .as_ref()
+                .ok_or_else(|| anyhow!("no pinned bytes"))?,
+        );
+        let blob = Spooled::of(std::fs::read(stage.join("manifest"))?);
+        assert_eq!(blob.digest().hash, *pending.manifest.hash().as_bytes());
+        assert_eq!(blob.digest().len, pending.manifest.length());
+        (pending, blob)
     };
-    let blob = pending.publication.manifest;
     assert!(
-        blob.len > 128,
-        "test must force the long-object upload choice"
+        blob.digest().len > 128,
+        "exercise the long-object upload choice"
     );
-    let s3 = S3Store::open(&S3Target::parse(&target)?, &Namespace::of(&public), config)?
-        .test_part_size(128)?;
-    let manifest = s3.name(&ObjectKey::CatalogManifest(blob));
-    let key = wkey::cached_keys(&cfg, "t")?.catalog_key;
-    let pinned = destination::admit(&catalog, &dest, &Store::S3(s3), &key).await?;
-    let recorder = Recorder::new(catalog.clone(), lock);
-    let publisher = publish::Publisher {
-        recorder: &recorder,
-        config_dir: &cfg,
-        name: "t",
-        key: &key,
-        public_key: public,
-        scratch: &Scratch::new(&cfg),
-    };
+    let s3 = S3Store::open(
+        &S3Target::parse(&target)?,
+        &Namespace::format1(&catalog.backup_id()?),
+        config,
+    )?
+    .test_part_size(128)?;
+    let key = ObjectKey::CatalogManifest(blob.digest());
+    let manifest = s3.name(&key);
+    let store = destination::for_writes(Store::S3(s3), dest.retention, &lock).await?;
     let start = mock.state().log.len();
-    let trouble = publish::resume(
-        &publisher,
-        &[publish::Outlet {
-            dest_id: dest.id,
-            name: &target,
-            store: &pinned.store,
-            ident: dest.ident.ok_or_else(|| anyhow!("no marker"))?,
-            seen: pinned.seen,
-        }],
-    )
-    .await?;
-    assert_eq!(trouble, Vec::new());
-    assert!(
-        catalog.pending_paged_publications()?.is_empty(),
-        "manifest not acknowledged"
+    // The pending PUT lands without a local acknowledgement. Even with a
+    // multipart-sized manifest this provider must receive a conditional PUT.
+    store.create_spooled(&key, &blob).await?;
+    let report = crate::engine::format1::publish(&catalog, lock.clone(), false).await?;
+    report.ensure_not_refused()?;
+    // Older acknowledged rows retain the head hash; their resend staging
+    // and manifest columns are cleared once the next head is acknowledged.
+    let acknowledged: ([u8; 32], String) = rusqlite::Connection::open(catalog.db_path())?
+        .query_one(
+            "SELECT head_hash,state FROM Format1PublicationHeads WHERE dest_id=? AND gen=?",
+            (dest.id, i64::try_from(ready.generation.get())?),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+    assert_eq!(
+        acknowledged,
+        (*ready.hash.as_bytes(), "acknowledged".to_owned())
     );
+    assert_eq!(pending_heads(catalog.db_path())?, Vec::<(i64, i64)>::new());
     let state = mock.state();
     let archival_completions = state
         .log
         .iter()
         .skip(start)
-        .filter(|entry| entry.ends_with("?uploadId") && entry.contains(&format!("POST {prefix}/")))
+        .filter(|entry| {
+            entry.ends_with("?uploadId")
+                && entry.contains(&format!("POST {prefix}/"))
+                && !entry.contains("/.tmp/")
+        })
         .count();
     assert_eq!(archival_completions, 0);
     assert!(
@@ -457,13 +450,7 @@ async fn run_and_repair_leave_archival_delete_intents_alone() -> Result<()> {
         .next()
         .ok_or_else(|| anyhow!("destination"))?;
     let ident = dest.ident.ok_or_else(|| anyhow!("marker"))?;
-    catalog.record_delete_intents(
-        dest.id,
-        ident,
-        &[ObjectKey::Head(crate::storage::Generation::new(99)?)],
-        1,
-        0,
-    )?;
+    catalog.record_delete_intents(dest.id, ident, &[crate::storage::test_head(99)?], 1, 0)?;
     let sent = Arc::new(AtomicBool::new(false));
     let seen = sent.clone();
     mock::shared().0.add_hook(move |request, _| {
@@ -477,32 +464,9 @@ async fn run_and_repair_leave_archival_delete_intents_alone() -> Result<()> {
         }
         None
     });
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".into(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key.clone(),
-        catalog_key: keys.catalog_key.clone(),
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
-    verify(
-        &cfg,
-        "t",
-        Some(CatalogLock::try_acquire(&cfg, "t")?),
-        Some(keys),
-    )
-    .await?;
+
+    run(run_request(&cfg)?).await?;
+    verify(&cfg, "t", Some(CatalogLock::try_acquire(&cfg, "t")?)).await?;
     assert!(!sent.load(Ordering::Relaxed));
     assert_eq!(
         catalog
@@ -619,27 +583,8 @@ async fn a_backup_is_kept_at_an_s3_destination_with_empty_heads_delimiter() -> R
         "{names:?}"
     );
 
-    let keys = wkey::cached_keys(&cfg, "t")?;
     let empty_delimiter = add_empty_heads_delimiter(&prefix);
-    let request = || -> Result<RunBackupRequest> {
-        Ok(RunBackupRequest {
-            label: None,
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: crate::utils::stat::Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            carry_unmounted: None,
-            allow_absent: false,
-            temp_dir: None,
-            progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-        })
-    };
+    let request = || run_request(&cfg);
     tokio::time::sleep(crate::utils::stat::RACY_MARGIN + std::time::Duration::from_millis(50))
         .await;
     let result = run(request()?).await?;
@@ -657,7 +602,7 @@ async fn a_backup_is_kept_at_an_s3_destination_with_empty_heads_delimiter() -> R
             .any(|name| name.contains("/packs/"))
     );
 
-    let checked = verify(&cfg, "t", None, None).await?;
+    let checked = verify(&cfg, "t", None).await?;
     assert!(checked.troubles.is_empty(), "{:?}", checked.troubles);
     assert_eq!((checked.missing, checked.damaged), (0, 0));
 
@@ -718,8 +663,8 @@ fn an_s3_destination_in_the_way_of_another_is_refused() -> Result<()> {
             ask_phrase: None,
         })
     };
-    let namespace = crate::storage::Namespace::of(
-        &SqliteCatalog::open_to_read(&tmp.path().join("t.db"))?.public_key()?,
+    let namespace = crate::storage::Namespace::format1(
+        &SqliteCatalog::open_to_read(&tmp.path().join("t.db"))?.backup_id()?,
     );
     let Err(error) = add(format!("s3://mirror/bucket/other/{namespace}/heads")) else {
         return Err(anyhow!(
@@ -795,27 +740,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     let mirror = format!("s3://mirror/bucket/{prefix}");
     let nowhere = format!("s3://nowhere/bucket/{prefix}");
     record_s3_aliases(&cfg, &target, &mirror, [&spelled, &nowhere])?;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    let request = |cfg: &PathBuf| -> Result<RunBackupRequest> {
-        Ok(RunBackupRequest {
-            label: None,
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: crate::utils::stat::Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            carry_unmounted: None,
-            allow_absent: false,
-            temp_dir: None,
-            progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
-            lock: CatalogLock::try_acquire(cfg, "t")?,
-        })
-    };
-    run(request(&cfg)?).await?;
+    refused_run(&cfg).await?;
     let before = mock::shared().0.state().log.len();
     std::fs::remove_dir_all(&cfg)?;
 
@@ -862,7 +787,7 @@ async fn a_backup_is_recovered_from_an_s3_destination() -> Result<()> {
     check_page_reads(&prefix, before);
     explicit_recovery_reads_its_head_at_each_check(tmp.path(), &target, &phrase, &prefix).await?;
     // The recovered catalog has no credit there: a run publishes again.
-    let result = run(request(&other)?).await?;
+    let result = refused_run(&other).await?;
     let report = result
         .destinations
         .iter()
@@ -896,25 +821,8 @@ async fn a_recovery_at_s3_tells_another_phrase_from_a_missing_marker() -> Result
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".to_string(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key,
-        catalog_key: keys.catalog_key,
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
+
+    run(run_request(&cfg)?).await?;
 
     let other = tmp.path().join("other");
     crate::engine::create::make_config_dir(&other)?;
@@ -938,49 +846,43 @@ async fn a_recovery_at_s3_tells_another_phrase_from_a_missing_marker() -> Result
             anyhow::Ok(told)
         }
     };
-    let another =
-        bip39::Mnemonic::generate_in(bip39::Language::English, bip39::WordCount::Words12)?;
+    let another = crate::engine::recipients::tests::PHRASE_B;
     let told = recover(another.to_string()).await?;
     assert!(
-        told.starts_with(&format!(
-            "Neither a destination marker nor a catalog head of the backup of this recovery \
-             phrase is at {target} (other objects were not looked for)"
-        )),
+        told.contains("No backup of this recovery phrase") && told.contains(&target),
         "{told}"
     );
 
-    let kept = take_objects(&prefix, |name| name.ends_with("/destination"));
-    anyhow::ensure!(kept.len() == 1, "missing marker");
-    let told = recover(phrase.clone()).await;
-    put_back(kept);
-    let told = told?;
-    assert!(
-        told.contains(
-            "no destination marker of the backup of this recovery phrase is there, but the name \
-             of a catalog head is listed (generation "
-        ) && told.contains("; that object was not read or checked)"),
-        "{told}"
-    );
-    assert!(
-        !told.contains("No backup of this recovery phrase"),
-        "{told}"
-    );
-
-    // The marker and every head gone, the packs and catalog objects left:
-    // what was looked at is told, and nothing is said of the rest.
-    let kept = take_objects(&prefix, |name| {
-        name.ends_with("/destination") || name.contains("/heads/")
-    });
-    assert!(kept.len() >= 2 && names_under(&prefix).len() > 1);
-    let told = recover(phrase.clone()).await;
-    put_back(kept);
-    let told = told?;
-    assert!(
-        told.contains("Neither a destination marker nor a catalog head")
-            && told.contains("(other objects were not looked for)")
-            && !told.contains("No backup of this recovery phrase"),
-        "{told}"
-    );
+    // With its own namespace present, this is a missing marker, not evidence
+    // of a wrong phrase, whether heads remain there or just packs and pieces.
+    for remove_heads in [false, true] {
+        let kept = take_objects(&prefix, |name| {
+            name.ends_with("/destination") || (remove_heads && name.contains("/heads/"))
+        });
+        assert!(kept.iter().any(|(name, _)| name.ends_with("/destination")));
+        assert_eq!(
+            names_under(&prefix)
+                .iter()
+                .any(|name| name.contains("/heads/")),
+            !remove_heads
+        );
+        let before = mock::shared().0.state().log.len();
+        let result = recover(phrase.clone()).await;
+        put_back(kept);
+        let told = result?;
+        assert!(
+            told.contains("marker")
+                && told.contains(&target)
+                && !told.contains("No backup of this recovery phrase"),
+            "{told}"
+        );
+        assert!(
+            !requests_under(&prefix, before)
+                .iter()
+                .any(|log| log.starts_with("GET ") && log.contains("/heads/")),
+            "read a head without its marker"
+        );
+    }
     Ok(())
 }
 
@@ -996,27 +898,50 @@ async fn explicit_recovery_reads_its_head_at_each_check(
     let explicit_dir = root.join("explicit");
     crate::engine::create::make_config_dir(&explicit_dir)?;
     let before = mock::shared().0.state().log.len();
+    let mut at_confirmation = None;
     Recovery::begin(&explicit_dir, "t")?
         .recover(
             target,
             Some(1),
             || Ok(Zeroizing::new(phrase.to_string())),
-            crate::engine::recover::CONFIRMED,
+            |_| {
+                at_confirmation = Some(mock::shared().0.state().log.len());
+                Ok(true)
+            },
         )
         .await?;
-    let reads = mock::shared()
-        .0
-        .state()
+    let confirmed = at_confirmation.ok_or_else(|| anyhow!("never reached confirmation"))?;
+    let state = mock::shared().0.state();
+    let manifest = state
         .log
         .iter()
+        .enumerate()
         .skip(before)
-        .filter(|request| {
-            request.starts_with("GET ") && request.contains(prefix) && request.contains("/heads/1?")
+        .find(|(_, request)| {
+            request.starts_with(&format!("GET {prefix}/"))
+                && request.contains("/catalog-manifests/")
         })
-        .count();
-    // Once when it is selected, once in the final check of what was staged,
-    // and once more before the catalog is installed, after the answer.
-    assert_eq!(reads, 3);
+        .map(|(at, _)| at)
+        .ok_or_else(|| anyhow!("no manifest read"))?;
+    // Explicit selection can check the newest head for term evidence as
+    // well as the requested generation. Demand a fresh read in each phase.
+    for (begin, end) in [
+        (before, manifest),
+        (manifest, confirmed),
+        (confirmed, state.log.len()),
+    ] {
+        assert!(
+            state
+                .log
+                .iter()
+                .take(end)
+                .skip(begin)
+                .any(|request| request.starts_with(&format!("GET {prefix}/"))
+                    && request.contains("/heads/")
+                    && request.ends_with("/00000000000000000001?")),
+            "selected head not checked in {begin}..{end}"
+        );
+    }
     Ok(())
 }
 
@@ -1041,17 +966,16 @@ fn refuse_head_metadata(prefix: &str) -> std::sync::Arc<std::sync::atomic::Atomi
 
 fn check_head_read(prefix: &str, before: usize, generation: u64) {
     let state = mock::shared().0.state();
-    let key = format!("/heads/{generation}?");
+    let key = format!("/{generation:020}?");
     let reads: Vec<_> = state
         .log
         .iter()
         .skip(before)
-        .filter(|request| request.contains(prefix) && request.contains("/heads/"))
+        .filter(|request| request.contains(&format!(" {prefix}/")) && request.contains("/heads/"))
         .collect();
-    // The head is read when it is selected, checked twice once the catalog
-    // is staged, and twice again once the recovery is confirmed.
+    // Read at selection, again after staging, and again after confirmation.
     assert!(
-        reads.len() == 5
+        reads.len() == 3
             && reads
                 .iter()
                 .all(|read| read.starts_with("GET ") && read.ends_with(&key)),
@@ -1083,28 +1007,11 @@ async fn retired_head_during_recovery(explicit: bool) -> Result<()> {
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".to_string(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key,
-        catalog_key: keys.catalog_key,
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
+
+    run(run_request(&cfg)?).await?;
     let head = names_under(&prefix)
         .into_iter()
-        .find(|name| name.ends_with("/heads/1"))
+        .find(|name| name.ends_with("/00000000000000000001"))
         .ok_or_else(|| anyhow!("missing head"))?;
     let triggered = Arc::new(AtomicBool::new(false));
     let used = triggered.clone();
@@ -1173,35 +1080,18 @@ async fn final_head_check_failure(forbidden: bool) -> Result<()> {
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".to_string(),
-        config_dir: cfg,
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key,
-        catalog_key: keys.catalog_key,
-        lock: CatalogLock::try_acquire(tmp.path().join("cfg").as_path(), "t")?,
-    })
-    .await?;
+
+    run(run_request(&cfg)?).await?;
     let head = names_under(&prefix)
         .into_iter()
-        .find(|name| name.ends_with("/heads/1"))
+        .find(|name| name.ends_with("/00000000000000000001"))
         .ok_or_else(|| anyhow!("missing head"))?;
     let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = gets.clone();
     mock::shared().0.add_hook(move |request, state| {
         if request.method == "GET"
             && request.key == head
-            && seen.fetch_add(1, Ordering::SeqCst) == 1
+            && seen.fetch_add(1, Ordering::SeqCst) == if forbidden { 2 } else { 1 }
         {
             if forbidden {
                 return Some(mock::Reply::error(403, "AccessDenied").into());
@@ -1220,7 +1110,7 @@ async fn final_head_check_failure(forbidden: bool) -> Result<()> {
             crate::engine::recover::CONFIRMED,
         )
         .await;
-    assert_eq!(gets.load(Ordering::SeqCst), 2);
+    assert_eq!(gets.load(Ordering::SeqCst), if forbidden { 3 } else { 2 });
     let error = result
         .err()
         .ok_or_else(|| anyhow!("recovery installed the head"))?;
@@ -1270,28 +1160,11 @@ async fn cancelling_recovery_removes_its_staged_catalog() -> Result<()> {
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".to_string(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key,
-        catalog_key: keys.catalog_key,
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
+
+    run(run_request(&cfg)?).await?;
     let head = names_under(&prefix)
         .into_iter()
-        .find(|name| name.ends_with("/heads/1"))
+        .find(|name| name.ends_with("/00000000000000000001"))
         .ok_or_else(|| anyhow!("missing head"))?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let signal = Arc::new(std::sync::Mutex::new(Some(sender)));
@@ -1358,25 +1231,8 @@ async fn a_failed_final_head_list_removes_recovery_staging() -> Result<()> {
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".to_string(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key,
-        catalog_key: keys.catalog_key,
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
+
+    run(run_request(&cfg)?).await?;
     let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = listings.clone();
     mock::shared().0.add_hook(move |request, _| {
@@ -1436,32 +1292,14 @@ async fn a_refused_fourth_recovery_advance_removes_staging() -> Result<()> {
     })?
     .recovery_phrase;
     for _ in 0..5 {
-        let keys = wkey::cached_keys(&cfg, "t")?;
-        run(RunBackupRequest {
-            label: None,
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: crate::utils::stat::Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            carry_unmounted: None,
-            allow_absent: false,
-            temp_dir: None,
-            progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-        })
-        .await?;
+        run(run_request(&cfg)?).await?;
     }
-    let mock = &mock::shared().0;
+    let (mock, _) = mock::shared();
     let hidden = {
         let mut state = mock.state();
         (2..=5)
             .map(|generation| {
-                let suffix = format!("/heads/{generation}");
+                let suffix = format!("/{generation:020}");
                 let key = state
                     .objects
                     .keys()
@@ -1476,14 +1314,16 @@ async fn a_refused_fourth_recovery_advance_removes_staging() -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?
     };
+    let term_prefix = hidden
+        .first()
+        .and_then(|(key, _)| key.rsplit_once('/'))
+        .map(|(term, _)| format!("{term}/"))
+        .ok_or_else(|| anyhow!("no hidden head"))?;
     let hidden = Arc::new(std::sync::Mutex::new(hidden));
     let reveal = hidden.clone();
     mock.add_hook(move |request, state| {
         if !request.query.contains_key("list-type")
-            || !request
-                .query
-                .get("prefix")
-                .is_some_and(|value| value.starts_with(&prefix) && value.ends_with("/heads/"))
+            || request.query.get("prefix") != Some(&term_prefix)
         {
             return None;
         }
@@ -1565,7 +1405,7 @@ fn check_page_reads(prefix: &str, before: usize) {
         }
     }
     assert_eq!(manifests, 1);
-    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces.len(), 2, "one piece per image");
 }
 
 /// A recovery reads again, before it puts the catalog in place, the markers
@@ -1597,25 +1437,8 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
         destinations: vec![target.clone(), format!("s3://mock/bucket/{second}")],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".to_string(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key.clone(),
-        catalog_key: keys.catalog_key.clone(),
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
+
+    run(run_request(&cfg)?).await?;
     std::fs::remove_dir_all(&cfg)?;
     let marker = |prefix: &str| {
         names_under(prefix)
@@ -1625,45 +1448,50 @@ async fn a_recovery_reads_the_other_markers_again() -> Result<()> {
     };
     let (source, own) = (marker(&from)?, marker(&second)?);
 
-    // The first look at the second destination's marker finds the one of
-    // the destination recovered from; the next ones, its own.
+    // Until the user confirms, this name resolves to the source marker.
+    // Restore the original marker at confirmation, not on an HTTP request count.
+    let after_answer = Arc::new(AtomicBool::new(false));
     let looks = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&looks);
-    let (swapped, kept) = (own.clone(), Arc::new(std::sync::Mutex::new(None)));
+    let checked = Arc::clone(&looks);
+    let confirmed = after_answer.clone();
     mock::shared().0.add_hook(move |request, state| {
-        if request.key != swapped {
+        if request.method != "GET" || request.key != own {
             return None;
         }
-        let mut kept = kept.lock().ok()?;
-        match seen.fetch_add(1, Ordering::SeqCst) {
-            0 => {
-                let other = state.objects.get(&source)?.clone();
-                *kept = state.objects.insert(swapped.clone(), other);
-            }
-            2 => {
-                if let Some(bytes) = kept.take() {
-                    state.objects.insert(swapped.clone(), bytes);
-                }
-            }
-            _ => {}
+        if confirmed.load(Ordering::SeqCst) {
+            checked.fetch_add(1, Ordering::SeqCst);
+            return None;
         }
-        None
+        let mut from_source = request.clone();
+        from_source.key.clone_from(&source);
+        Some(state.answer(&from_source).into())
     });
 
     let other = tmp.path().join("other");
     crate::engine::create::make_config_dir(&other)?;
     let given = Zeroizing::new(phrase.clone());
     let Err(error) = Recovery::begin(&other, "t")?
-        .recover(&target, None, move || Ok(given), CONFIRMED)
+        .recover(
+            &target,
+            None,
+            move || Ok(given),
+            |_| {
+                after_answer.store(true, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
         .await
     else {
         return Err(anyhow!("a recovery took a marker that changed"));
     };
     assert!(
-        format!("{error:#}").contains("changed while the backup was recovered"),
+        format!("{error:#}").contains("changed after confirmation"),
         "{error:#}"
     );
-    assert!(looks.load(Ordering::SeqCst) >= 3);
+    assert!(
+        looks.load(Ordering::SeqCst) > 0,
+        "the second marker was never read after confirmation"
+    );
     assert!(!other.join("t.db").exists());
 
     // Read again, the second destination is another place: it is kept.
@@ -1702,26 +1530,8 @@ async fn a_destination_whose_provider_writes_over_is_not_written_to() -> Result<
         files: Vec::new(),
         destinations: vec![target.clone()],
     })?;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    let request = || -> Result<RunBackupRequest> {
-        Ok(RunBackupRequest {
-            label: None,
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: crate::utils::stat::Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            carry_unmounted: None,
-            allow_absent: false,
-            temp_dir: None,
-            progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-        })
-    };
+
+    let request = || run_request(&cfg);
     run(request()?).await?;
 
     // From now on the provider takes a create where an object is: what is
@@ -1763,13 +1573,12 @@ async fn restore_version(
     version: Option<i64>,
 ) -> Result<()> {
     use crate::engine::restore::{RestoreOptions, restore, select};
-    use bip39::{Language, Mnemonic};
     let selection = select(cfg, "t", None, version)?.ok_or_else(|| anyhow!("no version"))?;
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)?;
+    let mnemonic = crate::engine::recipients::parse_phrase(phrase)?;
     std::fs::create_dir_all(out)?;
     let report = restore(
         selection,
-        &mnemonic,
+        mnemonic,
         &RestoreOptions {
             temp_dir: None,
             into: out.to_path_buf(),
@@ -1915,7 +1724,6 @@ type Names = std::collections::BTreeSet<String>;
 
 /// A run of the backup `t` in `cfg`, with the lock taken for it.
 fn run_request(cfg: &std::path::Path) -> Result<RunBackupRequest> {
-    let keys = wkey::cached_keys(cfg, "t")?;
     Ok(RunBackupRequest {
         label: None,
         name: "t".to_string(),
@@ -1929,10 +1737,29 @@ fn run_request(cfg: &std::path::Path) -> Result<RunBackupRequest> {
         allow_absent: false,
         temp_dir: None,
         progress: None,
-        naming_key: keys.naming_key,
-        catalog_key: keys.catalog_key,
         lock: CatalogLock::try_acquire(cfg, "t")?,
     })
+}
+
+/// Inspect the partial success that the command reports before failing.
+async fn refused_run(cfg: &std::path::Path) -> Result<crate::engine::run::RunBackupResult> {
+    let mut report = None;
+    crate::engine::run::run_reported(
+        run_request(cfg)?,
+        &mut Vec::new(),
+        None,
+        None,
+        (true, false),
+        None,
+        &mut report,
+    )
+    .await?;
+    let report = report.ok_or_else(|| anyhow!("missing refusal report"))?;
+    assert!(
+        report.publication_refusal.is_some(),
+        "run did not refuse the destination"
+    );
+    Ok(report)
 }
 
 /// `len` bytes that do not compress, the same for the same `seed`.
@@ -2121,7 +1948,8 @@ fn check_fresh_packs(
     requests: &[String],
     stored_now: usize,
     files: usize,
-) {
+    cfg: &std::path::Path,
+) -> Result<()> {
     let packs = packs_under(prefix);
     let fresh: Vec<&String> = packs.difference(landed).collect();
     assert!(
@@ -2145,10 +1973,20 @@ fn check_fresh_packs(
             .filter_map(|name| state.objects.get(name).map(Vec::len))
             .sum()
     };
-    assert!(
-        (files..files + (1 << 20)).contains(&stored),
-        "{stored} bytes of packs for {files} bytes of files"
+    let (body, padded): (i64, i64) = rusqlite::Connection::open(cfg.join("t.db"))?.query_one(
+        "SELECT sum(p.body_len),sum(p.len) FROM Packs p JOIN PackCopies c USING(pack_id) WHERE c.state IN ('uploaded','verified')", [], |row| Ok((row.get(0)?, row.get(1)?))
+    )?;
+    let (body, padded) = (u64::try_from(body)?, u64::try_from(padded)?);
+    assert_eq!(
+        u64::try_from(stored)?,
+        padded,
+        "the stored bytes include the exact recorded padding"
     );
+    assert!(
+        (files..files + (1 << 20)).contains(&usize::try_from(body)?),
+        "{body} unpadded pack bytes for {files} bytes of files"
+    );
+    Ok(())
 }
 
 /// A backup kept at an S3 destination alone, whose first run is stopped as
@@ -2224,9 +2062,16 @@ async fn stop_and_go_on(interruption: Interruption) -> Result<Resumed> {
         |row| row.get(0),
     )?;
     assert_eq!(intents, 0);
-    check_fresh_packs(&prefix, &landed, &requests, report.stored, large.len());
+    check_fresh_packs(
+        &prefix,
+        &landed,
+        &requests,
+        report.stored,
+        large.len(),
+        &cfg,
+    )?;
 
-    let checked = verify_to(&cfg, "t", None, None, Depth::Bytes, None).await?;
+    let checked = verify_to(&cfg, "t", None, Depth::Bytes, None).await?;
     assert!(checked.troubles.is_empty(), "{:?}", checked.troubles);
     assert_eq!((checked.missing, checked.damaged), (0, 0));
     let out = tmp.path().join("out");
@@ -2370,17 +2215,22 @@ fn check_bucket_against_record(
 #[tokio::test]
 async fn s3_marker_errors_respect_a_supplied_reference() -> Result<()> {
     use crate::{
-        engine::{catalog_pages::testing, recover::Recovery},
-        utils::{crypto::backup_keys, recipient::Reference},
+        engine::{
+            recipients::{
+                parse_phrase,
+                tests::{PHRASE_B, PHRASE_C},
+            },
+            recover::Recovery,
+        },
+        format1::tree::FounderRoot,
     };
     use zeroize::Zeroizing;
 
     let home = crate::engine::testing::temp_config()?;
-    let keys = backup_keys(&bip39::Mnemonic::parse_in_normalized(
-        bip39::Language::English,
-        testing::FOUNDING_PHRASE,
-    )?)?;
-    let reference = Reference::of(&keys).to_string();
+    let reference = FounderRoot::from_words(parse_phrase(PHRASE_C)?)?
+        .identity()?
+        .backup()
+        .to_reference_text()?;
     let missing = format!("s3://mock/bucket/{}", prefix());
     let blocked = prefix();
     let unreadable = format!("s3://mock/bucket/{blocked}");
@@ -2405,7 +2255,7 @@ async fn s3_marker_errors_respect_a_supplied_reference() -> Result<()> {
                 target,
                 &reference,
                 None,
-                || Ok(Zeroizing::new(testing::OTHER_PHRASE.to_owned())),
+                || Ok(Zeroizing::new(PHRASE_B.to_owned())),
                 crate::engine::recover::CONFIRMED,
             )
             .await;
@@ -2427,8 +2277,7 @@ async fn a_recipient_added_to_a_backup_in_a_bucket_recovers_it() -> Result<()> {
     use crate::engine::{recipients, recover::Recovery};
     use zeroize::Zeroizing;
 
-    const OTHER: &str =
-        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    use recipients::tests::PHRASE_B as OTHER;
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
@@ -2446,35 +2295,13 @@ async fn a_recipient_added_to_a_backup_in_a_bucket_recovers_it() -> Result<()> {
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    let request = || -> Result<RunBackupRequest> {
-        Ok(RunBackupRequest {
-            label: None,
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: crate::utils::stat::Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            carry_unmounted: None,
-            allow_absent: false,
-            temp_dir: None,
-            progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-        })
-    };
+
+    let request = || run_request(&cfg);
     run(request()?).await?;
 
-    let their_key = crate::utils::crypto::content_keypair(&bip39::Mnemonic::parse_in_normalized(
-        bip39::Language::English,
-        OTHER,
-    )?)?;
     let added = recipients::add(
         (&cfg, "t"),
-        &crate::utils::recipient::recipient_string(&their_key.1),
+        &recipients::tests::string_of(OTHER)?,
         Box::new({
             let phrase = phrase.clone();
             move || Ok(Zeroizing::new(phrase))
@@ -2675,26 +2502,8 @@ async fn an_s3_destination_witnesses_a_recovery_from_a_disk() -> Result<()> {
         destinations: vec![disk.to_string_lossy().into_owned(), target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    let run_once = || -> Result<_> {
-        Ok(run(RunBackupRequest {
-            label: None,
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: crate::utils::stat::Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            carry_unmounted: None,
-            allow_absent: false,
-            temp_dir: None,
-            progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-        }))
-    };
+
+    let run_once = || -> Result<_> { Ok(run(run_request(&cfg)?)) };
     run_once()?.await?;
     let recover = |host: &str, seen: Arc<Mutex<Option<Trusted>>>| -> Result<_> {
         let other = tmp.path().join(host);
@@ -2780,33 +2589,16 @@ async fn a_head_published_during_the_marker_read_after_the_answer_is_seen() -> R
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
+
     for payload in [b"one", b"two"] {
         std::fs::write(src.join("a"), payload)?;
-        run(RunBackupRequest {
-            label: None,
-            name: "t".to_string(),
-            config_dir: cfg.clone(),
-            ignore_rules: IgnoreRules::backupignore_only(),
-            dry_run: false,
-            rehash: false,
-            unchecked: crate::utils::stat::Unchecked::NONE,
-            accept_unmounted: Vec::new(),
-            carry_unmounted: None,
-            allow_absent: false,
-            temp_dir: None,
-            progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
-            lock: CatalogLock::try_acquire(&cfg, "t")?,
-        })
-        .await?;
+        run(run_request(&cfg)?).await?;
     }
     // Head 2 is taken away, to come back during the first marker read after
     // the answer.
     let head = names_under(&prefix)
         .into_iter()
-        .find(|name| name.ends_with("/heads/2"))
+        .find(|name| name.ends_with("/00000000000000000002"))
         .ok_or_else(|| anyhow!("no second head"))?;
     let bytes = mock::shared()
         .0
@@ -2883,25 +2675,8 @@ async fn a_recovery_reads_the_source_marker_without_a_head_request() -> Result<(
         destinations: vec![target.clone()],
     })?
     .recovery_phrase;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    run(RunBackupRequest {
-        label: None,
-        name: "t".into(),
-        config_dir: cfg.clone(),
-        ignore_rules: IgnoreRules::backupignore_only(),
-        dry_run: false,
-        rehash: false,
-        unchecked: crate::utils::stat::Unchecked::NONE,
-        accept_unmounted: Vec::new(),
-        carry_unmounted: None,
-        allow_absent: false,
-        temp_dir: None,
-        progress: None,
-        naming_key: keys.naming_key.clone(),
-        catalog_key: keys.catalog_key.clone(),
-        lock: CatalogLock::try_acquire(&cfg, "t")?,
-    })
-    .await?;
+
+    run(run_request(&cfg)?).await?;
     let marker = names_under(&prefix)
         .into_iter()
         .find(|name| name.ends_with("/destination"))
@@ -2983,14 +2758,8 @@ async fn a_bucket_with_object_lock_takes_a_backup_with_checksummed_writes() -> R
     })?
     .recovery_phrase;
     run(run_request(&cfg)?).await?;
-    let keys = wkey::cached_keys(&cfg, "t")?;
-    verify(
-        &cfg,
-        "t",
-        Some(CatalogLock::try_acquire(&cfg, "t")?),
-        Some(keys),
-    )
-    .await?;
+
+    verify(&cfg, "t", Some(CatalogLock::try_acquire(&cfg, "t")?)).await?;
 
     let objects = || -> Vec<String> {
         mock::locked()
@@ -3057,8 +2826,8 @@ async fn read_from_locked_bucket(
     phrase: &str,
 ) -> Result<()> {
     crate::engine::status::status(cfg, "t", jiff::Timestamp::now().as_second(), None, None)?;
-    let key = wkey::cached_keys(cfg, "t")?;
-    verify(cfg, "t", None, Some(key)).await?;
+
+    verify(cfg, "t", None).await?;
     restore_version(cfg, phrase, &root.join("out"), None).await?;
     let target = format!("s3://locked/bucket/{prefix}");
     let (generation, _) = SqliteCatalog::open_to_read(&cfg.join("t.db"))?
@@ -3111,11 +2880,7 @@ fn recorded_retention(
 }
 
 fn owed(db: &std::path::Path) -> Result<bool> {
-    Ok(rusqlite::Connection::open(db)?.query_row(
-        "SELECT copies_changed_gen > catalog_gen FROM Generations",
-        [],
-        |row| row.get(0),
-    )?)
+    Ok(publication_owed(db)?.into_iter().any(|owed| owed))
 }
 
 /// A destination's explicit retention goes on every archival object created
@@ -3159,20 +2924,12 @@ async fn an_explicit_retention_is_on_every_archival_object_and_its_change_is_owe
     assert!(!owed(&db)?);
     retention_edit(&cfg, vec![(target.clone(), Some(thirty))])?;
     assert!(!owed(&db)?, "an identical setting owes nothing");
-    let shown = retention_edit(&cfg, vec![(target.clone(), Some(sixty))])?;
-    assert!(owed(&db)?, "a changed setting is owed a publication");
+    let generation = SqliteCatalog::open_to_read(&db)?.catalog_generation()?;
+    retention_edit(&cfg, vec![(target.clone(), Some(sixty))])?;
+    assert!(SqliteCatalog::open_to_read(&db)?.catalog_generation()? > generation);
+    assert!(!owed(&db)?, "edit publishes the changed setting");
     assert_eq!(recorded_retention(&db)?, Some(sixty));
-    drop(shown);
-    let dest = SqliteCatalog::open_to_read(&db)?
-        .destinations()?
-        .first()
-        .ok_or_else(|| anyhow!("no destination"))?
-        .id;
-    run_stopped_at(
-        &cfg,
-        [crate::engine::publish::paged_testing::Event::Manifest(dest)],
-    )
-    .await?;
+    run_stopped_at(&cfg, "manifest").await?;
     let pending = pending_heads(&db)?;
     let [(old, _)] = pending.as_slice() else {
         return Err(anyhow!("no stopped publication: {pending:?}"));
@@ -3180,7 +2937,10 @@ async fn an_explicit_retention_is_on_every_archival_object_and_its_change_is_owe
     let at_stop = stored_under(&prefix);
     retention_edit(&cfg, vec![(target, None)])?;
     assert_eq!(recorded_retention(&db)?, None);
-    assert_eq!(pending_heads(&db)?, pending);
+    assert!(
+        pending_heads(&db)?.is_empty(),
+        "edit resumes the stopped head"
+    );
     std::fs::write(src.join("b"), b"after clearing the retention")?;
     let outcome = run(run_request(&cfg)?).await?;
     assert!(outcome.destinations.iter().any(|dest| dest.sealed));
@@ -3196,7 +2956,7 @@ async fn an_explicit_retention_is_on_every_archival_object_and_its_change_is_owe
             // The mock records explicit headers, not the inherited bucket
             // default. It still requires checksums on all these writes.
             assert_eq!(*held, (None, None), "{name}");
-            resumed_head |= name.ends_with(&format!("/heads/{old}"));
+            resumed_head |= name.ends_with(&format!("/{old:020}"));
         }
     }
     assert!(resumed_head, "the stopped head was not sent");
@@ -3374,7 +3134,7 @@ fn retentions(db: &std::path::Path) -> Result<Retentions> {
 fn pending_heads(db: &std::path::Path) -> Result<Vec<(i64, i64)>> {
     let conn = rusqlite::Connection::open(db)?;
     let mut stmt = conn.prepare(
-        "SELECT gen, dest_id FROM PublicationHeads WHERE state = 'pending' ORDER BY dest_id",
+        "SELECT gen, dest_id FROM Format1PublicationHeads WHERE state = 'pending' ORDER BY dest_id",
     )?;
     let rows = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -3393,24 +3153,17 @@ fn publication_owed(db: &std::path::Path) -> Result<Vec<bool>> {
 }
 
 /// A run of `t` that is stopped when its publication reaches `stop`.
-async fn run_stopped_at<const N: usize>(
-    cfg: &std::path::Path,
-    stops: [crate::engine::publish::paged_testing::Event; N],
-) -> Result<()> {
-    use crate::engine::publish::paged_testing::with_hook;
-    let outcome = with_hook(
-        move |event| {
-            anyhow::ensure!(!stops.contains(&event), "stopped at {event:?}");
-            Ok(())
-        },
-        run(run_request(cfg)?),
-    )
-    .await;
-    match outcome {
-        Err(err) if format!("{err:#}").contains("stopped at") => Ok(()),
-        Err(err) => Err(err),
-        Ok(_) => Err(anyhow!("the run was not stopped")),
+async fn run_stopped_at(cfg: &std::path::Path, at: &'static str) -> Result<()> {
+    let result = crate::engine::format1::with_stop(at, run(run_request(cfg)?)).await?;
+    let stopped = format!("Stopped at {at}");
+    assert_ne!(result.destinations, Vec::new());
+    for dest in &result.destinations {
+        assert!(
+            matches!(&dest.outcome, DestinationOutcome::Failed(why) if why.contains(&stopped)),
+            "{dest:?}"
+        );
     }
+    Ok(())
 }
 
 /// The retention of each row of the catalog recovered from `from` at
@@ -3449,10 +3202,7 @@ async fn recovered_retentions(
 /// edit that fails inside its transaction changes nothing.
 #[tokio::test]
 async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered() -> Result<()> {
-    use crate::{
-        engine::publish::paged_testing::Event,
-        storage::{retention::Retention, s3::protection::RetentionMode},
-    };
+    use crate::storage::{retention::Retention, s3::protection::RetentionMode};
     let tmp = crate::engine::testing::TempRoot::new()?;
     let cfg = tmp.path().join("cfg");
     let src = tmp.path().join("src");
@@ -3484,7 +3234,7 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
 
     // Stopped with both heads of the first generation written and acknowledged
     // nowhere: both destinations have it pending.
-    run_stopped_at(&cfg, [Event::Head(a.id), Event::Head(b.id)]).await?;
+    run_stopped_at(&cfg, "head").await?;
     let pending = pending_heads(&db)?;
     let [(old, _), (same, _)] = pending.as_slice() else {
         return Err(anyhow!("{pending:?}"));
@@ -3492,7 +3242,7 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
     assert_eq!(old, same);
     let old = *old;
     let at_stop = stored_under(&pa);
-    let head = format!("/heads/{old}");
+    let head = format!("/{old:020}");
     let Some((_, (_, (_, until)))) = at_stop.iter().find(|(name, _)| name.ends_with(&head)) else {
         return Err(anyhow!("the old head is not at a: {:?}", at_stop.keys()));
     };
@@ -3502,27 +3252,8 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
     // stays as it was made.
     let thirties = vec![(ta.clone(), Some(thirty)), (tb.clone(), Some(thirty))];
     assert_eq!(retentions(&db)?, thirties);
-    retention_edit(&cfg, vec![(ta.clone(), Some(sixty))])?;
-    assert!(owed(&db)?);
     let edited = vec![(ta.clone(), Some(sixty)), (tb.clone(), Some(thirty))];
-    assert_eq!(retentions(&db)?, edited);
-    assert_eq!(pending_heads(&db)?, pending);
-
-    // Resumed, the old generation is acknowledged at a, and the edit is
-    // still owed there.
-    std::fs::write(
-        src.join("b.bin"),
-        incompressible(b"after the edit", 300_000),
-    )?;
-    run_stopped_at(&cfg, [Event::Acknowledged(a.id)]).await?;
-    let status = SqliteCatalog::open_to_read(&db)?.status()?;
-    let at_a = status
-        .destinations
-        .iter()
-        .find(|destination| destination.dest_id == a.id)
-        .ok_or_else(|| anyhow!("no status of a"))?;
-    assert_eq!(at_a.publication.credited_gen, Some(u64::try_from(old)?));
-    assert!(at_a.publication.owed, "{:?}", at_a.publication);
+    edit_while_stopped((&cfg, &src), &ta, &edited, &pending, a.id, old).await?;
     let mid_b = stored_under(&pb);
 
     let result = run(run_request(&cfg)?).await?;
@@ -3564,6 +3295,68 @@ async fn a_retention_edited_while_a_publication_is_stopped_is_owed_and_recovered
     }
 
     an_edit_that_changes_nothing_or_fails_changes_nothing(&cfg, &ta, &edited)
+}
+
+async fn edit_while_stopped(
+    (cfg, src): (&std::path::Path, &std::path::Path),
+    target: &str,
+    edited: &Retentions,
+    pending: &[(i64, i64)],
+    id: i64,
+    old: i64,
+) -> Result<()> {
+    let db = cfg.join("t.db");
+    let sixty = edited
+        .first()
+        .and_then(|(_, setting)| *setting)
+        .ok_or_else(|| anyhow!("missing retention setting"))?;
+    let raw = rusqlite::Connection::open(&db)?;
+    raw.execute_batch(
+        "CREATE TRIGGER stop_ack BEFORE UPDATE OF state ON Format1PublicationHeads
+        WHEN new.state='acknowledged' BEGIN SELECT RAISE(ABORT, 'pause acknowledgment'); END;",
+    )?;
+    let edit = retention_edit(cfg, vec![(target.to_owned(), Some(sixty))])?;
+    assert!(
+        edit.warnings
+            .iter()
+            .any(|warning| warning.contains("pause acknowledgment")),
+        "{:?}",
+        edit.warnings
+    );
+    raw.execute_batch("DROP TRIGGER stop_ack")?;
+    assert!(owed(&db)?);
+    assert_eq!(&retentions(&db)?, edited);
+    assert_eq!(pending_heads(&db)?, pending);
+
+    // Resumed, the old generation is acknowledged at a, and the edit is
+    // still owed there.
+    std::fs::write(
+        src.join("b.bin"),
+        incompressible(b"after the edit", 300_000),
+    )?;
+    // Stop after settlement, before a newer generation can settle the edit.
+    raw.execute_batch(
+        "CREATE TRIGGER stop_new BEFORE INSERT ON Format1Publications
+        BEGIN SELECT RAISE(ABORT, 'pause next generation'); END;",
+    )?;
+    let result = run(run_request(cfg)?).await;
+    raw.execute_batch("DROP TRIGGER stop_new")?;
+    let err = result
+        .err()
+        .ok_or_else(|| anyhow!("reserved a new generation"))?;
+    assert!(
+        format!("{err:#}").contains("pause next generation"),
+        "{err:#}"
+    );
+    let status = SqliteCatalog::open_to_read(&db)?.status()?;
+    let at_a = status
+        .destinations
+        .iter()
+        .find(|destination| destination.dest_id == id)
+        .ok_or_else(|| anyhow!("no status of a"))?;
+    assert_eq!(at_a.publication.credited_gen, Some(u64::try_from(old)?));
+    assert!(at_a.publication.owed, "{:?}", at_a.publication);
+    Ok(())
 }
 
 /// An identical edit of the retention of `target` owes nothing, and one that
@@ -3648,7 +3441,7 @@ async fn a_recovered_catalog_keeps_the_retention_of_every_row() -> Result<()> {
         rusqlite::params![mirror, other],
     )?;
     drop(conn);
-    let result = run(run_request(&cfg)?).await?;
+    let result = refused_run(&cfg).await?;
     assert!(
         result
             .destinations
@@ -3745,7 +3538,7 @@ async fn a_default_raised_at_the_bucket_refuses_that_destination_at_admission() 
         ));
         std::fs::write(src.join("a.txt"), format!("changed for {mode}"))?;
         let sent = mock::raised().state().log.len();
-        let result = run(run_request(&cfg)?).await?;
+        let result = refused_run(&cfg).await?;
         let refused = report_of(&result, &raised)?;
         let DestinationOutcome::Failed(why) = &refused.outcome else {
             return Err(anyhow!("{refused:?}"));

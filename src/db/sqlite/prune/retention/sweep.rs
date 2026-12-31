@@ -20,10 +20,6 @@ const DELETE_MANIFEST: &str = "DELETE FROM ContentChunks WHERE content_id = ?1 A
     SELECT seq FROM ContentChunks WHERE content_id = ?1 LIMIT ?2
 )";
 
-const DELETE_WRAPS: &str = "DELETE FROM KeyWraps WHERE key_id = ?1 AND recipient_id IN (
-    SELECT recipient_id FROM KeyWraps WHERE key_id = ?1 LIMIT ?2
-)";
-
 pub(super) fn history(tx: &Transaction<'_>) -> Result<bool> {
     crate::db::sqlite::images::expiry::retention(tx)?;
     let mut changed = false;
@@ -101,7 +97,14 @@ pub(super) fn unreferenced(tx: &Transaction<'_>) -> Result<bool> {
          )",
         [],
     )? != 0;
-    changed |= delete_children(tx, "SELECT key_id FROM Keys WHERE retired", DELETE_WRAPS)?;
+    pages(tx, "Keys", "key_id", |first, last| {
+        let ids=tx.prepare_cached("SELECT key_id FROM Keys WHERE key_id BETWEEN ? AND ? AND NOT EXISTS(SELECT 1 FROM Encodings e WHERE e.key_id=Keys.key_id)")?.query_map(params![first,last],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        changed |= !ids.is_empty();
+        for key in ids {
+            super::super::super::packs::drop_unused_key(tx, key)?;
+        }
+        Ok(())
+    })?;
     Ok(changed || lost != 0)
 }
 
@@ -166,13 +169,6 @@ const SWEEP: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
-        "Keys",
-        "key_id",
-        &["UPDATE Keys SET retired = 1 WHERE key_id BETWEEN ?1 AND ?2
-           AND retired = 0 AND kind = 'pack'
-           AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = Keys.key_id)"],
-    ),
-    (
         "Chunks",
         "chunk_id",
         &["DELETE FROM Chunks WHERE chunk_id BETWEEN ?1 AND ?2
@@ -189,11 +185,7 @@ fn retention_child_deletes_bound_the_keys_before_collecting_rowids() -> Result<(
     let dir = tempfile::tempdir()?;
     let catalog = SqliteCatalog::initialize(&dir.path().join("catalog.db"))?;
     let conn = catalog.pool.get()?;
-    for sql in EXPIRED_CHILDREN
-        .iter()
-        .copied()
-        .chain([DELETE_MANIFEST, DELETE_WRAPS])
-    {
+    for sql in EXPIRED_CHILDREN.iter().copied().chain([DELETE_MANIFEST]) {
         let mut stmt = conn.prepare(&format!("EXPLAIN {sql}"))?;
         let mut rows = stmt.query(params![1, CHILD_PAGE])?;
         let mut limit_register = None;

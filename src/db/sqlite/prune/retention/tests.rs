@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::sqlite::PagedPublication;
+use crate::db::sqlite::tests::{credit, test_writer};
 use anyhow::Context;
 use std::os::unix::ffi::OsStrExt;
 use tempfile::NamedTempFile;
@@ -7,11 +7,11 @@ use tempfile::NamedTempFile;
 mod randomized;
 
 const FIXTURE: &str = "
-    UPDATE Generations SET catalog_gen = 5;
+
     INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
-        (1, 'filesystem', '/one', randomblob(16), 5, zeroblob(32)),
-        (2, 'filesystem', '/two', randomblob(16), 5, zeroblob(32));
-    UPDATE DestinationAttempts SET acked_gen = 5, acked_state_digest = zeroblob(32) WHERE dest_id IN (1, 2);
+        (1, 'filesystem', '/one', randomblob(16), 0, NULL),
+        (2, 'filesystem', '/two', randomblob(16), 0, NULL);
+
 
     INSERT INTO Versions (version_id, scanned_at, completed_at, created_gen, needs_gen, system)
     VALUES (1, 30, 30, 1, 1, 'linux'), (2, 100, 100, 2, 2, 'linux'),
@@ -37,29 +37,47 @@ const FIXTURE: &str = "
     INSERT INTO StatCache (entry_id, size, mtime_ns, ctime_ns, ino, dev, nlink, racy, weak)
     VALUES (4, 0, 0, 0, 1, 1, 1, 0, 0), (5, 3, 0, 0, 2, 1, 1, 0, 0);
 
-    INSERT INTO Keys (key_id, ident, kind)
-    SELECT value, randomblob(16), 'pack' FROM json_each('[1,2,3,4]');
-    INSERT INTO KeyWraps SELECT key_id, recipient_id, zeroblob(32), zeroblob(61)
-    FROM Keys CROSS JOIN Recipients;
+    INSERT INTO SessionIdents VALUES(zeroblob(16));
+    INSERT INTO Sessions VALUES(1,zeroblob(16),1,1,1);
+    INSERT INTO Keys (key_id, ident, session_id)
+    SELECT value, randomblob(16), 1 FROM json_each('[1,2,3,4]');
+    INSERT INTO SessionWraps SELECT 1,recipient_id,zeroblob(1120),zeroblob(48) FROM Recipients;
     INSERT INTO Encodings VALUES
-       (1, 1, 1, 0, 0, 21, randomblob(32)), (2, 2, 1, 1, 0, 21, randomblob(32)),
-       (3, 3, 2, 0, 0, 21, randomblob(32)), (4, 1, 3, 0, 0, 21, randomblob(32)),
-       (5, 5, 4, 0, 0, 21, randomblob(32));
+       (1, 1, 1, 0, 0, 19, randomblob(32)), (2, 2, 1, 1, 0, 19, randomblob(32)),
+       (3, 3, 2, 0, 0, 19, randomblob(32)), (4, 1, 3, 0, 0, 19, randomblob(32)),
+       (5, 5, 4, 0, 0, 19, randomblob(32));
     INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
-       (1, randomblob(32), 58, 58), (2, randomblob(32), 58, 58), (3, randomblob(32), 37, 37),
-       (4, randomblob(32), 37, 37);
+       (1, randomblob(32), 56, 54), (2, randomblob(32), 56, 54), (3, randomblob(32), 36, 35),
+       (4, randomblob(32), 36, 35);
     INSERT INTO PackEntries VALUES
-       (1, 16, 1), (1, 37, 2), (2, 16, 2), (2, 37, 3), (3, 16, 4), (4, 16, 3);
+       (1, 16, 1), (1, 35, 2), (2, 16, 2), (2, 35, 3), (3, 16, 4), (4, 16, 3);
     INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen) VALUES
        (1, 1, 'verified', 3), (2, 1, 'uploaded', 2), (3, 2, 'uploaded', 4);
     INSERT INTO WriteIntents (pack_id, dest_id, state, attempt) VALUES (4, 1, 'conflict', 1);
 ";
 
 fn fixture() -> Result<(tempfile::TempDir, SqliteCatalog)> {
+    fixture_at(true)
+}
+fn fixture_at(credited: bool) -> Result<(tempfile::TempDir, SqliteCatalog)> {
     let dir = tempfile::tempdir()?;
     let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
-    catalog.save_public_key(&x25519_dalek::PublicKey::from([3; 32]))?;
+    catalog.save_definition(
+        test_writer()?,
+        &[],
+        &[],
+        &[],
+        &std::collections::BTreeMap::default(),
+        &[],
+    )?;
     catalog.pool.get()?.execute_batch(FIXTURE)?;
+    if credited {
+        for id in [1, 2] {
+            credit(&catalog, id, 5)?;
+        }
+    } else {
+        crate::db::sqlite::tests::raise_generation(&catalog, 5)?;
+    }
     catalog.check()?;
     Ok((dir, catalog))
 }
@@ -106,7 +124,9 @@ fn use_chunk_only_through_attribute(catalog: &SqliteCatalog) -> Result<()> {
     let size = i64::try_from(INLINE + 1)?;
     db.execute("UPDATE Chunks SET size = ?1 WHERE chunk_id = 1", [size])?;
     db.execute("UPDATE Contents SET size = ?1 WHERE content_id = 1", [size])?;
-    let length = i64::try_from(crate::utils::chunk::framed_len(usize::try_from(size)?))?;
+    let length = i64::try_from(
+        crate::format1::sealed_stream::StreamLength::from_plain(u64::try_from(size)?)?.sealed(),
+    )?;
     db.execute(
         "UPDATE Encodings SET enc_len = ?1 WHERE chunk_id = 1",
         [length],
@@ -116,12 +136,18 @@ fn use_chunk_only_through_attribute(catalog: &SqliteCatalog) -> Result<()> {
         [length],
     )?;
     db.execute(
-        "UPDATE Packs SET len = 37 + ?1, body_len = 37 + ?1 WHERE pack_id = 1",
-        [length],
+        "UPDATE Packs SET len = ?2, body_len = 35 + ?1 WHERE pack_id = 1",
+        params![
+            length,
+            i64::try_from(crate::format1::padding::padme(u64::try_from(35 + length)?)?)?
+        ],
     )?;
     db.execute(
-        "UPDATE Packs SET len = 16 + ?1, body_len = 16 + ?1 WHERE pack_id = 3",
-        [length],
+        "UPDATE Packs SET len = ?2, body_len = 16 + ?1 WHERE pack_id = 3",
+        params![
+            length,
+            i64::try_from(crate::format1::padding::padme(u64::try_from(16 + length)?)?)?
+        ],
     )?;
     let digest = db.query_one("SELECT hash FROM Chunks WHERE chunk_id = 1", [], |row| {
         row.get(0)
@@ -151,9 +177,9 @@ fn use_chunk_only_through_attribute(catalog: &SqliteCatalog) -> Result<()> {
 fn catalog_check_refuses_a_raw_encoding_with_a_contiguous_but_wrong_length() -> Result<()> {
     let (_dir, catalog) = fixture()?;
     let db = catalog.pool.get()?;
-    db.execute("UPDATE Encodings SET enc_len = 20 WHERE enc_id = 4", [])?;
+    db.execute("UPDATE Encodings SET enc_len = 18 WHERE enc_id = 4", [])?;
     db.execute(
-        "UPDATE Packs SET len = 36, body_len = 36 WHERE pack_id = 3",
+        "UPDATE Packs SET len = 36, body_len = 34 WHERE pack_id = 3",
         [],
     )?;
     let error = catalog
@@ -230,6 +256,39 @@ fn giving_up_a_chunk_does_not_authorize_a_pack_delete() -> Result<()> {
             [2]
         );
         assert_eq!(integers(&db, "SELECT chunk_id FROM LostChunks")?, [1]);
+    }
+    Ok(())
+}
+
+#[test]
+fn loss_exception_requires_both_published_witnesses_and_a_current_row() -> Result<()> {
+    for (published, current, permitted) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let (dir, catalog) = fixture()?;
+        let db = catalog.pool.get()?;
+        if current {
+            crate::db::sqlite::contents::accept_loss(&db, 1, 42)?;
+        }
+        let (_scratch, mark) = plan(dir.path(), &catalog)?;
+        if published {
+            mark.conn
+                .execute("INSERT INTO mark.Accepted VALUES(2,1)", [])?;
+        }
+        let result = mark
+            .check_witnesses(|dest, _, pack| Ok((dest, pack.id) != (2, 3)))?
+            .commit();
+        assert_eq!(result.is_ok(), permitted, "{result:?}");
+        assert_eq!(
+            db.query_one(
+                "SELECT state FROM PackCopies WHERE dest_id=2 AND pack_id=3",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "uploaded"
+        );
     }
     Ok(())
 }
@@ -381,7 +440,6 @@ fn a_present_pack_covers_expired_encodings_even_when_their_keys_and_chunks_are_g
     let db = catalog.pool.get()?;
     // Chunk 3 is in two present packs and has no entry that uses its bytes.
     db.execute("DELETE FROM Chunks WHERE chunk_id = 3", [])?;
-    db.execute("DELETE FROM KeyWraps WHERE key_id = 2", [])?;
     db.execute("DELETE FROM Keys WHERE key_id = 2", [])?;
     catalog.check()?;
     db.execute_batch(
@@ -398,14 +456,26 @@ fn a_present_pack_covers_expired_encodings_even_when_their_keys_and_chunks_are_g
 
 #[test]
 fn a_scan_does_not_revive_an_expired_encoding_with_a_missing_key() -> Result<()> {
-    scan_reuses_bytes_without_reviving_the_expired_encoding(
-        "DELETE FROM KeyWraps WHERE key_id = 2;
-         DELETE FROM Keys WHERE key_id = 2;",
-    )
+    scan_reuses_bytes_without_reviving_the_expired_encoding("DELETE FROM Keys WHERE key_id = 2;")
 }
 
-const EXPIRED_SHORT_ENCODING: &str = "UPDATE Encodings SET enc_len = 20 WHERE enc_id = 3;
-     UPDATE Packs SET len = len - 1, body_len = body_len - 1 WHERE pack_id IN (2, 4);";
+const EXPIRED_SHORT_ENCODING: &str = "UPDATE Encodings SET enc_len = 18 WHERE enc_id = 3;
+     UPDATE Packs SET body_len = body_len - 1 WHERE pack_id IN (2, 4);";
+
+fn enlarge_fixture_encoding(db: &Connection) -> Result<()> {
+    for id in [2, 4] {
+        let n:i64=db.query_one("SELECT p.body_len-19+e.enc_len FROM Packs p,Encodings e WHERE p.pack_id=? AND e.enc_id=3",[id],|r|r.get(0))?;
+        db.execute(
+            "UPDATE Packs SET body_len=?1,len=?2 WHERE pack_id=?3",
+            params![
+                n,
+                i64::try_from(crate::format1::padding::padme(u64::try_from(n)?)?)?,
+                id
+            ],
+        )?;
+    }
+    Ok(())
+}
 
 #[test]
 fn verification_and_repair_ignore_chunks_selected_only_by_an_unfinished_version() -> Result<()> {
@@ -418,7 +488,7 @@ fn verification_and_repair_ignore_chunks_selected_only_by_an_unfinished_version(
             INLINE,
             catalog::{Item, write},
         },
-        chunk::{ChunkHash, framed_len},
+        chunk::ChunkHash,
         hash::ContentId,
     };
 
@@ -447,13 +517,11 @@ fn verification_and_repair_ignore_chunks_selected_only_by_an_unfinished_version(
             )?;
             db.execute(
                 "UPDATE Encodings SET enc_len = ?1 WHERE enc_id = 3",
-                [i64::try_from(framed_len(size))?],
+                [i64::try_from(
+                    crate::format1::sealed_stream::StreamLength::from_plain(size as u64)?.sealed(),
+                )?],
             )?;
-            db.execute_batch(
-                "UPDATE Packs SET len = body_len - 21 + (SELECT enc_len FROM Encodings WHERE enc_id = 3),
-                    body_len = body_len - 21 + (SELECT enc_len FROM Encodings WHERE enc_id = 3)
-                 WHERE pack_id IN (2, 4);",
-            )?;
+            enlarge_fixture_encoding(&db)?;
             let data = write(&[Item {
                 kind: 1,
                 name: b"user.attr",
@@ -547,10 +615,11 @@ fn scan_reuses_bytes_without_reviving_the_expired_encoding(damage: &str) -> Resu
     let key = db.query_one("SELECT ident FROM Keys WHERE key_id = 4", [], |row| {
         row.get(0)
     })?;
-    let intents = catalog.propose_pack(
+    let intents = catalog.propose_test_pack(
         &PackProposal {
             hash: pack,
-            len: 37,
+            body_len: 35,
+            len: 36,
             entries: vec![PackEntry {
                 chunk: hash,
                 size: 3,
@@ -558,9 +627,9 @@ fn scan_reuses_bytes_without_reviving_the_expired_encoding(damage: &str) -> Resu
                 seq: 1,
                 codec: 0,
                 offset: 16,
-                digest: BlobDigest::of(&[0; 21]),
+                digest: BlobDigest::of(&[0; 19]),
             }],
-            wraps: vec![],
+            keys: None,
         },
         &lacking,
     )?;
@@ -605,37 +674,20 @@ fn scan_reuses_bytes_without_reviving_the_expired_encoding(damage: &str) -> Resu
 
 #[test]
 fn recovery_discards_an_expired_identity_with_an_incompatible_encoding_length() -> Result<()> {
-    use crate::{db::sqlite::RecoveredFrom, utils::hash::BlobDigest};
-
     let (_dir, catalog) = fixture()?;
     let db = catalog.pool.get()?;
     db.execute_batch(EXPIRED_SHORT_ENCODING)?;
     catalog.check()?;
-    let ident = db.query_one(
-        "SELECT ident FROM Destinations WHERE dest_id = 1",
-        [],
-        |row| row.get(0),
-    )?;
-    catalog.adopt_recovered(
-        &RecoveredFrom {
-            ident,
-            target: "/one",
-            aliases: &[],
-            generation: 6,
-            head_digest: [1; 32],
-            manifest: BlobDigest::of(b"manifest"),
-            image_commitment: [2; 32],
-            latest_version: 6,
-        },
-        std::iter::empty(),
-    )?;
+    let tx = db.unchecked_transaction()?;
+    crate::db::sqlite::contents::discard_unusable_expired_chunks(&tx)?;
+    tx.commit()?;
     assert_eq!(
         integers(&db, "SELECT chunk_id FROM Chunks WHERE chunk_id = 3")?,
         [] as [i64; 0],
     );
     assert_eq!(
         integers(&db, "SELECT enc_len FROM Encodings WHERE enc_id = 3")?,
-        [20]
+        [18]
     );
     assert_eq!(
         integers(
@@ -652,7 +704,7 @@ fn the_retention_sweep_preserves_numbers_from_unreferenced_encodings() -> Result
     let (dir, catalog) = fixture()?;
     let db = catalog.pool.get()?;
     db.execute(
-        "INSERT INTO Encodings VALUES (6, 13, 11, 0, 0, 21, zeroblob(32))",
+        "INSERT INTO Encodings VALUES (6, 13, 11, 0, 0, 19, zeroblob(32))",
         [],
     )?;
     let scratch = NamedTempFile::new_in(dir.path())?;
@@ -684,7 +736,6 @@ fn the_retention_sweep_preserves_numbers_from_unreferenced_encodings() -> Result
 fn end_of_pack_coverage_checks_the_body_extent() -> Result<()> {
     let (_dir, catalog) = fixture()?;
     let db = catalog.pool.get()?;
-    db.execute("UPDATE Packs SET len = len + 1 WHERE pack_id = 1", [])?;
     catalog.check()?;
     db.execute("UPDATE Packs SET body_len = len WHERE pack_id = 1", [])?;
     let error = catalog
@@ -720,12 +771,12 @@ fn swept_working_numbers_are_never_given_out_again() -> Result<()> {
         (
             "Encodings",
             "enc_id",
-            "(chunk_id, key_id, seq, codec, enc_len, enc_hash) VALUES (1, 1, 0, 0, 21, zeroblob(32))",
+            "(chunk_id, key_id, seq, codec, enc_len, enc_hash) VALUES (1, 1, 0, 0, 19, zeroblob(32))",
         ),
         (
             "Packs",
             "pack_id",
-            "(hash, len, body_len) VALUES (zeroblob(32), 37, 37)",
+            "(hash, len, body_len) VALUES (zeroblob(32), 36, 35)",
         ),
     ] {
         let insert = format!("INSERT INTO {table} {values} RETURNING {column}");
@@ -811,8 +862,8 @@ fn retention_preserves_intervals_and_pins_and_fills_missing_holdings() -> Result
         ("SELECT content_id FROM ContentMap", &[1]),
         ("SELECT chunk_id FROM Chunks ORDER BY 1", &[1, 2, 3]),
         ("SELECT enc_id FROM Encodings ORDER BY 1", &[1, 2, 3, 4]),
-        ("SELECT key_id FROM KeyWraps ORDER BY 1", &[1, 2, 3]),
-        ("SELECT key_id FROM Keys WHERE retired", &[4]),
+        ("SELECT key_id FROM Keys ORDER BY 1", &[1, 2, 3]),
+        ("SELECT session_id FROM SessionWraps", &[1]),
         (
             "SELECT retired_gen FROM PackCopies WHERE state = 'retiring'",
             &[6],
@@ -937,7 +988,7 @@ fn retention_rolls_back_catalog_writes_if_sqlite_commit_fails() -> Result<()> {
          BEGIN INSERT INTO DeferredFailure VALUES (1); END;",
     )?;
     let before = dir.path().join("before.db");
-    catalog.paged_snapshot_into(&before)?;
+    db.execute("VACUUM INTO ?", [before.to_str().context("snapshot name")?])?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
     let mut marked = marked.check_witnesses(|_, _, _| Ok(true))?;
     marked.finish_proof()?;
@@ -948,7 +999,7 @@ fn retention_rolls_back_catalog_writes_if_sqlite_commit_fails() -> Result<()> {
         .context("deferred foreign key failed to abort retention")?;
     assert!(err.to_string().contains("FOREIGN KEY constraint failed"));
     let after = dir.path().join("after.db");
-    catalog.paged_snapshot_into(&after)?;
+    db.execute("VACUUM INTO ?", [after.to_str().context("snapshot name")?])?;
     assert_eq!(std::fs::read(&before)?, std::fs::read(&after)?);
     Ok(())
 }
@@ -1015,7 +1066,7 @@ fn retention_refuses_format_39_without_changing_it() -> Result<()> {
 
 #[test]
 fn retention_waits_for_a_stopped_first_write_and_retires_it_without_a_head_barrier() -> Result<()> {
-    let (dir, catalog) = fixture()?;
+    let (dir, catalog) = fixture_at(false)?;
     let db = catalog.pool.get()?;
     db.execute_batch(
         "DELETE FROM UnreadRoots;
@@ -1023,8 +1074,6 @@ fn retention_waits_for_a_stopped_first_write_and_retires_it_without_a_head_barri
          DELETE FROM StatCache;
          DELETE FROM Entries;
          UPDATE Versions SET completed_at = NULL;
-         UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL;
-         UPDATE Destinations SET floor_gen = 0, floor_head = NULL;
          DELETE FROM PackCopies WHERE pack_id = 2;
          INSERT INTO WriteIntents (pack_id, dest_id, state, attempt) VALUES (2, 1, 'intended', 2);",
     )?;
@@ -1084,7 +1133,7 @@ fn retention_refuses_a_catalog_change_before_checking_witnesses() -> Result<()> 
 #[test]
 fn retention_checks_generation_capacity_against_the_counter_and_the_floor() -> Result<()> {
     for sql in [
-        "UPDATE Generations SET catalog_gen = ?1",
+        "UPDATE Format1State SET seen_gen = ?1",
         "UPDATE Destinations SET floor_gen = ?1 WHERE dest_id = 2",
     ] {
         let (dir, catalog) = fixture()?;
@@ -1107,75 +1156,59 @@ fn retention_checks_generation_capacity_against_the_counter_and_the_floor() -> R
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The test follows holding and publication state across several runs"
-)]
 fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Result<()> {
     use crate::db::sqlite::ScanRecord;
-    use crate::utils::hash::BlobDigest;
+    // A version held at `a` only, both destinations credited at generation 1.
+    let held_at_one = || -> Result<_> {
+        let (dir, catalog, a, b) = crate::db::sqlite::tests::catalog_with(&["/one", "/two"])?;
+        let version = catalog.create_version()?;
+        catalog.record_scan(
+            &ScanRecord {
+                version,
+                scanned_files: &[],
+                others: &[],
+                unread: &[],
+                mounts: &[],
+                let_go: &[],
+                read_again: &[],
+                admitted: Some(&[a]),
+            },
+            None,
+        )?;
+        for id in [a, b] {
+            credit(&catalog, id, 1)?;
+        }
+        Ok((dir, catalog, a, b))
+    };
 
-    let (dir, catalog, a, b) = crate::db::sqlite::tests::catalog_with(&["/one", "/two"])?;
-    let version = catalog.create_version()?;
-    catalog.record_scan(
-        &ScanRecord {
-            version,
-            scanned_files: &[],
-            others: &[],
-            unread: &[],
-            mounts: &[],
-            let_go: &[],
-            read_again: &[],
-            admitted: Some(&[a]),
-        },
-        None,
-    )?;
-    let reservation = catalog
-        .reserve_paged_generation(0)?
-        .context("no generation")?;
-    let publications = [a, b].map(|dest_id| PagedPublication {
-        dest_id,
-        head: [1; 32],
-        manifest: BlobDigest {
-            len: 512,
-            hash: [2; 32],
-        },
-        state_digest: [3; 32],
-        base: None,
-    });
-    catalog.record_paged_publication(
-        reservation,
-        u64::try_from(version)?,
-        &[4; 32],
-        &publications,
-    )?;
-    for id in [a, b] {
-        catalog.acknowledge(1, id, &[1; 32], std::iter::empty())?;
+    // A reserved generation is never given back, so exhaustion is checked
+    // on a catalog of its own.
+    {
+        let (dir, catalog, a, _) = held_at_one()?;
+        let db = catalog.pool.get()?;
+        crate::db::sqlite::tests::raise_generation(&catalog, GENERATION_MAX)?;
+        let (_scratch, marked) = plan(dir.path(), &catalog)?;
+        let err = marked
+            .commit()
+            .err()
+            .context("holding-only change exceeded capacity")?;
+        assert!(
+            err.to_string()
+                .contains("Prune needs two catalog generations")
+        );
+        assert_eq!(
+            integers(&db, "SELECT dest_id FROM HeldVersions ORDER BY 1")?,
+            [a]
+        );
     }
-    catalog.settle_publications()?;
+
+    let (dir, catalog, a, b) = held_at_one()?;
     let db = catalog.pool.get()?;
     assert_eq!(
         integers(&db, "SELECT dest_id FROM HeldVersions ORDER BY 1")?,
         [a]
     );
     assert_eq!(catalog.owed_publication(&[a, b])?, [] as [i64; 0]);
-
-    db.execute("UPDATE Generations SET catalog_gen = ?1", [GENERATION_MAX])?;
-    let (_scratch, marked) = plan(dir.path(), &catalog)?;
-    let err = marked
-        .commit()
-        .err()
-        .context("holding-only change exceeded capacity")?;
-    assert!(
-        err.to_string()
-            .contains("Prune needs two catalog generations")
-    );
-    assert_eq!(
-        integers(&db, "SELECT dest_id FROM HeldVersions ORDER BY 1")?,
-        [a]
-    );
-
-    db.execute("UPDATE Generations SET catalog_gen = 1", [])?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
     marked.commit()?;
     assert_eq!(
@@ -1191,22 +1224,14 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
     );
     assert_eq!(catalog.owed_publication(&[a, b])?, [a, b]);
 
-    let reservation = catalog
-        .reserve_paged_generation(1)?
-        .context("no generation")?;
-    catalog.record_paged_publication(
-        reservation,
-        u64::try_from(version)?,
-        &[4; 32],
-        &publications,
-    )?;
     for id in [a, b] {
-        catalog.acknowledge(2, id, &[1; 32], std::iter::empty())?;
+        credit(&catalog, id, 2)?;
     }
-    catalog.settle_publications()?;
     assert_eq!(catalog.owed_publication(&[a, b])?, [a, b]);
-    acknowledge_generation(&catalog, 3, version, &publications, [a, b])?;
-    db.execute("UPDATE Generations SET catalog_gen = ?1", [GENERATION_MAX])?;
+    for id in [a, b] {
+        credit(&catalog, id, 3)?;
+    }
+    crate::db::sqlite::tests::raise_generation(&catalog, GENERATION_MAX)?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;
     marked.commit()?;
     assert_eq!(catalog.owed_publication(&[a, b])?, [] as [i64; 0]);
@@ -1217,29 +1242,6 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
         )?,
         [2, 2]
     );
-    Ok(())
-}
-
-fn acknowledge_generation(
-    catalog: &SqliteCatalog,
-    generation: u64,
-    version: i64,
-    publications: &[PagedPublication],
-    destinations: [i64; 2],
-) -> Result<()> {
-    let reservation = catalog
-        .reserve_paged_generation(generation - 1)?
-        .context("no generation")?;
-    catalog.record_paged_publication(
-        reservation,
-        u64::try_from(version)?,
-        &[4; 32],
-        publications,
-    )?;
-    for id in destinations {
-        catalog.acknowledge(generation, id, &[1; 32], std::iter::empty())?;
-    }
-    catalog.settle_publications()?;
     Ok(())
 }
 
@@ -1314,23 +1316,23 @@ fn prune_repack_charges_one_ordered_allowance_across_markers() -> Result<()> {
         "UPDATE Destinations SET ident = CASE dest_id WHEN 1 THEN randomblob(16) ELSE zeroblob(16) END;
          UPDATE Packs SET hash = zeroblob(32) WHERE pack_id = 1;
          INSERT INTO Packs (pack_id, hash, len, body_len) VALUES
-             (5, randomblob(32), 79, 79), (6, randomblob(32), 79, 79), (7, randomblob(32), 58, 58);
+             (5, randomblob(32), 80, 73), (6, randomblob(32), 80, 73), (7, randomblob(32), 56, 54);
          INSERT INTO PackEntries VALUES
-             (5, 16, 1), (5, 37, 4), (5, 58, 3),
-             (6, 16, 1), (6, 37, 2), (6, 58, 3),
-             (7, 16, 1), (7, 37, 2);
+             (5, 16, 1), (5, 35, 4), (5, 54, 3),
+             (6, 16, 1), (6, 35, 2), (6, 54, 3),
+             (7, 16, 1), (7, 35, 2);
          INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen) VALUES
              (1, 2, 'uploaded', 4), (5, 2, 'uploaded', 4),
              (6, 1, 'uploaded', 4), (7, 2, 'uploaded', 4);",
     )?;
     for (allowance, expected) in [
         (0, &[16][..]),
-        (57, &[16][..]),
-        (58, &[16, 21][..]),
-        (115, &[16, 21][..]),
-        (116, &[16, 21, 27][..]),
-        (174, &[11, 16, 21, 27][..]),
-        (253, &[11, 16, 21, 25, 27][..]),
+        (55, &[16][..]),
+        (56, &[16, 21][..]),
+        (111, &[16, 21][..]),
+        (112, &[16, 21, 27][..]),
+        (168, &[11, 16, 21, 27][..]),
+        (248, &[11, 16, 21, 25, 27][..]),
     ] {
         let (_scratch, mut mark) = plan(dir.path(), &catalog)?;
         mark.select_repack(&RepackLimits {
@@ -1353,17 +1355,17 @@ fn prune_repack_charges_one_ordered_allowance_across_markers() -> Result<()> {
 fn repack_dead_share_excludes_padding_but_the_allowance_charges_it() -> Result<()> {
     let (dir, catalog) = fixture()?;
     catalog.pool.get()?.execute_batch(
-        "UPDATE Packs SET len = 158 WHERE pack_id IN (1, 2);
-         INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (5, randomblob(32), 179, 79);
-         INSERT INTO PackEntries VALUES (5, 16, 1), (5, 37, 2), (5, 58, 3);
+        "
+         INSERT INTO Packs (pack_id, hash, len, body_len) VALUES (5, randomblob(32), 80, 73);
+         INSERT INTO PackEntries VALUES (5, 16, 1), (5, 35, 2), (5, 54, 3);
          INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
             VALUES (5, 1, 'uploaded', 4);",
     )?;
     for (threshold, allowance, expected) in [
         (50, 0, &[5][..]),
-        (80, 178, &[1][..]),
-        (80, 179, &[5][..]),
-        (80, 337, &[1, 5][..]),
+        (80, 79, &[1][..]),
+        (80, 80, &[5][..]),
+        (80, 136, &[1, 5][..]),
     ] {
         let (_scratch, mut mark) = plan(dir.path(), &catalog)?;
         mark.select_repack(&RepackLimits {
@@ -1397,6 +1399,6 @@ fn prune_repack_refuses_a_gap_in_a_fully_dead_pack_map() -> Result<()> {
         anyhow::bail!("Accepted a gap in a fully dead pack map");
     };
     assert_eq!(err.to_string(), "Catalog check failed");
-    assert!(format!("{err:#}").contains("Pack 2 has extent at 37, expected 16"));
+    assert!(format!("{err:#}").contains("Pack 2 has extent at 35, expected 16"));
     Ok(())
 }

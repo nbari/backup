@@ -12,7 +12,6 @@ async fn run_and_repair_report_their_own_locked_probe_as_a_warning() -> Result<(
     let prefix = format!("{}.tmp/{}/probe-", fx.prefix, fx.namespace);
     let probes = || matching_uploads(cloud(), &prefix);
     let before = probes();
-    let keys = wkey::cached_keys(&fx.config, "t")?;
     let lock = || CatalogLock::try_acquire(&fx.config, "t");
     let request = || -> Result<_> {
         Ok(RunBackupRequest {
@@ -28,12 +27,10 @@ async fn run_and_repair_report_their_own_locked_probe_as_a_warning() -> Result<(
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
             lock: lock()?,
         })
     };
-    let result = run(request()?).await?;
+    let result = Box::pin(run(request()?)).await?;
     let after_run = probes();
     let warning = |previous: &BTreeSet<String>, now: &BTreeSet<String>, warnings: &[String]| {
         let added = now.difference(previous).collect::<Vec<_>>();
@@ -41,7 +38,7 @@ async fn run_and_repair_report_their_own_locked_probe_as_a_warning() -> Result<(
             if text.contains(&fx.target) && text.contains(name.as_str())));
     };
     warning(&before, &after_run, result.warnings.as_slice());
-    let report = verify(&fx.config, "t", Some(lock()?), Some(keys.clone())).await?;
+    let report = Box::pin(verify(&fx.config, "t", Some(lock()?))).await?;
     assert!(report.troubles.is_empty());
     let after_repair = probes();
     warning(&after_run, &after_repair, &report.probe_warnings);
@@ -107,24 +104,24 @@ async fn locked_resends_acknowledge_the_pending_head_after_a_lost_answer() -> Re
     });
     // The other R2 tests share this bucket while the head PUT keeps losing its answer.
     assert!(RETRY_TIME.scope(RetryTime::new(), fx.run()).await.is_err());
-    let pending = fx.catalog()?.pending_paged_publications()?;
-    let [attempt] = pending.as_slice() else {
-        anyhow::bail!("expected one pending publication: {pending:?}");
-    };
-    let key = format!(
-        "{}/{}/heads/{}",
-        fx.prefix, fx.namespace, attempt.generation
-    );
-    assert!(cloud().state().objects.contains_key(&key));
-
+    let catalog = fx.catalog()?;
+    let (dest, generation, hash): (i64, i64, [u8; 32]) =
+        rusqlite::Connection::open(catalog.db_path())?.query_one(
+            "SELECT dest_id,gen,head_hash FROM Format1PublicationHeads WHERE state='pending'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    let name = crate::engine::prune::testing::name(&catalog, u64::try_from(generation)?)?;
+    let path = format!("{}/{}/{name}", fx.prefix, fx.namespace);
+    assert!(cloud().state().objects.contains_key(&path));
     answers(rule);
     fx.run().await?;
-    let catalog = fx.catalog()?;
-    assert_eq!(catalog.pending_paged_publications()?, []);
-    let retained = catalog.retained_closures(attempt.publication.dest_id)?;
-    assert!(retained.iter().any(|at| at.valid
-        && at.publication.generation == attempt.generation
-        && at.publication.head == attempt.publication.head));
+    assert!(!catalog.has_pending_publication(dest)?);
+    assert!(
+        catalog
+            .prune_witnesses(dest)?
+            .contains(&(u64::try_from(generation)?, hash))
+    );
     Ok(())
 }
 
@@ -213,16 +210,8 @@ async fn prefix_lock() -> Result<(Fixture, impl Fn() -> usize)> {
     fs::write(&fx.file, b"third")?;
     fs::write(fx.file.with_file_name("stable"), b"unchanged")?;
     fx.run().await?;
-    // The two older files share no bytes with the kept version. Refuse
-    // the first pack in dispatch order so the next must still be sent.
-    let mut refuse_first = true;
-    answers(move |request, state| {
-        if deleted_name(request).is_some_and(|name| name.contains("/packs/")) {
-            let locked = std::mem::take(&mut refuse_first);
-            return state.r2_rule(request, |_| locked);
-        }
-        state.r2_rule(request, |key| key.starts_with(&prefix))
-    });
+    // Only the old heads need the first two packs.
+    answers(move |request, state| state.r2_rule(request, |key| key.starts_with(&prefix)));
     let remaining = move || {
         let now = objects(cloud(), &packs);
         retiring
@@ -234,11 +223,11 @@ async fn prefix_lock() -> Result<(Fixture, impl Fn() -> usize)> {
 }
 
 #[tokio::test]
-async fn an_unreadable_locked_closure_does_not_hold_back_a_released_pack() -> Result<()> {
+async fn an_uncovered_locked_head_stops_even_released_pack_deletes() -> Result<()> {
     let _guard = BUCKET.lock().await;
     let (fx, remaining) = prefix_lock().await?;
     fx.prune(None, 1).await?.0?;
-    assert_eq!(remaining(), 1);
+    assert_eq!(remaining(), 2);
     let catalog = fx.catalog()?;
     let dest = catalog
         .destinations()?
@@ -247,17 +236,17 @@ async fn an_unreadable_locked_closure_does_not_hold_back_a_released_pack() -> Re
         .context("R2")?;
     let ident = dest.ident.context("R2 marker")?;
     for intent in catalog.delete_intents_name_page(ident, None, 1000)? {
-        if let ObjectKey::Head(generation) = intent.key {
-            fs::remove_file(fx.config.join(format!(
-                ".t.publish/{}.{}.state",
-                generation.get(),
-                dest.id
-            )))?;
+        if let ObjectKey::Format1Head(path) = intent.key {
+            let name = crate::format1::object_name::HeadName::parse(path.as_str())?;
+            rusqlite::Connection::open(catalog.db_path())?.execute(
+                "DELETE FROM CatalogObjects WHERE dest_id=? AND kind='manifest' AND first_gen=?",
+                rusqlite::params![dest.id, i64::try_from(name.generation.get())?],
+            )?;
         }
     }
     drop(catalog);
 
-    // Only the old heads remain locked. No phrase is available to read their maps.
+    // Unlock the packs but withhold the old heads' coverage.
     answers(|request, state| state.r2_rule(request, |key| key.contains("/heads/")));
     let (result, summary) = fx.prune(None, 0).await?;
     let remote = summary
@@ -273,22 +262,17 @@ async fn an_unreadable_locked_closure_does_not_hold_back_a_released_pack() -> Re
         remote
             .reasons
             .iter()
-            .any(|why| why.starts_with("catalog sweep withheld:")
-                && why.contains("closure of locked head 1")
-                && why.contains("recovery phrase")),
+            .any(|why| why.contains("CatalogObjects")),
         "{summary:?}"
     );
-    assert_eq!(remaining(), 0, "{summary:?}");
-    assert_eq!(
-        (remote.catalog, remote.packs, remote.deferred_packs),
-        (0, 1, 0)
-    );
-    // The kept version is still whole after that pack is gone.
+    assert_eq!(remaining(), 2, "{summary:?}");
+    assert_eq!((remote.catalog, remote.packs), (0, 0));
+    // The kept version is still whole.
     deep_verify_and_restore(&fx, "after-unreadable").await
 }
 
 pub(super) async fn deep_verify_and_restore(fx: &Fixture, slot: &str) -> Result<()> {
-    actions::verify::handle(
+    Box::pin(actions::verify::handle(
         Action::Verify {
             json: false,
             name: "t".into(),
@@ -299,7 +283,7 @@ pub(super) async fn deep_verify_and_restore(fx: &Fixture, slot: &str) -> Result<
             protection: false,
         },
         &GlobalArgs::new(&fx.config, true),
-    )
+    ))
     .await?;
     fx.recover_since(&fx.target, slot, 3).await
 }
@@ -322,13 +306,17 @@ async fn a_prefix_lock_defers_only_locked_deletes_then_deep_verify_and_restore_p
         .find(|at| at.target == fx.target)
         .and_then(|at| at.ident)
         .context("R2 marker")?;
-    let locked = catalog.pending_head_deletes(ident)? + 1;
+    let locked = catalog.pending_head_deletes(ident)?;
     result?;
     assert!(
-        remote.packs == 1
-            && remote.deferred_packs == 1
-            && catalog.pending_pack_deletes(ident)? == 1
-            && remaining() == 1
+        remote.packs == 0
+            && remote.preserved_packs == 2
+            && catalog.pending_pack_deletes(ident)? == 0
+            && remaining() == 2
+            && summary
+                .destinations
+                .iter()
+                .any(|at| at.label != fx.target && at.packs == 2)
             && locked > 1
             && remote.locked.as_ref().is_some_and(|why| why
                 .contains(&format!("{locked} object(s) still locked"))
@@ -336,8 +324,7 @@ async fn a_prefix_lock_defers_only_locked_deletes_then_deep_verify_and_restore_p
         "{summary:?}"
     );
     drop(catalog);
-    // The older heads are still locked on entry to the next cleanup.
-    // They pin catalog objects, not the pack whose lock has expired.
+    // Even unlocked packs must remain readable through the old heads.
     answers(|request, state| state.r2_rule(request, |key| key.contains("/heads/")));
     let (result, summary) = fx.prune(None, 0).await?;
     result?;
@@ -345,13 +332,33 @@ async fn a_prefix_lock_defers_only_locked_deletes_then_deep_verify_and_restore_p
         summary
             .destinations
             .iter()
-            .any(|at| at.label == fx.target && at.packs == 1)
-            && remaining() == 0
-            && fx.catalog()?.pending_head_deletes(ident)? == locked - 1,
+            .any(|at| at.label == fx.target && at.packs == 0 && at.preserved_packs == 2)
+            && remaining() == 2
+            && fx.catalog()?.pending_head_deletes(ident)? == locked,
         "{summary:?}"
     );
     answers(|request, state| state.r2_rule(request, |_| false));
+    // Once the heads go, one denied pack must not stop the other delete.
+    let mut refuse_first = true;
+    answers(move |request, state| {
+        let locked = deleted_name(request).is_some_and(|name| name.contains("/packs/"))
+            && std::mem::take(&mut refuse_first);
+        state.r2_rule(request, |_| locked)
+    });
+    let (result, summary) = fx.prune(None, 0).await?;
+    result?;
+    assert!(
+        summary.destinations.iter().any(|at| at.label == fx.target
+            && at.packs == 1
+            && at.deferred_packs == 1
+            && at.locked_count == 1),
+        "{summary:?}"
+    );
+    assert_eq!(remaining(), 1);
+    assert_eq!(fx.catalog()?.pending_pack_deletes(ident)?, 1);
+    answers(|request, state| state.r2_rule(request, |_| false));
     fx.prune(None, 0).await?.0?;
+    assert_eq!(remaining(), 0);
     assert!(!fx.catalog()?.archival_pending(ident)?);
     deep_verify_and_restore(&fx, "after-retention").await
 }

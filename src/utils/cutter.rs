@@ -170,27 +170,17 @@ fn first_cut(bytes: &[u8], gear: &[u64; 256], mask: u64, hash: &mut u64) -> Opti
     })
 }
 
-/// Derive the 256 little-endian gear words from the naming key.
-#[must_use]
-pub fn gear_table(naming_key: &[u8; 32]) -> [u64; 256] {
-    let seed = Zeroizing::new(blake3::derive_key("backup gear table v1", naming_key));
-    let mut xof = {
-        let mut hasher = Zeroizing::new(blake3::Hasher::new());
-        Zeroizing::new(hasher.update(seed.as_ref()).finalize_xof())
-    };
-    std::array::from_fn(|_| {
-        let mut word = [0; 8];
-        xof.fill(&mut word);
-        u64::from_le_bytes(word)
-    })
+#[cfg(test)]
+pub(crate) fn gear_table(key: &impl super::hash::TestKeys) -> [u64; 256] {
+    key.gear()
 }
 
 /// Repeating one of these bytes forces a cut at the maximum, for fixtures
 /// that need precise boundaries with a randomly generated backup key.
 #[cfg(test)]
-pub(crate) fn uncut_bytes(naming_key: &[u8; 32]) -> impl Iterator<Item = u8> {
+pub(crate) fn uncut_bytes<K: super::hash::TestKeys>(key: &K) -> impl Iterator<Item = u8> + use<K> {
     (0..=u8::MAX)
-        .zip(gear_table(naming_key))
+        .zip(gear_table(key))
         .filter_map(|(byte, word)| {
             let mut hash = 0_u64;
             for _ in 0..64 {

@@ -4,11 +4,12 @@ use crate::{
         actions::{Action, run::ask_phrase},
         globals::GlobalArgs,
     },
-    db::sqlite::RecipientState,
+    db::sqlite::format1::RecipientState,
     engine::{
         edit::{EditBackupRequest, EditBackupResult, edit},
         recipients::{self, Added, Listed, NOT_REVOCATION, Removed},
     },
+    format1::kem::RecipientKey,
     utils::format::escaped_path,
 };
 use anyhow::{Result, anyhow};
@@ -48,7 +49,20 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             return Ok(());
         }
         if let Some(string) = remove_recipient {
-            let removed = recipients::remove((&globals.home, &name), &string)?;
+            let label = name.clone();
+            let ask = Box::new(move || {
+                rpassword::prompt_password(format!(
+                    "Enter the founding recovery phrase of \"{label}\" to remove this recipient: "
+                ))
+                .map(Zeroizing::new)
+                .map_err(|err| {
+                    anyhow!(
+                        "The founding recovery phrase could not be asked for ({err}): remove \
+                         this recipient from a terminal"
+                    )
+                })
+            });
+            let removed = recipients::remove((&globals.home, &name), &string, ask)?;
             if !globals.quiet {
                 return output::finish(
                     print_removed(&mut std::io::stdout().lock(), &removed),
@@ -96,10 +110,14 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 /// Add a recipient, asking for the phrase of an active recipient at the
 /// terminal, and showing the keys wrapped (unless `quiet`).
 fn add(config_dir: &Path, name: &str, string: &str, quiet: bool) -> Result<Added> {
+    // Before the words are asked for, while the grant can still be stopped.
+    if !quiet && let Ok(key) = RecipientKey::from_recipient_text(string) {
+        let _ = writeln!(std::io::stderr(), "{}", fingerprint_line(&key));
+    }
     let label = name.to_string();
     let ask = Box::new(move || {
         rpassword::prompt_password(format!(
-            "Enter the recovery phrase of an active recipient of \"{label}\" (yours, not the \
+            "Enter the recovery phrase of an active co-owner of \"{label}\" (yours, not the \
              new recipient's): "
         ))
         .map(Zeroizing::new)
@@ -116,7 +134,7 @@ fn add(config_dir: &Path, name: &str, string: &str, quiet: bool) -> Result<Added
             let bar = bar.get_or_init(indicatif::ProgressBar::new_spinner);
             bar.set_position(wrapped);
             bar.set_message(format!(
-                "Wrapping the pack keys to the new recipient: {wrapped}"
+                "Wrapping the session keys to the new recipient: {wrapped}"
             ));
         }
     };
@@ -127,20 +145,28 @@ fn add(config_dir: &Path, name: &str, string: &str, quiet: bool) -> Result<Added
     added
 }
 
+fn fingerprint_line(key: &RecipientKey) -> String {
+    format!(
+        "Recipient fingerprint: {}. It must be the one the person reads out to you.",
+        key.fingerprint()
+    )
+}
+
 fn print_added(out: &mut impl Write, added: &Added) -> std::io::Result<()> {
     writeln!(out, "Recipient added: {}", added.string)?;
     writeln!(
         out,
         "A recipient is a co-owner of the backup: with their phrase and the reference below, \
-         they can recover and restore it, run it, and add or remove recipients."
+         they can recover and restore it, run it, and add recipients. Removing a co-owner requires the founding words."
     )?;
     writeln!(
         out,
-        "Pack objects were not changed. The recipient can recover from a destination after a \
-         fresh catalog publication succeeds there (about {}). `backup run`, \
-         `backup verify --repair` or a live `backup prune` can publish it.",
-        indicatif::HumanBytes(added.catalog_len)
+        "Pack objects were not changed. The recipient can recover from each destination \
+         that received the new catalog."
     )?;
+    for notice in &added.publication {
+        writeln!(out, "{notice}")?;
+    }
     writeln!(
         out,
         "They keep their own phrase. Send them only this reference:"
@@ -156,6 +182,9 @@ fn print_removed(out: &mut impl Write, removed: &Removed) -> std::io::Result<()>
         removed.string
     )?;
     writeln!(out, "{NOT_REVOCATION}")?;
+    for notice in &removed.publication {
+        writeln!(out, "{notice}")?;
+    }
     out.flush()
 }
 
@@ -175,9 +204,7 @@ fn print_config(out: &mut Output, name: &str, result: &EditBackupResult) {
     print_section(out, "Recipients", &recipients);
     match &result.reference {
         Ok(Some(reference)) => out.line(format_args!("  Reference: {reference}")),
-        Ok(None) => out.line(format_args!(
-            "  Reference: needs the key cache (run the backup once)"
-        )),
+        Ok(None) => out.line(format_args!("  Reference: unavailable")),
         Err(reason) => out.line(format_args!("  Reference: unavailable ({reason:#})")),
     }
 }
@@ -225,7 +252,7 @@ mod tests {
     use std::{ffi::OsStr, fs};
 
     #[test]
-    fn a_source_edit_succeeds_with_a_damaged_key_cache() -> Result<()> {
+    fn a_local_source_edit_needs_no_writer_without_a_publication() -> Result<()> {
         let root = TempRoot::new()?;
         let config = root.path().join("cfg");
         let source = root.path().join("new-source");
@@ -239,8 +266,8 @@ mod tests {
             files: Vec::new(),
             destinations: Vec::new(),
         })?;
-        let cache = config.join("demo.wkey");
-        fs::write(&cache, b"broken key cache\n")?;
+        let writer = config.join("demo.writer");
+        fs::write(&writer, b"damaged writer\n")?;
 
         let matches = commands::new(config.clone()).try_get_matches_from([
             OsStr::new("backup"),
@@ -256,7 +283,7 @@ mod tests {
 
         let catalog = SqliteCatalog::open_to_read(&config.join("demo.db"))?;
         assert_eq!(catalog.configured_directories()?, [source]);
-        assert_eq!(fs::read(cache)?, b"broken key cache\n");
+        assert_eq!(fs::read(writer)?, b"damaged writer\n");
         let status = result.as_ref().err().map_or(0, exit::status);
         assert_eq!(status, 0, "{result:?}");
         Ok(())
@@ -294,11 +321,16 @@ mod tests {
             &mut out,
             &Removed {
                 string: "backup-recipient-00".to_string(),
+                publication: vec!["Destination 1: published generation 2".to_owned()],
             },
         )?;
         let out = String::from_utf8(out)?;
         assert!(out.contains("no longer given new keys"), "{out}");
         assert!(out.contains("Removing is not revocation"), "{out}");
+        assert!(
+            out.contains("Destination 1: published generation 2"),
+            "{out}"
+        );
         assert!(
             out.contains("new phrase for a separate backup with different keys"),
             "{out}"
@@ -319,13 +351,13 @@ mod tests {
                 reference: "backup-ref-11".to_string(),
                 resumed: false,
                 wrapped: 3,
-                catalog_len: 4096,
+                publication: vec!["Destination 1: published generation 2".to_owned()],
             },
         )?;
         let out = String::from_utf8(out)?;
         assert!(out.lines().any(|line| line == "backup-ref-11"), "{out}");
         assert!(
-            out.contains("after a fresh catalog publication succeeds there"),
+            out.contains("Destination 1: published generation 2"),
             "{out}"
         );
         assert!(out.contains("Send them only this reference"), "{out}");

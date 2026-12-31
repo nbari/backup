@@ -10,7 +10,7 @@ async fn aws_data_delete_echoes_even_missing_ids_but_never_a_marker() -> Result<
     const MARKER: &str = "gvD49sIFyflLEC_TM1BmqGcmFkdFbZo3";
     const NEVER: &str = "W8WWaE6Y4I9GlB7EexYTv2PtTtsrDrt6";
     let (mock, s3) = store().await?;
-    let key = crate::storage::ObjectKey::Head(Generation::new(1)?);
+    let key = crate::storage::test_head(1)?;
     let mut accepted = Vec::new();
     for (requested, echoed, marker) in [
         (FIRST, FIRST, false),

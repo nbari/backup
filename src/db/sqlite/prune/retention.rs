@@ -28,6 +28,7 @@ const SCHEMA: &str = "
     CREATE INDEX mark.live_torn ON LiveEntries(torn) WHERE torn = 1;
     CREATE TABLE mark.LiveContents (content_id INTEGER PRIMARY KEY);
     CREATE TABLE mark.LiveChunks (chunk_id INTEGER PRIMARY KEY);
+    CREATE TABLE mark.Accepted (dest_id INTEGER,chunk_id INTEGER,PRIMARY KEY(dest_id,chunk_id)) WITHOUT ROWID;
     CREATE TABLE mark.Retire (
         dest_id INTEGER, pack_id INTEGER, PRIMARY KEY (dest_id, pack_id)
     ) WITHOUT ROWID;
@@ -202,7 +203,7 @@ pub(super) fn fill_mark(
 fn check_ready(conn: &Connection) -> Result<()> {
     ensure!(
         !conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM DestinationState WHERE acked_gen IS NULL)",
+            "SELECT EXISTS (SELECT 1 FROM Destinations d WHERE NOT EXISTS (SELECT 1 FROM DestinationAttempts a WHERE a.dest_id=d.dest_id))",
             [],
             |row| row.get::<_, bool>(0)
         )?,
@@ -373,19 +374,18 @@ fn apply_barrier(
     let needs_barrier = latest.is_some()
         || tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM Destinations WHERE floor_gen > 0)
-                 OR EXISTS (SELECT 1 FROM PublicationHeads WHERE state = 'pending')",
+                 OR EXISTS (SELECT 1 FROM Format1PublicationHeads WHERE state = 'pending')",
             [],
             |row| row.get::<_, bool>(0),
         )?;
     if needs_barrier || retiring || orphan_retirements {
-        let (catalog, floor): (i64, i64) = tx.query_row(
-            "SELECT catalog_gen, (SELECT coalesce(max(floor_gen), 0) FROM Destinations)
-             FROM Generations",
+        let catalog: i64 = tx.query_one(
+            crate::db::sqlite::format1::publications::GENERATION_HIGHWATER,
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |r| r.get(0),
         )?;
         ensure!(
-            catalog.max(floor) <= GENERATION_MAX - 2,
+            catalog <= GENERATION_MAX - 2,
             "Prune needs two catalog generations"
         );
         let generation = catalog + 1;

@@ -22,7 +22,7 @@ from measure_tree import MIB, MeasurementError, Tree, compare
 QUESTION = b"Install it? Type yes to continue: "
 NAME = "scale"
 STOPPED = "RustFS stopped for the copy of the state"
-PHRASE = re.compile(rb"^\[ ([a-z]+(?: [a-z]+){11}) \]$", re.M)
+PHRASE = re.compile(rb"^\[ ([a-z]+(?: [a-z]+){23}) \]$", re.M)
 
 
 def versions(config: Path) -> tuple[int, int]:
@@ -280,7 +280,7 @@ class Experiment:
     def checkpoint(self, phrase: bytes, history: bool) -> None:
         self.emit(self.measure(Metric("verify", ("verify", NAME))))
         self.emit(self.measure(Metric("verify_deep", ("verify", NAME, "--deep"))))
-        restore_turn = Turn(b'Enter the recovery mnemonic for "scale" to restore: ', phrase, 3600)
+        restore_turn = Turn(b'Enter the 24 recovery words for "scale" to restore: ', phrase, 3600)
         for operation, only in (("restore_full", None), ("restore_one", self.tree.single)):
             out = self.root / operation
             restored = os.fsencode(out) + self.tree.root
@@ -302,7 +302,7 @@ class Experiment:
             rb"  completed versions: %d\n.*" % (self.latest, self.completed) + re.escape(QUESTION),
             QUESTION,
         )
-        recover_turns = (Turn(b'Enter the recovery mnemonic for "scale": ', phrase, 3600),
+        recover_turns = (Turn(b'Enter the 24 founding recovery words for "scale": ', phrase, 3600),
                          Turn(confirmation, b"yes", 3600))
 
         def check_recovered() -> None:

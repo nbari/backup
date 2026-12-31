@@ -135,10 +135,12 @@ async fn a_single_put_at_a_locked_bucket_carries_the_signed_checksum() -> Result
     let seen = watch(&mock, |_, _| None);
     let blob = bytes(10);
     create(&store, &blob).await?;
-    store.put(&ObjectKey::Marker, b"replaced").await?;
+    store
+        .create_bytes(&ObjectKey::Format1Marker, b"marker")
+        .await?;
 
     let puts = requests(&seen, is_put);
-    let [create, replace] = puts.as_slice() else {
+    let [create, marker] = puts.as_slice() else {
         anyhow::bail!("{} PUTs", puts.len());
     };
     assert_eq!(create.headers["x-amz-checksum-sha256"], b64(&blob));
@@ -160,8 +162,8 @@ async fn a_single_put_at_a_locked_bucket_carries_the_signed_checksum() -> Result
         signed.contains(&"x-amz-sdk-checksum-algorithm"),
         "{signed:?}"
     );
-    assert_eq!(replace.headers["x-amz-checksum-sha256"], b64(b"replaced"));
-    assert!(!replace.headers.contains_key("if-none-match"));
+    assert_eq!(marker.headers["x-amz-checksum-sha256"], b64(b"marker"));
+    assert_eq!(marker.headers["if-none-match"], "*");
     Ok(())
 }
 
@@ -215,7 +217,9 @@ async fn an_unlocked_bucket_gets_the_requests_it_always_did() -> Result<()> {
     let blob = bytes(10);
     create(&store, &blob).await?;
     create(&store, b"abc").await?;
-    store.put(&ObjectKey::Marker, b"repl").await?;
+    store
+        .create_bytes(&ObjectKey::Format1Marker, b"repl")
+        .await?;
 
     assert!(
         requests(&seen, has_checksum_header).is_empty(),

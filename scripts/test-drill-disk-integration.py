@@ -319,8 +319,9 @@ def audit(base: Path, credentials: list[bytes]) -> int:
     fragments = [part for phrase in (founder, recipient) for part in (
         phrase, *[a + b" " + b for a, b in zip(phrase.split(), phrase.split()[1:])],
     )]
-    secrets = fragments + [reference, identity, reference.removeprefix(b"backup-ref-"),
-                           identity.removeprefix(b"backup-recipient-"), *s3]
+    secrets = fragments + [reference, identity, reference.removeprefix(b"backup-ref-1"),
+                           identity.removeprefix(b"backup-recipient-1"), *s3]
+    writer = re.compile(rb"backup-writer-1[a-z2-7]{64}")
 
     def fail_walk(error: OSError) -> None:
         raise error
@@ -361,7 +362,12 @@ def audit(base: Path, credentials: list[bytes]) -> int:
                 with path.open("rb") as stream:
                     if os.fstat(stream.fileno()).st_size:
                         with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                            private_writer = (path.name == f"{NAME}.writer"
+                                              and path.parent.name.endswith("-config")
+                                              and path.parent.parent.parent == base / "backup-drill"
+                                              and stat.S_IMODE(mode) == 0o600)
                             data = (any(mapped.find(secret) >= 0 for secret in secrets)
+                                    or (not private_writer and writer.search(mapped) is not None)
                                     or rendered_word.search(mapped) is not None
                                     or (bare_word.search(mapped) is not None and not incidental(path, mapped)))
                     else:
@@ -613,7 +619,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                 ("wrong-phrase", (recipient, recipient, reference), "with the founder phrase"),
                 ("malformed-reference", (founder, recipient, b"mistyped"), "invalid resume reference"),
                 ("wrong-reference", (founder, recipient, reference[:-1] +
-                                     (b"0" if reference[-1:] != b"0" else b"1")), "with the recipient phrase and reference"),
+                                     (b"a" if reference[-1:] != b"a" else b"q")), "with the recipient phrase and reference"),
                 ("young-no-sweep", good, "no catalog objects swept"),
             ):
                 log = base / label

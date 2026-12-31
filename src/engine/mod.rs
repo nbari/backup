@@ -1,5 +1,4 @@
 pub(crate) mod capacity;
-pub(crate) mod catalog_pages;
 pub mod create;
 pub(crate) mod destination;
 pub mod edit;
@@ -7,12 +6,9 @@ pub mod export;
 pub mod format1;
 pub mod lock;
 pub(crate) mod ownership;
-// The run starts building packs in a later step.
 pub(crate) mod pack;
 pub(crate) mod progress;
 pub mod prune;
-pub(crate) mod publish;
-pub mod published;
 pub mod recipients;
 pub mod recover;
 pub mod restore;
@@ -41,11 +37,10 @@ fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
     } else if scratch::is_scratch_name(name) {
         Some("Scratch left out")
     } else if name
-        .strip_prefix(b".")
-        .and_then(|name| name.strip_suffix(b".publish"))
+        .strip_suffix(b".images")
         .is_some_and(|name| !name.is_empty())
     {
-        Some("Catalog being published left out")
+        Some("Private catalog images left out")
     } else if name
         .strip_prefix(b".")
         .and_then(|name| {

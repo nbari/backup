@@ -2,7 +2,7 @@
 //!
 //! Each backup has a namespace under the destination. Packs live under
 //! `packs/<shard>/<hash>`. Catalog pieces and manifests have their own
-//! sharded digest directories. Heads live under `heads/<generation>` and the
+//! sharded digest directories. Heads live under `heads/<term-directory>/<generation>` and the
 //! marker is at `destination`.
 //! Enrollment makes the destination directory and the namespace. Operations
 //! open the destination relative to its directory handle and report a missing
@@ -10,22 +10,22 @@
 //!
 //! `create_spooled` creates or confirms an object. It writes through an
 //! exclusive temporary file under `.tmp` and syncs the file and the directories
-//! that give the object its name. `put` replaces eligible objects atomically.
+//! that give the object its name.
 
 //! Each object key gives a path under the root. The store opens each
 //! component below the root without following links.
 
 use super::{
-    AlreadyThere, BlobStore, CatalogObjects, Generation, InventoryEntry, Namespace, NoNamespace,
-    NotMounted, ObjectFamily, ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed,
-    Undecided, digest_from_name, pack_listing,
+    AlreadyThere, BlobStore, CatalogObjects, InventoryEntry, Namespace, NoNamespace, NotMounted,
+    ObjectFamily, ObjectKey, ObjectMeta, OtherLength, PACK_DIR, PackHash, SinkFailed, Undecided,
+    digest_from_name, pack_listing,
     spool::{ScratchFileError, Spooled},
 };
 use crate::utils::{format::escaped_path, hash::BlobDigest};
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::{
     fd::{AsFd, OwnedFd},
-    fs::{AtFlags, FileType, Mode, OFlags, linkat, mkdirat, openat, renameat, unlinkat},
+    fs::{AtFlags, FileType, Mode, OFlags, linkat, mkdirat, openat, unlinkat},
     io::Errno,
 };
 use std::{
@@ -46,6 +46,7 @@ use tokio::{fs, io::AsyncReadExt};
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The directory of the heads, under the root.
+#[cfg(test)]
 const HEADS_DIR: &str = "heads";
 
 /// The name of the marker of the destination, under the root.
@@ -208,11 +209,14 @@ impl LocalStore {
             if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile {
                 return None;
             }
-            let mut bytes = [0; crate::engine::published::MARKER_LEN];
+            let mut bytes = [0; crate::format1::marker::MARKER_LEN];
             let mut file = std::fs::File::from(marker);
             file.read_exact(&mut bytes).ok()?;
             if u64::try_from(meta.st_size).ok()? != u64::try_from(bytes.len()).ok()?
-                || crate::engine::published::marker_identity(&bytes).ok()? != ident
+                || crate::format1::marker::Marker::sampled_destination(&bytes)
+                    .ok()?
+                    .as_bytes()
+                    != ident
             {
                 return None;
             }
@@ -358,9 +362,8 @@ impl LocalStore {
                 CatalogObjects::Manifests.directory(),
                 hex::encode(digest.hash),
             ),
-            ObjectKey::Head(generation) => (vec![HEADS_DIR.to_string()], generation.to_string()),
             ObjectKey::Format1Head(path) => path.components(),
-            ObjectKey::Format1Marker | ObjectKey::Marker => (Vec::new(), MARKER_NAME.to_string()),
+            ObjectKey::Format1Marker => (Vec::new(), MARKER_NAME.to_string()),
         }
     }
 
@@ -857,6 +860,53 @@ fn sync_directory_fd(directory: &OwnedFd, path: &Path, durability: Durability) -
 }
 
 impl LocalStore {
+    pub(crate) async fn confirm_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
+        self.persist(key, blob, false).await
+    }
+
+    async fn persist(&self, key: &ObjectKey, blob: &Spooled, create: bool) -> Result<()> {
+        super::check_encoding(key, blob)?;
+        let (components, name) = Self::components(key);
+        let directory = self.path_for_components(&components);
+        let (blob, key, hold) = (blob.clone(), key.clone(), self.hold.clone());
+        let durability = if matches!(key, ObjectKey::Pack(..)) {
+            Durability::Lenient
+        } else {
+            Durability::Strict
+        };
+        self.blocking(move |store| {
+            let _hold = hold;
+            let result = (|| {
+                let root = store.open_root_to_write(durability)?;
+                let fd = store.make_directory(&root, &components, durability)?;
+                let fingerprint = if !create || exists_at(&fd, &name, &directory.join(&name))? {
+                    confirm(&fd, &directory, &name, &blob, durability)?
+                } else {
+                    let tmp =
+                        store.make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)?;
+                    create_by_link(
+                        (&tmp, &store.root.join(TMP_DIR)),
+                        &fd,
+                        (&directory, &name),
+                        &blob,
+                        durability,
+                    )?
+                };
+                // Reopen from the pinned root: a replaced directory cannot
+                // prove that this name still denotes the confirmed bytes.
+                let again = store.find_directory(root.try_clone()?, &components)?;
+                still_named(again.as_ref(), &name, &directory.join(&name), fingerprint)
+            })();
+            result
+                .map_err(|err| store.describe_space_failure(err, blob.digest().len))
+                .map_err(|err| match err.downcast::<Taken>() {
+                    Ok(Taken) => AlreadyThere { key }.into(),
+                    Err(err) => err,
+                })
+        })
+        .await
+    }
+
     async fn list_sharded(&self, dir: &'static str) -> Result<Vec<BlobDigest>> {
         self.blocking(move |store| {
             let Some(root) = store.open_root_to_read()? else {
@@ -869,35 +919,7 @@ impl LocalStore {
 }
 
 impl BlobStore for LocalStore {
-    async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
-        self.put_spooled(key, &Spooled::of(bytes.to_vec())).await
-    }
-
-    /// Written to a temporary file of its own in the object's directory,
-    /// synced, and renamed into place (replacing any object that is there), so
-    /// a reader never sees a part of an object. All of it is done on one
-    /// thread, which has the store's share of the guard from the first
-    /// directory it makes to the removal of a temporary file that was not put
-    /// in place: a put whose caller is dropped meanwhile still goes through or
-    /// leaves nothing, while the guard is held.
-    async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        if key.create_only() {
-            bail!("{key} must be created with create_spooled");
-        }
-        let (components, name) = Self::components(key);
-        let directory = self.path_for_components(&components);
-        let (blob, hold) = (blob.clone(), self.hold.clone());
-
-        self.blocking(move |store| {
-            let _hold = hold;
-            let root = store.open_root_to_write(Durability::Lenient)?;
-            let fd = store.make_directory(&root, &components, Durability::Lenient)?;
-            write_then_rename(&fd, &directory, &name, &blob)
-        })
-        .await
-    }
-
-    /// A pack is synced like one that [`BlobStore::put_spooled`] writes
+    /// A pack is synced with its intent on record
     /// ([`Durability::Lenient`]); the other objects count only once their
     /// names are on disk ([`Durability::Strict`]).
     ///
@@ -910,68 +932,13 @@ impl BlobStore for LocalStore {
     /// the object are synced, and a filesystem that cannot sync a directory
     /// cannot either.
     async fn create_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        super::check_encoding(key, blob)?;
-        let (components, name) = Self::components(key);
-        let directory = self.path_for_components(&components);
-        let (blob, key, hold) = (blob.clone(), key.clone(), self.hold.clone());
-        let durability = if matches!(key, ObjectKey::Pack(..)) {
-            Durability::Lenient
-        } else {
-            Durability::Strict
-        };
-
-        self.blocking(move |store| {
-            let _hold = hold;
-            let result = (|| {
-                let root = store.open_root_to_write(durability)?;
-                let fd = store.make_directory(&root, &components, durability)?;
-                if exists_at(&fd, &name, &directory.join(&name))? {
-                    confirm(&fd, &directory, &name, &blob, durability)
-                } else {
-                    store
-                        .make_directory(&root, &[TMP_DIR.to_string()], Durability::Lenient)
-                        .and_then(|tmp| {
-                            create_by_link(
-                                (&tmp, &store.root.join(TMP_DIR)),
-                                &fd,
-                                (&directory, &name),
-                                &blob,
-                                durability,
-                            )
-                        })
-                }
-                .and_then(|fingerprint| {
-                    // Found again from the root, which is held: a directory put
-                    // in place of one that leads to it is not taken for it, nor
-                    // a file that changed since it was last looked at.
-                    let again = store.find_directory(root.try_clone()?, &components)?;
-                    still_named(again.as_ref(), &name, &directory.join(&name), fingerprint)
-                })
-            })();
-            result
-                .map_err(|err| store.describe_space_failure(err, blob.digest().len))
-                .map_err(|err| match err.downcast::<Taken>() {
-                    Ok(Taken) => AlreadyThere { key }.into(),
-                    Err(err) => err,
-                })
-        })
-        .await
+        self.persist(key, blob, true).await
     }
 
     /// A read can come from the cache of a file that a crash before its
     /// sync would lose, and says nothing of the names that lead to it.
     fn complete_read_confirms_durable(&self) -> bool {
         false
-    }
-
-    async fn highest(&self) -> Result<Option<Generation>> {
-        self.blocking(move |store| {
-            let Some(root) = store.open_root_to_read()? else {
-                return Ok(None);
-            };
-            highest_in(&root, &store.root, HEADS_DIR)
-        })
-        .await
     }
 
     /// The staging place is `.tmp` in the root: only the temporary files of
@@ -1220,48 +1187,6 @@ impl BlobStore for LocalStore {
         .await
     }
 
-    async fn head_names(
-        &self,
-        mut visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        self.blocking(move |store| {
-            let Some(root) = store.open_root_to_read()? else {
-                return Ok(());
-            };
-            let path = store.root.join("heads");
-            let heads = match open_directory_below(&root, "heads") {
-                Ok(heads) => heads,
-                Err(Errno::NOENT) => return Ok(()),
-                // A link or a file in the place of the directory: what is
-                // behind it is not looked at, and it is no head of a backup.
-                Err(err) if not_a_directory(err) => return visit(None),
-                Err(err) => return Err(directory_error("open", &path, err)),
-            };
-            let unreadable = |err| directory_error("list", &path, err);
-            for entry in rustix::fs::Dir::read_from(&heads).map_err(unreadable)? {
-                let entry = entry.map_err(unreadable)?;
-                let name = entry.file_name();
-                if name.to_bytes() == b"." || name.to_bytes() == b".." {
-                    continue;
-                }
-                let regular = matches!(
-                    rustix::fs::statat(&heads, name, AtFlags::SYMLINK_NOFOLLOW),
-                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-                );
-                let generation = regular
-                    .then(|| {
-                        name.to_str()
-                            .ok()
-                            .and_then(|text| Generation::from_name(text).ok())
-                    })
-                    .flatten();
-                visit(generation)?;
-            }
-            Ok(())
-        })
-        .await
-    }
-
     async fn delete_batch(&self, keys: &[ObjectKey]) -> Result<()> {
         for batch in keys.chunks(1000) {
             let (keys, hold) = (batch.to_vec(), self.hold.clone());
@@ -1481,11 +1406,25 @@ fn inventory_under(
         return Ok(());
     };
     if matches!(family, ObjectFamily::Heads) {
-        let unreadable = |err| directory_error("list", &path, err);
-        for entry in rustix::fs::Dir::read_from(&objects).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            if let Ok(name) = entry.file_name().to_str() {
-                inventory_entry(&objects, &path, family, name, visit)?;
+        for term in rustix::fs::Dir::read_from(&objects)? {
+            let term = term?;
+            let Ok(component) = term.file_name().to_str() else {
+                continue;
+            };
+            let prefix = format!("heads/{component}");
+            if crate::format1::object_name::TermDirectory::parse(&prefix).is_err() {
+                continue;
+            }
+            let term_path = path.join(component);
+            let Some(fd) = directory_in(&objects, component, &term_path)? else {
+                continue;
+            };
+            for entry in rustix::fs::Dir::read_from(&fd)? {
+                let entry = entry?;
+                if let Ok(name) = entry.file_name().to_str() {
+                    let relative = format!("{prefix}/{name}");
+                    inventory_entry(&fd, &term_path, family, name, &relative, visit)?;
+                }
             }
         }
         return Ok(());
@@ -1516,7 +1455,8 @@ fn inventory_shard(
         }
         after = hashes.last().copied();
         for hash in hashes {
-            inventory_entry(directory, path, family, &hex::encode(hash), visit)?;
+            let name = hex::encode(hash);
+            inventory_entry(directory, path, family, &name, &name, visit)?;
         }
         if !more {
             return Ok(());
@@ -1531,9 +1471,10 @@ fn inventory_entry(
     path: &Path,
     family: ObjectFamily,
     name: &str,
+    locator: &str,
     visit: &mut impl FnMut(InventoryEntry) -> Result<()>,
 ) -> Result<()> {
-    if family.key(name, 0).is_none() {
+    if family.key(locator, 0).is_none() {
         return Ok(());
     }
     let stat = match rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -1542,7 +1483,7 @@ fn inventory_entry(
         Err(err) => return Err(entry_error("look at", &path.join(name), err)),
     };
     let size = u64::try_from(stat.st_size)?;
-    if let Some(key) = family.key(name, size) {
+    if let Some(key) = family.key(locator, size) {
         let modified =
             jiff::Timestamp::new(stat.st_mtime as i64, i32::try_from(stat.st_mtime_nsec)?)?;
         visit(InventoryEntry {
@@ -2022,51 +1963,6 @@ impl Write for Compared {
     }
 }
 
-/// The highest generation that names an object in `directory`, which holds
-/// nothing else; none when it is not there.
-fn highest_in(root: &OwnedFd, root_path: &Path, name: &str) -> Result<Option<Generation>> {
-    let path = root_path.join(name);
-    let directory = match open_directory_below(root, name) {
-        Ok(directory) => directory,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(err) => return Err(directory_error("list", &path, err)),
-    };
-
-    // One entry at a time: only the highest is kept, however many there are.
-    // The type of each comes with the listing; only a file system that does
-    // not give it has each entry looked at.
-    let listing = rustix::fs::Dir::read_from(&directory)
-        .map_err(|err| directory_error("list", &path, err))?;
-    let mut highest = None;
-    for entry in listing {
-        let entry = entry.map_err(|err| directory_error("list", &path, err))?;
-        let listed = entry.file_type();
-        let entry = entry.file_name().to_bytes();
-        if entry == b"." || entry == b".." {
-            continue;
-        }
-        let generation = std::str::from_utf8(entry)
-            .map_err(|_| anyhow!("not the name of a catalog generation in {}", path.display()))
-            .and_then(Generation::from_name)
-            .map_err(|err| anyhow!("{err} (in {})", path.display()))?;
-        let name = generation.to_string();
-        let object = path.join(&name);
-        let file_type = if listed == FileType::Unknown {
-            let stat = rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|err| entry_error("look at", &object, err))?;
-            FileType::from_raw_mode(stat.st_mode)
-        } else {
-            listed
-        };
-        if file_type != FileType::RegularFile {
-            return Err(anyhow!("{} is not an object", object.display()));
-        }
-        highest = highest.max(Some(generation));
-    }
-
-    Ok(highest)
-}
-
 /// Remove the temporary files in the staging directory `.tmp` below `root`
 /// (at `path`) that were last written more than `idle` ago; see
 /// [`BlobStore::sweep_exclusive`]. Gives how many were removed.
@@ -2273,37 +2169,6 @@ fn temporary_file(directory: &OwnedFd, path: &Path, name: &str) -> Result<(Strin
         "no name for a temporary file is free in {}",
         escaped_path(path)
     ))
-}
-
-/// Write `blob` to a temporary file in the directory held open as `directory`
-/// (at `path`), sync it, then rename it onto `name` and sync the directory.
-/// The temporary file is removed when a step before the rename fails.
-///
-/// The rename is what publishes the object, and the sync of its directory is
-/// what keeps it published through a power failure: a caller records the object
-/// in a catalog whose commits are synced, and a record must not outlast what it
-/// is a record of.
-fn write_then_rename(directory: &OwnedFd, path: &Path, name: &str, blob: &Spooled) -> Result<()> {
-    let (tmp, mut file) = temporary_file(directory, path, name)?;
-    let object = path.join(name);
-    let written = write_object(blob, &mut file, &object);
-    drop(file);
-    let renamed = written.and_then(|()| {
-        renameat(directory, tmp.as_str(), directory, name).map_err(|err| {
-            if matches!(err, Errno::NOSPC | Errno::DQUOT) {
-                destination_full("put", &object, err.into())
-            } else {
-                entry_error("put", &object, err)
-            }
-        })
-    });
-    if let Err(err) = renamed {
-        // Its own: made by this put, under a name nothing else had.
-        let _ = unlinkat(directory, tmp.as_str(), AtFlags::empty());
-        return Err(err);
-    }
-
-    sync_directory_fd(directory, path, Durability::Lenient).map(|_| ())
 }
 
 /// Make `root` and put its name on disk, with the names of whatever had to be
@@ -2722,7 +2587,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::testing::{Stepper, stepping_runtime},
-        storage::contract::{self, generation},
+        storage::{contract, test_head, test_head_name, test_namespace},
     };
     use anyhow::Context;
     use std::time::Duration;
@@ -2738,13 +2603,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let elsewhere = tempfile::tempdir()?;
         let store = LocalStore::new(root.path());
-        let key = ObjectKey::Head(Generation::new(1)?);
+        let key = test_head(1)?;
         let head = store.object_path(&key);
         let heads = head.parent().context("head directory")?;
         let target = elsewhere.path().join("1");
         std::fs::write(&target, b"outside the namespace")?;
 
-        std::fs::create_dir(heads)?;
+        std::fs::create_dir_all(heads)?;
         std::os::unix::fs::symlink(&target, &head)?;
         assert!(
             store
@@ -2766,7 +2631,7 @@ mod tests {
     async fn prune_delete_refuses_directories_and_pipes() -> Result<()> {
         use std::os::unix::fs::FileTypeExt as _;
         let (root, store) = store()?;
-        let key = ObjectKey::Head(Generation::new(7)?);
+        let key = test_head(7)?;
         let head = store.object_path(&key);
         let heads = head.parent().context("head directory")?;
         std::fs::create_dir_all(heads)?;
@@ -2818,10 +2683,7 @@ mod tests {
     #[tokio::test]
     async fn one_obstructed_delete_does_not_hold_back_its_neighbor() -> Result<()> {
         let (_root, store) = store()?;
-        let keys = [
-            ObjectKey::Head(Generation::new(40)?),
-            ObjectKey::Head(Generation::new(41)?),
-        ];
+        let keys = [test_head(40)?, test_head(41)?];
         for key in &keys {
             store
                 .create_spooled(key, &Spooled::of(b"head".to_vec()))
@@ -2843,7 +2705,7 @@ mod tests {
     #[tokio::test]
     async fn archival_delete_keeps_each_failure_reason() -> Result<()> {
         let (_root, store) = store()?;
-        let key = ObjectKey::Head(Generation::new(42)?);
+        let key = test_head(42)?;
         store
             .create_spooled(&key, &Spooled::of(b"head".to_vec()))
             .await?;
@@ -2876,6 +2738,15 @@ mod tests {
         (synced, locked(&store.names.made).len())
     }
 
+    fn head_directories(root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(vec![
+            root.to_owned(),
+            root.join(TMP_DIR),
+            root.join("heads"),
+            root.join(test_head_name(1)?.directory.to_string()),
+        ])
+    }
+
     fn set_mode(path: &Path, mode: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2894,18 +2765,17 @@ mod tests {
         let root = dir.path().join("new").join("store");
         let store = LocalStore::new(&root);
 
-        store.put(&ObjectKey::Head(generation(1)?), b"one").await?;
-        let first = vec![root.clone(), root.join("heads")];
+        store.create_bytes(&test_head(1)?, b"one").await?;
+        let first = head_directories(&root)?;
         assert_eq!(named(&store), (first.clone(), 0));
 
         // Another object in the same place, one at the root, and one written
         // through a copy of the store: nothing new to name.
-        store.put(&ObjectKey::Head(generation(2)?), b"two").await?;
-        store.put(&ObjectKey::Marker, b"marker").await?;
+        store.create_bytes(&test_head(2)?, b"two").await?;
         store
-            .clone()
-            .put(&ObjectKey::Head(generation(3)?), b"three")
+            .create_bytes(&ObjectKey::Format1Marker, b"marker")
             .await?;
+        store.clone().create_bytes(&test_head(3)?, b"three").await?;
         assert_eq!(named(&store), (first.clone(), 0));
 
         let manifest = Spooled::of(b"manifest".to_vec());
@@ -2917,7 +2787,6 @@ mod tests {
         let manifests = root.join("catalog-manifests");
         second.push(manifests.clone());
         second.push(manifests.join(hash.get(..2).ok_or_else(|| anyhow!("missing shard"))?));
-        second.push(root.join(".tmp"));
         second.sort_unstable();
         assert_eq!(named(&store), (second, 0));
         Ok(())
@@ -2934,7 +2803,7 @@ mod tests {
         // Entries can be made in it, and it cannot be opened.
         set_mode(&shard, 0o300)?;
 
-        let stored = store.put(&ObjectKey::Head(generation(1)?), b"one").await;
+        let stored = store.create_bytes(&test_head(1)?, b"one").await;
         set_mode(&shard, 0o700)?;
 
         let Err(err) = stored else {
@@ -2969,30 +2838,26 @@ mod tests {
 
         let root = dir.path().join("new").join("store");
         let store = LocalStore::new(&root);
-        let shard = root.join("heads");
-        store
-            .put_spooled(&ObjectKey::Head(generation(1)?), &spooled)
-            .await?;
-        assert_eq!(std::fs::read(shard.join("1"))?, bytes);
-        assert_eq!(named(&store), (vec![root.clone(), shard.clone()], 0));
+        let shard = root.join(test_head_name(1)?.directory.to_string());
+        store.create_spooled(&test_head(1)?, &spooled).await?;
+        assert_eq!(std::fs::read(shard.join("00000000000000000001"))?, bytes);
+        assert_eq!(named(&store), (head_directories(&root)?, 0));
 
         // Entries can be made in it, and it cannot be opened.
         set_mode(&shard, 0o300)?;
-        let stored = store
-            .put_spooled(&ObjectKey::Head(generation(2)?), &spooled)
-            .await;
+        let stored = store.create_spooled(&test_head(2)?, &spooled).await;
         set_mode(&shard, 0o700)?;
         let Err(err) = stored else {
             return Err(anyhow!("stored in a directory that cannot be opened"));
         };
         assert!(format!("{err:#}").contains("cannot open"), "{err:#}");
-        assert!(!shard.join("2").exists());
+        assert!(!shard.join("00000000000000000002").exists());
 
         // What cannot be put in place leaves no temporary file.
-        std::fs::create_dir_all(shard.join("4").join("taken"))?;
+        std::fs::create_dir_all(shard.join("00000000000000000004").join("taken"))?;
         assert!(
             store
-                .put_spooled(&ObjectKey::Head(generation(4)?), &spooled)
+                .create_spooled(&test_head(4)?, &spooled)
                 .await
                 .is_err()
         );
@@ -3000,19 +2865,17 @@ mod tests {
             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
             .collect();
         left.sort();
-        assert_eq!(left, ["1", "4"]);
-        std::fs::remove_dir_all(shard.join("4"))?;
+        assert_eq!(left, ["00000000000000000001", "00000000000000000004"]);
+        std::fs::remove_dir_all(shard.join("00000000000000000004"))?;
 
         // Nothing can be made in it (unless everything can, by this user).
         set_mode(&shard, 0o500)?;
-        let stored = store
-            .put_spooled(&ObjectKey::Head(generation(3)?), &spooled)
-            .await;
+        let stored = store.create_spooled(&test_head(3)?, &spooled).await;
         set_mode(&shard, 0o700)?;
         if let Err(err) = stored {
             let uid = rustix::process::geteuid().as_raw();
             assert!(
-                format!("{err:#}").ends_with(&format!(":\n{}", escaped_path(&shard)))
+                format!("{err:#}").contains(&escaped_path(&shard))
                     && format!("{err:#}").contains(&format!("uid {uid}")),
                 "{err:#}"
             );
@@ -3020,7 +2883,7 @@ mod tests {
                 .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                 .collect();
             left.sort();
-            assert_eq!(left, ["1"]);
+            assert_eq!(left, ["00000000000000000001"]);
         }
 
         Ok(())
@@ -3107,13 +2970,8 @@ mod tests {
 
         let mut stored = Vec::new();
         for _ in 0..2 {
-            stored.push(store.put(&ObjectKey::Head(generation(1)?), b"one").await);
-            stored.push(
-                store
-                    .clone()
-                    .put(&ObjectKey::Head(generation(1)?), b"head")
-                    .await,
-            );
+            stored.push(store.create_bytes(&test_head(1)?, b"one").await);
+            stored.push(store.clone().create_bytes(&test_head(1)?, b"head").await);
         }
         let waiting = named(&store);
         set_mode(&above, 0o700)?;
@@ -3132,10 +2990,10 @@ mod tests {
 
         // What is above the root and was there is not this store's to name.
         set_mode(dir.path(), 0o300)?;
-        let again = store.put(&ObjectKey::Head(generation(1)?), b"one").await;
+        let again = store.create_bytes(&test_head(1)?, b"one").await;
         set_mode(dir.path(), 0o700)?;
         again?;
-        let synced = vec![root.clone(), root.join("heads")];
+        let synced = head_directories(&root)?;
         assert_eq!(named(&store), (synced, 0));
         Ok(())
     }
@@ -3150,7 +3008,7 @@ mod tests {
         std::fs::create_dir(&above)?;
         set_mode(&above, 0o300)?;
         let new = LocalStore::new(above.join("store"));
-        let stored = new.put(&ObjectKey::Head(generation(1)?), b"one").await;
+        let stored = new.create_bytes(&test_head(1)?, b"one").await;
         set_mode(&above, 0o700)?;
         assert!(stored.is_err());
         assert_eq!(named(&new), (Vec::new(), 0));
@@ -3158,7 +3016,7 @@ mod tests {
         // A shard directory into the root.
         let (dir, store) = store()?;
         set_mode(dir.path(), 0o300)?;
-        let stored = store.put(&ObjectKey::Head(generation(1)?), b"one").await;
+        let stored = store.create_bytes(&test_head(1)?, b"one").await;
         set_mode(dir.path(), 0o700)?;
         assert!(stored.is_err());
         assert_eq!(named(&store), (vec![dir.path().to_path_buf()], 0));
@@ -3416,8 +3274,8 @@ mod tests {
     async fn prune_disk_head_inventory_skips_foreign_and_nonregular_names() -> Result<()> {
         use std::os::unix::fs::symlink;
         let (dir, store) = store()?;
-        let valid = ObjectKey::Head(generation(1)?);
-        store.put(&valid, b"head").await?;
+        let valid = test_head(1)?;
+        store.create_bytes(&valid, b"head").await?;
         let heads = dir.path().join(HEADS_DIR);
         std::fs::write(heads.join("01"), b"foreign")?;
         #[cfg(target_os = "linux")]
@@ -3509,7 +3367,7 @@ mod tests {
     #[tokio::test]
     async fn prune_disk_canary_preserves_an_existing_shard_and_hides_its_name() -> Result<()> {
         let (_dir, store) = store()?;
-        let blob = Spooled::of(b"canary".to_vec());
+        let blob = Spooled::of(vec![7; 16]);
         let digest = blob.digest();
         let key = ObjectKey::PruneCanary(digest);
         let (shard, _) = store.place(&key);
@@ -3565,15 +3423,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_overwrites_existing_object() -> Result<()> {
+    async fn confirming_a_returned_pack_never_creates_or_replaces_it() -> Result<()> {
         let (_dir, store) = store()?;
-        let key = ObjectKey::Head(generation(1)?);
+        let bytes = Spooled::of(b"returned".to_vec());
+        let key = contract::pack_key(b"returned");
+        let path = store.object_path(&key);
+        assert!(store.confirm_spooled(&key, &bytes).await.is_err());
+        assert!(!path.exists());
+        store.create_spooled(&key, &bytes).await?;
+        store.confirm_spooled(&key, &bytes).await?;
+        std::fs::write(&path, b"unwanted")?;
+        assert!(store.confirm_spooled(&key, &bytes).await.is_err());
+        assert_eq!(std::fs::read(path)?, b"unwanted");
+        Ok(())
+    }
 
-        // An orphan/old blob under this key must be replaced, not kept — the
-        // caller holds the bytes that match the key it records.
-        store.put(&key, b"old orphan bytes").await?;
-        store.put(&key, b"new authoritative bytes").await?;
-        assert_eq!(store.get(&key, None).await?, b"new authoritative bytes");
+    #[tokio::test]
+    async fn an_existing_head_is_never_replaced() -> Result<()> {
+        let (_dir, store) = store()?;
+        let key = test_head(1)?;
+
+        store.create_bytes(&key, b"first head").await?;
+        let error = store
+            .create_bytes(&key, b"different head")
+            .await
+            .err()
+            .context("head replaced")?;
+        assert!(error.is::<AlreadyThere>());
+        assert_eq!(store.get(&key, None).await?, b"first head");
 
         Ok(())
     }
@@ -3585,9 +3462,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let guard: Arc<dyn Any + Send + Sync> = Arc::new(());
         let store = LocalStore::new(dir.path()).holding(guard.clone());
-        let key = ObjectKey::Head(generation(1)?);
+        let key = test_head(1)?;
 
-        store.put(&key, b"hello world").await?;
+        store.create_bytes(&key, b"hello world").await?;
         assert_eq!(store.get(&key, None).await?, b"hello world");
         // The store's share and this one.
         assert_eq!(Arc::strong_count(&guard), 2);
@@ -3607,7 +3484,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir()?;
-        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let namespace = test_namespace(7);
         let (dest, other) = (dir.path().join("dest"), dir.path().join("other"));
         for disk in [&dest, &other] {
             std::fs::create_dir_all(disk.join(namespace.as_str()))?;
@@ -3642,10 +3519,10 @@ mod tests {
         // An object that is a link: not one, and not taken for the bytes.
         std::fs::write(elsewhere.join("destination"), b"marker")?;
         symlink(elsewhere.join("destination"), root.join("destination"))?;
-        assert!(store.head(&ObjectKey::Marker).await?.is_none());
-        assert!(store.get(&ObjectKey::Marker, None).await.is_err());
+        assert!(store.head(&ObjectKey::Format1Marker).await?.is_none());
+        assert!(store.get(&ObjectKey::Format1Marker, None).await.is_err());
         let Err(err) = store
-            .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
+            .create_spooled(&ObjectKey::Format1Marker, &Spooled::of(b"marker".to_vec()))
             .await
         else {
             return Err(anyhow!("a link was taken for the marker"));
@@ -3662,21 +3539,7 @@ mod tests {
         std::fs::create_dir_all(elsewhere.join("heads"))?;
         std::fs::write(elsewhere.join("heads").join("4"), [4])?;
         symlink(elsewhere.join("heads"), root.join("heads"))?;
-        assert!(store.highest().await.is_err());
-        // Its names are one name that is no head: nothing behind the link
-        // is looked at, and a sweep that asks for the heads is held back.
-        let typed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let untyped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (some, none) = (typed.clone(), untyped.clone());
-        store
-            .head_names(move |generation| {
-                let count = if generation.is_some() { &some } else { &none };
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            })
-            .await?;
-        assert_eq!(typed.load(std::sync::atomic::Ordering::Relaxed), 0);
-        assert_eq!(untyped.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(store.format1_entries("heads", None, 10).await.is_err());
 
         // A namespace that is a link is not one, pinned or not.
         let linked = dir.path().join("linked");
@@ -3694,7 +3557,7 @@ mod tests {
     #[tokio::test]
     async fn a_destination_that_is_not_there_is_not_made() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let namespace = test_namespace(7);
         let missing = dir.path().join("not-mounted");
         let store = LocalStore::at(&missing, &namespace);
 
@@ -3703,7 +3566,7 @@ mod tests {
         for result in [
             store.create_spooled(&key, &pack).await,
             store
-                .create_spooled(&ObjectKey::Marker, &Spooled::of(b"marker".to_vec()))
+                .create_spooled(&ObjectKey::Format1Marker, &Spooled::of(b"marker".to_vec()))
                 .await,
         ] {
             let err = result
@@ -3720,7 +3583,7 @@ mod tests {
         // look for an object is an error, not an answer that it is absent.
         let looked = [
             store.head(&key).await.map(|_| ()),
-            store.highest().await.map(|_| ()),
+            store.format1_entries("heads", None, 10).await.map(|_| ()),
             store.list_packs().await.map(|_| ()),
             store.get(&key, None).await.map(|_| ()),
             store.delete(&key).await,
@@ -3830,7 +3693,7 @@ mod tests {
     #[test]
     fn only_nothing_there_or_an_empty_mount_point_is_away() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let namespace = test_namespace(7);
         let dest = dir.path().join("disk");
         let refused = |dest: &Path, mounted: MountedOn| -> Result<anyhow::Error> {
             LocalStore::at(dest, &namespace)
@@ -3945,7 +3808,7 @@ mod tests {
     #[test]
     fn a_link_at_the_destination_is_never_away() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let namespace = test_namespace(7);
         let (dest, blank) = (dir.path().join("disk"), dir.path().join("blank"));
         std::fs::create_dir(&blank)?;
         std::os::unix::fs::symlink(&blank, &dest)?;
@@ -3975,7 +3838,7 @@ mod tests {
     /// mounted without this backup, never taken for an empty mount point.
     #[test]
     fn a_mounted_volume_without_the_namespace_is_not_away() -> Result<()> {
-        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let namespace = test_namespace(7);
         let root = open_directory_at(rustix::fs::CWD, "/")?;
         if crate::utils::stat::is_mount_root(&root, Path::new("/")).is_none() {
             // A system that does not tell; the device of `/` is that of `..`.
@@ -4005,24 +3868,33 @@ mod tests {
     async fn created_objects_leave_their_numbers_alone() -> Result<()> {
         let (dir, store) = store()?;
         store
-            .create_spooled(&ObjectKey::Head(generation(4)?), &Spooled::of(vec![4]))
+            .create_spooled(&test_head(4)?, &Spooled::of(vec![4]))
             .await?;
         let tmp = dir.path().join(".tmp");
         assert_eq!(std::fs::read_dir(&tmp)?.count(), 0);
 
         // What a stopped writer left.
         std::fs::write(tmp.join(".5.123.0.tmp"), b"half a head")?;
-        assert_eq!(store.highest().await?, Some(generation(4)?));
+        let directory = test_head_name(4)?.directory.to_string();
+        let entries = store.format1_entries(&directory, None, 10).await?;
+        let [entry] = entries.as_slice() else {
+            bail!("unexpected head entries");
+        };
+        assert_eq!(entry.path, test_head_name(4)?.to_string());
 
-        // A name among the heads that is not a generation is not passed over:
-        // the answer would not be about all of them.
+        // A foreign entry is reported with its real name, not as a generation.
         for stray in ["5.tmp", "05", "x"] {
-            let path = dir.path().join("heads").join(stray);
+            let path = dir.path().join(&directory).join(stray);
             std::fs::write(&path, b"stray")?;
-            assert!(store.highest().await.is_err(), "{stray}");
+            assert!(
+                store
+                    .format1_entries(&directory, None, 10)
+                    .await?
+                    .iter()
+                    .any(|e| e.path == format!("{directory}/{stray}"))
+            );
             std::fs::remove_file(&path)?;
         }
-        assert_eq!(store.highest().await?, Some(generation(4)?));
         Ok(())
     }
 
@@ -4035,7 +3907,7 @@ mod tests {
         let (dir, store) = store()?;
         assert_eq!(store.sweep_exclusive(Duration::from_hours(1)).await?, 0);
         store
-            .create_spooled(&ObjectKey::Head(generation(1)?), &Spooled::of(vec![1]))
+            .create_spooled(&test_head(1)?, &Spooled::of(vec![1]))
             .await?;
         let tmp = dir.path().join(".tmp");
         let outside = dir.path().join("outside.tmp");
@@ -4079,10 +3951,10 @@ mod tests {
     #[tokio::test]
     async fn what_is_not_a_file_is_not_a_created_object() -> Result<()> {
         let (dir, store) = store()?;
-        let path = dir.path().join("heads").join("1");
+        let path = dir.path().join(test_head_name(1)?.to_string());
         std::fs::create_dir_all(&path)?;
         let err = store
-            .create_spooled(&ObjectKey::Head(generation(1)?), &Spooled::of(vec![1]))
+            .create_spooled(&test_head(1)?, &Spooled::of(vec![1]))
             .await
             .err()
             .ok_or_else(|| anyhow!("a directory was taken for the head"))?;
@@ -4113,14 +3985,16 @@ mod tests {
         store
             .create_spooled(&ObjectKey::CatalogManifest(manifest.digest()), &manifest)
             .await?;
-        store.put(&ObjectKey::Head(generation(1)?), b"head").await?;
+        store.create_bytes(&test_head(1)?, b"head").await?;
 
-        store.put(&ObjectKey::Marker, b"marker").await?;
+        store
+            .create_bytes(&ObjectKey::Format1Marker, b"marker")
+            .await?;
 
         for expected in [
             shard.join(name),
             catalog_shard.join(&digest),
-            dir.path().join("heads").join("1"),
+            dir.path().join(test_head_name(1)?.to_string()),
             dir.path().join("destination"),
         ] {
             assert!(expected.is_file(), "expected an object at {expected:?}");
@@ -4154,9 +4028,9 @@ mod tests {
         for steps in 0..8 {
             stepping_runtime()?.block_on(async {
                 let (dir, store) = store()?;
-                let key = ObjectKey::Head(generation(1)?);
-                store.put(&key, &[7; 4096]).await?;
-                let path = dir.path().join("heads").join("1");
+                let key = test_head(1)?;
+                store.create_bytes(&key, &[7; 4096]).await?;
+                let path = dir.path().join(test_head_name(1)?.to_string());
 
                 let mut stepper = Stepper::hold().await?;
                 let read = tokio::spawn({
@@ -4227,10 +4101,10 @@ mod tests {
         }
 
         let (dir, store) = store()?;
-        let key = ObjectKey::Head(generation(1)?);
+        let key = test_head(1)?;
         let bytes = vec![7; READ_LEN * 3];
         let len = u64::try_from(bytes.len())?;
-        store.put(&key, &bytes).await?;
+        store.create_bytes(&key, &bytes).await?;
         let deadline = Duration::from_secs(5);
         for whole in [true, false] {
             let (started, wait) = oneshot::channel();
@@ -4438,21 +4312,22 @@ mod tests {
     #[tokio::test]
     async fn a_temporary_name_that_is_taken_is_left_alone() -> Result<()> {
         let (dir, store) = store()?;
-        let directory = dir.path().join("heads");
+        let directory = dir.path().join(TMP_DIR);
         std::fs::create_dir_all(&directory)?;
         let next = TMP_SEQ.load(Ordering::Relaxed);
         let taken: Vec<PathBuf> = (next..next + 8)
-            .map(|seq| directory.join(format!(".1.{}.{seq}.tmp", std::process::id())))
+            .map(|seq| directory.join(format!(".{:020}.{}.{seq}.tmp", 1, std::process::id())))
             .collect();
         for path in &taken {
             std::fs::write(path, b"someone else's")?;
         }
 
-        store
-            .put(&ObjectKey::Head(generation(1)?), b"the object")
-            .await?;
+        store.create_bytes(&test_head(1)?, b"the object").await?;
 
-        assert_eq!(std::fs::read(directory.join("1"))?, b"the object");
+        assert_eq!(
+            std::fs::read(store.object_path(&test_head(1)?))?,
+            b"the object"
+        );
         for path in &taken {
             assert_eq!(std::fs::read(path)?, b"someone else's");
         }
@@ -4488,9 +4363,9 @@ mod tests {
             for steps in 0..8 {
                 stepping_runtime()?.block_on(async {
                     let (dir, store) = store()?;
-                    let key = ObjectKey::Head(generation(1)?);
-                    store.put(&key, &[7; 4096]).await?;
-                    let path = dir.path().join("heads").join("1");
+                    let key = test_head(1)?;
+                    store.create_bytes(&key, &[7; 4096]).await?;
+                    let path = dir.path().join(test_head_name(1)?.to_string());
 
                     let mut stepper = Stepper::hold().await?;
                     let read = tokio::spawn({
@@ -4534,7 +4409,7 @@ mod tests {
 
         if let Some(root) = std::env::var_os(STORE) {
             let store = LocalStore::new(PathBuf::from(root));
-            let key = ObjectKey::Head(generation(1)?);
+            let key = test_head(1)?;
             let Err(err) = store.get(&key, Some(0..2 * GIB)).await else {
                 return Err(anyhow!("two GiB were read where one is allowed"));
             };
@@ -4547,11 +4422,11 @@ mod tests {
 
         // An object of four GiB that takes no room on the disk.
         let (dir, store) = store()?;
-        let key = ObjectKey::Head(generation(1)?);
-        store.put(&key, b"").await?;
+        let key = test_head(1)?;
+        store.create_bytes(&key, b"").await?;
         std::fs::OpenOptions::new()
             .write(true)
-            .open(dir.path().join("heads").join("1"))?
+            .open(dir.path().join(test_head_name(1)?.to_string()))?
             .set_len(4 * GIB)?;
 
         let output = std::process::Command::new("sh")
@@ -4587,38 +4462,38 @@ mod tests {
         use std::process::Command;
 
         let (dir, store) = store()?;
-        let shard = dir.path().join("heads");
+        let shard = dir.path().join(test_head_name(1)?.directory.to_string());
         std::fs::create_dir_all(&shard)?;
 
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join("1"))?;
-        std::os::unix::fs::symlink(shard.join("nowhere"), shard.join("2"))?;
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere"),
+            shard.join("00000000000000000001"),
+        )?;
+        std::os::unix::fs::symlink(shard.join("nowhere"), shard.join("00000000000000000002"))?;
         assert!(
             Command::new("mkfifo")
-                .arg(shard.join("3"))
+                .arg(shard.join("00000000000000000003"))
                 .status()?
                 .success()
         );
-        for id in ["1", "2", "3"] {
-            store
-                .delete(&ObjectKey::Head(Generation::from_name(id)?))
-                .await?;
+        for id in [
+            "00000000000000000001",
+            "00000000000000000002",
+            "00000000000000000003",
+        ] {
+            store.delete(&test_head(id.parse()?)?).await?;
             assert!(shard.join(id).symlink_metadata().is_err(), "{id}");
         }
         // The link went, not the file it led to.
         assert_eq!(std::fs::read(dir.path().join("elsewhere"))?, b"payload");
 
-        let directory = shard.join("4");
+        let directory = shard.join("00000000000000000004");
         std::fs::create_dir(&directory)?;
         std::fs::write(directory.join("kept"), b"kept")?;
-        assert!(
-            store
-                .delete(&ObjectKey::Head(generation(4)?))
-                .await
-                .is_err()
-        );
+        assert!(store.delete(&test_head(4)?).await.is_err());
         assert_eq!(std::fs::read(directory.join("kept"))?, b"kept");
-        assert_eq!(store.head(&ObjectKey::Head(generation(4)?)).await?, None);
+        assert_eq!(store.head(&test_head(4)?).await?, None);
 
         Ok(())
     }
@@ -4631,26 +4506,26 @@ mod tests {
         use std::{os::unix::fs::OpenOptionsExt, process::Command, time::Duration};
 
         let (dir, store) = store()?;
-        let shard = dir.path().join("heads");
+        let shard = dir.path().join(test_head_name(1)?.directory.to_string());
         std::fs::create_dir_all(&shard)?;
 
-        let directory = "1";
+        let directory = "00000000000000000001";
         std::fs::create_dir(shard.join(directory))?;
-        let pipe = "2";
+        let pipe = "00000000000000000002";
         assert!(
             Command::new("mkfifo")
                 .arg(shard.join(pipe))
                 .status()?
                 .success()
         );
-        let device = "3";
+        let device = "00000000000000000003";
         std::os::unix::fs::symlink("/dev/null", shard.join(device))?;
-        let linked = "4";
+        let linked = "00000000000000000004";
         std::fs::write(dir.path().join("elsewhere"), b"payload")?;
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), shard.join(linked))?;
 
         for id in [directory, pipe, device, linked] {
-            let key = ObjectKey::Head(Generation::from_name(id)?);
+            let key = test_head(id.parse()?)?;
             assert_eq!(store.head(&key).await?, None, "{id}");
             // Refused at once: nobody ever writes to the pipe.
             for range in [None, Some(0..0)] {
@@ -4673,10 +4548,10 @@ mod tests {
         // (and none can be put there, and there is none to remove).
         std::fs::rename(&shard, dir.path().join("previous-heads"))?;
         std::fs::write(&shard, b"not a directory")?;
-        let below = ObjectKey::Head(generation(5)?);
+        let below = test_head(5)?;
         assert_eq!(store.head(&below).await?, None);
         assert!(store.get(&below, None).await.is_err());
-        assert!(store.put(&below, b"x").await.is_err());
+        assert!(store.create_bytes(&below, b"x").await.is_err());
         store.delete(&below).await?;
 
         Ok(())

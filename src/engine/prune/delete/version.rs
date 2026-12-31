@@ -1,13 +1,12 @@
 //! Versioned archival work under the prune writer lock. There is no
 //! unqualified send here, even after a bucket changes delete mode.
-use super::{DeleteMode, DeleteWait, Outlet, SqliteCatalog, Store, cursor_of, fence, name_page};
+use super::{
+    DeleteMode, DeleteWait, Outlet, SqliteCatalog, Store, cursor_of, dispatch_fence, name_page,
+};
 use crate::{
     db::sqlite::{DeleteIntent, Destination},
     engine::{
-        catalog_pages::head::{HEAD_MAX, Head},
-        destination::STAGING_IDLE,
-        prune::preflight::history::Gate,
-        publish::Publisher,
+        destination::STAGING_IDLE, prune::Context as PruneContext, prune::preflight::history::Gate,
     },
     storage::{
         BlobStore, ObjectKey,
@@ -21,7 +20,7 @@ use super::kind_of;
 
 pub(in crate::engine::prune) struct Qualified<'a> {
     db: &'a SqliteCatalog,
-    publisher: &'a Publisher<'a>,
+    publisher: &'a PruneContext<'a>,
     at: &'a Outlet<'a>,
     dest: Destination,
     store: &'a S3Store,
@@ -38,7 +37,7 @@ pub(in crate::engine::prune) enum Reproof {
 impl<'a> Qualified<'a> {
     pub(in crate::engine::prune) fn new(
         db: &'a SqliteCatalog,
-        publisher: &'a Publisher<'a>,
+        publisher: &'a PruneContext<'a>,
         at: &'a Outlet<'a>,
         history: Option<&'a Gate>,
     ) -> Result<Option<Self>> {
@@ -65,8 +64,15 @@ impl<'a> Qualified<'a> {
         }))
     }
 
-    async fn fence(&self) -> Result<()> {
-        fence(self.db, &self.dest, self.at.store, self.publisher.key).await?;
+    async fn fence(&self, key: Option<&ObjectKey>) -> Result<()> {
+        dispatch_fence(
+            self.db,
+            &self.dest,
+            self.at.store,
+            self.publisher.key,
+            key.is_some_and(|k| !matches!(k, ObjectKey::Format1Head(_))),
+        )
+        .await?;
         ensure!(
             self.store
                 .versioned_binding(self.dest.retention)
@@ -89,10 +95,25 @@ impl<'a> Qualified<'a> {
                 "catalog object too young"
             );
         }
-        let head = self.store.check_version_bytes(version, HEAD_MAX).await?;
-        if let ObjectKey::Head(generation) = key {
+        let head = self
+            .store
+            .check_version_bytes(version, crate::format1::head::HEAD_LEN)
+            .await?;
+        if let ObjectKey::Format1Head(path) = key {
             let bytes = head.context("missing head bytes")?;
-            Head::decode(self.publisher.key, &bytes, *generation, self.at.ident)?;
+            let site =
+                super::super::line::admitted(&self.dest, self.at.store, self.publisher.key).await?;
+            ensure!(
+                super::super::line::judge(
+                    Some(self.db),
+                    &bytes,
+                    path.as_str(),
+                    site.marker(),
+                    self.publisher.key
+                )?
+                .is_some(),
+                "Invalid qualified head"
+            );
             ensure!(
                 self.at
                     .store
@@ -121,11 +142,20 @@ impl<'a> Qualified<'a> {
         barrier: i64,
         unbound: &mut super::Unbound,
     ) -> Result<Candidate> {
-        self.fence().await?;
+        self.candidate_with_head(key, barrier, unbound, &[]).await
+    }
+    pub(in crate::engine::prune) async fn candidate_with_head(
+        &self,
+        key: &ObjectKey,
+        barrier: i64,
+        unbound: &mut super::Unbound,
+        heads: &[(ObjectKey, Vec<u8>)],
+    ) -> Result<Candidate> {
+        self.fence(Some(key)).await?;
         let version = match self.bindable(key).await {
             Ok(Some(version)) => version,
             Ok(None) => {
-                self.fence().await?;
+                self.fence(Some(key)).await?;
                 return Ok(Candidate::Absent);
             }
             Err(error) => {
@@ -136,13 +166,24 @@ impl<'a> Qualified<'a> {
                 return Ok(Candidate::Deferred);
             }
         };
-        let row = self.db.record_version_delete(
+        let row = self.db.record_bound_delete(
             self.dest.id,
             self.at.ident,
             key,
             barrier,
             &version.id,
+            heads,
         )?;
+        if matches!(key, ObjectKey::Format1Head(_)) {
+            super::super::line::reprove_head(
+                self.db,
+                &self.dest,
+                self.at.store,
+                self.publisher.key,
+                &row,
+            )
+            .await?;
+        }
         #[cfg(test)]
         super::super::fault::check(super::super::fault::Point::Bound(kind_of(key)))?;
         self.dispatch(&row, &version).await
@@ -193,7 +234,17 @@ impl<'a> Qualified<'a> {
             self.db.park_delete(row, DeleteWait::Proof, reason)?;
             return Ok(Candidate::Deferred);
         }
-        self.fence().await?;
+        if matches!(row.key, ObjectKey::Format1Head(_)) {
+            super::super::line::reprove_head(
+                self.db,
+                &self.dest,
+                self.at.store,
+                self.publisher.key,
+                row,
+            )
+            .await?;
+        }
+        self.fence(Some(&row.key)).await?;
         let Some(version) = self.store.archive_version(&row.key).await? else {
             self.confirm(row).await?;
             return Ok(Candidate::Absent);
@@ -216,7 +267,7 @@ impl<'a> Qualified<'a> {
         } else {
             (false, None)
         };
-        self.fence().await?;
+        self.fence(Some(&row.key)).await?;
         ensure!(
             self.store.archive_version(&row.key).await?.as_ref() == Some(version),
             "version changed after lock reads"
@@ -260,7 +311,7 @@ impl<'a> Qualified<'a> {
             return Ok(Candidate::Deferred);
         }
         let absence = async {
-            self.fence().await?;
+            self.fence(Some(&row.key)).await?;
             ensure!(
                 self.store.archive_version(&row.key).await?.is_none(),
                 "version or replacement remains"
@@ -282,7 +333,17 @@ impl<'a> Qualified<'a> {
         self.db.mark_delete_page(page, &[None])?;
         #[cfg(test)]
         super::super::fault::check(super::super::fault::Point::Confirmed(kind_of(&row.key)))?;
-        self.fence().await?;
+        self.fence(Some(&row.key)).await?;
+        if matches!(row.key, ObjectKey::Format1Head(_)) {
+            super::super::line::reprove_head(
+                self.db,
+                &self.dest,
+                self.at.store,
+                self.publisher.key,
+                row,
+            )
+            .await?;
+        }
         self.db.settle_delete_page(self.dest.id, page, &[true])
     }
 
@@ -296,7 +357,7 @@ impl<'a> Qualified<'a> {
         let rows = self.db.delete_attempt_rows(self.at.ident, attempt)?;
         let mut parked = rows.iter().filter(|row| row.wait.is_some()).peekable();
         ensure!(parked.peek().is_some(), "no parked delete at that attempt");
-        self.fence().await?;
+        self.fence(None).await?;
         let mut failure = None;
         for row in parked {
             if let Err(error) = self.abandon_one(row, &proof).await {
@@ -330,7 +391,7 @@ impl<'a> Qualified<'a> {
                 ),
             }
         }
-        self.fence().await?;
+        self.fence(None).await?;
         self.db.cancel_delete(row)
     }
 }

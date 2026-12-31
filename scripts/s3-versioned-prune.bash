@@ -15,6 +15,7 @@ select_case() {
     prune+=(--s3-admin-config "$work/prune-config.yml")
   fi
   if [[ -f "$dir/root" ]]; then root="$(<"$dir/root")"; fi
+  if [[ -f "$dir/term" ]]; then term_directory="$(<"$dir/term")"; fi
 }
 
 prepare_case() {
@@ -28,7 +29,7 @@ prepare_case() {
   fi
   "$bin" -c "$cfg" new prot -d "$src" "${disk[@]}" -t "$target/$1" |
     sed -n 's/^\[ \(.*\) \]$/\1/p' >"$dir/phrase"
-  [[ "$(wc -w <"$dir/phrase")" == 12 ]] || fail "no phrase for $1"
+  [[ "$(<"$dir/phrase")" =~ ^[a-z]+(\ [a-z]+){23}$ ]] || fail "no 24-word phrase for $1"
   root="$(versions "$prefix/$1/" | awk '$1 ~ /\/destination$/ {sub("/destination$", "", $1); print $1}')"
   [[ "$root" == "$prefix/$1/"* ]] || fail "no marker for $1"
   echo "$root" >"$dir/root"
@@ -44,7 +45,9 @@ prepare_case() {
     [[ "$(wc -l <"$dir/new-$n")" == 1 ]] || fail "$1 run ${n}: expected one new pack"
   done
   versions "$root/" | sort >"$dir/before"
-  printf '%s\n' "$root/heads/1" "$root/heads/2" "$root/heads/3" >"$dir/heads"
+  term_directory="$(first_head_directory <"$dir/before")" || fail "$1: missing or ambiguous first head"
+  printf '%s\n' "$term_directory" >"$dir/term"
+  printf '%s/%020d\n' "$term_directory" 1 "$term_directory" 2 "$term_directory" 3 >"$dir/heads"
   awk '/\/heads\// {print $1}' "$dir/before" | diff "$dir/heads" - ||
     fail "${1}: missing run heads"
   if [[ "$1" == head ]]; then
@@ -76,7 +79,7 @@ inventory() {
   ' "$dir/added" >"$dir/added-archival" || fail "$dir ($state): wrong number of temporary probes"
   if [[ "$state" == late || "$state" == pending ]]; then
     # No mark has expired a version yet. Only the released head may go.
-    awk -v state="$state" -v head="$root/heads/1" 'state == "late" || $1 != head' \
+    awk -v state="$state" -v head="$term_directory/00000000000000000001" 'state == "late" || $1 != head' \
       "$dir/before" >"$expected"
     comm -12 "$dir/before" "$dir/after" | diff "$expected" - ||
       fail "$dir ($state): unexpected head cleanup"
@@ -87,7 +90,7 @@ inventory() {
   grep -vE '/(heads|packs)/' "$dir/before" >"$expected"
   case "$state" in
     head)
-      grep -F "$root/heads/1 " "$dir/before" >>"$expected"
+      grep -F "$term_directory/00000000000000000001 " "$dir/before" >>"$expected"
       cat "$dir/packs-3" >>"$expected" ;;
     hold|timed) cat "$dir/new-1" "$dir/new-3" >>"$expected" ;;
     settled) cat "$dir/new-3" >>"$expected" ;;
@@ -98,7 +101,7 @@ inventory() {
   diff "$dir/selected" "$dir/removed" || fail "${dir}: wrong versions removed"
   awk -v root="$root/" 'substr($1, length(root) + 1) !~ /^catalog-(pieces|manifests)\// {print $1}' \
     "$dir/added-archival" >"$dir/new-heads"
-  printf '%s\n' "$root/heads/4" "$root/heads/5" | diff - "$dir/new-heads" ||
+  printf '%s/%020d\n' "$term_directory" 4 "$term_directory" 5 | diff - "$dir/new-heads" ||
     fail "${dir}: unexpected new objects"
   no_uploads
 }
@@ -138,7 +141,7 @@ date_candidates() {
     cat "$dir/new-1" "$dir/new-2" >>"$dir/candidates"
     while read -r key id rest; do
       until="$short"
-      if [[ "$fixture_name" =~ ^(head|late)$ && "$key" == "$root/heads/1" ]] ||
+      if [[ "$fixture_name" =~ ^(head|late)$ && "$key" == "$term_directory/00000000000000000001" ]] ||
         [[ "$fixture_name" =~ ^(timed|hold)$ && "$key" == "$(cut -d' ' -f1 "$dir/new-1")" ]]; then
         until="$retry"
       fi
@@ -239,7 +242,7 @@ exercise_prune() {
     case "$name" in
       head|hold|late)
         if [[ "$name" != hold ]]; then
-          read -r key id rest < <(grep -F "$root/heads/1 " "$dir/before")
+          read -r key id rest < <(grep -F "$term_directory/00000000000000000001 " "$dir/before")
         else
           read -r key id rest <"$dir/new-1"
         fi

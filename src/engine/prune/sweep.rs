@@ -1,24 +1,18 @@
 //! Sweep aged catalog objects outside every retained, pending or locked closure.
 
-mod locked;
-pub(super) use locked::Recipient;
-
 use super::{delete, heads::HeadCleanupReport};
 use crate::{
-    db::sqlite::{PendingSweepClosure, SqliteCatalog, SweepClosure},
+    db::sqlite::SqliteCatalog,
     engine::{
         destination::STAGING_IDLE,
-        publish::{self, Evidence, Outlet, Publisher},
+        prune::{Context as PruneContext, Outlet},
     },
     storage::{BlobStore, CatalogObjects, ObjectFamily, ObjectKey},
     utils::hash::BlobDigest,
 };
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, params};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 /// Counts and the first reason a marker's catalog object sweep remains open.
 #[derive(Debug, Default)]
@@ -30,8 +24,6 @@ pub(crate) struct CatalogSweepReport {
     pub deferred_young: u64,
     pub deferred_heads: u64,
     pub locked_heads: u64,
-    /// An old head's map protects catalog objects, not retiring packs.
-    pub locked_closure_unreadable: bool,
     pub started: bool,
     pub deferred_delete: u64,
     pub unbound: delete::Unbound,
@@ -51,10 +43,10 @@ CREATE TABLE Inventory (
     family INTEGER NOT NULL, hash BLOB NOT NULL, len INTEGER NOT NULL, old INTEGER NOT NULL,
     PRIMARY KEY (family, hash)
 ) WITHOUT ROWID;
-CREATE TABLE AllowedHeads (gen INTEGER PRIMARY KEY) STRICT;";
+CREATE TABLE AllowedHeads (name TEXT PRIMARY KEY) STRICT;";
 
 impl Index {
-    fn new(publisher: &Publisher<'_>) -> Result<Self> {
+    fn new(publisher: &PruneContext<'_>) -> Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix(".backup-catalog-sweep-")
             .tempdir_in(publisher.scratch.directory())?;
@@ -83,10 +75,10 @@ impl Index {
 
     fn pin(&self, key: &ObjectKey) -> Result<()> {
         match key {
-            ObjectKey::Head(generation) => self.with(|db| {
+            ObjectKey::Format1Head(path) => self.with(|db| {
                 db.execute(
-                    "INSERT OR IGNORE INTO AllowedHeads (gen) VALUES (?1)",
-                    [i64::try_from(generation.get())?],
+                    "INSERT OR IGNORE INTO AllowedHeads (name) VALUES (?1)",
+                    [path.as_str()],
                 )?;
                 Ok(())
             }),
@@ -175,11 +167,10 @@ impl Index {
 
 /// A sweep uses the exact retained pair proved by this pass's head cleanup.
 pub(super) async fn sweep_at(
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlet: &Outlet<'_>,
     head: &HeadCleanupReport,
     report: &mut CatalogSweepReport,
-    recipient: &mut Recipient<'_>,
     history: Option<&super::preflight::history::Gate>,
 ) -> Result<()> {
     if head.kept_invalid > 0 || head.kept_newer > 0 {
@@ -190,7 +181,7 @@ pub(super) async fn sweep_at(
     let id = outlet.dest_id;
     let pair = publisher
         .recorder
-        .call(move |db| db.retained_closures(id))
+        .call(move |db| db.prune_witnesses(id))
         .await?;
     if !head.matches(outlet, &pair) {
         report.deferred_heads = 1;
@@ -199,26 +190,15 @@ pub(super) async fn sweep_at(
     }
     let index = Index::new(publisher)?;
     head.visit_proved(|key, _| index.pin(&key))?;
-    if head.deferred > 0 {
-        locked::pin(publisher, outlet, &index, recipient, report).await?;
-        anyhow::ensure!(
-            report.locked_heads == head.deferred,
-            "not all pending head deletes were proved locked"
-        );
-    }
-    if let Some(reason) = pin_pending(publisher, outlet, &index).await? {
-        report.reason = Some(reason);
+    head.check_locks(outlet)?;
+    report.locked_heads = head.deferred;
+    let catalog = publisher.recorder.call(|db| Ok(db.clone())).await?;
+    ensure_no_pending(&catalog, id)?;
+    catalog.prune_late_pins(id, |key| index.pin(&key))?;
+    report.deferred_heads = unknown_heads(publisher, outlet, &index).await?;
+    if report.deferred_heads != 0 {
+        report.reason = Some("A head outside the checked closures remains".into());
         return Ok(());
-    }
-    report.deferred_heads = unknown_heads(outlet, &index).await?;
-    if report.deferred_heads > 0 {
-        report.reason = Some("a head outside the checked closures remains".into());
-        return Ok(());
-    }
-    if matches!(outlet.store, crate::storage::Store::S3(s3) if s3.prunes_r2()) {
-        publish::release_old_states((publisher.config_dir, publisher.name), id, |generation| {
-            index.with(|db| allowed(db, generation))
-        })?;
     }
     for (family, objects, kind) in FAMILIES {
         inventory(outlet, &index, family, objects).await?;
@@ -244,7 +224,7 @@ const FAMILIES: [(i64, CatalogObjects, &str); 2] = [
 /// A read-only fast path for an invocation with no local work. Any
 /// unfamiliar head or aged unpinned object goes through regular preflight.
 pub(super) async fn already_clean(
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlet: &Outlet<'_>,
     report: &mut CatalogSweepReport,
 ) -> Result<Option<u64>> {
@@ -252,25 +232,34 @@ pub(super) async fn already_clean(
     let id = outlet.dest_id;
     let pair = publisher
         .recorder
-        .call(move |db| db.retained_closures(id))
+        .call(move |db| db.prune_witnesses(id))
         .await?;
-    if pair.iter().any(|at| !at.valid) {
-        return Ok(None);
-    }
-    for at in &pair {
-        let closure = SweepClosure {
-            generation: at.publication.generation,
-            state_digest: at.publication.state_digest,
-            manifest: at.publication.manifest,
-        };
-        if pin_closure(publisher, outlet, &index, closure, true)
-            .await?
-            .is_some()
-        {
-            return Ok(None);
-        }
-    }
-    if unknown_heads(outlet, &index).await? > 0 {
+    let db = publisher.recorder.lock.read_catalog()?;
+    let dest = super::heads::fence_at(&db, publisher, outlet).await?;
+    let site = super::line::admitted(&dest, outlet.store, publisher.key).await?;
+    let mut count = 0;
+    let mut unknown = false;
+    super::line::scan(
+        Some(&db),
+        outlet.store,
+        site.marker(),
+        publisher.key,
+        |_, head| {
+            if let Some(h) = head
+                && pair.contains(&(h.name.generation.get(), h.digest))
+            {
+                count += 1;
+                db.prune_objects(id, h.name, h.manifest, |key| index.pin(&key))?;
+                index.pin(&ObjectKey::Format1Head(h.name.into()))?;
+            } else {
+                unknown = true;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    db.prune_late_pins(id, |key| index.pin(&key))?;
+    if unknown || count != pair.len() {
         return Ok(None);
     }
     for (family, objects, _) in FAMILIES {
@@ -285,98 +274,34 @@ pub(super) async fn already_clean(
     Ok(Some(u64::try_from(pair.len())?))
 }
 
-async fn pin_pending(
-    publisher: &Publisher<'_>,
-    outlet: &Outlet<'_>,
-    index: &Index,
-) -> Result<Option<String>> {
-    let id = outlet.dest_id;
-    let mut after = 0;
-    loop {
-        let page = publisher
-            .recorder
-            .call(move |db| db.pending_sweep_closures(id, after))
-            .await?;
-        if page.is_empty() {
-            return Ok(None);
-        }
-        for PendingSweepClosure { pending, base } in page {
-            after = pending.generation;
-            if let Some(reason) = pin_closure(publisher, outlet, index, pending, true).await? {
-                return Ok(Some(reason));
-            }
-            if let Some(base) = base
-                && let Some(reason) = pin_closure(publisher, outlet, index, base, false).await?
-            {
-                return Ok(Some(reason));
-            }
-        }
-    }
+fn ensure_no_pending(catalog: &SqliteCatalog, id: i64) -> Result<()> {
+    anyhow::ensure!(
+        !catalog.has_pending_publication(id)?,
+        "A pending publication still pins catalog objects"
+    );
+    Ok(())
 }
-
-async fn pin_closure(
-    publisher: &Publisher<'_>,
-    outlet: &Outlet<'_>,
-    index: &Index,
-    closure: SweepClosure,
-    allow_head: bool,
-) -> Result<Option<String>> {
-    let found = publish::visit_closure_objects(
-        (publisher.config_dir, publisher.name),
-        publisher.scratch,
-        (
-            outlet.dest_id,
-            closure.generation,
-            closure.state_digest,
-            closure.manifest,
-        ),
-        |key| {
-            if allow_head || !matches!(key, ObjectKey::Head(_)) {
-                index.pin(&key)
-            } else {
-                Ok(())
-            }
-        },
-    )
-    .await?;
-    Ok(match found {
-        Evidence::Valid(()) => None,
-        Evidence::Lost => Some("checked local closure evidence is missing".into()),
-        Evidence::Unread(error) => Some(format!(
-            "checked local closure evidence is unreadable: {error:#}"
-        )),
+async fn unknown_heads(ctx: &PruneContext<'_>, at: &Outlet<'_>, index: &Index) -> Result<u64> {
+    let db = ctx.recorder.lock.read_catalog()?;
+    let dest = super::heads::fence_at(&db, ctx, at).await?;
+    let site = super::line::admitted(&dest, at.store, ctx.key).await?;
+    let mut unknown = 0;
+    super::line::scan(Some(&db), at.store, site.marker(), ctx.key, |name, head| {
+        if head.is_none()
+            || !index.with(|db| {
+                Ok(db.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM AllowedHeads WHERE name=?)",
+                    [name],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?
+        {
+            unknown += 1;
+        }
+        Ok(())
     })
-}
-
-fn allowed(db: &Connection, generation: u64) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM AllowedHeads WHERE gen = ?1)",
-        [i64::try_from(generation)?],
-        |row| row.get(0),
-    )?)
-}
-
-async fn unknown_heads(outlet: &Outlet<'_>, index: &Index) -> Result<u64> {
-    let unknown = Arc::new(AtomicU64::new(0));
-    let count = unknown.clone();
-    let db = index.db.clone();
-    outlet
-        .store
-        .head_names(move |generation| {
-            if let Some(generation) = generation {
-                let db = db
-                    .lock()
-                    .map_err(|_| anyhow!("catalog sweep index is unavailable"))?;
-                if !allowed(&db, generation.get())? {
-                    count.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(())
-        })
-        .await?;
-    Ok(unknown.load(Ordering::Relaxed))
+    .await?;
+    Ok(unknown)
 }
 
 async fn inventory(
@@ -415,7 +340,7 @@ async fn inventory(
 }
 
 async fn sweep_family(
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlet: &Outlet<'_>,
     index: &Index,
     family: i64,
@@ -569,7 +494,7 @@ fn reprove_pending(
 
 #[cfg(test)]
 pub(super) async fn sweep_catalog_objects(
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlets: &[Outlet<'_>],
     heads: &[HeadCleanupReport],
 ) -> Result<Vec<CatalogSweepReport>> {
@@ -579,8 +504,7 @@ pub(super) async fn sweep_catalog_objects(
             dest_id: outlet.dest_id,
             ..Default::default()
         };
-        let mut recipient = Recipient::new(|| anyhow::bail!("unexpected phrase request"));
-        sweep_at(publisher, outlet, head, &mut report, &mut recipient, None).await?;
+        sweep_at(publisher, outlet, head, &mut report, None).await?;
         reports.push(report);
     }
     Ok(reports)
@@ -597,10 +521,9 @@ mod tests {
             run::{RunBackupRequest, run},
             testing::TempRoot,
             walk::IgnoreRules,
-            wkey,
             write::Recorder,
         },
-        storage::{Namespace, Store, s3::mock, spool::Scratch},
+        storage::{Namespace, s3::mock, spool::Scratch},
         utils::stat::Unchecked,
     };
     use std::{
@@ -705,8 +628,8 @@ mod tests {
         })?;
         for bytes in [b"one".as_slice(), b"two", b"three"] {
             fs::write(source.join("file"), bytes)?;
-            let keys = wkey::cached_keys(&cfg, "t")?;
-            run(RunBackupRequest {
+
+            Box::pin(run(RunBackupRequest {
                 label: None,
                 name: "t".into(),
                 config_dir: cfg.clone(),
@@ -719,10 +642,8 @@ mod tests {
                 allow_absent: false,
                 temp_dir: None,
                 progress: None,
-                naming_key: keys.naming_key,
-                catalog_key: keys.catalog_key,
                 lock: CatalogLock::try_acquire(&cfg, "t")?,
-            })
+            }))
             .await?;
         }
         Ok((root, cfg, prefix))
@@ -737,13 +658,11 @@ mod tests {
             .into_iter()
             .next()
             .context("destination")?;
-        let witness = catalog
-            .retained_closures(dest.id)?
+        let witness = crate::engine::prune::testing::witnesses(&catalog, dest.id)?
             .into_iter()
             .next()
-            .context("retained witness")?
-            .publication;
-        let namespace = Namespace::of(&catalog.public_key()?);
+            .context("retained witness")?;
+        let namespace = Namespace::format1(&catalog.backup_id()?);
         let manifest_hash = hex::encode(witness.manifest.hash);
         let shard = manifest_hash.get(..2).context("shard")?;
         let manifest_name =
@@ -758,27 +677,25 @@ mod tests {
             .objects
             .insert(loose_name.clone(), b"loose piece".to_vec());
         let lock = Arc::new(CatalogLock::try_acquire(&cfg, "t")?);
-        let keys = Arc::new(wkey::cached_keys(&cfg, "t")?.catalog_key);
+        let keys = catalog.prune_writer()?;
         let recorder = Recorder::new(catalog.clone(), lock);
-        let public_key = catalog.public_key()?;
-        let store = Store::open(dest.kind, &dest.target, &namespace)?.context("store")?;
-        let admitted = admit(&catalog, &dest, &store, &keys).await?;
+        let admitted = Box::pin(admit(&catalog, recorder.lock.clone(), &dest)).await?;
         let label = dest.label();
         let outlet = Outlet {
             dest_id: dest.id,
             name: &label,
             store: &admitted.store,
             ident: dest.ident.context("marker")?,
-            seen: admitted.seen,
+            seen: dest.heads.floor.map_or(0, |f| f.0),
         };
         let scratch = Scratch::new(&cfg);
-        let publisher = Publisher {
+        let publisher = PruneContext {
+            prior: None,
             recorder: &recorder,
             config_dir: &cfg,
             name: "t",
             key: &keys,
             scratch: &scratch,
-            public_key,
         };
         let heads =
             super::super::remove_old_heads(&publisher, std::slice::from_ref(&outlet)).await?;

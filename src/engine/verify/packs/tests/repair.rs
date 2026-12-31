@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    db::sqlite::{ManifestChunk, WriteIntent},
+    db::sqlite::{ManifestChunk, PackProposal, WriteIntent},
     engine::{
         pack::{PackBuilder, repack},
         write::Recorder,
@@ -64,7 +64,6 @@ impl Backup {
             self.root(),
             "t",
             Some(CatalogLock::try_acquire(self.root(), "t")?),
-            Some(wkey::cached_keys(self.root(), "t")?),
             depth,
             None,
         )
@@ -105,8 +104,8 @@ impl Backup {
     }
 
     fn encodings(&self) -> Result<Vec<(PackHash, i64)>> {
-        let keys = wkey::cached_keys(self.root(), "t")?;
-        let hash = ChunkHash::of(CONTENT, &keys.naming_key);
+        let keys = self.keys()?;
+        let hash = ChunkHash::of(CONTENT, &keys);
         Ok(self
             .catalog()?
             .encoding_sources(hash, (0, 0))?
@@ -116,13 +115,23 @@ impl Backup {
     }
 
     fn propose(&self, at: &[i64]) -> Result<(Spooled, Vec<WriteIntent>)> {
-        let keys = wkey::cached_keys(self.root(), "t")?;
-        let mut builder = PackBuilder::new(&Scratch::new(self.root()))?;
-        builder.push(CONTENT, &keys.naming_key)?;
-        let catalog = self.catalog()?;
-        let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
-        let intents = catalog.propose_pack(&proposal, at)?;
+        let (pack, proposal) = self.sealed_pack(&[CONTENT])?;
+        let intents = self.catalog()?.propose_pack(&proposal, at)?;
         Ok((pack, intents))
+    }
+
+    /// A pack of `chunks` sealed under a fresh key of a new session of this
+    /// backup's writer, not yet proposed.
+    fn sealed_pack(&self, chunks: &[&[u8]]) -> Result<(Spooled, PackProposal)> {
+        let lock = Arc::new(CatalogLock::try_acquire(self.root(), "t")?);
+        let catalog = self.catalog()?;
+        let sessions = catalog.format1_writer(&lock)?.session_sealer(&lock, 0)?;
+        let keys = self.keys()?;
+        let mut builder = PackBuilder::new(&Scratch::new(self.root()), sessions.pack_key()?)?;
+        for chunk in chunks {
+            builder.push(chunk, keys.chunk(chunk))?;
+        }
+        builder.finish()
     }
 
     async fn lose_local_copies(&self) -> Result<PackHash> {
@@ -149,7 +158,7 @@ impl Backup {
         let output = TempRoot::new()?;
         let report = restore(
             selection,
-            &self.mnemonic,
+            crate::engine::recipients::parse_phrase(&self.words)?,
             &RestoreOptions {
                 temp_dir: None,
                 into: output.path().to_path_buf(),
@@ -345,10 +354,10 @@ async fn a_pack_lost_for_good_takes_the_seal_off_its_versions() -> Result<()> {
     assert_eq!(backup.seals(unchanged)?, vec![(false, false); 2]);
     assert_eq!(backup.seals(changed)?, vec![(true, true); 2]);
     backup.assert_restore(changed, b"new bytes").await?;
-    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let keys = backup.keys()?;
     assert_eq!(
         report.unrecoverable,
-        vec![blake3_keyed_bytes(CONTENT, &keys.naming_key).to_hex()]
+        vec![blake3_keyed_bytes(CONTENT, &keys).to_hex()]
     );
 
     fs::write(backup.source.join("a"), CONTENT)?;
@@ -454,15 +463,9 @@ async fn a_gone_pack_with_no_holder_is_resealed_and_published() -> Result<()> {
     let unchanged = backup.run().await?.version;
     backup.lose_local_copies().await?;
     let catalog = backup.catalog()?;
-    let before = catalog.credited_publications()?;
+    let before = catalog.published_floors()?;
     assert_eq!(before.len(), 2);
-    for (index, credit) in before.iter().enumerate() {
-        let head = backup.store(index)?.highest().await?;
-        assert_eq!(
-            head.map(crate::storage::Generation::get),
-            Some(credit.generation)
-        );
-    }
+    assert!(before.iter().all(|floor| floor.credited));
 
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!((report.repaired_by_reseal, report.missing), (2, 0));
@@ -474,16 +477,13 @@ async fn a_gone_pack_with_no_holder_is_resealed_and_published() -> Result<()> {
     }));
     assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     assert_eq!(backup.seals(unchanged)?, vec![(true, true); 2]);
-    let after = catalog.credited_publications()?;
+    // The repair published the catalog that maps the resealed packs at both
+    // destinations, and saw it acknowledged there.
+    let after = catalog.published_floors()?;
     assert_eq!(after.len(), before.len());
-    for (index, (old, new)) in before.iter().zip(&after).enumerate() {
+    for (old, new) in before.iter().zip(&after) {
         assert_eq!(new.dest_id, old.dest_id);
-        assert!(new.generation > old.generation);
-        let head = backup.store(index)?.highest().await?;
-        assert_eq!(
-            head.map(crate::storage::Generation::get),
-            Some(new.generation)
-        );
+        assert!(new.credited && new.generation > old.generation);
     }
     backup.assert_restore(version, CONTENT).await?;
     backup.assert_clean().await
@@ -505,10 +505,10 @@ async fn a_chunk_with_no_source_leaves_the_destination_incomplete() -> Result<()
         ),
         (2, 0, 0)
     );
-    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let keys = backup.keys()?;
     assert_eq!(
         report.unrecoverable,
-        vec![blake3_keyed_bytes(CONTENT, &keys.naming_key).to_hex()]
+        vec![blake3_keyed_bytes(CONTENT, &keys).to_hex()]
     );
     let log = fs::read_to_string(backup.root().join("t-repair-skipped_files.log"))?;
     assert!(log.contains(&escaped_path(&backup.source.join("a"))));
@@ -618,7 +618,7 @@ fn remote_destination(backup: &Backup) -> Result<(i64, Store)> {
         .into_iter()
         .find(|dest| dest.kind == crate::storage::DestinationKind::S3)
         .context("missing remote destination")?;
-    let namespace = Namespace::of(&catalog.public_key()?);
+    let namespace = Namespace::format1(&catalog.backup_id()?);
     let store = Store::open(destination.kind, &destination.target, &namespace)?
         .context("missing remote store")?;
     Ok((destination.id, store))
@@ -904,18 +904,16 @@ async fn repacking_at_a_conflict_keeps_the_healthy_encoding_and_copy() -> Result
 #[tokio::test]
 async fn salvage_keeps_good_encodings_while_the_damaged_pack_map_remains() -> Result<()> {
     let backup = Backup::new()?;
-    let keys = wkey::cached_keys(backup.root(), "t")?;
-    let byte = uncut_bytes(&keys.naming_key)
-        .next()
-        .context("missing fixture byte")?;
+    let keys = backup.keys()?;
+    let byte = uncut_bytes(&keys).next().context("missing fixture byte")?;
     let mut content = vec![byte; MAX_CHUNK_LEN];
-    let good = ChunkHash::of(&content, &keys.naming_key);
+    let good = ChunkHash::of(&content, &keys);
     content.extend_from_slice(b"damaged tail");
     fs::write(backup.source.join("a"), &content)?;
     let version = backup.run().await?.version;
     let (hash, _) = backup.pack().await?;
     let catalog = backup.catalog()?;
-    let bad = ChunkHash::of(b"damaged tail", &keys.naming_key);
+    let bad = ChunkHash::of(b"damaged tail", &keys);
     let original = catalog
         .encoding_sources(good, (0, 0))?
         .into_iter()
@@ -924,7 +922,7 @@ async fn salvage_keeps_good_encodings_while_the_damaged_pack_map_remains() -> Re
     for index in 0..2 {
         let path = backup.pack_path(index, hash)?;
         let mut bytes = fs::read(&path)?;
-        *bytes.last_mut().context("no pack encoding")? ^= 1;
+        damage_last_encoding(&mut bytes, backup.body_end(hash)?)?;
         fs::write(path, &bytes)?;
     }
     fs::remove_file(backup.source.join("a"))?;
@@ -1151,7 +1149,7 @@ async fn an_unrecorded_pack_supplies_after_the_last_holder_fails_its_read() -> R
     let second = *ids.last().context("missing second disk")?;
     let damaged = backup.pack_path(1, hash)?;
     let mut bytes = fs::read(&damaged)?;
-    *bytes.last_mut().context("empty pack")? ^= 1;
+    damage_last_encoding(&mut bytes, backup.body_end(hash)?)?;
     fs::write(&damaged, &bytes)?;
     backup.catalog()?.record_pack_lost(hash, first)?;
     fs::remove_file(backup.source.join("a"))?;
@@ -1190,11 +1188,7 @@ async fn a_pack_damaged_after_the_size_check_is_salvaged() -> Result<()> {
         .find(|hash| *hash != earlier)
         .context("missing newer pack")?;
 
-    let keys = wkey::cached_keys(backup.root(), "t")?;
-    let mut builder = PackBuilder::new(&Scratch::new(backup.root()))?;
-    builder.push(CONTENT, &keys.naming_key)?;
-    builder.push(other, &keys.naming_key)?;
-    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (spool, proposal) = backup.sealed_pack(&[CONTENT, other])?;
     let intents = catalog.propose_pack(&proposal, &[first])?;
     let intent = intents.first().context("missing intent")?;
     store_pack(&backup.store(0)?, &spool).await?;
@@ -1208,7 +1202,7 @@ async fn a_pack_damaged_after_the_size_check_is_salvaged() -> Result<()> {
     }
     let late = backup.pack_path(0, intent.hash)?;
     let mut damaged = fs::read(&late)?;
-    *damaged.last_mut().context("empty pack")? ^= 1;
+    damage_last_encoding(&mut damaged, backup.body_end(intent.hash)?)?;
     fs::write(late, damaged)?;
     fs::remove_file(backup.source.join("a"))?;
     fs::remove_file(second_file)?;
@@ -1299,10 +1293,10 @@ async fn a_changed_source_supplies_only_chunks_that_match_recorded_content() -> 
 
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!((report.repaired_by_reseal, report.missing), (2, 2));
-    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let keys = backup.keys()?;
     assert_eq!(
         report.unrecoverable,
-        vec![blake3_keyed_bytes(b"new bytes", &keys.naming_key).to_hex()]
+        vec![blake3_keyed_bytes(b"new bytes", &keys).to_hex()]
     );
     let log = fs::read_to_string(backup.root().join("t-repair-skipped_files.log"))?;
     assert!(log.contains("Changed before resealing"));
@@ -1360,7 +1354,7 @@ async fn an_unreadable_holder_is_skipped_after_whole_and_range_attempts() -> Res
     backup.assert_clean().await
 }
 
-fn damage_remote_packs(prefix: &str, packs: &[PackHash]) -> Result<()> {
+fn damage_remote_packs(backup: &Backup, prefix: &str, packs: &[PackHash]) -> Result<()> {
     let (mock, _) = mock::shared();
     let mut state = mock.state();
     for hash in packs {
@@ -1370,7 +1364,7 @@ fn damage_remote_packs(prefix: &str, packs: &[PackHash]) -> Result<()> {
             .iter_mut()
             .find(|(key, _)| key.starts_with(prefix) && key.ends_with(&name))
             .context("missing remote pack")?;
-        *bytes.last_mut().context("empty remote pack")? ^= 1;
+        damage_last_encoding(bytes, backup.body_end(*hash)?)?;
     }
     Ok(())
 }
@@ -1380,8 +1374,8 @@ async fn confirmed_losses_survive_failed_salvage_and_unresolved_intents() -> Res
     for unresolved in [false, true] {
         let prefix = format!("blocked-salvage-{:016x}", rand::random::<u64>());
         let backup = Backup::with_destinations(0, Some(&format!("s3://mock/bucket/{prefix}")))?;
-        let keys = wkey::cached_keys(backup.root(), "t")?;
-        let mut bytes = uncut_bytes(&keys.naming_key);
+        let keys = backup.keys()?;
+        let mut bytes = uncut_bytes(&keys);
         let content = |byte| vec![byte; MAX_CHUNK_LEN + 1];
         fs::write(
             backup.source.join("a"),
@@ -1396,7 +1390,7 @@ async fn confirmed_losses_survive_failed_salvage_and_unresolved_intents() -> Res
         let (remote, store) = remote_destination(&backup)?;
         let originals = backup.copies(remote)?;
         assert_eq!(originals.len(), 2);
-        damage_remote_packs(&prefix, &originals)?;
+        damage_remote_packs(&backup, &prefix, &originals)?;
 
         let pending = if unresolved {
             let (spool, intents) = backup.propose(&[remote])?;
@@ -1457,12 +1451,7 @@ async fn confirmed_losses_survive_failed_salvage_and_unresolved_intents() -> Res
 
 async fn seed_local_pack(backup: &Backup, chunks: &[&[u8]], disk: usize) -> Result<PackHash> {
     let catalog = backup.catalog()?;
-    let keys = wkey::cached_keys(backup.root(), "t")?;
-    let mut builder = PackBuilder::new(&Scratch::new(backup.root()))?;
-    for bytes in chunks {
-        builder.push(bytes, &keys.naming_key)?;
-    }
-    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (spool, proposal) = backup.sealed_pack(chunks)?;
     let id = *backup.ids()?.get(disk).context("missing disk")?;
     let intents = catalog.propose_pack(&proposal, &[id])?;
     let intent = intents.first().context("missing intent")?;
@@ -1502,14 +1491,14 @@ async fn size_repair_salvages_an_encoding_despite_a_counted_same_length_copy() -
     let duplicate = duplicate_first_encoding(&backup, original).await?;
     let version = backup.run().await?.version;
     let path = backup.pack_path(0, original)?;
-    let len = fs::metadata(&path)?.len();
+    let len = u64::try_from(backup.body_end(original)?)?;
     fs::OpenOptions::new()
         .write(true)
         .open(path)?
         .set_len(len - 1)?;
     let path = backup.pack_path(0, duplicate)?;
     let mut bytes = fs::read(&path)?;
-    *bytes.last_mut().context("empty duplicate")? ^= 1;
+    damage_last_encoding(&mut bytes, backup.body_end(duplicate)?)?;
     fs::write(path, bytes)?;
     fs::remove_file(backup.source.join("a"))?;
     fs::remove_file(backup.source.join("b"))?;
@@ -1550,7 +1539,7 @@ async fn an_orphan_waits_for_whole_checked_cover() -> Result<()> {
         {
             let path = backup.pack_path(0, hash)?;
             let mut bytes = fs::read(&path)?;
-            *bytes.last_mut().context("empty pack")? ^= 1;
+            damage_last_encoding(&mut bytes, backup.body_end(hash)?)?;
             fs::write(path, bytes)?;
         }
         fs::remove_file(backup.source.join("a"))?;
@@ -1591,7 +1580,7 @@ async fn repair_reclaims_a_truncated_orphan_without_repeating_trouble() -> Resul
     let dest = *backup.ids()?.first().context("missing disk")?;
     let catalog = backup.catalog()?;
     let path = backup.pack_path(0, orphan)?;
-    let len = fs::metadata(&path)?.len();
+    let len = u64::try_from(backup.body_end(orphan)?)?;
     fs::OpenOptions::new()
         .write(true)
         .open(&path)?
@@ -1628,7 +1617,7 @@ async fn repair_retries_a_damaged_map_with_an_offline_counted_holder() -> Result
     catalog.record_pack_copy(pack, offline, attempt)?;
     let version = backup.run().await?.version;
     let path = backup.pack_path(0, pack)?;
-    let len = fs::metadata(&path)?.len();
+    let len = u64::try_from(backup.body_end(pack)?)?;
     fs::OpenOptions::new()
         .write(true)
         .open(path)?
@@ -1669,7 +1658,6 @@ async fn repair_retries_a_damaged_map_with_an_offline_counted_holder() -> Result
                 backup.root(),
                 "t",
                 Some(CatalogLock::try_acquire(backup.root(), "t")?),
-                Some(wkey::cached_keys(backup.root(), "t")?),
                 Depth::Size,
                 Some(temporary.path()),
             ),
@@ -1725,7 +1713,7 @@ async fn salvage_keeps_only_live_encodings_without_another_copy_here() -> Result
     let version = backup.run().await?.version;
     let path = backup.pack_path(0, damaged)?;
     let mut bytes = fs::read(&path)?;
-    *bytes.last_mut().context("empty pack")? ^= 1;
+    damage_last_encoding(&mut bytes, backup.body_end(damaged)?)?;
     fs::write(path, bytes)?;
     fs::remove_file(backup.source.join("d"))?;
 
@@ -1736,12 +1724,12 @@ async fn salvage_keeps_only_live_encodings_without_another_copy_here() -> Result
         work.checked(covered, first)?;
         work.salvage_entries(catalog.pack_source(damaged)?.id, first, true)
     })?;
-    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let keys = backup.keys()?;
     assert_eq!(
         selected.iter().map(|entry| entry.chunk).collect::<Vec<_>>(),
         [
-            ChunkHash::of(b"needed", &keys.naming_key),
-            ChunkHash::of(b"bad tail", &keys.naming_key)
+            ChunkHash::of(b"needed", &keys),
+            ChunkHash::of(b"bad tail", &keys)
         ]
     );
     let report = backup.repair(Depth::Bytes).await?;
@@ -1756,10 +1744,8 @@ async fn salvage_keeps_only_live_encodings_without_another_copy_here() -> Result
 #[tokio::test]
 async fn repair_uses_the_whole_read_when_a_provider_ignores_range() -> Result<()> {
     let (backup, prefix) = remote_backup()?;
-    let keys = wkey::cached_keys(backup.root(), "t")?;
-    let byte = uncut_bytes(&keys.naming_key)
-        .next()
-        .context("missing fixture byte")?;
+    let keys = backup.keys()?;
+    let byte = uncut_bytes(&keys).next().context("missing fixture byte")?;
     let mut bytes = vec![byte; MAX_CHUNK_LEN];
     bytes.extend(b"tail");
     fs::write(backup.source.join("a"), &bytes)?;
@@ -1919,7 +1905,7 @@ async fn four_repairs_do_not_repeat_salvage_of_an_unrecorded_map() -> Result<()>
     let version = backup.run().await?.version;
     assert_eq!(backup.copies(offline)?, [pack]);
     let mut bytes = fs::read(&path)?;
-    *bytes.last_mut().context("missing tail")? ^= 1;
+    damage_last_encoding(&mut bytes, backup.body_end(pack)?)?;
     fs::write(path, bytes)?;
     catalog.record_pack_lost(pack, local)?;
     fs::rename(
@@ -1952,12 +1938,7 @@ async fn four_repairs_do_not_repeat_salvage_of_an_unrecorded_map() -> Result<()>
 async fn seed_remote_pack(backup: &Backup, chunks: &[&[u8]]) -> Result<PackHash> {
     let catalog = backup.catalog()?;
     let (dest, store) = remote_destination(backup)?;
-    let keys = wkey::cached_keys(backup.root(), "t")?;
-    let mut builder = PackBuilder::new(&Scratch::new(backup.root()))?;
-    for bytes in chunks {
-        builder.push(bytes, &keys.naming_key)?;
-    }
-    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (spool, proposal) = backup.sealed_pack(chunks)?;
     let intents = catalog.propose_pack(&proposal, &[dest])?;
     let intent = intents.first().context("missing intent")?;
     store_pack(&store, &spool).await?;
@@ -2009,11 +1990,12 @@ async fn sparse_repair_reads_and_writes_only_the_owed_extent() -> Result<()> {
         *reads
             .lock()
             .map_err(|_| anyhow::anyhow!("cannot read requests"))?,
-        [Some("bytes=16-42".to_owned())]
+        [Some("bytes=0-262143".to_owned())]
     );
+    // Its 43 bytes and the padding.
     let copies = backup.store(0)?.list_packs().await?;
     assert!(
-        matches!(copies.as_slice(), [(copy, meta)] if *copy != hash && meta.size == 43),
+        matches!(copies.as_slice(), [(copy, meta)] if *copy != hash && meta.size == 44),
         "{copies:?}"
     );
     assert_eq!(backup.seals(version)?, [(true, true); 2]);
@@ -2042,16 +2024,16 @@ async fn whole_retry_does_not_duplicate_a_range_already_supplied() -> Result<()>
     catalog.record_pack_copy(hash, first, intent)?;
     // Make both chunks visible to the setup run's first pack selection.
     // Repair should start with just the original pack at its two holders.
-    let keys = wkey::cached_keys(backup.root(), "t")?;
+    let keys = backup.keys()?;
     for bytes in [CONTENT, tail] {
         let size = bytes.len() as u64;
         catalog.record_content(
-            &blake3_keyed_bytes(bytes, &keys.naming_key),
+            &blake3_keyed_bytes(bytes, &keys),
             size,
             [Ok(ManifestChunk {
                 seq: 0,
                 offset: 0,
-                hash: ChunkHash::of(bytes, &keys.naming_key),
+                hash: ChunkHash::of(bytes, &keys),
                 size,
             })],
         )?;
@@ -2128,7 +2110,7 @@ async fn remote_orphan_salvages_its_good_extent_despite_a_wrong_head_size() -> R
             .iter_mut()
             .find(|(key, _)| key.starts_with(&prefix) && key.ends_with(&name))
             .context("missing remote pack")?;
-        *bytes.last_mut().context("missing tail")? ^= 1;
+        damage_last_encoding(bytes, backup.body_end(hash)?)?;
     }
     let whole_reads = Arc::new(AtomicUsize::new(0));
     let range_reads = Arc::new(AtomicUsize::new(0));
@@ -2190,7 +2172,7 @@ async fn a_cut_evidence_read_keeps_the_copy_and_its_map() -> Result<()> {
             .iter_mut()
             .find(|(key, _)| key.starts_with(&prefix) && key.ends_with(&name))
             .context("missing remote pack")?;
-        *bytes.last_mut().context("missing tail")? ^= 1;
+        damage_last_encoding(bytes, backup.body_end(hash)?)?;
         bytes.extend(b"extra bytes");
     }
     let cut = Arc::new(AtomicBool::new(true));
@@ -2267,7 +2249,7 @@ async fn length_damage_and_a_wrong_digest_are_decided_in_one_repair() -> Result<
             .get_mut(usize::try_from(bad.offset)?)
             .context("missing extent")? ^= 1;
         if truncated {
-            bytes.pop().context("empty pack")?;
+            bytes.truncate(backup.body_end(hash)? - 1);
         } else {
             bytes.extend(b"extra bytes");
         }
@@ -2423,7 +2405,6 @@ async fn prune_journal_is_silent_only_in_the_configuration_directory() -> Result
             backup.root(),
             "t",
             Some(CatalogLock::try_acquire(backup.root(), "t")?),
-            Some(wkey::cached_keys(backup.root(), "t")?),
             Depth::Size,
             base,
         )
@@ -2463,17 +2444,11 @@ async fn deep_repair_of_intact_packs_needs_no_scratch_writes() -> Result<()> {
     let catalog = backup.catalog()?;
     let lock = Arc::new(CatalogLock::try_acquire(backup.root(), "t")?);
     let recorder = Recorder::new(catalog.clone(), lock.clone());
-    let keys = wkey::cached_keys(backup.root(), "t")?;
     let (stores, refused) = usable_stores(&catalog, &catalog.destinations()?, Some(&lock))?;
     assert!(refused.is_empty());
     let mut report = VerifyReport::of(stores.len());
     repair(
-        Repair {
-            catalog: &catalog,
-            recorder: &recorder,
-            naming_key: &keys.naming_key,
-            scratch: &scratch,
-        },
+        repairing(&catalog, &recorder, &lock, &scratch)?,
         Checks {
             details: false,
             depth: Depth::Bytes,
@@ -2515,16 +2490,10 @@ async fn an_evidence_sink_failure_aborts_repair_and_keeps_the_copy() -> Result<(
     let catalog = backup.catalog()?;
     let lock = Arc::new(CatalogLock::try_acquire(backup.root(), "t")?);
     let recorder = Recorder::new(catalog.clone(), lock.clone());
-    let keys = wkey::cached_keys(backup.root(), "t")?;
     let (stores, refused) = usable_stores(&catalog, &catalog.destinations()?, Some(&lock))?;
     assert!(refused.is_empty());
     let result = repair(
-        Repair {
-            catalog: &catalog,
-            recorder: &recorder,
-            naming_key: &keys.naming_key,
-            scratch: &scratch,
-        },
+        repairing(&catalog, &recorder, &lock, &scratch)?,
         Checks {
             details: false,
             depth: Depth::Size,
@@ -2747,7 +2716,7 @@ async fn recovery_then_two_repairs_do_not_recount_a_retired_map() -> Result<()> 
         .recover(
             &escaped_path(fx.dests.first().context("destination path")?),
             None,
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.words.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -2757,7 +2726,6 @@ async fn recovery_then_two_repairs_do_not_recount_a_retired_map() -> Result<()> 
             &recovered,
             "t",
             Some(CatalogLock::try_acquire(&recovered, "t")?),
-            Some(wkey::cached_keys(&recovered, "t")?),
             Depth::Bytes,
             None,
         )
@@ -2804,7 +2772,7 @@ async fn recovered_retiring_map_supplies_debt_under_a_fresh_key() -> Result<()> 
         .recover(
             &escaped_path(fx.dests.first().context("destination path")?),
             None,
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.words.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -2813,7 +2781,6 @@ async fn recovered_retiring_map_supplies_debt_under_a_fresh_key() -> Result<()> 
         &recovered,
         "t",
         Some(CatalogLock::try_acquire(&recovered, "t")?),
-        Some(wkey::cached_keys(&recovered, "t")?),
         Depth::Bytes,
         None,
     )
@@ -2832,7 +2799,7 @@ async fn recovered_retiring_map_supplies_debt_under_a_fresh_key() -> Result<()> 
     let output = TempRoot::new()?;
     let restored = restore(
         selected,
-        &fx.mnemonic,
+        crate::engine::recipients::parse_phrase(&fx.words)?,
         &RestoreOptions {
             temp_dir: None,
             into: output.path().to_path_buf(),
@@ -3259,4 +3226,25 @@ async fn repair_reseals_an_indirect_value_from_a_file_or_directory() -> Result<(
         assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     }
     Ok(())
+}
+
+/// What a repair works with, for the backup of `catalog` under `lock`: the
+/// writer's keys and a new session.
+fn repairing<'a>(
+    catalog: &'a SqliteCatalog,
+    recorder: &'a Recorder,
+    lock: &Arc<CatalogLock>,
+    scratch: &'a Scratch,
+) -> Result<Repair<'a>> {
+    let writer = catalog.format1_writer(lock)?;
+    Ok(Repair {
+        catalog,
+        recorder,
+        sealing: Sealing {
+            keys: SealKeys::new(writer.credential()?.backup_keys())?,
+            scratch: scratch.clone(),
+        },
+        sessions: writer.session_sealer(lock, 0)?,
+        scratch,
+    })
 }

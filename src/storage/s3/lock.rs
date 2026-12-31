@@ -93,7 +93,7 @@ impl S3Store {
     pub async fn with_write_settings(mut self, retention: Option<Retention>) -> Result<Self> {
         let found = match self.read_lock().await {
             Ok(found) => found,
-            Err(err) if retention.is_none() && err.kind == Kind::AccessDenied => {
+            Err(err) if retention.is_none() && err.kind.refuses_keys() => {
                 self.retention = None;
                 self.checksummed = false;
                 return Ok(self);

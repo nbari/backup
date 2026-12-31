@@ -131,11 +131,10 @@ fn encoding_case(name: &str) -> TestResult<(Encoding, Vec<u8>, Vec<u8>)> {
 fn chunk_vectors() -> TestResult {
     let key = PackKey::from_bytes(bytes(&expected("pack.key")?)?);
     let naming = ChunkIdKey::from_bytes(bytes(&expected("chunk_id")?)?);
-    let mut sequence = 0;
     let mut writer = ChunkSealer::new(
         KeyIdent::parse(&expected("random.pack key id")?)?,
         PackKey::from_bytes(key.bytes()),
-        &mut sequence,
+        0,
     );
 
     for name in group("chunk", 2)? {
@@ -210,8 +209,7 @@ fn chunk_boundary_vectors() -> TestResult {
             assert_eq!(plain.len() as u64, number(outcome, "size")?, "{name}");
             assert!(plain.iter().all(|&byte| byte == b'x'), "{name}");
             if record.codec == Codec::Raw {
-                let mut next = record.sequence;
-                let fresh = ChunkSealer::new(ident, key, &mut next).seal(&plain, &naming)?;
+                let fresh = ChunkSealer::new(ident, key, record.sequence).seal(&plain, &naming)?;
                 assert_eq!(fresh.bytes, wire, "{name}");
             }
         }

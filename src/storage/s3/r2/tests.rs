@@ -1,12 +1,13 @@
 use super::*;
 use crate::storage::{
-    AlreadyThere, BlobStore, Generation, ObjectKey,
+    AlreadyThere, BlobStore, ObjectKey,
     s3::{
         Policy,
         mock::{ACCOUNT, Reply},
         tests::{pack_key, quick, store, store_with, store_with_proof},
     },
     spool::Spooled,
+    test_head,
 };
 use anyhow::Context;
 
@@ -134,13 +135,17 @@ async fn a_mixed_batch_confirms_only_acknowledged_absent_siblings() -> Result<()
     s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
     let keys = [5, 3, 4, 1, 2]
         .into_iter()
-        .map(|id| Generation::new(id).map(ObjectKey::Head))
+        .map(test_head)
         .collect::<Result<Vec<_>>>()?;
-    let head = s3.root().heads();
+    let [one, two, three] = [
+        s3.name(&test_head(1)?),
+        s3.name(&test_head(2)?),
+        s3.name(&test_head(3)?),
+    ];
     let xml = format!(
-        "<DeleteResult><Error><Key>{head}1</Key><Code>AccessDenied</Code></Error>\
-         <Deleted><Key>{head}2</Key></Deleted>\
-         <Error><Key>{head}3</Key><Code>ObjectLockedByBucketPolicy</Code></Error></DeleteResult>"
+        "<DeleteResult><Error><Key>{one}</Key><Code>AccessDenied</Code></Error>\
+         <Deleted><Key>{two}</Key></Deleted>\
+         <Error><Key>{three}</Key><Code>ObjectLockedByBucketPolicy</Code></Error></DeleteResult>"
     );
     mock.hook(move |request, _| {
         request
@@ -153,11 +158,11 @@ async fn a_mixed_batch_confirms_only_acknowledged_absent_siblings() -> Result<()
         anyhow::bail!("wrong mixed batch credit: {reasons:?}");
     };
     assert!(
-        locked.contains(&format!("R2 bucket lock: {head}3 pending"))
+        locked.contains(&format!("R2 bucket lock: {three} pending"))
             && denied.contains("destination key"),
         "{reasons:?}"
     );
-    mock.state().objects.insert(format!("{head}2"), vec![1]);
+    mock.state().objects.insert(two, vec![1]);
     s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
     let error = s3
         .delete_batch_reasons(&keys)

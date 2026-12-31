@@ -11,10 +11,8 @@ order and fences. There is no mutable head pointer.
 Part 1 enables checksummed writes and destination retention without
 enabling versioned or protected prune. It needs neither Part 2 nor its
 administrative permissions. Part 2 builds on Part 1 for repacks and
-publications. The two parts are decoupled in the catalog too: Part 1's
-format 47 carries only Part 1's columns (retention per destination); Part 2
-adds the columns of its delete journal in a format bump of its own, later
-(the project is a prototype, so a format change needs no migration).
+publications. The retention settings belong to each destination; the versioned delete
+journal records each probe, delete and settlement separately.
 
 ### Dependency and release
 
@@ -280,7 +278,7 @@ rolling recovery window on all live bytes.
    authority. Cover protection probes, unknown and event-based lock
    configuration, and real unlocked R2/B2 capability replies without
    changing their ordinary wire requests.
-2. Land format 47 (the retention columns only). Test constraints,
+2. Record the destination retention settings. Test constraints,
    fixtures, export exclusion, cross-format identity, CLI conflicts, both
    bounds, modes, marker reattachment/override, recovery and every archival
    family. Simulate a default reduction after admission at equality: PUT

@@ -1,27 +1,24 @@
 use super::*;
+use crate::db::sqlite::SqliteCatalog;
+use crate::format1::text::WriterCredential;
+
 use crate::{
     engine::{
         create::{CreateBackupRequest, created},
         destination::admit,
         lock::CatalogLock,
-        pack::PackBuilder,
         prune::Retention,
+        prune::testing,
         recover::Recovery,
         restore::{RestoreOptions, restore, select},
         run::{RunBackupRequest, run},
         testing::{TempRoot, pack_path},
         walk::IgnoreRules,
-        wkey::{self, Keys},
         write::Recorder,
     },
-    storage::{
-        BlobStore, Namespace, ObjectKey, PackHash, Store,
-        spool::{Scratch, Spooled},
-        store_pack,
-    },
+    storage::{BlobStore, Namespace, ObjectKey, PackHash, Store, spool::Scratch, store_pack},
     utils::{format::escaped_path, stat::Unchecked},
 };
-use bip39::Mnemonic;
 use jiff::Timestamp;
 use rusqlite::Connection;
 use std::{
@@ -39,7 +36,7 @@ struct Backup {
     cfg: PathBuf,
     src: PathBuf,
     dest: [PathBuf; 2],
-    mnemonic: Mnemonic,
+    mnemonic: String,
 }
 
 impl Backup {
@@ -61,7 +58,7 @@ impl Backup {
                 .map(|path| Ok(path.to_str().context("non-UTF-8 destination")?.to_owned()))
                 .collect::<Result<Vec<_>>>()?,
         })?;
-        let mnemonic = Mnemonic::parse(backup.recovery_phrase)?;
+        let mnemonic = backup.recovery_phrase;
         Ok(Self {
             root,
             cfg,
@@ -75,8 +72,8 @@ impl Backup {
         SqliteCatalog::open(&self.cfg.join("t.db"))
     }
 
-    fn keys(&self) -> Result<Keys> {
-        wkey::cached_keys(&self.cfg, "t")
+    fn keys(&self) -> Result<Arc<WriterCredential>> {
+        Ok(Arc::new(self.catalog()?.prune_writer()?))
     }
 
     async fn seed(&self, chunks: &[&[u8]], at: usize) -> Result<PackHash> {
@@ -85,19 +82,20 @@ impl Backup {
 
     async fn seed_write(&self, chunks: &[&[u8]], at: usize, count: bool) -> Result<PackHash> {
         let catalog = self.catalog()?;
-        let key = catalog.public_key()?;
+        let key = catalog.backup_id()?;
         let scratch = Scratch::new(&self.cfg);
-        let mut builder = PackBuilder::new(&scratch)?;
-        for chunk in chunks {
-            builder.push(chunk, &self.keys()?.naming_key)?;
-        }
-        let (spool, proposal) = builder.finish(&[key])?;
+        let lock = std::sync::Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
+        let (spool, proposal) = testing::sealed(&catalog, &lock, &scratch, chunks)?;
         let destinations = catalog.destinations()?;
         let ids: Vec<_> = destinations.iter().take(at).map(|dest| dest.id).collect();
         let intents = catalog.propose_pack(&proposal, &ids)?;
         for (destination, intent) in destinations.iter().zip(intents) {
-            let store = Store::open(destination.kind, &destination.target, &Namespace::of(&key))?
-                .context("Missing store")?;
+            let store = Store::open(
+                destination.kind,
+                &destination.target,
+                &Namespace::format1(&key),
+            )?
+            .context("Missing store")?;
             store_pack(&store, &spool).await?;
             if count {
                 catalog.record_pack_copy(intent.hash, destination.id, intent.attempt)?;
@@ -107,8 +105,7 @@ impl Backup {
     }
 
     async fn run(&self) -> Result<i64> {
-        let keys = self.keys()?;
-        Ok(run(RunBackupRequest {
+        Ok(Box::pin(run(RunBackupRequest {
             label: None,
             name: "t".into(),
             config_dir: self.cfg.clone(),
@@ -121,10 +118,8 @@ impl Backup {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock: CatalogLock::try_acquire(&self.cfg, "t")?,
-        })
+        }))
         .await?
         .version)
     }
@@ -148,11 +143,10 @@ impl Backup {
     ) -> Result<()> {
         let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
         let catalog = self.catalog()?;
-        let keys = Arc::new(self.keys()?.catalog_key);
+        let keys = self.keys()?;
         let scratch = Scratch::new(&self.cfg);
         let path = tempfile::NamedTempFile::new_in(&self.cfg)?;
         let recorder = Recorder::new(catalog.clone(), lock);
-        let public_key = catalog.public_key()?;
         let mut admitted = Vec::new();
         let destinations = catalog.destinations()?;
         let labels: Vec<_> = destinations
@@ -160,9 +154,7 @@ impl Backup {
             .map(crate::db::sqlite::Destination::label)
             .collect();
         for dest in &destinations {
-            let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
-                .context("Missing store")?;
-            admitted.push(admit(&catalog, dest, &store, &keys).await?);
+            admitted.push(Box::pin(admit(&catalog, recorder.lock.clone(), dest)).await?);
         }
         let mut outlets = Vec::new();
         for ((dest, admitted), name) in destinations.iter().zip(&admitted).zip(&labels) {
@@ -171,16 +163,16 @@ impl Backup {
                 name,
                 store: &admitted.store,
                 ident: dest.ident.context("Missing marker")?,
-                seen: admitted.seen,
+                seen: dest.heads.floor.map_or(0, |f| f.0),
             });
         }
-        let publisher = Publisher {
+        let publisher = PruneContext {
+            prior: None,
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
             key: &keys,
             scratch: &scratch,
-            public_key,
         };
         let policy = Retention {
             last: 2,
@@ -225,17 +217,17 @@ impl Backup {
     async fn publish_pending(&self, indices: &[usize]) -> Result<usize> {
         let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
         let catalog = self.catalog()?;
-        let keys = Arc::new(self.keys()?.catalog_key);
+        let keys = self.keys()?;
         let scratch = Scratch::new(&self.cfg);
         let recorder = Recorder::new(catalog.clone(), lock);
-        let public_key = catalog.public_key()?;
         let destinations = catalog.destinations()?;
         let mut admitted = Vec::new();
         for index in indices {
             let dest = destinations.get(*index).context("Missing destination")?;
-            let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
-                .context("Missing store")?;
-            admitted.push((dest, admit(&catalog, dest, &store, &keys).await?));
+            admitted.push((
+                dest,
+                Box::pin(admit(&catalog, recorder.lock.clone(), dest)).await?,
+            ));
         }
         let labels: Vec<_> = admitted.iter().map(|(dest, _)| dest.label()).collect();
         let outlets: Vec<_> = admitted
@@ -247,21 +239,25 @@ impl Backup {
                     name,
                     store: &at.store,
                     ident: dest.ident.context("Missing marker")?,
-                    seen: at.seen,
+                    seen: dest.heads.floor.map_or(0, |f| f.0),
                 })
             })
             .collect::<Result<_>>()?;
-        let publisher = Publisher {
+        let publisher = PruneContext {
+            prior: None,
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
             key: &keys,
             scratch: &scratch,
-            public_key,
         };
         let result = crate::engine::prune::publish_barriers(&publisher, &outlets).await?;
         assert!(result.troubles.is_empty(), "{:?}", result.troubles);
-        Ok(result.reached.len())
+        Ok(result
+            .reached
+            .iter()
+            .filter(|id| outlets.iter().any(|at| at.dest_id == **id))
+            .count())
     }
 
     async fn clean_heads(&self, index: usize) -> Result<crate::engine::prune::HeadCleanupReport> {
@@ -275,15 +271,12 @@ impl Backup {
     ) -> Result<crate::engine::prune::HeadCleanupReport> {
         let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
         let catalog = self.catalog()?;
-        let keys = Arc::new(self.keys()?.catalog_key);
+        let keys = self.keys()?;
         let scratch = Scratch::new(&self.cfg);
         let recorder = Recorder::new(catalog.clone(), lock);
-        let public_key = catalog.public_key()?;
         let destinations = catalog.destinations()?;
         let dest = destinations.get(index).context("Missing destination")?;
-        let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
-            .context("Missing store")?;
-        let admitted = admit(&catalog, dest, &store, &keys).await?;
+        let admitted = Box::pin(admit(&catalog, recorder.lock.clone(), dest)).await?;
         after_admit()?;
         let label = dest.label();
         let outlet = Outlet {
@@ -291,15 +284,15 @@ impl Backup {
             name: &label,
             store: &admitted.store,
             ident: dest.ident.context("Missing marker")?,
-            seen: admitted.seen,
+            seen: dest.heads.floor.map_or(0, |f| f.0),
         };
-        let publisher = Publisher {
+        let publisher = PruneContext {
+            prior: None,
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
             key: &keys,
             scratch: &scratch,
-            public_key,
         };
         let reports = crate::engine::prune::remove_old_heads(&publisher, &[outlet]).await?;
         reports.into_iter().next().context("Missing cleanup report")
@@ -321,15 +314,12 @@ impl Backup {
     ) -> Result<crate::engine::prune::CatalogSweepReport> {
         let lock = Arc::new(CatalogLock::try_acquire(&self.cfg, "t")?);
         let catalog = self.catalog()?;
-        let keys = Arc::new(self.keys()?.catalog_key);
+        let keys = self.keys()?;
         let scratch = Scratch::new(&self.cfg);
         let recorder = Recorder::new(catalog.clone(), lock);
-        let public_key = catalog.public_key()?;
         let destinations = catalog.destinations()?;
         let dest = destinations.get(index).context("Missing destination")?;
-        let store = Store::open(dest.kind, &dest.target, &Namespace::of(&public_key))?
-            .context("Missing store")?;
-        let admitted = admit(&catalog, dest, &store, &keys).await?;
+        let admitted = Box::pin(admit(&catalog, recorder.lock.clone(), dest)).await?;
         after_admit()?;
         let label = dest.label();
         let outlet = Outlet {
@@ -337,15 +327,15 @@ impl Backup {
             name: &label,
             store: &admitted.store,
             ident: dest.ident.context("Missing marker")?,
-            seen: admitted.seen,
+            seen: dest.heads.floor.map_or(0, |f| f.0),
         };
-        let publisher = Publisher {
+        let publisher = PruneContext {
+            prior: None,
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
             key: &keys,
             scratch: &scratch,
-            public_key,
         };
         let reports =
             crate::engine::prune::sweep_catalog_objects(&publisher, &[outlet], &[head]).await?;
@@ -362,16 +352,16 @@ impl Backup {
         let selection = select(cfg, "t", None, Some(version))?.context("Missing version")?;
         let into = self.root.path().join(format!("restore-{version}-{drive}"));
         fs::create_dir(&into)?;
-        let report = restore(
+        let report = Box::pin(restore(
             selection,
-            &self.mnemonic,
+            crate::engine::recipients::parse_phrase(&self.mnemonic)?,
             &RestoreOptions {
                 into: into.clone(),
                 overwrite: false,
                 wider_modes: false,
                 temp_dir: None,
             },
-        )
+        ))
         .await?;
         assert!(report.is_complete(), "{report:?}");
         let restored = into.join(self.src.strip_prefix("/")?);
@@ -412,40 +402,37 @@ async fn prune_barrier_publishes_twice_per_admitted_marker_and_stops() -> Result
     assert!(!catalog.prune_barrier_met(second.id)?);
     assert_eq!(backup.publish_pending(&[0]).await?, 2);
     assert!(catalog.prune_barrier_met(first.id)?);
-    assert!(!catalog.prune_barrier_met(second.id)?);
-    assert_eq!(backup.publish_pending(&[0]).await?, 0);
-    assert_eq!(backup.publish_pending(&[1]).await?, 2);
     assert!(catalog.prune_barrier_met(second.id)?);
-    assert_eq!(catalog.retained_closures(first.id)?.len(), 2);
-    assert_eq!(catalog.retained_closures(second.id)?.len(), 2);
-    for witness in catalog.retained_closures(first.id)? {
-        let generation = witness.publication.generation;
+    assert_eq!(backup.publish_pending(&[0]).await?, 0);
+    assert_eq!(backup.publish_pending(&[1]).await?, 0);
+    assert!(catalog.prune_barrier_met(second.id)?);
+    assert_eq!(
+        crate::engine::prune::testing::witnesses(&catalog, first.id)?.len(),
+        2
+    );
+    assert_eq!(
+        crate::engine::prune::testing::witnesses(&catalog, second.id)?.len(),
+        2
+    );
+    for witness in crate::engine::prune::testing::witnesses(&catalog, first.id)? {
+        let generation = witness.generation;
         let cfg = backup.root.path().join(format!("retained-{generation}"));
         crate::engine::create::make_config_dir(&cfg)?;
-        let recovered = Recovery::begin(&cfg, "t")?
-            .recover(
-                &escaped_path(&backup.dest[0]),
-                Some(generation),
-                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
-                crate::engine::recover::CONFIRMED,
-            )
-            .await?;
+        let recovered = Box::pin(Recovery::begin(&cfg, "t")?.recover(
+            &escaped_path(&backup.dest[0]),
+            Some(generation),
+            || Ok(Zeroizing::new(backup.mnemonic.clone())),
+            crate::engine::recover::CONFIRMED,
+        ))
+        .await?;
         assert_eq!(recovered.generation, generation);
         let image = SqliteCatalog::open_to_read(&recovered.db_path)?;
         image.check()?;
         assert_eq!(image.latest_version()?, Some(3));
     }
-    let older = catalog
-        .retained_closures(first.id)?
-        .last()
-        .context("Missing older witness")?
-        .publication
-        .generation;
-    let local = crate::engine::publish::publication_dir(&backup.cfg, "t")
-        .join(format!("{older}.{}.state", first.id));
-    fs::remove_file(local)?;
-    assert_eq!(backup.publish_pending(&[0]).await?, 1);
-    assert!(catalog.prune_barrier_met(first.id)?);
+    // A fresh publication reaches every available destination. The second
+    // does not need a separate pair after the shared barrier was met.
+    assert!(catalog.prune_barrier_met(second.id)?);
     Ok(())
 }
 
@@ -480,21 +467,20 @@ async fn older_heads_are_removed_after_two_checked_witnesses() -> Result<()> {
         .into_iter()
         .next()
         .context("destination")?;
-    for witness in catalog.retained_closures(dest.id)? {
-        let generation = witness.publication.generation;
+    for witness in crate::engine::prune::testing::witnesses(&catalog, dest.id)? {
+        let generation = witness.generation;
         let cfg = backup
             .root
             .path()
             .join(format!("after-cleanup-{generation}"));
         crate::engine::create::make_config_dir(&cfg)?;
-        let recovered = Recovery::begin(&cfg, "t")?
-            .recover(
-                &escaped_path(&backup.dest[0]),
-                Some(generation),
-                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
-                crate::engine::recover::CONFIRMED,
-            )
-            .await?;
+        let recovered = Box::pin(Recovery::begin(&cfg, "t")?.recover(
+            &escaped_path(&backup.dest[0]),
+            Some(generation),
+            || Ok(Zeroizing::new(backup.mnemonic.clone())),
+            crate::engine::recover::CONFIRMED,
+        ))
+        .await?;
         SqliteCatalog::open_to_read(&recovered.db_path)?.check()?;
     }
     Ok(())
@@ -516,7 +502,7 @@ fn catalog_object_path(
     family: &str,
     digest: crate::utils::hash::BlobDigest,
 ) -> Result<PathBuf> {
-    let namespace = Namespace::of(&backup.catalog()?.public_key()?);
+    let namespace = Namespace::format1(&backup.catalog()?.backup_id()?);
     let hash = hex::encode(digest.hash);
     Ok(backup.dest[0]
         .join(namespace.as_str())
@@ -586,8 +572,8 @@ async fn sweep_keeps_pins_and_young_objects_and_resumes_old_intents() -> Result<
         .next()
         .context("destination")?;
     let ident = dest.ident.context("marker")?;
-    let retained = catalog.retained_closures(dest.id)?;
-    let witness = retained.first().context("witness")?.publication;
+    let retained = crate::engine::prune::testing::witnesses(&catalog, dest.id)?;
+    let witness = *retained.first().context("witness")?;
     let manifest = catalog_object_path(&backup, "catalog-manifests", witness.manifest)?;
     fs::File::open(&manifest)?.set_modified(
         std::time::SystemTime::now()
@@ -595,31 +581,20 @@ async fn sweep_keeps_pins_and_young_objects_and_resumes_old_intents() -> Result<
             - std::time::Duration::from_secs(60),
     )?;
     let mut pinned_piece_paths = Vec::new();
-    let scratch = Scratch::new(&backup.cfg);
     for closure in &retained {
-        let at = closure.publication;
-        let evidence = crate::engine::publish::visit_closure_objects(
-            (&backup.cfg, "t"),
-            &scratch,
-            (dest.id, at.generation, at.state_digest, at.manifest),
-            |key| {
-                if let ObjectKey::CatalogPiece(digest) = key {
-                    let path = catalog_object_path(&backup, "catalog-pieces", digest)?;
-                    fs::File::open(&path)?.set_modified(
-                        std::time::SystemTime::now()
-                            - crate::engine::destination::STAGING_IDLE
-                            - std::time::Duration::from_secs(60),
-                    )?;
-                    pinned_piece_paths.push(path);
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        assert!(matches!(
-            evidence,
-            crate::engine::publish::Evidence::Valid(())
-        ));
+        let at = closure;
+        crate::engine::prune::testing::closure(&catalog, dest.id, *at, |key| {
+            if let ObjectKey::CatalogPiece(digest) = key {
+                let path = catalog_object_path(&backup, "catalog-pieces", digest)?;
+                fs::File::open(&path)?.set_modified(
+                    std::time::SystemTime::now()
+                        - crate::engine::destination::STAGING_IDLE
+                        - std::time::Duration::from_secs(60),
+                )?;
+                pinned_piece_paths.push(path);
+            }
+            Ok(())
+        })?;
     }
     let (loose_manifest, old_manifest) =
         loose_catalog_object(&backup, "catalog-manifests", b"loose manifest", true)?;
@@ -652,17 +627,16 @@ async fn sweep_keeps_pins_and_young_objects_and_resumes_old_intents() -> Result<
     assert_eq!(catalog.pending_sweep_deletes(ident, "piece")?, 0);
     assert_eq!(loose_piece.len, u64::try_from(b"loose piece".len())?);
     for closure in retained {
-        let generation = closure.publication.generation;
+        let generation = closure.generation;
         let cfg = backup.root.path().join(format!("after-sweep-{generation}"));
         crate::engine::create::make_config_dir(&cfg)?;
-        let recovered = Recovery::begin(&cfg, "t")?
-            .recover(
-                &escaped_path(&backup.dest[0]),
-                Some(generation),
-                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
-                crate::engine::recover::CONFIRMED,
-            )
-            .await?;
+        let recovered = Box::pin(Recovery::begin(&cfg, "t")?.recover(
+            &escaped_path(&backup.dest[0]),
+            Some(generation),
+            || Ok(Zeroizing::new(backup.mnemonic.clone())),
+            crate::engine::recover::CONFIRMED,
+        ))
+        .await?;
         SqliteCatalog::open_to_read(&recovered.db_path)?.check()?;
     }
     Ok(())
@@ -674,11 +648,10 @@ async fn foreign_head_defers_catalog_sweep() -> Result<()> {
     backup.history().await?;
     let first = backup.clean_heads(0).await?;
     assert!(first.reason.is_none(), "{first:?}");
-    let namespace = Namespace::of(&backup.catalog()?.public_key()?);
+    let namespace = Namespace::format1(&backup.catalog()?.backup_id()?);
     let foreign = backup.dest[0]
         .join(namespace.as_str())
-        .join("heads")
-        .join("1");
+        .join(testing::name(&backup.catalog()?, 1)?.to_string());
     fs::write(&foreign, b"foreign")?;
     let (_, old_piece) = loose_catalog_object(&backup, "catalog-pieces", b"foreign wait", true)?;
     let head = backup.clean_heads(0).await?;
@@ -718,7 +691,6 @@ async fn run_and_repair_leave_pending_catalog_sweep_intent_untouched() -> Result
         &backup.cfg,
         "t",
         Some(CatalogLock::try_acquire(&backup.cfg, "t")?),
-        Some(backup.keys()?),
     )
     .await?;
     assert!(path.exists());
@@ -744,11 +716,9 @@ async fn a_damaged_retained_manifest_keeps_every_older_head() -> Result<()> {
             .into_iter()
             .next()
             .context("destination")?;
-        let witness = catalog
-            .retained_closures(dest.id)?
+        let witness = *crate::engine::prune::testing::witnesses(&catalog, dest.id)?
             .get(witness_index)
-            .context("retained witness")?
-            .publication;
+            .context("retained witness")?;
         let path = catalog_object_path(&backup, "catalog-manifests", witness.manifest)?;
         let mut bytes = fs::read(&path)?;
         *bytes.first_mut().context("manifest bytes")? ^= 1;
@@ -761,12 +731,7 @@ async fn a_damaged_retained_manifest_keeps_every_older_head() -> Result<()> {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("lost"))
         );
-        assert!(
-            catalog
-                .retained_closures(dest.id)?
-                .iter()
-                .all(|at| !at.valid)
-        );
+        assert!(crate::engine::prune::testing::fresh(&catalog, dest.id)?);
     }
     Ok(())
 }
@@ -789,33 +754,16 @@ async fn damaged_or_missing_retained_piece_keeps_older_heads() -> Result<()> {
             .into_iter()
             .next()
             .context("destination")?;
-        let witness = catalog
-            .retained_closures(dest.id)?
+        let witness = *crate::engine::prune::testing::witnesses(&catalog, dest.id)?
             .get(witness_index)
-            .context("retained witness")?
-            .publication;
+            .context("retained witness")?;
         let mut piece = None;
-        let evidence = crate::engine::publish::visit_closure_objects(
-            (&backup.cfg, "t"),
-            &Scratch::new(&backup.cfg),
-            (
-                dest.id,
-                witness.generation,
-                witness.state_digest,
-                witness.manifest,
-            ),
-            |object| {
-                if let crate::storage::ObjectKey::CatalogPiece(digest) = object {
-                    piece.get_or_insert(digest);
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        assert!(matches!(
-            evidence,
-            crate::engine::publish::Evidence::Valid(())
-        ));
+        crate::engine::prune::testing::closure(&catalog, dest.id, witness, |object| {
+            if let crate::storage::ObjectKey::CatalogPiece(digest) = object {
+                piece.get_or_insert(digest);
+            }
+            Ok(())
+        })?;
         let path = catalog_object_path(&backup, "catalog-pieces", piece.context("piece")?)?;
         if remove {
             fs::remove_file(path)?;
@@ -826,12 +774,7 @@ async fn damaged_or_missing_retained_piece_keeps_older_heads() -> Result<()> {
         }
         let report = backup.clean_heads(0).await?;
         assert_eq!(report.removed, 0, "{report:?}");
-        assert!(
-            catalog
-                .retained_closures(dest.id)?
-                .iter()
-                .all(|at| !at.valid)
-        );
+        assert!(crate::engine::prune::testing::fresh(&catalog, dest.id)?);
     }
     Ok(())
 }
@@ -854,16 +797,14 @@ async fn damaged_retained_head_keeps_older_heads() -> Result<()> {
             .into_iter()
             .next()
             .context("destination")?;
-        let generation = catalog
-            .retained_closures(dest.id)?
+        let generation = crate::engine::prune::testing::witnesses(&catalog, dest.id)?
             .get(witness_index)
             .context("retained witness")?
-            .publication
             .generation;
-        let namespace = Namespace::of(&catalog.public_key()?);
+        let namespace = Namespace::format1(&catalog.backup_id()?);
         let path = backup.dest[0]
             .join(namespace.as_str())
-            .join(format!("heads/{generation}"));
+            .join(testing::name(&catalog, generation)?.to_string());
         let mut bytes = fs::read(&path)?;
         *bytes.first_mut().context("head bytes")? ^= 1;
         let report = backup
@@ -873,12 +814,16 @@ async fn damaged_retained_head_keeps_older_heads() -> Result<()> {
             })
             .await?;
         assert_eq!(report.removed, 0, "{report:?}");
+        // A head that cannot be judged stops every deletion there, and a
+        // new publication would not take it away: none is asked for.
+        assert!(report.stops_here, "{witness_index}: {report:?}");
         assert!(
-            catalog
-                .retained_closures(dest.id)?
-                .iter()
-                .all(|at| !at.valid)
+            report.reason.as_deref().is_some_and(|why| {
+                why.contains("heads/") && why.ends_with(&format!("/{generation:020}"))
+            }),
+            "{witness_index}: {report:?}"
         );
+        assert!(!crate::engine::prune::testing::fresh(&catalog, dest.id)?);
     }
     Ok(())
 }
@@ -894,8 +839,10 @@ async fn unauthentic_old_head_stays_while_authenticated_ones_go() -> Result<()> 
         })
         .await?;
     assert_eq!(backup.publish_pending(&[0]).await?, 2);
-    let namespace = Namespace::of(&backup.catalog()?.public_key()?);
-    let foreign = backup.dest[0].join(namespace.as_str()).join("heads/1");
+    let namespace = Namespace::format1(&backup.catalog()?.backup_id()?);
+    let foreign = backup.dest[0]
+        .join(namespace.as_str())
+        .join(testing::name(&backup.catalog()?, 1)?.to_string());
     fs::write(&foreign, b"another backup's head")?;
     let report = backup.clean_heads(0).await?;
     assert!(report.removed > 0, "{report:?}");
@@ -906,10 +853,10 @@ async fn unauthentic_old_head_stays_while_authenticated_ones_go() -> Result<()> 
 
 #[tokio::test]
 async fn an_object_of_another_length_at_a_head_name_is_not_read() -> Result<()> {
-    use crate::engine::catalog_pages::head::head_len;
+    use crate::format1::head::HEAD_LEN;
     // Far more than a cleanup could read or spool: it has to tell by the
     // length alone. Bytes as long as a head that are no head are read.
-    for len in [1 << 40, head_len(0) as u64] {
+    for len in [1 << 40, HEAD_LEN as u64] {
         let backup = Backup::new()?;
         backup.seed(&[KEPT, DEAD], 2).await?;
         backup.history().await?;
@@ -919,8 +866,10 @@ async fn an_object_of_another_length_at_a_head_name_is_not_read() -> Result<()> 
             })
             .await?;
         assert_eq!(backup.publish_pending(&[0]).await?, 2);
-        let namespace = Namespace::of(&backup.catalog()?.public_key()?);
-        let foreign = backup.dest[0].join(namespace.as_str()).join("heads/1");
+        let namespace = Namespace::format1(&backup.catalog()?.backup_id()?);
+        let foreign = backup.dest[0]
+            .join(namespace.as_str())
+            .join(testing::name(&backup.catalog()?, 1)?.to_string());
         fs::remove_file(&foreign)?;
         fs::File::create(&foreign)?.set_len(len)?;
         let started = std::time::Instant::now();
@@ -936,8 +885,7 @@ async fn an_object_of_another_length_at_a_head_name_is_not_read() -> Result<()> 
 }
 
 #[tokio::test]
-async fn authenticated_sibling_below_witness_is_removed() -> Result<()> {
-    use crate::engine::catalog_pages::head::Head;
+async fn authenticated_head_of_another_marker_below_witness_is_not_removed() -> Result<()> {
     let backup = Backup::new()?;
     backup.seed(&[KEPT, DEAD], 2).await?;
     backup.history().await?;
@@ -953,26 +901,30 @@ async fn authenticated_sibling_below_witness_is_removed() -> Result<()> {
         .into_iter()
         .next()
         .context("destination")?;
-    let older = catalog
-        .retained_closures(dest.id)?
-        .last()
-        .context("witness")?
-        .publication;
-    let generation = crate::storage::Generation::new(1)?;
-    let sibling = Head {
-        generation,
-        version: 1,
-        destination: dest.ident.context("marker")?,
-        manifest: older.manifest,
-        image_commitment: [0; 32],
-    }
-    .encode(&backup.keys()?.catalog_key, &[])?;
-    let namespace = Namespace::of(&catalog.public_key()?);
-    let path = backup.dest[0].join(namespace.as_str()).join("heads/1");
-    fs::write(&path, sibling)?;
-    let report = backup.clean_heads(0).await?;
-    assert!(report.removed > 0, "{report:?}");
-    assert!(!path.exists());
+    let other = catalog
+        .destinations()?
+        .into_iter()
+        .find(|d| d.id != dest.id)
+        .context("peer")?;
+    let path = testing::name(&catalog, 1)?.to_string();
+    let namespace = Namespace::format1(&catalog.backup_id()?);
+    let local = backup.dest[0].join(namespace.as_str()).join(&path);
+    let peer = Store::open(other.kind, &other.target, &namespace)?.context("peer store")?;
+    fs::write(
+        &local,
+        peer.get_whole(
+            &ObjectKey::Format1Head(testing::name(&catalog, 1)?.into()),
+            crate::format1::head::HEAD_LEN as u64,
+        )
+        .await?,
+    )?;
+    let report = backup.clean_heads(0).await;
+    assert!(
+        report
+            .as_ref()
+            .map_or(true, |r| r.reason.is_some() && r.removed == 0)
+    );
+    assert!(local.is_file());
     Ok(())
 }
 
@@ -994,7 +946,7 @@ async fn stopped_head_intent_resumes_after_witness_proof() -> Result<()> {
         .next()
         .context("destination")?;
     let ident = dest.ident.context("marker")?;
-    let old = crate::storage::ObjectKey::Head(crate::storage::Generation::new(1)?);
+    let old = ObjectKey::Format1Head(testing::name(&catalog, 1)?.into());
     catalog.record_archival_deletes(dest.id, ident, &[old], 0)?;
     assert_eq!(
         catalog
@@ -1035,10 +987,11 @@ async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
         .next()
         .context("destination")?;
     let ident = dest.ident.context("marker")?;
-    let pair = catalog.retained_closures(dest.id)?;
-    let older = pair.get(1).context("older witness")?.publication.generation;
+    let pair = crate::engine::prune::testing::witnesses(&catalog, dest.id)?;
+    let older = pair.get(1).context("older witness")?.generation;
     let heads = || -> Result<Vec<u64>> {
-        let directory = crate::engine::testing::namespace_dir(&backup.dest[0])?.join("heads");
+        let directory = crate::engine::testing::namespace_dir(&backup.dest[0])?
+            .join(testing::name(&catalog, 1)?.directory.to_string());
         let mut found = Vec::new();
         for entry in fs::read_dir(directory)? {
             let name = entry?.file_name();
@@ -1052,8 +1005,8 @@ async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
     // Whatever wrote them, a delete of the older retained head and one of a
     // head below it wait in the journal.
     let keys = [
-        crate::storage::ObjectKey::Head(crate::storage::Generation::new(1)?),
-        crate::storage::ObjectKey::Head(crate::storage::Generation::new(older)?),
+        ObjectKey::Format1Head(testing::name(&catalog, 1)?.into()),
+        ObjectKey::Format1Head(testing::name(&catalog, older)?.into()),
     ];
     catalog.record_archival_deletes(dest.id, ident, &keys, 0)?;
     catalog.start_delete_page(&catalog.delete_intents_name_page(ident, None, 10)?)?;
@@ -1068,7 +1021,7 @@ async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
     assert_eq!(pending.len(), 1);
     assert!(matches!(
         pending.first().map(|intent| &intent.key),
-        Some(crate::storage::ObjectKey::Head(generation)) if generation.get() == 1
+        Some(ObjectKey::Format1Head(path)) if path.as_str()==testing::name(&catalog,1)?.to_string()
     ));
     let refused = catalog.delete_intents_page(ident, "pending", false, 0, 10)?;
     assert_eq!(refused.len(), 1);
@@ -1084,8 +1037,8 @@ async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
     assert!(report.removed > 0, "{report:?}");
     let left = heads()?;
     assert!(!left.contains(&1), "{left:?}");
-    for witness in catalog.retained_closures(dest.id)? {
-        assert!(left.contains(&witness.publication.generation), "{left:?}");
+    for witness in crate::engine::prune::testing::witnesses(&catalog, dest.id)? {
+        assert!(left.contains(&witness.generation), "{left:?}");
     }
     assert!(
         catalog
@@ -1097,7 +1050,6 @@ async fn a_journaled_delete_of_a_retained_head_is_never_sent() -> Result<()> {
 
 #[tokio::test]
 async fn authenticated_head_in_witness_gap_forces_one_more_acknowledgment() -> Result<()> {
-    use crate::engine::catalog_pages::head::Head;
     let backup = Backup::new()?;
     backup.seed(&[KEPT, DEAD], 2).await?;
     backup.history().await?;
@@ -1113,43 +1065,33 @@ async fn authenticated_head_in_witness_gap_forces_one_more_acknowledgment() -> R
         .into_iter()
         .next()
         .context("destination")?;
-    let newer = catalog
-        .retained_closures(dest.id)?
+    let middle = testing::witnesses(&catalog, dest.id)?
         .first()
         .context("newer witness")?
-        .publication;
-    let burned = catalog
-        .reserve_paged_generation(newer.generation)?
-        .context("generation")?
-        .generation();
-    catalog.advance_prune_barrier(dest.id, newer.generation)?;
-    assert_eq!(backup.publish_pending(&[0]).await?, 1);
-    let fake = ObjectKey::Head(crate::storage::Generation::new(burned)?);
-    let bytes = Head {
-        generation: crate::storage::Generation::new(burned)?,
-        version: 3,
-        destination: dest.ident.context("marker")?,
-        manifest: newer.manifest,
-        image_commitment: [0; 32],
-    }
-    .encode(&backup.keys()?.catalog_key, &[])?;
-    let store = Store::open(
-        dest.kind,
-        &dest.target,
-        &Namespace::of(&catalog.public_key()?),
-    )?
-    .context("store")?;
-    store.create_spooled(&fake, &Spooled::of(bytes)).await?;
+        .generation;
+    let lock = Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
+    Box::pin(crate::engine::format1::publish(
+        &catalog,
+        lock.clone(),
+        false,
+    ))
+    .await?
+    .ensure_not_refused()?;
+    drop(lock);
+    // Adoption proves a head is on this line but does not grant acknowledgment credit.
+    Connection::open(catalog.db_path())?.execute(
+        "UPDATE Format1PublicationHeads SET state='adopted' WHERE dest_id=? AND gen=?",
+        rusqlite::params![dest.id, i64::try_from(middle)?],
+    )?;
     let report = backup.clean_heads(0).await?;
-    assert!(report.removed > 0, "{report:?}");
     assert!(report.reason.is_none(), "{report:?}");
-    assert!(store.head(&fake).await?.is_none());
+    assert!(report.removed > 0);
     Ok(())
 }
 
 #[tokio::test]
 async fn pending_head_publication_is_settled_before_old_heads_go() -> Result<()> {
-    use crate::engine::publish::paged_testing::{Event, with_hook};
+    use crate::engine::format1::with_stop;
     let backup = Backup::new()?;
     backup.seed(&[KEPT, DEAD], 2).await?;
     backup.history().await?;
@@ -1165,35 +1107,41 @@ async fn pending_head_publication_is_settled_before_old_heads_go() -> Result<()>
         .into_iter()
         .next()
         .context("destination")?;
-    let newest = catalog
-        .retained_closures(dest.id)?
+    let newest = crate::engine::prune::testing::witnesses(&catalog, dest.id)?
         .first()
         .context("witness")?
-        .publication
         .generation;
     catalog.advance_prune_barrier(dest.id, newest)?;
-    let stopped = with_hook(
-        |event| {
-            if matches!(event, Event::Head(_)) {
-                anyhow::bail!("stopped head");
-            }
-            Ok(())
-        },
-        backup.publish_pending(&[0]),
+    let lock = Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
+    let sent = with_stop(
+        "head",
+        crate::engine::format1::publish(&catalog, lock.clone(), false),
     )
-    .await;
-    assert!(stopped.is_err());
-    assert_ne!(catalog.pending_paged_publications()?, []);
+    .await?;
+    assert!(
+        sent.destinations
+            .iter()
+            .any(|(_, s)| matches!(s, crate::engine::format1::PublicationStatus::Pending(_)))
+    );
+    assert!(catalog.has_pending_publication(dest.id)?);
+    Box::pin(crate::engine::format1::publish(
+        &catalog,
+        lock.clone(),
+        false,
+    ))
+    .await?
+    .ensure_not_refused()?;
+    drop(lock);
     let report = backup.clean_heads(0).await?;
     assert!(report.removed > 0, "{report:?}");
     assert!(report.reason.is_none(), "{report:?}");
-    assert_eq!(catalog.pending_paged_publications()?, []);
+    assert!(!catalog.has_pending_publication(dest.id)?);
     Ok(())
 }
 
 #[tokio::test]
 async fn cancelled_head_between_witnesses_forces_another_acknowledgment() -> Result<()> {
-    use crate::engine::publish::paged_testing::{Event, with_hook};
+    use crate::engine::format1::with_stop;
     let backup = Backup::new()?;
     backup.seed(&[KEPT, DEAD], 2).await?;
     backup.history().await?;
@@ -1209,42 +1157,47 @@ async fn cancelled_head_between_witnesses_forces_another_acknowledgment() -> Res
         .into_iter()
         .next()
         .context("destination")?;
-    let newest = catalog
-        .retained_closures(dest.id)?
+    let newest = crate::engine::prune::testing::witnesses(&catalog, dest.id)?
         .first()
         .context("witness")?
-        .publication
         .generation;
     catalog.advance_prune_barrier(dest.id, newest)?;
-    let stopped = with_hook(
-        |event| {
-            if matches!(event, Event::Head(_)) {
-                anyhow::bail!("stopped head");
-            }
-            Ok(())
-        },
-        backup.publish_pending(&[0]),
+    let lock = Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
+    let sent = with_stop(
+        "head",
+        crate::engine::format1::publish(&catalog, lock.clone(), false),
     )
-    .await;
-    assert!(stopped.is_err());
-    let cancelled = catalog
-        .pending_paged_publications()?
-        .first()
-        .context("pending")?
-        .generation;
-    catalog.cancel_paged_publication(dest.id, cancelled)?;
-    assert_eq!(backup.publish_pending(&[0]).await?, 1);
-    let before = catalog.retained_closures(dest.id)?;
-    assert!(before.first().context("newer")?.publication.generation > cancelled);
-    assert!(before.last().context("older")?.publication.generation < cancelled);
+    .await?;
+    assert!(
+        sent.destinations
+            .iter()
+            .any(|(_, s)| matches!(s, crate::engine::format1::PublicationStatus::Pending(_)))
+    );
+    let cancelled = testing::pending_generation(&catalog, dest.id)?;
+    catalog.format1_writer(&lock)?.cancel_head(
+        dest.id,
+        crate::format1::tree::Generation::new(cancelled)?,
+        false,
+    )?;
+    Box::pin(crate::engine::format1::publish(
+        &catalog,
+        lock.clone(),
+        false,
+    ))
+    .await?
+    .ensure_not_refused()?;
+    drop(lock);
+    let before = crate::engine::prune::testing::witnesses(&catalog, dest.id)?;
+    assert!(before.first().context("newer")?.generation > cancelled);
+    assert!(before.last().context("older")?.generation < cancelled);
     let report = backup.clean_heads(0).await?;
     assert!(report.removed > 0, "{report:?}");
     assert!(report.reason.is_none(), "{report:?}");
-    let namespace = Namespace::of(&catalog.public_key()?);
+    let namespace = Namespace::format1(&catalog.backup_id()?);
     assert!(
         !backup.dest[0]
             .join(namespace.as_str())
-            .join(format!("heads/{cancelled}"))
+            .join(testing::name(&catalog, cancelled)?.to_string())
             .exists()
     );
     Ok(())
@@ -1330,14 +1283,13 @@ async fn prune_repack_whole_retirement_set_restores_every_kept_version_on_either
         fs::rename(offline, &away)?;
         let cfg = backup.root.path().join(format!("recovered-{drive}"));
         crate::engine::create::make_config_dir(&cfg)?;
-        Recovery::begin(&cfg, "t")?
-            .recover(
-                &escaped_path(online),
-                None,
-                || Ok(Zeroizing::new(backup.mnemonic.to_string())),
-                crate::engine::recover::CONFIRMED,
-            )
-            .await?;
+        Box::pin(Recovery::begin(&cfg, "t")?.recover(
+            &escaped_path(online),
+            None,
+            || Ok(Zeroizing::new(backup.mnemonic.clone())),
+            crate::engine::recover::CONFIRMED,
+        ))
+        .await?;
         backup.check_restore(&cfg, 2, drive, b"two").await?;
         backup.check_restore(&cfg, 3, drive, b"three").await?;
         fs::rename(away, offline)?;

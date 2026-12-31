@@ -7,7 +7,7 @@
 //! names.
 //!
 //! The objects of one backup are under a [`Namespace`] of their own at a
-//! destination, which its public key gives: two backups can be given one
+//! destination, derived from its backup ID: two backups can be given one
 //! destination, and a machine that has only the mnemonic finds them there.
 
 pub(crate) mod format1;
@@ -20,10 +20,7 @@ pub mod spool;
 #[cfg(test)]
 pub(crate) mod contract;
 
-use crate::utils::{
-    chunk::{MAX_CHUNK_LEN, framed_len},
-    hash::{BlobDigest, BlobDigester},
-};
+use crate::utils::hash::{BlobDigest, BlobDigester};
 use anyhow::{Result, anyhow};
 use local::LocalStore;
 use spool::{Scratch, Spooled};
@@ -35,7 +32,6 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use x25519_dalek::PublicKey;
 
 /// The plain BLAKE3 of a pack's bytes, including its salt.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -82,25 +78,11 @@ fn digest_from_name(name: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-/// Where the objects of a backup are at a destination: `b` and 32 hex digits,
-/// derived from the backup's public key. Derived, so that a machine with the
-/// mnemonic alone finds them; hashed, so that the names at a destination do not
-/// give the public key away.
+/// The lowercase hexadecimal prefix of the backup ID at a destination.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Namespace(String);
 
 impl Namespace {
-    /// What the public key is hashed with. A label never changes.
-    const CONTEXT: &'static str = "backup 2026-12-08 destination namespace v1";
-
-    /// The namespace of the backup whose public key is `public_key`.
-    #[must_use]
-    pub fn of(public_key: &PublicKey) -> Self {
-        let key = blake3::derive_key(Self::CONTEXT, public_key.as_bytes());
-        let half = key.get(..16).unwrap_or_default();
-        Self(format!("b{}", hex::encode(half)))
-    }
-
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -113,52 +95,27 @@ impl fmt::Display for Namespace {
     }
 }
 
-/// The number of a publication of the sealed catalog: from 1 up to the largest
-/// number a catalog keeps (`i64::MAX`).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Generation(u64);
-
-impl Generation {
-    /// The largest generation: what a catalog can keep as an integer.
-    pub const MAX: u64 = i64::MAX.unsigned_abs();
-
-    /// Check `number` and make it a generation.
-    ///
-    /// # Errors
-    /// Returns an error if `number` is 0 or above [`Generation::MAX`].
-    pub fn new(number: u64) -> Result<Self> {
-        if number == 0 || number > Self::MAX {
-            return Err(anyhow!("invalid catalog generation: {number}"));
-        }
-        Ok(Self(number))
-    }
-
-    /// The generation that `name` spells: a positive decimal number, written
-    /// the one way it is written (no sign, no leading zero).
-    ///
-    /// # Errors
-    /// Returns an error if `name` is anything else.
-    pub fn from_name(name: &str) -> Result<Self> {
-        let canonical = !name.is_empty()
-            && name.bytes().all(|byte| byte.is_ascii_digit())
-            && !name.starts_with('0');
-        let number = canonical
-            .then(|| name.parse::<u64>().ok())
-            .flatten()
-            .ok_or_else(|| anyhow!("not the name of a catalog generation: {name:?}"))?;
-        Self::new(number)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
+#[cfg(test)]
+pub(crate) fn test_head_name(number: u64) -> Result<crate::format1::object_name::HeadName> {
+    use crate::format1::{
+        object_name::HeadName,
+        tree::{Generation, Term, TermSalt},
+    };
+    Ok(HeadName::new(
+        Term::new(1)?,
+        &TermSalt::parse(&[0; 32])?,
+        Generation::new(number)?,
+    ))
 }
 
-impl fmt::Display for Generation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
+#[cfg(test)]
+pub(crate) fn test_head(number: u64) -> Result<ObjectKey> {
+    Ok(ObjectKey::Format1Head(test_head_name(number)?.into()))
+}
+
+#[cfg(test)]
+pub(crate) fn test_namespace(byte: u8) -> Namespace {
+    Namespace(hex::encode([byte; 16]))
 }
 
 /// What an object of a backup is. A backend maps each key to a path or an
@@ -169,26 +126,17 @@ pub enum ObjectKey {
     Pack(PackHash, u64),
     /// A journaled prune probe under the pack directory.
     PruneCanary(BlobDigest),
-    /// Sealed SQLite pages, named by their sealed digest.
+    /// Sealed image pieces, named by their sealed digest.
     CatalogPiece(BlobDigest),
-    /// A sealed catalog page map, named by its sealed digest.
+    /// A sealed image manifest, named by its sealed digest.
     CatalogManifest(BlobDigest),
-    /// The head of a publication: which catalog it is, and its tag.
-    Head(Generation),
     /// A checked locator under the format 1 heads directory.
     Format1Head(format1::HeadPath),
     /// The immutable format 1 marker.
     Format1Marker,
-    /// What tells that the destination is the one on record.
-    Marker,
 }
 
 impl ObjectKey {
-    fn create_only(&self) -> bool {
-        self.encoding_digest().is_some()
-            || matches!(self, Self::Format1Head(_) | Self::Format1Marker)
-    }
-
     fn encoding_digest(&self) -> Option<BlobDigest> {
         match self {
             Self::Pack(hash, len) => Some(BlobDigest {
@@ -233,9 +181,8 @@ impl fmt::Display for ObjectKey {
             Self::CatalogManifest(digest) => {
                 write!(f, "catalog manifest {}", hex::encode(digest.hash))
             }
-            Self::Head(generation) => write!(f, "head {generation}"),
             Self::Format1Head(path) => write!(f, "{}", path.printable()),
-            Self::Format1Marker | Self::Marker => f.write_str("the destination marker"),
+            Self::Format1Marker => f.write_str("the destination marker"),
         }
     }
 }
@@ -262,9 +209,10 @@ impl std::error::Error for NotItsEncoding {}
 /// # Errors
 /// Returns [`NotItsEncoding`] when the digest differs.
 pub(crate) fn check_encoding(key: &ObjectKey, bytes: &Spooled) -> Result<()> {
-    if key
-        .encoding_digest()
-        .is_some_and(|digest| bytes.digest() != digest)
+    if matches!(key, ObjectKey::PruneCanary(digest) if digest.len != 16)
+        || key
+            .encoding_digest()
+            .is_some_and(|digest| bytes.digest() != digest)
     {
         return Err(NotItsEncoding { key: key.clone() }.into());
     }
@@ -297,7 +245,9 @@ impl ObjectFamily {
 
     fn key(self, name: &str, size: u64) -> Option<ObjectKey> {
         if matches!(self, Self::Heads) {
-            return Generation::from_name(name).ok().map(ObjectKey::Head);
+            return crate::format1::object_name::HeadName::parse(name)
+                .ok()
+                .map(|name| ObjectKey::Format1Head(name.into()));
         }
         let hash = digest_from_name(name)?;
         let digest = BlobDigest { hash, len: size };
@@ -328,14 +278,19 @@ fn pack_listing(digest: BlobDigest) -> (PackHash, ObjectMeta) {
 /// What a storage backend does. Every backend passes the same tests
 /// (`storage::contract`).
 pub trait BlobStore: Send + Sync {
-    /// Store `bytes` under `key`, in the place of an object that is there
-    /// already. A reader gets the object as it was or as it is now, never a part
-    /// of one. Digest-named objects are written only through
-    /// [`BlobStore::create_spooled`].
+    /// Create or confirm a small test object without replacing it.
     ///
     /// # Errors
-    /// Returns an error if the object cannot be stored.
-    fn put(&self, key: &ObjectKey, bytes: &[u8]) -> impl Future<Output = Result<()>> + Send;
+    /// Returns the errors of [`BlobStore::create_spooled`].
+    #[cfg(test)]
+    fn create_bytes(
+        &self,
+        key: &ObjectKey,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<()>> + Send {
+        let blob = Spooled::of(bytes.to_vec());
+        async move { self.create_spooled(key, &blob).await }
+    }
 
     /// Read the object under `key`: all of it, or the bytes from `range.start`
     /// up to `range.end`, which is not past the end of the object. A range that
@@ -372,18 +327,6 @@ pub trait BlobStore: Send + Sync {
         range: Range<u64>,
         sink: W,
     ) -> impl Future<Output = Result<W>> + Send;
-
-    /// Store the blob `blob` under `key`, as [`BlobStore::put`] stores bytes:
-    /// a blob that is in a file is read from there a part at a time, so it
-    /// takes no more memory than a part of it.
-    ///
-    /// # Errors
-    /// Returns an error if the object cannot be stored.
-    fn put_spooled(
-        &self,
-        key: &ObjectKey,
-        blob: &Spooled,
-    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Read the whole object under `key`, which is `len` bytes long, into
     /// `sink`: its bytes in their order, a part at a time, and nothing after
@@ -504,12 +447,6 @@ pub trait BlobStore: Send + Sync {
         visit: impl FnMut(InventoryEntry) -> Result<()> + Send + 'static,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// Visit every head name, with `None` for a foreign name or obstruction.
-    fn head_names(
-        &self,
-        visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
-    ) -> impl Future<Output = Result<()>> + Send;
-
     /// Delete the named objects and confirm their absence. A failed batch may
     /// have removed some objects. The caller retains their intents for retry.
     ///
@@ -582,14 +519,6 @@ pub trait BlobStore: Send + Sync {
     /// outside.
     fn complete_read_confirms_durable(&self) -> bool;
 
-    /// The highest generation of the heads, or `None` when there
-    /// are none. Every name where they are must be that of a generation.
-    ///
-    /// # Errors
-    /// Returns an error if they cannot all be listed, or if a name there is not
-    /// that of a generation: the answer is about all of them or there is none.
-    fn highest(&self) -> impl Future<Output = Result<Option<Generation>>> + Send;
-
     /// Remove what writes of this store that were stopped left of
     /// themselves, as only the holder of the backup's lock may, at
     /// admission: no other write of the backup is under way. On a disk, the
@@ -660,7 +589,7 @@ pub async fn read_range<S: BlobStore>(
         .checked_sub(range.start)
         .filter(|_| range.end <= len)
         .ok_or_else(|| anyhow!("range outside pack {hash}"))?;
-    if size > framed_len(MAX_CHUNK_LEN) as u64 {
+    if size > crate::format1::chunk::MAX_ENCODING_LEN as u64 {
         return Err(anyhow!("range of pack {hash} exceeds one chunk encoding"));
     }
     let bytes = store.get(&ObjectKey::Pack(hash, len), Some(range)).await?;
@@ -1416,6 +1345,26 @@ impl Store {
         }
     }
 
+    /// [`Self::prove_create_only`], unless this command proved it of the
+    /// same place before (`proofs`). Gives false where it did, and at a bucket
+    /// that a prune found versioned: temporary storage is not to be swept.
+    ///
+    /// # Errors
+    /// As [`Self::prove_create_only`].
+    pub(crate) async fn prove_create_only_once(&self, proofs: &s3::CreateProofs) -> Result<bool> {
+        match self {
+            Self::Local(_) => Ok(true),
+            Self::S3(store) => Box::pin(store.prove_create_only_once(proofs)).await,
+        }
+    }
+
+    /// Keep that this place passed a proof of its own, such as a canary.
+    pub(crate) fn note_create_proof(&self, proofs: &s3::CreateProofs) {
+        if let Self::S3(store) = self {
+            store.note_create_proof(proofs);
+        }
+    }
+
     /// This store with the write settings of its place: a bucket with Object
     /// Lock is written with checksums ([`s3::S3Store::with_write_settings`]);
     /// a directory has none.
@@ -1451,13 +1400,6 @@ impl Store {
 }
 
 impl BlobStore for Store {
-    async fn put(&self, key: &ObjectKey, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Local(store) => store.put(key, bytes).await,
-            Self::S3(store) => Box::pin(store.put(key, bytes)).await,
-        }
-    }
-
     async fn get(&self, key: &ObjectKey, range: Option<Range<u64>>) -> Result<Vec<u8>> {
         match self {
             Self::Local(store) => store.get(key, range).await,
@@ -1481,13 +1423,6 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.get_range_into(key, range, sink).await,
             Self::S3(store) => Box::pin(store.get_range_into(key, range, sink)).await,
-        }
-    }
-
-    async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        match self {
-            Self::Local(store) => store.put_spooled(key, blob).await,
-            Self::S3(store) => Box::pin(store.put_spooled(key, blob)).await,
         }
     }
 
@@ -1566,13 +1501,6 @@ impl BlobStore for Store {
         }
     }
 
-    async fn highest(&self) -> Result<Option<Generation>> {
-        match self {
-            Self::Local(store) => store.highest().await,
-            Self::S3(store) => Box::pin(store.highest()).await,
-        }
-    }
-
     async fn sweep_exclusive(&self, idle: std::time::Duration) -> Result<usize> {
         match self {
             Self::Local(store) => store.sweep_exclusive(idle).await,
@@ -1602,16 +1530,6 @@ impl BlobStore for Store {
         match self {
             Self::Local(store) => store.inventory(family, visit).await,
             Self::S3(store) => Box::pin(store.inventory(family, visit)).await,
-        }
-    }
-
-    async fn head_names(
-        &self,
-        visit: impl FnMut(Option<Generation>) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        match self {
-            Self::Local(store) => store.head_names(visit).await,
-            Self::S3(store) => Box::pin(store.head_names(visit)).await,
         }
     }
 
@@ -1649,7 +1567,6 @@ mod tests {
     use super::*;
     use crate::engine::testing::{Stepper, stepping_runtime};
     use std::{path::PathBuf, sync::Mutex};
-    use x25519_dalek::PublicKey;
 
     /// A stored target is shown by its label: an S3 row only as a target
     /// that parses (with or without a scheme, a row that does not is its
@@ -1669,7 +1586,7 @@ mod tests {
         ] {
             assert_eq!(label(kind, 7, target), shown, "{target}");
         }
-        let namespace = Namespace::of(&PublicKey::from([7; 32]));
+        let namespace = test_namespace(7);
         let Err(err) = Store::open(Filesystem, "S3:/key:CANARY@host", &namespace) else {
             return Err(anyhow!("a path that may name S3 was opened"));
         };
@@ -1893,7 +1810,10 @@ mod tests {
         // Made when the destination is added.
         std::fs::create_dir(dir.path().join(namespace.as_str()))?;
         let guard: Arc<dyn Any + Send + Sync> = Arc::new(Watch {
-            path: dir.path().join(namespace.as_str()).join("heads").join("1"),
+            path: dir
+                .path()
+                .join(namespace.as_str())
+                .join(test_head_name(1)?.to_string()),
             seen: seen.clone(),
         });
         let store = Store::open(DestinationKind::Filesystem, root, &namespace)?
@@ -1913,13 +1833,12 @@ mod tests {
             // The store's share and this one.
             assert_eq!(Arc::strong_count(&guard), 2);
 
-            let key = ObjectKey::Head(Generation::new(1)?);
+            let key = test_head(1)?;
             let path = dir
                 .path()
                 .join(namespace().as_str())
-                .join("heads")
-                .join("1");
-            store.put(&key, b"x").await?;
+                .join(test_head_name(1)?.to_string());
+            store.create_bytes(&key, b"x").await?;
             assert!(path.is_file());
             assert_eq!(Arc::strong_count(&guard), 2);
 
@@ -1959,17 +1878,16 @@ mod tests {
         for steps in 0..12 {
             stepping_runtime()?.block_on(async {
                 let (dir, store, guard, seen) = watched_store()?;
-                let key = ObjectKey::Head(Generation::new(1)?);
+                let key = test_head(1)?;
                 let path = dir
                     .path()
                     .join(namespace().as_str())
-                    .join("heads")
-                    .join("1");
+                    .join(test_head_name(1)?.to_string());
 
                 let mut stepper = Stepper::hold().await?;
                 let write = tokio::spawn({
                     let (store, key) = (store.clone(), key.clone());
-                    async move { store.put(&key, b"x").await }
+                    async move { store.create_bytes(&key, b"x").await }
                 });
                 stepper.let_tasks_run().await;
                 for _ in 0..steps {
@@ -2010,12 +1928,11 @@ mod tests {
     fn a_blob_from_a_file_is_published_under_the_guard() -> Result<()> {
         stepping_runtime()?.block_on(async {
             let (dir, store, guard, seen) = watched_store()?;
-            let key = ObjectKey::Head(Generation::new(1)?);
+            let key = test_head(1)?;
             let path = dir
                 .path()
                 .join(namespace().as_str())
-                .join("heads")
-                .join("1");
+                .join(test_head_name(1)?.to_string());
             let scratch = dir.path().join("scratch");
             std::fs::create_dir(&scratch)?;
             let mut spool = Scratch::new(&scratch).keeping_in_memory(0).spool();
@@ -2025,7 +1942,7 @@ mod tests {
             let mut stepper = Stepper::hold().await?;
             let write = tokio::spawn({
                 let (store, key) = (store.clone(), key.clone());
-                async move { store.put_spooled(&key, &blob).await }
+                async move { store.create_spooled(&key, &blob).await }
             });
             stepper.let_tasks_run().await;
             // Whoever asked for it goes away, and so does every other share.
@@ -2063,54 +1980,18 @@ mod tests {
         Ok(())
     }
 
-    /// The namespace of the public key of 32 bytes of 7, by the C reference
-    /// implementation of BLAKE3.
-    const NAMESPACE_OF_SEVENS: &str = "b46ff27565d65f3c6ffd6229b600bbbc3";
-
     fn namespace() -> Namespace {
-        Namespace::of(&PublicKey::from([7_u8; 32]))
+        test_namespace(7)
     }
 
-    /// The namespace of a backup is its public key, hashed under its own label:
-    /// one for each key, and the same on every machine. The known answer is
-    /// BLAKE3 in derive-key mode, computed apart from this code.
     #[test]
-    fn a_namespace_is_the_public_key_hashed() {
-        let one = Namespace::of(&PublicKey::from([7_u8; 32]));
-        let other = Namespace::of(&PublicKey::from([8_u8; 32]));
-        assert_ne!(one, other);
-        assert_eq!(one.as_str().len(), 33);
-        assert!(one.as_str().starts_with('b'));
-        assert_eq!(one.as_str(), NAMESPACE_OF_SEVENS);
-    }
-
-    /// The names of generations: positive decimal numbers written one way, up
-    /// to what a catalog keeps.
-    #[test]
-    fn a_generation_has_one_name() -> Result<()> {
-        assert_eq!(Generation::from_name("1")?.get(), 1);
+    fn a_namespace_is_the_prefix_of_the_backup_id() -> Result<()> {
+        let mut id = [7; 32];
+        id.split_at_mut(16).1.fill(8);
         assert_eq!(
-            Generation::from_name("9223372036854775807")?.get(),
-            Generation::MAX
+            Namespace::format1(&crate::format1::sign::BackupId::parse(&id)?),
+            test_namespace(7)
         );
-        for name in [
-            "",
-            "0",
-            "01",
-            "+1",
-            "-1",
-            " 1",
-            "1 ",
-            "1.0",
-            "x",
-            "9223372036854775808",
-            "99999999999999999999",
-        ] {
-            assert!(Generation::from_name(name).is_err(), "{name:?}");
-        }
-        assert!(Generation::new(0).is_err());
-        assert!(Generation::new(Generation::MAX + 1).is_err());
-        assert_eq!(Generation::new(12)?.to_string(), "12");
         Ok(())
     }
 }

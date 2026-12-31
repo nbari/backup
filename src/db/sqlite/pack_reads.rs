@@ -1,6 +1,6 @@
 //! Full pack reads, including hints from a verifier without the writer lock.
 
-use super::{SqliteCatalog, catalog_file, check_catalog_format, public_key_in};
+use super::{SqliteCatalog, backup_id_in, catalog_file, check_catalog_format};
 use crate::{storage::PackHash, utils::format::escaped_path};
 use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -132,8 +132,9 @@ fn lock(file: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn header(key: &[u8; 32]) -> String {
-    format!("backup pack reads 1 {}\n", hex::encode(key))
+/// The first line names the backup ID the journal belongs to.
+fn header(backup: &[u8]) -> String {
+    format!("backup pack reads 1 {}\n", hex::encode(backup))
 }
 
 fn write_header(file: &mut File, bytes: &[u8]) -> io::Result<()> {
@@ -223,7 +224,7 @@ impl SqliteCatalog {
         if rows.is_empty() {
             return Ok(0);
         }
-        let expected = header(self.public_key()?.as_bytes());
+        let expected = header(backup_id_in(&*self.pool.get()?)?.as_bytes());
         let path = journal_path(self.db_path());
         let mut file = open_or_install(&path, &expected)?;
         lock(&file, &path)?;
@@ -380,7 +381,7 @@ fn ingest_once(path: &Path, now: i64) -> Result<Ingested> {
     lock(&file, &journal)?;
     let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     check_catalog_format(&conn, &path)?;
-    if !recognized_header(&mut file, &header(public_key_in(&conn)?.as_bytes()))? {
+    if !recognized_header(&mut file, &header(backup_id_in(&conn)?.as_bytes()))? {
         let saved = tempfile::Builder::new()
             .prefix(QUARANTINE_PREFIX)
             .tempdir_in(parent(&journal))?;
@@ -429,13 +430,13 @@ mod tests {
 
     fn initialize(path: &Path) -> Result<SqliteCatalog> {
         let catalog = SqliteCatalog::initialize(path)?;
-        catalog.save_public_key(&super::super::tests::public_key())?;
+        super::super::packs::initialize_test_writer(&catalog)?;
         Ok(catalog)
     }
 
     #[test]
     fn interrupted_header_leaves_the_journal_available_for_retry() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("demo.db");
         let catalog = initialize(&path)?;
         let conn = catalog.pool.get()?;
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn interrupted_link_install_keeps_the_completed_journal_usable() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("demo.db");
         let catalog = initialize(&path)?;
         let journal = journal_path(&path);
@@ -471,7 +472,7 @@ mod tests {
             "INSERT INTO Destinations (kind, target, ident) VALUES ('filesystem', '/disk', zeroblob(16));
              INSERT INTO Packs (hash, len, body_len) VALUES (zeroblob(32), 37, 37);",
         )?;
-        let expected = header(catalog.public_key()?.as_bytes());
+        let expected = header(catalog.backup_id()?.as_bytes());
         let mut stage = tempfile::Builder::new()
             .prefix(HEADER_STAGE)
             .tempfile_in(temp.path())?;
@@ -496,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_damaged_read_journal_is_preserved_and_the_next_check_can_queue_dates() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("demo.db");
         let catalog = initialize(&path)?;
         let reading = Reading {
@@ -542,7 +543,7 @@ mod tests {
 
     #[test]
     fn overflow_reports_omissions_and_later_checks_reach_both_destinations() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("demo.db");
         let catalog = initialize(&path)?;
         let conn = catalog.pool.get()?;
@@ -609,11 +610,11 @@ mod tests {
 
     #[test]
     fn a_hard_link_is_neither_ingested_nor_appended() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("demo.db");
         let catalog = initialize(&path)?;
         let sentinel = temp.path().join("sentinel");
-        let bytes = header(catalog.public_key()?.as_bytes());
+        let bytes = header(catalog.backup_id()?.as_bytes());
         let mut other = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -637,7 +638,7 @@ mod tests {
 
     #[test]
     fn an_append_cannot_turn_a_partial_timestamp_into_a_read() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("demo.db");
         let catalog = initialize(&path)?;
         let conn = catalog.pool.get()?;
@@ -656,7 +657,7 @@ mod tests {
             path.with_extension("reads"),
             format!(
                 "{}1 {} {broken} 176",
-                header(catalog.public_key()?.as_bytes()),
+                header(catalog.backup_id()?.as_bytes()),
                 hex::encode([3; 16])
             ),
         )?;
@@ -682,7 +683,7 @@ mod tests {
 
     #[test]
     fn a_valid_read_replaces_a_timestamp_left_by_a_fast_clock() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let catalog = SqliteCatalog::initialize(&temp.path().join("demo.db"))?;
         let conn = catalog.pool.get()?;
         conn.execute_batch(
@@ -719,7 +720,7 @@ mod tests {
 
     #[test]
     fn the_read_journal_commits_once_even_when_lines_are_replayed() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::engine::testing::temp_config()?;
         let path = temp.path().join("demo.db");
         let catalog = initialize(&path)?;
         let conn = catalog.pool.get()?;
@@ -768,7 +769,7 @@ mod tests {
         assert_eq!((counts.invalid, counts.gone), (3, 1));
         assert_eq!(
             std::fs::read(&journal)?,
-            header(catalog.public_key()?.as_bytes()).as_bytes()
+            header(catalog.backup_id()?.as_bytes()).as_bytes()
         );
         let latest = || {
             conn.query_one("SELECT read_at FROM PackReads", [], |row| {

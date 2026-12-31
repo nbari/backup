@@ -6,18 +6,17 @@ use crate::db::sqlite::{EncodingSource, Idents, ManifestChunk, Supply};
 use crate::{
     engine::{
         create::{CreateBackupRequest, created},
-        pack::{PackBuilder, repack},
+        pack::repack,
         recover::Recovery,
         restore::{RestoreOptions, RestoreReport, restore, select},
-        testing::{namespace_dir, set_destinations},
+        testing::{namespace_dir, seal_pack, set_destinations},
     },
     storage::{
         BlobCopy, BlobStore, ObjectKey, ObjectMeta, PackHash, check_pack, local::LocalStore,
         read_pack, read_range, spool::Scratch, store_pack,
     },
     utils::{
-        chunk::{ChunkHash, MAX_CHUNK_LEN, PackKey, PackKeyWrap},
-        crypto::BackupKeys,
+        chunk::{ChunkHash, MAX_CHUNK_LEN},
         cutter::{Cutter, FastCdc, gear_table, uncut_bytes},
     },
 };
@@ -32,8 +31,8 @@ struct PackBackup {
     root: TempRoot,
     sources: Vec<PathBuf>,
     destinations: Vec<PathBuf>,
-    keys: BackupKeys,
-    naming: NamingKey,
+    keys: crate::engine::recipients::Unlocked,
+    naming: Arc<SealKeys>,
     phrase: Zeroizing<String>,
 }
 
@@ -46,6 +45,7 @@ impl PackBackup {
             None,
             None,
             (true, false),
+            None,
             &mut report,
         )
         .await;
@@ -78,9 +78,10 @@ impl PackBackup {
                 .chain(remote.map(str::to_owned))
                 .collect(),
         })?;
-        let phrase = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-        let keys = backup_keys(&phrase)?;
-        let naming = Arc::new(keys.naming_key.clone());
+        let catalog = SqliteCatalog::open(&root.path().join("pack.db"))?;
+        let keys =
+            crate::engine::recipients::unlock(&catalog, words(&created.recovery_phrase)?, "pack")?;
+        let naming = SealKeys::new(keys.backup_keys())?;
         Ok(Self {
             root,
             sources,
@@ -92,38 +93,37 @@ impl PackBackup {
     }
 
     fn with_fixed_key() -> Result<Self> {
+        use crate::format1::{
+            text::KeyFile,
+            tree::{FounderRoot, Generation, Term, TermSalt},
+        };
+
         let root = TempRoot::new()?;
         let sources = TestPaths::new(root.path()).sources();
         for source in &sources {
             fs::create_dir(source)?;
         }
-        let mnemonic = Mnemonic::from_entropy(&[0; 16])?;
-        let keys = backup_keys(&mnemonic)?;
+        let phrase = format!("{}art", "abandon ".repeat(23));
+        let founder = FounderRoot::from_words(words(&phrase)?)?;
+        let writer = founder.issue_writer(
+            Term::new(1)?,
+            TermSalt::parse(&[17; 32])?,
+            Generation::new(1)?,
+        )?;
         let db_path = root.path().join("pack.db");
-        SqliteCatalog::initialize(&db_path)?.save_definition(
-            &keys.public_key,
-            &sources,
-            &[],
-            &[],
-            &Idents::new(),
-            &[],
-        )?;
-        wkey::write_keys(
-            root.path(),
-            "pack",
-            &keys.public_key,
-            &keys.naming_key,
-            &keys.catalog_key,
-        )?;
+        let catalog = SqliteCatalog::initialize(&db_path)?;
+        catalog.save_definition(&writer, &sources, &[], &[], &Idents::new(), &[])?;
+        KeyFile::new(writer, None)?.save(&catalog.format1_key_path())?;
+        let keys = crate::engine::recipients::unlock(&catalog, words(&phrase)?, "pack")?;
         let destination = root.path().join("destination-0");
         set_destinations(root.path(), "pack", &[&destination])?;
         Ok(Self {
             root,
             sources,
             destinations: vec![destination],
-            naming: Arc::new(keys.naming_key.clone()),
+            naming: SealKeys::new(keys.backup_keys())?,
             keys,
-            phrase: Zeroizing::new(mnemonic.to_string()),
+            phrase: Zeroizing::new(phrase),
         })
     }
 
@@ -142,8 +142,6 @@ impl PackBackup {
             allow_absent: false,
             temp_dir: None,
             progress,
-            naming_key: self.naming.clone(),
-            catalog_key: wkey::cached_keys(root, "pack")?.catalog_key,
             lock: CatalogLock::try_acquire(root, "pack")?,
         })
     }
@@ -161,10 +159,10 @@ impl PackBackup {
     async fn restore_into(&self, version: i64, output: &Path) -> Result<RestoreReport> {
         let selection =
             select(self.root.path(), "pack", None, Some(version))?.context("missing version")?;
-        let phrase = Mnemonic::parse_in_normalized(Language::English, &self.phrase)?;
+        let phrase = words(&self.phrase)?;
         let report = restore(
             selection,
-            &phrase,
+            phrase,
             &RestoreOptions {
                 temp_dir: None,
                 into: output.to_path_buf(),
@@ -675,9 +673,12 @@ async fn backfill_reuses_only_the_missing_encoding_and_restore_can_use_its_new_p
     assert_eq!(original.digest, copied.digest);
     assert_eq!(copied.holders, vec![fixture.target_id]);
     assert_ne!(original.pack, copied.pack);
-    assert_eq!(copied.pack_len, copied.offset + copied.digest.len);
+    crate::format1::pack::PackExtent::new(copied.offset + copied.digest.len, copied.pack_len)?
+        .check_encodings(std::iter::once(
+            copied.offset..copied.offset + copied.digest.len,
+        ))?;
     assert_eq!(count(&fixture.backup.raw()?, "Encodings")?, 2);
-    assert_eq!(count(&fixture.backup.raw()?, "KeyWraps")?, 1);
+    assert_eq!(count(&fixture.backup.raw()?, "SessionWraps")?, 1);
     catalog.check()?;
     fs::remove_file(&fixture.original_path)?;
     assert_eq!(
@@ -1549,7 +1550,7 @@ fn record_two_chunks(
     id: ContentId,
     bytes: &[u8],
     split: usize,
-    naming: &[u8; 32],
+    naming: &SealKeys,
 ) -> Result<()> {
     let (left, right) = bytes
         .split_at_checked(split)
@@ -1718,7 +1719,7 @@ async fn a_foreign_object_conflicts_on_backfill_and_on_a_new_pack() -> Result<()
         );
         assert_eq!(count(&backup.raw()?, "PackCopies")?, 2);
         assert_eq!(count(&backup.raw()?, "Encodings")?, 1);
-        assert_eq!(count(&backup.raw()?, "KeyWraps")?, 1);
+        assert_eq!(count(&backup.raw()?, "SessionWraps")?, 1);
     }
     Ok(())
 }
@@ -2061,9 +2062,7 @@ async fn the_next_run_takes_up_stops_after_proposal_and_after_put() -> Result<()
             .context("missing destination")?
             .id;
         let scratch = Scratch::new(backup.root.path());
-        let mut builder = PackBuilder::new(&scratch)?;
-        builder.push(bytes, &backup.naming)?;
-        let (pack, proposal) = builder.finish(&[backup.keys.public_key])?;
+        let (pack, proposal) = seal_pack(&catalog, &scratch, &[bytes])?;
         catalog.propose_pack(&proposal, &[dest])?;
         let store = backup.store(0)?;
         if put {
@@ -2086,7 +2085,7 @@ async fn the_next_run_takes_up_stops_after_proposal_and_after_put() -> Result<()
         );
         assert_eq!(count(&backup.raw()?, "Packs")?, 1);
         assert_eq!(count(&backup.raw()?, "Encodings")?, 1);
-        assert_eq!(count(&backup.raw()?, "KeyWraps")?, 1);
+        assert_eq!(count(&backup.raw()?, "SessionWraps")?, 1);
     }
     Ok(())
 }
@@ -2780,7 +2779,7 @@ async fn recent_file_at_second_look(case: &str) -> Result<()> {
     fs::write(&path, b"first reading")?;
     let other = backup.root.path().join("editor-file");
     fs::write(&other, b"saved by rename")?;
-    let key_cache = backup.root.path().join("pack.wkey");
+    let key_cache = backup.root.path().join("pack.writer");
     if case == "unreadable" && rustix::process::geteuid().is_root() {
         return Ok(());
     }
@@ -2842,32 +2841,32 @@ async fn recent_file_at_second_look(case: &str) -> Result<()> {
 
 #[tokio::test]
 async fn recent_file_gone_keeps_clean_first_reading() -> Result<()> {
-    recent_file_at_second_look("gone").await
+    Box::pin(recent_file_at_second_look("gone")).await
 }
 
 #[tokio::test]
 async fn recent_file_renamed_over_takes_the_new_reading() -> Result<()> {
-    recent_file_at_second_look("rename").await
+    Box::pin(recent_file_at_second_look("rename")).await
 }
 
 #[tokio::test]
 async fn recent_file_replaced_by_link_keeps_clean_first_reading() -> Result<()> {
-    recent_file_at_second_look("link").await
+    Box::pin(recent_file_at_second_look("link")).await
 }
 
 #[tokio::test]
 async fn recent_file_replaced_by_directory_keeps_clean_first_reading() -> Result<()> {
-    recent_file_at_second_look("directory").await
+    Box::pin(recent_file_at_second_look("directory")).await
 }
 
 #[tokio::test]
 async fn recent_file_now_unreadable_keeps_clean_first_reading() -> Result<()> {
-    recent_file_at_second_look("unreadable").await
+    Box::pin(recent_file_at_second_look("unreadable")).await
 }
 
 #[tokio::test]
 async fn recent_file_replaced_by_key_cache_keeps_clean_first_reading() -> Result<()> {
-    recent_file_at_second_look("key-cache").await
+    Box::pin(recent_file_at_second_look("key-cache")).await
 }
 
 async fn changed_exclusion_tag_keeps_its_fallback(replace: bool) -> Result<()> {
@@ -2914,12 +2913,12 @@ async fn changed_exclusion_tag_keeps_its_fallback(replace: bool) -> Result<()> {
 
 #[tokio::test]
 async fn exclusion_tag_changed_after_the_walk_keeps_its_torn_fallback() -> Result<()> {
-    changed_exclusion_tag_keeps_its_fallback(false).await
+    Box::pin(changed_exclusion_tag_keeps_its_fallback(false)).await
 }
 
 #[tokio::test]
 async fn an_exclusion_tag_replaced_by_a_valid_tag_keeps_its_torn_fallback() -> Result<()> {
-    changed_exclusion_tag_keeps_its_fallback(true).await
+    Box::pin(changed_exclusion_tag_keeps_its_fallback(true)).await
 }
 
 #[tokio::test]
@@ -3311,7 +3310,7 @@ async fn assert_pack_copies(raw: &Connection, dest: i64, store: &LocalStore) -> 
 }
 
 async fn assert_open_manifest(
-    keys: &BackupKeys,
+    keys: &crate::engine::recipients::Unlocked,
     raw: &Connection,
     id: ContentId,
     dest: i64,
@@ -3324,17 +3323,20 @@ async fn assert_open_manifest(
     )?;
     let mut query = raw.prepare(
         "SELECT c.seq, c.offset, h.hash, h.size, p.hash, p.len, pe.offset, e.enc_len,
-                e.enc_hash, e.seq, k.ident, kw.wrapped, kw.ephemeral_public_key
+                e.enc_hash, e.seq, k.key_id, e.codec
          FROM ContentIdentities AS f JOIN ContentMap AS c ON c.content_id = f.content_id
          JOIN Chunks AS h USING (chunk_id) JOIN Encodings AS e USING (chunk_id)
          JOIN PackEntries AS pe USING (enc_id) JOIN Packs AS p USING (pack_id)
          JOIN PackCopies AS pc USING (pack_id) JOIN Keys AS k USING (key_id)
-         JOIN KeyWraps AS kw USING (key_id)
          WHERE f.identity = ?1 AND pc.dest_id = ?2 AND pc.state = 'uploaded'
          ORDER BY c.seq, p.pack_id",
     )?;
     let mut rows = query.query(params![id, dest])?;
-    let mut hasher = id.hasher(&keys.naming_key);
+    let db = raw.path().context("working catalog has no path")?;
+    let catalog = SqliteCatalog::open_to_read(Path::new(db))?;
+    let naming = SealKeys::new(keys.backup_keys())?;
+    let chunk_key = keys.backup_keys().chunk_id_key()?;
+    let mut hasher = naming.hasher(id);
     let mut next = 0;
     let mut plain_offset = 0;
     while let Some(row) = rows.next()? {
@@ -3354,28 +3356,27 @@ async fn assert_open_manifest(
             offset..offset + length,
         )
         .await?;
-        let wrap = PackKeyWrap {
-            key_id: row.get(10)?,
-            wrapped: row.get(11)?,
-            ephemeral_public_key: row.get(12)?,
-        };
-        let opened = PackKey::unwrap(&wrap, &keys.private_key)?.open(
-            u64::try_from(row.get::<_, i64>(9)?)?,
-            &keys.naming_key,
-            ChunkHash::from_bytes(row.get(2)?),
-            size as usize,
-            &encoding,
-        )?;
-        assert_eq!(opened.digest.hash, row.get::<_, [u8; 32]>(8)?);
-        assert_eq!(opened.digest.len, length);
+        let key = catalog.key_opening(row.get(10)?, keys.recipient)?;
+        let session = keys
+            .backup_keys()
+            .open_session(&keys.root, &key.session, &key.wrap)?;
+        let opened = crate::format1::chunk::Encoding {
+            id: blake3::Hash::from_bytes(row.get(2)?),
+            sequence: u64::try_from(row.get::<_, i64>(9)?)?,
+            codec: row.get::<_, u8>(11)?.try_into()?,
+            plain_len: usize::try_from(size)?,
+            sealed_len: usize::try_from(length)?,
+            hash: blake3::Hash::from_bytes(row.get(8)?),
+        }
+        .open(&encoding, &session.pack_key(&key.key)?, &chunk_key)?;
         if let Some(hasher) = &mut hasher {
-            hasher.update(&opened.plaintext);
+            hasher.update(&opened);
         }
         plain_offset += i64::from(size);
         next += 1;
     }
     assert_eq!(next, count);
-    assert!(id.matches(hasher.as_ref()));
+    assert!(hasher.map_or(id == ContentId::Empty, |hash| hash.matches(id)));
     Ok(())
 }
 
@@ -3385,11 +3386,8 @@ async fn seed_pack(backup: &PackBackup, chunks: &[Vec<u8>]) -> Result<PackHash> 
 
 async fn seed_pack_on(backup: &PackBackup, chunks: &[Vec<u8>], copies: usize) -> Result<PackHash> {
     let catalog = backup.catalog()?;
-    let mut builder = PackBuilder::new(&Scratch::new(backup.root.path()))?;
-    for chunk in chunks {
-        builder.push(chunk, &backup.naming)?;
-    }
-    let (spool, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let contents: Vec<_> = chunks.iter().map(Vec::as_slice).collect();
+    let (spool, proposal) = seal_pack(&catalog, &Scratch::new(backup.root.path()), &contents)?;
     let holders: Vec<_> = catalog
         .destinations()?
         .into_iter()
@@ -3815,8 +3813,16 @@ async fn backfill_keeps_an_intact_encoding_beside_a_corrupt_unversioned_manifest
     let target = backup.add_destination()?;
     let holder = backup.destinations.first().context("missing disk")?;
     let path = pack_path(holder, hash)?;
+    // The last encoding, not the padding behind it.
+    let last = catalog
+        .pack_entries(catalog.pack_source(hash)?.id, 0, Supply::All)?
+        .pop()
+        .context("missing entry")?;
+    assert_eq!(last.chunk, ChunkHash::of(&b, &backup.naming));
     let mut pack = fs::read(&path)?;
-    *pack.last_mut().context("missing tail")? ^= 1;
+    *pack
+        .get_mut(usize::try_from(last.offset + last.digest.len - 1)?)
+        .context("missing encoding")? ^= 1;
     fs::write(path, pack)?;
 
     let result = run(backup.request(Some(remove_at_store_start(vec![file.clone()])))?).await?;
@@ -3965,7 +3971,6 @@ async fn repair_new_disk(backup: &PackBackup, version: i64) -> Result<()> {
         root,
         "pack",
         Some(CatalogLock::try_acquire(root, "pack")?),
-        Some(wkey::cached_keys(root, "pack")?),
         Depth::Size,
         None,
     )
@@ -4420,7 +4425,7 @@ async fn a_changed_file_is_first_recognized_as_a_writer_file_on_reread() -> Resu
     assert_eq!(opens.load(Ordering::Relaxed), 2);
     let log = fs::read_to_string(backup.root.path().join("pack-skipped_files.log"))?;
     assert!(log.contains(&format!(
-        "Key cache left out: {}",
+        "Writer file left out: {}",
         crate::utils::format::escaped_path(&path)
     )));
     let catalog = backup.catalog()?;

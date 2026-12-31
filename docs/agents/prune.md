@@ -7,8 +7,8 @@ copies until those publications are pruned.
 ## Admission and S3 Version History
 
 `prune` takes the writer lock before opening the catalog. It pins every
-configured destination, authenticates its marker and fences its tip. It uses
-the catalog key from the cache or derives it in memory. S3 uses each
+configured destination, checks its pinned marker and fences its tip. It uses
+the certified writer credential. S3 uses each
 destination's ordinary s3m config unless given a private `--s3-admin-config`
 with a different access key ID at the same place for every S3 host; a bad
 override never falls back. The pruning host needs the usable routine config
@@ -20,9 +20,30 @@ host. Routine writes still require get and list. A separate key adds nothing
 where all writers can delete. A stolen S3 key cannot decrypt backup contents;
 metadata such as counts and sizes remains visible. Bucket Object Lock protects
 retained versions from deletion. One key suffices; the separate key is optional.
-Prune examines at most 64 candidate heads at or above the recorded floor
-and requires manual removal if all 64 are conclusively invalid and more
-candidates remain.
+Inspect **all** head directories for outside-line heads before deleting at a
+destination. An unreadable key counts as outside the line; a lower term at or
+above the adopted term's first generation and another certificate at the same
+term are not orphan garbage. Giving up such evidence requires the exact object
+key, not a generation. Never infer approval from a failed read.
+A head that concerns one destination (`line::StopsHere`) stops every delete
+there and is told with its key; the others go on with their old heads and
+catalog objects, no retention rule is applied, and prune exits 1. No pack is
+deleted anywhere while one destination is refused or set aside: credit saved
+by an earlier prune stays on record and is not used
+(`live::Prune::clean_packs`, the only way to a pack delete, also for the
+intents of a stopped prune). A later term or a
+second certificate of this term disputes the writer and stops all of them,
+whatever else is wrong there: `line::scan` tells a `StopsHere` only at its
+end, so that it cannot hide a dispute, and gives up after eight failed reads. So
+does a head that only appears between admission and the recheck before the
+first delete; the next prune admits the others again.
+A tip above the floor passes only as the exact head on record as sent, and
+a publication observes it before anything is deleted.
+Publications of a prune use the S3 admin configuration when one was given.
+They count the canary as this command's create proof and sweep no temporary
+names in a bucket that was proved: the sweep deletes by key only. Copies found
+again are published before the canaries; at a versioned bucket that
+publication leaves its probe and sweeps nothing (`Admitted::note_versioned`).
 Before `already_clean`, a canary at any destination or a writable open,
 `Admitted::check_buckets` checks all S3 buckets. Outside R2 only versioning
 never set, MFA Delete absent and Object Lock off allow key-only deletion.
@@ -133,7 +154,8 @@ The exception is pack cleanup actually withheld everywhere for a dated
 head: `Config.prune_dated_head_wait` is a one-use digest of the marker
 set, barriers, retiring packs and generations at all sites, and unsent
 timed non-pack receipts including a head outside R2. The pinned R2 outlets
-qualify by kind; their intents neither supply nor veto a dated wait.
+qualify by kind; their intents neither supply nor veto a dated wait, and
+neither do packs of earlier marks that locked heads keep there.
 A missing intent alone never qualifies. Consume
 before settlement; a stop before the skip has no such record. Require
 successful settlement, no remaining non-R2 work and each marker's pending
@@ -144,7 +166,10 @@ immediately before the selection on both the first and settling paths.
 Give the new mark its own publication budget and repeat
 the closure and survivor proofs. A stopped pass resumes with fresh proof
 even without a policy. A failure at one destination does not stop
-another destination from cleaning up its catalog. A failed proof of credit
+another destination from cleaning up its catalog, and neither does a refused
+publication: of a barrier, of the baseline of a new mark (the mark is not
+committed then) or of copies found again. A refused destination counts as no
+survivor. A failed proof of credit
 or surviving data keeps the pack deletes that depend on it pending.
 
 ## Delete Intents and Head Cleanup
@@ -174,28 +199,37 @@ manifest and piece objects of their local closures at the destination before
 resuming or recording a head delete. A confirmed remote loss distrusts both
 closures and requires a fresh publication; an uncertain read leaves older
 heads in place. Only authenticated heads below the older witness are deleted.
+R2 tells of a lock only by refusing the delete, so any older head there may
+stay: before the first head delete, also of a stopped prune, the recorded
+catalog objects of **every** older head are read and compared by hash
+(`Proof::check_older`; what the retained pair shares is not read again, and no
+key is needed). One that is missing, damaged, unread or not covered keeps all
+old heads there.
 An authenticated head between the witnesses raises the publication barrier
 and gets another acknowledgment before deletion. Invalid heads stay in place.
 
 ## Catalog and Pack Cleanup
 
-The catalog sweep follows older-head dispatch. It checks
-that every head left at a marker belongs to a retained, pending or pinned
-locked closure, including names that typed inventory cannot classify.
-It pins manifests and
-pieces from the checked local state of both retained heads, pending attempts
-and their exact reuse bases in indexed scratch. At R2, `sweep::locked`
-pages pending head intents, checks the current lock refusals and authenticates
-each head again before pinning its manifest and pieces. Publication cleanup
-keeps older R2 states until the sweep accounts for every head. Without checked
-state for the exact manifest, open it with a recipient's phrase, not the key
-cache. An unresolved closure withholds the sweep and fails prune. A lock alone
-does neither. Pins use family and hash,
-regardless of a listing's length. A timestamped S3 inventory or no-follow
-disk inventory supplies age; objects younger than `STAGING_IDLE` remain for
-retry. An old object outside every pin gets a synced delete intent before
-its family is dispatched. A stopped intent is checked against the current
-pins and age again before dispatch.
+`CatalogObjects` records each confirmed manifest's exact generation, hash and
+length and every piece's inclusive generation ranges, per destination. The
+current manifest covers its own publication. Cover *every* head prune must
+leave, including locked heads, and keep their packs. Require the local
+comparison or adoption evidence for the two newest retained heads, and prove
+both surviving copies and seals at each destination. No coverage for one head
+means no deletes there, not merely no catalog sweep.
+
+Pin manifest and piece objects needed by any retained generation and pending
+attempt. Recheck these pins, marker, head line, age and survivor evidence on
+resume, **before** sending a delete or settling an apparent absence. Record a
+synced intent; only confirmed absence settles it. Uncertain reads, a 403 or
+a timed lock prove nothing about absence.
+
+`LostChunks` is not a deletion authorization. Waive coverage of an accepted
+loss only where the same chunk is recorded in the current catalog **and both
+acknowledged retained heads**. A retiring or uncounted pack that may contain
+it stays. Lost rows carry no liveness: remove those no longer reached by a
+kept entry or indirect attribute; copy surviving rows exactly through
+compaction and recovery.
 
 Pack cleanup follows barrier publication, head cleanup and the catalog sweep
 under the same lock. It takes the head report for the retained pair and fences

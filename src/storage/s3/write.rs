@@ -27,33 +27,6 @@ pub(super) enum Compared {
 }
 
 impl S3Store {
-    /// Put bytes under a replaceable key. Digest keys are create-only.
-    pub(super) async fn replace(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        replaceable(key)?;
-        if blob.digest().len > self.inner.policy.part {
-            bail!("{key} is longer than a part, and is only ever created at an S3 destination");
-        }
-        let name = self.name(key);
-        let len = blob.digest().len;
-        let sha256 = self.sha256(blob).await?;
-        let lock = self
-            .object_lock()
-            .map_err(|kind| self.error(Op::Put, key, kind))?;
-        self.retrying(Op::Put, key, || async {
-            let reader = body::PartReader::new(blob, 0..len);
-            let answer = self
-                .archival_put(
-                    PutObjectReader::new(&name, reader, len, sha256),
-                    lock.clone(),
-                )
-                .request(self.s3(), &RequestOptions::new())
-                .await?;
-            etagged(answer.get("ETag").map(String::as_str))
-        })
-        .await?;
-        Ok(())
-    }
-
     /// The SHA-256 of the entire `blob`: the one its spool took, or taken now.
     async fn sha256(&self, blob: &Spooled) -> Result<[u8; 32]> {
         let len = blob.digest().len;
@@ -186,14 +159,6 @@ impl S3Store {
             Err(err) => Err(err),
         }
     }
-}
-
-/// Whether `key` may be written over.
-pub(super) fn replaceable(key: &ObjectKey) -> Result<()> {
-    if key.create_only() {
-        bail!("{key} is only ever created at an S3 destination, never written over");
-    }
-    Ok(())
 }
 
 /// An answer to a write counts when it has an `ETag`.

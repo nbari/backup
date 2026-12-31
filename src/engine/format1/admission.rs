@@ -15,17 +15,18 @@ use crate::{
         tree::{FounderRoot, Generation, Term, TermSalt},
     },
     storage::{
-        BlobStore as _, DestinationKind, Namespace, ObjectKey, OtherLength, Store,
+        BlobCopy, BlobStore as _, DestinationKind, Namespace, ObjectKey, OtherLength, Store,
+        check_object,
         format1::{Entry, HeadPath},
     },
-    utils::format::escaped_path,
+    utils::{format::escaped_path, hash::BlobDigest},
 };
 
 const LIMIT: usize = 1024;
 
 /// A destination whose marker matches the requested backup.
 pub struct Destination {
-    pub(super) store: Store,
+    pub(crate) store: Store,
     pub(super) marker: Marker,
     fallback: bool,
     label: String,
@@ -41,9 +42,23 @@ impl Destination {
         Self::from_store(store, backup, crate::storage::label(kind, 0, target)).await
     }
 
-    pub(super) async fn from_store(store: Store, backup: &BackupId, label: String) -> Result<Self> {
+    pub(crate) async fn from_store(store: Store, backup: &BackupId, label: String) -> Result<Self> {
         let store = store.pinned().await?;
-        let marker = Marker::parse(&read_marker(&store).await?, backup)?;
+        let bytes = match read_marker(&store).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.is::<OtherLength>() => {
+                return Err(error).context(super::FenceError::Marker);
+            }
+            Err(error) => {
+                if !error.is::<crate::storage::Undecided>()
+                    && matches!(store.head(&ObjectKey::Format1Marker).await, Ok(None))
+                {
+                    return Err(error).context(crate::engine::destination::MissingMarker(label));
+                }
+                return Err(error);
+            }
+        };
+        let marker = Marker::parse(&bytes, backup).context(super::FenceError::Marker)?;
         Ok(Self {
             store,
             marker,
@@ -136,6 +151,10 @@ impl Destination {
         &self.marker
     }
 
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
     #[must_use]
     pub const fn used_founder_fallback(&self) -> bool {
         self.fallback
@@ -186,6 +205,73 @@ impl Destination {
             head.name(),
         );
         Ok(())
+    }
+
+    /// Find one generation without guessing its term. No unreadable candidate
+    /// can be counted as proof that only one matching head exists.
+    ///
+    /// # Errors
+    /// Refuses an uncertain lookup or multiple authenticated matches.
+    pub async fn generation(
+        &self,
+        authority: Authority<'_>,
+        generation: Generation,
+        operation: Operation,
+    ) -> Result<Option<HeadSelection>> {
+        self.check_authority(authority, operation)?;
+        let mut before = None;
+        let mut selected = None;
+        loop {
+            let window = self
+                .store
+                .format1_entries("heads", before.as_ref(), LIMIT)
+                .await?;
+            for entry in &window {
+                ensure!(
+                    !entry.unreadable,
+                    "Cannot read {}",
+                    self.location(&entry.path)
+                );
+                if !entry.directory {
+                    continue;
+                }
+                let Ok(directory) = TermDirectory::parse(&entry.path) else {
+                    continue;
+                };
+                let name = HeadName {
+                    directory,
+                    generation,
+                };
+                if self
+                    .store
+                    .head(&ObjectKey::Format1Head(name.into()))
+                    .await?
+                    .is_some()
+                {
+                    let candidate = Entry {
+                        path: name.to_string(),
+                        directory: false,
+                        unreadable: false,
+                    };
+                    if let Some(head) = self
+                        .probe(&candidate, authority, operation)
+                        .await?
+                        .into_selection()
+                    {
+                        ensure!(
+                            selected.is_none(),
+                            "More than one head matches generation {}",
+                            generation.get()
+                        );
+                        selected = Some(head);
+                    }
+                }
+            }
+            if window.len() < LIMIT {
+                return Ok(selected);
+            }
+            before = window.into_iter().last();
+        }
     }
 
     pub(super) async fn scan_newest(
@@ -428,7 +514,14 @@ impl Destination {
                         && let Ok(name) = HeadName::parse(head.name())
                         && name.directory.term < writer.term
                     {
-                        older.heads.push((name, blake3::hash(head.bytes())));
+                        let selected = head.selected(self.marker())?;
+                        let admitted = selected.admitted();
+                        older.heads.push((
+                            name,
+                            blake3::hash(head.bytes()),
+                            admitted.binding(),
+                            admitted.publication(),
+                        ));
                     }
                 }
                 Err(err) => older.notices.push(err.to_string()),
@@ -439,6 +532,45 @@ impl Destination {
 
     pub(super) fn location(&self, path: &str) -> String {
         format!("{} {}", self.label, printable(path))
+    }
+
+    /// Why no good head at or above the recorded one is here, told from the
+    /// exact object of the recorded head: other bytes there are a replaced
+    /// head, its confirmed absence a destination rolled back.
+    ///
+    /// # Errors
+    /// An answer that proves neither is an error, never an absence.
+    pub(crate) async fn below_floor(
+        &self,
+        name: Option<HeadName>,
+        hash: [u8; 32],
+    ) -> Result<super::FenceError> {
+        // A recovery can know a floor without the name of its head.
+        let Some(name) = name else {
+            return Ok(super::FenceError::Behind);
+        };
+        let digest = BlobDigest {
+            hash,
+            len: HEAD_LEN,
+        };
+        let key = ObjectKey::Format1Head(name.into());
+        let uncertain = || {
+            format!(
+                "Cannot tell whether the head on record is gone or replaced at {}",
+                self.location(&name.to_string())
+            )
+        };
+        match check_object(&self.store, &key, digest)
+            .await
+            .with_context(uncertain)?
+        {
+            BlobCopy::Damaged => Ok(super::FenceError::Changed),
+            BlobCopy::Gone => Ok(super::FenceError::Behind),
+            BlobCopy::Unread(error) => Err(error.context(uncertain())),
+            BlobCopy::Blob(()) => {
+                bail!("{}: it was not the newest a moment ago", uncertain())
+            }
+        }
     }
 
     pub(super) async fn floor_matches(
@@ -588,7 +720,12 @@ impl Destination {
 #[derive(Default)]
 pub(super) struct WriterHeads {
     pub(super) seen: Option<Generation>,
-    pub(super) heads: Vec<(HeadName, blake3::Hash)>,
+    pub(super) heads: Vec<(
+        HeadName,
+        blake3::Hash,
+        crate::format1::manifest::ManifestBinding,
+        crate::format1::head::Publication,
+    )>,
     pub(super) notices: Vec<String>,
     inspected: usize,
     directories: usize,
@@ -675,7 +812,7 @@ pub enum SelectionNotice {
 }
 
 #[derive(Debug)]
-pub(super) struct WriterBlocked(pub(super) Term);
+pub(crate) struct WriterBlocked(pub(super) Term);
 
 impl std::fmt::Display for WriterBlocked {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -714,7 +851,7 @@ impl HeadSelection {
         self.admitted.warning
     }
 
-    pub(super) fn selected<'a>(
+    pub(crate) fn selected<'a>(
         &'a self,
         marker: &Marker,
     ) -> Result<SelectedHead<'a, Option<SignatureWarning>>> {

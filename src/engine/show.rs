@@ -147,7 +147,7 @@ fn definition(name: String, catalog: &SqliteCatalog) -> Result<BackupDefinition>
             .iter()
             .map(crate::db::sqlite::Destination::described)
             .collect(),
-        recipients: catalog.recipients()?.len(),
+        recipients: catalog.people()?.len(),
         latest: catalog.latest_details()?,
     })
 }

@@ -11,8 +11,8 @@ by `alice`, and have enough free space for pack and manifest spools. Keep
 the directory and its parents trusted and stable.
 
 Run the backup once by hand as `alice` with the `-c` and `--temp-dir` of the
-schedule first: a run without its key cache asks for the phrase, which a job
-without a terminal cannot answer.
+schedule first: it needs its owner-only `NAME.writer` file. Never put the
+recovery words or a writer credential in the schedule, environment, or logs.
 
 Save the shared script as `$HOME/.local/bin/backup-scheduled`. It runs
 `backup run`, then `backup status --max-age 36h`. A run that exits 75 found
@@ -31,7 +31,10 @@ independently of backup health. For an S3 limit, supply the same
 
 Keep any pruning job separate and deliberate. Review its keep rules with
 `backup prune NAME --dry-run` before scheduling a live invocation with
-`--yes`.
+`--yes`. After a change of the writer term (a removed co-owner, or a recovery
+with the founding words) prune needs the recovery words until the destination
+has two publications of the new term: run the backup twice, or prune once at a
+terminal.
 
 A job that hangs reports nothing. systemd and launchd start no second one beside
 it, and with cron the lock turns the next run away. Run the same `backup status`

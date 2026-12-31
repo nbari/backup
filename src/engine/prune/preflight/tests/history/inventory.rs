@@ -1,5 +1,5 @@
 use super::*;
-use crate::{engine::prune::preflight::history::inventory, storage::Generation};
+use crate::engine::prune::preflight::history::inventory;
 
 fn remote(sites: &Admitted) -> Result<&S3Store> {
     sites
@@ -20,10 +20,16 @@ async fn diagnostic_markers_are_counted_but_cannot_hide_a_real_generation() -> R
     let s3 = remote(&sites)?;
     let prefix = format!(
         "{}/heads/",
-        s3.name(&ObjectKey::Marker)
+        s3.name(&ObjectKey::Format1Marker)
             .strip_suffix("/destination")
             .context("namespace")?
     );
+    let hidden_path = format!(
+        "{}{}",
+        prefix.strip_suffix("heads/").context("heads prefix")?,
+        crate::engine::prune::testing::name(&sites.catalog, 7)?
+    );
+    let named = hidden_path.clone();
     let mut probe = None;
     let hidden = Arc::new(AtomicUsize::new(0));
     let mode = hidden.clone();
@@ -48,7 +54,7 @@ async fn diagnostic_markers_are_counted_but_cannot_hide_a_real_generation() -> R
         }
         if r.query.get("prefix") != Some(&prefix) { return None; }
         if !r.query.contains_key("key-marker") {
-            let hidden = if case == 2 { marker(&format!("{prefix}7"), "deleted", true) } else { String::new() };
+            let hidden = if case == 2 { marker(&hidden_path, "deleted", true) } else { String::new() };
             return Some(Reply::new(200).body(format!(
                 "<ListVersionsResult><Name>bucket</Name><Prefix>{prefix}</Prefix><KeyMarker/>\
                  <VersionIdMarker/><NextKeyMarker>{name}</NextKeyMarker><NextVersionIdMarker>z</NextVersionIdMarker>\
@@ -92,7 +98,7 @@ async fn diagnostic_markers_are_counted_but_cannot_hide_a_real_generation() -> R
         (
             count,
             repeated.is_err_and(|e| e.to_string().contains("duplicate")),
-            result.is_err_and(|e| format!("{e:#}").contains("heads/7")),
+            result.is_err_and(|e| format!("{e:#}").contains(&named)),
             in_scratch.load(Ordering::Relaxed),
             staging.try_exists()?
         ),
@@ -106,7 +112,9 @@ async fn same_count_does_not_prove_the_same_current_heads() -> Result<()> {
     let mock = Mock::start().await;
     let (root, _, sites) = versioned_sites(&[&mock])?;
     let s3 = remote(&sites)?;
-    let key = s3.name(&ObjectKey::Head(Generation::new(1)?));
+    let key = s3.name(&ObjectKey::Format1Head(
+        crate::engine::prune::testing::name(&sites.catalog, 1)?.into(),
+    ));
     let entry = data(&key, b"abc", true);
     mock.state().objects.insert(key.clone(), b"abc".to_vec());
     let replies = [

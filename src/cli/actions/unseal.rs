@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 /// Handle the unseal action.
 ///
 /// # Errors
-/// Returns an error if the view key cannot be had, or the export cannot be
+/// Returns an error if the export phrase cannot be had, or the export cannot be
 /// unsealed (then nothing is left at the file).
 pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     handle_with(action, globals, &mut std::io::stderr().lock())
@@ -39,11 +39,14 @@ fn handle_with(action: Action, globals: &GlobalArgs, err: &mut impl Write) -> Re
     Ok(())
 }
 
-/// The view key, asked for on the terminal without showing it.
+/// The export phrase, asked for on the terminal without showing it.
 fn asked(sealed: &Path) -> Result<ViewKey> {
     let text = Zeroizing::new(
-        rpassword::prompt_password(format!("Enter the view key of {}: ", escaped_path(sealed)))
-            .context("Cannot read the view key from the terminal")?,
+        rpassword::prompt_password(format!(
+            "Enter the 24-word export phrase for {}: ",
+            escaped_path(sealed)
+        ))
+        .context("Cannot read the export phrase from the terminal")?,
     );
     ViewKey::parse(text.trim().as_bytes())
 }

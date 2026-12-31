@@ -151,7 +151,7 @@ macro_rules! signing_public_key {
         impl $name {
             /// # Errors
             /// Refuses wrong lengths and a non-canonical or small-order Ed25519 point.
-            pub(super) fn parse(encoded: &[u8]) -> Result<Self> {
+            pub(crate) fn parse(encoded: &[u8]) -> Result<Self> {
                 self_check()?;
                 Ok(Self(CompositePublic::parse(encoded)?))
             }
@@ -405,7 +405,20 @@ pub struct CertifiedTerm {
 }
 
 impl CertifiedTerm {
-    pub(super) fn verify(
+    // Hedged signatures can differ for the very same term. Evidence of a
+    // term binds the message, not the signature that authenticated it.
+    pub(crate) fn description_digest(&self) -> blake3::Hash {
+        let message = CertificateMessage::new(
+            self.identity.backup(),
+            self.term,
+            &self.salt,
+            self.first,
+            &self.writer,
+        );
+        blake3::hash(message.as_bytes())
+    }
+
+    pub(crate) fn verify(
         identity: FounderIdentity,
         term: Term,
         salt: TermSalt,

@@ -142,7 +142,7 @@ fn inflate<R: Read>(
 
     let input = BufReader::new(io::Cursor::new(&*header).chain(compressed));
     let mut decoder = zstd::stream::read::Decoder::with_buffer(input)?.single_frame();
-    decoder.window_log_max(crate::utils::sealing::WINDOW_LOG_MAX)?;
+    decoder.window_log_max(super::compression::WINDOW_LOG_MAX)?;
     io::copy(&mut (&mut decoder).take(limit), &mut output)?;
     require_end(&mut decoder)?;
 

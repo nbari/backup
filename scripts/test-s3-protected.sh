@@ -235,7 +235,6 @@ typed() {
   printf -v line '%q ' "$@"
   printf '%s\n' "$phrase" | script -q -E never -ec "$line" /dev/null
 }
-shown() { sed "s/$phrase/[the mnemonic]/g" "$1"; }
 generation_of() {
   sed -n "s|^  ${target}: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
 }
@@ -361,7 +360,7 @@ printf 'user = "%s:%s"\n' "$routine_key" "$routine_secret" >"$work/routine.curl"
 
 phrase="$("$bin" -c "$cfg" new prot -d "$src" -t "$target" |
   sed -n 's/^\[ \(.*\) \]$/\1/p')"
-[[ "$(wc -w <<<"$phrase")" -eq 12 ]] || fail "new printed no recovery phrase"
+[[ "$phrase" =~ ^[a-z]+(\ [a-z]+){23}$ ]] || fail "new did not print one 24-word phrase"
 namespace="$(versions | sed -n "s|^$prefix/\([^/]*\)/destination .*|\1|p" | head -n 1)"
 [[ -n "$namespace" ]] || fail "new left no destination marker in the bucket"
 root="$prefix/$namespace"
@@ -456,7 +455,7 @@ one_version_each "after a stopped run and the next"
 "$bin" -c "$cfg" verify prot --protection >"$work/protection.log" ||
   fail "verify --protection said: $(cat "$work/protection.log")"
 for expected in \
-  "    marker: read whole, the one on record" \
+  "    marker: read whole, of this backup and the destination on record" \
   "    Object Lock: on, default retention COMPLIANCE, 1 day; the retention of each version is not read by this command" \
   "    versioning: on (Object Lock needs it)" \
   "      a delete at one new name under packs/ was refused" \
@@ -477,7 +476,8 @@ one_version_each "after verify --protection"
 # What the routine key is refused: deleting an object or a version, and
 # changing the retention, the lifecycle or the versioning; listing versions
 # is not granted either.
-head_key="$root/heads/1"
+term_directory="$(versions "$root/heads/" | first_head_directory)" || fail "missing or ambiguous first head"
+head_key="$term_directory/00000000000000000001"
 head_version="$(versions "$head_key" | awk -v key="$head_key" '$1 == key { print $2 }')"
 [[ -n "$head_version" ]] || fail "no version of $head_key"
 cat >"$work/retention.xml" <<EOF
@@ -522,7 +522,7 @@ if "$bin" -c "$cfg" verify prot --deep >"$work/attacked.log" 2>&1; then
 fi
 grep -qF "  ${target}: $attacked_pack (damaged)" "$work/attacked.log" ||
   fail "verify --deep did not name the replaced pack: $(cat "$work/attacked.log")"
-grep -qF "REPLACED: head ${newest_head##*/} there is not the one on record" "$work/attacked.log" ||
+grep -qF "REPLACED: head $((10#${newest_head##*/})) there is not the one on record" "$work/attacked.log" ||
   fail "verify --deep did not name the replaced head: $(cat "$work/attacked.log")"
 
 # The way back, as the page says: each replaced object is reinstated from

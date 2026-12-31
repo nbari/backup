@@ -10,9 +10,9 @@ use std::{
 };
 
 fn catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::engine::testing::temp_config()?;
     let catalog = SqliteCatalog::initialize(&dir.path().join("history.db"))?;
-    catalog.save_public_key(&x25519_dalek::PublicKey::from([3; 32]))?;
+    crate::db::sqlite::packs::initialize_test_writer(&catalog)?;
     catalog.check()?;
     Ok((dir, catalog))
 }
@@ -267,9 +267,10 @@ fn the_checker_bounds_each_historical_version_reference() -> Result<()> {
             "UPDATE LinkGroups SET first_version = 100",
         ),
         (
-            "INSERT INTO Publications (gen, image_commitment, latest_version, state)
-             VALUES (1, zeroblob(32), 2, 'published')",
-            "UPDATE Publications SET latest_version = 100",
+            "INSERT INTO Format1Publications
+                 (gen, term, term_salt, epoch, parent, published_at, latest_version, image_commitment)
+             VALUES (1, 1, zeroblob(32), 1, zeroblob(32), 0, 2, zeroblob(32))",
+            "UPDATE Format1Publications SET latest_version = 100",
         ),
     ] {
         let (_dir, catalog) = catalog()?;
@@ -846,16 +847,17 @@ fn history_rows_survive_changes_renames_and_a_middle_prune() -> Result<()> {
         Some(&(u64::MAX, 42))
     );
 
-    catalog.pool.get()?.execute_batch(
-        "UPDATE Generations SET catalog_gen = 10;
-         INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
-             (1, 'filesystem', '/disk', randomblob(16), 10, zeroblob(32));
-         UPDATE DestinationAttempts SET acked_gen = 10, acked_state_digest = zeroblob(32) WHERE dest_id = 1;
-         INSERT INTO Keys (key_id, ident, kind) VALUES (1, randomblob(16), 'pack');
-         INSERT INTO KeyWraps SELECT key_id, recipient_id, zeroblob(32), zeroblob(61)
-         FROM Keys CROSS JOIN Recipients;
-         INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
-         SELECT chunk_id, chunk_id, 1, chunk_id, 0, 18 + size, randomblob(32) FROM Chunks;
+    let conn = catalog.pool.get()?;
+    conn.execute(
+        "INSERT INTO Destinations (dest_id, kind, target, ident) VALUES
+             (1, 'filesystem', '/disk', randomblob(16))",
+        [],
+    )?;
+    crate::db::sqlite::tests::credit(&catalog, 1, 10)?;
+    crate::db::sqlite::packs::insert_test_key(&conn, 1, [1; 16])?;
+    conn.execute_batch(
+        "INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash)
+         SELECT chunk_id, chunk_id, 1, chunk_id, 0, 16 + size, randomblob(32) FROM Chunks;
          INSERT INTO Packs (pack_id, hash, len, body_len)
          SELECT 1, randomblob(32), 16 + sum(enc_len), 16 + sum(enc_len) FROM Encodings;
          INSERT INTO PackEntries
@@ -865,6 +867,14 @@ fn history_rows_survive_changes_renames_and_a_middle_prune() -> Result<()> {
          INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen)
          VALUES (1, 1, 'verified', 1);",
     )?;
+    let body_len: i64 = conn.query_row("SELECT body_len FROM Packs", [], |row| row.get(0))?;
+    conn.execute(
+        "UPDATE Packs SET len = ?1",
+        [i64::try_from(crate::format1::padding::padme(
+            u64::try_from(body_len)?,
+        )?)?],
+    )?;
+    drop(conn);
     catalog.check()?;
     let scratch = tempfile::NamedTempFile::new_in(dir.path())?;
     let mark = catalog.mark_retention(scratch.path(), |version, _, _| Ok(version != v3))?;

@@ -1,30 +1,22 @@
 use super::*;
-use crate::engine::pack::SALT_LEN;
+use crate::engine::pack::{SALT_LEN, testing::Writing};
 use anyhow::Context;
 use anyhow::anyhow;
 use std::{sync::mpsc as mpsc_test, thread};
-use x25519_dalek::StaticSecret;
 
-const NAMING_KEY: [u8; 32] = [7; 32];
 const BYTES: &[u8] = b"one shared chunk";
 
-fn pool(dir: &std::path::Path, workers: usize, queued: usize) -> (Arc<PackPool>, PackReceiver) {
-    let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
+fn pool(w: &Writing, workers: usize, queued: usize) -> (Arc<PackPool>, PackReceiver) {
     PackPool::new(
-        Scratch::with_pack_budget(dir, 0),
-        Arc::from([recipient]),
+        Scratch::with_pack_budget(w.dir.path(), 0),
+        Arc::clone(&w.sessions),
         workers,
         queued,
     )
 }
 
-fn seal_chunk(worker: &mut PackWorker) -> Result<()> {
-    worker.seal(
-        ChunkHash::of(BYTES, &NAMING_KEY),
-        BYTES,
-        &NAMING_KEY,
-        |_| Ok(true),
-    )
+fn seal_chunk(w: &Writing, worker: &mut PackWorker) -> Result<()> {
+    worker.seal(w.keys.chunk(BYTES), BYTES, |_| Ok(true))
 }
 
 #[test]
@@ -38,20 +30,24 @@ fn a_waiting_worker_seals_after_the_first_builder_fails() -> Result<()> {
 }
 
 fn two_workers(fail_first: bool) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = pool(dir.path(), 2, 2);
-    let hash = ChunkHash::of(BYTES, &NAMING_KEY);
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 2, 2);
+    let hash = w.keys.chunk(BYTES);
 
     thread::scope(|scope| -> Result<()> {
         let mut first = pool.checkout().context("No first worker available")?;
         if fail_first {
-            let scratch = Scratch::with_pack_budget(dir.path().join("missing"), SALT_LEN);
-            first.builder = Some(PackBuilder::with_spool(scratch.pack_spool(SALT_LEN)?)?);
+            let salt = usize::try_from(SALT_LEN)?;
+            let scratch = Scratch::with_pack_budget(w.dir.path().join("missing"), salt);
+            first.builder = Some(PackBuilder::with_spool(
+                scratch.pack_spool(salt)?,
+                w.sessions.pack_key()?,
+            )?);
         }
         let claim = pool.chunks.claim(hash).context("first claim was skipped")?;
         let mut second = pool.checkout().context("No second worker available")?;
         let waiter = scope.spawn(move || -> Result<()> {
-            seal_chunk(&mut second)?;
+            seal_chunk(&w, &mut second)?;
             second.finish()
         });
         wait_until_parked(&pool.chunks);
@@ -91,18 +87,18 @@ fn wait_until_parked(chunks: &Chunks) {
 
 #[test]
 fn a_released_chunk_can_be_sealed_again_when_still_needed() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = pool(dir.path(), 2, 1);
-    let hash = ChunkHash::of(BYTES, &NAMING_KEY);
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 2, 1);
+    let hash = w.keys.chunk(BYTES);
     let mut first = pool.checkout().context("No first worker available")?;
-    seal_chunk(&mut first)?;
+    seal_chunk(&w, &mut first)?;
     first.finish()?;
     let pack = finished.try_recv()?;
     assert_eq!(in_flight(&pool), 1);
 
     let mut second = pool.checkout().context("No second worker available")?;
     let mut asked = false;
-    second.seal(hash, BYTES, &NAMING_KEY, |_| {
+    second.seal(hash, BYTES, |_| {
         asked = true;
         Ok(true)
     })?;
@@ -111,9 +107,9 @@ fn a_released_chunk_can_be_sealed_again_when_still_needed() -> Result<()> {
     pack.claims.release();
     assert_eq!(in_flight(&pool), 0);
 
-    second.seal(hash, BYTES, &NAMING_KEY, |_| Ok(false))?;
+    second.seal(hash, BYTES, |_| Ok(false))?;
     assert!(second.builder.is_none());
-    seal_chunk(&mut second)?;
+    seal_chunk(&w, &mut second)?;
     second.finish()?;
     let other = finished.try_recv()?;
     assert_eq!(other.proposal.entries.len(), 1);
@@ -131,20 +127,15 @@ fn a_released_chunk_can_be_sealed_again_when_still_needed() -> Result<()> {
 
 #[test]
 fn only_packs_in_flight_keep_chunk_claims() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = pool(dir.path(), 1, 2);
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 1, 2);
     let mut worker = pool.checkout().context("No worker available")?;
 
     for batch in 0_u8..20 {
         for pack in 0_u8..2 {
             for index in 0_u8..3 {
                 let bytes = [batch, pack, index];
-                worker.seal(
-                    ChunkHash::of(&bytes, &NAMING_KEY),
-                    &bytes,
-                    &NAMING_KEY,
-                    |_| Ok(true),
-                )?;
+                worker.seal(w.keys.chunk(&bytes), &bytes, |_| Ok(true))?;
                 assert_eq!(in_flight(&pool), usize::from(pack * 3 + index + 1));
             }
             PackWorker::send_pack(&pool, &mut worker.builder, None)?;
@@ -163,10 +154,10 @@ fn only_packs_in_flight_keep_chunk_claims() -> Result<()> {
 
 #[test]
 fn a_closed_queue_reports_the_lost_pack_and_forgets_its_claims() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, finished) = pool(dir.path(), 1, 1);
+    let w = Writing::new()?;
+    let (pool, finished) = pool(&w, 1, 1);
     let mut worker = pool.checkout().context("No worker available")?;
-    seal_chunk(&mut worker)?;
+    seal_chunk(&w, &mut worker)?;
     assert_eq!(in_flight(&pool), 1);
     drop(finished);
     assert!(worker.finish().is_err());
@@ -177,12 +168,12 @@ fn a_closed_queue_reports_the_lost_pack_and_forgets_its_claims() -> Result<()> {
 
 #[test]
 fn dropping_a_worker_reports_the_loss_of_a_chunk_another_worker_skipped() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = pool(dir.path(), 2, 1);
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 2, 1);
     let mut first = pool.checkout().context("No first worker available")?;
     let mut second = pool.checkout().context("No second worker available")?;
-    seal_chunk(&mut first)?;
-    seal_chunk(&mut second)?;
+    seal_chunk(&w, &mut first)?;
+    seal_chunk(&w, &mut second)?;
     assert!(second.builder.is_none());
     assert!(!pool.lost());
 
@@ -196,8 +187,8 @@ fn dropping_a_worker_reports_the_loss_of_a_chunk_another_worker_skipped() -> Res
 
 #[test]
 fn a_dropped_worker_keeps_its_slot_and_a_returned_one_is_not_counted_twice() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, _finished) = pool(dir.path(), 2, 1);
+    let w = Writing::new()?;
+    let (pool, _finished) = pool(&w, 2, 1);
     let first = pool.checkout().context("No first worker available")?;
     let second = pool.checkout().context("No second worker available")?;
     assert!(pool.checkout().is_none());
@@ -224,20 +215,23 @@ fn a_dropped_worker_keeps_its_slot_and_a_returned_one_is_not_counted_twice() -> 
 
 #[test]
 fn a_failed_pack_finish_reports_the_loss_and_forgets_its_claims() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = PackPool::new(
-        Scratch::with_pack_budget(dir.path(), 0),
-        Arc::from([PublicKey::from([0; 32])]),
-        1,
-        1,
-    );
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 1, 1);
     let mut worker = pool.checkout().context("No worker available")?;
-    seal_chunk(&mut worker)?;
-    let err = worker
-        .finish()
-        .err()
-        .context("Invalid recipient accepted")?;
-    assert!(err.to_string().contains("non-contributory"));
+    // The salt and one sealed byte fit in memory; the padding needs a file.
+    let held = usize::try_from(SALT_LEN)? + 1 + 16;
+    let scratch = Scratch::with_pack_budget(w.dir.path().join("missing"), held);
+    worker.builder = Some(PackBuilder::with_spool(
+        scratch.pack_spool(held)?,
+        w.sessions.pack_key()?,
+    )?);
+    worker.seal(w.keys.chunk(b"x"), b"x", |_| Ok(true))?;
+    let err = worker.finish().err().context("Padding was written")?;
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
     assert_eq!(in_flight(&pool), 0);
     assert!(pool.lost());
     assert!(finished.try_recv().is_err());
@@ -246,10 +240,10 @@ fn a_failed_pack_finish_reports_the_loss_and_forgets_its_claims() -> Result<()> 
 
 #[test]
 fn a_failed_map_check_reports_the_loss_and_forgets_its_claims() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = pool(dir.path(), 1, 1);
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 1, 1);
     let mut worker = pool.checkout().context("No worker available")?;
-    seal_chunk(&mut worker)?;
+    seal_chunk(&w, &mut worker)?;
     worker
         .builder
         .as_mut()
@@ -267,10 +261,10 @@ fn a_failed_map_check_reports_the_loss_and_forgets_its_claims() -> Result<()> {
 
 #[test]
 fn dropping_a_received_pack_reports_the_loss_even_after_the_pool_closes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = pool(dir.path(), 1, 1);
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 1, 1);
     let mut worker = pool.checkout().context("No worker available")?;
-    seal_chunk(&mut worker)?;
+    seal_chunk(&w, &mut worker)?;
     worker.finish()?;
     let pack = finished.recv_blocking().context("Missing finished pack")?;
     assert_eq!(in_flight(&pool), 1);
@@ -293,10 +287,10 @@ fn dropping_a_received_pack_reports_the_loss_even_after_the_pool_closes() -> Res
 
 #[test]
 fn closing_with_an_unfinished_checked_in_worker_reports_a_loss() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut finished) = pool(dir.path(), 1, 1);
+    let w = Writing::new()?;
+    let (pool, mut finished) = pool(&w, 1, 1);
     let mut worker = pool.checkout().context("No worker available")?;
-    seal_chunk(&mut worker)?;
+    seal_chunk(&w, &mut worker)?;
     worker.check_in();
     assert_eq!(in_flight(&pool), 1);
     assert!(!pool.lost());
@@ -317,19 +311,14 @@ fn in_flight(pool: &PackPool) -> usize {
 
 #[test]
 fn a_full_queue_blocks_a_worker_with_a_spilled_pack() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (pool, mut receiver) = pool(dir.path(), 1, 1);
+    let w = Writing::new()?;
+    let (pool, mut receiver) = pool(&w, 1, 1);
     let mut worker = pool.checkout().context("No worker available")?;
-    seal_chunk(&mut worker)?;
+    seal_chunk(&w, &mut worker)?;
     PackWorker::send_pack(&pool, &mut worker.builder, None)?;
     assert_eq!(pool.finished.capacity(), 0);
     let bytes = b"another chunk";
-    worker.seal(
-        ChunkHash::of(bytes, &NAMING_KEY),
-        bytes,
-        &NAMING_KEY,
-        |_| Ok(true),
-    )?;
+    worker.seal(w.keys.chunk(bytes), bytes, |_| Ok(true))?;
     let (started, start) = mpsc_test::channel();
     let (settled, finish) = mpsc_test::channel();
     thread::scope(|scope| -> Result<()> {

@@ -3,7 +3,6 @@
 from pathlib import Path
 import fcntl
 import os
-import re
 import signal
 import sqlite3
 import subprocess
@@ -12,7 +11,7 @@ import tempfile
 import termios
 
 sys.dont_write_bytecode = True
-from progress_terminal import Terminal
+from progress_terminal import Terminal, generated_words
 
 WARNING = b"last whole reading of 1 file(s)"
 
@@ -30,7 +29,7 @@ def exercise(binary, root):
         cmd("new", "t", "-d", str(source), "-t", str(disk), "-t", str(other)),
         capture_output=True, check=True,
     )
-    phrase = re.search(rb"\[ ([a-z ]+) \]", created.stdout).group(1)
+    phrase = generated_words(created.stdout, created.stderr)
     for text in ("whole", "torn once", "torn once more"):
         (source / "file").write_text(text)
         subprocess.run(cmd("run", "t"), capture_output=True, check=True)
@@ -115,12 +114,12 @@ def exercise(binary, root):
     fresh = root / "recover"
     recover = [binary, "-c", str(fresh), "recover", "t", "--from", str(disk)]
     with Terminal(root, recover, split=True, redirect=True) as tty:
-        tty.until(b"mnemonic")
+        tty.until(b"24 founding recovery words")
         tty.send(b"\x03")
         tty.finish(-signal.SIGINT)
     with Terminal(root, recover, split=True, redirect=True, no_stdin=True) as tty:
-        tty.until(b"mnemonic")
-        tty.send(phrase + b"\n")
+        tty.until(b"24 founding recovery words")
+        tty.send_secret(phrase)
         tty.until(b"Install it? Type yes to continue: ")
         tty.send(b"\x03")
         tty.finish(1)

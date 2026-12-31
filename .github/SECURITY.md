@@ -27,7 +27,7 @@ Include, when possible:
 - The output of `backup --version`, the system, and the kind of destination
 - Any fix you suggest
 
-**Never send a recovery phrase**, a key cache (`.wkey`), storage credentials, or
+**Never send a recovery phrase**, a writer file (`NAME.writer`), storage credentials, or
 the catalog or data of a real backup. `backup new` prints the phrase, so look
 through logs and screenshots first, and take out private paths and the names of
 your destinations.

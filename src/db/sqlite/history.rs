@@ -132,10 +132,12 @@ pub(super) fn edit_versions(conn: &Connection, edits: &[VersionEdit]) -> Result<
             ),
         };
         super::completed_version_in(conn, "working catalog", id)?;
-        let changed = conn.prepare_cached(&format!(
-            "UPDATE Versions SET {field} = ?2, needs_gen = max(needs_gen, (SELECT catalog_gen + 1 FROM Generations))
+        let changed = conn
+            .prepare_cached(&format!(
+                "UPDATE Versions SET {field} = ?2, needs_gen = max(needs_gen, ?3)
              WHERE version_id = ?1 AND {field} IS NOT ?2",
-        ))?.execute(params![id, value])?;
+            ))?
+            .execute(params![id, value, super::next_generation(conn)?])?;
         if changed != 0 {
             conn.prepare_cached(
                 "UPDATE HeldVersions SET seal_gen = max(seal_gen, (SELECT needs_gen FROM Versions WHERE version_id = ?1))
@@ -169,12 +171,13 @@ pub(super) fn start(
 ) -> Result<i64> {
     conn.execute(
         "INSERT INTO Versions (started_at, scanned_at, system, created_gen, needs_gen, label)
-         SELECT ?1, max(?1, ?2), ?3, catalog_gen + 1, catalog_gen + 1, ?4 FROM Generations",
+         VALUES (?1, max(?1, ?2), ?3, ?5, ?5, ?4)",
         params![
             started,
             scanned,
             system,
-            label.map(self::label).transpose()?.flatten()
+            label.map(self::label).transpose()?.flatten(),
+            super::next_generation(conn)?
         ],
     )?;
     Ok(conn.last_insert_rowid())

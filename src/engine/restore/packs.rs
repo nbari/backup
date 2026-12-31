@@ -1,21 +1,23 @@
 //! Read a pack's needed bytes and authenticate each encoding before use.
 
 use super::{
-    Context, Source,
+    Context, Reader, Source,
     plan::{Encoding, Pack, Plan},
 };
 use crate::{
     db::sqlite::SqliteCatalog,
-    engine::pack::merge_range,
+    engine::pack::{cut_range, merge_range, wrong_extent},
+    format1::{
+        chunk,
+        pack::round_range,
+        tree::{Codec, PackKey},
+    },
     storage::{
         BlobStore, ObjectKey, OtherLength, Store,
         s3::error::{Kind, Op, S3Error},
         spool::{Scratch, Spool, Spooled},
     },
-    utils::{
-        chunk::{ChunkHash, PackKey},
-        hash::BlobDigest,
-    },
+    utils::{chunk::ChunkHash, hash::BlobDigest},
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
@@ -26,7 +28,6 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::oneshot, task::JoinHandle};
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const KEY_CACHE_LEN: usize = 16;
@@ -59,13 +60,22 @@ fn notify(event: Event, key: &ObjectKey) {
 
 type CachedKey = (i64, Result<Box<PackKey>, String>);
 
+/// Where an encoding is in the catalog: its pack key, sequence and codec.
+#[derive(Clone, Copy)]
+pub(super) struct Sealed {
+    pub key_id: i64,
+    pub seq: u64,
+    pub codec: u8,
+}
+
+/// The pack keys of one recipient, opened through their session wraps.
 pub(super) struct PackKeys {
-    recipient: PublicKey,
+    recipient: i64,
     recent: Mutex<VecDeque<CachedKey>>,
 }
 
 impl PackKeys {
-    pub fn new(recipient: PublicKey) -> Self {
+    pub fn new(recipient: i64) -> Self {
         Self {
             recipient,
             recent: Mutex::default(),
@@ -79,28 +89,35 @@ impl PackKeys {
             .clear();
     }
 
+    /// Check the encoding's extent and hash, then its tags, length and keyed
+    /// chunk ID, before any byte of it is used.
     pub(super) fn open_encoding(
         &self,
         catalog: &SqliteCatalog,
-        (private_key, naming_key): (&StaticSecret, &[u8; 32]),
-        (key_id, seq): (i64, u64),
+        reader: Reader<'_>,
+        sealed: Sealed,
         (hash, size): (ChunkHash, usize),
         digest: BlobDigest,
         bytes: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>> {
-        ensure!(
-            BlobDigest::of(bytes) == digest,
-            "encoding hash does not match"
-        );
-        self.with_key(catalog, private_key, key_id, |key| {
-            Ok(key.open(seq, naming_key, hash, size, bytes)?.plaintext)
+        let encoding = chunk::Encoding {
+            id: blake3::Hash::from_bytes(*hash.as_bytes()),
+            sequence: sealed.seq,
+            codec: Codec::try_from(sealed.codec)?,
+            plain_len: size,
+            sealed_len: usize::try_from(digest.len)?,
+            hash: blake3::Hash::from_bytes(digest.hash),
+        };
+        let naming = reader.keys.chunk_id_key()?;
+        self.with_key(catalog, reader, sealed.key_id, |key| {
+            Ok(encoding.open(bytes, key, &naming)?)
         })
     }
 
     fn with_key<T>(
         &self,
         catalog: &SqliteCatalog,
-        private_key: &StaticSecret,
+        reader: Reader<'_>,
         id: i64,
         open: impl FnOnce(&PackKey) -> Result<T>,
     ) -> Result<T> {
@@ -115,10 +132,9 @@ impl PackKeys {
         let entry = if let Some(entry) = entry {
             entry
         } else {
-            let wrap = catalog.pack_key_wrap(id, &self.recipient)?;
-            let key = PackKey::unwrap(&wrap, private_key)
+            let key = open_pack_key(catalog, reader, self.recipient, id)
                 .map(Box::new)
-                .map_err(|err| format!("cannot unwrap pack key: {err:#}"));
+                .map_err(|err| format!("cannot open the pack key: {err:#}"));
             (id, key)
         };
         let result = match &entry.1 {
@@ -133,6 +149,26 @@ impl PackKeys {
     }
 }
 
+/// Open the session of pack key `key_id` with the recipient's words and
+/// derive the key from its ident.
+fn open_pack_key(
+    catalog: &SqliteCatalog,
+    reader: Reader<'_>,
+    recipient: i64,
+    key_id: i64,
+) -> Result<PackKey> {
+    let opening = catalog.key_opening(key_id, recipient)?;
+    let session = reader
+        .keys
+        .open_session(reader.root, &opening.session, &opening.wrap)?;
+    Ok(session.pack_key(&opening.key)?)
+}
+
+fn extent(encoding: &Encoding) -> Result<Range<u64>> {
+    let start = u64::try_from(encoding.offset)?;
+    Ok(start..start + encoding.digest.len)
+}
+
 /// Choose the next merged range without retaining the ranges of the pack.
 fn next_range(plan: &Plan, pack: &Pack, start: u64) -> Result<Option<Range<u64>>> {
     let mut after = (-1, 0);
@@ -144,8 +180,7 @@ fn next_range(plan: &Plan, pack: &Pack, start: u64) -> Result<Option<Range<u64>>
             let encoding = encoding?;
             after = (encoding.offset, encoding.id);
             more = true;
-            let start = u64::try_from(encoding.offset)?;
-            let range = start..start + encoding.digest.len;
+            let range = round_range(&extent(&encoding)?, pack.len);
             match merged.as_mut() {
                 None => merged = Some(range),
                 Some(previous) => {
@@ -199,13 +234,13 @@ impl Request {
         } else {
             store
         };
-        let pending = PendingRead {
+        let pending = |reader| PendingRead {
             spool: scratch.spool(),
             _reader: reader,
         };
         let spool = if self.whole {
             store
-                .get_whole_for_encodings(&self.key, self.range.end, pending)
+                .get_whole_for_encodings(&self.key, self.range.end, pending(reader))
                 .await
                 .map_err(|err| {
                     if err.is::<OtherLength>() {
@@ -215,9 +250,17 @@ impl Request {
                     }
                 })
         } else {
-            store
-                .get_range_into(&self.key, self.range.clone(), pending)
-                .await
+            let read = store
+                .get_range_into(&self.key, self.range.clone(), pending(reader))
+                .await;
+            match read {
+                Ok(spool) => Ok(spool),
+                // The encodings a cut pack still has are checked one by one.
+                Err(err) => match cut_range(store, &self.key, &self.range, &err).await {
+                    Some(left) => store.get_range_into(&self.key, left, pending(None)).await,
+                    None => Err(err),
+                },
+            }
         }?;
         #[cfg(test)]
         notify(Event::Fetched, &self.key);
@@ -537,10 +580,10 @@ impl<'a, 'b> Reads<'a, 'b> {
                         continue;
                     }
                     Err(err) if ahead.request == request => Err(err),
-                    Err(_) => request.fetch(&source.store, self.scratch, None).await,
+                    Err(_) => Box::pin(request.fetch(&source.store, self.scratch, None)).await,
                 }
             } else {
-                request.fetch(&source.store, self.scratch, None).await
+                Box::pin(request.fetch(&source.store, self.scratch, None)).await
             };
             end = request.range.end;
             match fetched {
@@ -563,7 +606,7 @@ impl<'a, 'b> Reads<'a, 'b> {
                     if self.record_failure(pack, source, request.range.clone(), priority, &err)? {
                         break;
                     }
-                    if retry_extents(&err)
+                    if wrong_extent(&err)
                         && self
                             .read_extents(pack, &request, None, (source, priority), true, consume)
                             .await?
@@ -640,6 +683,8 @@ impl<'a, 'b> Reads<'a, 'b> {
             request.whole && bulk.is_some_and(|blob| blob.digest().hash != *pack.hash.as_bytes());
         let mut after = (-1, 0);
         let mut down = false;
+        // The blocks read again last. Neighbours in them share that read.
+        let mut again: Option<(Range<u64>, Option<Spooled>)> = None;
         loop {
             let mut more = false;
             for encoding in self.plan.encodings(pack.id, after, range)? {
@@ -651,23 +696,33 @@ impl<'a, 'b> Reads<'a, 'b> {
                 }
                 let mut opened = bulk.map(|blob| open(self.context, blob, range.start, &encoding));
                 // Keep valid bytes from the bulk read and retry each missing
-                // or rejected encoding once with its exact range.
+                // or rejected encoding once with the blocks around it.
                 if retry && !down && !matches!(opened, Some(Ok(_))) {
-                    let start = u64::try_from(encoding.offset)?;
-                    let end = start + encoding.digest.len;
-                    let exact = Request::new(pack, source, start..end, false);
-                    match exact.fetch(&source.store, self.scratch, None).await {
-                        Ok(blob) => {
-                            self.context.source_health.answered(source.id);
-                            opened = Some(open(self.context, &blob, start, &encoding));
-                        }
-                        Err(err) if connection_failed(&err) => {
-                            down = self.record_failure(pack, source, start..end, priority, &err)?;
-                            if bulk.is_none() {
-                                return Ok(down);
+                    let blocks = round_range(&extent(&encoding)?, pack.len);
+                    if !again.as_ref().is_some_and(|(read, _)| {
+                        read.start <= blocks.start && blocks.end <= read.end
+                    }) {
+                        let request = Request::new(pack, source, blocks.clone(), false);
+                        let read = Box::pin(request.fetch(&source.store, self.scratch, None));
+                        let read = match read.await {
+                            Ok(blob) => {
+                                self.context.source_health.answered(source.id);
+                                Some(blob)
                             }
-                        }
-                        Err(_) => {} // The bulk read already explains this extent.
+                            Err(err) if connection_failed(&err) => {
+                                let extent = extent(&encoding)?;
+                                down = self.record_failure(pack, source, extent, priority, &err)?;
+                                if bulk.is_none() {
+                                    return Ok(down);
+                                }
+                                None
+                            }
+                            Err(_) => None, // The bulk read already explains this extent.
+                        };
+                        again = Some((blocks, read));
+                    }
+                    if let Some((read, Some(blob))) = &again {
+                        opened = Some(open(self.context, blob, read.start, &encoding));
                     }
                 }
                 if let Some(result) = opened {
@@ -718,14 +773,6 @@ impl<'a, 'b> Reads<'a, 'b> {
 pub(super) fn s3_kind(err: &anyhow::Error) -> Option<Kind> {
     err.chain()
         .find_map(|cause| cause.downcast_ref::<S3Error>().map(|error| error.kind))
-}
-
-fn retry_extents(err: &anyhow::Error) -> bool {
-    err.is::<OtherLength>()
-        || matches!(
-            s3_kind(err),
-            Some(Kind::BodyInterrupted | Kind::Status(416, _) | Kind::Protocol(_))
-        )
 }
 
 pub(super) fn connection_failed(err: &anyhow::Error) -> bool {
@@ -787,8 +834,8 @@ fn open(
         .unwrap_or_else(PoisonError::into_inner);
     context.keys.open_encoding(
         &catalog,
-        (&context.private_key, &context.naming_key),
-        (encoding.key, encoding.seq),
+        context.reader,
+        encoding.sealed,
         (encoding.hash, encoding.size),
         encoding.digest,
         &bytes,
@@ -975,7 +1022,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_whole_prefetch_leaves_the_smaller_request_its_turn() -> Result<()> {
         let fx = backup(1)?;
-        let mut unused = vec![0; 4096];
+        let mut unused = vec![0; 1024 * 1024];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut unused);
         pack_chunks(&fx, &[&unused, CONTENT]).await?;
         put_manifest(&fx, "f", &[CONTENT])?;

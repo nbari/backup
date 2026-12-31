@@ -20,6 +20,11 @@ pub struct Marker {
 }
 
 impl Marker {
+    /// For disk space sampling only. No authority without the pinned ID.
+    pub(crate) fn sampled_destination(input: &[u8]) -> Result<DestinationId> {
+        Self::fields(input).map(|(destination, _, _)| destination)
+    }
+
     #[must_use]
     pub fn new(destination: DestinationId, identity: FounderIdentity) -> Self {
         Self {

@@ -5,7 +5,7 @@ use crate::{
         globals::GlobalArgs,
     },
     engine::verify::{
-        Depth, Found, HeadState, MarkerRead, ProtectionReport, Reporting, Sample, VerifyReport,
+        Depth, Found, HeadState, ProtectionReport, Reporting, Sample, VerifyReport, WriterFile,
         protection, verify_reporting,
     },
     storage::{retention::Retention, s3::protection::Protection},
@@ -59,16 +59,13 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         };
 
         // Resealing data missing at every destination reads the source files
-        // and uses the naming key to confirm they still match. Resolving the
-        // key may prompt for the mnemonic. A check needs no secret.
-        let keys = if let Some(lock) = &lock {
-            Some(
-                resolve_keys(&globals.home, &name, lock, json)
-                    .map_err(|err| crate::db::space::configuration(err, &globals.home))?,
-            )
-        } else {
-            None
-        };
+        // and uses the writer's keys to confirm they still match, and a repair
+        // publishes: it needs the certified writer, which may prompt for the
+        // words when the writer file is missing. A check needs no secret.
+        if let Some(lock) = &lock {
+            resolve_keys(&globals.home, &name, lock, json)
+                .map_err(|err| crate::db::space::configuration(err, &globals.home))?;
+        }
 
         // Comparing the bytes of a copy with the catalog needs no secret either:
         // the hash on record is of the stored bytes.
@@ -78,7 +75,6 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             &globals.home,
             &name,
             lock,
-            keys,
             depth,
             temp_dir.as_deref(),
             Reporting {
@@ -97,7 +93,12 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 
         let mut out = Output::stdout();
         if !globals.quiet {
-            for warning in report.scratch_warnings.iter().chain(&report.probe_warnings) {
+            for warning in report
+                .scratch_warnings
+                .iter()
+                .chain(&report.probe_warnings)
+                .chain(&report.publication_notices)
+            {
                 let _ = writeln!(std::io::stderr(), "Warning: {warning}");
             }
             if report.unqueued_pack_reads > 0 {
@@ -149,7 +150,16 @@ struct JsonVerify<'a> {
     unqueued_pack_reads: usize,
     unrecoverable_contents: Option<usize>,
     unreadable_sources: Option<super::JsonPaths>,
+    writer_file: &'static str,
+    given_up: Vec<JsonGivenUp>,
     destinations: Vec<JsonDestination<'a>>,
+}
+
+/// The names of one kept version that use a chunk whose loss was accepted.
+#[derive(serde::Serialize)]
+struct JsonGivenUp {
+    version: i64,
+    paths: super::JsonPaths,
 }
 
 fn json_report<'a>(
@@ -200,6 +210,19 @@ fn json_report<'a>(
             .as_ref()
             .map(|_| report.unrecoverable.len()),
         unreadable_sources: report.unreadable_sources.as_ref().map(super::json_paths),
+        writer_file: match report.writer_file {
+            WriterFile::Used => "used",
+            WriterFile::Missing => "missing",
+            WriterFile::Unusable(_) => "unusable",
+        },
+        given_up: report
+            .given_up
+            .iter()
+            .map(|(version, paths)| JsonGivenUp {
+                version: *version,
+                paths: super::json_paths(paths),
+            })
+            .collect(),
         destinations,
     }
 }
@@ -242,7 +265,7 @@ fn json_reasons(
         ),
         (
             !report.unpublished_since_recovery.is_empty(),
-            "Publication credit is missing since recovery",
+            "Not published since the catalog was recovered",
         ),
         (
             !report.unsettled_catalogs.is_empty(),
@@ -272,6 +295,7 @@ struct JsonDestination<'a> {
     packs: Option<JsonPacks>,
     owed_chunks: Option<usize>,
     catalog_code: Option<String>,
+    signature_warning: Option<&'a str>,
     catalog: Option<JsonCatalog>,
 }
 
@@ -302,7 +326,7 @@ struct JsonCatalog {
 
 fn json_destination<'a>(
     site: &'a crate::engine::verify::DestinationCheck,
-    heads: &[crate::engine::verify::HeadReport],
+    heads: &'a [crate::engine::verify::HeadReport],
     repair: bool,
     latest: Option<i64>,
     finished: bool,
@@ -314,9 +338,6 @@ fn json_destination<'a>(
         Some(HeadState::Empty) => Some("empty"),
         Some(HeadState::NotThisDestination(_)) => Some("not_this_destination"),
         Some(HeadState::Refused { .. }) => Some("unknown_head"),
-        Some(HeadState::NoKeyCache(_) | HeadState::UnreadableKeyCache { .. }) => {
-            Some("no_usable_key_cache")
-        }
         Some(HeadState::NotAdmitted) => Some("not_admitted"),
         Some(HeadState::Unknown(_)) => Some("not_checked"),
         None => None,
@@ -350,15 +371,12 @@ fn json_destination<'a>(
         }
         Some(HeadState::Refused { reason, .. }) => Some(*reason),
         Some(HeadState::Unknown(_)) => Some("Destination catalog head could not be checked"),
-        Some(HeadState::NoKeyCache(_) | HeadState::UnreadableKeyCache { .. }) => {
-            Some("Key cache is missing or unusable")
-        }
         _ => None,
     };
     let gap_reason = match detail.gap {
-        Some("lost") => Some("Credited catalog publication is missing or damaged"),
+        Some("lost") => Some("Published catalog is missing or damaged"),
         Some("unsealed") => Some("Latest version is not sealed at the destination"),
-        Some("unpublished_since_recovery") => Some("Publication credit is missing since recovery"),
+        Some("unpublished_since_recovery") => Some("Not published since the catalog was recovered"),
         Some("retention_pending") => Some("Retention publication is pending"),
         _ => None,
     };
@@ -380,7 +398,7 @@ fn json_destination<'a>(
                 None
             }
         });
-    let catalog_code = observed.and_then(|head| head.catalog_code);
+    let catalog_code = observed.and_then(|head| head.catalog_code.clone());
     JsonDestination {
         id: site.id,
         label: &site.label,
@@ -397,7 +415,8 @@ fn json_destination<'a>(
             repaired: site.repaired,
         }),
         owed_chunks: site.owed_chunks,
-        catalog_code: catalog_code.map(|code| code.to_string()),
+        catalog_code,
+        signature_warning: observed.and_then(|head| head.signature_warning.as_deref()),
         catalog,
     }
 }
@@ -485,8 +504,8 @@ fn failure(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> Optio
 
 /// The destinations that are not the ones on record (their markers say so),
 /// those whose newest catalog head is not what this catalog knows of them,
-/// and those not checked for want of the key cache of the backup `name`,
-/// with what to do about each, if there are any. A repair does not put that
+/// and a writer file of the backup `name` that could not be used, with what
+/// to do about each, if there are any. A repair does not put that
 /// right: it is told before the repair is suggested.
 fn heads_summary(name: &str, report: &VerifyReport) -> Option<String> {
     let told = |pick: fn(&HeadState) -> Option<&String>, heading: fn(usize) -> String| {
@@ -532,7 +551,7 @@ fn heads_summary(name: &str, report: &VerifyReport) -> Option<String> {
                 )
             },
         ),
-        key_cache_summary(name, report),
+        writer_file_summary(name, report),
     ]
     .into_iter()
     .flatten()
@@ -540,43 +559,19 @@ fn heads_summary(name: &str, report: &VerifyReport) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-/// What is missing when destinations were not checked for want of the key
-/// cache of the backup `name`, and what brings it back, told once.
-fn key_cache_summary(name: &str, report: &VerifyReport) -> Option<String> {
-    let mut unchecked = report.heads.iter().filter_map(|head| match &head.state {
-        HeadState::NoKeyCache(why) => Some(Ok(why)),
-        HeadState::UnreadableKeyCache { why, private } => Some(Err((why, *private))),
-        _ => None,
-    });
-    let state = unchecked.next()?;
-    let count = 1 + unchecked.count();
-    let cache = format!(
-        "The marker and the newest head at {count} destination(s) were not checked: the key \
-         cache of \"{name}\" (`{name}.wkey` in the configuration directory)"
-    );
-    let why = match state {
-        Ok(why) => why,
-        Err((why, true)) => {
-            return Some(format!(
-                "{cache} could not be read by this user.\n  {why}\nThe backup's owner can run the check."
-            ));
-        }
-        Err((why, false)) => return Some(format!("{cache} could not be read.\n  {why}")),
+/// What a writer file of the backup `name` that is there and could not be
+/// used means, told once: the heads were checked by their certificates and
+/// signatures all the same, and a command that writes refuses until it is
+/// put right.
+fn writer_file_summary(name: &str, report: &VerifyReport) -> Option<String> {
+    let WriterFile::Unusable(why) = &report.writer_file else {
+        return None;
     };
-    // A cache that is there and was refused is never written over: it has
-    // to go before a command can write it again.
-    let why = why.as_ref().map_or_else(String::new, |why| {
-        format!(
-            "\n  {why}\nThe key cache that is there has to be corrected or removed before a \
-             command can write it again."
-        )
-    });
     Some(format!(
-        "{cache} is missing or unusable.{why}\nA command that asks for the recovery mnemonic \
-         writes it: `backup run {name}` or `backup verify {name} --repair`, both of which \
-         write to the destinations. \
-         `verify` itself writes none and stays read-only; the pack copies and the credited \
-         catalogs were checked without the key cache."
+        "The writer file of \"{name}\" (`{name}.writer` in the configuration directory) could \
+         not be used.\n  {why}\nThe heads were checked by their certificates and signatures. \
+         `backup run` and `backup verify --repair` need a writer file that is right: correct \
+         or remove it (a command that asks for the words writes it again)."
     ))
 }
 
@@ -635,9 +630,6 @@ fn head_line(state: &HeadState) -> String {
              not compared (see below)"
                 .to_string()
         }
-        HeadState::NoKeyCache(None) => "NOT CHECKED: no key cache".to_string(),
-        HeadState::NoKeyCache(Some(_)) => "NOT CHECKED: invalid key cache (see below)".to_string(),
-        HeadState::UnreadableKeyCache { .. } => "NOT CHECKED: unreadable key cache".to_string(),
         HeadState::Refused { summary, .. } => summary.clone(),
         HeadState::Unknown(_) => "NOT CHECKED (see below)".to_string(),
     }
@@ -656,13 +648,23 @@ fn print_heads(out: &mut Output, report: &VerifyReport) {
             crate::utils::format::escaped_text(&head.name),
             head_line(&head.state)
         ));
+        if let Some(warning) = &head.signature_warning {
+            out.line(format_args!("    WARNING: {warning}"));
+        }
+    }
+    if report.writer_file == WriterFile::Missing {
+        out.line(format_args!(
+            "  (no writer file this user can read: every head was checked by its certificate \
+             and signature)"
+        ));
     }
     super::print_catalog_codes(
         out,
-        report
-            .heads
-            .iter()
-            .filter_map(|head| head.catalog_code.map(|code| (head.name.as_str(), code))),
+        report.heads.iter().filter_map(|head| {
+            head.catalog_code
+                .as_deref()
+                .map(|code| (head.name.as_str(), code))
+        }),
     );
 }
 
@@ -691,7 +693,7 @@ fn lack_summary(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
     }
     if !report.unpublished_since_recovery.is_empty() {
         lacks.push(format!(
-            "This catalog was recovered and has no publication credit at {} destination(s) yet.",
+            "This catalog was recovered and has published nothing at {} destination(s) since.",
             report.unpublished_since_recovery.len()
         ));
     }
@@ -881,11 +883,9 @@ fn catalog_gaps(name: &str, repair: bool, deep: bool, report: &VerifyReport) -> 
     told(lost, &report.lost_catalogs);
     told(
         format!(
-            "This catalog was recovered and has no publication credit at {} destination(s) \
-             yet. The newest catalog head there is one this catalog knows, but the catalog it \
-             names there was not checked: this check checks only a catalog it has credit for. \
-             `backup run {name}` or `backup verify {name} --repair` publishes this catalog \
-             there, and a check after that checks it:",
+            "This catalog was recovered and has published nothing at {} destination(s) \
+             since. The newest catalog head there is the one the recovery adopted. `backup run \
+             {name}` or `backup verify {name} --repair` publishes this catalog there:",
             report.unpublished_since_recovery.len()
         ),
         &report.unpublished_since_recovery,
@@ -958,6 +958,27 @@ fn lost_copy_lines(report: &VerifyReport) -> Vec<String> {
     lines
 }
 
+/// The names of each kept version whose loss a person accepted: never told
+/// as complete. A restore still tries every place for them.
+fn print_given_up(out: &mut Output, report: &VerifyReport) {
+    for (version, paths) in &report.given_up {
+        out.line(format_args!(
+            "Version {version} is complete except {} file(s) given up (their loss was accepted):",
+            paths.len()
+        ));
+        for path in paths.iter().take(TROUBLES_SHOWN) {
+            out.line(format_args!(
+                "  {}",
+                crate::utils::format::escaped_path(path)
+            ));
+        }
+        let more = paths.len().saturating_sub(TROUBLES_SHOWN);
+        if more > 0 {
+            out.line(format_args!("  (and {more} more)"));
+        }
+    }
+}
+
 fn print_report(out: &mut Output, name: &str, repair: bool, depth: Depth, report: &VerifyReport) {
     let packs = &report.pack_copies;
     if let Depth::Part(part) = depth
@@ -972,6 +993,7 @@ fn print_report(out: &mut Output, name: &str, repair: bool, depth: Depth, report
         ));
     }
     print_packs(out, name, repair, depth != Depth::Size, report, packs);
+    print_given_up(out, report);
     print_heads(out, report);
 }
 
@@ -1022,12 +1044,12 @@ fn protection_text(name: &str, report: &ProtectionReport) -> String {
     for destination in &report.destinations {
         let label = crate::utils::format::escaped_text(&destination.label);
         let said = match &destination.found {
-            Found::S3(marker, found) => {
+            Found::S3(found) => {
                 probed = true;
                 let _ = write!(
                     text,
                     "  {label}:\n{}",
-                    protection_lines(marker, found, destination.retention)
+                    protection_lines(found, destination.retention)
                 );
                 continue;
             }
@@ -1061,20 +1083,8 @@ fn protection_text(name: &str, report: &ProtectionReport) -> String {
 /// The lines of one S3 destination's report: how its marker was read, the
 /// bucket's default retention, what each probe was answered, the summary
 /// and what the probes left there.
-fn protection_lines(
-    marker: &MarkerRead,
-    found: &Protection,
-    retention: Option<Retention>,
-) -> String {
-    let marker = match marker {
-        MarkerRead::OnRecord => "read whole, the one on record".to_string(),
-        MarkerRead::OfItsLength(None) => {
-            "read whole, of a marker's length (not judged: there is no key cache)".to_string()
-        }
-        MarkerRead::OfItsLength(Some(why)) => {
-            format!("read whole, of a marker's length (not judged: {why})")
-        }
-    };
+fn protection_lines(found: &Protection, retention: Option<Retention>) -> String {
+    let marker = "read whole, of this backup and the destination on record";
     let configured = retention.map_or_else(
         || "none recorded: new objects inherit the bucket default, if any".to_string(),
         |retention| {
@@ -1122,7 +1132,6 @@ mod tests {
             create::{CreateBackupRequest, created as create},
             lock::CatalogLock,
             testing::TempRoot,
-            wkey,
         },
     };
     use anyhow::{Context, anyhow};
@@ -1183,8 +1192,7 @@ mod tests {
             ..report()
         };
         let told = first(&since);
-        assert!(told.starts_with("This catalog was recovered and has no publication credit"));
-        assert!(told.contains("was not checked"), "{told}");
+        assert!(told.starts_with("This catalog was recovered and has published nothing"));
         assert!(told.contains("`backup run t` or `backup verify t --repair`"));
         assert!(!told.contains("gone, damaged or older"), "{told}");
         assert!(!told.contains("can be recovered from there"), "{told}");
@@ -1193,6 +1201,7 @@ mod tests {
             unsettled_catalogs: vec!["/mnt/d: not what this catalog knows".into()],
             heads: vec![crate::engine::verify::HeadReport {
                 catalog_code: None,
+                signature_warning: None,
                 id: 0,
                 name: "/mnt/d".to_string(),
                 state: HeadState::Refused {
@@ -1238,12 +1247,12 @@ mod tests {
             "settle that first",
             "could not be looked at",
             "gone, damaged or older",
-            "no publication credit",
+            "has published nothing",
         ];
         assert!(firsts.iter().all(|what| at(what).is_some()), "{lines:?}");
         assert!(at("settle that first") < at("could not be looked at"));
         assert!(at("could not be looked at") < at("gone, damaged or older"));
-        assert!(at("gone, damaged or older") < at("no publication credit"));
+        assert!(at("gone, damaged or older") < at("has published nothing"));
         // A repair refuses a destination whose head is refused: its advice
         // says to settle the heads first.
         assert!(
@@ -1254,7 +1263,7 @@ mod tests {
         );
         let lack = lack_summary("t", false, false, &all).unwrap_or_default();
         assert!(
-            lack.contains("no publication credit at 1 destination(s) yet"),
+            lack.contains("has published nothing at 1 destination(s) since"),
             "{lack}"
         );
         assert!(lack.contains("once the heads above are settled"), "{lack}");
@@ -1282,6 +1291,9 @@ mod tests {
             retention_pending: Vec::new(),
             republished: Vec::new(),
             republish_requested: Vec::new(),
+            publication_notices: Vec::new(),
+            given_up: Vec::new(),
+            writer_file: WriterFile::Used,
             troubles: Sample::default(),
             unqueued_pack_reads: 0,
             scratch_warnings: Vec::new(),
@@ -1335,6 +1347,7 @@ mod tests {
         );
         let head = |state| HeadReport {
             catalog_code: None,
+            signature_warning: None,
             id: 0,
             name: "/mnt/a".to_string(),
             state,
@@ -1409,6 +1422,7 @@ mod tests {
         let lost = VerifyReport {
             heads: vec![HeadReport {
                 catalog_code: None,
+                signature_warning: None,
                 id: 0,
                 name: "/mnt/a".to_string(),
                 state: swapped,
@@ -1429,55 +1443,28 @@ mod tests {
         Ok(())
     }
 
-    /// Without a usable key cache each destination's line is short, and the
-    /// command fails once with what is missing and what writes it again (the
-    /// reason a cache there is refused told once, not per destination); it
-    /// is no trouble at the destinations.
+    /// A writer file that is there and cannot be used fails the check once,
+    /// with what to do about it; one that is missing (or this user cannot
+    /// read) is no failure, and the heads are checked by their signatures.
     #[test]
-    fn a_missing_key_cache_is_told_once() -> Result<()> {
-        use crate::engine::verify::HeadReport;
-        let head = |name: &str, why: Option<&str>| HeadReport {
-            catalog_code: None,
-            id: 0,
-            name: name.to_string(),
-            state: HeadState::NoKeyCache(why.map(str::to_string)),
-        };
-        assert_eq!(
-            head_line(&HeadState::NoKeyCache(None)),
-            "NOT CHECKED: no key cache"
-        );
-        // A cache that is there and refused is not told as missing.
-        assert_eq!(
-            head_line(&HeadState::NoKeyCache(Some(
-                "it is not a regular file".to_string()
-            ))),
-            "NOT CHECKED: invalid key cache (see below)"
-        );
+    fn an_unusable_writer_file_is_told_once() -> Result<()> {
+        assert_eq!(failure("t", false, false, &report()), None);
         let missing = VerifyReport {
-            heads: vec![head("/mnt/a", None), head("/mnt/b", None)],
+            writer_file: WriterFile::Missing,
             ..report()
         };
-        let said = failure("t", false, false, &missing).context("a check passed")?;
-        assert_eq!(
-            said,
-            "The marker and the newest head at 2 destination(s) were not checked: the key cache \
-             of \"t\" (`t.wkey` in the configuration directory) is missing or unusable.\nA \
-             command that asks for the recovery mnemonic writes it: `backup run t` or `backup \
-             verify t --repair`, both of which write to the destinations. `verify` itself \
-             writes none and stays read-only; the pack copies and the credited catalogs were \
-             checked without the key cache."
+        assert_eq!(failure("t", false, false, &missing), None);
+        let damaged = VerifyReport {
+            writer_file: WriterFile::Unusable("the file is damaged".to_string()),
+            ..report()
+        };
+        let said = failure("t", false, false, &damaged).context("a check passed")?;
+        assert_eq!(said.matches("the file is damaged").count(), 1, "{said}");
+        assert!(
+            said.contains("`t.writer` in the configuration directory"),
+            "{said}"
         );
-        let refused_one = "has to be corrected or removed before a command can write it again";
-        let open = "The key cache /c/t.wkey has group or other permissions set (mode 644)";
-        let refused = VerifyReport {
-            heads: vec![head("/mnt/a", Some(open)), head("/mnt/b", Some(open))],
-            ..report()
-        };
-        let said = failure("t", false, false, &refused).context("a check passed")?;
-        assert_eq!(said.matches(open).count(), 1, "{said}");
-        assert_eq!(said.matches(refused_one).count(), 1, "{said}");
-        assert!(said.contains("at 2 destination(s)"), "{said}");
-        assert!(!said.contains("could not be checked:"), "{said}");
+        assert!(said.contains("certificates and signatures"), "{said}");
         Ok(())
     }
 
@@ -1670,7 +1657,14 @@ mod tests {
         }
         assert_eq!(namespaces.len(), 2, "{namespaces:?}");
         for namespace in &namespaces {
-            assert!(namespace.join("heads").join("1").is_file());
+            // One term directory with the one head of the run.
+            let terms: Vec<_> = fs::read_dir(namespace.join("heads"))?
+                .map(|entry| Ok(entry?.path()))
+                .collect::<Result<_>>()?;
+            let [term] = terms.as_slice() else {
+                return Err(anyhow!("one term directory expected: {terms:?}"));
+            };
+            assert_eq!(fs::read_dir(term)?.count(), 1, "{term:?}");
             assert!(namespace.join("catalog-manifests").is_dir());
             assert!(namespace.join("catalog-pieces").is_dir());
         }
@@ -1725,38 +1719,25 @@ mod tests {
         Ok(GlobalArgs::new(&cfg, true))
     }
 
+    /// A writer file only its owner can read: another user who can read the
+    /// catalog checks the backup all the same, whoever owns the catalog,
+    /// and the heads are judged by their certificates and signatures.
     #[tokio::test]
     async fn private_key_cache_advice_depends_on_the_catalog_owner() -> Result<()> {
         use crate::engine::ownership::tests::run_as;
         use rustix::fs::{Uid, chown};
         use std::{os::unix::fs::PermissionsExt, path::Path};
 
-        const CHILD: &str = "BACKUP_TEST_PRIVATE_CACHE";
+        const CHILD: &str = "BACKUP_TEST_PRIVATE_WRITER";
         const READER: u32 = 65534;
         if let Some(dir) = std::env::var_os(CHILD) {
             let cfg = Path::new(&dir).join("cfg");
             let globals = GlobalArgs::new(&cfg, true);
-            let denied = handle(verify_action(false), &globals)
-                .await
-                .err()
-                .context("read root's private cache")?
-                .to_string();
-            assert!(!denied.contains("corrected or removed"), "{denied}");
-            if rustix::fs::stat(cfg.join("t.db"))?.st_uid == READER {
-                assert!(
-                    denied.contains("uid 0") && denied.contains("chown"),
-                    "{denied}"
-                );
-                assert!(!denied.contains("owner can run the check"), "{denied}");
-            } else {
-                assert!(
-                    denied.contains("could not be read by this user"),
-                    "{denied}"
-                );
-                assert!(denied.contains("owner can run the check"), "{denied}");
-                assert!(!denied.contains("chown"), "{denied}");
-            }
-            return Ok(());
+            assert!(
+                fs::read(cfg.join("t.writer")).is_err(),
+                "the writer file is readable"
+            );
+            return handle(verify_action(false), &globals).await;
         }
         if !rustix::process::geteuid().is_root() {
             return Ok(());
@@ -1780,8 +1761,10 @@ mod tests {
         Ok(())
     }
 
+    /// A writer file this user cannot read is no failure of a check: the
+    /// heads are checked by their certificates and signatures.
     #[tokio::test]
-    async fn unreadable_key_cache_directs_its_owner_to_check_access() -> Result<()> {
+    async fn an_unreadable_writer_file_is_no_failure_of_a_check() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         if rustix::process::geteuid().is_root() {
@@ -1789,59 +1772,49 @@ mod tests {
         }
         let tmp = TempRoot::new()?;
         let globals = cache_backup(&tmp)?;
-        let cache = wkey::wkey_path(&globals.home, "t");
-        fs::set_permissions(&cache, fs::Permissions::from_mode(0o000))?;
-        let denied = handle(verify_action(false), &globals)
-            .await
-            .err()
-            .context("read private cache")?
-            .to_string();
-        assert!(denied.contains("Check access:"), "{denied}");
-        assert!(
-            !denied.contains("could not be read by this user"),
-            "{denied}"
-        );
-        assert!(!denied.contains("owner can run the check"), "{denied}");
-        assert!(!denied.contains("corrected or removed"), "{denied}");
-        fs::set_permissions(&cache, fs::Permissions::from_mode(0o600))?;
+        let writer = globals.home.join("t.writer");
+        fs::set_permissions(&writer, fs::Permissions::from_mode(0o000))?;
+        let checked = handle(verify_action(false), &globals).await;
+        fs::set_permissions(&writer, fs::Permissions::from_mode(0o600))?;
+        checked
+    }
+
+    /// A writer file that is there and cannot be used (a link, a directory,
+    /// damaged bytes) fails a check, which tells that it has to be corrected
+    /// or removed; once it is right again the check passes.
+    #[tokio::test]
+    async fn only_an_invalid_writer_file_needs_correction() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let globals = cache_backup(&tmp)?;
+        let writer = globals.home.join("t.writer");
+        let good = globals.home.join("good");
+        fs::rename(&writer, &good)?;
+        std::os::unix::fs::symlink(&good, &writer)?;
+        needs_correction(&globals).await?;
+        fs::remove_file(&writer)?;
+        fs::create_dir(&writer)?;
+        needs_correction(&globals).await?;
+        fs::remove_dir(&writer)?;
+        fs::write(&writer, b"not a writer file\n")?;
+        needs_correction(&globals).await?;
+        fs::remove_file(&writer)?;
+        fs::rename(good, &writer)?;
         handle(verify_action(false), &globals).await
     }
 
-    #[tokio::test]
-    async fn only_an_invalid_key_cache_needs_correction() -> Result<()> {
-        let tmp = TempRoot::new()?;
-        let globals = cache_backup(&tmp)?;
-        let cache = wkey::wkey_path(&globals.home, "t");
-        let good = globals.home.join("good");
-        fs::rename(&cache, &good)?;
-        std::os::unix::fs::symlink(&good, &cache)?;
-        needs_correction(&globals, "not a regular file").await?;
-        fs::remove_file(&cache)?;
-        fs::create_dir(&cache)?;
-        needs_correction(&globals, "not a regular file").await?;
-        fs::remove_dir(&cache)?;
-        fs::rename(good, &cache)?;
-        fs::write(&cache, b"not a cache")?;
-        needs_correction(&globals, "damaged").await
-    }
-
-    async fn needs_correction(globals: &GlobalArgs, reason: &str) -> Result<()> {
+    async fn needs_correction(globals: &GlobalArgs) -> Result<()> {
         let invalid = handle(verify_action(false), globals)
             .await
             .err()
-            .context("accepted invalid cache")?
+            .context("accepted an invalid writer file")?
             .to_string();
-        assert!(invalid.contains(reason), "{invalid}");
-        assert!(
-            invalid.contains("has to be corrected or removed"),
-            "{invalid}"
-        );
-        assert!(!invalid.contains("owner can run the check"), "{invalid}");
+        assert!(invalid.contains("could not be used"), "{invalid}");
+        assert!(invalid.contains("correct or remove it"), "{invalid}");
         Ok(())
     }
 
     /// A repair fails while another command holds the lock, with the status for
-    /// "already running" and before the mnemonic is asked for; a check does not
+    /// "already running" and before the words are asked for; a check does not
     /// need the lock.
     #[tokio::test]
     async fn a_repair_fails_while_the_backup_is_locked() -> Result<()> {
@@ -1859,12 +1832,6 @@ mod tests {
             destinations: vec![dest.to_string_lossy().into_owned()],
         })?;
         let globals = GlobalArgs::new(&cfg, true);
-        // Without the key cache a repair has to ask for the mnemonic, which fails
-        // here: the test has no terminal. A repair that is refused never gets there.
-        let cache = wkey::wkey_path(&cfg, "t");
-        let cached = fs::read(&cache)?;
-        fs::remove_file(&cache)?;
-
         let _held = CatalogLock::try_acquire(&cfg, "t")?;
 
         let Err(err) = handle(verify_action(true), &globals).await else {
@@ -1872,9 +1839,7 @@ mod tests {
         };
         assert_eq!(exit::status(&err), exit::BUSY, "{err:#}");
 
-        // A check takes no lock; it judges the marker with the key cache.
-        fs::write(&cache, cached)?;
-        fs::set_permissions(&cache, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        // A check takes no lock.
         handle(verify_action(false), &globals).await?;
 
         Ok(())

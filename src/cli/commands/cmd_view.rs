@@ -7,8 +7,8 @@ pub fn command() -> Command {
         .visible_alias("browse")
         .about("Browse the backed-up file tree of a snapshot")
         .long_about(
-            "Browse the backed-up file tree of a snapshot. With --from, enter the founding \
-             recovery phrase, or your own recipient phrase with --reference. The catalog is \
+            "Browse the backed-up file tree of a snapshot. With --from, enter the 24 founding \
+             words, your own 24 words with --reference, or a browse credential for names only. The catalog is \
              fetched into private scratch and checked like `recover`. For longer work, use \
              `recover` into a separate configuration directory to avoid fetching the catalog \
              again for each command.",

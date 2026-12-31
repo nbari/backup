@@ -5,10 +5,10 @@ async fn recovered() -> Result<(Backup, PackHash, PathBuf)> {
     let backup = Backup::new(&[true])?;
     let pack = backup.history_with_mixed_pack().await?;
     let admin = backup.admin()?;
-    backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
-    let cfg = backup.recover_at(0, None).await?;
+    Box::pin(backup.stopped(Some(&admin), 2, Point::AfterHeads)).await?;
+    let cfg = Box::pin(backup.recover_at(0, None)).await?;
     let backup = Backup { cfg, ..backup };
-    backup.prune(Some(&admin), 0).await.0?;
+    Box::pin(backup.prune(Some(&admin), 0)).await.0?;
     Ok((backup, pack, admin))
 }
 
@@ -43,12 +43,12 @@ fn preview_orphans(backup: &Backup) -> Result<u64> {
 
 #[tokio::test]
 async fn live_prune_leaves_a_mixed_orphan_until_repair_supplies_survivors() -> Result<()> {
-    let (backup, original, admin) = recovered().await?;
+    let (backup, original, admin) = Box::pin(recovered()).await?;
     let catalog = backup.catalog()?;
     let survivor = counted_survivor(&backup, original)?;
     damage(&backup, true, survivor, true)?;
     catalog.record_pack_lost(survivor, dest(&catalog)?.id)?;
-    let (result, summary) = backup.prune(Some(&admin), 2).await;
+    let (result, summary) = Box::pin(backup.prune(Some(&admin), 2)).await;
     assert!(result.is_err());
     let summary = summary.context("summary")?;
     assert_eq!(summary.orphans.without_survivors, 1);
@@ -61,18 +61,18 @@ async fn live_prune_leaves_a_mixed_orphan_until_repair_supplies_survivors() -> R
     );
     assert_eq!(orphan_state(&backup, original)?, (true, 0));
     assert!(pack_exists(&backup, true, original)?);
-    let repaired = backup.repair().await?;
+    let repaired = Box::pin(backup.repair()).await?;
     assert_eq!((repaired.missing, repaired.from_unrecorded), (0, 1));
     assert!(pack_exists(&backup, true, original)?);
-    backup.prune(Some(&admin), 2).await.0?;
+    Box::pin(backup.prune(Some(&admin), 2)).await.0?;
     assert!(!pack_exists(&backup, true, original)?);
     reclaimed(&catalog, original)?;
-    backup.assert_kept(&backup.cfg).await
+    Box::pin(backup.assert_kept(&backup.cfg)).await
 }
 
 #[tokio::test]
 async fn live_prune_leaves_orphans_pinned_by_pack_intents() -> Result<()> {
-    let (backup, original, admin) = recovered().await?;
+    let (backup, original, admin) = Box::pin(recovered()).await?;
     let conn = backup.db()?;
     let catalog = backup.catalog()?;
     let id = dest(&catalog)?.id;
@@ -87,7 +87,7 @@ async fn live_prune_leaves_orphans_pinned_by_pack_intents() -> Result<()> {
         (req.method == "GET" && req.key == object).then(|| Reply::error(403, "AccessDenied").into())
     });
     assert_eq!(preview_orphans(&backup)?, 0);
-    let (result, summary) = backup.prune(Some(&admin), 2).await;
+    let (result, summary) = Box::pin(backup.prune(Some(&admin), 2)).await;
     assert!(result.is_err());
     assert!(
         summary
@@ -100,7 +100,7 @@ async fn live_prune_leaves_orphans_pinned_by_pack_intents() -> Result<()> {
     assert!(pack_exists(&backup, true, original)?);
     conn.execute("UPDATE WriteIntents SET state = 'conflict'", [])?;
     assert_eq!(preview_orphans(&backup)?, 0);
-    backup.prune(Some(&admin), 2).await.0?;
+    Box::pin(backup.prune(Some(&admin), 2)).await.0?;
     assert_eq!(orphan_state(&backup, original)?, (true, 0));
     assert!(pack_exists(&backup, true, original)?);
     conn.execute("DELETE FROM WriteIntents", [])?;
@@ -112,7 +112,7 @@ async fn live_prune_leaves_orphans_pinned_by_pack_intents() -> Result<()> {
         [hash],
     )?;
     assert_eq!(preview_orphans(&backup)?, 0);
-    backup.prune(Some(&admin), 2).await.0?;
+    Box::pin(backup.prune(Some(&admin), 2)).await.0?;
     assert_eq!(orphan_state(&backup, original)?, (true, 0));
     assert!(pack_exists(&backup, true, original)?);
     Ok(())
@@ -120,7 +120,7 @@ async fn live_prune_leaves_orphans_pinned_by_pack_intents() -> Result<()> {
 
 #[tokio::test]
 async fn live_prune_requires_a_complete_exact_inventory_for_orphans() -> Result<()> {
-    let (backup, original, admin) = recovered().await?;
+    let (backup, original, admin) = Box::pin(recovered()).await?;
     let prefix = backup.remote_object(0, "packs/")?;
     let lists = Arc::new(AtomicUsize::new(0));
     let attempts = lists.clone();
@@ -137,7 +137,7 @@ async fn live_prune_requires_a_complete_exact_inventory_for_orphans() -> Result<
     });
     assert_eq!(preview_orphans(&backup)?, 1);
     assert_eq!(lists.load(Relaxed), 0);
-    let (result, summary) = backup.prune(Some(&admin), 2).await;
+    let (result, summary) = Box::pin(backup.prune(Some(&admin), 2)).await;
     assert!(result.is_err());
     assert!(
         summary
@@ -157,16 +157,16 @@ async fn live_prune_requires_a_complete_exact_inventory_for_orphans() -> Result<
         .state()
         .objects
         .insert(name.clone(), b"short".to_vec());
-    let (result, summary) = backup.prune(Some(&admin), 2).await;
+    let (result, summary) = Box::pin(backup.prune(Some(&admin), 2)).await;
     result?;
     assert_eq!(summary.context("summary")?.orphans.unidentified, 1);
     assert_eq!(orphan_state(&backup, original)?, (true, 0));
     assert!(pack_exists(&backup, true, original)?);
 
     mock::shared().0.state().objects.remove(&name);
-    backup.prune(Some(&admin), 2).await.0?;
+    Box::pin(backup.prune(Some(&admin), 2)).await.0?;
     assert_eq!(orphan_state(&backup, original)?, (true, 0));
-    backup.repair().await?;
+    Box::pin(backup.repair()).await?;
     reclaimed(&backup.catalog()?, original)
 }
 
@@ -185,10 +185,10 @@ fn watch_creates(backup: &Backup) -> Result<Arc<AtomicUsize>> {
 
 #[tokio::test]
 async fn live_prune_resumes_an_orphan_retirement_with_fresh_proof() -> Result<()> {
-    let (backup, original, admin) = recovered().await?;
+    let (backup, original, admin) = Box::pin(recovered()).await?;
     let orphan_reads = survivor_gets(&backup, 0, original)?;
     assert_eq!(preview_orphans(&backup)?, 1);
-    let mark = backup.stopped(Some(&admin), 2, Point::AfterMark).await?;
+    let mark = Box::pin(backup.stopped(Some(&admin), 2, Point::AfterMark)).await?;
     assert_eq!(mark.versions, 0);
     let catalog = backup.catalog()?;
     assert_eq!(orphan_state(&backup, original)?, (false, 1));
@@ -204,15 +204,15 @@ async fn live_prune_resumes_an_orphan_retirement_with_fresh_proof() -> Result<()
     assert_eq!(generations, (next, next, next));
 
     let creates = watch_creates(&backup)?;
-    let repaired = backup.repair().await?;
+    let repaired = Box::pin(backup.repair()).await?;
     assert_eq!((repaired.missing, repaired.from_unrecorded), (0, 0));
     assert_eq!(creates.load(Relaxed), 0);
     assert!(pack_exists(&backup, true, original)?);
-    backup.assert_kept(&backup.cfg).await?;
+    Box::pin(backup.assert_kept(&backup.cfg)).await?;
 
     let survivor = counted_survivor(&backup, original)?;
     let reads = survivor_gets(&backup, 0, survivor)?;
-    backup.prune(Some(&admin), 0).await.0?;
+    Box::pin(backup.prune(Some(&admin), 0)).await.0?;
     assert!(
         reads.load(Relaxed) > 0,
         "retry skipped the counted survivor"
@@ -220,12 +220,12 @@ async fn live_prune_resumes_an_orphan_retirement_with_fresh_proof() -> Result<()
     assert_eq!(orphan_reads.load(Relaxed), 0);
     assert!(!pack_exists(&backup, true, original)?);
     reclaimed(&catalog, original)?;
-    backup.assert_kept(&backup.recover_at(0, None).await?).await
+    Box::pin(backup.assert_kept(&Box::pin(backup.recover_at(0, None)).await?)).await
 }
 
 #[tokio::test]
 async fn live_prune_records_no_orphan_copy_when_the_version_mark_fails() -> Result<()> {
-    let (backup, original, admin) = recovered().await?;
+    let (backup, original, admin) = Box::pin(recovered()).await?;
     let conn = backup.db()?;
     let record = |conn: &rusqlite::Connection| -> Result<(i64, i64, i64)> {
         Ok(conn.query_row(
@@ -241,7 +241,7 @@ async fn live_prune_records_no_orphan_copy_when_the_version_mark_fails() -> Resu
         "CREATE TRIGGER fail_mark BEFORE INSERT ON PrunedVersions
          BEGIN SELECT RAISE(ABORT, 'mark interrupted'); END;",
     )?;
-    let (result, _) = backup.prune(Some(&admin), 1).await;
+    let (result, _) = Box::pin(backup.prune(Some(&admin), 1)).await;
     assert!(result.is_err());
     assert_eq!(
         orphan_state(&backup, original)?,
@@ -250,7 +250,7 @@ async fn live_prune_records_no_orphan_copy_when_the_version_mark_fails() -> Resu
     );
     assert_eq!(record(&conn)?, before, "copies or barrier changed");
     conn.execute_batch("DROP TRIGGER fail_mark")?;
-    backup.prune(Some(&admin), 1).await.0?;
+    Box::pin(backup.prune(Some(&admin), 1)).await.0?;
     assert!(!pack_exists(&backup, true, original)?);
     Ok(())
 }
@@ -260,10 +260,13 @@ async fn live_prune_commits_retention_and_identified_orphan_copies_together() ->
     let backup = Backup::new(&[true, true])?;
     let original = backup.history_with_mixed_pack().await?;
     let admin = backup.admin()?;
-    backup.stopped(Some(&admin), 2, Point::AfterHeads).await?;
-    let cfg = backup.recover_at(0, None).await?;
+    Box::pin(backup.stopped(Some(&admin), 2, Point::AfterHeads)).await?;
+    let cfg = Box::pin(backup.recover_at(0, None)).await?;
     let backup = Backup { cfg, ..backup };
-    backup.prune(Some(&admin), 0).await.0?;
+    // The recovered catalog has a floor only where it was read; a run
+    // publishes at the other bucket too, and a prune is refused before that.
+    assert_eq!(Box::pin(backup.run()).await?, 4);
+    Box::pin(backup.prune(Some(&admin), 0)).await.0?;
     let catalog = backup.catalog()?;
     let first = dest(&catalog)?.id;
     assert_eq!(catalog.destinations()?.len(), 2);
@@ -284,7 +287,7 @@ async fn live_prune_commits_retention_and_identified_orphan_copies_together() ->
         "CREATE TRIGGER stop_orphan BEFORE UPDATE OF orphaned ON Packs WHEN NEW.orphaned = 0
          BEGIN SELECT RAISE(ABORT, 'stop orphan retirement'); END;",
     )?;
-    let (result, summary) = backup.prune(Some(&admin), 1).await;
+    let (result, summary) = Box::pin(backup.prune(Some(&admin), 1)).await;
     assert!(result.is_err());
     assert!(
         summary
@@ -300,8 +303,8 @@ async fn live_prune_commits_retention_and_identified_orphan_copies_together() ->
         .await?;
 
     conn.execute_batch("DROP TRIGGER stop_orphan")?;
-    let marked = backup.stopped(Some(&admin), 1, Point::AfterMark).await?;
-    assert_eq!(marked.versions, 1);
+    let marked = Box::pin(backup.stopped(Some(&admin), 1, Point::AfterMark)).await?;
+    assert_eq!(marked.versions, 2);
     assert!(select(&backup.cfg, "t", None, Some(2)).is_err());
     assert_eq!(orphan_state(&backup, original)?, (false, 1));
     let (id, retired): (i64, i64) = conn.query_row(
@@ -320,7 +323,7 @@ async fn live_prune_commits_retention_and_identified_orphan_copies_together() ->
         other_retirements > 1,
         "expired data and the orphan share the retirement generation"
     );
-    backup.prune(Some(&admin), 0).await.0?;
+    Box::pin(backup.prune(Some(&admin), 0)).await.0?;
     assert!(!pack_exists(&backup, true, original)?);
     reclaimed(&catalog, original)
 }

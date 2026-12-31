@@ -21,36 +21,37 @@ copies still get the usual reports. `1/1` follows the whole deep path.
 Part checks are read-only and supply no repair, seal, protection or
 publication credit.
 
-`verify` checks the credited head by digest always, and the manifest and
-mapped pieces (`check_credited`) by size with a read to confirm a mismatch,
-or by digest with `--deep` in every part. A check also judges the newest head
-at each destination with an identity (`verify::heads`): read-only, no writer lock,
-no mnemonic. It judges the marker first by admission's rule
-(`destination::marked_as_on_record`, with the key cache; `NotOnRecord` for a
-marker missing, of another length, not this backup's or another
-destination's: `HeadState::NotThisDestination`, its newest head not
-compared; the credited-head check is made as anywhere, and the summary tells
-to settle the marker before a repair), then the newest head, the key cache
-authenticating a newer one (without a usable key cache the destination is
-`HeadState::NoKeyCache`, told once in the summary, no trouble per
-destination), the floor reread around the look up
-to `PUBLISHED_TRIES` times. Not this destination, rolled back, replaced,
-newer, not a head or not checked fails the check; `verify` right after a
-recovery shows the source `as on record` (its head digest is the adopted
-floor) when it still shows the recovered head and its marker and head can
-be read, and still fails for want of credit until a run or repair admitted
-and published to every destination that owes it (after a recovery of an
-older `--generation`, the newer head still there is refused);
-a repair reports
-the generation on record at each destination it admitted. A check rereads the credit and pending evidence across a
-concurrent publication (`published_last`). Missing local state makes the
-check inconclusive and repair requests a fresh publication. An uncertain
-remote read preserves credit. On confirmed loss, `withdraw_credit` keeps
-the floor, withdraws credit and cancels pending attempts whose checked
-state cannot prove independence. Only acknowledgment of a fresh publication
-clears the fresh requirement. Repair checks marker-identified destinations
+`verify` compares the pinned destination marker and the selected head, and
+checks the credited manifest and mapped pieces (size normally, digest with
+`--deep` in every part). The head names the manifest and the manifest maps the
+two images; a plausible generation or matching length alone cannot admit a
+head. Compare the newest authenticated head against the floor and known
+publication evidence. Floor rollback, replacement, a fork, or another writer
+are not pack losses. When the newest good head is below the floor,
+`format1::Destination::below_floor` looks at the exact name of the head on
+record, for run, repair, prune and verify alike: other bytes there are a
+replaced head, confirmed absence a rollback, and an uncertain answer is told
+as such. All of them refuse. A read-only verification may report a signature warning
+when a separately trusted head tag verifies; a writer may not accept it.
+
+Read-only verification needs no recovery phrase and earns no credit. Repair
+admits destinations as a writer, reporting per-destination refusals even when
+other destinations succeed. If evidence changes across concurrent publication,
+recheck it. An uncertain read preserves recorded credit and copies. On confirmed loss, repair requests a fresh publication without lowering the
+floor. Only acknowledgement of a fresh publication clears the fresh requirement. Repair checks marker-identified destinations
 it refused through `identified_store`, and defers writes there until
 admission. `without_latest_catalog` checks the latest version by the seal rule.
+
+The structured verify report has its **own schema (1)**. It distinguishes
+`finished` (the check ran to the end) from `ok` (the verdict). Top-level
+`writer_file` is `used`, `missing` or `unusable`. Without the file a check
+uses public certificate and signature verification; an unusable file adds a
+trouble. A read-only trusted-tag exception records `signature_warning` on
+that destination and a trouble on the report, not a clean bill of health.
+`given_up` groups path samples by affected kept version; it is not a list of
+new physical losses discovered on this verify. A report that stopped after
+starting still contains the available results. [Verify JSON](../verifying.md#verify-json-report)
+documents the fields and their nullability.
 
 ## Status
 
@@ -77,7 +78,7 @@ the latest timestamp.
 under the readers' lock, and releases it before the concurrent disk space
 checks. The checks share a two-second deadline and an overdue check can
 outlive the report. S3 usage comes from recorded objects. The command
-uses no mnemonic or scratch, and leaves the catalog and key cache
+uses no mnemonic or scratch, and leaves the catalog and writer file
 unchanged (a first reader can create the empty `{name}.read` and SQLite's
 side files). Per
 destination it reports holding and the seal by the
@@ -90,11 +91,8 @@ enrolled all four coverage numbers are null in JSON, also where it holds the
 version on record (`DestinationStatus::can_hold_records`). Ok means at least
 one destination is configured, the latest completed version is sealed at
 every destination, none is refused by its record alone
-(`storage::refused_by_record`, the rule `Store::open` applies), none has a
-credit without matching evidence (`SqliteCatalog::credited_in`, as `verify`
-asks it), no destination has `publication_fresh` (stricter than `view`:
-credit stays on a distrusted catalog until `verify --repair`, and every call
-says so until a fresh publication is acknowledged), the version is not dated
+(`storage::refused_by_record`, the rule `Store::open` applies), no destination requires a
+fresh publication, the version is not dated
 more than `CLOCK_TOLERANCE` ahead of the clock, and it is not older than
 `--max-age`, and it has no unread roots other than entries that vanished
 between listing and lookup. The unread count and the JSON path sample
@@ -103,15 +101,14 @@ mounts retain a separate health reason. The latest version's torn count
 and path sample include both files that changed during this run's read
 (state 1) and files carried from a torn read (state 3). The metadata
 omission count covers entries in state 0 or 1 with an unavailable
-optional observation. On Linux that includes every entry in those two
-states because the writer leaves file flags out.
+optional observation.
 `--allow-behind` leaves these reasons in place. An ok backup exits 0.
 Otherwise status reports the reasons and exits 1. A floor
 with no credit and no retained head, in a catalog with a recovered
 publication, is told as not published since the recovery, not as a
 withdrawn credit. Text output escapes control characters
 (`utils::format::escaped_text`). `--json` is a versioned interface
-(`JSON_SCHEMA` 3) compared whole in a test. Count timed, overdue, held and
+(`JSON_SCHEMA` 4) compared whole in a test. Count timed, overdue, held and
 other pending deletes locally; canary waits appear only in prune.
 
 The catalog check reads one transaction and validates the version and
@@ -119,5 +116,14 @@ entry relations, end ordering, entry sizes, resolved paths, hard-link
 contents, name kinds and allocation marks. It also checks attribute sets,
 wraps and pack extents, and asks SQLite to check row constraints and
 foreign references. Verification and catalog recovery use the same check.
+Status schema 4 includes `given_up_paths` for the **latest** completed
+version, null when there is none. A nonempty count is a health reason;
+`--allow-behind` cannot waive it. `catalog` has distinct credited, floor,
+pending and recovered generations and the owed and fresh booleans. Do not
+infer a withdrawn credit from an empty credit alone.
+Report a version affected by accepted losses as **complete except N files
+given up**, never unqualified complete. Count distinct affected files,
+hard-link names and indirect attributes when identifying affected paths. A
+gap without a loss row is a failure, not an accepted loss.
 The status report includes the latest version's scan counters and a small
 sample of unread roots with their native error numbers.

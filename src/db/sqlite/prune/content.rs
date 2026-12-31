@@ -282,6 +282,9 @@ impl PlannedPrune {
                  SELECT live.content_id FROM mark.LiveContents AS live WHERE EXISTS (
                      SELECT 1 FROM ContentMap AS cc WHERE cc.content_id = live.content_id
                      AND NOT ({WITNESSES})
+                     AND NOT EXISTS(SELECT 1 FROM LostChunks l WHERE l.chunk_id=cc.chunk_id
+                         AND NOT EXISTS(SELECT 1 FROM Destinations d WHERE (?1 IS NULL OR d.dest_id=?1)
+                             AND NOT EXISTS(SELECT 1 FROM mark.Accepted a WHERE a.dest_id=d.dest_id AND a.chunk_id=l.chunk_id)))
                  )
              )
              SELECT k.version_id, p.path, e.name

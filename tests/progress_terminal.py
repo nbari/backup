@@ -22,6 +22,15 @@ PATIENCE = 180
 SCAN = CLEAR + b"Scan"
 
 
+def generated_words(stdout, stderr):
+    matches = re.findall(rb"^\[ (.*) \]$", stdout, re.M)
+    assert len(matches) == 1, "expected one bracketed phrase"
+    phrase, = matches
+    assert re.fullmatch(rb"[a-z]+(?: [a-z]+){23}", phrase), "expected 24 words"
+    assert stdout.count(phrase) == 1 and phrase not in stderr, "recovery words repeated"
+    return phrase
+
+
 class Terminal:
     def __init__(self, directory, argv, *, split=False, redirect=False,
                  term="xterm", background=False, ignore=False, extra=None,
@@ -32,6 +41,7 @@ class Terminal:
         self.out.write_bytes(b"")
         self.err.write_bytes(b"")
         self.seen = bytearray()
+        self.secrets = []
         self.deadline = time.monotonic() + PATIENCE
         self.pipe, writer = os.pipe() if blocked_pipe else (None, None)
         self.pid, self.master = pty.fork()
@@ -91,10 +101,16 @@ class Terminal:
         if not self.waited:
             os.waitpid(self.pid, 0)
 
+    def diagnostic(self, data):
+        data = bytes(data)
+        for phrase in self.secrets:
+            data = data.replace(phrase, b"[redacted]")
+        return data[-1000:]
+
     def read(self):
         remaining = max(0, self.deadline - time.monotonic())
         if not select.select([self.master], [], [], remaining)[0]:
-            raise AssertionError(f"timeout waiting on the PTY: {self.seen[-1000:]!r}")
+            raise AssertionError(f"timeout waiting on the PTY: {self.diagnostic(self.seen)!r}")
         try:
             data = os.read(self.master, 65536)
         except OSError as err:
@@ -106,10 +122,18 @@ class Terminal:
 
     def until(self, marker, after=0):
         while marker not in self.seen[after:]:
-            assert self.read(), f"did not see {marker!r}: {self.seen[-700:]!r}"
+            assert self.read(), f"did not see {marker!r}: {self.diagnostic(self.seen)!r}"
 
     def resize(self, columns):
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+
+    def send_secret(self, phrase):
+        # The prompt can arrive before the reader has disabled terminal echo.
+        while termios.tcgetattr(self.master)[3] & termios.ECHO:
+            assert time.monotonic() < self.deadline, "secret input did not disable echo"
+            time.sleep(0.005)
+        self.secrets.append(phrase)
+        self.send(phrase + b"\n")
 
     def send(self, text):
         os.write(self.master, text)
@@ -145,7 +169,13 @@ class Terminal:
         _, status = os.waitpid(self.pid, 0)
         self.waited = True
         actual = os.waitstatus_to_exitcode(status)
-        assert actual == expected, (actual, expected, bytes(self.seen[-1000:]), self.err.read_bytes()[-1000:])
+        stderr = self.err.read_bytes()
+        if self.secrets:
+            stdout = self.out.read_bytes()
+            assert not any(phrase in output for phrase in self.secrets
+                           for output in (self.seen, stderr, stdout)), "secret input was echoed"
+        assert actual == expected, (actual, expected, self.diagnostic(self.seen),
+                                    self.diagnostic(stderr))
         return bytes(self.seen)
 
 
@@ -175,7 +205,7 @@ def real_cli(binary, root, only=None):
 
     created = subprocess.run(cmd("new", "t", "-d", str(source), "-t", str(disk)),
                              capture_output=True, check=True)
-    phrase = re.search(rb"\[ ([a-z ]+) \]", created.stdout).group(1)
+    phrase = generated_words(created.stdout, created.stderr)
     subprocess.run(cmd("run", "t"), capture_output=True, check=True)
     run = ("run", "t", "--dry-run", "--rehash")
     for case, opts, args in [
@@ -235,9 +265,9 @@ def real_cli(binary, root, only=None):
         recovered = root / f"recover-{at_question}"
         recovered.mkdir(mode=0o700)
         with Terminal(root, cmd("recover", "t", "--from", str(disk), cfg=recovered)) as tty:
-            tty.until(b"mnemonic")
+            tty.until(b"24 founding recovery words")
             if at_question:
-                tty.send(phrase + b"\n")
+                tty.send_secret(phrase)
                 tty.until(b"Install it?")
                 if CLEAR in tty.seen:
                     cleared_before(bytes(tty.seen), b"Install it?")

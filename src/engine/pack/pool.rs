@@ -2,7 +2,7 @@
 
 use super::PackBuilder;
 use crate::{
-    db::sqlite::PackProposal,
+    db::sqlite::{PackProposal, format1::SessionSealer},
     storage::spool::{Scratch, Spooled},
     utils::chunk::ChunkHash,
 };
@@ -15,7 +15,6 @@ use std::{
     },
 };
 use tokio::sync::mpsc;
-use x25519_dalek::PublicKey;
 
 mod merge;
 
@@ -97,7 +96,7 @@ impl Drop for PackClaims {
 /// The receiver reports any loss after the writer drains the queue.
 pub(crate) struct PackPool {
     scratch: Scratch,
-    recipients: Arc<[PublicKey]>,
+    sessions: Arc<SessionSealer>,
     chunks: Arc<Chunks>,
     idle: Mutex<Vec<Option<PackBuilder>>>,
     finished: mpsc::Sender<FinishedPack>,
@@ -107,6 +106,7 @@ pub(crate) struct PackPool {
 
 impl PackPool {
     /// Set aside one worker per sealing task that can run concurrently.
+    /// Each new pack draws a fresh key from `sessions`.
     /// The writer drains the queue on its own task until `recv` returns
     /// `None`. A full queue blocks builders even when their packs spill.
     /// Once all file tasks return their workers, finish the pool and drop it
@@ -115,7 +115,7 @@ impl PackPool {
     /// Dropping the receiver lets blocked workers stop if the writer fails.
     pub(crate) fn new(
         scratch: Scratch,
-        recipients: Arc<[PublicKey]>,
+        sessions: Arc<SessionSealer>,
         workers: usize,
         queued: usize,
     ) -> (Arc<Self>, PackReceiver) {
@@ -124,7 +124,7 @@ impl PackPool {
         (
             Arc::new(Self {
                 scratch,
-                recipients,
+                sessions,
                 chunks: Arc::clone(&chunks),
                 idle: Mutex::new((0..workers).map(|_| None).collect()),
                 finished,
@@ -178,14 +178,14 @@ impl PackPool {
     }
 
     fn finish_builder(&self, mut builder: PackBuilder) -> Result<Option<FinishedPack>> {
-        if builder.entries.is_empty() {
+        if builder.is_empty() {
             return Ok(None);
         }
         let claims = PackClaims {
             chunks: Arc::clone(&self.chunks),
-            hashes: std::mem::take(&mut builder.chunks),
+            hashes: builder.take_chunks(),
         };
-        let (spool, proposal) = builder.finish(&self.recipients)?;
+        let (spool, proposal) = builder.finish()?;
         Ok(Some(FinishedPack {
             spool,
             proposal,
@@ -217,7 +217,7 @@ impl Drop for PackPool {
     fn drop(&mut self) {
         let idle = self.idle.get_mut().unwrap_or_else(PoisonError::into_inner);
         for builder in idle.iter().flatten() {
-            self.chunks.lose(&builder.chunks);
+            self.chunks.lose(builder.chunks());
         }
     }
 }
@@ -236,14 +236,13 @@ pub(crate) struct PackWorker {
 impl PackWorker {
     /// Check whether a new encoding is needed once the hash is claimed.
     /// Call from `spawn_blocking` or a dedicated thread only.
+    /// `hash` is the keyed chunk ID of `bytes`, computed by the caller.
     pub(crate) fn seal(
         &mut self,
         hash: ChunkHash,
         bytes: &[u8],
-        naming_key: &[u8; 32],
         needed: impl FnOnce(ChunkHash) -> Result<bool>,
     ) -> Result<()> {
-        debug_assert_eq!(hash, ChunkHash::of(bytes, naming_key));
         self.seal_or_backfill::<std::convert::Infallible>(hash, bytes, || {
             needed(hash).map(std::ops::ControlFlow::Continue)
         })?;
@@ -280,9 +279,9 @@ impl PackWorker {
     ) -> Result<()> {
         let active = match &mut *builder {
             Some(builder) => builder,
-            slot => slot.insert(PackBuilder::new(&pool.scratch)?),
+            slot => slot.insert(PackBuilder::new(&pool.scratch, pool.sessions.pack_key()?)?),
         };
-        let full = active.push_hashed(bytes, claim.hash)?;
+        let full = active.push(bytes, claim.hash)?;
         #[cfg(test)]
         let full = full || pool.test_queue_full.is_some();
         if full {
@@ -331,7 +330,7 @@ impl PackWorker {
 impl Drop for PackWorker {
     fn drop(&mut self) {
         if let Some(builder) = self.builder.take() {
-            self.pool.chunks.lose(&builder.chunks);
+            self.pool.chunks.lose(builder.chunks());
         }
         if self.settled {
             return;

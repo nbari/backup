@@ -90,6 +90,11 @@ pub struct CatalogLock {
     file: File,
     /// Only the exceptional rollback path keeps the reader gate for the command.
     pub(crate) rollback_gate: std::sync::OnceLock<std::sync::Arc<HeldLock>>,
+    /// The buckets the command holding the lock has probed.
+    pub(crate) create_proofs: crate::storage::s3::CreateProofs,
+    /// The S3 configuration a prune was given: what it publishes goes with
+    /// the same key as its deletes, and never with the everyday one.
+    pub(crate) s3_admin: std::sync::OnceLock<PathBuf>,
     /// The process that took the lock.
     owner: u32,
 }
@@ -246,6 +251,8 @@ impl CatalogLock {
             file,
             owner: std::process::id(),
             rollback_gate: std::sync::OnceLock::new(),
+            create_proofs: crate::storage::s3::CreateProofs::default(),
+            s3_admin: std::sync::OnceLock::new(),
         })
     }
 

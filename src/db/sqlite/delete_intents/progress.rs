@@ -58,6 +58,7 @@ pub(super) fn decode(row: &Row<'_>) -> Result<DeleteIntent> {
         receipt: row.get("receipt")?,
         name: row.get("name")?,
         key: key(
+            row.get_ref("name")?.as_str()?,
             row.get_ref("kind")?.as_str()?,
             row.get("hash")?,
             row.get("object_len")?,

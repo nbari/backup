@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use backup::{
     db::sqlite::SqliteCatalog,
-    engine::{lock::CatalogLock, wkey},
+    engine::lock::CatalogLock,
+    format1::text::{CatalogCode, KeyFile},
     storage::DestinationKind,
-    utils::{catalog_code::CatalogCode, format::escaped_path, hash::blake3_keyed_bytes},
+    utils::format::escaped_path,
 };
 use serde_json::{Value, json};
 use std::{
@@ -126,11 +127,11 @@ fn field<'a>(value: &'a Value, pointer: &str) -> Result<&'a Value> {
 }
 
 fn catalog_code(report: &Value, destination: usize) -> Result<CatalogCode> {
-    CatalogCode::parse(
+    Ok(CatalogCode::parse(
         field(report, &format!("/destinations/{destination}/catalog_code"))?
             .as_str()
             .context("expected a catalog code")?,
-    )
+    )?)
 }
 
 fn only_entry(directory: &Path) -> Result<PathBuf> {
@@ -251,7 +252,8 @@ fn version_settings_and_read_dates_use_the_normal_commands() -> Result<()> {
     status(&view, 0)?;
     let view = String::from_utf8(view.stdout)?;
     assert!(view.contains("Label: keep this") && view.lines().any(|line| line == "Pinned"));
-    let after = object(&fx.run(&["status", "t", "--json"])?, 1)?;
+    let after = object(&fx.run(&["status", "t", "--json"])?, 0)?;
+    assert_eq!(field(&after, "/destinations/0/sealed_latest")?, true);
     assert_eq!(field(&after, "/history/label")?, "keep this");
     assert_eq!(field(&after, "/history/pinned")?, true);
     assert!(field(&after, "/destinations/0/oldest_full_read_unix")?.is_i64());
@@ -286,7 +288,7 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
         *time = json!("timestamp");
     }
     let code = catalog_code(&report, 0)?;
-    assert_eq!(code.generation().get(), 1);
+    assert_eq!(code.generation.get(), 1);
     let capacity = report
         .pointer_mut("/destinations/0/capacity")
         .context("capacity")?;
@@ -312,7 +314,7 @@ fn run_json_golden_and_exit_parity() -> Result<()> {
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "state": "stored", "packs_stored": 1,
                 "holds_latest": true, "sealed_latest": true, "floor_generation": 1,
-                "latest_sealed_version": 1, "reason": null, "catalog_code": code.to_string(),
+                "latest_sealed_version": 1, "reason": null, "catalog_code": code.to_text()?,
                 "capacity": "live measurement",
             }],
         })
@@ -478,8 +480,13 @@ fn run_keeps_a_named_file_in_a_tagged_cache_and_its_outside_hard_link() -> Resul
     assert!(after.iter().any(|entry| entry.path == tag));
     assert!(!after.iter().any(|entry| entry.path == payload));
     assert!(after.contains(inside) && after.contains(outside));
-    let keys = wkey::load_keys(&fx.config, "t", &catalog.public_key()?)?.context("key cache")?;
-    assert_eq!(inside.hash, blake3_keyed_bytes(FILE, &keys.naming_key));
+    let writer = KeyFile::load(&fx.config.join("t.writer"))?;
+    let chunk = writer
+        .current()
+        .backup_keys()
+        .chunk_id_key()?
+        .identify(FILE);
+    assert_eq!(inside.hash.to_hex(), chunk.to_hex().as_str());
     assert_eq!(inside.size, u64::try_from(FILE.len())?);
     assert_eq!(outside.hash, inside.hash);
     Ok(())
@@ -1013,14 +1020,14 @@ fn a_failed_destination_and_an_absent_disk_have_different_results() -> Result<()
     ] {
         status(&fx.run(args)?, 1)?;
         let report = object(&fx.command().args(args).arg("--json").output()?, 1)?;
-        assert_unexamined(&report, 0, "Disk destination is absent")?;
+        assert_unexamined(&report, 0, "Disk destination is absent", None)?;
         assert_eq!(field(&report, "/destinations/1/packs/checked")?, 1);
     }
 
     fs::rename(remaining, fx.tmp.path().join("remaining-away"))?;
     let report = object(&fx.run(&["verify", "t", "--deep", "--json"])?, 1)?;
-    assert_unexamined(&report, 0, "Disk destination is absent")?;
-    assert_unexamined(&report, 1, "Disk destination is absent")?;
+    assert_unexamined(&report, 0, "Disk destination is absent", None)?;
+    assert_unexamined(&report, 1, "Disk destination is absent", None)?;
     let report = object(&fx.run(&["run", "t", "--allow-absent", "--json"])?, 1)?;
     assert_eq!(
         field(&report, "/reasons")?,
@@ -1282,6 +1289,11 @@ fn assert_unreadable_report(
     assert_eq!(field(&object(json_run, 0)?, "/unreadable_paths")?, &paths);
     let report = object(&fx.run(&["status", "t", "--json", "--max-age", "1h"])?, 1)?;
     assert_eq!(field(&report, "/schema")?, 3);
+    assert_eq!(
+        field(&report, "/destinations/0/catalog/credit_withdrawn")?,
+        false
+    );
+    assert_eq!(field(&report, "/given_up_paths")?, &sample(&[]));
     assert_eq!(field(&report, "/unreadable_paths")?, &paths);
     let reasons = field(&report, "/reasons")?.as_array().context("reasons")?;
     assert_eq!(reasons.len(), 1 + usize::from(mount.is_some()));
@@ -1418,12 +1430,12 @@ fn verify_json_golden() -> Result<()> {
         report,
         json!({
             "schema": 1, "name": "t", "ok": true, "finished": true, "reasons": [], "depth": "size",
-            "part": null, "partial": false, "repair": false,
+            "part": null, "partial": false, "repair": false, "writer_file": "used", "given_up": [],
             "troubles": 0, "unqueued_pack_reads": 0, "unrecoverable_contents": null, "unreadable_sources": null,
             "destinations": [{
                 "id": 1, "label": disk, "kind": "filesystem", "refused": false,
                 "state": "stored", "latest_sealed_version": 1,
-                "reason": null, "owed_chunks": 0, "catalog_code": code.to_string(),
+                "reason": null, "owed_chunks": 0, "catalog_code": code.to_text()?, "signature_warning": null,
                 "packs": {"checked": 1, "size_only": {"copies": 1, "bytes": bytes},
                     "read": {"copies": 0, "bytes": 0}, "issues": no_issues(), "repaired": null},
                 "catalog": {"head": "current", "generation": 1, "checked": checked,
@@ -1591,7 +1603,7 @@ fn json_preflight_failures_match_text_and_produce_no_document() -> Result<()> {
         assert!(output.stdout.is_empty(), "{output:?}");
     }
     drop(lock);
-    fs::write(fx.config.join("t.wkey"), b"invalid key cache")?;
+    fs::write(fx.config.join("t.writer"), b"invalid writer file")?;
     for args in [&["run", "t"][..], &["verify", "t", "--repair"]] {
         status(&fx.run(args)?, 1)?;
         let output = fx.command().args(args).arg("--json").output()?;
@@ -1610,10 +1622,22 @@ fn json_preflight_failures_match_text_and_produce_no_document() -> Result<()> {
     Ok(())
 }
 
-fn assert_unexamined(document: &Value, id: usize, reason: &str) -> Result<()> {
+fn assert_unexamined(document: &Value, id: usize, reason: &str, head: Option<&str>) -> Result<()> {
     let site = field(document, &format!("/destinations/{id}"))?;
     assert_eq!(field(site, "/reason")?, reason);
-    for pointer in ["/packs", "/owed_chunks", "/catalog", "/catalog_code"] {
+    let catalog = head.map(|head| {
+        json!({
+            "head": head, "generation": null, "checked": null, "issues": null,
+            "republished": null, "gap": null,
+        })
+    });
+    assert_eq!(field(site, "/catalog")?, &json!(catalog));
+    for pointer in [
+        "/packs",
+        "/owed_chunks",
+        "/catalog_code",
+        "/signature_warning",
+    ] {
         assert_eq!(field(site, pointer)?, &Value::Null, "{site}");
     }
     Ok(())
@@ -1647,7 +1671,7 @@ fn publication_failure_reports_the_already_committed_version() -> Result<()> {
     let fx = Backup::new("file".into(), 1)?;
     let connection = rusqlite::Connection::open(fx.config.join("t.db"))?;
     connection.execute_batch(
-        "CREATE TRIGGER reject_publication BEFORE INSERT ON Publications
+        "CREATE TRIGGER reject_publication BEFORE INSERT ON Format1Publications
          BEGIN SELECT RAISE(ABORT, 'injected publication error'); END;",
     )?;
     drop(connection);
@@ -1697,7 +1721,7 @@ fn detached_destination_has_no_observations() -> Result<()> {
     assert_eq!(field(&run, "/destinations/0/holds_latest")?, &Value::Null);
     assert_eq!(field(&run, "/destinations/0/sealed_latest")?, &Value::Null);
     let verify = object(&fx.run(&["verify", "t", "--json"])?, 0)?;
-    assert_unexamined(&verify, 0, "Destination is detached")?;
+    assert_unexamined(&verify, 0, "Destination is detached", None)?;
     assert_eq!(field(&verify, "/destinations/0/refused")?, false);
     assert_eq!(field(&verify, "/destinations/0/kind")?, "detached");
     assert_eq!(field(&verify, "/destinations/0/state")?, "detached");
@@ -1732,12 +1756,13 @@ fn verify_explains_publication_gaps_at_a_behind_destination() -> Result<()> {
     assert_eq!(field(&report, "/destinations/0/latest_sealed_version")?, 1);
     assert_eq!(field(&report, "/destinations/1/state")?, "stored");
     assert_eq!(field(&report, "/destinations/1/latest_sealed_version")?, 2);
-    let key = fx.config.join("t.wkey");
-    let held_key = fx.config.join("saved.wkey");
+    let key = fx.config.join("t.writer");
+    let held_key = fx.config.join("saved.writer");
     fs::rename(&key, &held_key)?;
     let report = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
-    assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "unreached");
-    assert_eq!(field(&report, "/destinations/0/state")?, &Value::Null);
+    assert_eq!(field(&report, "/writer_file")?, "missing");
+    assert_eq!(field(&report, "/destinations/0/catalog/gap")?, "unsealed");
+    assert_eq!(field(&report, "/destinations/0/state")?, "behind");
     assert_eq!(field(&report, "/destinations/0/latest_sealed_version")?, 1);
     fs::rename(held_key, key)?;
 
@@ -1760,10 +1785,16 @@ fn verify_explains_publication_gaps_at_a_behind_destination() -> Result<()> {
         &repaired,
         0,
         "Destination marker does not match the catalog",
+        Some("not_admitted"),
     )?;
     fs::remove_file(marker)?;
     let repaired = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
-    assert_unexamined(&repaired, 0, "Destination marker is missing")?;
+    assert_unexamined(
+        &repaired,
+        0,
+        "Destination marker is missing",
+        Some("not_admitted"),
+    )?;
     Ok(())
 }
 
@@ -1782,7 +1813,7 @@ fn stale_catalog_refuses_a_known_destination_with_a_newer_head() -> Result<()> {
     )?;
     drop(catalog);
     fs::set_permissions(db, fs::Permissions::from_mode(0o600))?;
-    fs::copy(fx.config.join("t.wkey"), stale.join("t.wkey"))?;
+    fs::copy(fx.config.join("t.writer"), stale.join("t.writer"))?;
     status(&fx.run(&["run", "t"])?, 0)?;
 
     status(&command(&stale).args(["verify", "t"]).output()?, 1)?;
@@ -1823,8 +1854,8 @@ fn catalog_codes_are_grouped_by_publication_in_text() -> Result<()> {
     let verify = fx.run(&["verify", "t"])?;
     status(&verify, 0)?;
     let json = object(&fx.run(&["verify", "t", "--json"])?, 0)?;
-    let first = catalog_code(&json, 0)?;
-    assert_eq!(catalog_code(&json, 1)?, first);
+    let first = catalog_code(&json, 0)?.to_text()?;
+    assert_eq!(catalog_code(&json, 1)?.to_text()?, first);
     let line = format!(
         "Catalog code {first} ({}, {})",
         escaped_path(one),
@@ -1850,8 +1881,9 @@ fn catalog_codes_are_grouped_by_publication_in_text() -> Result<()> {
     fs::rename(away, two)?;
     let json = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
     let second = catalog_code(&json, 0)?;
-    assert_eq!(second.generation().get(), 2);
-    assert_eq!(catalog_code(&json, 1)?, first);
+    assert_eq!(second.generation.get(), 2);
+    let second = second.to_text()?;
+    assert_eq!(catalog_code(&json, 1)?.to_text()?, first);
     let text = fx.run(&["verify", "t"])?;
     status(&text, 1)?;
     let text = String::from_utf8(text.stdout)?;
@@ -1864,14 +1896,13 @@ fn catalog_codes_are_grouped_by_publication_in_text() -> Result<()> {
 fn verify_omits_the_code_of_an_unconfirmed_head() -> Result<()> {
     let fx = Backup::new("file".into(), 1)?;
     let run = object(&fx.run(&["run", "t", "--json"])?, 0)?;
-    let code = catalog_code(&run, 0)?.to_string();
+    let code = catalog_code(&run, 0)?.to_text()?;
     // Simulate admission having recorded the tip, before the pending
     // publication was acknowledged and granted credit.
     let catalog = rusqlite::Connection::open(fx.config.join("t.db"))?;
     catalog.execute_batch(
-        "UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL;
-         UPDATE PublicationHeads SET state = 'pending', retained = 0;
-         UPDATE Publications SET state = 'pending';",
+        "UPDATE Format1PublicationHeads SET state = 'pending';
+         UPDATE Format1Publications SET acknowledged = 0;",
     )?;
     drop(catalog);
     let report = fx.run(&["verify", "t", "--json"])?;
@@ -1904,24 +1935,26 @@ fn verify_omits_the_code_of_an_unconfirmed_head() -> Result<()> {
 }
 
 #[test]
-fn missing_local_publication_state_explains_an_inconclusive_check() -> Result<()> {
+fn a_retained_head_without_manifest_coverage_refuses_before_reporting() -> Result<()> {
     let fx = Backup::new("file".into(), 1)?;
     status(&fx.run(&["run", "t"])?, 0)?;
-    fs::remove_file(fx.config.join(".t.publish/1.1.state"))?;
-    status(&fx.run(&["verify", "t"])?, 1)?;
-    let verify = object(&fx.run(&["verify", "t", "--json"])?, 1)?;
-    assert_eq!(field(&verify, "/destinations/0/catalog/head")?, "current");
-    assert_eq!(field(&verify, "/destinations/0/catalog/gap")?, &Value::Null);
+    let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
     assert_eq!(
-        field(&verify, "/destinations/0/reason")?,
-        "Local publication state is missing or invalid"
+        db.execute("DELETE FROM CatalogObjects WHERE kind='manifest'", [])?,
+        1
     );
-    assert!(
-        field(&verify, "/reasons")?
-            .as_array()
-            .context("reasons")?
-            .contains(&json!("Local publication state is missing or invalid"))
-    );
+    drop(db);
+    for flags in [&[][..], &["--json"][..]] {
+        let output = fx.command().args(["verify", "t"]).args(flags).output()?;
+        status(&output, 1)?;
+        assert!(output.stdout.is_empty(), "verification never started");
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("Catalog check failed"), "{error}");
+        assert!(
+            error.contains("A retained head lacks matching catalog manifest coverage"),
+            "{error}"
+        );
+    }
     Ok(())
 }
 
@@ -1932,8 +1965,25 @@ fn repair_clears_the_reason_where_publication_succeeds() -> Result<()> {
     let [disk, _] = fx.disks.as_slice() else {
         anyhow::bail!("two disks expected")
     };
-    let state = fx.config.join(".t.publish");
-    fs::rename(&state, fx.config.join("saved-state"))?;
+    let lose_manifests = || -> Result<()> {
+        let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
+        for target in &fx.disks {
+            let hash: String = db.query_one(
+                "SELECT lower(hex(o.hash)) FROM CatalogObjects o JOIN Destinations d USING(dest_id)
+                 WHERE d.target=?1 AND o.kind='manifest' AND o.first_gen=d.floor_gen",
+                [target.to_str().context("disk destination")?],
+                |row| row.get(0),
+            )?;
+            fs::remove_file(
+                only_entry(target)?
+                    .join("catalog-manifests")
+                    .join(hash.get(..2).context("manifest shard")?)
+                    .join(hash),
+            )?;
+        }
+        Ok(())
+    };
+    lose_manifests()?;
     let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 0)?;
     for index in 0..2 {
         let site = field(&report, &format!("/destinations/{index}"))?;
@@ -1941,10 +1991,10 @@ fn repair_clears_the_reason_where_publication_succeeds() -> Result<()> {
         assert_eq!(field(site, "/reason")?, &Value::Null);
     }
 
-    fs::rename(state, fx.config.join("saved-state-after-repair"))?;
+    lose_manifests()?;
     fs::rename(disk, fx.tmp.path().join("away"))?;
     let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
-    assert_unexamined(&report, 0, "Disk destination is absent")?;
+    assert_unexamined(&report, 0, "Disk destination is absent", None)?;
     assert_eq!(field(&report, "/destinations/1/catalog/generation")?, 3);
     assert_eq!(field(&report, "/destinations/1/reason")?, &Value::Null);
     assert_eq!(
@@ -1978,6 +2028,7 @@ fn repair_without_an_admitted_destination_has_no_source_counts() -> Result<()> {
             &report,
             index,
             "Destination marker does not match the catalog",
+            Some("not_admitted"),
         )?;
     }
     assert_eq!(field(&report, "/unrecoverable_contents")?, &Value::Null);
@@ -2234,10 +2285,11 @@ async fn verify_distinguishes_recovery_and_retention_gaps() -> Result<()> {
         "unpublished_since_recovery"
     );
     assert_eq!(field(&report, "/destinations/0/catalog/head")?, "current");
-    assert_eq!(
-        field(&report, "/destinations/0/catalog/checked")?,
-        &Value::Null
-    );
+    let namespace = only_entry(&disk)?;
+    let checked = 1
+        + file_count(&namespace.join("catalog-pieces"))?
+        + file_count(&namespace.join("catalog-manifests"))?;
+    assert_eq!(field(&report, "/destinations/0/catalog/checked")?, checked);
 
     let connection = rusqlite::Connection::open(original.join("t.db"))?;
     connection.execute(

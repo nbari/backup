@@ -121,16 +121,11 @@ generation_of() {
   sed -n "s|^  ${target}: .*catalog generation \([0-9][0-9]*\)$|\1|p" "$1"
 }
 
-# What a command printed, never with the mnemonic in it.
-shown() {
-  sed "s/$phrase/[the mnemonic]/g" "$1"
-}
-
 cfg="$work/cfg"
 mkdir -p "$cfg"
 phrase="$("$bin" -c "$cfg" new e2e -d "$src" -t "$work/disk" -t "$target" |
   sed -n 's/^\[ \(.*\) \]$/\1/p')"
-[[ "$(wc -w <<<"$phrase")" -eq 12 ]] || fail "new printed no recovery phrase"
+[[ "$phrase" =~ ^[a-z]+(\ [a-z]+){23}$ ]] || fail "new did not print one 24-word phrase"
 
 "$bin" -c "$cfg" run e2e >"$work/first-run.log"
 grep -Eq "^Stored [1-9][0-9]* pack\(s\)\." "$work/first-run.log" ||
@@ -173,7 +168,7 @@ grep -q "^  ${target}: .*version 2 can be recovered from here alone" "$work/run.
 reached="$(generation_of "$work/run.log")"
 [[ "$reached" == 2 ]] || fail "the run printed no catalog generation: $(cat "$work/run.log")"
 code_line="$(grep '^Catalog code ' "$work/run.log" | grep -F " ($target)" || true)"
-if [[ ! "$code_line" =~ ^Catalog\ code\ (backup-catalog-${reached}-[0-9a-f]{40})\  ]]; then
+if [[ ! "$code_line" =~ ^Catalog\ code\ (backup-catalog-${reached}-([a-z2-7]{4}-){13}[a-z2-7]{4})\  ]]; then
   fail "the run printed no catalog code for generation $reached: $(shown "$work/run.log")"
 fi
 code="${BASH_REMATCH[1]}"
@@ -226,7 +221,7 @@ printf 'first\n' >"$src/dir/changed.txt"
 head -c $((3 * 1024 * 1024)) /dev/urandom >"$src/dir/random.bin"
 phrase="$("$bin" -c "$cfg" new added -d "$src" -t "$second/disk" |
   sed -n 's/^\[ \(.*\) \]$/\1/p')"
-[[ "$(wc -w <<<"$phrase")" -eq 12 ]] || fail "new printed no recovery phrase"
+[[ "$phrase" =~ ^[a-z]+(\ [a-z]+){23}$ ]] || fail "new did not print one 24-word phrase"
 "$bin" -c "$cfg" -q run added
 rm "$src/gone.txt"
 printf 'second\n' >"$src/dir/changed.txt"
@@ -292,9 +287,10 @@ data[-1] ^= 1
 pack.write_bytes(data)
 PY
 bucket="${BACKUP_TEST_S3_ENDPOINT%/}/$BACKUP_TEST_S3_BUCKET"
+printf 'user = "%s:%s"\n' "$BACKUP_TEST_S3_KEY" "$BACKUP_TEST_S3_SECRET" >"$work/e2e.curl"
 s3_request() {
   curl --silent --show-error --fail --aws-sigv4 aws:amz:us-east-1:s3 \
-    --user "$BACKUP_TEST_S3_KEY:$BACKUP_TEST_S3_SECRET" "$@"
+    -K "$work/e2e.curl" "$@"
 }
 s3_request --upload-file "$pack" "$bucket/$damage_prefix/${pack#"$third/disk/"}"
 disk_checksums() {

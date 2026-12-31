@@ -376,7 +376,7 @@ async fn a_selected_set_id_does_not_adopt_reused_catalog_bytes() -> Result<()> {
     let out = fx.out("pinned");
     let report = restore(
         selection,
-        &fx.mnemonic,
+        fx.words()?,
         &RestoreOptions {
             temp_dir: None,
             into: out.clone(),

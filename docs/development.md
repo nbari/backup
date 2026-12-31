@@ -21,7 +21,7 @@ object repositories only; metadata should remain the source of truth.
 ## Platform support
 
 `backup` targets **unix only — Linux, macOS, and FreeBSD**. It uses owner-only
-permissions for the key cache and local publication directory, and unix file
+permissions for the writer file and local publication directory, and unix file
 and directory handling at the destinations and in a restore. Windows users
 can run it under WSL.
 
@@ -36,7 +36,7 @@ cargo test
 The project uses Rust 2024 and strict lint settings. Warnings, `unwrap()`,
 `expect()`, panics, unchecked indexing, and large stack arrays are denied.
 
-The format 1 key and credential module is in `src/format1`. Its tests run
+The format 1 credential, object and image codec module is in `src/format1`. Its tests run
 with the library tests and use the [format 1 vectors](../tests/fixtures/format1/README.md)
 included in the crate archive. The [standalone fuzz crate](../fuzz/README.md)
 holds the parser targets and seeds and runs separately.
@@ -125,6 +125,9 @@ as part of releasing the next catalog format.
    verify deeply, then recover and restore from S3 alone.
 
 ### Diagnostics
+
+Debug builds compile the dependencies with optimization (`[profile.dev.package."*"]`
+in `Cargo.toml`): the signatures and keys are many times slower without it.
 
 Diagnostic tracing is disabled by default. Use `RUST_LOG`, for example
 `RUST_LOG=backup=debug cargo run -- run mybackup`, when debugging internals.

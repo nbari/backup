@@ -9,6 +9,8 @@ async fn refused_mfa_and_hidden_head_fail_json_even_without_work() -> Result<()>
     let bad = serve(&fx, |_, _| None);
     let mfa = Arc::new(AtomicUsize::new(1));
     let required = mfa.clone();
+    let physical = fx.head_name(1)?;
+    let hidden_name = physical.clone();
     shared().0.add_hook(move |r, _| {
         if !signed_by(r, &admin) {
             return None;
@@ -27,7 +29,7 @@ async fn refused_mfa_and_hidden_head_fail_json_even_without_work() -> Result<()>
         }
         if r.query.contains_key("versions") {
             let prefix = r.query.get("prefix")?;
-            return Some(page(prefix, &marker(&format!("{prefix}1"), "hidden", true)));
+            return Some(page(prefix, &marker(&hidden_name, "hidden", true)));
         }
         None
     });
@@ -45,7 +47,7 @@ async fn refused_mfa_and_hidden_head_fail_json_even_without_work() -> Result<()>
             && hidden
                 .get("error")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| s.contains("heads/1"))
+                .is_some_and(|s| s.contains(&physical))
             && !fx.staging().exists()
             && traffic.writes.load(Ordering::Relaxed) == 0
             && bad.load(Ordering::Relaxed) == 0,

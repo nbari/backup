@@ -12,7 +12,7 @@ already local. Terminal prompts ran under `script`; the words are not recorded h
 | Typed | What came back / what was unclear |
 | --- | --- |
 | `s3m cb s3://lab/n68-demo` | `Bucket name missing, expected format: <s3 provider>/<bucket name>`. The bucket creation command takes `s3m cb lab/n68-demo`, unlike backup's S3 target syntax. The minimal Debian image also needed a CA bundle before that command would run, even for the loopback endpoint. |
-| `backup new demo -d "$HOME/source" -t /work/archive -t s3://lab/n68-demo/walkthrough` | Printed 12 words and “Please write this down and store it in a safe place.” No next command, off-machine instruction, or rehearsal was shown. It now says to keep the words off the machine, and that nobody can restore without them. |
+| `backup new demo -d "$HOME/source" -t /work/archive -t s3://lab/n68-demo/walkthrough` | Printed the phrase and “Please write this down and store it in a safe place.” No next command, off-machine instruction, or rehearsal was shown. It now says to keep the words off the machine, and that nobody can restore without them. |
 | `backup run demo` | Version 1, one pack, and “version 1 can be recovered from here alone, catalog generation 1” at both destinations. No phrase was needed for a routine run. |
 | `backup status demo` | `Backup "demo": ok`, then `held, sealed` and `credited generation 1` for both. The `run` output was clearer about what those terms meant in practice. |
 | `backup view demo` | The tree showed `/work/home/source/` then `[2] note.txt`. The number is a file ID, not a count; an absolute path works too. |
@@ -36,7 +36,7 @@ commands, or retention output.
 | Missing bucket: `backup new missbucket -d "$HOME/source" -t s3://lab/n68-no-bucket`. | “The bucket is not there” now says to check its name and endpoint, then rerun. Exit 1. |
 | Busy lock: `flock "$HOME/.backup/demo.lock" backup run demo`. | Already said to try later, after the process detail. Now says to wait and rerun before giving the holder. Exit 75. |
 | Full disk: `backup new full -d "$HOME/source" -t /mnt/full/archive`, filled the 1 MiB tmpfs with `dd`, then `backup run full`. | The `ENOSPC` detail named a pack path without advice. Now says the destination is full and to make space without removing backup data before rerunning. Exit 1. |
-| No key cache or terminal: moved the disposable `demo.wkey` aside and ran `backup run demo` without a terminal. | The terminal advice followed the path and OS error. Now it leads with rerunning in a terminal with the 12 words, then gives details. Exit 1. |
+| No cached credentials or terminal: ran `backup run demo` without a terminal. | The terminal advice followed the path and OS error. Now it leads with rerunning in a terminal with the phrase, then gives details. Exit 1. |
 | Existing name: `backup new demo -d "$HOME/source"`. | Said the name existed but did not say how to inspect it or proceed. Now suggests `backup show demo` or choosing another name. Exit 1. |
 | Missing source: `backup new missing -d "$HOME/not-here"`, also with `-t s3://lab/n68-demo`. | The original error stopped at the missing path (or a redacted invalid-value message with an S3 argument). Now says to use an existing source and rerun; the S3-aware error still withholds the arguments. Exit 2. |
 
@@ -54,7 +54,7 @@ once the service was ready.
 
 In both rehearsals the install and `backup --version` succeeded, `backup new`
 printed the phrase once, `backup run` published generation 1, `backup status`
-said `ok`, and `backup verify first --deep` succeeded. Entered the same 12 words
+said `ok`, and `backup verify first --deep` succeeded. Entered the same words
 at `recover` and typed `yes` after seeing generation 1/version 1. Entered them
 again at `restore`; the final `cmp` exited 0 and said nothing. This did not use
 the original catalog and never ran or repaired from the recovered catalog.

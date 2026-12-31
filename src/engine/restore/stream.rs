@@ -1,27 +1,25 @@
 //! Stream one file in manifest order through restore's encoding checks.
 
 use super::{
-    AttributeFailure, ReadBackup, RestoreEntry, Selection, Source, SourceHealth, keys_of,
-    packs::PackKeys, restore_sources,
+    AttributeFailure, ReadBackup, Reader, RestoreEntry, Selection, Source, SourceHealth,
+    identified,
+    packs::{PackKeys, Sealed},
+    reader_of, restore_sources,
 };
 use crate::{
     db::sqlite::{EncodingSource, ManifestChunk, SqliteCatalog},
+    engine::seal::{IdHasher, SealKeys},
+    format1::{chunk::valid_encoding_length, words::Words},
     storage::{BlobStore, ObjectKey, Store, s3::error::Kind},
-    utils::{
-        chunk::{MAX_CHUNK_LEN, framed_len},
-        crypto::Identity,
-        format::escaped_path,
-    },
+    utils::{chunk::MAX_CHUNK_LEN, format::escaped_path},
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
-use bip39::Mnemonic;
 use std::{
     fs::File,
     io::{self, Write},
     sync::OnceLock,
 };
 use tokio::sync::{mpsc, oneshot};
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 impl Selection {
@@ -35,51 +33,35 @@ impl Selection {
 
 pub(crate) async fn restore_to_writer<W: Write + Send + 'static>(
     selection: &Selection,
-    mnemonic: Option<&Mnemonic>,
+    words: Option<Words>,
     publication: Option<&ReadBackup>,
     output: W,
 ) -> Result<W> {
     let file = selection.regular_file()?;
-    let (identity, private_key, own) = if let Some(backup) = publication {
-        (
-            &*backup.identity,
-            &backup.private_key,
-            PublicKey::from(&backup.private_key),
-        )
-    } else {
-        let mnemonic = mnemonic.context("a recovery phrase is required")?;
-        let (identity, private_key, own) = keys_of(&selection.catalog, mnemonic, &selection.name)?;
-        return stream_file(selection, file, &identity, &private_key, own, None, output).await;
-    };
-    stream_file(
-        selection,
-        file,
-        identity,
-        private_key,
-        own,
-        publication,
-        output,
-    )
-    .await
+    if let Some(backup) = publication {
+        return stream_file(selection, file, backup.reader(), publication, output).await;
+    }
+    let words = words.context("the recovery words are required")?;
+    let unlocked = crate::engine::recipients::unlock(&selection.catalog, words, &selection.name)?;
+    stream_file(selection, file, reader_of(&unlocked), None, output).await
 }
 
 async fn stream_file<W: Write + Send + 'static>(
     selection: &Selection,
     file: &RestoreEntry,
-    identity: &Identity,
-    private_key: &StaticSecret,
-    own: PublicKey,
+    keys: Reader<'_>,
     publication: Option<&ReadBackup>,
     output: W,
 ) -> Result<W> {
-    let (sources, unread) = restore_sources(&selection.catalog, identity, publication)?;
-    let keys = PackKeys::new(own);
+    let (sources, unread) = restore_sources(&selection.catalog, publication)?;
+    let naming = SealKeys::new(keys.keys)?;
+    let pack_keys = PackKeys::new(keys.recipient);
     let reader = ChunkReader {
         catalog: &selection.catalog,
-        key_material: (private_key, &identity.naming_key),
+        key_material: (keys, &naming),
         sources: &sources,
         unread: &unread,
-        keys: &keys,
+        keys: &pack_keys,
         bindings: None,
         scratch: None,
         health: &SourceHealth::default(),
@@ -138,7 +120,7 @@ async fn write_in_order<W: Write + Send + 'static>(
 
 pub(super) struct ChunkReader<'a> {
     pub(super) catalog: &'a SqliteCatalog,
-    pub(super) key_material: (&'a StaticSecret, &'a [u8; 32]),
+    pub(super) key_material: (Reader<'a>, &'a SealKeys),
     pub(super) sources: &'a [Source],
     pub(super) unread: &'a [String],
     pub(super) keys: &'a PackKeys,
@@ -194,7 +176,7 @@ impl ChunkReader<'_> {
             size == manifest.size,
             "Attribute size disagrees with its content"
         );
-        let mut hasher = id.hasher(self.key_material.1);
+        let mut hasher = self.key_material.1.hasher(id);
         let (mut accepted, mut missing) = (false, false);
         let (mut seq, mut offset) = (0, 0_u64);
         while seq < manifest.chunks {
@@ -240,7 +222,7 @@ impl ChunkReader<'_> {
             (true, false) => Ok(Some(AttributeFailure::AcceptedLoss)),
             (false, true) => Ok(Some(AttributeFailure::Missing)),
             (false, false) => {
-                ensure!(id.matches(hasher.as_ref()), "Wrong attribute content");
+                ensure!(identified(id, hasher), "Wrong attribute content");
                 Ok(None)
             }
         }
@@ -269,7 +251,7 @@ impl ChunkReader<'_> {
             manifest.size == file.size,
             "file size disagrees with the content manifest"
         );
-        let mut hasher = file.hash.hasher(self.key_material.1);
+        let mut hasher = self.key_material.1.hasher(file.hash);
         let (mut seq, mut offset) = (0, 0_u64);
         while seq < manifest.chunks {
             let page = self.catalog.manifest_page(&manifest, seq)?;
@@ -304,7 +286,7 @@ impl ChunkReader<'_> {
                 seq += 1;
                 offset = end;
                 if seq == manifest.chunks {
-                    check_file(file, offset, hasher.as_ref())?;
+                    check_file(file, offset, hasher.take())?;
                 }
                 output
                     .send(bytes)
@@ -312,7 +294,10 @@ impl ChunkReader<'_> {
                     .map_err(|_| anyhow!("standard output writer stopped"))?;
             }
         }
-        check_file(file, offset, hasher.as_ref())
+        if seq == 0 {
+            check_file(file, offset, hasher)?;
+        }
+        Ok(())
     }
 
     async fn fetch(&self, chunk: ManifestChunk) -> Result<Result<Zeroizing<Vec<u8>>>> {
@@ -398,7 +383,12 @@ impl ChunkReader<'_> {
             .checked_add(location.digest.len)
             .context("encoding offset overflow")?;
         ensure!(
-            end <= location.pack_len && location.digest.len <= framed_len(size) as u64,
+            end <= location.pack_len
+                && valid_encoding_length(
+                    location.codec,
+                    size,
+                    usize::try_from(location.digest.len)?
+                ),
             "invalid encoding extent"
         );
         let key = ObjectKey::Pack(location.pack, location.pack_len);
@@ -426,8 +416,12 @@ impl ChunkReader<'_> {
         }
         self.keys.open_encoding(
             self.catalog,
-            self.key_material,
-            (location.key_id, location.seq),
+            self.key_material.0,
+            Sealed {
+                key_id: location.key_id,
+                seq: location.seq,
+                codec: location.codec,
+            },
             (chunk.hash, size),
             location.digest,
             &reply?,
@@ -451,9 +445,9 @@ fn create_attribute_scratch(base: &crate::engine::ownership::ReaderBase) -> Resu
     Ok(file)
 }
 
-fn check_file(file: &RestoreEntry, size: u64, hasher: Option<&blake3::Hasher>) -> Result<()> {
+fn check_file(file: &RestoreEntry, size: u64, hasher: Option<IdHasher>) -> Result<()> {
     ensure!(
-        size == file.size && file.hash.matches(hasher),
+        size == file.size && identified(file.hash, hasher),
         "file length or content digest does not match"
     );
     Ok(())

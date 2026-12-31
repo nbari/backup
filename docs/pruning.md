@@ -28,6 +28,14 @@ started with `--wait`. When there is no work, prune exits 0 without needing
 a confirmation terminal. For a script, use `--yes` after reviewing the policy
 with `--dry-run`. Declining the prompt exits 1. Any retention warning still
 needs a matching `--allow-large N`.
+
+After a change of the writer term (a removed co-owner, or a recovery with the
+founding words) prune needs the recovery words until the destination has two
+publications of the new term: run the backup twice, or prune once at a
+terminal. A prune that needs the words and cannot ask for them deletes no old
+catalogs there, says so and exits 1. One that removes versions publishes
+the catalog itself, and may need no words.
+
 Live JSON includes `selection` once it has a preview, with
 `removed_versions`, `oldest_kept_version`, `estimated_pack_bytes_freed_sum`
 and `destinations`. Each destination gives `estimated_pack_bytes_freed`
@@ -37,9 +45,8 @@ the newest whole-reading `version` the selection would remove.
 
 Live prune locks the backup, reviews the retention selection, and checks
 every destination's marker and latest head. It proves kept pack content
-and deletion rights before making changes. It uses the key
-cache, or asks for the recovery mnemonic (the founding one, or that of an
-active recipient) if the cache is missing. It settles stopped pack writes,
+and deletion rights before making changes. It needs the writer file `NAME.writer`: if that is
+missing, prune asks for the recovery words at the terminal and makes it again. It settles stopped pack writes,
 publications and earlier prune work before applying a new policy. Each
 destination must have enough checked data for the versions to keep. If
 retiring a pack would leave it short, prune copies the needed chunks into new packs
@@ -49,9 +56,18 @@ copies for retirement. A prune with a retention rule also reclaims orphaned
 packs (those a recovery left behind, and those kept on record after a loss
 or after their destination was removed) once it identifies their copies and
 proves that counted copies cover the kept data.
-Prune examines at most 64 candidate heads at or above the recorded floor
-and requires manual removal if all 64 are conclusively invalid and more
-candidates remain.
+Prune checks every head directory for heads outside the adopted line. An
+unreadable or unaccounted-for head blocks deletion at that destination: a
+generation number alone does not identify a head across writer terms. Prune
+gives its object name and the reason, applies no retention rule, and exits
+`1`. At the other destinations it still removes old catalogs, but no pack is
+deleted anywhere until every destination can be judged again. A head of a
+newer writer stops the prune at every destination.
+
+A recorded accepted loss applies here only if the chunk is listed in the
+current catalog **and both acknowledged retained heads** at this destination.
+It does not authorize deleting any pack that may contain the chunk. A failed
+read or a disk that is away is never an accepted loss.
 
 Prune publishes catalogs that cover the kept versions and their surviving
 copies. At each destination it checks both retained catalogs before removing
@@ -631,7 +647,11 @@ Object Lock. Keep the rules stable during prune.
 
 Prune can expire versions before it can free their space. It skips locked
 objects, reports the destination, an object name and how many remain
-locked, and continues with other eligible deletes. Keep the same command
+locked, and continues with other eligible deletes. A locked catalog still
+counts as kept: the packs it needs stay until it is gone. R2 shows a lock only
+when it refuses a delete, so prune first checks the stored objects of every
+older catalog there. If one is missing or damaged, no old catalog is deleted
+at that bucket and prune exits `1`. Keep the same command
 on your schedule, for example `backup prune mybackup --yes --keep-last 7`.
 Each prune retries earlier deletes first. If only R2 had earlier work,
 prune can then apply the policy even if the rule still protects some
@@ -646,7 +666,7 @@ Prune reports how many such heads it pinned. It can still reclaim unlocked
 manifests and pieces more than 24 hours old that no retained, pending or
 locked catalog or pending reuse base needs. Once prune deletes an old head,
 it can reclaim those objects in the same pass, subject to the same checks.
-Keeping a catalog does not keep file data from expired versions.
+Keeping a head also keeps the packs needed to restore the versions it describes.
 
 Under a standing rule, each scheduled prune can publish up to four
 barrier heads per destination: two to settle the previous policy and two
@@ -654,17 +674,12 @@ for the new one. The rule locks each new head, manifest and catalog piece
 for its full term. Budget for catalog storage that grows with how often
 you prune times the length of the lock period.
 
-For unattended pruning, the configuration directory keeps a local page
-map for each R2 publication until prune accounts for the remaining heads.
-Each publication adds 38 bytes per catalog page, plus a header and a
-list of pieces, even when most pages are unchanged.
-If a map is missing or invalid, prune needs a recovery phrase that can
-open that head's sealed manifest. If it cannot authenticate a locked head
-or determine everything it names, it withholds the catalog sweep at that
-destination, reports why and exits `1`.
-If a locked head authenticates but what it names cannot be read, the
-catalog sweep is withheld there and pack cleanup continues at all
-destinations: pack cleanup never depends on an old head.
+The working catalog records which manifest and pieces each retained head
+needs. A locked head is retained too. If any retained head is uncovered, or
+one cannot be read and judged, prune withholds **all** archival deletes at
+that destination, including pack deletes. A stopped intent needs this proof
+again even when the object now appears absent. Prune preserves every pack
+needed by a retained head, not just packs needed by the newest version.
 
 A rule without the slash or on the whole bucket can also lock
 `<prefix>.tmp/`. While that rule holds, enrollment and every admission

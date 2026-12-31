@@ -21,8 +21,12 @@
   qualify the natural 24-hour wait. To keep a standalone
   run for the natural-age pass, start `scripts/drill-recovery.sh` with
   `--archive`, `--checksums`, `--trusted-digest`, and an output pipe supplied
-  as `--credentials-out-fd FD` to retain the two generated phrases,
-  reference and recipient string separately. `--payload-mib` sets the
+  as `--credentials-out-fd FD` to retain the two generated 24-word phrases,
+  reference and recipient string separately. Founder handoffs need only the
+  founder's words and destination; added co-owner handoffs also use the
+  reference. Neither carries over a catalog or writer file from the old
+  machine. Never pass words as arguments or save them in the report.
+  `--payload-mib` sets the
   random payload (1 MiB by default, at most 2,048 MiB); the size sets
   guest limits and requires 512 MiB plus 18 times the payload in free space
   at start, or plus eight times at resume. Resume with `--resume RUN_ID

@@ -26,12 +26,12 @@ from pathlib import Path
 
 import drill_archive
 from drill_disk_proof import (
-    CREDIT, DAY_NS, RETENTION, Tip, heads, inventory, packs,
+    CREDIT, DAY_NS, Tip, handoff_term, heads, inventory, packs,
     prune_report, retained_heads, swept_objects,
 )
 from drill_disk_session import BACKUP, NAME, SOURCE, Answer, DrillFailure, Procedure, diagnostic, require
 from drill_disk_steps import Disk
-from drill_procedure import PROCEDURE, ProcedureError, parse
+from drill_procedure import PROCEDURE, TYPES, ProcedureError, parse
 from drill_remote import Remote
 from drill_remote_profile import MAX_REMOTE_MIB, Profile, load_profile
 from drill_runtime import GUEST_SCRIPTS, SCRIPTS, Run, execute
@@ -40,6 +40,8 @@ from drill_s3 import S3
 from drill_s3_client import xml
 
 DATA_SCRIPTS = ("drill-generate.py", "drill-manifest.py")
+WORDS = rb"[a-z]+(?: [a-z]+){23}"
+RECIPIENT = rb"backup-recipient-1[a-z2-7]{1954}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,9 +116,9 @@ def private_pipe(fd: int) -> bool:
 def resume_credentials(run: Run, *, s3: bool = False, pipe: int | None = None) -> Credentials:
     prompts = (b"Founder phrase: ", b"Recipient phrase: ", b"Backup reference: ")
     answers = private_answers(prompts + (KEY_PROMPTS if s3 else ()), run=run, pipe=pipe)
-    require(all(re.fullmatch(rb"[a-z]+(?: [a-z]+)*", phrase) for phrase in answers[:2]),
+    require(all(re.fullmatch(WORDS, phrase) for phrase in answers[:2]),
             "invalid resume phrase")
-    require(re.fullmatch(rb"backup-ref-[a-f0-9]{104}", answers[2]) is not None,
+    require(re.fullmatch(TYPES["REFERENCE"].encode(), answers[2]) is not None,
             "invalid resume reference")
     return Credentials(answers[0], answers[1], answers[2].decode("ascii"),
                        s3=b"\n".join(answers[3:]) + b"\n" if s3 else b"")
@@ -130,7 +132,7 @@ def one(pattern: bytes, output: bytes) -> bytes:
 
 def credential_pipe(fd: int, credentials: Credentials) -> None:
     # Optional caller-owned private channel, never stdout/stderr or a mount.
-    require(fd > 2 and stat.S_ISFIFO(os.fstat(fd).st_mode), "credentials output must be a private pipe")
+    require(private_pipe(fd), "credentials output must be a private pipe")
     with os.fdopen(os.dup(fd), "wb") as stream:
         stream.write(b"\n".join((credentials.founder, credentials.recipient,
                                  credentials.reference.encode(), credentials.identity)) + b"\n" + credentials.s3)
@@ -139,36 +141,33 @@ def credential_pipe(fd: int, credentials: Credentials) -> None:
 def create(disk: Disk) -> tuple[Credentials, Tip, str]:
     with disk.guest("recipient") as guest:
         output = guest.command((*BACKUP, "-q", "recipient", "--new")).ok("recipient generation")
-        recipient = one(rb"^\[ ([a-z ]+) \]$", output)
-        identity = one(rb"^(backup-recipient-[a-f0-9]{72})$", output)
+        recipient = one(rb"^\[ (" + WORDS + rb") \]$", output)
+        identity = one(rb"^(" + RECIPIENT + rb")$", output)
     with disk.guest("creator", write=True) as guest:
         disk.generate(guest, 1)
         output = guest.command((*BACKUP, "new", NAME, "-d", SOURCE, "-t", disk.address)).ok("create backup")
-        founder = one(rb"^\[ ([a-z ]+) \]$", output)
+        founder = one(rb"^\[ (" + WORDS + rb") \]$", output)
+        ref_pattern = TYPES["REFERENCE"].encode()
+        reference = one(rb"^Backup reference: (" + ref_pattern + rb")$", output).decode()
         require(founder != recipient, "founder and recipient are not distinct")
         disk.manifest("creator-data", 1)
         first = disk.run_version(guest, 1, 1)
         first_objects = disk.inventory()
         first_manifest = disk.named_manifest(heads(first_objects)[first.generation])
         disk.verify(guest, first, packs(first_objects))
-        prompt = f'Enter the recovery phrase of an active recipient of "{NAME}" (yours, not the new recipient\'s): '
+        prompt = f'Enter the recovery phrase of an active co-owner of "{NAME}" (yours, not the new recipient\'s): '
         guest.command((*BACKUP, "-q", "edit", NAME, "--add-recipient", identity.decode()),
                       turns=(Answer(prompt.encode(), founder),), tail=b"\n").ok("activate recipient")
         state = guest.command((*BACKUP, "edit", NAME)).ok("read active recipient")
         require(identity + b" (active)\n" in state, "recipient was not active")
-        reference = one(rb"^  Reference: (backup-ref-[a-f0-9]{104})$", state).decode()
+        require(one(rb"^  Reference: (" + ref_pattern + rb")$", state).decode() == reference,
+                "adding the recipient changed the backup reference")
     keys = Credentials(founder, recipient, reference, identity)
     with disk.guest("A", key="oldest-readable") as guest:
-        disk.recover(guest, first, founder)
+        disk.recover(guest, first, founder, extra=("--generation", str(first.generation)))
     with disk.guest("recipient", key="before-add-missing-slot") as guest:
-        failure = (
-            f"\nError: Head {first.generation} at {disk.address} has no slot this phrase opens: it was published "
-            "before this recipient was added, the recipient was removed, or this phrase is "
-            "for a different backup. If the publication predates the add, a successful new "
-            "publication there can help; running again will not help with a different backup's phrase\n"
-        )
         disk.recover(guest, first, recipient, reference, extra=("--generation", str(first.generation)),
-                     failure=re.escape(failure.encode()))
+                     failure=re.escape(b"\nError: no manifest slot opens\n"))
     require(not (disk.run.path / "before-add-missing-slot-config" / f"{NAME}.db").exists(),
             "pre-add recipient refusal installed a catalog")
     with disk.guest("creator", write=True, fresh=False) as guest:
@@ -188,9 +187,9 @@ def recover_and_restore(disk: Disk, role: str, tip: Tip, keys: Credentials,
         disk.recover(guest, tip, phrase, keys.reference if recipient else "")
         count = packs(disk.inventory())
         for deep in (False, True):
-            disk.verify(guest, tip, count, reason=RETENTION if retained else CREDIT, deep=deep)
+            disk.verify(guest, tip, count, reason=CREDIT, deep=deep)
         if retained:
-            disk.pruned(guest, role.lower())
+            disk.pruned(guest, role.lower(), recovered=True)
         folder = disk.restore(guest, tip, tip.version, phrase)
         disk.restore(guest, tip, 4 if retained else 1, phrase)
         return folder
@@ -205,7 +204,9 @@ def publish(disk: Disk, role: str, tip: Tip, folder: str) -> Tip:
             disk.run.resume_writing = True
             disk.run.journal()
         new = disk.run_version(guest, tip.version + 1, tip.completed + 1)
-        disk.verify(guest, new, packs(disk.inventory()))
+        objects = disk.inventory()
+        handoff_term(objects, tip.generation, new.generation, founder=role != "B")
+        disk.verify(guest, new, packs(objects))
         return new
 
 
@@ -238,11 +239,8 @@ def first_pass(disk: Disk, tip: Tip, keys: Credentials, obsolete: str, sources: 
         disk.pruned(guest, "b")
         disk.restore(guest, tip, 4, keys.recipient, suffix="-survivor")
     with disk.guest("A", key="expired-head") as guest:
-        reason = (f"could not read head {old} at {disk.address}: there is no object at its name"
-                  if disk.store else
-                  f"cannot open {disk.address}/{heads(before)[old]}: No such file or directory (os error 2)")
         disk.recover(guest, Tip(old, 1, 1), keys.founder, extra=("--generation", str(old)),
-                     failure=re.escape(f"\nError: {disk.address}: head {old}\n\nCaused by:\n    {reason}\n".encode()))
+                     failure=re.escape(b"\nError: No authenticated head matches the requested publication\n"))
     require(not (disk.run.path / "expired-head-config" / f"{NAME}.db").exists(),
             "removed head refusal installed a catalog")
     pinned_manifests = {disk.named_manifest(head) for head in remaining.values()}

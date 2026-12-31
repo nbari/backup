@@ -4,7 +4,7 @@
 
 `restore --from` selects from the checked private publication shared with
 `view --from`. Directory restore protects the configuration directory, its
-catalog, locks, key cache, `NAME.writer` and `.NAME.tmp.writer` by path
+catalog, locks, `NAME.writer` and `.NAME.tmp.writer` by path
 and by file identity, the sidecars beside the resolved
 catalog, the scratch catalog directory, and the recorded disk destinations.
 It also protects the current path of the selected destination. If a recorded
@@ -13,7 +13,7 @@ or another account. Restore plans reads against the selected destination alone
 and keeps the confirmed image for all pack reads.
 
 `restore --stdout` requires an exact regular-file target. It pages the file's
-manifest in sequence, tries counted copies first, and uses the same encoding
+manifest in sequence, tries counted copies first, and uses session wraps and the same encoding
 digest and authenticated chunk opener as directory restore. Location pages
 for standard output and indirect attributes include only present packs.
 Standard output checks file length and the keyed content digest before
@@ -26,12 +26,17 @@ catalog uses no scratch.
 
 `restore` (`src/engine/restore`) opens the catalog read-only and shares its
 reader lock. It
-resolves the version and the files before the mnemonic is asked for, and checks
-the mnemonic against the catalog's public key before fetching a pack range
-or creating output. The indexed plan groups chunks by pack in the scratch database and avoids SQLite temporary b-trees.
+resolves the version and the files before the recovery words are asked for, and
+checks that they are of an active recipient before fetching a pack range or
+creating output. Each pack key is the session key, opened from that
+recipient's session wrap with its words and the wrap secret, derived with the
+key ident; each encoding is checked by extent and hash before AEAD, then by
+length and keyed chunk ID. A complete restore from a catalog admitted by its
+tag while a head signature failed exits with status 5. The indexed plan groups chunks by pack in the scratch database and avoids SQLite temporary b-trees.
 Restore streams a whole pack when it needs more than half, or merges nearby
-ranges otherwise. An incomplete read is retried by encoding on the same
-source. The restore queue ranks counted locations by destination before pack
+ranges of whole 256 KiB blocks otherwise. After an incomplete or damaged read
+the blocks around each missing encoding are read once more on the same
+source; at a pack cut short, only as far as the object goes. The restore queue ranks counted locations by destination before pack
 priority, moving failed connections behind reachable destinations. Off-record
 reads follow the counted locations. Restore checks each encoding digest and
 chunk id, sets the staged file to its full length and skips writes for zero
@@ -39,6 +44,11 @@ chunks. It keeps up to 16 staged files open and reopens them by their recorded
 identities. There can be one parked staged file per distinct content still in
 progress, up to the number of distinct contents selected. An interrupted
 restore can leave these private staging directories behind.
+Try every known location, including for a chunk listed in `LostChunks`. If the
+file cannot be made, leave it unwritten, omit any unrecoverable attribute,
+report the affected paths and continue with a partial-restore exit status.
+Do not mistake a missing location for an accepted loss. Validate size for all
+forms: empty, one verified chunk, or the ordered whole-content digest.
 When an unfinished restore sees a newer catalog, it keeps its open sources by
 marker identity and kind, and tries only newly recorded copy rows. It trusts
 the marker identities in the catalog it opens without reading markers again.
@@ -50,7 +60,9 @@ seed deliberately replays its counted and retiring readers. Holder attempts,
 off-record attempts and their copy fingerprints live in scratch; the catalog
 snapshot is released before destination reads. A replan keeps locations for
 completed chunks of unfinished files so a lost seed can replay them. Rebasing
-clears the numeric pack key cache before keys from the new image are used.
+clears the numeric pack key cache before keys from the new image are used. A
+replan opens the newest head of each open source with the reader's credential
+and rebuilds its images into private scratch.
 The staged file is published after a sequential read matches its keyed hash
 to the content id. Other files of that content are copied from it and checked
 again. Entries are written only through `restore::output` (`Output::stage`, `Staged::publish`,
@@ -112,7 +124,7 @@ The selected entries keep attribute-set IDs and digests, not payloads. The
 original catalog supplies one bounded, checked set at a time; a replan
 changes copy locations, not the metadata selected for output. Under an unread
 root of the chosen version, a recorded ACL is not trusted. The authenticated
-recovery reader already checks the sets one at a time in the catalog image,
+recovery reader already checks the sets against the authenticated images,
 and the restore scratch database does not copy them.
 
 An attribute value larger than 64 KiB is stored as content. The set hash
@@ -247,15 +259,19 @@ device and file number match the file still held open (a name that leads
 elsewhere is left and reported; the window between that check and the
 unlink is documented there). A key made for the export is given through the
 caller's `give_key`, inside the engine, so a key that cannot be given
-removes the export by the same rule. By default it is sealed (`seal`) to a view key: 32 random bytes
-unrelated to the mnemonic (`key`), made per export and printed once, or kept
-in an owner-only key file. The envelope is `backupV\0 ‖ 1 ‖ salt`, then the
-frames of `utils::sealing` (`compressed_frames`, shared with blobs, whose
-bytes it leaves as they were) under HKDF-SHA256 of the view key and salt, the
-header as associated data; `tests/fixtures/export/sealed-1.kat` pins it.
-`unseal` (`export::unseal`) streams a sealed export through
-`seal::open_into` (the shared `Unframer`) into a `Made` file, checks its
-SQLite header for the export's `application_id` and format (the marks alone:
-a view key seals as well as it opens), and removes it on any failure it
-returns from (a killed `export` or `unseal` leaves what it wrote); it needs no configuration directory (`start` does not make
-one for it), backup or lock. No command reads an export as a catalog.
+removes the export by the same rule. By default the export recipient is derived from an independent
+24-word phrase (`ViewKey`, `format1::words`), printed once or kept in an
+owner-only key file. Do not reuse backup words. For every sealing, draw a
+fresh export ID and data key. The `backupX\0` header carries format and suite
+(both 1), public backup ID, export ID and the X-Wing HPKE key wrap. The
+sealed stream is bound to the two IDs and contains the compressed, padded
+export database. The wrap provides confidentiality, not author authentication:
+anyone with the recipient public key can create an envelope for it.
+
+`unseal` creates the output without replacing anything. `seal::open_file`
+authenticates and decompresses to anonymous staging beside it; both the frame
+and decompressed database are bounded at 1 TiB. Check the SQLite export marks
+before copying into the output and syncing it. Do not treat those marks as
+schema validation or a signature. Normal failures discard the output by the
+same identity check as `export`; interruption may leave a partial file. An
+export is never a recovery input or a substitute for a checked archive image.

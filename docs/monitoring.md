@@ -29,7 +29,7 @@ catalog records. A destination that seals nothing, or only something older,
 is still a reason, told with that version and its age; so is a disk that
 died, once the duration is past. The flag waives only that the latest
 version is not sealed there; every other reason of that destination (a
-fresh publication owed, a credit without evidence, a store refused by its
+fresh publication required, a store refused by its
 record) stays. The JSON object is the same; only `ok` and the reasons
 differ.
 
@@ -58,25 +58,24 @@ differ.
 - **A fresh publication is owed.** The catalog may have on record that the
   catalog published at a destination must be replaced by a fresh one: a piece
   of it was found missing or damaged there, or the local evidence of it was
-  lost. Its credit stays until `verify --repair` withdraws it, so `view` still
-  says the version is sealed there. `status` says not ok until the next run or
+  lost. A previously credited seal alone is then insufficient for health. `status` says not ok until the next run or
   `verify --repair` publishes a fresh catalog, because what the catalog has on
   record against that copy is enough to doubt it. Either publishes there only
   once it admits the destination: `backup verify NAME` tells whether it is the
   one on record. Every call says so again
   until a fresh publication there is acknowledged.
-- **A credit has no evidence.** The catalog gives a destination credit for a
-  published catalog with no record of that publication's acknowledged head.
-  `verify` cannot check it ("inconsistent publication evidence"), so status
-  says not ok and asks to run `backup verify NAME`.
+- **The latest version includes accepted losses.** See `given_up_paths` below.
+  `--allow-behind` does not waive this reason.
 - **The clock is behind.** A latest version dated more than five minutes ahead
   of the clock is not ok, with or without `--max-age`, because no age limit
   could fire before the clock reaches that date: check the clock. Its age is
   then 0, never negative.
 
+Example text output (scan and capacity details omitted):
+
 ```text
 Backup "mybackup": not ok
-Catalog format:       49
+Catalog format:       60
 Versions:             2 completed, 0 pruned
 Latest version:       2, completed 2026-12-19 19:02:30 UTC (0s ago)
 Oldest restorable:    1
@@ -86,7 +85,7 @@ Destination 1: /mnt/a (disk)
   Latest held:        2
   Latest sealed:      2, completed 2026-12-19 19:02:30 UTC
   Version 2:          held, sealed
-  Packs:              2 (117 B)
+  Packs:              2 (128 B)
   Catalog:            credited generation 2
 
 Destination 2: /mnt/b (disk)
@@ -94,7 +93,7 @@ Destination 2: /mnt/b (disk)
   Latest held:        1
   Latest sealed:      1, completed 2026-12-19 19:02:30 UTC
   Version 2:          not held: 1 chunk(s) (292.97 KiB) owed, 1 chunk(s) (2.15 KiB) held
-  Packs:              1 (53 B)
+  Packs:              1 (64 B)
   Catalog:            credited generation 1, publication owed
 
 Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there
@@ -106,8 +105,7 @@ was enrolled, the newest version it holds and the newest sealed there, what it
 has of the latest version, its pack copies, and what the catalog has on
 record of trouble there: pack writes that were not confirmed, conflicts (another
 object at the name of a pack), the published catalog (credited generation, a
-pending publication, a publication owed, a fresh publication required, a
-credit `verify` withdrew, a credit with no matching head on record, or no
+pending publication, a publication owed, a fresh publication required, or no
 publication there since the catalog was recovered: the next run or `verify
 --repair` publishes there once it admits the destination, and `backup verify
 NAME` tells whether it is the one on record) and what prune left to do (retiring copies, pending deletes and the
@@ -120,7 +118,7 @@ characters escaped as `\xNN`.
 
 `status` reads the catalog and checks capacity on attached disks. It contacts no
 S3 destination, asks for no mnemonic, and leaves
-the catalog and the key cache as they are and takes no writer lock, so it can
+the catalog and the writer file as they are and takes no writer lock, so it can
 run while `run` is at work (it
 reports what that run has committed). Like any reader it shares the
 catalog's readers' lock, so live rollback waits while `status` holds it. (A reader of a catalog in a directory it cannot write may go on without
@@ -149,13 +147,13 @@ output stays empty:
 
 ```json
 {
-  "schema": 3,
+  "schema": 4,
   "name": "mybackup",
   "ok": false,
   "reasons": [
     "Not sealed at destination 2 (disk /mnt/b): 1 chunk(s) (292.97 KiB) of version 2 not stored there"
   ],
-  "catalog_format": 49,
+  "catalog_format": 60,
   "oldest_restorable_version": 1,
   "versions": {
     "completed": 2,
@@ -167,6 +165,13 @@ output stays empty:
     "completed_at_unix": 1797706950,
     "age_seconds": 0
   },
+  "history": {
+    "started_at": 1797706948, "scanned_at": 1797706949, "completed_at": 1797706950,
+    "as_of": null, "label": null, "pinned": false, "system": "linux",
+    "files_read": 1, "files_carried": 0, "files_unread": 0, "files_torn": 0, "meta_omitted": 1
+  },
+  "unread_reasons": [],
+  "given_up_paths": { "count": 0, "paths": [], "truncated": false },
   "unreadable_paths": { "count": 0, "paths": [], "truncated": false },
   "torn_paths": { "count": 0, "paths": [], "truncated": false },
   "destinations": [
@@ -183,9 +188,11 @@ output stays empty:
       "owed_bytes": 0,
       "held_chunks": null,
       "held_bytes": null,
-      "packs": { "count": 2, "bytes": 117 },
+      "packs": { "count": 2, "bytes": 128 },
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
+      "oldest_full_read_unix": null,
+      "packs_never_read": 2,
       "s3_retention": null,
       "capacity": {
         "used_bytes": null, "available_bytes": null, "total_bytes": null,
@@ -198,7 +205,6 @@ output stays empty:
         "pending_generation": null,
         "publication_owed": false,
         "fresh_publication_required": false,
-        "credit_withdrawn": false,
         "recovered_generation": null
       },
       "prune": {
@@ -224,9 +230,11 @@ output stays empty:
       "owed_bytes": 300000,
       "held_chunks": 1,
       "held_bytes": 2200,
-      "packs": { "count": 1, "bytes": 53 },
+      "packs": { "count": 1, "bytes": 64 },
       "unconfirmed_writes": { "count": 0, "bytes": 0 },
       "conflicts": { "count": 0, "bytes": 0 },
+      "oldest_full_read_unix": null,
+      "packs_never_read": 1,
       "s3_retention": null,
       "capacity": {
         "used_bytes": null, "available_bytes": null, "total_bytes": null,
@@ -239,7 +247,6 @@ output stays empty:
         "pending_generation": null,
         "publication_owed": true,
         "fresh_publication_required": false,
-        "credit_withdrawn": false,
         "recovered_generation": null
       },
       "prune": {
@@ -257,17 +264,21 @@ output stays empty:
 ```
 
 The object is an interface for monitoring: its fields keep their names and
-meaning while `schema` is 3. Every field is always there; a fact the catalog
-does not have is `null`.
+meaning while `schema` is 4. Unknown or inapplicable values are generally
+`null`. `size_limit_warnings` is omitted when empty.
 
 | Field | Meaning |
 |---|---|
-| `schema` | The version of this object: 3 adds delete waits; 2 added `s3_retention`. |
+| `schema` | The version of this object: `4`. This is not the verify report schema or the catalog format. |
 | `name`, `ok`, `reasons` | The backup, the verdict, and why it is not ok (empty when it is). |
 | `catalog_format` | The catalog format. |
 | `versions.completed`, `versions.pruned` | How many versions are completed, and how many prune removed. |
 | `oldest_restorable_version` | Lowest completed version number sealed at an attached destination on record, or `null`. |
 | `latest` | The latest completed version: `version`, `completed_at` (RFC 3339, UTC), `completed_at_unix`, `age_seconds` (0 when it is dated ahead of the clock, never negative); `null` when there is none. |
+| `history` | Latest completed version's `started_at`, `scanned_at`, `completed_at` and optional `as_of` (Unix seconds), `label`, `pinned`, `system` and scan counters (`files_read`, `files_carried`, `files_unread`, `files_torn`, `meta_omitted`). Null without a completed version. |
+| `unread_reasons` | Sample of diagnostic records for the latest scan, each with `path`, `subtree`, numeric `reason_code` and optional `detail`. Null without a completed version. |
+| `size_limit_warnings` | Advisory destination size warnings; omitted when empty. |
+| `given_up_paths` | Distinct paths in the latest completed version using a chunk with an accepted loss (including indirect attribute values). Same path sample shape as `unreadable_paths`; null without a completed version. A nonempty count makes the backup not ok. |
 | `unreadable_paths` | The latest version's distinct unread paths, including paths that vanished during the scan and roots of missing mounts. Like `run --json`, this has `count`, up to 100 `paths` in path order, and `truncated`. Each example has an escaped `path` and, if escaping changed it, lowercase hex `bytes`. The field is `null` before the first completed version. |
 | `torn_paths` | The latest version's torn files, including files carried from torn reads, with the same count and path sample format as `unreadable_paths`. The field is `null` before the first completed version. |
 | `destinations[].id`, `label`, `kind` | The destination's number, label, and kind (`filesystem`, `s3`, `detached`). |
@@ -278,13 +289,23 @@ does not have is `null`.
 | `held_chunks`, `held_bytes` | Chunks of the latest version it has: counted only at an enrolled destination that does not hold the version, `null` otherwise. |
 | `packs` | Counted pack copies there (`count`, stored `bytes`). |
 | `unconfirmed_writes`, `conflicts` | Pack writes on record and not confirmed, and those that found another object at the pack's name. |
+| `oldest_full_read_unix`, `packs_never_read` | Oldest recorded full read among counted or retiring pack copies (Unix seconds or null), and number without a full read on record. |
 | `s3_retention` | The retention recorded for an S3 destination, `{ "mode": "COMPLIANCE" or "GOVERNANCE", "days": N }`, read from the catalog and not from the bucket; `null` at a disk and at an S3 destination that inherits the bucket default (unset is not unlocked). The text output tells it as `Retention:`. |
 | `destinations[].capacity` | Capacity and recent growth, or `null` for a detached destination. See below. |
 | `catalog.credited_generation`, `floor_generation`, `pending_generation` | The published catalog it has the credit of, the newest head known there, and a publication sent and not acknowledged. |
-| `catalog.publication_owed`, `fresh_publication_required`, `credit_withdrawn` | A publication would give it credit it lacks; the catalog published there is to be replaced by a fresh one that reuses nothing there (the backup is then not ok); a catalog was confirmed there and `verify` withdrew its credit. |
+| `catalog.publication_owed`, `fresh_publication_required` | The destination needs a publication; a fresh publication must not inherit the previous baseline. A pending attempt is not credit. |
 | `catalog.recovered_generation` | The generation of the published catalog this catalog was recovered from, while it has not published there since (the next run or `verify --repair` publishes there once it admits the destination; `backup verify NAME` tells whether it is the one on record); `null` otherwise. |
 | `prune.barrier_pending`, `retiring`, `pending_deletes`, `refused_deletes`, `refusals` | Prune waits for a publication there; copies it retires; deletes it recorded and has not settled, how many carry the reason their last attempt failed, and the first three of those reasons. |
 | `prune.timed_deletes`, `held_deletes`, `earliest_retry_unix`, `overdue_deletes`, `other_pending_deletes` | Recorded retention waits, legal holds, earliest retry in UTC Unix seconds, timed waits ready for recheck, and pending deletes with neither wait (including ordinary confirmations). |
+
+### Accepted loss is not complete coverage
+
+If the latest completed version contains files with accepted content or
+attribute loss, `status` reports **complete except N files given up** and
+exits 1. `verify --json` lists affected paths by kept version in `given_up`.
+Hard-link names and indirect attributes count when identifying paths. An
+unreadable or missing object is not itself an acceptance; recovery from a
+head before a loss was accepted must not silently adopt a later decision.
 
 ## Destination capacity
 
@@ -324,9 +345,9 @@ backup status mybackup --s3-limit 2 100G --json
 
 The first warning is at 80% and the second at or above 100%. The usage
 figure counts recorded packs including retiring copies, acknowledged
-manifests and recorded catalog pieces once per object, the minimum size of
-each acknowledged head, and the marker. Extra bytes in heads with recipient slots,
-unconfirmed and untracked objects, other backups, older object versions and
+manifests and recorded catalog pieces once per object, each fixed-size
+acknowledged head, and the marker. Recipient slots are in the manifest.
+Unconfirmed and untracked objects, other backups, older object versions and
 unfinished uploads are outside that count. Without a limit, `status` still
 shows recorded S3 usage and estimated growth. An unmatched S3 destination
 number produces a warning during `run` and an error during `status`.

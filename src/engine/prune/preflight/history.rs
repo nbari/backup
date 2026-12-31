@@ -96,8 +96,7 @@ async fn check(s3: &S3Store, base: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Match the inventories in both directions. A generation has just one
-/// canonical name. Only diagnostic names can have a second row, and IDs
+/// Match the inventories in both directions. The full term-qualified name identifies a head. Only diagnostic names can have a second row, and IDs
 /// there are opaque, unique within that name, not ordered.
 pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
     let file = tempfile::NamedTempFile::new_in(base)?;
@@ -106,7 +105,7 @@ pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
         "PRAGMA journal_mode = OFF;
          PRAGMA synchronous = OFF;
          PRAGMA cache_size = -2048;
-         CREATE TABLE Heads (gen INTEGER PRIMARY KEY, size INTEGER, modified TEXT, etag TEXT) STRICT;
+         CREATE TABLE Heads (name TEXT PRIMARY KEY, size INTEGER, modified TEXT, etag TEXT) STRICT;
          CREATE TABLE Diagnostics (name TEXT, id TEXT, PRIMARY KEY(name, id)) WITHOUT ROWID;",
     )?;
     let mut diagnostics = 0;
@@ -124,7 +123,7 @@ pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
             Observation::Version(head) => {
                 db.prepare_cached("INSERT INTO Heads VALUES (?, ?, ?, ?)")?
                     .execute(params![
-                        i64::try_from(head.generation.get())?,
+                        head.name,
                         i64::try_from(head.size)?,
                         head.modified.to_string(),
                         head.etag
@@ -133,16 +132,16 @@ pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
             Observation::Current(head) => {
                 ensure!(
                     db.prepare_cached(
-                        "DELETE FROM Heads WHERE gen = ? AND size = ? AND modified = ? AND etag = ?"
+                        "DELETE FROM Heads WHERE name = ? AND size = ? AND modified = ? AND etag = ?"
                     )?
                     .execute(params![
-                        i64::try_from(head.generation.get())?,
+                        head.name,
                         i64::try_from(head.size)?,
                         head.modified.to_string(),
                         head.etag
                     ])? == 1,
                     "current head {} disagrees with its history",
-                    head.generation
+                    head.name
                 );
             }
         }

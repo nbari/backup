@@ -5,7 +5,7 @@ use super::{
     log_skipped_entry, seal_job,
 };
 use crate::{
-    db::sqlite::{PackSource, SqliteCatalog, Supply},
+    db::sqlite::{PackSource, SqliteCatalog, Supply, format1::SessionSealer},
     engine::{
         scratch::PackPlan,
         seal::{Sealing, chunks::Resealed},
@@ -46,10 +46,12 @@ pub(in crate::engine) struct RepairPacks {
     pub unreadable_sources: Option<Sample<PathBuf>>,
 }
 
+/// `sealing` names and cuts chunks to reseal from sources, and its session
+/// gives each new pack its key.
 pub(in crate::engine) async fn repair(
     catalog: &SqliteCatalog,
     recorder: &Recorder,
-    sealing: Sealing,
+    sealing: (Sealing, Arc<SessionSealer>),
     targets: Vec<RepairTarget>,
     work: Arc<PackPlan>,
     skipped_log: &Path,
@@ -74,8 +76,6 @@ pub(in crate::engine) async fn repair(
             name: target.name,
             store: target.store,
             ident: None,
-            seen: 0,
-            admitted_tip: None,
         })
         .collect();
     let mut run = PackRun::new(
@@ -548,7 +548,7 @@ impl PackRun {
     async fn reseal_for_repair(self: &Arc<Self>, skipped_log: &Path, latest: bool) -> Result<()> {
         let (pool, receiver) = PackPool::new(
             self.sealing.scratch.clone(),
-            self.catalog.wrap_recipients()?.into(),
+            Arc::clone(&self.sessions),
             1,
             super::QUEUED_PACKS,
         );

@@ -23,7 +23,7 @@ Unsupported formats are refused before the catalog or destination is changed.
 
 | Option | Default | What it does |
 |---|---|---|
-| `-c`, `--config DIR` | `~/.backup` | The directory with the catalogs and key caches. Give the same one to every command of a backup. Without a home directory the default is `/tmp/.backup`. |
+| `-c`, `--config DIR` | `~/.backup` | The directory with the catalogs and writer credentials. Give the same one to every command of a backup. Without a home directory the default is `/tmp/.backup`. |
 | `-q`, `--quiet` | off | Leaves out progress and summary output. Errors and the exit status stay. |
 | `-h`, `--help` | | `-h` prints a summary. `--help` prints more where a command has more to say. |
 
@@ -46,11 +46,12 @@ A **duration** is a positive whole number and a unit: `s`, `m`, `h`, `d` or
 | `2` | The command line was not understood. A value refused later, such as an unknown retention mode, gives `1`. |
 | `3` | `run --strict` recorded the version and finished destination work, with unreadable paths or torn files in the scan. |
 | `4` | A restore left out unreadable stored attribute sets, indirect attribute values it could not restore, or files with accepted loss. |
+| `5` | A restore with `--from` was complete, but its catalog was admitted by its tag while a signature of its head failed. |
 | `75` | Another command is at work on this backup. Try again later. |
 
 ## backup new
 
-Makes a backup and prints its **12 recovery words once**. Write them down and
+Makes a backup and prints its **24 recovery words once**. Write them down and
 keep them off this machine. Every version is kept and storage grows.
 
 ```sh
@@ -72,7 +73,7 @@ More: [Usage](backing-up.md#usage),
 
 Changes what a backup covers, where it is stored and who can recover it.
 Without a change it prints the configuration and the recipients, and the backup
-reference if the key cache is there.
+reference for this backup.
 
 ```sh
 backup edit mybackup -d /srv/data --rm-dir /home/bob
@@ -95,10 +96,11 @@ backup edit mybackup -t s3://aws/my-bucket/backups
 | `--label VERSION TEXT` | | Set a unique version label of at most 200 bytes without control characters. Empty text clears it. |
 | `--pin VERSION` | | Keep this completed version when pruning. |
 | `--unpin VERSION` | | Allow subsequent pruning of this version. |
-| `--add-recipient RECIPIENT` | | Lets the holder of another phrase recover the backup. Takes the line `backup recipient` printed, and asks for the phrase of an active recipient (yours). |
-| `--rm-recipient RECIPIENT` | | Gives that recipient no new keys. **This is not revocation**: they can still read what they could before. The founding recipient cannot be removed. |
+| `--add-recipient RECIPIENT` | | Lets the holder of another phrase recover the backup. Adds a co-owner using their public line. Enter your own active owner phrase to authorize the session wraps; never ask for the new recipient’s words. |
+| `--rm-recipient RECIPIENT` | | Requires the founding words to remove a co-owner; gives that person no new keys. **This is not revocation**: they can still read what they could before. The founding recipient cannot be removed. |
 
-A change of recipients cannot be combined with another change.
+A change of recipients cannot be combined with another change. The new grant
+takes effect at each destination after its manifest and head are confirmed.
 
 More: [Rotating disks](rotating-disks.md),
 [Recipients](recipients.md).
@@ -207,7 +209,9 @@ writer to import.
 
 Reports from the catalog whether every destination seals the latest version
 and whether any conditions prevent an ok result. A torn file in the latest
-version prevents an ok result. It reports the oldest version on record as
+version prevents an ok result. Files with accepted losses, including affected
+attributes, are reported separately; a version with such files is not
+unqualified complete. It reports the oldest version on record as
 restorable from an attached destination. Capacity alerts are independent of
 the verdict. The command releases the reader lock before the bounded
 disk space checks. To check the copies themselves, use
@@ -316,7 +320,8 @@ backup -c ~/recovered restore mybackup --into ~/restored
 The configuration directory must not hold this backup already, so the example
 uses a new one. That also makes it a safe rehearsal.
 
-It shows which catalog it found and installs it when you type `yes`. Nothing
+It checks the signed head, manifest and both images, reports the selected
+catalog and its accepted losses, and asks before installing it by default. Nothing
 is written at the destination. **A backup has one writer**: before you run,
 repair or prune the recovered backup, stop everything that uses the former
 catalog. From a rehearsal, only recover and restore.
@@ -324,7 +329,7 @@ catalog. From a rehearsal, only recover and restore.
 | Option | Default | What it does |
 |---|---|---|
 | `--from DESTINATION` | required | The destination to recover from: the path where it is mounted now, or its S3 target. |
-| `--reference REFERENCE` | | Recovers as an added recipient, with your own words and the `backup-ref-…` line the owner gave you. |
+| `--reference REFERENCE` | | Recovers as an added recipient, with your own words and the `backup-ref-1…` line the owner gave you. |
 | `--generation N` | the latest there | Recovers from exactly this publication, even if another destination shows a newer or a conflicting catalog. Without it, the recovery stops when it finds such a catalog, but it cannot know of every one: compare the version and date it shows. Not below `--at-least`. |
 | `--at-least GENERATION` | | Refuses a catalog older than this generation, and installs one that reaches it without asking for `yes`. It still asks for the words. `run` and `verify` print the generation. |
 | `--exactly CODE` | none | Install only the catalog named by a code from `run` or `verify`. Asks for the words and skips typed confirmation. Conflicts with `--generation` and `--at-least`. |
@@ -334,12 +339,21 @@ More: [Recovering a backup](recovery.md).
 ## backup prune
 
 Removes the versions that no rule keeps and frees the space only they used.
+Before deleting, prune protects the newest two retained publications and
+every other head it must keep, plus all packs and catalog objects they
+need. An uncovered, unreadable or outside-line head blocks deletes there.
 Preview first with `--dry-run`. Live prune shows the removal count,
 oldest kept version, estimated pack space freed per destination and pending
 cleanup from earlier prunes. It asks on the terminal after checking kept
 content. It holds the writer lock while waiting, so a concurrent run exits
 75 unless started with `--wait`. A prune with no work exits 0 without a
 prompt. Use `--yes` for an unattended invocation.
+
+After a change of the writer term (a removed co-owner, or a recovery with the
+founding words) prune needs the recovery words until the destination has two
+publications of the new term: run the backup twice, or prune once at a
+terminal. If `NAME.writer` is missing, prune asks for the words too,
+and makes the file again.
 
 ```sh
 backup prune mybackup --keep-last 3 --keep-daily 7 --dry-run
@@ -374,7 +388,7 @@ A later failure during cleanup can leave work to resume.
 | `--keep-yearly N` | `0` | The same for years. |
 | `--keep-within DURATION` | none | Keeps every version completed within this time. |
 | `--keep-version VERSION` | none | Protects a completed version by number for this invocation. Repeatable. |
-| `--yes` | off | Approves live prune without a terminal prompt. Retention warnings still require their matching `--allow-large N`. Conflicts with `--dry-run` and `--abandon-delete`. |
+| `--yes` | off | Approves live prune without a terminal prompt. It answers no question for the recovery words, which prune needs after a change of the writer term until the destination has two publications of the new term. Retention warnings still require their matching `--allow-large N`. Conflicts with `--dry-run` and `--abandon-delete`. |
 | `--dry-run` | off | Shows what would go, estimated pack reads by destination, and any retention warning. Opens no destination and exits 0 for a warning. |
 | `--deep` | on | Checks kept pack copies in full before changing retention or reclaiming packs. |
 | `--sizes-only` | off | Accepts matching sizes for retention and reports that full content verification was skipped. Repacking and delete proof can still read data. |
@@ -393,7 +407,8 @@ More: [Pruning a backup](pruning.md).
 
 ## backup recipient
 
-Prints the `backup-recipient-…` line that lets the owner of a backup add you.
+Prints the `backup-recipient-1…` line that lets the owner of a backup add you,
+and its fingerprint (not with `-q`).
 Run it on your own machine: it writes nothing and needs no backup.
 
 ```sh
@@ -402,19 +417,20 @@ backup recipient --new
 
 | Option | Default | What it does |
 |---|---|---|
-| `--new` | off | Makes 12 new words and prints them once, then the line. Without it, the command asks for words you already have. |
+| `--new` | off | Makes 24 new words and prints them once, then the line. Without it, the command asks for words you already have. |
 
 To add someone:
 
 1. They run `backup recipient --new`, keep the words and send you the line.
-2. You run `backup edit mybackup --add-recipient LINE` with your own words,
-   and send them the `backup-ref-…` line it prints.
+2. You run `backup edit mybackup --add-recipient LINE`. It shows the
+   fingerprint of the line: compare it with the one they were shown, over
+   another channel, before you enter your own words. Then send them the `backup-ref-1…` line it prints.
 3. You run `backup run mybackup`. From then on they can recover the catalog from
    each destination where that run published it, and restore the versions that
    destination holds in full.
 
-**A recipient is a co-owner, not a reader.** Neither line is secret; the words
-are. To recover, they also need access to a destination.
+**The grant above is a co-owner grant:** it lets them restore and publish in
+the certified term. Neither public line is secret; the words are. To recover, they also need access to a destination.
 
 More: [Recipients](recipients.md).
 
@@ -422,7 +438,7 @@ More: [Recipients](recipients.md).
 
 Writes a new file with the history of a backup to browse: full paths, link
 targets, sizes, permissions, times and versions, and paths that could not be
-read, but no file contents. It is sealed to a view key. Write it outside the
+read, but no file contents. It is sealed to an independent 24-word export phrase. Write it outside the
 backup's sources.
 
 ```sh
@@ -431,12 +447,13 @@ backup export mybackup history.sealed --key-file view.key
 
 | Option | Default | What it does |
 |---|---|---|
-| `--key-file PATH` | the key is printed once | Seals to the view key in this file, which is made when it does not exist. Others must have no access to it (mode `0600`). |
+| `--key-file PATH` | a fresh phrase is printed once | Seals to the export phrase in this file, which is made when it does not exist. Others must have no access to it (mode `0600`). |
 | `--version VERSION` | every completed one | Exports one version only. |
 | `--plain` | off | Writes a plain SQLite file that anyone can read. Not with `--key-file`. |
 | `--temp-dir DIR` | as for [`restore`](#backup-restore) | Where private scratch files are kept. |
 
-Whoever has the view key can read all of that. Look at it with `unseal` and
+The header reveals the public backup ID. Whoever has the export phrase can
+read the whole listing; the envelope is not a signature by the backup writer. Look at it with `unseal` and
 `sqlite3` before you share it.
 
 ## backup unseal
@@ -449,6 +466,6 @@ backup unseal history.sealed history.sqlite --key-file view.key
 
 | Option | Default | What it does |
 |---|---|---|
-| `--key-file PATH` | asked for | Reads the view key from this file, which must exist and be private to you. |
+| `--key-file PATH` | asked for | Reads the export phrase from this file, which must exist and be private to you. |
 
 Use the file only after exit status 0.

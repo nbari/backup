@@ -6,9 +6,10 @@
 //!
 //! The work is in two parts, so that nothing is asked of the user for a
 //! restore that cannot begin: [`select`] finds the version and the files, and
-//! [`restore`] takes the mnemonic and writes them. The mnemonic is checked
-//! against the public key of the catalog before any content is fetched or
-//! anything is created.
+//! [`restore`] takes the recovery words and writes them. The words must be
+//! those of an active recipient of the catalog, checked before any content is
+//! fetched or anything is created. Each pack key is opened through the
+//! session wrap of that recipient.
 //!
 //! Restore plans reads by pack, trying recorded copies first. It checks each encoding and the keyed digest of the staged
 //! file before publishing it. Other names with the same content are copied
@@ -32,21 +33,21 @@ use crate::{
         Destination, DestinationSeal, RestoreAttributes, RestoreEntry, ScannedEntry, SqliteCatalog,
         contents::ContentLoss,
     },
+    engine::{format1::ReadCredential, recipients::Unlocked, seal::SealKeys},
     engine::{
         progress::{Phase, Progress},
         recover::ReadBackup,
         view::{Reading, parse_target},
     },
+    format1::{hpke::BackupKeys, tree::Root, words::Words},
     storage::{DestinationKind, Namespace, Store},
     utils::{
-        crypto::Identity,
         format::escaped_path,
         hash::ContentId,
         stat::{Attributes, Special},
     },
 };
 use anyhow::{Context as _, Result, anyhow};
-use bip39::Mnemonic;
 use output::{
     Found, Given, Inode, Linked, Made, OpenFile, Origin, Output, OutputOptions, Settled, Stage,
     Staged, Taken, Written, directory_names_of, names_of,
@@ -60,11 +61,31 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
-use x25519_dalek::StaticSecret;
 use zeroize::Zeroizing;
 
+/// What a restore reads with: the words of one recipient, the keys of the
+/// backup they unlock, the credential that opens a catalog at a destination,
+/// and the recipient row whose session wraps the words open.
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'a> {
+    pub root: &'a Root,
+    pub keys: &'a BackupKeys,
+    pub credential: ReadCredential<'a>,
+    pub recipient: i64,
+}
+
+/// The reader of the words a local restore was given.
+fn reader_of(unlocked: &Unlocked) -> Reader<'_> {
+    Reader {
+        root: &unlocked.root,
+        keys: unlocked.backup_keys(),
+        credential: unlocked.credential(),
+        recipient: unlocked.recipient,
+    }
+}
+
 /// The files of a version that a restore is to write: found before the
-/// mnemonic is asked for.
+/// recovery words are asked for.
 pub struct Selection {
     exact_file: bool,
     catalog: SqliteCatalog,
@@ -407,18 +428,16 @@ struct Context<'a> {
     advance: tokio::sync::Mutex<planned::Advance>,
     reader_generation: u64,
     source_destinations: Vec<crate::db::sqlite::Destination>,
-    version: i64,
     directory_attributes: HashMap<PathBuf, RestoreAttributes>,
     attribute_hashes: HashMap<i64, [u8; 32]>,
     notices: metadata::Notices,
     source_health: SourceHealth,
     directory_scratch: stream::SharedAttributeScratch,
-    /// The backup's identity, and the recipient's own private key: the
-    /// phrase may be any active recipient's.
-    identity: Arc<Identity>,
+    /// The words of an active recipient and the backup keys they unlock.
+    reader: Reader<'a>,
     temp_dir: super::ownership::ReaderBase,
-    private_key: StaticSecret,
-    naming_key: Arc<Zeroizing<[u8; 32]>>,
+    /// The keys that name chunks and contents.
+    naming_key: Arc<SealKeys>,
     sources: &'a [Source],
     fixed_publication: bool,
     keys: packs::PackKeys,
@@ -478,7 +497,7 @@ impl Context<'_> {
             .copied();
         let reader = stream::ChunkReader {
             catalog: &self.metadata_catalog,
-            key_material: (&self.private_key, &self.naming_key),
+            key_material: (self.reader, &self.naming_key),
             sources: self.sources,
             unread: &[],
             keys: &self.metadata_keys,
@@ -487,8 +506,8 @@ impl Context<'_> {
             health: &self.source_health,
             existing,
         };
-        let metadata =
-            metadata::Metadata::load(record, &reader, Some(self), hash, attrs.mode).await?;
+        let load = metadata::Metadata::load(record, &reader, Some(self), hash, attrs.mode);
+        let metadata = Box::pin(load).await?;
         self.notices.note_unread(path, &metadata);
         Ok(metadata)
     }
@@ -595,33 +614,26 @@ fn difference(taken: Taken, recorded: &Attributes) -> String {
 /// restored.
 ///
 /// # Errors
-/// Returns an error, before anything is fetched or created, if the mnemonic
-/// is not the one of the backup; and if the catalog cannot be read, no
-/// destination can be read from, or the directory to restore into cannot be
-/// used.
+/// Returns an error, before anything is fetched or created, if the words
+/// are not those of an active recipient of the backup; and if the catalog
+/// cannot be read, no destination can be read from, or the directory to
+/// restore into cannot be used.
 pub async fn restore(
     selection: Selection,
-    mnemonic: &Mnemonic,
+    words: Words,
     options: &RestoreOptions,
 ) -> Result<RestoreReport> {
-    restore_reporting(selection, mnemonic, options, None).await
+    restore_reporting(selection, words, options, None).await
 }
 
 pub(crate) async fn restore_reporting(
     selection: Selection,
-    mnemonic: &Mnemonic,
+    words: Words,
     options: &RestoreOptions,
     progress: Option<&Progress>,
 ) -> Result<RestoreReport> {
-    let (identity, private_key, own) = keys_of(&selection.catalog, mnemonic, &selection.name)?;
-    restore_selected(
-        selection,
-        (Arc::new(identity), private_key, own),
-        None,
-        options,
-        progress,
-    )
-    .await
+    let unlocked = crate::engine::recipients::unlock(&selection.catalog, words, &selection.name)?;
+    restore_selected(selection, reader_of(&unlocked), None, options, progress).await
 }
 
 pub(crate) async fn restore_from_publication(
@@ -630,23 +642,12 @@ pub(crate) async fn restore_from_publication(
     options: &RestoreOptions,
     progress: Option<&Progress>,
 ) -> Result<RestoreReport> {
-    restore_selected(
-        selection,
-        (
-            backup.identity.clone(),
-            backup.private_key.clone(),
-            x25519_dalek::PublicKey::from(&backup.private_key),
-        ),
-        Some(backup),
-        options,
-        progress,
-    )
-    .await
+    restore_selected(selection, backup.reader(), Some(backup), options, progress).await
 }
 
 async fn restore_selected(
     selection: Selection,
-    (identity, private_key, own): (Arc<Identity>, StaticSecret, x25519_dalek::PublicKey),
+    reader: Reader<'_>,
     publication: Option<&ReadBackup>,
     options: &RestoreOptions,
     progress: Option<&Progress>,
@@ -668,7 +669,7 @@ async fn restore_selected(
     // Each hard-link set can hold a file and directory open on each volume.
     crate::engine::walk::raise_descriptor_limit();
 
-    let naming_key = Arc::new(identity.naming_key.clone());
+    let naming_key = SealKeys::new(reader.keys)?;
     let temp_dir = super::ownership::reader_base(catalog.db_path(), options.temp_dir.as_deref())?;
     let mut report = RestoreReport {
         version,
@@ -680,7 +681,7 @@ async fn restore_selected(
         return Ok(report);
     }
 
-    let (sources, unread) = restore_sources(&catalog, &identity, publication)?;
+    let (sources, unread) = restore_sources(&catalog, publication)?;
     report.unread = unread;
     let destinations = catalog.destinations()?;
     if sources.is_empty() {
@@ -726,24 +727,22 @@ async fn restore_selected(
 
     let context = Context {
         metadata_catalog: catalog.clone(),
-        metadata_keys: packs::PackKeys::new(own),
+        metadata_keys: packs::PackKeys::new(reader.recipient),
         advance: tokio::sync::Mutex::default(),
-        reader_generation: catalog.catalog_generation()?,
+        reader_generation: catalog.restore_generation()?,
         source_destinations: destinations,
-        version,
         catalog: Mutex::new(catalog),
         directory_attributes,
         attribute_hashes,
         notices: metadata::Notices::default(),
         source_health: SourceHealth::default(),
         directory_scratch: stream::SharedAttributeScratch::default(),
-        identity,
+        reader,
         temp_dir,
-        private_key,
         naming_key,
         sources: &sources,
         fixed_publication: publication.is_some(),
-        keys: packs::PackKeys::new(own),
+        keys: packs::PackKeys::new(reader.recipient),
         output,
         root: &root,
         kept_out: &kept_out,
@@ -957,25 +956,8 @@ fn finish_scratch<T>(
     restored
 }
 
-/// The keys a restore of backup `name` reads with: the backup's identity, the
-/// private key of the phrase and the recipient it is of. The phrase is the
-/// founding one, or that of an active recipient, whose slot it opens.
-fn keys_of(
-    catalog: &SqliteCatalog,
-    mnemonic: &Mnemonic,
-    name: &str,
-) -> Result<(Identity, StaticSecret, x25519_dalek::PublicKey)> {
-    let unlocked = crate::engine::recipients::unlock(catalog, mnemonic, name)?;
-    Ok((
-        unlocked.keys.identity,
-        unlocked.keys.private_key,
-        unlocked.own,
-    ))
-}
-
 fn restore_sources(
     catalog: &SqliteCatalog,
-    identity: &Identity,
     publication: Option<&ReadBackup>,
 ) -> Result<(Vec<Source>, Vec<String>)> {
     if let Some(backup) = publication {
@@ -991,7 +973,7 @@ fn restore_sources(
     let owner = rustix::fs::stat(catalog.db_path())?.st_uid;
     Ok(sources(
         &catalog.destinations()?,
-        &Namespace::of(&identity.public_key),
+        &Namespace::format1(&catalog.backup_id()?),
         owner,
     ))
 }
@@ -1529,10 +1511,11 @@ fn open_output(
                 .and_then(|_| backup.catalog.parent())
                 .map(Path::to_path_buf),
         );
-    let [catalog, wkey, lock, read] = ["db", "wkey", "lock", "read"]
+    let [catalog, lock, read] = ["db", "lock", "read"]
         .map(|kind| backup.config_dir.join(format!("{}.{kind}", backup.name)));
     let writer = catalog.with_extension("writer");
     let temporary = crate::format1::text::KeyFile::temporary_path(&writer)?;
+    let images = crate::engine::format1::image_directory(&catalog);
     let resolve = |path: &Path| {
         follow(path).map_err(|err| {
             anyhow!(
@@ -1549,7 +1532,7 @@ fn open_output(
         links: mut kept_out,
     } = resolve(&catalog)?;
     kept_out.push(catalog.clone());
-    for path in directories.chain([wkey, writer, temporary, lock, read]) {
+    for path in directories.chain([images, writer, temporary, lock, read]) {
         let way = resolve(&path)?;
         kept_out.push(way.reached);
         kept_out.extend(way.links);
@@ -2070,10 +2053,10 @@ fn copy_content(
     to: &File,
     len: u64,
     id: &ContentId,
-    naming_key: &[u8; 32],
+    naming_key: &SealKeys,
     extents: impl FnOnce(&mut dyn FnMut(std::ops::Range<u64>) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
-    let mut hasher = id.hasher(naming_key);
+    let mut hasher = naming_key.hasher(*id);
     let mut buffer = Zeroizing::new(vec![0; COPY_LEN]);
     let mut read = 0;
     to.set_len(len)?;
@@ -2105,22 +2088,28 @@ fn copy_content(
     })?;
     scan(len, false)?;
     anyhow::ensure!(
-        from.metadata()?.len() == len && id.matches(hasher.as_ref()),
+        from.metadata()?.len() == len && identified(*id, hasher),
         "the file it is a copy of was changed during the restore"
     );
     Ok(())
 }
 
+/// Whether the logical bytes fed to `hasher` are the content `id`: the one
+/// chunk of form 1, the keyed content hash of form 2, nothing for form 0.
+fn identified(id: ContentId, hasher: Option<crate::engine::seal::IdHasher>) -> bool {
+    hasher.map_or(id == ContentId::Empty, |hasher| hasher.matches(id))
+}
+
 /// Check the length and keyed digest in one sequential pass.
-fn check_content(from: &File, len: u64, id: &ContentId, naming_key: &[u8; 32]) -> Result<bool> {
-    let mut hasher = id.hasher(naming_key);
+fn check_content(from: &File, len: u64, id: &ContentId, naming_key: &SealKeys) -> Result<bool> {
+    let mut hasher = naming_key.hasher(*id);
     let exact = read_staged(from, len, |_, part| {
         if let Some(hasher) = &mut hasher {
             hasher.update(part);
         }
         Ok(())
     })?;
-    Ok(exact && id.matches(hasher.as_ref()))
+    Ok(exact && identified(*id, hasher))
 }
 
 fn read_staged(
@@ -2165,16 +2154,16 @@ mod tests {
         engine::{
             create::{CreateBackupRequest, created},
             lock::CatalogLock,
-            run::{IgnoreRules, NamingKey, RunBackupRequest, run},
+            recipients::parse_phrase,
+            run::{IgnoreRules, RunBackupRequest, run},
             testing::TempRoot,
-            wkey,
         },
+        format1::tree::FounderRoot,
         utils::{
             hash::blake3_keyed_bytes,
             stat::{RACY_MARGIN, Unchecked},
         },
     };
-    use bip39::Language;
     use std::{
         collections::BTreeMap,
         fs,
@@ -2190,8 +2179,9 @@ mod tests {
         cfg: PathBuf,
         src: PathBuf,
         dests: Vec<PathBuf>,
-        mnemonic: Mnemonic,
-        naming_key: NamingKey,
+        /// The founding words, as `new` showed them.
+        phrase: String,
+        naming_key: Arc<SealKeys>,
         pack_manifests: std::sync::Mutex<std::collections::BTreeMap<PathBuf, ContentId>>,
     }
 
@@ -2221,16 +2211,16 @@ mod tests {
                 .map(|dest| dest.to_string_lossy().into_owned())
                 .collect(),
         })?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &created.recovery_phrase)?;
-        let naming_key: NamingKey =
-            Arc::new(wkey::cached_naming_key(&cfg, "t")?.ok_or_else(|| anyhow!("missing wkey"))?);
+        let phrase = created.recovery_phrase.clone();
+        let naming_key =
+            SealKeys::new(&FounderRoot::from_words(parse_phrase(&phrase)?)?.backup_keys()?)?;
 
         Ok(Fixture {
             tmp,
             cfg,
             src,
             dests,
-            mnemonic,
+            phrase,
             naming_key,
             pack_manifests: std::sync::Mutex::default(),
         })
@@ -2268,7 +2258,7 @@ mod tests {
         let selection =
             select(&fx.cfg, "t", Some(path.as_os_str()), Some(1))?.context("selected file")?;
         assert_eq!(
-            restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new()).await?,
+            restore_to_writer(&selection, Some(fx.words()?), None, Vec::new()).await?,
             content,
         );
         Ok(())
@@ -2312,7 +2302,7 @@ mod tests {
                     }
                     Ok(())
                 }),
-                restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new()),
+                restore_to_writer(&selection, Some(fx.words()?), None, Vec::new()),
             )
             .await?;
         assert_eq!(output, content);
@@ -2415,22 +2405,22 @@ mod tests {
         let db = rusqlite::Connection::open(catalog.db_path())?;
         db.execute("INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks", [])?;
         assert_eq!(
-            restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new()).await?,
+            restore_to_writer(&selection, Some(fx.words()?), None, Vec::new()).await?,
             content,
         );
-        let output_error = restore_to_writer(&selection, Some(&fx.mnemonic), None, ClosedOutput)
+        let output_error = restore_to_writer(&selection, Some(fx.words()?), None, ClosedOutput)
             .await
             .err()
             .context("closed output was accepted")?;
         assert_eq!(crate::cli::exit::status(&output_error), 1);
         fs::remove_file(fx.pack(0, content)?)?;
-        let lost = restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new())
+        let lost = restore_to_writer(&selection, Some(fx.words()?), None, Vec::new())
             .await
             .err()
             .context("lost chunk was read")?;
         assert_eq!(crate::cli::exit::status(&lost), 4, "{lost:#}");
         db.execute("DELETE FROM LostChunks", [])?;
-        let gap = restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new())
+        let gap = restore_to_writer(&selection, Some(fx.words()?), None, Vec::new())
             .await
             .err()
             .context("missing chunk was read")?;
@@ -2452,7 +2442,7 @@ mod tests {
             &fx.cfg,
             Some(fx.tmp.path()),
             None,
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             async |_| Ok(true),
             |_| {},
         )
@@ -2578,7 +2568,7 @@ mod tests {
         let out = fx.out("damaged-set");
         let report = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 into: out.clone(),
                 temp_dir: None,
@@ -2837,7 +2827,7 @@ mod tests {
                 Box::new(|_| anyhow::bail!("unexpected pack read")),
                 restore(
                     selection,
-                    &fx.mnemonic,
+                    fx.words()?,
                     &RestoreOptions {
                         into: fx.out("foreign-value"),
                         temp_dir: None,
@@ -2877,7 +2867,7 @@ mod tests {
         // Confirm overwrite gives this directory its recorded final time.
         let report = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 into: out,
                 temp_dir: Some(scratch.clone()),
@@ -3362,7 +3352,7 @@ mod tests {
         let selection = select(&fx.cfg, "t", None, None)?.context("selected newer version")?;
         let report = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 temp_dir: None,
                 into: out.clone(),
@@ -3435,13 +3425,13 @@ mod tests {
             HOOKS.scope(hooks, fx.run()).await?;
         }
 
-        assert_distinct_large_values(
+        Box::pin(assert_distinct_large_values(
             &fx,
             name,
             shared_name,
             [("a", &left), ("b", &right)],
             &shared,
-        )
+        ))
         .await?;
         let out = fx.out("both-large-values");
         let report = fx.restore_all(&out).await?;
@@ -3483,13 +3473,14 @@ mod tests {
     ) -> Result<()> {
         let selection = select(&fx.cfg, "t", None, None)?.context("Missing selection")?;
         let catalog = &selection.catalog;
-        let (identity, private, own) = keys_of(catalog, &fx.mnemonic, "t")?;
-        let (sources, unread) = restore_sources(catalog, &identity, None)?;
-        let keys = super::packs::PackKeys::new(own);
+        let unlocked = crate::engine::recipients::unlock(catalog, fx.words()?, "t")?;
+        let opener = reader_of(&unlocked);
+        let (sources, unread) = restore_sources(catalog, None)?;
+        let keys = super::packs::PackKeys::new(opener.recipient);
         let scratch = crate::engine::ownership::reader_base(catalog.db_path(), None)?;
         let reader = stream::ChunkReader {
             catalog,
-            key_material: (&private, &identity.naming_key),
+            key_material: (opener, &fx.naming_key),
             sources: &sources,
             unread: &unread,
             keys: &keys,
@@ -3678,8 +3669,6 @@ mod tests {
                 allow_absent: false,
                 temp_dir: None,
                 progress: None,
-                naming_key: self.naming_key.clone(),
-                catalog_key: wkey::cached_keys(&self.cfg, "t")?.catalog_key,
                 lock: CatalogLock::try_acquire(&self.cfg, "t")?,
             };
             run(request).await?;
@@ -3688,6 +3677,11 @@ mod tests {
 
         fn catalog(&self) -> Result<SqliteCatalog> {
             SqliteCatalog::open(&self.cfg.join("t.db"))
+        }
+
+        /// The founding words, parsed again for each use as a restore takes them.
+        pub(super) fn words(&self) -> Result<Words> {
+            parse_phrase(&self.phrase)
         }
 
         /// A directory to restore into, which is not there yet.
@@ -3718,7 +3712,7 @@ mod tests {
                 overwrite,
                 wider_modes: false,
             };
-            restore(selection, &self.mnemonic, &options).await
+            restore(selection, self.words()?, &options).await
         }
 
         /// Restore everything of the latest version into `out`.
@@ -4091,7 +4085,7 @@ mod tests {
             select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
         let report = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 temp_dir: Some(temp_dir.clone()),
                 into: out,
@@ -4168,7 +4162,7 @@ mod tests {
             select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no completed version"))?;
         let Err(err) = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 temp_dir: Some(temp_dir.clone()),
                 into: into.clone(),
@@ -4206,7 +4200,7 @@ mod tests {
             selection.existing_scratch(Some(&temp_dir), |warning| warnings.push(warning));
         let result = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 temp_dir: Some(temp_dir.clone()),
                 into: out.clone(),
@@ -4251,7 +4245,7 @@ mod tests {
         assert!(warning.contains(&escaped_path(&temp_dir)), "{warning}");
         let report = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 temp_dir: Some(temp_dir.clone()),
                 into: out.clone(),
@@ -4277,7 +4271,7 @@ mod tests {
         );
         let report = restore(
             selection,
-            &fx.mnemonic,
+            fx.words()?,
             &RestoreOptions {
                 temp_dir: Some(temp_dir.clone()),
                 into: out,
@@ -4579,12 +4573,13 @@ mod tests {
     #[test]
     fn a_file_id_selects_that_file_alone() -> Result<()> {
         use crate::db::sqlite::{ScanRecord, ScannedFile};
-        use x25519_dalek::PublicKey;
 
         let tmp = TempRoot::new()?;
         let catalog = SqliteCatalog::initialize(&tmp.path().join("t.db"))?;
-        let public_key = PublicKey::from(&StaticSecret::from([7u8; 32]));
-        catalog.save_public_key(&public_key)?;
+        crate::db::sqlite::save_backup_id_in(
+            &rusqlite::Connection::open(catalog.db_path())?,
+            &crate::format1::sign::BackupId::parse(&[7; 32])?,
+        )?;
         let scanned = |path, hash| -> Result<ScannedFile> {
             let file = ScannedFile::of(PathBuf::from(path), ContentId::named(hash));
             crate::engine::testing::record_test_contents(&catalog, std::slice::from_ref(&file))?;
@@ -5078,14 +5073,14 @@ mod tests {
         Ok(())
     }
 
-    /// A mnemonic that is not the backup's is refused before content is read
-    /// and before anything is created.
+    /// Words that are not of a recipient of the backup are refused before
+    /// content is read and before anything is created.
     #[tokio::test]
     async fn a_wrong_mnemonic_fails_before_anything_is_read_or_written() -> Result<()> {
         let fx = backup(1)?;
         fx.put("a.txt", b"hello world")?;
         fx.run().await?;
-        let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
+        let other = Words::generate()?;
         // No copy can be read: an attempt would be another error.
         for dest in &fx.dests {
             fs::remove_dir_all(dest)?;
@@ -5100,7 +5095,7 @@ mod tests {
             overwrite: true,
             wider_modes: false,
         };
-        let Err(err) = restore(selection, &other, &options).await else {
+        let Err(err) = restore(selection, other, &options).await else {
             return Err(anyhow!("restored with a mnemonic of another backup"));
         };
 
@@ -5252,7 +5247,7 @@ mod tests {
             let stop = stop::Stop::at(stop::Point::Settle);
             let mut restore = Box::pin(stop::STOP.scope(
                 stop.clone(),
-                restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)),
+                restore_reporting(selection, fx.words()?, &options, Some(&progress)),
             ));
             tokio::select! {
                 () = stop.reached.notified() => {}
@@ -5286,7 +5281,7 @@ mod tests {
         let stop = stop::Stop::at(stop::Point::Placed(0));
         let mut restore = Box::pin(stop::STOP.scope(
             stop.clone(),
-            restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)),
+            restore_reporting(selection, fx.words()?, &options, Some(&progress)),
         ));
         tokio::select! {
             () = stop.reached.notified() => {}
@@ -5335,7 +5330,7 @@ mod tests {
                 select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
             let progress = Progress::default();
             let report =
-                restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)).await?;
+                restore_reporting(selection, fx.words()?, &options, Some(&progress)).await?;
             assert!(report.is_complete(), "{report:?}");
             assert_eq!(report.already, expected_already);
             let sample = progress
@@ -5368,11 +5363,10 @@ mod tests {
             wider_modes: false,
         };
         let selected = || select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"));
-        restore(selected()?, &fx.mnemonic, &options).await?;
+        restore(selected()?, fx.words()?, &options).await?;
         fs::remove_file(fx.restored(&options.into, "b"))?;
         let progress = Progress::default();
-        let report =
-            restore_reporting(selected()?, &fx.mnemonic, &options, Some(&progress)).await?;
+        let report = restore_reporting(selected()?, fx.words()?, &options, Some(&progress)).await?;
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(report.already, 1);
         let sample = progress
@@ -5410,7 +5404,7 @@ mod tests {
         };
         let selection = select(&fx.cfg, "t", None, None)?.ok_or_else(|| anyhow!("no version"))?;
         let progress = Progress::default();
-        let report = restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)).await?;
+        let report = restore_reporting(selection, fx.words()?, &options, Some(&progress)).await?;
         assert!(!report.is_complete());
         assert_eq!(fs::read(fx.restored(&out, "reject"))?, b"original");
         assert_eq!(
@@ -5588,7 +5582,7 @@ mod tests {
     #[test]
     fn a_copy_of_a_file_that_was_changed_is_refused() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let key = [3_u8; 32];
+        let key = crate::utils::hash::test_keys()?;
         let content = vec![5_u8; 3 * COPY_LEN + 17];
         let id = blake3_keyed_bytes(&content, &key);
         let len = u64::try_from(content.len())?;
@@ -5831,15 +5825,16 @@ mod tests {
         Ok(())
     }
 
-    /// A content whose key cannot be unwrapped fails its files, and the others
-    /// are restored.
+    /// A content whose session wrap does not open fails its files, and the
+    /// others (of another session) are restored.
     #[tokio::test]
     async fn a_key_that_cannot_be_unwrapped_fails_its_files() -> Result<()> {
         let fx = backed_up_in_separate_packs(&[("a.txt", b"hello world"), ("b.txt", b"second")], 1)
             .await?;
         let conn = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
         conn.execute(
-            "UPDATE KeyWraps SET wrapped = zeroblob(length(wrapped)) WHERE key_id = ?1",
+            "UPDATE SessionWraps SET wrapped = zeroblob(length(wrapped))
+             WHERE session_id = (SELECT session_id FROM Keys WHERE key_id = ?1)",
             [packs::encoding(&fx, b"hello world", 0)?.key_id],
         )?;
         drop(conn);
@@ -5850,7 +5845,7 @@ mod tests {
         assert_eq!((report.selected, report.restored), (2, 1));
         let reason = report.failed.first().map(|(_, reason)| reason.as_str());
         assert!(
-            reason.is_some_and(|reason| reason.contains("cannot unwrap pack key")),
+            reason.is_some_and(|reason| reason.contains("cannot open the pack key")),
             "{reason:?}"
         );
         assert_eq!(fs::read(fx.restored(&out, "b.txt"))?, b"second");

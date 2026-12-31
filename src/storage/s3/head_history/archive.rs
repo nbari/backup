@@ -33,7 +33,7 @@ impl S3Store {
             !self.prunes_r2()
                 && matches!(
                     key,
-                    ObjectKey::Head(_)
+                    ObjectKey::Format1Head(_)
                         | ObjectKey::Pack(..)
                         | ObjectKey::CatalogPiece(_)
                         | ObjectKey::CatalogManifest(_)
@@ -41,6 +41,9 @@ impl S3Store {
             "not a versioned archive name"
         );
         let name = self.name(key);
+        if matches!(key, ObjectKey::Format1Head(_)) {
+            self.root().head_name(&name)?;
+        }
         let listing = Listing {
             bucket: &self.inner.bucket,
             prefix: &name,
@@ -153,7 +156,7 @@ impl S3Store {
     ) -> Result<Option<Vec<u8>>> {
         let key = &version.key;
         let digest = match key {
-            ObjectKey::Head(_) => {
+            ObjectKey::Format1Head(_) => {
                 ensure!(version.size <= u64::try_from(head_limit)?, "oversized head");
                 None
             }

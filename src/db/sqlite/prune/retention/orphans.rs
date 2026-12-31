@@ -22,6 +22,7 @@ const CANDIDATES: &str = "INSERT INTO mark.Orphans
     SELECT p.pack_id FROM Packs AS p WHERE p.orphaned = 1
       AND NOT EXISTS (SELECT 1 FROM PackCopies AS pc
           WHERE pc.pack_id = p.pack_id AND pc.state != 'deleted')
+      AND NOT EXISTS (SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING(enc_id) CROSS JOIN LostChunks AS l USING(chunk_id) WHERE pe.pack_id=p.pack_id)
       AND NOT EXISTS (SELECT 1 FROM WriteIntents AS w WHERE w.pack_id = p.pack_id)
       AND NOT EXISTS (SELECT 1 FROM mark.OrphanDeletePins AS pin WHERE pin.hash = p.hash)";
 

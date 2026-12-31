@@ -85,7 +85,7 @@ async fn small_worker_packs_merge_and_keep_their_keys_through_salvage() -> Resul
         ("PackEntries", 3),
         ("Encodings", 3),
         ("Keys", 3),
-        ("KeyWraps", 3),
+        ("SessionWraps", 1),
         ("PackCopies", 2),
         ("WriteIntents", 0),
     ] {
@@ -95,7 +95,7 @@ async fn small_worker_packs_merge_and_keep_their_keys_through_salvage() -> Resul
     backup.catalog()?.check()?;
     assert_initial_files(&backup, version.version).await?;
     let root = backup.root.path();
-    let checked = verify_to(root, "pack", None, None, Depth::Bytes, None).await?;
+    let checked = verify_to(root, "pack", None, Depth::Bytes, None).await?;
     assert_eq!(
         (
             checked.pack_copies.checked,
@@ -131,7 +131,6 @@ async fn small_worker_packs_merge_and_keep_their_keys_through_salvage() -> Resul
         root,
         "pack",
         Some(CatalogLock::try_acquire(root, "pack")?),
-        Some(wkey::cached_keys(root, "pack")?),
         Depth::Bytes,
         None,
     )
@@ -236,7 +235,7 @@ async fn losing_scratch_during_a_merge_sends_the_unsent_originals_whole() -> Res
     let encodings = count(&raw, "Encodings")?;
     assert_eq!(encodings, count(&raw, "ContentChunks")?);
     assert_eq!(count(&raw, "PackEntries")?, count(&raw, "Encodings")?);
-    assert_eq!(count(&raw, "KeyWraps")?, 4);
+    assert_eq!(count(&raw, "SessionWraps")?, 1);
     assert_eq!(count(&raw, "WriteIntents")?, 0);
     let packs = backup.store(0)?.list_packs().await?;
     let mut key_counts = packs
@@ -288,7 +287,6 @@ async fn stopping_during_the_copy_leaves_only_manifests() -> Result<()> {
     const CHILD_ROOT: &str = "BACKUP_TEST_STOP_DURING_MERGE";
     const STOPPED: i32 = 73;
     if let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) {
-        let keys = wkey::cached_keys(&root, "pack")?;
         let request = RunBackupRequest {
             label: None,
             name: "pack".into(),
@@ -302,8 +300,6 @@ async fn stopping_during_the_copy_leaves_only_manifests() -> Result<()> {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock: CatalogLock::try_acquire(&root, "pack")?,
         };
         let copies = AtomicUsize::new(0);
@@ -339,7 +335,7 @@ async fn stopping_during_the_copy_leaves_only_manifests() -> Result<()> {
         "PackCopies",
         "WriteIntents",
         "Encodings",
-        "KeyWraps",
+        "SessionWraps",
     ] {
         assert_eq!(count(&raw, table)?, 0, "{table}");
     }

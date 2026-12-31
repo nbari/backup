@@ -228,7 +228,14 @@ enum Peer {
     R2 { locked: bool },
 }
 
+/// The retired packs at the destination with the dated heads.
+fn retiring_here(fx: &Fixture) -> Result<usize> {
+    let id = remote(fx)?.id;
+    Ok(retiring(fx)?.iter().filter(|(at, _)| *at == id).count())
+}
+
 async fn cycles(fx: Fixture, peer: Peer) -> Result<()> {
+    let locked = matches!(peer, Peer::R2 { locked: true });
     let mut expired = BTreeSet::new();
     for start in [0, 400] {
         if start != 0 {
@@ -255,26 +262,37 @@ async fn cycles(fx: Fixture, peer: Peer) -> Result<()> {
                 (destination(&wait), 2)
             }
         };
+        // A publication for the locked destination goes to both, and the head
+        // it makes old here is dated: the policy waits once for it.
+        let once = locked && start != 0;
         assert!(
             code == 0
                 && remote["waiting_for_heads"] == true
                 && remote["earliest_retry"] == NOW + start + 300
-                && retiring(&fx)?.len() == sites
+                && wait.pointer("/summary/selection_deferred") == Some(&json!(once))
+                && retiring_here(&fx)? == usize::from(!once)
+                && (locked || retiring(&fx)?.len() == sites)
                 && pending(&fx)?
                     .iter()
-                    .all(|row| matches!(row.key, ObjectKey::Head(_))),
+                    .all(|row| matches!(row.key, ObjectKey::Format1Head(_))),
             "{wait}"
         );
         let (code, done) = command(&fx, start + 301, POLICY).await?;
         assert!(
             code == 0
-                && done.pointer("/summary/versions") == Some(&json!(1))
+                && done.pointer("/summary/versions") == Some(&json!(1 + i32::from(once)))
                 && fx.catalog()?.status()?.completed == 1
                 && pending(&fx)?.is_empty()
-                && retiring(&fx)?.is_empty()
+                && retiring_here(&fx)? == 0
                 && bad.load(Ordering::Relaxed) == 0,
             "{done}"
         );
+        // Only the packs of the locked heads stay, at the locked destination.
+        let left = retiring(&fx)?.len();
+        assert_eq!(left != 0, locked, "{done}");
+        if locked {
+            assert_eq!(site(&done)["preserved_packs"], left, "{done}");
+        }
         expired = objects(&shared().0, &fx.prefix).into_keys().collect();
     }
     Ok(())

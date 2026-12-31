@@ -77,7 +77,7 @@ the choices:
   content on purpose.
 
 The command line checks under the writer lock after any rollback
-and before opening the key cache. The engine also checks, so library
+and before opening the writer file. The engine also checks, so library
 callers are stopped before admission or resetting the skipped-files log.
 It checks again after the scan and before recording a version, for a volume
 that went away in between. At that point it also refuses a source directory

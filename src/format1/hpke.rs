@@ -226,7 +226,6 @@ pub(crate) const MAX_SESSION_KEYS: usize = 1024;
 
 #[derive(Default)]
 struct SessionSealing {
-    next: u64,
     keys: std::collections::HashSet<[u8; 16]>,
 }
 
@@ -236,18 +235,19 @@ impl Session {
         &self.ident
     }
 
-    /// Derive a fresh pack key and borrow the session's sealing sequence.
+    /// Derive a fresh pack key with its own sequences from zero.
     ///
     /// # Errors
-    /// Refuses a session opened from a wrap, or failed randomness or derivation.
-    pub fn chunk_sealer(&mut self) -> Result<ChunkSealer<'_>> {
+    /// Refuses a session opened from a wrap, an exhausted session, or
+    /// failed randomness or derivation.
+    pub fn chunk_sealer(&mut self) -> Result<ChunkSealer> {
         self.chunk_sealer_with(random::pack_key_id)
     }
 
     fn chunk_sealer_with(
         &mut self,
         draw: impl FnOnce() -> Result<KeyIdent>,
-    ) -> Result<ChunkSealer<'_>> {
+    ) -> Result<ChunkSealer> {
         let sealing = self.sealing.as_mut().ok_or(Error::Binding)?;
         if sealing.keys.len() == MAX_SESSION_KEYS {
             return Err(Error::Number);
@@ -257,7 +257,7 @@ impl Session {
             return Err(Error::Random);
         }
         let key = self.key.pack_key(&ident)?;
-        Ok(ChunkSealer::new(ident, key, &mut sealing.next))
+        Ok(ChunkSealer::new(ident, key, 0))
     }
 
     #[cfg(test)]
@@ -412,6 +412,14 @@ pub struct BackupKeys {
 }
 
 impl BackupKeys {
+    #[cfg(test)]
+    pub(crate) fn naming_secrets(&self) -> Result<[[u8; 32]; 2]> {
+        Ok([
+            *self.content_id_key()?.bytes(),
+            *self.chunk_id_key()?.bytes(),
+        ])
+    }
+
     pub(super) fn new(backup: BackupId, shared: Shared) -> Self {
         Self { backup, shared }
     }

@@ -1,5 +1,15 @@
 # Packs and Copies
 
+Seal chunks only under a fresh pack key of a session in the current term
+and epoch. Record the session and recipient wraps with its first proposal;
+a session supplies at most 1,024 pack keys. Reserve each sequence before
+sealing and consume it even on failure. Repack without decrypting or
+renumbering encodings: retain key ident, sequence, codec and sealed bytes.
+A pack begins with a 16-byte salt, has contiguous encoding coverage through
+`body_len`, and ends with padding through `len = Padmé(body_len)`. The object
+name hashes the **whole padded pack**. Authenticate range-read extents and
+encoding hashes; never treat padding as an encoding.
+
 Each regular file and each indirect attribute value names a row in
 `Contents`. Form 0 has no digest or chunks. Form 1 points directly to its
 only chunk and uses that chunk's digest. Form 2 has a separate whole-content
@@ -19,6 +29,15 @@ floors before removing the references. Recovery and scan preparation
 drop expired chunk identities that could revive unusable locations. If those
 bytes return, they get a fresh chunk number and a usable encoding while the
 old pack map still covers its physical bytes.
+
+Before reuse from the stat cache, a complete content, or an individual chunk,
+check for accepted losses beneath it, including indirect attributes. A row in
+`LostChunks` forces a reread and fresh storage. Clear it only when the usable
+copy is confirmed and recorded in the same transaction. An unreadable source
+stays incomplete. An added or returned destination must be probed before
+relying on its loss record: record a usable copy, cancel pending deletes for
+it, clear the loss and publish under the lock. Verify without repair only
+reports what it found.
 
 Run checks pack locations before committing a version. Each newly live chunk
 needs a confirmed copy. An incomplete write can leave its intent and manifest
@@ -72,8 +91,9 @@ for the chunks still owed. Backfill starts with the holder that selected
 the pack. It gives a verified whole pack a fresh salt. Repair gives every
 counted whole transfer a fresh salt. Only exact write-intent reconciliation
 may confirm a pack at its old name.
-For partial selections, both read the needed encodings in merged ranges,
-check each encoding digest, and batch verified encodings under a fresh salt.
+For partial selections, both read the 256 KiB blocks around the needed
+encodings in merged ranges (`format1::pack::round_range`), also when they read
+again, so storage never sees an encoding's extent. They check each encoding digest, and batch verified encodings under a fresh salt.
 Repair records late losses in scratch and revisits packs that could cover
 the affected destination. An uncertain read excludes that holder from
 new holdings for the repair. A planned write can confirm identical bytes

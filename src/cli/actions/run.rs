@@ -12,7 +12,8 @@ use crate::{
             DestinationWork, IgnoreRules, RunBackupRequest, RunBackupResult, check_before_keys,
             check_destination_mode, run_reported, unread_hint,
         },
-        wkey::{self, Keys},
+        seal::SealKeys,
+        wkey,
     },
     utils::{
         format::{escaped_path, escaped_text, format_duration, utc},
@@ -39,28 +40,23 @@ const fn unchecked(ignore_inode: bool, ignore_ctime: bool) -> Unchecked {
     }
 }
 
-/// Resolve the keys of a backup, prompting for the mnemonic if the cache is
-/// absent.
-///
-/// On the fast path the `{name}.wkey` cache is read, and checked against the
-/// catalog's public key, so `cron` runs never prompt. If the cache is missing,
-/// the user is asked for the recovery mnemonic; it is taken only if the public
-/// key it gives is the catalog's, and then the keys it gives are cached.
-/// Deleting `{name}.wkey` therefore both forces this prompt and acts as a
-/// self-test that the mnemonic is the one of the backup. Called under the
-/// backup's lock.
+/// Restore a missing writer only under the backup lock, never during preview.
 pub(crate) fn resolve_keys(
     config_dir: &Path,
     name: &str,
     lock: &crate::engine::lock::CatalogLock,
     json: bool,
-) -> Result<Keys> {
-    wkey::unlock_catalog(
-        config_dir,
-        name,
+) -> Result<()> {
+    lock.ensure_covers(config_dir, name)?;
+    wkey::restore_missing_writer(
         &lock.read_catalog()?,
+        lock,
+        name,
         phrase_prompt(config_dir, name, json),
-    )
+    )?;
+    let catalog = crate::db::sqlite::SqliteCatalog::open(&config_dir.join(format!("{name}.db")))?;
+    catalog.format1_writer(lock)?.credential()?;
+    Ok(())
 }
 
 /// Ask for the recovery phrase of the backup `name` at the terminal.
@@ -76,7 +72,7 @@ fn phrase_prompt(
     name: &str,
     stderr: bool,
 ) -> impl FnOnce() -> Result<Zeroizing<String>> + 'static {
-    let (cache, name) = (wkey::wkey_path(config_dir, name), name.to_string());
+    let (cache, name) = (wkey::writer_path(config_dir, name), name.to_string());
     move || {
         let prompt = format!("Enter the recovery mnemonic for \"{name}\" to unlock: ");
         let phrase = if stderr {
@@ -97,8 +93,8 @@ fn phrase_prompt(
 
 fn key_prompt_error(cache: &Path, err: &std::io::Error) -> anyhow::Error {
     anyhow!(
-        "The key cache is missing and the recovery phrase could not be read. Rerun the \
-         command in a terminal and {ENTER_COMPLETE_PHRASE}.\nKey cache: {}. Prompt error: {err}",
+        "The writer file is missing and the recovery phrase could not be read. Rerun the \
+         command in a terminal and {ENTER_COMPLETE_PHRASE}.\nWriter file: {}. Prompt error: {err}",
         escaped_path(cache)
     )
 }
@@ -255,7 +251,7 @@ fn destination_failures(
 
 struct PreparedRun {
     lock: crate::engine::lock::CatalogLock,
-    keys: Keys,
+    preview: Option<std::sync::Arc<SealKeys>>,
     s3_limits: std::collections::BTreeMap<i64, u64>,
     limit_warnings: Vec<String>,
 }
@@ -277,7 +273,6 @@ async fn prepare_run(
     let lock = lock_backup(globals, name, wait).await?;
     if !dry_run {
         admit_backup_writer(globals, name, wait, &lock).await?;
-        crate::db::sqlite::pack_reads::ingest(&globals.home.join(format!("{name}.db")));
     }
     if !dry_run || metadata_only {
         check_destination_mode(&lock.read_catalog()?, name, dry_run, metadata_only)?;
@@ -300,11 +295,23 @@ async fn prepare_run(
         );
     }
 
-    let keys = if dry_run {
-        wkey::preview_keys(&globals.home, name, ask_phrase(&globals.home, name))?
+    let preview = if dry_run {
+        let catalog = lock.read_catalog()?;
+        match catalog.format1_key_path().symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let phrase = phrase_prompt(&globals.home, name, json)()?;
+                let words = crate::engine::recipients::parse_phrase(&phrase)?;
+                let unlocked = crate::engine::recipients::unlock(&catalog, words, name)?;
+                Some(SealKeys::new(unlocked.backup_keys())?)
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => None,
+        }
     } else {
         check_before_keys(&lock, accept_unmounted, carry_unmounted)?;
-        resolve_keys(&globals.home, name, &lock, json)?
+        resolve_keys(&globals.home, name, &lock, json)?;
+        crate::db::sqlite::pack_reads::ingest(&globals.home.join(format!("{name}.db")));
+        None
     };
     if !globals.quiet
         && let Some(exposed) = crate::engine::create::exposed_catalog(&globals.home, name)
@@ -313,7 +320,7 @@ async fn prepare_run(
     }
     Ok(PreparedRun {
         lock,
-        keys,
+        preview,
         s3_limits: limits,
         limit_warnings,
     })
@@ -324,6 +331,7 @@ async fn run_reporting(
     request: RunBackupRequest,
     quiet: bool,
     progress: Option<Display>,
+    preview: Option<std::sync::Arc<SealKeys>>,
     (json, metadata_only): (bool, bool),
     s3_limits: &std::collections::BTreeMap<i64, u64>,
 ) -> (Result<()>, Option<RunBackupResult>) {
@@ -340,6 +348,7 @@ async fn run_reporting(
         super::outage_warning(quiet),
         progress.as_ref().map(Display::counts),
         (json, metadata_only),
+        preview,
         &mut report,
     )
     .await;
@@ -497,6 +506,7 @@ fn report_result(
                 result.destinations.iter().filter_map(|destination| {
                     destination
                         .catalog_code
+                        .as_deref()
                         .map(|code| (destination.target.as_str(), code))
                 }),
             );
@@ -559,7 +569,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
         // another one at work says so and changes nothing.
         let PreparedRun {
             lock,
-            keys,
+            preview,
             s3_limits,
             limit_warnings,
         } = match prepare_run(
@@ -594,8 +604,6 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             allow_absent,
             temp_dir,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock,
         };
         let mut out = Output::stdout();
@@ -604,6 +612,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
             request,
             globals.quiet,
             progress,
+            preview,
             (json, metadata_only),
             &s3_limits,
         )
@@ -623,7 +632,7 @@ pub async fn handle(action: Action, globals: GlobalArgs) -> Result<()> {
                 &failures,
                 limit_warnings,
             )?;
-        } else if !globals.quiet && finished {
+        } else if !globals.quiet && (finished || result.completed_at.is_some()) {
             let flags = (dry_run, metadata_only);
             return report_result(out, &result, flags, failures, timer.elapsed());
         }
@@ -682,11 +691,17 @@ fn verdict(
     needs_seal: bool,
     strict: bool,
 ) -> Result<()> {
-    work?;
-    if let Some(why) = destination_failures(name, result.version, &result.destinations, needs_seal)
-    {
-        return Err(anyhow!(why));
+    let supplied = work.and_then(|()| {
+        destination_failures(name, result.version, &result.destinations, needs_seal)
+            .map_or(Ok(()), |why| Err(anyhow!(why)))
+    });
+    if let Some(refusal) = &result.publication_refusal {
+        return match supplied {
+            Err(other) => Err(anyhow!("{other:#}\n{refusal}")),
+            Ok(()) => Err(anyhow!("{refusal}")),
+        };
     }
+    supplied?;
     if strict && (!result.unread.is_empty() || result.torn_files > 0) {
         return Err(crate::cli::exit::IncompleteScan.into());
     }
@@ -823,7 +838,7 @@ fn json_report<'a>(
                 "holds_latest": coverage.then_some(dest.held),
                 "sealed_latest": coverage.then_some(dest.sealed),
                 "floor_generation": dest.generation,
-                "catalog_code": dest.catalog_code.map(|code| code.to_string()),
+                "catalog_code": dest.catalog_code,
                 "latest_sealed_version": dest.latest_sealed,
                 "reason": reason,
                 "capacity": dest.capacity,
@@ -904,6 +919,9 @@ fn json_reasons(
         }
         if finished && needs_seal && !report.destinations.iter().any(|dest| dest.sealed) {
             reasons.push("No destination seals the recorded version");
+        }
+        if reasons.is_empty() && report.publication_refusal.is_some() {
+            reasons.push("Catalog publication was refused");
         }
     }
     reasons
@@ -1038,15 +1056,15 @@ mod tests {
     #[test]
     fn a_missing_cache_says_to_retry_at_a_terminal_before_the_prompt_error() {
         let err = std::io::Error::from_raw_os_error(libc::ENXIO);
-        let shown = key_prompt_error(Path::new("/test/line\nbreak.wkey"), &err).to_string();
+        let shown = key_prompt_error(Path::new("/test/line\nbreak.writer"), &err).to_string();
         assert!(
             shown.lines().next().is_some_and(|line| {
-                line.contains("The key cache is missing")
+                line.contains("The writer file is missing")
                     && line.contains("Rerun the command in a terminal and enter the complete phrase, all its words in order")
             }),
             "{shown}"
         );
-        assert!(shown.contains(r"/test/line\x0Abreak.wkey"), "{shown}");
+        assert!(shown.contains(r"/test/line\x0Abreak.writer"), "{shown}");
         assert!(shown.contains(&format!("Prompt error: {err}")), "{shown}");
     }
 
@@ -1076,14 +1094,11 @@ mod tests {
         };
         let not_asked = || Err(anyhow!("asked for the phrase"));
 
-        // What a write of the cache that was stopped left is removed.
-        let leftover = cfg.join(".t.tmp.wkey");
-        fs::write(&leftover, b"keys")?;
-        let cached = wkey::unlock(&cfg, "t", not_asked)?.naming_key;
-        assert!(!leftover.exists());
-        let cache = wkey::wkey_path(&cfg, "t");
+        let lock = crate::engine::lock::CatalogLock::try_acquire(&cfg, "t")?;
+        let catalog = SqliteCatalog::open(&cfg.join("t.db"))?;
+        let cache = wkey::writer_path(&cfg, "t");
         let cached_bytes = fs::read(&cache)?;
-
+        wkey::ensure_writer(&catalog, &lock, "t", not_asked)?.credential()?;
         fs::remove_file(&cache)?;
         for (phrase, refusal) in [
             (theirs.as_str(), "Use an active recipient's phrase"),
@@ -1092,47 +1107,20 @@ mod tests {
                 "enter the complete phrase, all its words in order",
             ),
         ] {
-            let Err(err) = wkey::unlock(&cfg, "t", given(phrase)) else {
-                return Err(anyhow!("took {phrase}"));
+            let Err(err) = wkey::ensure_writer(&catalog, &lock, "t", given(phrase)) else {
+                return Err(anyhow!("took the wrong words"));
             };
             assert!(err.to_string().contains(refusal), "{err:#}");
             assert!(!cache.exists());
         }
-        let unlocked = wkey::unlock(&cfg, "t", given(&ours))?.naming_key;
-        assert_eq!(**unlocked, **cached);
-        // Written again with the same keys, and used from then on.
+        wkey::ensure_writer(&catalog, &lock, "t", given(&ours))?.credential()?;
         assert_eq!(fs::read(&cache)?, cached_bytes);
-        assert_eq!(**wkey::unlock(&cfg, "t", not_asked)?.naming_key, **cached);
-
-        // The cache of another backup in its place is refused, and left there.
-        fs::copy(wkey::wkey_path(&cfg, "other"), &cache)?;
-        let Err(err) = wkey::unlock(&cfg, "t", given(&ours)) else {
-            return Err(anyhow!("took the cache of another backup"));
-        };
-        assert!(err.to_string().contains("Remove it"), "{err:#}");
-        assert_eq!(fs::read(&cache)?, fs::read(wkey::wkey_path(&cfg, "other"))?);
-
-        // A catalog whose public key is another encoding of the phrase's (the
-        // top bit set, which the point ignores) is not the phrase's: a key
-        // wrapped to it would not unwrap.
-        fs::remove_file(&cache)?;
-        let db = cfg.join("t.db");
-        let mut other_encoding = *SqliteCatalog::open_to_read(&db)?.public_key()?.as_bytes();
-        if let Some(top) = other_encoding.last_mut() {
-            *top ^= 0x80;
-        }
-        rusqlite::Connection::open(&db)?.execute(
-            "UPDATE Config SET value = ?1 WHERE name = 'public_key'",
-            [base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                other_encoding,
-            )],
-        )?;
-        let Err(err) = wkey::unlock(&cfg, "t", given(&ours)) else {
-            return Err(anyhow!("took a public key of other bytes"));
-        };
-        assert!(err.to_string().contains("Incorrect mnemonic"), "{err:#}");
-        assert!(!cache.exists());
+        fs::copy(wkey::writer_path(&cfg, "other"), &cache)?;
+        assert!(wkey::ensure_writer(&catalog, &lock, "t", not_asked).is_err());
+        assert_eq!(
+            fs::read(&cache)?,
+            fs::read(wkey::writer_path(&cfg, "other"))?
+        );
         Ok(())
     }
 
@@ -1349,7 +1337,7 @@ mod tests {
 
         // Without the key cache a run has to ask for the mnemonic, which fails
         // here: the test has no terminal. A run that is refused never gets there.
-        let cache = wkey::wkey_path(&cfg, "t");
+        let cache = wkey::writer_path(&cfg, "t");
         let cached_key = fs::read(&cache)?;
         fs::remove_file(&cache)?;
 
@@ -1518,6 +1506,17 @@ mod tests {
         })
     }
 
+    fn head_path(cfg: &Path, destination: &Path, generation: u64) -> Result<std::path::PathBuf> {
+        let catalog = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
+        let (certificate, _) = catalog.certificate()?;
+        let head = crate::format1::object_name::HeadName::new(
+            certificate.term(),
+            certificate.salt(),
+            crate::format1::tree::Generation::new(generation)?,
+        );
+        Ok(crate::engine::testing::namespace_dir(destination)?.join(head.to_string()))
+    }
+
     /// How many versions the catalog in `cfg` has, completed or not.
     fn versions(cfg: &Path) -> Result<i64> {
         Ok(rusqlite::Connection::open(cfg.join("t.db"))?.query_row(
@@ -1576,7 +1575,7 @@ mod tests {
         assert!(told.contains("No destination could be written"), "{told}");
         assert!(told.contains("no version was recorded"), "{told}");
         assert_eq!(
-            told.matches("Either this catalog is stale").count(),
+            told.matches("Never run two hosts on one backup").count(),
             2,
             "{told}"
         );
@@ -1605,7 +1604,7 @@ mod tests {
         assert_eq!(exit::status(&err), exit::FAILURE, "{err:#}");
         let told = format!("{err:#}");
         assert!(told.contains("No destination could be written"), "{told}");
-        assert!(told.contains("Either this catalog is stale"), "{told}");
+        assert!(told.contains("Never run two hosts on one backup"), "{told}");
         assert_eq!(versions(&fx.stale)?, 1);
         assert_eq!(crate::engine::testing::tree(two)?, before);
         assert!(!one.exists());
@@ -1631,12 +1630,13 @@ mod tests {
             told.contains("Version 2 was recorded, but 1 destination(s) could not be supplied"),
             "{told}"
         );
-        assert!(told.contains("Either this catalog is stale"), "{told}");
+        assert!(told.contains("Never run two hosts on one backup"), "{told}");
         assert!(!told.contains("No destination could be written"), "{told}");
         assert_eq!(versions(&fx.stale)?, 2);
         assert_eq!(crate::engine::testing::tree(one)?, before);
-        let heads = crate::engine::testing::namespace_dir(two)?.join("heads");
-        assert!(heads.join("2").is_file());
+        let generation =
+            SqliteCatalog::open_to_read(&fx.stale.join("t.db"))?.catalog_generation()?;
+        assert!(generation > 2 && head_path(&fx.stale, two, generation)?.is_file());
         Ok(())
     }
 
@@ -1648,11 +1648,11 @@ mod tests {
     async fn a_head_that_is_not_one_does_not_stop_the_run() -> Result<()> {
         let fx = forked([true, true]).await?;
         let [one, two] = &fx.dests;
-        let heads = crate::engine::testing::namespace_dir(one)?.join("heads");
-        fs::write(
-            heads.join("5"),
-            [7; crate::engine::catalog_pages::head::head_len(0)],
-        )?;
+        let bad = head_path(&fx.cfg, one, 5)?;
+        fs::write(&bad, [7; crate::format1::head::HEAD_LEN])?;
+        // An unauthenticated name claims no generation. Losing the actual
+        // floor does refuse this destination, but is not a newer writer.
+        fs::remove_file(head_path(&fx.cfg, one, 2)?)?;
 
         let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.cfg, true)).await else {
             return Err(anyhow!("a refused destination did not fail the run"));
@@ -1662,10 +1662,9 @@ mod tests {
             told.contains("Version 3 was recorded, but 1 destination(s) could not be supplied"),
             "{told}"
         );
-        assert!(told.contains("head 5"), "{told}");
+        assert!(told.contains("behind its recorded floor"), "{told}");
         assert_eq!(versions(&fx.cfg)?, 3);
-        let heads = crate::engine::testing::namespace_dir(two)?.join("heads");
-        assert!(heads.join("3").is_file());
+        assert!(head_path(&fx.cfg, two, 3)?.is_file());
 
         fs::rename(two, fx.tmp.path().join("away"))?;
         let Err(err) = handle(run_action(false), GlobalArgs::new(&fx.cfg, true)).await else {

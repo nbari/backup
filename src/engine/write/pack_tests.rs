@@ -1,16 +1,19 @@
 use super::*;
 use crate::{
-    engine::pack::PackBuilder,
+    engine::{pack::PackBuilder, seal::SealKeys},
+    format1::{
+        chunk::Encoding,
+        tree::{Codec, FounderRoot, Generation, Term, TermSalt},
+        words::Words,
+    },
     storage::{
         local::{LocalStore, take_synced_file},
         s3,
     },
-    utils::chunk::PackKey,
 };
 use anyhow::Context;
 use rusqlite::Connection;
 use std::path::PathBuf;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -18,15 +21,23 @@ struct Fixture {
     recorder: Recorder,
     dest: i64,
     scratch: Scratch,
-    secret: StaticSecret,
+    founder: FounderRoot,
+    keys: Arc<SealKeys>,
 }
 
 impl Fixture {
     fn new() -> Result<Self> {
         let dir = crate::engine::testing::temp_config()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
-        let secret = StaticSecret::from([17; 32]);
-        catalog.save_public_key(&PublicKey::from(&secret))?;
+        let lock = CatalogLock::try_acquire(dir.path(), "t")?;
+        let founder = FounderRoot::from_words(Words::generate()?)?;
+        let keys = SealKeys::new(&founder.backup_keys()?)?;
+        let credential = founder.issue_writer(
+            Term::new(1)?,
+            TermSalt::parse(&[17; 32])?,
+            Generation::new(1)?,
+        )?;
+        catalog.initialize_format1(&lock, credential, 1)?;
         let target = "/destination".to_owned();
         let idents = [(target.clone(), [42; 16])].into();
         catalog.save_destinations(std::slice::from_ref(&target), &idents)?;
@@ -35,7 +46,6 @@ impl Fixture {
             .first()
             .context("missing destination")?
             .id;
-        let lock = CatalogLock::try_acquire(dir.path(), "t")?;
         let recorder = Recorder::new(catalog.clone(), Arc::new(lock));
         let scratch = Scratch::new(dir.path());
         Ok(Self {
@@ -44,7 +54,8 @@ impl Fixture {
             recorder,
             dest,
             scratch,
-            secret,
+            founder,
+            keys,
         })
     }
 
@@ -74,10 +85,18 @@ impl Fixture {
         Ok(path)
     }
 
+    fn builder(&self) -> Result<PackBuilder> {
+        let writer = self.catalog.format1_writer(&self.recorder.lock)?;
+        PackBuilder::new(
+            &self.scratch,
+            writer.session_sealer(&self.recorder.lock, 2)?.pack_key()?,
+        )
+    }
+
     fn propose(&self) -> Result<(Spooled, ObjectKey)> {
-        let mut builder = PackBuilder::new(&self.scratch)?;
-        builder.push(b"one chunk", &[9; 32])?;
-        let (pack, proposal) = builder.finish(&[PublicKey::from(&self.secret)])?;
+        let mut builder = self.builder()?;
+        builder.push(b"one chunk", self.keys.chunk(b"one chunk"))?;
+        let (pack, proposal) = builder.finish()?;
         self.catalog.propose_pack(&proposal, &[self.dest])?;
         Ok((pack, ObjectKey::Pack(proposal.hash, proposal.len)))
     }
@@ -148,7 +167,7 @@ impl Fixture {
         for query in [
             "SELECT count(*) FROM Packs",
             "SELECT count(*) FROM Encodings",
-            "SELECT count(*) FROM KeyWraps",
+            "SELECT count(*) FROM SessionWraps",
         ] {
             assert_eq!(
                 raw.query_row(query, [], |row| row.get::<_, i64>(0))?,
@@ -486,7 +505,7 @@ async fn a_pack_that_replaces_a_foreign_object_is_counted() -> Result<()> {
     assert_eq!(fx.copies()?, 1);
     let rows: (i64, i64, i64) = fx.raw()?.query_row(
         "SELECT (SELECT count(*) FROM Packs), (SELECT count(*) FROM PackEntries),
-                (SELECT count(*) FROM KeyWraps)",
+                (SELECT count(*) FROM SessionWraps)",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
@@ -565,32 +584,34 @@ async fn a_pack_that_replaces_a_foreign_object_at_s3_is_counted() -> Result<()> 
 #[test]
 fn a_failed_seal_burns_its_sequence_and_the_pack_opens() -> Result<()> {
     let fx = Fixture::new()?;
-    let naming_key = [2; 32];
-    let mut builder = PackBuilder::new(&fx.scratch)?;
-    assert!(builder.push(b"", &naming_key).is_err());
-    builder.push(b"first", &naming_key)?;
-    builder.push(b"first", &naming_key)?;
-    builder.push(b"second", &naming_key)?;
-    let (pack, proposal) = builder.finish(&[PublicKey::from(&fx.secret)])?;
+    let mut builder = fx.builder()?;
+    assert!(builder.push(b"", fx.keys.chunk(b"")).is_err());
+    for plain in [b"first".as_slice(), b"first", b"second"] {
+        builder.push(plain, fx.keys.chunk(plain))?;
+    }
+    let (pack, proposal) = builder.finish()?;
+    fx.catalog.propose_pack(&proposal, &[fx.dest])?;
     let [first, second] = proposal.entries.as_slice() else {
         anyhow::bail!("expected two entries")
     };
     assert_eq!((first.offset, first.seq, second.seq), (16, 1, 2));
-    let [wrap] = proposal.wraps.as_slice() else {
-        anyhow::bail!("expected one wrap")
-    };
-    let key = PackKey::unwrap(&wrap.wrap, &fx.secret)?;
+    let keys = fx.founder.backup_keys()?;
+    let opening = fx.catalog.key_opening(1, 0)?;
+    let session = keys.open_session(fx.founder.as_recipient(), &opening.session, &opening.wrap)?;
+    let key = session.pack_key(&opening.key)?;
     for (entry, plain) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
         let mut encoding = vec![0; usize::try_from(entry.digest.len)?];
         assert_eq!(pack.read_at(&mut encoding, entry.offset)?, encoding.len());
-        let opened = key.open(
-            entry.seq,
-            &naming_key,
-            entry.chunk,
-            usize::try_from(entry.size)?,
-            &encoding,
-        )?;
-        assert_eq!(opened.plaintext.as_slice(), plain);
+        let metadata = Encoding {
+            id: blake3::Hash::from_bytes(*entry.chunk.as_bytes()),
+            sequence: entry.seq,
+            codec: Codec::try_from(entry.codec)?,
+            plain_len: usize::try_from(entry.size)?,
+            sealed_len: encoding.len(),
+            hash: blake3::Hash::from_bytes(entry.digest.hash),
+        };
+        let opened = metadata.open(&encoding, &key, &keys.chunk_id_key()?)?;
+        assert_eq!(opened.as_slice(), plain);
     }
     Ok(())
 }

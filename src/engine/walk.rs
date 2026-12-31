@@ -705,7 +705,7 @@ pub(super) struct DiskNamespaces {
 
 impl DiskNamespaces {
     pub(super) fn configured(catalog: &SqliteCatalog) -> anyhow::Result<Self> {
-        let namespace = Namespace::of(&catalog.public_key()?);
+        let namespace = Namespace::format1(&catalog.backup_id()?);
         let mut excluded = Self::default();
         for dest in catalog.destinations()? {
             let base = Path::new(&dest.target);
@@ -2084,7 +2084,7 @@ mod tests {
 
         fs::rename(root.join("d"), tmp.path().join("moved"))?;
         std::os::unix::fs::symlink(&elsewhere, root.join("d"))?;
-        let key = [3_u8; 32];
+        let key = crate::utils::hash::test_keys()?;
         let read = hash_observed_at(f.directory.as_fd(), OsStr::new("f"), &key)?;
         assert_eq!(read.id, blake3_keyed_bytes(b"listed", &key));
         assert!(!read.torn);

@@ -70,16 +70,6 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         "LostChunks",
         &[("chunk_id", Left(E)), ("accepted_at", Left(E))],
     ),
-    // Marker identities and head digests of removed destinations.
-    (
-        "ArchivedPublicationHeads",
-        &[
-            ("ident", Left(E)),
-            ("layout", Left(E)),
-            ("gen", Left(E)),
-            ("head_digest", Left(E)),
-        ],
-    ),
     // Attribute names and values, and evidence of equality between entries.
     (
         "AttributeContents",
@@ -98,8 +88,7 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         "Chunks",
         &[("chunk_id", Left(S)), ("hash", Left(S)), ("size", Left(S))],
     ),
-    // Config holds the founding public key and optional hints for prune
-    // and for readers of earlier formats. None is browse history.
+    // Config holds the pinned backup identity and public certificate fields.
     ("Config", &[("name", Left(K)), ("value", Left(K))]),
     // Manifests: which files share chunks, how they were edited.
     (
@@ -153,6 +142,7 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
             ("dispatch_started", Left(E)),
             ("wait_kind", Left(E)),
             ("retry_at", Left(E)),
+            ("head_wire", Left(K)),
         ],
     ),
     // Publication credit is used to derive the seal.
@@ -160,8 +150,6 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         "DestinationAttempts",
         &[
             ("dest_id", Left(E)),
-            ("acked_gen", Left(E)),
-            ("acked_state_digest", Left(E)),
             ("publication_fresh", Left(E)),
             ("pack_hold_dirty", Left(E)),
             ("prune_barrier_gen", Left(E)),
@@ -283,7 +271,6 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         "Generations",
         &[
             ("one", Left(E)),
-            ("catalog_gen", Left(E)),
             ("copies_changed_gen", Left(E)),
             ("losses", Left(E)),
         ],
@@ -300,22 +287,10 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         ],
     ),
     (
-        "KeyWraps",
-        &[
-            ("key_id", Left(K)),
-            ("recipient_id", Left(K)),
-            ("ephemeral_public_key", Left(K)),
-            ("wrapped", Left(K)),
-        ],
-    ),
-    (
         "Keys",
         &[
             ("key_id", Left(K)),
             ("ident", Left(K)),
-            ("kind", Left(K)),
-            ("retired", Left(K)),
-            ("created_at", Left(K)),
             ("session_id", Left(K)),
         ],
     ),
@@ -374,34 +349,6 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     (
         "Paths",
         &[("path_id", to("Dirs.dir")), ("path", to("Dirs.path"))],
-    ),
-    // Digests of objects at the store.
-    (
-        "PublicationHeads",
-        &[
-            ("gen", Left(E)),
-            ("dest_id", Left(E)),
-            ("head_digest", Left(E)),
-            ("state", Left(E)),
-            ("manifest_len", Left(E)),
-            ("manifest_digest", Left(E)),
-            ("state_digest", Left(E)),
-            ("retained", Left(E)),
-            ("closure_valid", Left(E)),
-            ("prune_proof", Left(E)),
-            ("base_gen", Left(E)),
-            ("base_state_digest", Left(E)),
-        ],
-    ),
-    (
-        "Publications",
-        &[
-            ("gen", Left(E)),
-            ("image_commitment", Left(E)),
-            ("latest_version", Left(E)),
-            ("state", Left(E)),
-            ("recovered", Left(E)),
-        ],
     ),
     // Key material and its state: the recipients' public keys, the slots
     // that carry the naming and catalog keys to them, and whether each is
@@ -478,6 +425,54 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     (
         "Format1Removals",
         &[("recipient_id", Left(K)), ("epoch", Left(E))],
+    ),
+    (
+        "RemovedDestinations",
+        &[
+            ("ident", Left(D)),
+            ("layout", Left(D)),
+            ("dest_id", Left(E)),
+            ("floor_gen", Left(E)),
+            ("floor_head", Left(E)),
+            ("term_seen", Left(E)),
+            ("prune_barrier_gen", Left(E)),
+        ],
+    ),
+    (
+        "RemovedCatalogObjects",
+        &[
+            ("ident", Left(D)),
+            ("layout", Left(D)),
+            ("kind", Left(E)),
+            ("hash", Left(E)),
+            ("len", Left(E)),
+            ("first_gen", Left(E)),
+            ("last_gen", Left(E)),
+        ],
+    ),
+    (
+        "RemovedPublicationHeads",
+        &[
+            ("ident", Left(D)),
+            ("layout", Left(D)),
+            ("gen", Left(E)),
+            ("head_hash", Left(E)),
+            ("manifest_hash", Left(E)),
+            ("manifest_len", Left(E)),
+            ("state", Left(E)),
+            ("sent", Left(E)),
+        ],
+    ),
+    (
+        "RemovedPublicationPieces",
+        &[
+            ("ident", Left(D)),
+            ("layout", Left(D)),
+            ("gen", Left(E)),
+            ("hash", Left(E)),
+            ("len", Left(E)),
+            ("staged", Left(E)),
+        ],
     ),
     ("SessionIdents", &[("ident", Left(K))]),
     (

@@ -48,6 +48,16 @@ fn backup(config: &Path, source: &Path, [one, two]: &[PathBuf; 2]) -> Result<()>
     Ok(())
 }
 
+fn a_catalog_piece(namespace: &Path) -> Result<PathBuf> {
+    let shard = fs::read_dir(namespace.join("catalog-pieces"))?
+        .next()
+        .context("piece shard")??;
+    Ok(fs::read_dir(shard.path())?
+        .next()
+        .context("catalog piece")??
+        .path())
+}
+
 #[test]
 fn a_part_checks_both_destinations_and_leaves_records_in_place() -> Result<()> {
     let fixture = tempfile::tempdir()?;
@@ -143,7 +153,7 @@ fn a_part_checks_both_destinations_and_leaves_records_in_place() -> Result<()> {
     }
     fs::write(&first_pack, &intact)?;
 
-    let piece = only_object(one, "catalog-pieces")?;
+    let piece = a_catalog_piece(one)?;
     let mut bytes = fs::read(&piece)?;
     *bytes.last_mut().context("empty catalog piece")? ^= 1;
     fs::write(&piece, bytes)?;

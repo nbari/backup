@@ -90,7 +90,7 @@ pub(crate) fn status_with_limits(
             .map(|site| (site.dest_id, site.kind)),
     );
     ensure!(warnings.is_empty(), "{}", warnings.join("\n"));
-    let namespace = catalog.public_key().ok().map(|key| Namespace::of(&key));
+    let namespace = catalog.backup_id().ok().map(|id| Namespace::format1(&id));
     let size_limit_warnings = capacity::configured_limit_warnings(&catalog).unwrap_or_else(|err| {
         vec![format!(
             "Could not check configured destination size limits ({err:#})"
@@ -165,10 +165,10 @@ impl Report {
     /// the version is sealed at every one (or, with `--allow-behind`, at one
     /// at least, and each other one seals a version recent enough), none is
     /// refused by its record
-    /// alone, none has credit without its evidence on record, no
-    /// destination's published catalog is to be replaced by a fresh one, it
-    /// is not dated ahead of the clock, and it is not older than the limit
-    /// given. Its entries have no unreadable paths or torn files.
+    /// alone, no destination's published catalog is to be replaced by a
+    /// fresh one, it is not dated ahead of the clock, and it is not older
+    /// than the limit given. Its entries have no unreadable paths, torn
+    /// files or files whose loss a person accepted.
     #[must_use]
     pub fn ok(&self) -> bool {
         self.reasons.is_empty()
@@ -210,6 +210,7 @@ impl Report {
                 json_paths(&paths)
             }),
             torn_paths: has_latest.then(|| json_paths(&self.catalog.torn)),
+            given_up_paths: has_latest.then(|| json_paths(&self.catalog.given_up)),
             unread_reasons: has_latest.then_some(&self.catalog.unreadable.reasons),
             destinations: self
                 .catalog
@@ -245,10 +246,11 @@ impl Report {
         )?;
         let latest = match (self.catalog.latest, self.age) {
             (Some(latest), Some(age)) => format!(
-                "{}, completed {} ({} ago)",
+                "{}, completed {} ({} ago){}",
                 latest.version,
                 utc(latest.completed_at),
-                format_duration(Duration::from_secs(u64::try_from(age).unwrap_or(0)))
+                format_duration(Duration::from_secs(u64::try_from(age).unwrap_or(0))),
+                given_up(&self.catalog.given_up)
             ),
             _ => "none".to_owned(),
         };
@@ -408,6 +410,16 @@ fn latest_state(destination: &DestinationStatus) -> String {
     }
 }
 
+/// What the latest version lacks for good: never told as plain complete
+/// while a person accepted the loss of some of its files.
+fn given_up(paths: &Sample<PathBuf>) -> String {
+    if paths.is_empty() {
+        String::new()
+    } else {
+        format!(", complete except {} file(s) given up", paths.len())
+    }
+}
+
 fn catalog_state(publication: Publication) -> String {
     let mut parts = vec![publication.credited_gen.map_or_else(
         || "no credit".to_owned(),
@@ -427,16 +439,8 @@ fn catalog_state(publication: Publication) -> String {
             "not published since the catalog was recovered (from generation {generation})"
         ));
     }
-    if publication.credit_withdrawn() {
-        parts.push("credit withdrawn".to_owned());
-    }
     if publication.prune_barrier_pending {
         parts.push("prune waits for a publication".to_owned());
-    }
-    if let Some(generation) = publication.credit_without_evidence {
-        parts.push(format!(
-            "no matching head of credited generation {generation} on record"
-        ));
     }
     parts.join(", ")
 }
@@ -613,6 +617,14 @@ fn reasons(
             path_sample(&catalog.torn)
         ));
     }
+    if !catalog.given_up.is_empty() {
+        reasons.push(format!(
+            "Latest version is complete except {} file(s) given up, whose loss was accepted: {} \
+             (`backup verify {name}` lists every kept version they are missing from)",
+            catalog.given_up.len(),
+            path_sample(&catalog.given_up)
+        ));
+    }
     if let Some(latest) = catalog.latest {
         let ahead = latest.completed_at.saturating_sub(now);
         if ahead > CLOCK_TOLERANCE {
@@ -664,7 +676,7 @@ enum Reason {
 
 /// Why the backup is not ok at one destination: its store is refused by its
 /// record alone; the latest version is not sealed there; a fresh publication
-/// is required there; its credit has no evidence on record.
+/// is required there.
 fn destination_reasons(
     name: &str,
     destination: &DestinationStatus,
@@ -688,30 +700,20 @@ fn destination_reasons(
             )));
         }
         if destination.publication.fresh_required {
-            // The seal goes by credit alone, which stays when the catalog
-            // published there is found damaged or its local evidence lost,
-            // until `verify --repair` withdraws it. What the catalog has on
-            // record against that copy is reason enough to say it is not ok,
-            // whether the latest version is sealed there or not.
+            // `verify --repair` asks for a fresh one where it finds a piece
+            // or the manifest of the catalog published there gone or
+            // damaged, and publishes it at once. Until one is acknowledged
+            // there no version is sealed there and the credit stays: what
+            // is on record against that copy is a reason of its own.
             // Whether a command can publish there is up to its admission,
             // which reads the destination: status does not.
             reasons.push(Reason::Standing(format!(
-                "Catalog at {} to be published afresh: the one there is distrusted or its \
-                 local evidence is lost (the next run or `verify --repair` publishes a fresh \
-                 one there once it admits the destination; `backup verify {name}` tells whether \
-                 it is the one on record)",
+                "Catalog at {} to be published afresh: part of the one there is gone or \
+                 damaged (the next run or `verify --repair` publishes a fresh one there once it \
+                 admits the destination; `backup verify {name}` tells what is there)",
                 named(destination)
             )));
         }
-    }
-    // The seal goes by the credited generation alone; with no acknowledged
-    // head of it on record, `verify` cannot check that catalog there.
-    if destination.publication.credit_without_evidence.is_some() {
-        reasons.push(Reason::Standing(format!(
-            "Credit at {}: the catalog's record of its published catalog is inconsistent: \
-             run `backup verify {name}`",
-            named(destination)
-        )));
     }
     reasons
 }
@@ -742,8 +744,6 @@ fn not_sealed(name: &str, destination: &DestinationStatus, version: i64) -> Stri
              `verify --repair` publishes there once it admits the destination; `backup verify \
              {name}` tells whether it is the one on record)"
         )
-    } else if destination.publication.credit_withdrawn() {
-        "catalog credit withdrawn".to_owned()
     } else if destination.publication.owed {
         "publication owed".to_owned()
     } else {
@@ -766,6 +766,7 @@ struct JsonReport<'a> {
     oldest_restorable_version: Option<i64>,
     unreadable_paths: Option<JsonPaths>,
     torn_paths: Option<JsonPaths>,
+    given_up_paths: Option<JsonPaths>,
     unread_reasons: Option<&'a [crate::db::sqlite::UnreadDiagnostic]>,
     destinations: Vec<JsonDestination<'a>>,
 }
@@ -843,6 +844,8 @@ struct JsonCatalog {
     pending_generation: Option<u64>,
     publication_owed: bool,
     fresh_publication_required: bool,
+    /// Always false: credit is derived from the acknowledged heads and never
+    /// withdrawn. Kept so that the object of schema 3 keeps every field.
     credit_withdrawn: bool,
     recovered_generation: Option<u64>,
 }
@@ -908,7 +911,7 @@ impl<'a> JsonDestination<'a> {
                 pending_generation: publication.pending_gen,
                 publication_owed: publication.owed,
                 fresh_publication_required: publication.fresh_required,
-                credit_withdrawn: publication.credit_withdrawn(),
+                credit_withdrawn: false,
                 recovered_generation: publication.recovered_gen,
             },
             capacity,

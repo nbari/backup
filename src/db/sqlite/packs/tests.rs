@@ -1,16 +1,21 @@
 use super::*;
 use crate::db::sqlite::{
     Idents, Rebound, give_up_place,
-    tests::{catalog_with, generations, public_key},
+    tests::{catalog_with, raise_generation},
 };
-use crate::utils::chunk::{MIN_ENCODING_LEN, framed_len};
-use crate::utils::chunk::{PackKey, Sealer};
+use crate::format1::{chunk::MAX_ENCODING_LEN, padding::padme};
 use rusqlite::params;
-use x25519_dalek::StaticSecret;
+
+/// The stored length of a raw encoding of `size` bytes in one frame.
+const fn sealed(size: u64) -> u64 {
+    size + 16
+}
+
+/// One stream frame with its tag.
+const SEALED_FRAME: u64 = 65_552;
 
 struct Proposal {
     entries: Vec<PackEntry>,
-    wraps: Vec<RecipientWrap>,
     hash: PackHash,
 }
 
@@ -24,46 +29,46 @@ impl Proposal {
                 seq: 0,
                 codec: 0,
                 offset: 16,
-                digest: BlobDigest::of(&[key; framed_len(4)]),
-            }],
-            wraps: vec![RecipientWrap {
-                recipient: public_key(),
-                wrap: PackKeyWrap {
-                    key_id: [key; 16],
-                    wrapped: vec![key; 61],
-                    ephemeral_public_key: [key; 32],
-                },
+                digest: BlobDigest::of(&[key; 20]),
             }],
             hash: PackHash::from_bytes([pack; 32]),
         }
     }
 
-    fn map(&self) -> PackProposal {
-        PackProposal {
+    fn map(&self) -> Result<PackProposal> {
+        let encodings = self.entries.iter().map(|entry| entry.digest.len).sum();
+        let (body_len, len) = test_extent(encodings)?;
+        Ok(PackProposal {
             hash: self.hash,
-            len: 16
-                + self
-                    .entries
-                    .iter()
-                    .map(|entry| entry.digest.len)
-                    .sum::<u64>(),
+            len,
+            body_len,
             entries: self.entries.clone(),
-            wraps: self.wraps.clone(),
-        }
+            keys: None,
+        })
     }
 }
 
 fn setup() -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
     let (dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
-    catalog.save_public_key(&public_key())?;
+    initialize_test_writer(&catalog)?;
     Ok((dir, catalog, a, b))
+}
+
+/// The generation the next copy records against, after the last publication.
+fn copies_changed(catalog: &SqliteCatalog) -> Result<i64> {
+    Ok(catalog
+        .pool
+        .get()?
+        .query_row("SELECT copies_changed_gen FROM Generations", [], |row| {
+            row.get(0)
+        })?)
 }
 
 #[test]
 fn replacing_a_lost_copy_does_not_inherit_its_full_read_date() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     let pack = Proposal::new(1, 1);
-    catalog.propose_pack(&pack.map(), &[a, b])?;
+    catalog.propose_test_pack(&pack.map()?, &[a, b])?;
     for dest in [a, b] {
         catalog.record_pack_copy(pack.hash, dest, intent(&catalog, dest)?.attempt)?;
     }
@@ -97,7 +102,7 @@ fn replacing_a_lost_copy_does_not_inherit_its_full_read_date() -> Result<()> {
 fn settling_the_last_pack_keeps_its_map_until_the_chunk_is_supplied() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     let first = Proposal::new(1, 1);
-    catalog.propose_pack(&first.map(), &[a])?;
+    catalog.propose_test_pack(&first.map()?, &[a])?;
     catalog.record_pack_copy(first.hash, a, intent(&catalog, a)?.attempt)?;
     let mut conn = catalog.pool.get()?;
     conn.execute_batch(
@@ -122,11 +127,11 @@ fn settling_the_last_pack_keeps_its_map_until_the_chunk_is_supplied() -> Result<
         })?
     );
     let second = Proposal::new(2, 2);
-    catalog.propose_pack(&second.map(), &[b])?;
+    catalog.propose_test_pack(&second.map()?, &[b])?;
     catalog.record_pack_copy(second.hash, b, intent(&catalog, b)?.attempt)?;
     catalog.reclaim_orphan_pack(1)?;
     catalog.check_publication_locations()?;
-    assert_eq!(counts(&catalog)?, [1, 1, 1, 2, 1, 1, 1, 0]);
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
     Ok(())
 }
 
@@ -144,7 +149,7 @@ fn max_pack_proposal() -> Result<PackProposal> {
             ..entry
         });
     }
-    Ok(proposal.map())
+    proposal.map()
 }
 
 #[test]
@@ -153,13 +158,17 @@ fn proposed_pack_maps_allow_at_most_65536_encodings() -> Result<()> {
     validate_map(&map)?;
     let mut extra = *map.entries.last().context("missing final encoding")?;
     extra.seq += 1;
-    extra.offset = map.len;
-    map.len += extra.digest.len;
+    extra.offset = map.body_len;
+    map.body_len += extra.digest.len;
+    map.len = padme(map.body_len)?;
     map.entries.push(extra);
     let err = validate_map(&map)
         .err()
         .context("accepted an oversized proposal")?;
-    assert!(err.to_string().contains("too many encodings"), "{err}");
+    assert!(
+        format!("{err:#}").contains("invalid pack encoding extent"),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -167,7 +176,7 @@ fn proposed_pack_maps_allow_at_most_65536_encodings() -> Result<()> {
 fn stored_pack_maps_allow_at_most_65536_encodings() -> Result<()> {
     let (_dir, catalog, dest, _) = setup()?;
     let map = max_pack_proposal()?;
-    catalog.propose_pack(&map, &[dest])?;
+    catalog.propose_test_pack(&map, &[dest])?;
     let conn = catalog.pool.get()?;
     super::super::check::pack_extents(&conn)?;
     conn.execute_batch(
@@ -176,16 +185,17 @@ fn stored_pack_maps_allow_at_most_65536_encodings() -> Result<()> {
          FROM Encodings ORDER BY seq DESC LIMIT 1;
          INSERT INTO PackEntries SELECT pack_id, body_len, last_insert_rowid() FROM Packs;",
     )?;
-    let len = i64::try_from(
-        map.len
-            + map
-                .entries
-                .first()
-                .context("missing fixture encoding")?
-                .digest
-                .len,
+    let body_len = map.body_len
+        + map
+            .entries
+            .first()
+            .context("missing fixture encoding")?
+            .digest
+            .len;
+    conn.execute(
+        "UPDATE Packs SET len = ?1, body_len = ?2",
+        [i64::try_from(padme(body_len)?)?, i64::try_from(body_len)?],
     )?;
-    conn.execute("UPDATE Packs SET len = ?1, body_len = ?1", [len])?;
     let err = super::super::check::pack_extents(&conn)
         .err()
         .context("accepted an oversized stored map")?;
@@ -198,12 +208,13 @@ fn a_new_pack_key_keeps_the_number_of_an_expired_key_reserved() -> Result<()> {
     let (_dir, catalog, dest, _) = setup()?;
     let db = catalog.pool.get()?;
     for key in 1..=5 {
-        catalog.propose_pack(&Proposal::new(key, key).map(), &[dest])?;
+        catalog.propose_test_pack(&Proposal::new(key, key).map()?, &[dest])?;
     }
     db.execute_batch(
         "UPDATE Encodings SET chunk_id = 2 WHERE key_id = 5;
-         DELETE FROM KeyWraps WHERE key_id = 5;
          DELETE FROM Keys WHERE key_id = 5;
+         DELETE FROM SessionWraps WHERE session_id = 5;
+         DELETE FROM Sessions WHERE session_id = 5;
          UPDATE sqlite_sequence SET seq = 4 WHERE name = 'Keys';
          UPDATE sqlite_sequence SET seq = 2 WHERE name = 'Chunks';",
     )?;
@@ -215,11 +226,11 @@ fn a_new_pack_key_keeps_the_number_of_an_expired_key_reserved() -> Result<()> {
     assert!(SqliteCatalog::open(catalog.db_path()).is_err());
     assert!(
         catalog
-            .propose_pack(&Proposal::new(6, 6).map(), &[dest])
+            .propose_test_pack(&Proposal::new(6, 6).map()?, &[dest])
             .is_err()
     );
     db.execute("UPDATE sqlite_sequence SET seq = 5 WHERE name = 'Keys'", [])?;
-    catalog.propose_pack(&Proposal::new(6, 6).map(), &[dest])?;
+    catalog.propose_test_pack(&Proposal::new(6, 6).map()?, &[dest])?;
     let id: i64 = db.query_one("SELECT key_id FROM Encodings WHERE enc_id = 6", [], |row| {
         row.get(0)
     })?;
@@ -231,14 +242,14 @@ fn a_new_pack_key_keeps_the_number_of_an_expired_key_reserved() -> Result<()> {
 #[test]
 fn a_lowered_chunk_counter_cannot_reassign_a_coverage_reference() -> Result<()> {
     let (_dir, catalog, dest, _) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[dest])?;
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[dest])?;
     let mut proposal = Proposal::new(2, 2);
     proposal
         .entries
         .first_mut()
         .context("missing encoding")?
         .chunk = ChunkHash::from_bytes([2; 32]);
-    catalog.propose_pack(&proposal.map(), &[dest])?;
+    catalog.propose_test_pack(&proposal.map()?, &[dest])?;
     let db = catalog.pool.get()?;
     db.execute("DELETE FROM Chunks WHERE chunk_id = 2", [])?;
     catalog.check()?;
@@ -271,7 +282,7 @@ fn a_lowered_chunk_counter_cannot_reassign_a_coverage_reference() -> Result<()> 
         .context("Recording content reused the expired chunk number")?;
     assert!(format!("{record:#}").contains("Chunks catalog sequence"));
     let failure = catalog
-        .propose_pack(&next.map(), &[dest])
+        .propose_test_pack(&next.map()?, &[dest])
         .err()
         .context("Reused the expired chunk number")?;
     assert!(format!("{failure:#}").contains("Chunks catalog sequence"));
@@ -292,7 +303,7 @@ fn a_lowered_chunk_counter_cannot_reassign_a_coverage_reference() -> Result<()> 
 #[test]
 fn reclaim_before_allocation_preserves_coverage_only_numbers() -> Result<()> {
     let (_dir, catalog, dest, _) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[dest])?;
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[dest])?;
     let db = catalog.pool.get()?;
     db.execute_batch(
         "UPDATE Encodings SET key_id = 5, chunk_id = 7;
@@ -317,7 +328,7 @@ fn reclaim_before_allocation_preserves_coverage_only_numbers() -> Result<()> {
     );
     let mut next = Proposal::new(2, 2);
     next.entries.first_mut().context("Missing entry")?.chunk = ChunkHash::from_bytes([2; 32]);
-    catalog.propose_pack(&next.map(), &[dest])?;
+    catalog.propose_test_pack(&next.map()?, &[dest])?;
     let ids = db.query_one("SELECT key_id, chunk_id FROM Encodings", [], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
     })?;
@@ -328,7 +339,7 @@ fn reclaim_before_allocation_preserves_coverage_only_numbers() -> Result<()> {
 #[test]
 fn absent_pack_mappings_keep_their_pack_and_encoding_numbers_reserved() -> Result<()> {
     let (_dir, catalog, dest, _) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[dest])?;
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[dest])?;
 
     let db = catalog.pool.get()?;
     Connection::open(catalog.db_path())?.execute_batch(
@@ -352,7 +363,7 @@ fn absent_pack_mappings_keep_their_pack_and_encoding_numbers_reserved() -> Resul
         )?;
     }
     catalog.check()?;
-    catalog.propose_pack(&Proposal::new(2, 2).map(), &[dest])?;
+    catalog.propose_test_pack(&Proposal::new(2, 2).map()?, &[dest])?;
     let ids = db.query_one(
         "SELECT pack_id, enc_id FROM PackEntries WHERE pack_id = 9",
         [],
@@ -362,56 +373,56 @@ fn absent_pack_mappings_keep_their_pack_and_encoding_numbers_reserved() -> Resul
     catalog.check()?;
     Ok(())
 }
+/// A key opens through the wrap of the recipient asked for, in the key's
+/// own session; a recipient without a wrap there gets none.
 #[test]
-fn pack_key_wrap_selects_the_requested_recipient() -> Result<()> {
+fn key_opening_selects_the_requested_recipient() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
-    let sealer = Sealer::new();
-    let backup_wrap = sealer.wrap_key(&public_key())?;
-    let other_secret = StaticSecret::from([8; 32]);
-    let other_public = PublicKey::from(&other_secret);
-    let other_wrap = sealer.wrap_key(&other_public)?;
-    let mut proposal = Proposal::new(1, 1).map();
-    let [entry] = proposal.entries.as_mut_slice() else {
-        return Err(anyhow!("expected one entry"));
-    };
-    entry.key = sealer.key_id();
-    proposal.wraps = vec![RecipientWrap {
-        recipient: public_key(),
-        wrap: backup_wrap.clone(),
-    }];
-    catalog.propose_pack(&proposal, &[a])?;
-
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[a])?;
+    catalog.propose_test_pack(&Proposal::new(2, 2).map()?, &[a])?;
     let conn = catalog.pool.get()?;
-    let key_id: i64 = conn.query_one("SELECT key_id FROM Keys", [], |row| row.get(0))?;
-    let recipient_id: i64 = conn.query_row(
-        "INSERT INTO Recipients (public_key) VALUES (?1) RETURNING recipient_id",
-        [other_public.as_bytes().as_slice()],
-        |row| row.get(0),
+    conn.execute_batch(
+        "INSERT INTO Recipients (recipient_id, suite, public_key, role, state)
+            VALUES (1, 1, randomblob(1216), 2, 'pending');
+         DELETE FROM SessionWraps;
+         INSERT INTO SessionWraps SELECT session_id, recipient_id, randomblob(1120), randomblob(48)
+            FROM Sessions CROSS JOIN Recipients;",
     )?;
+    let wrap = |session: i64, recipient: i64| -> Result<Vec<u8>> {
+        let (enc, wrapped): (Vec<u8>, Vec<u8>) = conn.query_row(
+            "SELECT enc, wrapped FROM SessionWraps WHERE session_id = ?1 AND recipient_id = ?2",
+            [session, recipient],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok([enc, wrapped].concat())
+    };
+    let (key_id, session_id, key, session): (i64, i64, Vec<u8>, Vec<u8>) = conn.query_row(
+        "SELECT k.key_id, s.session_id, k.ident, s.ident FROM Keys AS k
+         JOIN Sessions AS s USING (session_id) WHERE k.ident = ?1",
+        [[2_u8; 16].as_slice()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    for recipient in [0, 1] {
+        let opening = catalog.key_opening(key_id, recipient)?;
+        assert_eq!(opening.wrap.as_bytes(), wrap(session_id, recipient)?);
+        assert_eq!(opening.key.as_bytes(), key);
+        assert_eq!(opening.session.as_bytes(), session);
+    }
     conn.execute(
-        "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            key_id,
-            recipient_id,
-            other_wrap.ephemeral_public_key.as_slice(),
-            other_wrap.wrapped
-        ],
+        "DELETE FROM SessionWraps WHERE session_id = ?1 AND recipient_id = 1",
+        [session_id],
     )?;
-    drop(conn);
-    let selected = catalog.pack_key_wrap(key_id, &public_key())?;
-    assert_eq!(selected, backup_wrap);
-    PackKey::unwrap(&selected, &StaticSecret::from([7; 32]))?;
-    assert_eq!(catalog.pack_key_wrap(key_id, &other_public)?, other_wrap);
+    assert!(catalog.key_opening(key_id, 1).is_err());
+    assert!(catalog.key_opening(key_id + 1, 0).is_err());
     Ok(())
 }
 
-/// Packs, entries, encodings, keys, wraps, chunks, copies and intents.
+/// Packs, entries, encodings, keys, sessions, chunks, copies and intents.
 fn counts(catalog: &SqliteCatalog) -> Result<[i64; 8]> {
     Ok(catalog.pool.get()?.query_row(
         "SELECT (SELECT count(*) FROM Packs), (SELECT count(*) FROM PackEntries),
                 (SELECT count(*) FROM Encodings), (SELECT count(*) FROM Keys),
-                (SELECT count(*) FROM KeyWraps), (SELECT count(*) FROM Chunks),
+                (SELECT count(*) FROM Sessions), (SELECT count(*) FROM Chunks),
                 (SELECT count(*) FROM PackCopies), (SELECT count(*) FROM WriteIntents)",
         [],
         |row| {
@@ -441,7 +452,11 @@ fn intent(catalog: &SqliteCatalog, dest: i64) -> Result<WriteIntent> {
 fn a_failed_intent_rolls_back_the_whole_proposal() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
     let proposal = Proposal::new(1, 1);
-    assert!(catalog.propose_pack(&proposal.map(), &[a, -1]).is_err());
+    assert!(
+        catalog
+            .propose_test_pack(&proposal.map()?, &[a, -1])
+            .is_err()
+    );
     assert_eq!(counts(&catalog)?, [0; 8]);
     assert!(
         catalog
@@ -451,40 +466,32 @@ fn a_failed_intent_rolls_back_the_whole_proposal() -> Result<()> {
     Ok(())
 }
 
+/// Absence found after a stop drops the pack, its key and its session; the
+/// session ident stays reserved so no later session takes it.
 #[test]
-fn absence_after_a_stop_drops_the_pack_and_retires_its_key() -> Result<()> {
+fn absence_after_a_stop_drops_the_pack_its_key_and_session() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[a])?;
     let path = catalog.db_path().to_owned();
     drop(catalog);
     let catalog = SqliteCatalog::open(&path)?;
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
     catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Absent)?;
-    assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
-    let path = catalog.db_path().to_owned();
-    drop(catalog);
-
-    let catalog = SqliteCatalog::open(&path)?;
-    let mut next = Proposal::new(2, 1);
-    let [entry] = next.entries.as_mut_slice() else {
-        return Err(anyhow!("expected one entry"));
-    };
-    entry.chunk = ChunkHash::from_bytes([2; 32]);
-    entry.digest = BlobDigest::of(&[2; framed_len(4)]);
-    let error = catalog
-        .propose_pack(&next.map(), &[a])
-        .err()
-        .ok_or_else(|| anyhow!("a retired key was reused"))?;
-    assert_eq!(error.to_string(), "Pack key is retired");
-    assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
-    Ok(())
+    assert_eq!(counts(&catalog)?, [0, 0, 0, 0, 0, 1, 0, 0]);
+    let reserved: i64 =
+        catalog
+            .pool
+            .get()?
+            .query_row("SELECT count(*) FROM SessionIdents", [], |row| row.get(0))?;
+    assert_eq!(reserved, 1);
+    catalog.check()
 }
 
 #[test]
 fn a_put_counts_only_for_its_attempt_and_records_its_generation() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     let proposal = Proposal::new(1, 1);
-    catalog.propose_pack(&proposal.map(), &[a, b])?;
+    catalog.propose_test_pack(&proposal.map()?, &[a, b])?;
     let stale = intent(&catalog, a)?;
     catalog.resolve_pack_intent(&stale, IntentFound::Absent)?;
     let attempt = catalog.intend_pack_write(proposal.hash, a)?;
@@ -493,10 +500,7 @@ fn a_put_counts_only_for_its_attempt_and_records_its_generation() -> Result<()> 
     drop(catalog);
 
     let catalog = SqliteCatalog::open(&path)?;
-    catalog
-        .pool
-        .get()?
-        .execute("UPDATE Generations SET catalog_gen = 7", [])?;
+    raise_generation(&catalog, 7)?;
     assert!(
         catalog
             .record_pack_copy(proposal.hash, a, stale.attempt)
@@ -508,7 +512,10 @@ fn a_put_counts_only_for_its_attempt_and_records_its_generation() -> Result<()> 
             .is_err()
     );
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 2]);
-    assert_eq!(generations(&catalog)?, (7, 0));
+    assert_eq!(
+        (catalog.catalog_generation()?, copies_changed(&catalog)?),
+        (7, 0)
+    );
 
     catalog.record_pack_copy(proposal.hash, a, intent(&catalog, a)?.attempt)?;
     assert!(catalog.record_pack_copy(proposal.hash, a, attempt).is_err());
@@ -525,7 +532,10 @@ fn a_put_counts_only_for_its_attempt_and_records_its_generation() -> Result<()> 
         },
     )?;
     assert_eq!(copy, (a, "uploaded".into(), 8));
-    assert_eq!(generations(&catalog)?, (7, 8));
+    assert_eq!(
+        (catalog.catalog_generation()?, copies_changed(&catalog)?),
+        (7, 8)
+    );
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 1]);
     Ok(())
 }
@@ -534,7 +544,7 @@ fn a_put_counts_only_for_its_attempt_and_records_its_generation() -> Result<()> 
 fn absence_at_b_preserves_a_copy_at_an_unreachable_a() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     let proposal = Proposal::new(1, 1);
-    catalog.propose_pack(&proposal.map(), &[a, b])?;
+    catalog.propose_test_pack(&proposal.map()?, &[a, b])?;
     catalog.record_pack_copy(proposal.hash, a, intent(&catalog, a)?.attempt)?;
     // A was detached during recovery and is unavailable to this command.
     catalog.pool.get()?.execute(
@@ -551,7 +561,7 @@ fn an_intended_write_or_a_conflict_at_another_destination_keeps_the_pack() -> Re
     for foreign in [false, true] {
         let (_dir, catalog, a, b) = setup()?;
         let proposal = Proposal::new(1, 1);
-        catalog.propose_pack(&proposal.map(), &[a, b])?;
+        catalog.propose_test_pack(&proposal.map()?, &[a, b])?;
         let old = intent(&catalog, a)?;
         if foreign {
             catalog.resolve_pack_intent(&old, IntentFound::Foreign)?;
@@ -573,7 +583,7 @@ fn an_intended_write_or_a_conflict_at_another_destination_keeps_the_pack() -> Re
         assert_eq!(kept.attempt, old.attempt);
         assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
         catalog.resolve_pack_intent(&kept, IntentFound::Absent)?;
-        assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
+        assert_eq!(counts(&catalog)?, [0, 0, 0, 0, 0, 1, 0, 0]);
     }
     Ok(())
 }
@@ -583,41 +593,33 @@ fn two_encodings_of_one_chunk_are_kept() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     for (dest, key) in [(a, 1), (b, 2)] {
         let proposal = Proposal::new(key, key);
-        catalog.propose_pack(&proposal.map(), &[dest])?;
+        catalog.propose_test_pack(&proposal.map()?, &[dest])?;
         catalog.record_pack_copy(proposal.hash, dest, intent(&catalog, dest)?.attempt)?;
     }
     assert_eq!(counts(&catalog)?, [2, 2, 2, 2, 2, 1, 2, 0]);
     Ok(())
 }
 
+/// A pack dropped as absent keeps the encoding, key and session that a
+/// repack of it shares.
 #[test]
-fn dropping_a_pack_preserves_a_shared_key_and_any_shared_encoding() -> Result<()> {
-    for shared_encoding in [false, true] {
-        let (_dir, catalog, a, b) = setup()?;
-        let first = Proposal::new(1, 1);
-        catalog.propose_pack(&first.map(), &[a])?;
-        let mut second = Proposal::new(2, 1);
-        second.wraps.clear();
-        if !shared_encoding {
-            second
-                .entries
-                .first_mut()
-                .ok_or_else(|| anyhow!("missing entry"))?
-                .seq = 1;
-        }
-        catalog.propose_pack(&second.map(), &[b])?;
-        catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Absent)?;
-        assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
-        catalog.record_pack_copy(second.hash, b, intent(&catalog, b)?.attempt)?;
-    }
-    Ok(())
+fn dropping_a_pack_preserves_an_encoding_a_repack_shares() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    let first = Proposal::new(1, 1);
+    catalog.propose_test_pack(&first.map()?, &[a])?;
+    let second = Proposal::new(2, 1);
+    catalog.propose_repack(&second.map()?, b)?;
+    catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Absent)?;
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
+    catalog.record_pack_copy(second.hash, b, intent(&catalog, b)?.attempt)?;
+    catalog.check()
 }
 
 #[test]
 fn a_repack_requires_existing_encodings_and_keeps_them_findable_after_reclaim() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     let original = Proposal::new(1, 1);
-    catalog.propose_pack(&original.map(), &[a])?;
+    catalog.propose_test_pack(&original.map()?, &[a])?;
     catalog.record_pack_copy(original.hash, a, intent(&catalog, a)?.attempt)?;
     let chunk = original.entries.first().context("missing entry")?.chunk;
     let original_location = catalog
@@ -625,10 +627,8 @@ fn a_repack_requires_existing_encodings_and_keeps_them_findable_after_reclaim() 
         .into_iter()
         .next()
         .context("missing original location")?;
-    let mut replacement = Proposal::new(2, 1).map();
-    replacement.wraps.clear();
-    let mut altered = Proposal::new(2, 1).map();
-    altered.wraps.clear();
+    let replacement = Proposal::new(2, 1).map()?;
+    let mut altered = Proposal::new(2, 1).map()?;
     altered.entries.first_mut().context("missing entry")?.seq += 1;
     assert!(catalog.propose_repack(&altered, b).is_err());
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
@@ -653,7 +653,6 @@ fn a_repack_requires_existing_encodings_and_keeps_them_findable_after_reclaim() 
 fn a_coverage_only_encoding_still_needs_valid_framing() -> Result<()> {
     use crate::db::sqlite::{ManifestChunk, ScanRecord, ScannedFile};
     use crate::utils::hash::ContentId;
-    use crate::utils::sealing::FRAME_LEN;
 
     let (_dir, catalog, a, _) = setup()?;
     let mut proposal = Proposal::new(1, 1);
@@ -662,7 +661,7 @@ fn a_coverage_only_encoding_still_needs_valid_framing() -> Result<()> {
     live.seq = 1;
     live.offset += live.digest.len;
     proposal.entries.push(live);
-    catalog.propose_pack(&proposal.map(), &[a])?;
+    catalog.propose_test_pack(&proposal.map()?, &[a])?;
     catalog.record_pack_copy(proposal.hash, a, intent(&catalog, a)?.attempt)?;
     let content = ContentId::One(live.chunk);
     catalog.record_content(
@@ -696,11 +695,14 @@ fn a_coverage_only_encoding_still_needs_valid_framing() -> Result<()> {
          DELETE FROM Chunks WHERE chunk_id = (SELECT chunk_id FROM Encodings WHERE seq = 0);",
     )?;
     catalog.check()?;
+    // Too short, too long, a last frame without plaintext, and a zstd
+    // encoding that is not shorter than the largest raw chunk.
+    let max_len = u64::try_from(MAX_ENCODING_LEN)?;
     for (codec, invalid) in [
         (0, 1),
-        (0, framed_len(MAX_CHUNK_LEN) + 1),
-        (0, framed_len(FRAME_LEN) + 16),
-        (1, framed_len(MAX_CHUNK_LEN)),
+        (0, max_len + 1),
+        (0, SEALED_FRAME + 16),
+        (1, max_len),
     ] {
         let tx = conn.unchecked_transaction()?;
         let invalid = i64::try_from(invalid)?;
@@ -713,9 +715,10 @@ fn a_coverage_only_encoding_still_needs_valid_framing() -> Result<()> {
             "UPDATE PackEntries SET offset = ?1 WHERE offset != 16",
             [offset],
         )?;
+        let body_len = offset + i64::try_from(live.digest.len)?;
         tx.execute(
-            "UPDATE Packs SET body_len = ?1, len = ?1",
-            [offset + i64::try_from(live.digest.len)?],
+            "UPDATE Packs SET body_len = ?1, len = ?2",
+            [body_len, i64::try_from(padme(u64::try_from(body_len)?)?)?],
         )?;
         super::super::check::pack_extents(&tx)?;
         let error = super::super::check::catalog(&tx)
@@ -731,7 +734,7 @@ fn a_coverage_only_encoding_still_needs_valid_framing() -> Result<()> {
 }
 
 #[test]
-fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
+fn a_proposal_requires_a_complete_padded_map() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
     let proposal = Proposal::new(1, 1);
     let [entry] = proposal.entries.as_slice() else {
@@ -741,24 +744,25 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
         let entries = [PackEntry { offset, ..*entry }];
         let map = PackProposal {
             entries: entries.to_vec(),
-            ..proposal.map()
+            ..proposal.map()?
         };
-        assert!(catalog.propose_pack(&map, &[a]).is_err());
+        assert!(catalog.propose_test_pack(&map, &[a]).is_err());
     }
-    let end = proposal.map().len;
-    for len in [end - 1, end + 1] {
+    let end = proposal.map()?.body_len;
+    for (body_len, len) in [
+        (end - 1, padme(end - 1)?),
+        (end + 1, padme(end + 1)?),
+        (end, end - 1),
+        (end, padme(end)? + 1),
+    ] {
         let map = PackProposal {
             len,
-            ..proposal.map()
+            body_len,
+            ..proposal.map()?
         };
-        assert!(catalog.propose_pack(&map, &[a]).is_err());
+        assert!(catalog.propose_test_pack(&map, &[a]).is_err());
     }
-    let map = PackProposal {
-        wraps: Vec::new(),
-        ..proposal.map()
-    };
-    assert!(catalog.propose_pack(&map, &[a]).is_err());
-    assert!(catalog.propose_pack(&proposal.map(), &[]).is_err());
+    assert!(catalog.propose_test_pack(&proposal.map()?, &[]).is_err());
     assert_eq!(counts(&catalog)?, [0; 8]);
     for offset in [end - 1, end + 1, end] {
         let entries = [
@@ -769,15 +773,17 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
                 ..*entry
             },
         ];
+        let body_len = offset + entry.digest.len;
         let map = PackProposal {
             entries: entries.to_vec(),
-            len: offset + entry.digest.len,
-            ..proposal.map()
+            body_len,
+            len: padme(body_len)?,
+            ..proposal.map()?
         };
         if offset == end {
-            catalog.propose_pack(&map, &[a])?;
+            catalog.propose_test_pack(&map, &[a])?;
         } else {
-            assert!(catalog.propose_pack(&map, &[a]).is_err());
+            assert!(catalog.propose_test_pack(&map, &[a]).is_err());
         }
     }
     assert_eq!(counts(&catalog)?, [1, 2, 2, 1, 1, 1, 0, 1]);
@@ -787,16 +793,15 @@ fn a_proposal_requires_a_complete_map_and_all_wraps() -> Result<()> {
 #[test]
 fn a_proposal_checks_chunk_and_encoding_length_bounds() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
-    let min = u64::try_from(MIN_ENCODING_LEN)?;
-    let small_limit = u64::try_from(framed_len(4))?;
+    let min = sealed(1);
     let max_size = u64::try_from(MAX_CHUNK_LEN)?;
-    let max_len = u64::try_from(framed_len(MAX_CHUNK_LEN))?;
+    let max_len = u64::try_from(MAX_ENCODING_LEN)?;
     for (pack, size, len, error) in [
         (1, 0, min, Some("Invalid chunk size")),
         (2, max_size + 1, min, Some("Invalid chunk size")),
         (3, 1, min - 1, Some("Invalid encoding extent")),
         (4, max_size, max_len + 1, Some("Invalid encoding extent")),
-        (5, 4, small_limit + 1, Some("Invalid encoding extent")),
+        (5, 4, sealed(4) + 1, Some("Invalid encoding extent")),
         (6, 1, min, None),
         (7, max_size, max_len, None),
     ] {
@@ -807,7 +812,7 @@ fn a_proposal_checks_chunk_and_encoding_length_bounds() -> Result<()> {
         entry.chunk = ChunkHash::from_bytes([pack; 32]);
         entry.size = size;
         entry.digest.len = len;
-        let result = catalog.propose_pack(&proposal.map(), &[a]);
+        let result = catalog.propose_test_pack(&proposal.map()?, &[a]);
         if let Some(message) = error {
             let error = result
                 .err()
@@ -821,40 +826,10 @@ fn a_proposal_checks_chunk_and_encoding_length_bounds() -> Result<()> {
     Ok(())
 }
 
-/// A proposal whose wraps are not for the recipients on record is refused:
-/// with none on record, and with two that are not the one it wraps to.
-#[test]
-fn a_proposal_needs_wraps_for_the_recipients_on_record() -> Result<()> {
-    let (_dir, catalog, a, _) = setup()?;
-    let proposal = Proposal::new(1, 1);
-    let conn = catalog.pool.get()?;
-    conn.execute("DELETE FROM Recipients", [])?;
-    for recipients in [0_u8, 2] {
-        for recipient in 1..=recipients {
-            conn.execute(
-                "INSERT INTO Recipients (public_key) VALUES (?1)",
-                [[recipient; 32].as_slice()],
-            )?;
-        }
-        let error = catalog
-            .propose_pack(&proposal.map(), &[a])
-            .err()
-            .ok_or_else(|| anyhow!("a proposal for recipients not on record was accepted"))?;
-        assert!(
-            error
-                .to_string()
-                .contains("a recipient that is neither being added nor active"),
-            "{error:#}"
-        );
-        assert_eq!(counts(&catalog)?, [0; 8]);
-    }
-    Ok(())
-}
-
 #[test]
 fn an_intent_alone_prevents_replacing_an_unmoved_disk() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[a])?;
     let pending = intent(&catalog, a)?;
     catalog.pool.get()?.execute(
         "UPDATE Destinations SET target = '/mnt/S3:CANARY' WHERE dest_id = ?1",
@@ -873,17 +848,17 @@ fn an_intent_alone_prevents_replacing_an_unmoved_disk() -> Result<()> {
     assert_eq!(intent(&catalog, a)?, pending);
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
     catalog.set_destinations(&["/mnt/b".into()], &Idents::new())?;
-    assert_eq!(counts(&catalog)?, [0, 0, 0, 1, 0, 1, 0, 0]);
+    assert_eq!(counts(&catalog)?, [0, 0, 0, 0, 0, 1, 0, 0]);
     Ok(())
 }
 
 #[test]
 fn giving_up_a_destination_preserves_packs_elsewhere_and_drops_orphans() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a, b])?;
-    catalog.propose_pack(&Proposal::new(2, 2).map(), &[a])?;
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[a, b])?;
+    catalog.propose_test_pack(&Proposal::new(2, 2).map()?, &[a])?;
     let stored = Proposal::new(3, 3);
-    catalog.propose_pack(&stored.map(), &[a])?;
+    catalog.propose_test_pack(&stored.map()?, &[a])?;
     let attempt = catalog
         .write_intents(&[a])?
         .into_iter()
@@ -894,9 +869,9 @@ fn giving_up_a_destination_preserves_packs_elsewhere_and_drops_orphans() -> Resu
     catalog.set_destinations(&["/mnt/b".into()], &Idents::new())?;
     // The stored pack lost its last counted copy with the destination: its
     // map stays, flagged, until a repair finds no copy of it anywhere.
-    assert_eq!(counts(&catalog)?, [2, 2, 2, 3, 2, 1, 0, 1]);
+    assert_eq!(counts(&catalog)?, [2, 2, 2, 2, 2, 1, 0, 1]);
     assert_eq!(reclaim_orphans(&catalog)?, 1);
-    assert_eq!(counts(&catalog)?, [1, 1, 1, 3, 1, 1, 0, 1]);
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
     Ok(())
 }
 
@@ -924,10 +899,7 @@ fn giving_up_a_destination_reclaims_orphans_across_pages() -> Result<()> {
                 return Err(anyhow!("expected one entry"));
             };
             entry.seq = u64::from(pack);
-            if pack != 0 {
-                proposal.wraps.clear();
-            }
-            let attempts = catalog.propose_pack(&proposal.map(), &[a])?;
+            let attempts = catalog.propose_test_pack(&proposal.map()?, &[a])?;
             let [attempt] = attempts.as_slice() else {
                 return Err(anyhow!("expected one attempt"));
             };
@@ -946,7 +918,7 @@ fn giving_up_a_destination_reclaims_orphans_across_pages() -> Result<()> {
                 _ => {}
             }
         }
-        assert_eq!(counts(&catalog)?, [130, 130, 130, 1, 1, 1, 66, 66]);
+        assert_eq!(counts(&catalog)?, [130, 130, 130, 130, 130, 1, 66, 66]);
         if during_recovery {
             let mut conn = catalog.pool.get()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -973,9 +945,9 @@ fn giving_up_a_destination_reclaims_orphans_across_pages() -> Result<()> {
         // The 65 packs whose only counted copy went with the destination
         // keep their maps until a repair has looked for them elsewhere; the
         // first also keeps its map for the conflict on record at `b`.
-        assert_eq!(counts(&catalog)?, [66, 66, 66, 1, 1, 1, 1, 1]);
+        assert_eq!(counts(&catalog)?, [66, 66, 66, 66, 66, 1, 1, 1]);
         assert_eq!(reclaim_orphans(&catalog)?, 65);
-        assert_eq!(counts(&catalog)?, [2, 2, 2, 1, 1, 1, 1, 1]);
+        assert_eq!(counts(&catalog)?, [2, 2, 2, 2, 2, 1, 1, 1]);
         let conflict = intent(&catalog, b)?;
         assert_eq!(conflict.hash, Proposal::new(0, 1).hash);
         assert!(conflict.conflict);
@@ -986,12 +958,6 @@ fn giving_up_a_destination_reclaims_orphans_across_pages() -> Result<()> {
         )?;
         assert_eq!(hash, Proposal::new(129, 1).hash.as_bytes().as_slice());
         assert_eq!(dest_id, b);
-        let retired: bool =
-            catalog
-                .pool
-                .get()?
-                .query_row("SELECT retired FROM Keys", [], |row| row.get(0))?;
-        assert!(!retired);
     }
     Ok(())
 }
@@ -1000,7 +966,7 @@ fn giving_up_a_destination_reclaims_orphans_across_pages() -> Result<()> {
 fn a_copy_rolls_back_if_its_publication_debt_cannot_be_recorded() -> Result<()> {
     let (_dir, catalog, a, _) = setup()?;
     let proposal = Proposal::new(1, 1);
-    catalog.propose_pack(&proposal.map(), &[a])?;
+    catalog.propose_test_pack(&proposal.map()?, &[a])?;
     let intended = intent(&catalog, a)?;
     catalog.pool.get()?.execute_batch(
         "CREATE TRIGGER fail_copy_debt BEFORE UPDATE OF copies_changed_gen ON Generations
@@ -1013,7 +979,10 @@ fn a_copy_rolls_back_if_its_publication_debt_cannot_be_recorded() -> Result<()> 
     );
     assert_eq!(intent(&catalog, a)?, intended);
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
-    assert_eq!(generations(&catalog)?, (0, 0));
+    assert_eq!(
+        (catalog.catalog_generation()?, copies_changed(&catalog)?),
+        (0, 0)
+    );
     Ok(())
 }
 
@@ -1025,9 +994,13 @@ fn an_unenrolled_s3_destination_cannot_hold_a_pack_write() -> Result<()> {
         [b],
     )?;
     let proposal = Proposal::new(1, 1);
-    assert!(catalog.propose_pack(&proposal.map(), &[a, b]).is_err());
+    assert!(
+        catalog
+            .propose_test_pack(&proposal.map()?, &[a, b])
+            .is_err()
+    );
     assert_eq!(counts(&catalog)?, [0; 8]);
-    catalog.propose_pack(&proposal.map(), &[a])?;
+    catalog.propose_test_pack(&proposal.map()?, &[a])?;
     assert!(catalog.intend_pack_write(proposal.hash, b).is_err());
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 0, 1]);
     Ok(())
@@ -1037,7 +1010,7 @@ fn an_unenrolled_s3_destination_cannot_hold_a_pack_write() -> Result<()> {
 fn reserved_pack_name_refuses_only_its_destination() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     let proposal = Proposal::new(1, 1);
-    catalog.propose_pack(&proposal.map(), &[a])?;
+    catalog.propose_test_pack(&proposal.map()?, &[a])?;
     let attempt = catalog.intend_pack_write(proposal.hash, a)?;
     catalog.record_pack_copy(proposal.hash, a, attempt)?;
     catalog.pool.get()?.execute(
@@ -1050,6 +1023,54 @@ fn reserved_pack_name_refuses_only_its_destination() -> Result<()> {
         .context("refusal")?;
     assert!(error.is::<super::super::Refused>());
     assert!(catalog.intend_pack_write(proposal.hash, b).is_ok());
+    Ok(())
+}
+
+/// A copy that a probe found counts again: a retiring one and an absent one
+/// both from the next generation, verified, with the pending write gone. A
+/// conflict on record at its name refuses.
+#[test]
+fn a_found_copy_counts_from_the_next_generation() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    let proposal = Proposal::new(1, 1);
+    catalog.propose_test_pack(&proposal.map()?, &[a, b])?;
+    catalog.record_pack_copy(proposal.hash, a, intent(&catalog, a)?.attempt)?;
+    raise_generation(&catalog, 4)?;
+    let mut conn = catalog.pool.get()?;
+    conn.execute(
+        "UPDATE PackCopies SET state = 'retiring', retired_gen = recorded_gen WHERE dest_id = ?1",
+        [a],
+    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    count_found_copy(&tx, 1, a)?;
+    count_found_copy(&tx, 1, b)?;
+    tx.commit()?;
+    let copies = conn
+        .prepare(
+            "SELECT dest_id, state, recorded_gen, retired_gen FROM PackCopies ORDER BY dest_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        copies,
+        [
+            (a, "verified".to_owned(), 5, None),
+            (b, "verified".to_owned(), 5, None)
+        ]
+    );
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 2, 0]);
+
+    catalog.propose_test_pack(&Proposal::new(2, 2).map()?, &[a])?;
+    catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Foreign)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    assert!(count_found_copy(&tx, 2, a).is_err());
     Ok(())
 }
 
@@ -1074,7 +1095,7 @@ fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
         )?;
     }
     let first = scan(&catalog, &[(b"/same", "same"), (b"/changed", "old")])?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
+    catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[a])?;
     let second = scan(&catalog, &[(b"/same", "same"), (b"/changed", "new")])?;
     catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Absent)?;
     for (version, label) in [(first, "old"), (second, "new")] {
@@ -1087,187 +1108,6 @@ fn pack_cleanup_preserves_the_restore_entries_of_pack_versions() -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// A recipient row for the tests: `key` stands for its public
-/// key, `state` is its state, and its slot is 186 zero bytes.
-fn add_recipient(catalog: &SqliteCatalog, key: u8, state: &str) -> Result<i64> {
-    Ok(catalog.pool.get()?.query_row(
-        "INSERT INTO Recipients (public_key, state, slot) VALUES (?1, ?2, zeroblob(186))
-         RETURNING recipient_id",
-        params![
-            PublicKey::from(&StaticSecret::from([key; 32]))
-                .as_bytes()
-                .as_slice(),
-            state
-        ],
-        |row| row.get(0),
-    )?)
-}
-
-fn wrap_for(key: u8, pack_key: u8) -> RecipientWrap {
-    RecipientWrap {
-        recipient: PublicKey::from(&StaticSecret::from([key; 32])),
-        wrap: PackKeyWrap {
-            key_id: [pack_key; 16],
-            wrapped: vec![key; 61],
-            ephemeral_public_key: [key; 32],
-        },
-    }
-}
-
-/// A new key is wrapped to every recipient being added or active, by
-/// number, and to no other: a wrap left out, one for a recipient being
-/// removed and two for one recipient are each refused, with nothing
-/// recorded.
-#[test]
-fn a_new_pack_key_is_wrapped_to_every_recipient_being_added_or_active() -> Result<()> {
-    let (_dir, catalog, a, _) = setup()?;
-    let adding = add_recipient(&catalog, 8, "adding")?;
-    add_recipient(&catalog, 9, "removing")?;
-    let founding = public_key();
-    let added = PublicKey::from(&StaticSecret::from([8; 32]));
-    assert_eq!(catalog.wrap_recipients()?, [founding, added]);
-    catalog.check()?;
-
-    let mut proposal = Proposal::new(1, 1).map();
-    let refusals = [
-        (vec![], format!("no wrap for recipient {adding}")),
-        (
-            vec![wrap_for(8, 1), wrap_for(9, 1)],
-            "neither being added nor active".to_owned(),
-        ),
-        (
-            vec![wrap_for(8, 1), wrap_for(8, 1)],
-            "two wraps of one key".to_owned(),
-        ),
-    ];
-    for (more, told) in refusals {
-        let before = counts(&catalog)?;
-        proposal.wraps = Proposal::new(1, 1).wraps;
-        proposal.wraps.extend(more);
-        let err = catalog
-            .propose_pack(&proposal, &[a])
-            .err()
-            .context("an incomplete set of wraps was taken")?;
-        assert!(format!("{err:#}").contains(&told), "{err:#}");
-        assert_eq!(counts(&catalog)?, before);
-    }
-    proposal.wraps = Proposal::new(1, 1).wraps;
-    proposal.wraps.push(wrap_for(8, 1));
-    catalog.propose_pack(&proposal, &[a])?;
-    let wrapped: Vec<i64> = catalog
-        .pool
-        .get()?
-        .prepare("SELECT recipient_id FROM KeyWraps ORDER BY recipient_id")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    assert_eq!(wrapped, [1, adding]);
-    catalog.check()?;
-    Ok(())
-}
-
-/// A reused key needs a wrap for every active recipient already on record.
-#[test]
-fn a_reused_pack_key_has_a_wrap_for_every_active_recipient() -> Result<()> {
-    let (_dir, catalog, a, b) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
-    let active = add_recipient(&catalog, 8, "active")?;
-    let mut reuse = Proposal::new(2, 1).map();
-    reuse.wraps.clear();
-    let err = catalog
-        .propose_pack(&reuse, &[b])
-        .err()
-        .context("a reused key without a wrap for an active recipient was taken")?;
-    assert!(
-        format!("{err:#}").contains(&format!("no wrap for recipient {active}")),
-        "{err:#}"
-    );
-    Ok(())
-}
-
-/// Each rule of the catalog check on recipients is told when it is broken:
-/// at most 16 rows; exactly one without a slot; that one is the backup's
-/// public key and active; every live key has a wrap for every active
-/// recipient, while one being added or removed is not owed one.
-#[test]
-fn the_catalog_check_holds_the_rules_of_recipients() -> Result<()> {
-    let broken = |change: &dyn Fn(&SqliteCatalog) -> Result<()>, told: &str| -> Result<()> {
-        let (_dir, catalog, a, _) = setup()?;
-        catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
-        catalog.check()?;
-        change(&catalog)?;
-        let err = catalog
-            .check()
-            .err()
-            .context("a broken rule was not told")?;
-        assert!(format!("{err:#}").contains(told), "{err:#}");
-        Ok(())
-    };
-    let sql = |statement: &'static str| {
-        move |catalog: &SqliteCatalog| -> Result<()> {
-            catalog.pool.get()?.execute_batch(statement)?;
-            Ok(())
-        }
-    };
-    broken(
-        &|catalog| {
-            for key in 10..26 {
-                add_recipient(catalog, key, "adding")?;
-            }
-            Ok(())
-        },
-        "17 recipients, more than 16",
-    )?;
-    broken(
-        &|catalog| {
-            add_recipient(catalog, 8, "adding")?;
-            sql("UPDATE Recipients SET slot = NULL")(catalog)
-        },
-        "2 recipients have no slot",
-    )?;
-    broken(
-        &sql("UPDATE Recipients SET slot = zeroblob(186)"),
-        "0 recipients have no slot",
-    )?;
-    broken(
-        &sql("PRAGMA foreign_keys = OFF; UPDATE Recipients SET public_key = zeroblob(32)"),
-        "not the backup's public key",
-    )?;
-    broken(
-        &sql("UPDATE Recipients SET state = 'adding'"),
-        "founding recipient is adding, not active",
-    )?;
-    broken(
-        &|catalog| add_recipient(catalog, 8, "active").map(drop),
-        "no wrap for an active recipient",
-    )?;
-
-    let (_dir, catalog, a, _) = setup()?;
-    catalog.propose_pack(&Proposal::new(1, 1).map(), &[a])?;
-    add_recipient(&catalog, 8, "adding")?;
-    add_recipient(&catalog, 9, "removing")?;
-    catalog.check()?;
-    Ok(())
-}
-
-#[test]
-fn recipient_statements_use_no_temporary_btree() -> Result<()> {
-    let (_dir, catalog, _, _) = setup()?;
-    let conn = catalog.pool.get()?;
-    crate::db::sqlite::assert_indexed_queries(
-        &conn,
-        [
-            ("wrap recipients", WRAP_RECIPIENTS),
-            ("unwrapped recipient", UNWRAPPED_RECIPIENT),
-            ("recipient counts", super::super::check::RECIPIENT_COUNTS),
-            (
-                "founding recipient",
-                super::super::check::FOUNDING_RECIPIENT,
-            ),
-            ("invalid key", super::super::check::INVALID_KEY),
-        ],
-    )
 }
 
 #[test]

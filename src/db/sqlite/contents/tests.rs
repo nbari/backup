@@ -9,7 +9,7 @@ use crate::{
 };
 
 fn catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::engine::testing::temp_config()?;
     let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
     Ok((dir, catalog))
 }
@@ -35,7 +35,7 @@ fn counts(conn: &Connection) -> Result<(i64, i64, i64)> {
 #[test]
 fn an_incomplete_manifest_is_allowed_only_while_expired_and_is_replaced_on_reuse() -> Result<()> {
     let (_dir, catalog) = catalog()?;
-    catalog.save_public_key(&super::super::tests::public_key())?;
+    super::super::packs::initialize_test_writer(&catalog)?;
     let hash = ContentId::from_bytes([1; 32]);
     let manifest = || [Ok(chunk(0, 0, 3, b"abc")), Ok(chunk(1, 3, 2, b"de"))];
     catalog.record_content(&hash, 5, manifest())?;
@@ -75,7 +75,7 @@ fn an_incomplete_manifest_is_allowed_only_while_expired_and_is_replaced_on_reuse
 #[test]
 fn entry_size_must_match_only_while_the_entry_is_live() -> Result<()> {
     let (_dir, catalog) = catalog()?;
-    catalog.save_public_key(&super::super::tests::public_key())?;
+    super::super::packs::initialize_test_writer(&catalog)?;
     let first = scan(&catalog, &[(b"/file", "one")])?;
     scan(&catalog, &[])?;
     let conn = catalog.pool.get()?;
@@ -403,41 +403,34 @@ fn unlocated_live_content_requires_explicit_loss_before_publication() -> Result<
 
 #[test]
 fn recording_requires_a_confirmed_copy_of_new_data() -> Result<()> {
-    use crate::db::sqlite::tests::public_key;
-    use crate::db::sqlite::{PackEntry, PackProposal, RecipientWrap};
+    use crate::db::sqlite::{PackEntry, PackProposal, packs::test_extent};
     use crate::storage::PackHash;
-    use crate::utils::{chunk::PackKeyWrap, hash::BlobDigest};
+    use crate::utils::hash::BlobDigest;
 
     let (_dir, catalog) = catalog()?;
-    catalog.save_public_key(&public_key())?;
+    super::super::packs::initialize_test_writer(&catalog)?;
     scan(&catalog, &[(b"/dir/file", "bytes")])?;
     let conn = catalog.pool.get()?;
     conn.execute("INSERT INTO Destinations (dest_id, kind, target, ident) VALUES (1, 'filesystem', '/one', randomblob(16))", [])?;
     let hash =
         ChunkHash::from_bytes(conn.query_one("SELECT hash FROM Chunks", [], |row| row.get(0))?);
     let pack = PackHash::from_bytes([3; 32]);
-    let key_id = [4; 16];
-    let intents = catalog.propose_pack(
+    let (body_len, len) = test_extent(21)?;
+    let intents = catalog.propose_test_pack(
         &PackProposal {
             hash: pack,
-            len: 39,
+            len,
+            body_len,
             entries: vec![PackEntry {
                 chunk: hash,
                 size: 5,
-                key: key_id,
+                key: [4; 16],
                 seq: 0,
                 codec: 0,
                 offset: 16,
-                digest: BlobDigest::of(&[0; 23]),
+                digest: BlobDigest::of(&[0; 21]),
             }],
-            wraps: vec![RecipientWrap {
-                recipient: public_key(),
-                wrap: PackKeyWrap {
-                    key_id,
-                    wrapped: vec![0; 61],
-                    ephemeral_public_key: [1; 32],
-                },
-            }],
+            keys: None,
         },
         &[1],
     )?;

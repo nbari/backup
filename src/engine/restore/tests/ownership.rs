@@ -8,8 +8,9 @@ use crate::{
         commands, dispatch, exit,
         globals::GlobalArgs,
     },
-    engine::{ownership::Refused, testing::Unwritable, wkey},
-    utils::{format::escaped_path, recipient::recipient_string},
+    engine::{ownership::Refused, testing::Unwritable},
+    format1::{tree::Root, words::Words},
+    utils::format::escaped_path,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use rustix::fs::{Gid, Uid, chown};
@@ -19,7 +20,6 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-use zeroize::Zeroizing;
 
 const OWNER: u32 = 65534;
 
@@ -110,7 +110,9 @@ async fn root_writers_leave_both_trees_untouched() -> Result<()> {
     }
     let fx = foreign().await?;
     let before = snapshot(&fx)?;
-    let recipient = recipient_string(&x25519_dalek::PublicKey::from([8; 32]));
+    let recipient = Root::from_words(Words::generate()?)?
+        .recipient_key()?
+        .to_recipient_text()?;
     let disk = fx
         .dests
         .first()
@@ -179,13 +181,10 @@ async fn root_readers_leave_only_the_owners_files() -> Result<()> {
             .with_context(|| format!("{args:?}"))?;
         only_owner(&fx.cfg)?;
     }
-    fs::remove_file(fx.cfg.join("t.wkey"))?;
-    wkey::unlock(&fx.cfg, "t", || Ok(Zeroizing::new(fx.mnemonic.to_string())))?;
     let out = fx.out("restored");
     let report = fx.restore_all(&out).await?;
     assert!(report.is_complete(), "{report:?}");
     assert_eq!(fs::read(fx.restored(&out, "data"))?, b"saved");
-    assert!(!fx.cfg.join("t.wkey").try_exists()?);
     only_owner(&fx.cfg)
 }
 

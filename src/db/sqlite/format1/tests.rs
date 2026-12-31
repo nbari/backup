@@ -30,7 +30,7 @@ fn issue(term: u32, salt: u32, first: u64) -> Result<WriterCredential> {
 pub(super) struct Fixture {
     pub dir: TempDir,
     pub catalog: SqliteCatalog,
-    pub lock: CatalogLock,
+    pub lock: std::sync::Arc<CatalogLock>,
     pub dest: i64,
     pub db: Connection,
 }
@@ -38,7 +38,7 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn new() -> Result<Self> {
         let dir = crate::engine::testing::temp_config()?;
-        let lock = CatalogLock::try_acquire(dir.path(), "t")?;
+        let lock = std::sync::Arc::new(CatalogLock::try_acquire(dir.path(), "t")?);
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
         catalog.initialize_format1(&lock, credential(1)?, 22)?;
         let db = Connection::open(catalog.db_path())?;
@@ -71,16 +71,16 @@ fn contributors_open_the_same_session_and_rotation_revokes_future_grants() -> Re
     let reader = Root::from_words(Words::generate()?)?;
     let owner_key = owner.recipient_key()?;
     let reader_key = reader.recipient_key()?;
-    let owner_id = writer.add_recipient(&owner_key, Role::CoOwner, Some("owner"), 25)?;
-    let reader_id = writer.add_recipient(&reader_key, Role::Reader, Some("reader"), 26)?;
-
-    let mut session = writer.open_session(27)?;
+    let session = writer.session_sealer(&f.lock, 27)?;
     let mut pack = session.begin_pack(Vec::new())?;
     pack.append(b"original chunk")?;
     let (_, pack) = pack.finish()?;
     let intent = session.propose(&pack, &[f.dest])?.remove(0);
     f.catalog
         .record_pack_copy(pack.hash(), f.dest, intent.attempt)?;
+    // Only sessions predating the pending grant lack this person's wrap.
+    let owner_id = writer.add_recipient(&owner_key, Role::CoOwner, Some("owner"), 28)?;
+    let reader_id = writer.add_recipient(&reader_key, Role::Reader, Some("reader"), 29)?;
     assert!(
         writer
             .add_recipient(&reader_key, Role::Reader, None, 27)
@@ -96,14 +96,14 @@ fn contributors_open_the_same_session_and_rotation_revokes_future_grants() -> Re
         (owner_id, &owner_key, &owner, Role::CoOwner),
         (reader_id, &reader_key, &reader, Role::Reader),
     ] {
-        confirm_and_open(&f, &writer, *session.ident(), id, key, person, role)?;
+        confirm_and_open(&f, &writer, session.ident(), id, key, person, role)?;
     }
     f.catalog.check()?;
     let old_reader_slot = read_slot(&f.db, reader_id)?;
     let old_owner_slot = read_slot(&f.db, owner_id)?;
     assert_eq!(writer.remove_recipient(reader_id, None)?.get(), 4);
     assert!(session.begin_pack(Vec::new()).is_err());
-    assert!(read_wrap(&f.db, *session.ident(), reader_id).is_err());
+    assert!(read_wrap(&f.db, session.ident(), reader_id).is_err());
     let current = read_slot(&f.db, owner_id)?;
     assert!(
         owner
@@ -144,7 +144,10 @@ fn contributors_open_the_same_session_and_rotation_revokes_future_grants() -> Re
     assert!(writer.epoch().is_err());
     assert_eq!(f.writer()?.credential()?.term().get(), 2);
     assert_eq!(f.writer()?.epoch()?.get(), 5);
-    assert!(read_wrap(&f.db, *session.ident(), owner_id).is_err());
+    let (certificate, epoch) = f.catalog.certificate()?;
+    assert_eq!(certificate.term().get(), 2);
+    assert_eq!(epoch.get(), 5);
+    assert!(read_wrap(&f.db, session.ident(), owner_id).is_err());
     let saved = KeyFile::load(&f.catalog.format1_key_path())?;
     assert_eq!(
         saved
@@ -289,8 +292,8 @@ fn term_change_survives_a_stop_after_replacing_the_key_file() -> Result<()> {
         recipient: &reader.fingerprint(),
         wraps: &[],
     };
-    let mut session = writer.open_session(27)?;
-    let ident = *session.ident();
+    let session = writer.session_sealer(&f.lock, 27)?;
+    let ident = session.ident();
     let mut building = session.begin_pack(Vec::new())?;
     building.append(b"before removal")?;
     let (_, pack) = building.finish()?;
@@ -310,7 +313,7 @@ fn term_change_survives_a_stop_after_replacing_the_key_file() -> Result<()> {
         })?,
         (1, ident.as_bytes().to_vec())
     );
-    refusal(writer.open_session(28), FINISH_TERM)?;
+    refusal(writer.session_sealer(&f.lock, 28), FINISH_TERM)?;
     refusal(building.append(b"further sealing"), FINISH_TERM)?;
     refusal(building.finish(), FINISH_TERM)?;
     refusal(
@@ -337,12 +340,12 @@ fn term_change_survives_a_stop_after_replacing_the_key_file() -> Result<()> {
         )?,
         "removing"
     );
-    let mut session = resumed.open_session(30)?;
+    let session = resumed.session_sealer(&f.lock, 30)?;
     let mut building = session.begin_pack(Vec::new())?;
     building.append(b"after removal")?;
     let (_, pack) = building.finish()?;
     session.propose(&pack, &[f.dest])?;
-    assert!(read_wrap(&f.db, *session.ident(), id).is_err());
+    assert!(read_wrap(&f.db, session.ident(), id).is_err());
     f.catalog.check()
 }
 
@@ -359,7 +362,7 @@ fn term_change_can_retry_a_stop_before_replacing_the_key_file() -> Result<()> {
     assert_eq!(file.current().term().get(), 1);
     assert!(State::require(&f.db)?.change.is_some());
     let retry = f.writer()?;
-    refusal(retry.open_session(28), FINISH_TERM)?;
+    refusal(retry.session_sealer(&f.lock, 28), FINISH_TERM)?;
     std::fs::remove_dir(temp)?;
     assert_eq!(retry.remove_recipient(id, Some(issue(2, 3, 2)?))?.get(), 2);
     assert_eq!(f.writer()?.credential()?.term().get(), 2);
@@ -379,8 +382,9 @@ fn first_generation_of_a_new_term_is_above_all_published_and_seen_generations() 
         )?;
     }
     f.db.execute(
-        "INSERT INTO Publications(gen,image_commitment,latest_version,state)
-                  VALUES(50,zeroblob(32),1,'published')",
+        "INSERT INTO Format1Publications(gen,term,term_salt,epoch,parent,published_at,
+                                        image_commitment,latest_version,acknowledged)
+         VALUES(50,1,zeroblob(32),1,zeroblob(32),10,zeroblob(32),1,1)",
         [],
     )?;
     let generation_error =
@@ -463,7 +467,7 @@ fn interrupted_initialization_reuses_the_installed_founder() -> Result<()> {
 fn catalog_check_enforces_session_wraps_and_key_limits() -> Result<()> {
     let f = Fixture::new()?;
     let writer = f.writer()?;
-    let mut session = writer.open_session(-1)?;
+    let session = writer.session_sealer(&f.lock, -1)?;
     let mut building = session.begin_pack(Vec::new())?;
     building.append(b"proof")?;
     let (_, pack) = building.finish()?;
@@ -484,12 +488,12 @@ fn catalog_check_enforces_session_wraps_and_key_limits() -> Result<()> {
     )?;
     f.db.execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<1024)
-         INSERT INTO Keys(ident,kind,session_id)
-         SELECT CAST(printf('%016d',i) AS BLOB),'pack',1 FROM n;",
+         INSERT INTO Keys(ident,session_id)
+         SELECT CAST(printf('%016d',i) AS BLOB),1 FROM n;",
     )?;
     f.catalog.check()?;
     f.db.execute(
-        "INSERT INTO Keys(ident,kind,session_id) VALUES(zeroblob(16),'pack',1)",
+        "INSERT INTO Keys(ident,session_id) VALUES(zeroblob(16),1)",
         [],
     )?;
     assert!(
@@ -508,7 +512,7 @@ fn catalog_check_refuses_future_sessions_and_ineligible_wraps() -> Result<()> {
     let writer = f.writer()?;
     let key = Root::from_words(Words::generate()?)?.recipient_key()?;
     let id = writer.add_recipient(&key, Role::Reader, None, 0)?;
-    let mut session = writer.open_session(0)?;
+    let session = writer.session_sealer(&f.lock, 0)?;
     let mut building = session.begin_pack(Vec::new())?;
     building.append(b"session under test")?;
     let (_, pack) = building.finish()?;
@@ -543,20 +547,5 @@ fn catalog_check_refuses_future_sessions_and_ineligible_wraps() -> Result<()> {
         f.db.execute(undo, [])?;
         f.catalog.check()?;
     }
-    f.catalog
-        .save_public_key(&x25519_dalek::PublicKey::from([9; 32]))?;
-    f.catalog.check()?;
-    f.db.execute(
-        "INSERT INTO KeyWraps SELECT key_id,recipient_id,zeroblob(32),zeroblob(61)
-         FROM Keys CROSS JOIN Recipients WHERE session_id IS NOT NULL AND suite=0",
-        [],
-    )?;
-    assert!(
-        format!(
-            "{:#}",
-            f.catalog.check().err().context("Damaged catalog passed")?
-        )
-        .contains("Per-key wrap refers to format 1 state")
-    );
     Ok(())
 }

@@ -11,6 +11,7 @@ use rusqlite::{Connection, params};
 
 const PAGE: u16 = 128;
 
+#[derive(Clone, Copy)]
 pub(crate) struct RepackLimits {
     pub(crate) min_dead_percent: u8,
     pub(crate) max_repack: u64,
@@ -62,6 +63,7 @@ const MIXED: &str = "
     CROSS JOIN PackCopies AS pc USING (pack_id)
     CROSS JOIN Destinations AS d USING (dest_id)
     WHERE dead.bytes > 0 AND dead.bytes < p.body_len - 16
+      AND NOT EXISTS(SELECT 1 FROM PackEntries pe CROSS JOIN Encodings e USING(enc_id) CROSS JOIN LostChunks l USING(chunk_id) WHERE pe.pack_id=p.pack_id)
       AND pc.state IN ('uploaded', 'verified')";
 
 impl RetentionMark {
@@ -82,8 +84,7 @@ impl RetentionMark {
 
     pub(crate) fn generation_room(&self, count: i64) -> Result<()> {
         let highest: i64 = self.conn.query_row(
-            "SELECT max(catalog_gen, (SELECT coalesce(max(floor_gen), 0) FROM Destinations))
-             FROM Generations",
+            crate::db::sqlite::format1::publications::GENERATION_HIGHWATER,
             [],
             |row| row.get(0),
         )?;

@@ -227,7 +227,7 @@ async fn resumed_canary_and_reused_receipt_do_not_send_another_probe() -> Result
             .join(format!("key-{}.yml", dest.id));
         let opened = S3Store::for_prune(
             &S3Target::parse(&dest.target)?,
-            &Namespace::of(&sites.public),
+            &Namespace::format1(sites.key.backup()),
             &config,
             None,
         )?

@@ -14,7 +14,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from progress_terminal import Terminal
+from progress_terminal import Terminal, generated_words
 
 
 def tree(root):
@@ -50,7 +50,7 @@ def exercise(binary, root):
     protected = source / "protected"
     protected.mkdir()
     catalog_names = ("local.db", "local.db-wal", "local.db-shm", "local.db-journal")
-    linked_names = ("key", "writer-lock", "reader-lock", "writer", "pending-writer")
+    linked_names = ("images", "writer-lock", "reader-lock", "writer", "pending-writer")
     for name_to_restore in (*catalog_names, *linked_names):
         (protected / name_to_restore).write_bytes(b"archived file")
 
@@ -60,7 +60,7 @@ def exercise(binary, root):
     created = subprocess.run(cmd("new", "t", "-d", str(source), "--to", str(disk),
                                  "--to", str(witness)),
                              capture_output=True, check=True)
-    phrase = re.search(rb"\[ ([a-z ]+) \]", created.stdout).group(1)
+    phrase = generated_words(created.stdout, created.stderr)
     report = subprocess.run(cmd("run", "t", "--json"), capture_output=True, check=True)
     disk_result, witness_result = json.loads(report.stdout)["destinations"]
     code = disk_result["catalog_code"]
@@ -85,8 +85,9 @@ def exercise(binary, root):
              before_yes=None):
         with Terminal(root, cmd(*args, cfg=cfg), split=True, redirect=True,
                       extra=extra, closed_pipe=closed_pipe) as tty:
-            tty.until(b"mnemonic")
-            tty.send(phrase + b"\n")
+            prompt = b"24 founding recovery words" if "--from" in args else b"24 recovery words"
+            tty.until(prompt)
+            tty.send_secret(phrase)
             if confirm:
                 tty.until(b"Use it? Type yes")
                 assert b"catalog generation 1, latest version 1, completed" in tty.seen
@@ -94,7 +95,7 @@ def exercise(binary, root):
                     before_yes()
                 tty.send(b"yes\n")
             terminal = tty.finish(status)
-            assert terminal.count(b"mnemonic") == 1, terminal
+            assert terminal.count(prompt) == 1, terminal
             return tty.out.read_bytes(), tty.err.read_bytes()
 
     listing, err = read(("view", "t", "--depth", "0", *offline), confirm=True)
@@ -105,8 +106,8 @@ def exercise(binary, root):
     assert b"given with --exactly" in err and b"--at-least" not in err, err
     unchanged(saved)
     with Terminal(root, cmd("view", "t", *offline, cfg=missing), split=True) as tty:
-        tty.until(b"mnemonic")
-        tty.send(phrase + b"\n")
+        tty.until(b"24 ")
+        tty.send_secret(phrase)
         tty.until(b"Use it? Type yes")
         assert list(scratch.iterdir())
         tty.send(b"\x03")
@@ -132,7 +133,7 @@ def exercise(binary, root):
     links.mkdir()
     guarded = into / protected.relative_to("/")
     guarded.mkdir()
-    for local, target in zip(("t.db", "t.wkey", "t.lock", "t.read", "t.writer", ".t.tmp.writer"),
+    for local, target in zip(("t.db", "t.images", "t.lock", "t.read", "t.writer", ".t.tmp.writer"),
                              (catalog_names[0], *linked_names)):
         (links / local).symlink_to(guarded / target)
     for name_to_keep in (*catalog_names, *linked_names):
@@ -171,6 +172,15 @@ def exercise(binary, root):
     stdout, err = read((*stream, *offline, "--exactly", code))
     assert stdout == data and b"catalog generation 1" in err, err
     unchanged(saved)
+    # A complete restore from a head whose signature fails exits with 5.
+    head, = disk.glob("*/heads/*/00000000000000000001")
+    signed = head.read_bytes()
+    head.write_bytes(signed[:-1] + bytes((signed[-1] ^ 1,)))
+    for flags in ((), ("-q",)):
+        stdout, err = read((*flags, *stream, *offline, "--at-least", "1"), status=5)
+        assert stdout == data and b"admitted by its tag" in err, err
+    head.write_bytes(signed)
+    unchanged(saved)
     stdout, err = read(stream, cfg=config)
     assert stdout == data
     unchanged(saved)
@@ -181,8 +191,8 @@ def exercise(binary, root):
 
     for cfg, args in ((config, stream), (existing, (*stream, *offline, "--at-least", "1"))):
         with Terminal(root, cmd(*args, cfg=cfg), redirect=True, blocked_pipe=True) as tty:
-            tty.until(b"mnemonic")
-            tty.send(phrase + b"\n")
+            tty.until(b"24 ")
+            tty.send_secret(phrase)
             assert select.select([tty.pipe], [], [], 30)[0], "no bytes arrived at the blocked pipe"
             if cfg == existing:
                 assert list(scratch.iterdir())
@@ -229,7 +239,7 @@ def exercise(binary, root):
         assert b"requires a single regular file" in rejected.stderr, rejected.stderr
     with Terminal(root, cmd(*stream, *offline, cfg=missing)) as tty:
         rejected = tty.finish(1)
-        assert b"Standard output is a terminal" in rejected and b"mnemonic" not in rejected
+        assert b"Standard output is a terminal" in rejected and b"24 " not in rejected
     unchanged(saved)
 
     with sqlite3.connect(f"file:{config / 't.db'}?mode=ro", uri=True) as catalog:
@@ -262,7 +272,7 @@ def exercise(binary, root):
         report = subprocess.run(cmd("run", "t", "--json"), capture_output=True, check=True)
     latest = json.loads(report.stdout)["destinations"][0]["catalog_code"]
     assert latest and latest != code
-    old_head, = disk.glob("*/heads/1")
+    old_head, = disk.glob("*/heads/*/00000000000000000001")
     prune = cmd("prune", "t", "--keep-last", "3")
     plan = b"Would remove 0 version(s). Oldest kept version: 1."
     preview = subprocess.run([*prune, "--dry-run"], capture_output=True, check=True)
@@ -325,24 +335,29 @@ def exercise(binary, root):
 
 def version_tree(root):
     entries = {}
-    for path in [root, *root.rglob("*")]:
+    groups = {}
+    for path in [root, *sorted(root.rglob("*"))]:
         if path.is_symlink():
             contents = os.readlink(path)
         elif path.is_dir():
             contents = None
         else:
             contents = path.read_bytes()
-        entries[path.relative_to(root)] = path.lstat().st_mode, contents
+        rel = path.relative_to(root)
+        st = path.lstat()
+        linked = None
+        if not path.is_symlink() and path.is_file():
+            linked = groups.setdefault((st.st_dev, st.st_ino), rel)
+        entries[rel] = (st.st_mode, st.st_uid, st.st_gid, st.st_mtime_ns, linked, contents)
     return entries
 
 
-def after_prune(binary, root, remote):
+def history(binary, root, remote, layout):
     config, source, disk, scratch = [root / name for name in ("config", "source", "disk", "scratch")]
     source.mkdir(mode=0o750)
     source.chmod(0o750)
     scratch.mkdir()
     missing = root / "no-catalog"
-    other = b"legal winner thank year wave sausage worth useful legal winner thank yellow"
 
     def cmd(*args, cfg=config):
         return [binary, "-c", str(cfg), *args]
@@ -352,18 +367,26 @@ def after_prune(binary, root, remote):
         assert result.returncode == 0, result
         return result.stdout
 
-    def with_phrase(args, phrase, *, cfg=config, prompt=b"mnemonic"):
+    def with_phrase(args, phrase, *, cfg=config, prompt=b"24 "):
         with Terminal(root, cmd(*args, cfg=cfg), split=True, redirect=True) as tty:
             tty.until(prompt)
-            tty.send(phrase + b"\n")
+            tty.send_secret(phrase)
             tty.finish()
             return tty.out.read_bytes()
 
-    created = checked("new", "t", "-d", str(source), "--to", str(disk), "--to", remote)
-    founder = re.search(rb"\[ ([a-z ]+) \]", created).group(1)
+    def generate(*args):
+        result = subprocess.run(cmd(*args), stdin=subprocess.DEVNULL, start_new_session=True,
+                                capture_output=True, check=True)
+        return generated_words(result.stdout, result.stderr), result.stdout
+
+    targets = {"disk": (str(disk),), "bucket": (remote,), "both": (str(disk), remote)}[layout]
+    destinations = [arg for target in targets for arg in ("--to", target)]
+    founder, _ = generate("new", "t", "-d", str(source), *destinations)
+    other, generated = generate("recipient", "--new")
     recipient = re.search(rb"^backup-recipient-\S+$", with_phrase(
         ("recipient",), other, prompt=b"recovery phrase"
     ), re.M)[0]
+    assert recipient in generated.splitlines()
     added = with_phrase(("edit", "t", "--add-recipient", recipient.decode()), founder,
                         prompt=b"recovery phrase")
     reference = re.search(rb"^backup-ref-\S+$", added, re.M)[0].decode()
@@ -381,8 +404,21 @@ def after_prune(binary, root, remote):
     (folder / "link").symlink_to(filename)
     kept = (2, 3, 4, 6)
     snapshots = {}
+    rng = random.Random(917)
+    values = [b"", rng.randbytes(17), rng.randbytes(4097)]
+    os.link(payload, folder / "alias")
     for version in range(1, 7):
-        payload.write_bytes(f"content of version {version}".encode())
+        # Fixed seed keeps this history reproducible, including duplicate content,
+        # metadata-only changes, deletions, and names reappearing after absence.
+        for i in range(8):
+            item = folder / f"item-{i}"
+            operation = rng.randrange(4)
+            if operation == 0:
+                item.unlink(missing_ok=True)
+            elif operation != 1 or not item.exists():
+                item.write_bytes(rng.choice(values))
+                item.chmod(rng.choice((0o600, 0o640, 0o751)))
+        payload.write_bytes(rng.randbytes(100 + version))
         payload.chmod(0o640 if version % 2 == 0 else 0o751)
         folder.chmod(0o750 if version % 2 == 0 else 0o711)
         if version == 3:
@@ -394,8 +430,24 @@ def after_prune(binary, root, remote):
         report = json.loads(checked("run", "t", "--json"))
         assert report["version"] == version, report
         assert all(site["sealed_latest"] for site in report["destinations"]), report
-        if version in kept:
-            snapshots[version] = version_tree(source)
+        snapshots[version] = version_tree(source)
+
+    def restore_tree(target, code, version, into, phrase, extra=()):
+        with_phrase(("restore", "t", "--into", str(into), "--version", str(version),
+                     "--from", target, "--exactly", code, "--temp-dir", str(scratch), *extra),
+                    phrase, cfg=missing)
+        actual = version_tree(into / source.relative_to("/"))
+        assert actual.keys() == snapshots[version].keys(), (target, version, "path set")
+        for path, expected in snapshots[version].items():
+            assert actual[path] == expected, (target, version, path)
+        assert not missing.exists() and not list(scratch.iterdir())
+
+    for site, target in enumerate(targets):
+        code = report["destinations"][site]["catalog_code"]
+        for version in snapshots:
+            restore_tree(target, code, version, root / f"all-{site}-{version}", founder)
+    if layout != "both":
+        return
 
     checked("prune", "t", "--keep-last", "1", "--keep-version", "2", "--keep-version", "3",
             "--keep-version", "4", "--yes")
@@ -413,27 +465,23 @@ def after_prune(binary, root, remote):
 
     listings = {version: checked("-q", "view", "t", *listing(version)) for version in kept}
     original = tree(disk)
-    for site, target in enumerate((str(disk), remote)):
+    for site, target in enumerate(targets):
         for reader, (phrase, extra) in enumerate(((founder, ()), (other, ("--reference", reference)))):
             published = ("--from", target, "--exactly", code, "--temp-dir", str(scratch), *extra)
-            prompt = b"recovery phrase" if extra else b"mnemonic"
+            prompt = b"24 recovery words of a recipient" if extra else b"24 founding recovery words"
             for version in kept:
                 shown = with_phrase(("-q", "view", "t", *listing(version), *published),
                                     phrase, cfg=missing, prompt=prompt)
                 assert shown == listings[version], (target, reader, version, shown)
                 into = root / f"restored-{site}-{reader}-{version}"
-                with_phrase(("restore", "t", "--into", str(into), "--version", str(version),
-                             *published), phrase, cfg=missing, prompt=prompt)
-                actual = version_tree(into / source.relative_to("/"))
-                assert actual == snapshots[version], (target, reader, version, actual)
-                assert not missing.exists() and not list(scratch.iterdir())
+                restore_tree(target, code, version, into, phrase, extra)
     assert tree(disk) == original
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
-        if len(sys.argv) == 3:
-            after_prune(sys.argv[1], root, sys.argv[2])
+        if len(sys.argv) == 4:
+            history(sys.argv[1], root, sys.argv[2], sys.argv[3])
         else:
             exercise(sys.argv[1], root)

@@ -15,6 +15,7 @@ use crate::storage::{
     AlreadyThere, BlobCopy, BlobStore, ObjectKey, OtherLength, PackEvidence, Undecided,
     check_object, read_pack_evidence,
     spool::{Scratch, Spooled},
+    test_head,
 };
 use anyhow::Result;
 use std::{
@@ -245,7 +246,13 @@ async fn an_empty_etag_acknowledges_nothing() -> Result<()> {
                 .is_err(),
             "{tag}"
         );
-        assert!(store.put(&ObjectKey::Marker, b"m").await.is_err(), "{tag}");
+        assert!(
+            store
+                .create_bytes(&ObjectKey::Format1Marker, b"m")
+                .await
+                .is_err(),
+            "{tag}"
+        );
     }
     assert!(mock.state().objects.is_empty());
 
@@ -326,7 +333,10 @@ async fn two_etags_acknowledge_nothing() -> Result<()> {
             "{joined}"
         );
         assert!(
-            store.put(&ObjectKey::Marker, b"m").await.is_err(),
+            store
+                .create_bytes(&ObjectKey::Format1Marker, b"m")
+                .await
+                .is_err(),
             "{joined}"
         );
         // A part, answered so, does not go into a completion.
@@ -483,7 +493,10 @@ async fn a_redirect_is_not_tried_again() -> Result<()> {
     let (mock, store) = store().await?;
     mock.hook(|_, _| Some(Reply::error(307, "SlowDown").into()));
     let before = mock.state().log.len();
-    let err = store.put(&ObjectKey::Marker, b"m").await.unwrap_err();
+    let err = store
+        .create_bytes(&ObjectKey::Format1Marker, b"m")
+        .await
+        .unwrap_err();
     assert_eq!(kind(&err), Some(Kind::Redirect(307)));
     assert_eq!(mock.state().log.len(), before + 1);
     Ok(())
@@ -601,7 +614,7 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
     {
         let mut state = mock.state();
         for number in 1..=5_u64 {
-            let key = ObjectKey::Head(crate::storage::Generation::new(number)?);
+            let key = test_head(number)?;
             state.uploads.insert(
                 format!("u{number}"),
                 Upload {
@@ -628,7 +641,7 @@ async fn the_sweep_goes_through_pages_it_has_checked() -> Result<()> {
             let mut state = mock.state();
             state.uploads.clear();
             for number in 7..=9_u64 {
-                let key = ObjectKey::Head(crate::storage::Generation::new(number)?);
+                let key = test_head(number)?;
                 state.uploads.insert(
                     format!("u{number}"),
                     Upload {
@@ -790,7 +803,7 @@ async fn other_bytes_of_the_same_length_are_borne_out_by_a_listing() -> Result<(
     }
 
     // A head, whose length is fixed: the same.
-    let head = ObjectKey::Head(crate::storage::Generation::new(7)?);
+    let head = test_head(7)?;
     let bytes_of_head = vec![7_u8; 113];
     mock.hook(|_, _| None);
     store
@@ -958,7 +971,9 @@ async fn an_overlong_s3_object_spools_only_its_recorded_length() -> Result<()> {
 #[tokio::test]
 async fn a_small_whole_read_needs_a_description() -> Result<()> {
     let (mock, store) = store().await?;
-    store.put(&ObjectKey::Marker, b"mark").await?;
+    store
+        .create_bytes(&ObjectKey::Format1Marker, b"mark")
+        .await?;
     mock.hook(|request, _| {
         is_get(request).then(|| {
             Reply::new(200)
@@ -967,7 +982,7 @@ async fn a_small_whole_read_needs_a_description() -> Result<()> {
                 .into()
         })
     });
-    assert!(store.get(&ObjectKey::Marker, None).await.is_err());
+    assert!(store.get(&ObjectKey::Format1Marker, None).await.is_err());
     mock.hook(|request, state| {
         is_get(request).then(|| {
             let reply = state.answer(request);
@@ -979,7 +994,7 @@ async fn a_small_whole_read_needs_a_description() -> Result<()> {
             reply.header("ETag", tag).into()
         })
     });
-    assert_eq!(store.get(&ObjectKey::Marker, None).await?, b"mark");
+    assert_eq!(store.get(&ObjectKey::Format1Marker, None).await?, b"mark");
     Ok(())
 }
 
@@ -1095,7 +1110,7 @@ async fn a_whole_get_takes_no_range() -> Result<()> {
                 .into()
         })
     });
-    let answer = store.get(&ObjectKey::Marker, None).await;
+    let answer = store.get(&ObjectKey::Format1Marker, None).await;
     assert!(answer.is_err(), "{answer:?}");
     Ok(())
 }
@@ -1122,7 +1137,7 @@ async fn the_sweep_takes_each_upload_once() -> Result<()> {
         {
             let mut state = mock.state();
             state.uploads.clear();
-            let key = ObjectKey::Head(crate::storage::Generation::new(9)?);
+            let key = test_head(9)?;
             state.uploads.insert(
                 "u9".to_string(),
                 Upload {
@@ -1147,7 +1162,7 @@ async fn the_sweep_takes_each_upload_once() -> Result<()> {
         let mut state = mock.state();
         state.uploads.clear();
         for number in 7..=9_u64 {
-            let key = ObjectKey::Head(crate::storage::Generation::new(number)?);
+            let key = test_head(number)?;
             state.uploads.insert(
                 format!("u{number}"),
                 Upload {

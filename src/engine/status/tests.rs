@@ -1,17 +1,15 @@
 use super::*;
 use crate::{
     cli::{actions::Action, exit, globals::GlobalArgs},
-    db::sqlite::{PagedPublication, RecoveredFrom, SqliteCatalog},
+    db::sqlite::SqliteCatalog,
     engine::{
         create::{CreateBackupRequest, created},
         lock::CatalogLock,
-        publish::paged_testing::{Event, with_hook},
         run::{RunBackupRequest, RunBackupResult, run},
         testing::{TempRoot, tree},
         walk::IgnoreRules,
-        wkey,
     },
-    utils::{hash::BlobDigest, stat::Unchecked},
+    utils::stat::Unchecked,
 };
 use anyhow::{Context, anyhow};
 use rusqlite::{Connection, params};
@@ -59,7 +57,6 @@ impl Backup {
     }
 
     async fn run(&self) -> Result<RunBackupResult> {
-        let keys = wkey::cached_keys(&self.cfg, "t")?;
         run(RunBackupRequest {
             label: None,
             name: "t".into(),
@@ -73,8 +70,6 @@ impl Backup {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock: CatalogLock::try_acquire(&self.cfg, "t")?,
         })
         .await
@@ -328,7 +323,7 @@ async fn a_destination_left_behind_is_named_with_what_it_lacks() -> Result<()> {
     Ok(())
 }
 
-/// A publication stopped before its head: the version is held there, and
+/// A publication sent and not acknowledged: the version is held there, and
 /// the catalog that seals it is pending and owed.
 #[tokio::test]
 async fn a_pending_publication_is_told() -> Result<()> {
@@ -336,26 +331,49 @@ async fn a_pending_publication_is_told() -> Result<()> {
     fs::write(backup.src.join("a"), b"first")?;
     backup.run().await?;
     fs::write(backup.src.join("b"), b"second")?;
-    let stopped = with_hook(
-        |event| {
-            if matches!(event, Event::Head(_)) {
-                return Err(anyhow!("stopped before the head"));
-            }
-            Ok(())
-        },
-        backup.run(),
-    )
-    .await;
-    assert!(stopped.is_err());
+    let version = backup.run().await?.version;
+    // The publication of that version stopped before its head was
+    // confirmed: it is pending, and the version needs it to be sealed.
+    let pending: i64 = {
+        let conn = Connection::open(backup.cfg.join("t.db"))?;
+        let (dest, generation): (i64, i64) = conn.query_row(
+            "SELECT dest_id, acked_gen + 1 FROM DestinationState",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        conn.execute(
+            "INSERT INTO Format1Publications
+                 (gen, term, term_salt, epoch, parent, published_at, latest_version,
+                  image_commitment)
+             SELECT ?1, term, term_salt, epoch, image_commitment, 0, ?2, randomblob(32)
+             FROM Format1Publications WHERE gen = ?1 - 1",
+            params![generation, version],
+        )?;
+        conn.execute(
+            "INSERT INTO Format1PublicationHeads
+                 (dest_id, gen, head, head_hash, manifest_hash, manifest_len, baseline_hash,
+                  stage, state)
+             VALUES (?1, ?2, zeroblob(8956), randomblob(32), randomblob(32), 200,
+                     randomblob(32), 'pending-test', 'pending')",
+            params![dest, generation],
+        )?;
+        conn.execute(
+            "UPDATE Versions SET needs_gen = ?1 WHERE version_id = ?2",
+            params![generation, version],
+        )?;
+        conn.execute(
+            "UPDATE HeldVersions SET seal_gen = ?1 WHERE version_id = ?2",
+            params![generation, version],
+        )?;
+        generation
+    };
     let report = backup.status(backup.completed_at()?, None)?;
     let [destination] = report.catalog.destinations.as_slice() else {
         return Err(anyhow!("expected one destination"));
     };
     assert!(destination.holds_latest && !destination.sealed_latest);
-    let pending = destination
-        .publication
-        .pending_gen
-        .context("pending publication")?;
+    let pending = u64::try_from(pending)?;
+    assert_eq!(destination.publication.pending_gen, Some(pending));
     assert!(destination.publication.owed);
     assert!(destination.publication.credited_gen < Some(pending));
     assert_eq!(
@@ -544,68 +562,85 @@ async fn a_disk_its_store_refuses_by_its_record_is_not_ok() -> Result<()> {
     Ok(())
 }
 
-/// A credit with no acknowledged head of its generation and state digest on
-/// record is what `verify` calls inconsistent publication evidence: the seal
-/// still goes by the credit, and status is not ok and says to run `verify`.
+/// Credit is the newest head this catalog saw acknowledged at a destination,
+/// read from that record alone: once that record is gone no credit is left
+/// that nothing backs, the version is not sealed there, and status is not ok
+/// and says so. It never vouches for a credit without its evidence.
 #[tokio::test]
 async fn a_credit_without_its_evidence_is_not_ok() -> Result<()> {
     let backup = Backup::new(1)?;
     fs::write(backup.src.join("a"), b"evidence")?;
     backup.run().await?;
-    let label = backup
-        .disks
-        .first()
-        .and_then(|disk| disk.to_str())
-        .context("disk path")?
-        .to_owned();
     let healthy = backup.status(backup.completed_at()?, None)?;
     assert!(healthy.ok(), "{:?}", healthy.reasons);
-    assert!(!text(&healthy)?.contains("no matching head"));
-
-    let dest: i64 = {
-        let conn = Connection::open(backup.cfg.join("t.db"))?;
-        let dest = conn.query_row("SELECT dest_id FROM Destinations", [], |row| row.get(0))?;
-        let removed = conn.execute(
-            "DELETE FROM PublicationHeads WHERE dest_id = ?1 AND state = 'acknowledged'
-               AND gen = (SELECT acked_gen FROM DestinationState WHERE dest_id = ?1)",
-            [dest],
-        )?;
-        assert_eq!(removed, 1);
-        dest
-    };
-    let catalog = SqliteCatalog::open_to_read(&backup.cfg.join("t.db"))?;
-    let inconsistent = catalog.publication_credits()?.inconsistent;
-    let [(id, generation)] = inconsistent.as_slice() else {
-        return Err(anyhow!("expected one inconsistent credit"));
-    };
-    assert_eq!(*id, dest);
-    drop(catalog);
+    let removed = Connection::open(backup.cfg.join("t.db"))?.execute(
+        "DELETE FROM Format1PublicationHeads WHERE state = 'acknowledged'",
+        [],
+    )?;
+    assert!(removed > 0);
 
     let report = backup.status(backup.completed_at()?, None)?;
-    let reason = format!(
-        "Credit at destination {dest} (disk {label}): the catalog's record of its published \
-         catalog is inconsistent: run `backup verify t`"
-    );
-    assert_eq!(report.reasons, std::slice::from_ref(&reason));
     let [destination] = report.catalog.destinations.as_slice() else {
         return Err(anyhow!("expected one destination"));
     };
-    assert!(destination.sealed_latest);
-    assert_eq!(
-        destination.publication.credit_without_evidence,
-        Some(*generation)
-    );
-    let shown = text(&report)?;
-    assert!(shown.ends_with(&format!("\n{reason}\n")), "{shown}");
+    assert_eq!(destination.publication.credited_gen, None);
+    assert!(destination.holds_latest && !destination.sealed_latest);
+    assert!(!report.ok());
     assert!(
-        shown.contains(&format!(
-            "no matching head of credited generation {generation} on record"
-        )),
-        "{shown}"
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with(&format!(
+                "Not sealed at destination {}",
+                destination.dest_id
+            ))),
+        "{:?}",
+        report.reasons
     );
     let json: Value = serde_json::from_str(&report.json()?)?;
-    assert_eq!(json.pointer("/ok"), Some(&Value::Bool(false)));
-    assert_eq!(json.pointer("/reasons"), Some(&json!([reason])));
+    assert_eq!(
+        json.pointer("/destinations/0/catalog/credited_generation"),
+        Some(&Value::Null)
+    );
+    Ok(())
+}
+
+/// A file of the latest version whose chunk a person gave up makes the
+/// version complete except that file, never plain complete: the backup is
+/// not ok, the text says so with the latest version, and the JSON object
+/// lists the path.
+#[tokio::test]
+async fn files_given_up_are_told_with_the_latest_version() -> Result<()> {
+    let backup = Backup::new(1)?;
+    fs::write(backup.src.join("a"), b"given up")?;
+    fs::write(backup.src.join("b"), b"kept")?;
+    backup.run().await?;
+    let healthy = backup.status(backup.completed_at()?, None)?;
+    assert!(healthy.ok(), "{:?}", healthy.reasons);
+    assert!(!text(&healthy)?.contains("given up"));
+
+    Connection::open(backup.cfg.join("t.db"))?.execute(
+        "INSERT INTO LostChunks (chunk_id, accepted_at)
+         SELECT chunk_id, 1 FROM Chunks WHERE size = 8",
+        [],
+    )?;
+    let report = backup.status(backup.completed_at()?, None)?;
+    assert!(!report.ok());
+    let [reason] = report.reasons.as_slice() else {
+        return Err(anyhow!("expected one reason: {:?}", report.reasons));
+    };
+    assert!(
+        reason.starts_with("Latest version is complete except 1 file(s) given up"),
+        "{reason}"
+    );
+    assert!(text(&report)?.contains(", complete except 1 file(s) given up"));
+    let json: Value = serde_json::from_str(&report.json()?)?;
+    let given_up = json
+        .pointer("/given_up_paths")
+        .context("given up paths")?
+        .to_string();
+    assert!(given_up.contains("/a"), "{given_up}");
+    assert!(!given_up.contains("/b\""), "{given_up}");
     Ok(())
 }
 
@@ -633,7 +668,7 @@ async fn a_detached_destination_that_holds_the_latest_counts_nothing() -> Result
             ],
         )?;
         conn.execute(
-            "UPDATE DestinationAttempts SET acked_gen = 0, acked_state_digest = NULL WHERE dest_id = ?1",
+            "DELETE FROM Format1PublicationHeads WHERE dest_id = ?1",
             [dest],
         )?;
         dest
@@ -670,11 +705,9 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
         "INSERT INTO Destinations (dest_id, kind, target, ident, floor_gen, floor_head) VALUES
             (1, 'filesystem', '/mnt/a', x'01010101010101010101010101010101', 3, zeroblob(32)),
             (2, 'filesystem', '/mnt/b', x'02020202020202020202020202020202', 2, zeroblob(32));
-        UPDATE DestinationAttempts SET acked_gen = 3, acked_state_digest = zeroblob(32) WHERE dest_id = 1;
-        UPDATE DestinationAttempts SET acked_gen = 2, acked_state_digest = zeroblob(32) WHERE dest_id = 2;
          INSERT INTO Destinations (dest_id, kind, target, s3_retention_mode, s3_retention_days)
              VALUES (3, 's3', 's3://host/bucket/p', 'COMPLIANCE', 30);
-         UPDATE Generations SET catalog_gen = 4, copies_changed_gen = 3;
+         UPDATE Generations SET copies_changed_gen = 3;
          INSERT INTO PrunedVersions (version_id, created_gen) VALUES (1, 1);
          INSERT INTO Versions (version_id, started_at, scanned_at, completed_at, created_gen, needs_gen, system) VALUES
              (2, 1700000000, 1700000000, 1700000000, 2, 2, 'linux'),
@@ -691,7 +724,10 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
              (1, CAST('one' AS BLOB), 'file', 1, 2, 300, 420, 0, 0, 0, 0, 0),
              (1, CAST('same' AS BLOB), 'file', 1, 3, 300, 420, 0, 0, 0, 0, 0),
              (1, CAST('two' AS BLOB), 'file', 2, 3, 100, 420, 0, 0, 0, 0, 0);
-         INSERT INTO Keys (key_id, ident, kind) VALUES (1, randomblob(16), 'pack');
+         INSERT INTO SessionIdents (ident) VALUES (x'03030303030303030303030303030303');
+         INSERT INTO Sessions (session_id, ident, created_at, term, epoch)
+             VALUES (1, x'03030303030303030303030303030303', 0, 1, 1);
+         INSERT INTO Keys (key_id, ident, session_id) VALUES (1, randomblob(16), 1);
          INSERT INTO Encodings (enc_id, chunk_id, key_id, seq, codec, enc_len, enc_hash) VALUES
              (1, 1, 1, 0, 0, 10, zeroblob(32)), (2, 2, 1, 1, 0, 10, zeroblob(32)),
              (3, 3, 1, 2, 0, 10, zeroblob(32));
@@ -706,14 +742,17 @@ fn fixed_catalog(cfg: &Path) -> Result<()> {
              (2, 2, 'intended', 1), (4, 2, 'conflict', 1);
          INSERT INTO HeldVersions (version_id, dest_id, seal_gen) VALUES
              (2, 1, 2), (3, 1, 3), (2, 2, 2);
-         INSERT INTO Publications (gen, image_commitment, latest_version, state) VALUES
-             (2, zeroblob(32), 2, 'published'), (3, zeroblob(32), 3, 'published'),
-             (4, zeroblob(32), 3, 'pending');
-         INSERT INTO PublicationHeads (gen, dest_id, head_digest, state, manifest_len,
-                                       manifest_digest, state_digest) VALUES
-             (2, 2, zeroblob(32), 'acknowledged', 1, zeroblob(32), zeroblob(32)),
-             (3, 1, zeroblob(32), 'acknowledged', 1, zeroblob(32), zeroblob(32)),
-             (4, 2, zeroblob(32), 'pending', 1, zeroblob(32), zeroblob(32));",
+         INSERT INTO Format1Publications (gen, term, term_salt, epoch, parent, published_at,
+                                          latest_version, image_commitment, acknowledged) VALUES
+             (2, 1, zeroblob(32), 1, zeroblob(32), 0, 2, randomblob(32), 1),
+             (3, 1, zeroblob(32), 1, zeroblob(32), 0, 3, randomblob(32), 1),
+             (4, 1, zeroblob(32), 1, zeroblob(32), 0, 3, randomblob(32), 0);
+         INSERT INTO Format1PublicationHeads (dest_id, gen, head_hash, state) VALUES
+             (2, 2, zeroblob(32), 'acknowledged'), (1, 3, zeroblob(32), 'acknowledged');
+         INSERT INTO Format1PublicationHeads (dest_id, gen, head, head_hash, manifest_hash,
+                                              manifest_len, baseline_hash, stage, state)
+             VALUES (2, 4, zeroblob(8956), randomblob(32), randomblob(32), 200, randomblob(32),
+                     'pending-test', 'pending');",
     )?;
     for (n, reason) in [(1_u8, Some("denied by the provider")), (2, None)] {
         conn.execute(
@@ -843,7 +882,8 @@ fn expected_json() -> Result<Value> {
     object.insert("history".into(), history);
     object.insert("unread_reasons".into(), json!([]));
     object.insert("unreadable_paths".into(), empty.clone());
-    object.insert("torn_paths".into(), empty);
+    object.insert("torn_paths".into(), empty.clone());
+    object.insert("given_up_paths".into(), empty);
     object.insert("oldest_restorable_version".into(), json!(2));
     expected_destination_details(object)?;
     Ok(report)
@@ -1028,11 +1068,11 @@ fn a_backup_without_a_destination_is_not_ok() -> Result<()> {
     Ok(())
 }
 
-/// A catalog published at a destination that the catalog has on record as
-/// distrusted (a piece of it found missing or damaged there) or whose local
-/// evidence is lost keeps its credit until `verify --repair` withdraws it, so
-/// the version stays sealed there by the rule `view` and `verify` use. Status
-/// is not ok until a run publishes a fresh one.
+/// A destination where `verify --repair` found part of the catalog published
+/// there gone or damaged is asked for a fresh publication: until one is
+/// acknowledged there, no version is sealed there (the rule `view` and
+/// `verify` use), its credit stays, and status is not ok and says both.
+/// The next run publishes one, and status is ok again.
 #[tokio::test]
 async fn a_catalog_to_be_published_afresh_is_not_ok() -> Result<()> {
     let backup = Backup::new(1)?;
@@ -1044,146 +1084,100 @@ async fn a_catalog_to_be_published_afresh_is_not_ok() -> Result<()> {
         .and_then(|disk| disk.to_str())
         .context("disk path")?
         .to_owned();
-    for distrust in [true, false] {
-        let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
-        let dest = catalog.destinations()?.first().context("destination")?.id;
-        if distrust {
-            catalog.distrust_closures(dest)?;
-        } else {
-            catalog.require_fresh_publication(dest)?;
-        }
-        let report = backup.status(backup.completed_at()?, None)?;
-        let latest = report.catalog.latest.context("latest")?.version;
-        let seals: Vec<bool> = catalog
-            .version_seals(latest)?
-            .iter()
-            .map(|seal| seal.sealed)
-            .collect();
-        assert_eq!(seals, [true]);
-        drop(catalog);
-        let [destination] = report.catalog.destinations.as_slice() else {
-            return Err(anyhow!("expected one destination"));
-        };
-        assert!(destination.sealed_latest && destination.publication.fresh_required);
-        assert_eq!(
-            report.reasons,
-            [format!(
-                "Catalog at destination {dest} (disk {label}) to be published afresh: the one \
-                 there is distrusted or its local evidence is lost (the next run or `verify \
-                 --repair` publishes a fresh one there once it admits the destination; `backup \
-                 verify t` tells whether it is the one on record)"
-            )],
-            "distrusted: {distrust}"
-        );
-        backup.run().await?;
-        let published = backup.status(backup.completed_at()?, None)?;
-        assert!(published.ok(), "{:?}", published.reasons);
-    }
+    let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
+    let dest = catalog.destinations()?.first().context("destination")?.id;
+    require_fresh(&backup, dest)?;
+    let report = backup.status(backup.completed_at()?, None)?;
+    let latest = report.catalog.latest.context("latest")?.version;
+    let seals: Vec<bool> = catalog
+        .version_seals(latest)?
+        .iter()
+        .map(|seal| seal.sealed)
+        .collect();
+    assert_eq!(seals, [false]);
+    drop(catalog);
+    let [destination] = report.catalog.destinations.as_slice() else {
+        return Err(anyhow!("expected one destination"));
+    };
+    assert!(destination.holds_latest && !destination.sealed_latest);
+    assert!(
+        destination.publication.fresh_required && destination.publication.credited_gen.is_some()
+    );
+    assert_eq!(
+        report.reasons,
+        [
+            format!("Not sealed at destination {dest} (disk {label}): publication owed"),
+            format!(
+                "Catalog at destination {dest} (disk {label}) to be published afresh: part of the one \
+                 there is gone or damaged (the next run or `verify --repair` publishes a fresh one \
+                 there once it admits the destination; `backup verify t` tells what is there)"
+            )
+        ]
+    );
+    backup.run().await?;
+    let published = backup.status(backup.completed_at()?, None)?;
+    assert!(published.ok(), "{:?}", published.reasons);
     Ok(())
 }
 
-/// A recovery and a withdrawn credit both leave a floor and no credit. The
-/// catalog tells them apart: a recovery records the publication it came from
-/// and clears the mark of every retained head, which only an acknowledged
-/// publication sets again, and `verify` withdrawing credit leaves it.
+/// What `verify --repair` asks when part of the catalog at `dest` is lost.
+fn require_fresh(backup: &Backup, dest: i64) -> Result<()> {
+    let lock = CatalogLock::try_acquire(&backup.cfg, "t")?;
+    SqliteCatalog::open(&backup.cfg.join("t.db"))?
+        .format1_writer(&lock)?
+        .require_fresh(dest)
+}
+
+/// A floor above the credit is a head a recovery adopted: the version is not
+/// sealed there until this catalog publishes there, and both the text and
+/// the JSON object tell the generation it was recovered from.
 #[tokio::test]
-async fn a_recovered_catalog_is_told_from_a_withdrawn_credit() -> Result<()> {
+async fn a_recovered_catalog_is_told_until_it_publishes() -> Result<()> {
     let backup = Backup::new(1)?;
     fs::write(backup.src.join("a"), b"recovered")?;
-    let latest = u64::try_from(backup.run().await?.version)?;
+    backup.run().await?;
     let target = backup
         .disks
         .first()
         .and_then(|disk| disk.to_str())
         .context("disk path")?
         .to_owned();
-    let catalog = SqliteCatalog::open(&backup.cfg.join("t.db"))?;
-    let (dest, ident): (i64, Vec<u8>) = Connection::open(backup.cfg.join("t.db"))?.query_row(
-        "SELECT dest_id, ident FROM Destinations",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let named = format!("destination {dest} (disk {target})");
-    // A recovery and a withdrawn credit both require a fresh publication
-    // there: a reason of its own, whether the version is sealed there or not.
-    let fresh_reason = format!(
-        "Catalog at {named} to be published afresh: the one there is distrusted or its local \
-         evidence is lost (the next run or `verify --repair` publishes a fresh one there once \
-         it admits the destination; `backup verify t` tells whether it is the one on record)"
-    );
-    let told = |reason: &str, withdrawn: bool, recovered: Option<u64>| -> Result<()> {
-        let report = backup.status(backup.completed_at()?, None)?;
-        assert_eq!(
-            report.reasons,
-            [
-                format!("Not sealed at {named}: {reason}"),
-                fresh_reason.clone()
-            ]
-        );
-        let json: Value = serde_json::from_str(&report.json()?)?;
-        assert_eq!(
-            (
-                json.pointer("/destinations/0/catalog/credit_withdrawn"),
-                json.pointer("/destinations/0/catalog/recovered_generation")
-            ),
-            (Some(&json!(withdrawn)), Some(&json!(recovered)))
-        );
-        Ok(())
+    let (dest, floor): (i64, i64) = {
+        let conn = Connection::open(backup.cfg.join("t.db"))?;
+        let found = conn.query_row("SELECT dest_id, floor_gen FROM Destinations", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        // What a recovery leaves: the floor it adopted, no head of its own
+        // acknowledged there.
+        conn.execute("DELETE FROM Format1PublicationHeads", [])?;
+        found
     };
+    let named = format!("destination {dest} (disk {target})");
+    let report = backup.status(backup.completed_at()?, None)?;
+    assert_eq!(
+        report.reasons,
+        [format!(
+            "Not sealed at {named}: this catalog was recovered and has not published there yet \
+             (the next run or `verify --repair` publishes there once it admits the destination; \
+             `backup verify t` tells whether it is the one on record)"
+        )]
+    );
+    assert!(text(&report)?.contains(&format!(
+        "not published since the catalog was recovered (from generation {floor})"
+    )));
+    let json: Value = serde_json::from_str(&report.json()?)?;
+    assert_eq!(
+        json.pointer("/destinations/0/catalog/recovered_generation"),
+        Some(&json!(floor))
+    );
+    assert_eq!(
+        json.pointer("/destinations/0/catalog/credit_withdrawn"),
+        Some(&json!(false))
+    );
 
-    let generation = catalog
-        .reserve_paged_generation(0)?
-        .context("a generation")?
-        .generation();
-    catalog.adopt_recovered(
-        &RecoveredFrom {
-            ident: ident.as_slice().try_into()?,
-            target: &target,
-            aliases: &[],
-            generation,
-            head_digest: [4; 32],
-            manifest: BlobDigest {
-                len: 512,
-                hash: [4; 32],
-            },
-            image_commitment: [9; 32],
-            latest_version: latest,
-        },
-        std::iter::empty(),
-    )?;
-    told(
-        "this catalog was recovered and has not published there yet (the next run or `verify \
-         --repair` publishes there once it admits the destination; `backup verify t` tells \
-         whether it is the one on record)",
-        false,
-        Some(generation),
-    )?;
-
-    // Published there after the recovery, then withdrawn by `verify`.
-    let reservation = catalog
-        .reserve_paged_generation(generation)?
-        .context("a generation")?;
-    let published = reservation.generation();
-    catalog.record_paged_publication(
-        reservation,
-        latest,
-        &[7; 32],
-        &[PagedPublication {
-            dest_id: dest,
-            head: [5; 32],
-            manifest: BlobDigest {
-                len: 512,
-                hash: [5; 32],
-            },
-            state_digest: [5; 32],
-            base: None,
-        }],
-    )?;
-    catalog.acknowledge(published, dest, &[5; 32], std::iter::empty())?;
-    let sealed = backup.status(backup.completed_at()?, None)?;
-    assert!(sealed.ok(), "{:?}", sealed.reasons);
-    catalog.withdraw_credit(dest, published, &[])?;
-    told("catalog credit withdrawn", true, None)?;
+    backup.run().await?;
+    let published = backup.status(backup.completed_at()?, None)?;
+    assert!(published.ok(), "{:?}", published.reasons);
     Ok(())
 }
 
@@ -1433,20 +1427,19 @@ fn second_disk(backup: &Backup) -> Result<(i64, String)> {
     Ok((dest, label))
 }
 
-/// A rotated disk whose newest seal is recent, with a fresh publication
-/// required there: `--allow-behind` waives that it does not seal the latest
-/// version, never the fresh publication, which is a reason with and without
-/// the flag.
+/// A rotated disk whose newest seal was recent, with a fresh publication
+/// required there: the fresh requirement takes every seal off that disk, so
+/// `--allow-behind` has no recent seal to go by and waives nothing there;
+/// the fresh publication is a reason with and without the flag.
 #[tokio::test]
 async fn allow_behind_keeps_the_reason_of_a_fresh_publication() -> Result<()> {
     let (backup, _, _, latest_at) = rotated(false).await?;
     let (dest, label) = second_disk(&backup)?;
-    SqliteCatalog::open(&backup.cfg.join("t.db"))?.require_fresh_publication(dest)?;
+    require_fresh(&backup, dest)?;
     let fresh = format!(
-        "Catalog at destination {dest} (disk {label}) to be published afresh: the one there is \
-         distrusted or its local evidence is lost (the next run or `verify --repair` publishes \
-         a fresh one there once it admits the destination; `backup verify t` tells whether it \
-         is the one on record)"
+        "Catalog at destination {dest} (disk {label}) to be published afresh: part of the one \
+         there is gone or damaged (the next run or `verify --repair` publishes a fresh one there \
+         once it admits the destination; `backup verify t` tells what is there)"
     );
 
     let strict = backup.status(latest_at, None)?;
@@ -1465,45 +1458,43 @@ async fn allow_behind_keeps_the_reason_of_a_fresh_publication() -> Result<()> {
         Some(Duration::from_hours(24 * 8)),
     )?;
     assert!(!relaxed.ok());
-    assert_eq!(relaxed.reasons, std::slice::from_ref(&fresh));
+    let [unsealed, told] = relaxed.reasons.as_slice() else {
+        return Err(anyhow!("expected two reasons: {:?}", relaxed.reasons));
+    };
+    assert!(
+        unsealed.starts_with("Not sealed at ") && unsealed.contains("no version is sealed there"),
+        "{unsealed}"
+    );
+    assert_eq!(told, &fresh);
     let json: Value = serde_json::from_str(&relaxed.json()?)?;
     assert_eq!(json.pointer("/ok"), Some(&Value::Bool(false)));
-    assert_eq!(json.pointer("/reasons"), Some(&json!([fresh])));
+    assert_eq!(json.pointer("/reasons"), Some(&json!([unsealed, fresh])));
     Ok(())
 }
 
 /// Every reason of a rotated disk but that it does not seal the latest
 /// version stands with `--allow-behind`: its store refused by its record, a
-/// fresh publication required there, a credit without its evidence.
+/// fresh publication required there. A fresh requirement also takes the
+/// disk's seals away, so its unsealed reason stands too; a refused store
+/// keeps them, and that reason is waived.
 #[tokio::test]
 async fn allow_behind_waives_no_other_reason_of_a_destination() -> Result<()> {
     let day = Some(Duration::from_hours(24));
-    for case in ["refused", "fresh", "credit"] {
+    for refused in [true, false] {
+        let case = if refused { "refused" } else { "fresh" };
         let (backup, _, _, latest_at) = rotated(false).await?;
         let (dest, _) = second_disk(&backup)?;
         let waived = status(&backup.cfg, "t", latest_at, None, day)?;
         assert!(waived.ok(), "{case}: {:?}", waived.reasons);
-        let wanted = match case {
-            "refused" => {
-                Connection::open(backup.cfg.join("t.db"))?.execute(
-                    "UPDATE Destinations SET target = '/mnt/s3:AKID/disk' WHERE dest_id = ?1",
-                    [dest],
-                )?;
-                "Not used: "
-            }
-            "fresh" => {
-                SqliteCatalog::open(&backup.cfg.join("t.db"))?.require_fresh_publication(dest)?;
-                "Catalog at "
-            }
-            _ => {
-                let removed = Connection::open(backup.cfg.join("t.db"))?.execute(
-                    "DELETE FROM PublicationHeads WHERE dest_id = ?1 AND state = 'acknowledged'
-                       AND gen = (SELECT acked_gen FROM DestinationState WHERE dest_id = ?1)",
-                    [dest],
-                )?;
-                assert_eq!(removed, 1, "{case}");
-                "Credit at "
-            }
+        let wanted = if refused {
+            Connection::open(backup.cfg.join("t.db"))?.execute(
+                "UPDATE Destinations SET target = '/mnt/s3:AKID/disk' WHERE dest_id = ?1",
+                [dest],
+            )?;
+            "Not used: "
+        } else {
+            require_fresh(&backup, dest)?;
+            "Catalog at "
         };
         let report = status(&backup.cfg, "t", latest_at, None, day)?;
         assert!(!report.ok(), "{case}");
@@ -1516,11 +1507,12 @@ async fn allow_behind_waives_no_other_reason_of_a_destination() -> Result<()> {
             "{case}: {:?}",
             report.reasons
         );
-        assert!(
-            !report
+        assert_eq!(
+            report
                 .reasons
                 .iter()
                 .any(|reason| reason.starts_with("Not sealed at ")),
+            !refused,
             "{case}: {:?}",
             report.reasons
         );

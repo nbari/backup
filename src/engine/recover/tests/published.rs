@@ -1,0 +1,291 @@
+use super::*;
+use crate::engine::{format1::image_directory, testing::tree};
+
+#[tokio::test]
+async fn a_browse_credential_lists_files_without_the_content_pieces() -> Result<()> {
+    use crate::{
+        engine::format1::{Destination as Remote, ReadCredential},
+        format1::{
+            head::{Authority, Operation},
+            text::KeyFile,
+            tree::Epoch,
+        },
+    };
+    let fx = fixture_of(1).await?;
+    let key = KeyFile::load(&wkey::writer_path(&fx.cfg, "t"))?
+        .into_current()
+        .browse_credential(Epoch::new(1)?)?;
+    let from = fx.dest(0)?.to_str().context("disk path")?;
+    let remote = Remote::open(DestinationKind::Filesystem, from, key.backup()).await?;
+    let head = remote
+        .newest(Authority::Browse(&key), Operation::ReadOnly)
+        .await?
+        .context("missing head")?;
+    let opened = remote
+        .open_catalog(&head, ReadCredential::Browse(&key), fx.tmp.path())
+        .await?;
+    let names = opened
+        .pieces
+        .into_iter()
+        .map(|p| hex::encode(p.hash))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut removed = 0;
+    for shard in fs::read_dir(namespace_dir(fx.dest(0)?)?.join("catalog-pieces"))? {
+        for file in fs::read_dir(shard?.path())? {
+            let file = file?;
+            if !names.contains(file.file_name().to_str().context("piece name")?) {
+                fs::remove_file(file.path())?;
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed > 0);
+    let scratch = fx.other_host("scratch")?;
+    let absent = fx.tmp.path().join("absent");
+    let from = ReadFrom {
+        destination: from.to_owned(),
+        selection: None.into(),
+        reference: None,
+    };
+    let listing = from
+        .browse(
+            &absent,
+            Some(&scratch),
+            key,
+            async |trusted| CONFIRMED(trusted),
+            |names| crate::engine::view::browse_snapshot(names, None, None, None),
+        )
+        .await?;
+    assert_eq!(listing.version, 1);
+    assert_eq!(listing.entries.len(), 2);
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|e| e.path == fx.src.join("a.txt"))
+    );
+    assert!(!absent.exists());
+    assert_eq!(fs::read_dir(scratch)?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_catalog_reports_accepted_losses_even_with_a_known_copy() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+    assert_eq!(
+        db.execute(
+            "INSERT INTO LostChunks SELECT min(chunk_id),7 FROM Chunks",
+            []
+        )?,
+        1
+    );
+    db.execute("UPDATE DestinationAttempts SET publication_fresh=1", [])?;
+    drop(db);
+    // Publish the recorded state directly: another scan or a loss probe can
+    // confirm the existing pack and legitimately clear this loss first.
+    let catalog = SqliteCatalog::open(&fx.cfg.join("t.db"))?;
+    let backup = catalog.backup_id()?;
+    let (created_at, profiles) = catalog.image_metadata()?;
+    let metadata = crate::db::sqlite::images::Metadata {
+        backup_id: backup.as_bytes().try_into()?,
+        created_at,
+        minimum_release: "0.6.0",
+        profiles: &profiles,
+    };
+    let publication = crate::engine::format1::Publish {
+        catalog: &catalog,
+        lock: std::sync::Arc::new(CatalogLock::try_acquire(&fx.cfg, "t")?),
+        images: image_directory(catalog.db_path()),
+        metadata: &metadata,
+        now: created_at,
+        compact: false,
+    };
+    publication.run().await?.ensure_not_refused()?;
+    drop(publication);
+    drop(catalog);
+    let cfg = fx.other_host("losses")?;
+    let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+    assert_eq!(recovered.accepted_losses, 1);
+    let db = rusqlite::Connection::open(recovered.db_path)?;
+    assert_eq!(
+        db.query_one("SELECT accepted_at FROM LostChunks", [], |r| r
+            .get::<_, i64>(0))?,
+        7
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_kept_version_restores_from_one_image_pair() -> Result<()> {
+    let fx = fixture().await?;
+    let first = tree(&fx.src)?;
+    run_in(&fx.cfg).await?;
+    fs::write(fx.src.join("a.txt"), b"edited")?;
+    fs::write(fx.src.join("new"), b"added")?;
+    run_in(&fx.cfg).await?;
+    let edited = tree(&fx.src)?;
+    fs::remove_file(fx.src.join("dir/b.bin"))?;
+    run_in(&fx.cfg).await?;
+    let deleted = tree(&fx.src)?;
+    fs::remove_dir_all(&fx.cfg)?;
+    fs::remove_dir_all(&fx.src)?;
+    fs::remove_dir_all(fx.dest(1)?)?;
+    let from = fx.dest(0)?;
+    let dir = head_dir(&namespace_dir(from)?)?;
+    for n in 1..=3 {
+        fs::remove_file(dir.join(format!("{n:020}")))?;
+    }
+    let cfg = fx.other_host("restored")?;
+    let recovered = fx.recover(&cfg, from, None, &fx.phrase).await?;
+    assert_eq!((recovered.version, recovered.generation), (4, 4));
+    let db = SqliteCatalog::open_to_read(&recovered.db_path)?;
+    assert!(db.destinations()?.iter().all(|d| d.heads.acked_gen == 0));
+    drop(db);
+    for (n, expect) in (1..=4).zip([&first, &first, &edited, &deleted]) {
+        let out = fx.tmp.path().join(format!("out-{n}"));
+        fx.restore_version(&cfg, &out, Some(n)).await?;
+        assert_eq!(tree(&out.join(fx.src.strip_prefix("/")?))?, *expect);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_head_with_the_wrong_extent_installs_nothing() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let cfg = fx.other_host("bad-head")?;
+    let from = fx.dest(0)?;
+    let path = head_dir(&namespace_dir(from)?)?.join("00000000000000000001");
+    let head = fs::read(&path)?;
+    for len in [head.len() - 1, head.len() + 1] {
+        let mut bytes = head.clone();
+        bytes.resize(len, 0);
+        overwrite(&path, &bytes)?;
+        assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
+        nothing_in(&cfg)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_piece_installs_nothing() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let cfg = fx.other_host("bad-piece")?;
+    let from = fx.dest(0)?;
+    let path = first_file_below(&namespace_dir(from)?.join("catalog-pieces"))?;
+    let mut data = fs::read(&path)?;
+    *data.last_mut().context("empty piece")? ^= 1;
+    overwrite(&path, &data)?;
+    assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
+    nothing_in(&cfg)
+}
+
+#[tokio::test]
+async fn recovery_replaces_displaced_images_only_on_install() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let cfg = fx.other_host("new-host")?;
+    let dir = image_directory(&cfg.join("t.db"));
+    fs::create_dir(&dir)?;
+    for name in ["names.db", "content.db", "unrelated"] {
+        fs::write(dir.join(name), b"left before recovery")?;
+    }
+    let from = fx.dest(0)?;
+    assert!(
+        Recovery::begin(&cfg, "t")?
+            .recover(
+                &from.to_string_lossy(),
+                None,
+                || Ok(Zeroizing::new(fx.phrase.clone())),
+                |_| Ok(false)
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&dir)?.count(), 3);
+    fx.recover(&cfg, from, None, &fx.phrase).await?;
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    assert_eq!(fs::read(dir.join("unrelated"))?, b"left before recovery");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_sibling_preserves_every_version_without_giving_it_credit() -> Result<()> {
+    let fx = fixture().await?;
+    run_in(&fx.cfg).await?;
+    fs::write(fx.src.join("a.txt"), b"edited")?;
+    run_in(&fx.cfg).await?;
+    let away = fx.tmp.path().join("away");
+    fs::rename(fx.dest(1)?, &away)?;
+    let cfg = fx.other_host("recovered")?;
+    fx.recover(&cfg, fx.dest(0)?, Some(3), &fx.phrase).await?;
+    fs::rename(away, fx.dest(1)?)?;
+    assert!(
+        SqliteCatalog::open_to_read(&cfg.join("t.db"))?
+            .destinations()?
+            .iter()
+            .all(|d| d.heads.acked_gen == 0)
+    );
+    run_in(&cfg).await?;
+    assert!(
+        SqliteCatalog::open_to_read(&cfg.join("t.db"))?
+            .destinations()?
+            .iter()
+            .all(|d| d.heads.acked_gen == 4)
+    );
+    for (version, bytes) in [(2, b"the first file".as_slice()), (3, b"edited".as_slice())] {
+        assert_eq!(
+            fx.restored(
+                &cfg,
+                &fx.tmp.path().join(format!("out-{version}")),
+                Some(version)
+            )
+            .await?
+            .0,
+            bytes
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recover_progress_counts_only_the_current_attempt() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let cfg = fx.other_host("progress")?;
+    let from = fx.dest(0)?.to_string_lossy();
+    let progress = std::sync::Arc::new(Progress::default());
+    let pause = std::sync::Arc::new(PiecePause {
+        started: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let recovery = Recovery::begin(&cfg, "t")?.with_progress(Some(progress.clone()));
+    let job = READER_PIECE_PAUSE.scope(
+        pause.clone(),
+        recovery.recover(
+            &from,
+            None,
+            || Ok(Zeroizing::new(fx.phrase.clone())),
+            CONFIRMED,
+        ),
+    );
+    tokio::pin!(job);
+    for attempt in 1..=2 {
+        tokio::select! { ()=pause.started.notified()=>{}, _=&mut job=>anyhow::bail!("assembly ended early") };
+        let snapshot = progress.snapshot().context("missing progress")?;
+        assert_eq!(snapshot.done, crate::engine::progress::Count::default());
+        let count = snapshot.items.context("no piece count")?;
+        assert!(count >= 2);
+        if attempt == 1 {
+            fs::write(fx.src.join("a.txt"), b"changed")?;
+            run_in(&fx.cfg).await?;
+        }
+        for i in 0..count {
+            if i > 0 {
+                tokio::select! { ()=pause.started.notified()=>{}, _=&mut job=>anyhow::bail!("missing piece") };
+            }
+            pause.resume.notify_one();
+        }
+    }
+    assert_eq!(job.await?.generation, 2);
+    assert!(progress.snapshot().is_none());
+    Ok(())
+}

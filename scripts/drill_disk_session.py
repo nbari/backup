@@ -13,7 +13,7 @@ import re
 import select
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -60,7 +60,7 @@ def encode(data: bytes) -> str:
 @dataclass(frozen=True)
 class Answer:
     prompt: bytes
-    response: bytes
+    response: bytes = field(repr=False)
     ending: bytes = b""
 
 

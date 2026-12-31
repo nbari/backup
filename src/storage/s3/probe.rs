@@ -5,7 +5,7 @@
 //! deleted is swept when the destination is admitted.
 
 use super::{
-    Multipart, S3Store, body,
+    CreateProofs, Multipart, S3Store, body,
     error::{Kind, Op},
     r2,
     write::etagged,
@@ -43,6 +43,67 @@ impl S3Store {
     /// required proof could not be made.
     pub async fn prove_create_only(&self) -> Result<()> {
         self.probe_create_only(false).await
+    }
+
+    /// [`Self::prove_create_only`], unless this place is in `proofs`. Gives
+    /// whether what was left there in temporary storage can be swept: not
+    /// after an earlier proof, and never where a prune found versioning.
+    ///
+    /// # Errors
+    /// Returns the errors of the proof.
+    pub(crate) async fn prove_create_only_once(&self, proofs: &CreateProofs) -> Result<bool> {
+        let known = proofs
+            .found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.proof_place())
+            .copied();
+        if let Some(found) = known {
+            match found {
+                Multipart::Proved => self.record_completion(&Completion::Refused),
+                Multipart::Ignored => self.record_completion(&Completion::Ignored),
+                Multipart::Unproved => {}
+            }
+            return Ok(false);
+        }
+        let versioned = proofs
+            .versioned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&self.proof_place());
+        self.probe_create_only(versioned).await?;
+        self.note_create_proof(proofs);
+        Ok(!versioned)
+    }
+
+    /// Keep in `proofs` that this place is versioned: until this command ends
+    /// its probe stays there and nothing is swept.
+    pub(crate) fn note_versioned(&self, proofs: &CreateProofs) {
+        proofs
+            .versioned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.proof_place());
+    }
+
+    /// Keep in `proofs` that this place passed the proof of the create
+    /// condition, in whatever way it was made.
+    pub(crate) fn note_create_proof(&self, proofs: &CreateProofs) {
+        let found = *self
+            .inner
+            .multipart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        proofs
+            .found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.proof_place(), found);
+    }
+
+    /// The label names the host and the bucket, the root the backup in it.
+    fn proof_place(&self) -> String {
+        format!("{} {}", self.label(), self.root().as_str())
     }
 
     pub(super) async fn probe_create_only(&self, versioned_prune: bool) -> Result<()> {
@@ -416,7 +477,7 @@ mod tests {
                 store.prove_create_only().await?;
                 assert!(nothing_left(&mock));
             }
-            let blob = Spooled::of(b"canary".to_vec());
+            let blob = Spooled::of(vec![7; 16]);
             let key = ObjectKey::PruneCanary(blob.digest());
             let mut uncertain = false;
             let err = store
@@ -455,7 +516,7 @@ mod tests {
                         .unwrap_or_else(|| state.answer(&unconditional(request)).into())
                 })
             });
-            let blob = Spooled::of(b"canary".to_vec());
+            let blob = Spooled::of(vec![7; 16]);
             let key = ObjectKey::PruneCanary(blob.digest());
             let mut uncertain = false;
             let err = store
@@ -532,7 +593,7 @@ mod tests {
             (is_completion(request) && request.key.ends_with(".canary"))
                 .then(|| state.answer(&unconditional(request)).into())
         });
-        let canary = Spooled::of(b"canary".to_vec());
+        let canary = Spooled::of(vec![7; 16]);
         let key = ObjectKey::PruneCanary(canary.digest());
         let mut uncertain = false;
         store
@@ -786,7 +847,7 @@ mod tests {
         mock.state().log.clear();
         assert!(
             store
-                .create_spooled(&ObjectKey::Marker, &blob)
+                .create_spooled(&ObjectKey::Format1Marker, &blob)
                 .await
                 .is_err()
         );

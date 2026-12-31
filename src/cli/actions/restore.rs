@@ -12,10 +12,10 @@ use crate::{
         },
         view::Reading,
     },
+    format1::words::Words,
     utils::format::escaped_path,
 };
 use anyhow::{Context as _, Result, anyhow};
-use bip39::Mnemonic;
 use std::{
     io::{self, IsTerminal, Write},
     path::Path,
@@ -27,12 +27,14 @@ use zeroize::Zeroizing;
 const FAILURES_SHOWN: usize = 50;
 
 /// Handle the restore action: find the version and the files, ask for the
-/// mnemonic, and write the files below the directory given.
+/// recovery words, and write the files below the directory given.
 ///
 /// # Errors
 /// Returns an error if the backup, the version or the target does not exist,
-/// if the mnemonic is not the one of the backup, or if a selected file was not
-/// restored: the command succeeds only when every one of them is in place.
+/// if the words are not those of an active recipient, or if a selected file
+/// was not restored: the command succeeds only when every one of them is in
+/// place. A complete restore from a catalog admitted by its tag alone fails
+/// with its own status.
 pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     let progress = Display::start(&action, globals.quiet);
     let Action::Restore {
@@ -49,11 +51,10 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     else {
         return Ok(());
     };
-    if into.is_none() && std::io::stdout().is_terminal() {
-        return Err(anyhow!(
-            "--stdout requires redirected or piped output. Standard output is a terminal."
-        ));
-    }
+    anyhow::ensure!(
+        into.is_some() || !std::io::stdout().is_terminal(),
+        "--stdout requires redirected or piped output. Standard output is a terminal."
+    );
     let mut out = Output::stdout();
     let counts = progress.as_ref().map(|display| display.counts().as_ref());
     let reading = Reading::from_literal(literal);
@@ -92,10 +93,12 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
         }
         .await;
         drop(progress);
-        let result = result.and_then(|report| match report {
-            Some(report) => write_result(&report, globals.quiet, &mut out, &mut io::stderr()),
-            None => Ok(()),
-        });
+        let result = published_outcome(
+            result,
+            globals.quiet,
+            &mut out,
+            backup.signature_warning.is_some(),
+        );
         return output::finish(out.written(), backup.finish(result), RESTORED);
     }
 
@@ -109,14 +112,14 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     warn_torn(&selection);
     let Some(into) = into else {
         selection.regular_file()?;
-        let mnemonic = ask_for_mnemonic(&name, rpassword::prompt_password)?;
-        return restore_to_writer(&selection, Some(&mnemonic), None, io::stdout())
+        let words = ask_for_words(&name, rpassword::prompt_password)?;
+        return restore_to_writer(&selection, Some(words), None, io::stdout())
             .await
             .map(drop);
     };
     announce(&mut out, &selection, &name, &into, globals.quiet, true)?;
 
-    let mnemonic = ask_for_mnemonic(&name, rpassword::prompt_password)?;
+    let words = ask_for_words(&name, rpassword::prompt_password)?;
     let options = RestoreOptions {
         temp_dir,
         into,
@@ -128,11 +131,25 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     }) {
         let _ = writeln!(io::stderr(), "{told}");
     }
-    let result = restore_reporting(selection, &mnemonic, &options, counts).await;
+    let result = restore_reporting(selection, words, &options, counts).await;
     drop(progress);
-    drop(mnemonic);
     let result = write_result(&result?, globals.quiet, &mut out, &mut io::stderr());
     output::finish(out.written(), result, RESTORED)
+}
+
+fn published_outcome(
+    result: Result<Option<RestoreReport>>,
+    quiet: bool,
+    out: &mut Output,
+    signature_warning: bool,
+) -> Result<()> {
+    if let Some(report) = result? {
+        write_result(&report, quiet, out, &mut io::stderr())?;
+    }
+    if signature_warning {
+        return Err(crate::cli::exit::AdmittedByTag.into());
+    }
+    Ok(())
 }
 
 /// Said after a report that could not be written.
@@ -268,17 +285,17 @@ fn conclude(report: &RestoreReport) -> Result<()> {
     }
 }
 
-/// Ask for the recovery mnemonic of backup `name`.
-fn ask_for_mnemonic(
+/// Ask for the 24 recovery words of a recipient of backup `name`.
+fn ask_for_words(
     name: &str,
     prompt: impl FnOnce(String) -> std::io::Result<String>,
-) -> Result<Mnemonic> {
+) -> Result<Words> {
     let phrase = prompt(format!(
-        "Enter the recovery mnemonic for \"{name}\" to restore: "
+        "Enter the 24 recovery words for \"{name}\" to restore: "
     ))
     .map_err(|err| {
         super::unanswered(&err, || {
-            anyhow!("Cannot ask for the recovery mnemonic, which needs a terminal: {err}")
+            anyhow!("Cannot ask for the recovery words, which needs a terminal: {err}")
         })
     })?;
     let phrase = Zeroizing::new(phrase);
@@ -639,17 +656,13 @@ mod tests {
 
     #[test]
     fn a_malformed_restore_phrase_says_how_to_retry() -> Result<()> {
-        let Err(err) = ask_for_mnemonic("t", |_| Ok("not a phrase".into())) else {
+        let Err(err) = ask_for_words("t", |_| Ok("not a phrase".into())) else {
             anyhow::bail!("a malformed phrase was accepted");
         };
-        let shown = err.to_string();
-        assert!(
-            shown.starts_with("Invalid recovery mnemonic.")
-                && shown.lines().next().is_some_and(|line| {
-                    line.contains("enter the complete phrase, all its words in order")
-                }),
-            "{shown}"
-        );
+        let Err(expected) = parse_phrase("not a phrase") else {
+            anyhow::bail!("a malformed phrase was parsed");
+        };
+        assert_eq!(err.to_string(), expected.to_string());
         Ok(())
     }
 
@@ -661,7 +674,7 @@ mod tests {
             (ErrorKind::Interrupted, "Interrupted"),
             (ErrorKind::NotFound, "needs a terminal"),
         ] {
-            let Err(err) = ask_for_mnemonic("t", |_| Err(kind.into())) else {
+            let Err(err) = ask_for_words("t", |_| Err(kind.into())) else {
                 anyhow::bail!("an unanswered question was accepted");
             };
             let shown = err.to_string();
@@ -733,7 +746,7 @@ mod tests {
             globals.clone(),
         )
         .await?;
-        let mnemonic = Mnemonic::parse(backup.recovery_phrase)?;
+        let words = || parse_phrase(&backup.recovery_phrase);
         let out = tmp.path().join("out");
         let options = RestoreOptions {
             temp_dir: None,
@@ -742,11 +755,11 @@ mod tests {
             wider_modes: false,
         };
         let selection = || select(&cfg, "t", None, None)?.context("no completed version");
-        conclude(&restore(selection()?, &mnemonic, &options).await?)?;
+        conclude(&restore(selection()?, words()?, &options).await?)?;
         let restored = out.join(src.strip_prefix("/")?);
         fs::remove_file(restored.join("sub/gone"))?;
 
-        let report = restore(selection()?, &mnemonic, &options).await?;
+        let report = restore(selection()?, words()?, &options).await?;
         assert!(conclude(&report).is_ok(), "{report:?}");
         assert_eq!(problem_lines(&report), Vec::<String>::new());
         assert_eq!(

@@ -6,7 +6,7 @@ use chacha20poly1305::aead::inout::InOutBuf;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::utils::sealing::{FRAME_LEN, SEALED_FRAME_LEN};
+use super::sealed_stream::{FRAME_LEN, SEALED_FRAME_LEN};
 
 use super::{
     compression::{LEVEL, check_header},
@@ -17,7 +17,7 @@ use super::{
 pub use crate::utils::chunk::MAX_CHUNK_LEN;
 
 pub const MAX_ENCODING_LEN: usize = MAX_CHUNK_LEN + 1024;
-pub(super) const MIN_ENCODING_LEN: usize = 1 + SEALED_FRAME_LEN - FRAME_LEN;
+pub(crate) const MIN_ENCODING_LEN: usize = 1 + SEALED_FRAME_LEN - FRAME_LEN;
 
 /// The fields needed to authenticate one encoding read at its catalog extent.
 #[derive(Clone, Copy, Debug)]
@@ -35,16 +35,17 @@ pub struct SealedChunk {
     pub bytes: Vec<u8>,
 }
 
-/// Seals under one fresh pack key using the owning session's sequence.
-pub struct ChunkSealer<'a> {
+/// Seals under one fresh pack key. Its sequences start at `next` and each
+/// one is spent once; a new key is the only way to start again.
+pub struct ChunkSealer {
     ident: KeyIdent,
     key: PackKey,
-    next: &'a mut u64,
+    next: u64,
     compressor: Option<zstd::bulk::Compressor<'static>>,
 }
 
-impl<'a> ChunkSealer<'a> {
-    pub(super) fn new(ident: KeyIdent, key: PackKey, next: &'a mut u64) -> Self {
+impl ChunkSealer {
+    pub(super) fn new(ident: KeyIdent, key: PackKey, next: u64) -> Self {
         Self {
             ident,
             key,
@@ -64,13 +65,37 @@ impl<'a> ChunkSealer<'a> {
     /// # Errors
     /// Refuses exhausted sequences, invalid chunk lengths or failed sealing.
     pub fn seal(&mut self, chunk: &[u8], naming_key: &ChunkIdKey) -> io::Result<SealedChunk> {
-        let sequence = *self.next;
+        let sequence = self.reserve()?;
+        check_chunk_len(chunk.len())?;
+        self.seal_at(sequence, chunk, naming_key.identify(chunk))
+    }
+
+    /// Seal a chunk whose keyed chunk ID the caller computed from these
+    /// very bytes. The sequence is spent as by [`Self::seal`].
+    ///
+    /// # Errors
+    /// Refuses exhausted sequences, invalid chunk lengths or failed sealing.
+    pub fn seal_identified(&mut self, chunk: &[u8], id: blake3::Hash) -> io::Result<SealedChunk> {
+        let sequence = self.reserve()?;
+        check_chunk_len(chunk.len())?;
+        self.seal_at(sequence, chunk, id)
+    }
+
+    fn reserve(&mut self) -> io::Result<u64> {
+        let sequence = self.next;
         if sequence > i64::MAX.unsigned_abs() {
             return Err(invalid("chunk sequence exhausted"));
         }
-        *self.next += 1;
-        check_chunk_len(chunk.len())?;
-        let id = naming_key.identify(chunk);
+        self.next += 1;
+        Ok(sequence)
+    }
+
+    fn seal_at(
+        &mut self,
+        sequence: u64,
+        chunk: &[u8],
+        id: blake3::Hash,
+    ) -> io::Result<SealedChunk> {
         let bound = zstd::zstd_safe::compress_bound(chunk.len());
         let mut bytes = Zeroizing::new(Vec::with_capacity(sealed_capacity(bound)));
         let compressor = match &mut self.compressor {

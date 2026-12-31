@@ -77,16 +77,14 @@ See [what to back up](backing-up.md#consistency--what-to-back-up).
 Implemented:
 
 - create named backup definitions
-- generate a BIP-39 recovery mnemonic and derive the backup's keys from it
-  (the catalog stores the recipient public key and wrapped pack keys)
-- more than one recipient (at most 16): co-owners with phrases of their own,
-  each of whom can recover and restore the backup alone (see
-  [Recipients](recipients.md))
+- generate 24 recovery words; use the certified writer file for unattended runs
+- store session-key wraps for active recipients (up to 16 including the founder);
+  a reader can restore, and a co-owner can also publish (see [Recipients](recipients.md))
 - track every named file and directory, including overlapping sources
 - scan the filesystem, excluding this backup's own namespaces at its attached
   disk destinations
 - compute **keyed** BLAKE3 content identifiers (opaque without the naming key)
-- a random key for each pack, wrapped (sealed) to the backup public key
+- assign each new pack key to a session; repack existing encodings unchanged
 - detect new, changed, unchanged, and deleted files; a file whose size, times
   and inode are as the last run saw them is not read again (see `--rehash`)
 - record each file's mode, owner and modification time with its content, and
@@ -111,5 +109,5 @@ Implemented:
 - apply retention with `prune` and reclaim unused packs and old catalogs
 - tell whether the latest version is sealed at every destination, and what
   is missing where, with `status` (text or JSON, and an exit status for cron)
-- export a browse-only copy of a backup's history, sealed to a view key by
+- export a browse-only copy of a backup's history, sealed to a separate 24-word export phrase by
   default (`export`), and browse the SQLite copy written by `unseal`

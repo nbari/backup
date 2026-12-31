@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     storage::{
-        AlreadyThere, BlobStore, Namespace, NotItsEncoding, ObjectKey, OtherDigest, OtherLength,
-        PackHash, contract, spool::Scratch, spool::Spooled,
+        AlreadyThere, BlobStore, NotItsEncoding, ObjectKey, OtherDigest, OtherLength, PackHash,
+        contract, spool::Scratch, spool::Spooled, test_head, test_namespace,
     },
     utils::hash::BlobDigest,
 };
@@ -42,7 +42,7 @@ fn store_at(endpoint: String, policy: Policy) -> Result<S3Store> {
     let target = S3Target::parse("s3://mock/bucket/backups")?;
     let credentials = Credentials::new("AKIA", &SecretString::new("secret".into()));
     let s3 = open::with(&target, &credentials, &Region::custom("r", endpoint))?;
-    let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+    let namespace = test_namespace(7);
     Ok(S3Store::new(s3, &target, &namespace, policy))
 }
 
@@ -107,9 +107,9 @@ async fn clock_refusals_give_advice_without_changing_the_kind() -> Result<()> {
                 })
             });
             let result = if method == "HEAD" {
-                store.head(&ObjectKey::Marker).await.map(|_| ())
+                store.head(&ObjectKey::Format1Marker).await.map(|_| ())
             } else {
-                store.get(&ObjectKey::Marker, None).await.map(|_| ())
+                store.get(&ObjectKey::Format1Marker, None).await.map(|_| ())
             };
             let err = result
                 .err()
@@ -134,7 +134,7 @@ async fn clock_refusals_give_advice_without_changing_the_kind() -> Result<()> {
     }
     mock.hook(|_, _| Some(Reply::error(403, "AccessDenied").into()));
     let err = store
-        .get(&ObjectKey::Marker, None)
+        .get(&ObjectKey::Format1Marker, None)
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected 403"))?;
@@ -282,7 +282,7 @@ async fn a_get_404_with_an_unsupported_code_still_needs_absence_confirmation() -
             .then(|| Reply::error(404, "NotImplemented").into())
     });
     let err = store
-        .get_whole_into(&ObjectKey::Marker, 32, Vec::new())
+        .get_whole_into(&ObjectKey::Format1Marker, 32, Vec::new())
         .await
         .unwrap_err();
     assert!(err.is::<crate::storage::Absent>(), "{err:#}");
@@ -298,7 +298,7 @@ async fn a_get_404_with_an_unsupported_code_still_needs_absence_confirmation() -
 #[tokio::test]
 async fn an_absence_is_one_that_a_listing_confirms() -> Result<()> {
     let (mock, store) = store().await?;
-    let marker = ObjectKey::Marker;
+    let marker = ObjectKey::Format1Marker;
     let name = store.name(&marker);
     mock.state()
         .objects
@@ -327,7 +327,7 @@ async fn an_absence_is_one_that_a_listing_confirms() -> Result<()> {
 #[tokio::test]
 async fn absent_object_needs_a_strict_timestamped_listing() -> Result<()> {
     let (mock, store) = store().await?;
-    let key = ObjectKey::Marker;
+    let key = ObjectKey::Format1Marker;
     let later = format!("{}-later", store.name(&key));
     mock.hook(move |request, _| {
         let prefix = request.query.get("prefix")?;
@@ -342,16 +342,18 @@ async fn absent_object_needs_a_strict_timestamped_listing() -> Result<()> {
     Ok(())
 }
 
-/// A name that is the beginning of many others (the head of generation 1
-/// among those of 10 and above) is proved absent by the one page that ends
+/// A name that is the beginning of several foreign names is proved absent
+/// by the one page that ends
 /// at it, not by a listing of all of them.
 #[tokio::test]
 async fn an_absent_name_is_proved_by_the_page_that_ends_at_it() -> Result<()> {
     let (mock, store) = store().await?;
-    for generation in 10..=15 {
-        store
-            .put(&ObjectKey::Head(contract::generation(generation)?), b"h")
-            .await?;
+    let absent = test_head(1)?;
+    let name = store.name(&absent);
+    for suffix in 0..6 {
+        mock.state()
+            .objects
+            .insert(format!("{name}.{suffix}"), vec![1]);
     }
     let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = lists.clone();
@@ -361,7 +363,6 @@ async fn an_absent_name_is_proved_by_the_page_that_ends_at_it() -> Result<()> {
         }
         None
     });
-    let absent = ObjectKey::Head(contract::generation(1)?);
     assert!(store.head(&absent).await?.is_none());
     assert_eq!(lists.load(std::sync::atomic::Ordering::Relaxed), 1);
     Ok(())
@@ -370,7 +371,7 @@ async fn an_absent_name_is_proved_by_the_page_that_ends_at_it() -> Result<()> {
 #[tokio::test]
 async fn only_the_documented_success_counts() -> Result<()> {
     let (mock, store) = store().await?;
-    store.put(&ObjectKey::Marker, b"m").await?;
+    store.create_bytes(&ObjectKey::Format1Marker, b"m").await?;
     // A look without its ETag, and a 202 to a write.
     mock.hook(|request, state| match request.method.as_str() {
         "HEAD" => Some(
@@ -386,7 +387,7 @@ async fn only_the_documented_success_counts() -> Result<()> {
         _ => None,
     });
     assert!(matches!(
-        kind(&store.head(&ObjectKey::Marker).await.unwrap_err()),
+        kind(&store.head(&ObjectKey::Format1Marker).await.unwrap_err()),
         Some(Kind::Protocol(_))
     ));
     let blob = bytes(10);
@@ -404,15 +405,11 @@ async fn only_the_documented_success_counts() -> Result<()> {
 #[tokio::test]
 async fn a_page_that_does_not_answer_its_request_fails_the_listing() -> Result<()> {
     let (mock, store) = store_with(Policy { page: 2, ..quick() }).await?;
-    for generation in 1..=5 {
-        store
-            .put(&ObjectKey::Head(contract::generation(generation)?), b"h")
-            .await?;
+    for n in 1..=5 {
+        let bytes = n.to_string().into_bytes();
+        store.create_bytes(&pack_key(&bytes), &bytes).await?;
     }
-    assert_eq!(
-        store.highest().await?.map(super::super::Generation::get),
-        Some(5)
-    );
+    assert_eq!(store.list_packs().await?.len(), 5);
     // A later page that does not echo the token sent.
     mock.hook(|request, state| {
         let token = request.query.get("continuation-token")?;
@@ -424,13 +421,8 @@ async fn a_page_that_does_not_answer_its_request_fails_the_listing() -> Result<(
                 .into(),
         )
     });
-    let err = store.highest().await.unwrap_err();
+    let err = store.list_packs().await.unwrap_err();
     assert!(matches!(kind(&err), Some(Kind::Protocol(_))), "{err:#}");
-    // A name that is not a generation where only generations are.
-    mock.hook(|_, _| None);
-    let stray = format!("{}x", store.root().heads());
-    mock.state().objects.insert(stray, b"x".to_vec());
-    assert!(store.highest().await.is_err());
     Ok(())
 }
 
@@ -444,11 +436,14 @@ async fn a_transient_failure_is_tried_again() -> Result<()> {
             Reply::error(503, "SlowDown").into()
         })
     });
-    store.put(&ObjectKey::Marker, b"m").await?;
+    store.create_bytes(&ObjectKey::Format1Marker, b"m").await?;
     // A refusal is not tried again.
     mock.hook(|_, _| Some(Reply::error(403, "AccessDenied").into()));
     let before = mock.state().log.len();
-    let err = store.get(&ObjectKey::Marker, None).await.unwrap_err();
+    let err = store
+        .get(&ObjectKey::Format1Marker, None)
+        .await
+        .unwrap_err();
     assert_eq!(kind(&err), Some(Kind::AccessDenied));
     assert_eq!(mock.state().log.len(), before + 1);
 
@@ -461,9 +456,9 @@ async fn a_transient_failure_is_tried_again() -> Result<()> {
         store.admin = admin;
         for head in [false, true] {
             let result = if head {
-                store.head(&ObjectKey::Marker).await.map(|_| ())
+                store.head(&ObjectKey::Format1Marker).await.map(|_| ())
             } else {
-                store.get(&ObjectKey::Marker, None).await.map(|_| ())
+                store.get(&ObjectKey::Format1Marker, None).await.map(|_| ())
             };
             let err = result.unwrap_err();
             assert_eq!(kind(&err), Some(expected_kind), "{err:#}");
@@ -490,7 +485,7 @@ async fn restore_does_not_retry_an_unreachable_get() -> Result<()> {
     ] {
         let mut attempts = 0;
         let result = store
-            .retrying(Op::Get, &ObjectKey::Marker, || {
+            .retrying(Op::Get, &ObjectKey::Format1Marker, || {
                 attempts += 1;
                 std::future::ready(Err::<(), _>(kind))
             })
@@ -501,7 +496,7 @@ async fn restore_does_not_retry_an_unreachable_get() -> Result<()> {
     let mut admin = ordinary;
     admin.admin = true;
     let err = admin
-        .retrying(Op::Get, &ObjectKey::Marker, || {
+        .retrying(Op::Get, &ObjectKey::Format1Marker, || {
             std::future::ready(Err::<(), _>(Kind::Unreachable))
         })
         .await
@@ -632,11 +627,13 @@ async fn a_read_that_is_cut_goes_on_only_for_a_blob() -> Result<()> {
     // A marker's read is not taken up again after bytes reached the sink.
     mock.hook(|_, _| None);
     let marker = bytes(2 << 20);
-    store.put(&ObjectKey::Marker, &marker).await?;
+    store
+        .create_bytes(&ObjectKey::Format1Marker, &marker)
+        .await?;
     mock.hook(cut((3 << 20) / 2));
     assert!(
         store
-            .get_whole_into(&ObjectKey::Marker, marker.len() as u64, Vec::new())
+            .get_whole_into(&ObjectKey::Format1Marker, marker.len() as u64, Vec::new())
             .await
             .is_err()
     );
@@ -847,7 +844,8 @@ async fn a_blob_that_is_not_its_encoding_is_not_sent() -> Result<()> {
         .unwrap_err();
     assert!(err.downcast_ref::<NotItsEncoding>().is_some());
     assert_eq!(mock.state().log.len(), 0);
-    assert!(store.put(&key, b"one").await.is_err());
+    assert!(store.create_bytes(&key, b"wrong").await.is_err());
+    assert_eq!(mock.state().log, Vec::<String>::new());
     Ok(())
 }
 
@@ -888,7 +886,7 @@ async fn the_sweep_aborts_stopped_catalog_uploads() -> Result<()> {
     let piece = ObjectKey::CatalogPiece(digest);
     let manifest = ObjectKey::CatalogManifest(digest);
     let pack = pack_key(b"pack");
-    let other = Namespace::of(&x25519_dalek::PublicKey::from([8_u8; 32]));
+    let other = test_namespace(8);
     let other_root = super::names::Root::new(Some("backups"), &other);
     store.start(&piece, &store.name(&piece), true).await?;
     store.start(&manifest, &store.name(&manifest), true).await?;
@@ -919,7 +917,10 @@ async fn an_error_shows_nothing_of_the_answer() -> Result<()> {
                 .into(),
         )
     });
-    let err = store.get(&ObjectKey::Marker, None).await.unwrap_err();
+    let err = store
+        .get(&ObjectKey::Format1Marker, None)
+        .await
+        .unwrap_err();
     for shown in [
         format!("{err}"),
         format!("{err:#}"),
@@ -961,7 +962,7 @@ fn real(policy: Policy) -> Result<Option<S3Store>> {
         &credentials,
         &Region::custom("us-east-1", endpoint),
     )?;
-    let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+    let namespace = test_namespace(7);
     Ok(Some(S3Store::new(s3, &target, &namespace, policy)))
 }
 
@@ -1029,8 +1030,8 @@ async fn a_real_server_takes_a_blob_in_parts() -> Result<()> {
     let names = [
         store.name(&key),
         store.name(&key),
-        store.name(&ObjectKey::Marker),
-        store.name(&ObjectKey::Head(crate::storage::Generation::new(1)?)),
+        store.name(&ObjectKey::Format1Marker),
+        store.name(&test_head(1)?),
         store.name(&ObjectKey::CatalogManifest(
             crate::utils::hash::BlobDigest::of(b"manifest"),
         )),
@@ -1124,7 +1125,7 @@ async fn a_sweep_without_delete_rights_is_no_error() -> Result<()> {
     let (mock, store) = store().await?;
     let root = store.root().clone();
     let probes = [root.probe(1), root.probe(2)];
-    let upload = store.name(&ObjectKey::Head(crate::storage::Generation::new(3)?));
+    let upload = store.name(&test_head(3)?);
     let leave = || {
         let mut state = mock.state();
         for probe in &probes {
@@ -1199,7 +1200,7 @@ async fn a_sweep_is_quiet_only_for_a_policy_denial() -> Result<()> {
     let (mock, store) = store().await?;
     let root = store.root().clone();
     let probes = [root.probe(1), root.probe(2)];
-    let upload = store.name(&ObjectKey::Head(crate::storage::Generation::new(3)?));
+    let upload = store.name(&test_head(3)?);
     let leave = |with_upload: bool| {
         let mut state = mock.state();
         for probe in &probes {

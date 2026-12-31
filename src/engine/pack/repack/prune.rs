@@ -1,8 +1,12 @@
 //! Gather one source pack's needed extents into the destination's builder.
 
-use super::{Repack, Repacked, SALT_LEN, extent, merge_range, needs_most, read_range};
+use super::{
+    Repack, Repacked, SALT_LEN, extent, merge_range, needs_most, read_blocks, read_encoding,
+    read_range, same_blocks,
+};
 use crate::{
     db::sqlite::{PackEntry, PackToCheck},
+    format1::pack::round_range,
     storage::{
         Absent, BlobCopy, BlobStore, ObjectKey, check_pack, read_pack,
         spool::{Scratch, Spooled},
@@ -26,6 +30,14 @@ impl Gathered {
             .all(|entry| self.chunks.contains(&entry.chunk))
     }
 
+    pub(super) fn finish(mut self) -> Result<Vec<Repacked>> {
+        let last = self.builder.map(Repack::finish).transpose()?.flatten();
+        self.ready.extend(last);
+        Ok(self.ready)
+    }
+
+    /// Append what `spool`, read from `base` on, holds of `entries`. Give
+    /// those it does not hold, or holds changed.
     fn append(
         &mut self,
         entries: &[PackEntry],
@@ -38,13 +50,9 @@ impl Gathered {
             if self.chunks.contains(&entry.chunk) {
                 continue;
             }
-            if self
-                .builder
-                .as_ref()
-                .is_some_and(|pack| pack.would_exceed(entry))
-            {
-                self.ready
-                    .extend(self.builder.take().and_then(Repack::finish));
+            if extent(entry).end > base + spool.digest().len {
+                rejected.push(entry);
+                continue;
             }
             if self.builder.is_none() {
                 self.builder = Some(Repack::new(scratch)?);
@@ -56,14 +64,19 @@ impl Gathered {
                 rejected.push(entry);
             }
             if pack.full() {
-                self.ready
-                    .extend(self.builder.take().and_then(Repack::finish));
+                self.ready.extend(
+                    self.builder
+                        .take()
+                        .map(Repack::finish)
+                        .transpose()?
+                        .flatten(),
+                );
             }
         }
         Ok(rejected)
     }
 
-    async fn append_from(
+    pub(super) async fn append_from(
         &mut self,
         entries: &[PackEntry],
         spool: Spooled,
@@ -83,14 +96,20 @@ impl Gathered {
     }
 }
 
-fn groups(entries: &[PackEntry]) -> impl Iterator<Item = (Range<u64>, &[PackEntry])> {
+/// The reads of `entries`, in offset order, from a pack of `len` bytes: the
+/// blocks around each, joined where `join` takes the next ones in.
+pub(super) fn groups(
+    entries: &[PackEntry],
+    len: u64,
+    join: fn(&mut Range<u64>, &Range<u64>) -> bool,
+) -> impl Iterator<Item = (Range<u64>, &[PackEntry])> {
     let mut remaining = entries;
     std::iter::from_fn(move || {
         let (first, tail) = remaining.split_first()?;
-        let mut range = extent(*first);
+        let mut range = round_range(&extent(*first), len);
         let count = 1 + tail
             .iter()
-            .take_while(|entry| merge_range(&mut range, &extent(**entry)))
+            .take_while(|entry| join(&mut range, &round_range(&extent(**entry), len)))
             .count();
         let (group, rest) = remaining.split_at(count);
         remaining = rest;
@@ -102,10 +121,10 @@ fn prefer_whole(entries: &[PackEntry], len: u64) -> bool {
     // One whole read is cheaper when merged requests would read all
     // encoding bytes anyway, and also checks the pack's salt.
     needs_most(entries, len)
-        || groups(entries)
+        || groups(entries, len, merge_range)
             .map(|(range, _)| range.end - range.start)
             .sum::<u64>()
-            >= len.saturating_sub(SALT_LEN as u64)
+            >= len.saturating_sub(SALT_LEN)
 }
 
 /// Check the selected encoding bytes without writing a replacement.
@@ -115,7 +134,7 @@ pub(crate) async fn prove_survivor(
     scratch: &Scratch,
     entries: &[PackEntry],
 ) -> Result<BlobCopy<()>> {
-    let mut buffer = vec![0; super::CHECK_BUFFER];
+    let mut buffer = Vec::new();
     if prefer_whole(entries, source.len) {
         return match read_pack(store, source.hash, source.len, scratch).await? {
             BlobCopy::Blob(spool) => Ok(if check_extents(entries, &spool, 0, &mut buffer)? {
@@ -127,7 +146,7 @@ pub(crate) async fn prove_survivor(
         };
     }
     let key = ObjectKey::Pack(source.hash, source.len);
-    for (range, group) in groups(entries) {
+    for (range, group) in groups(entries, source.len, merge_range) {
         let problem = match read_range(store, &key, &range, scratch).await? {
             Ok(spool) if check_extents(group, &spool, range.start, &mut buffer)? => continue,
             Ok(_) => anyhow::anyhow!("encoding digest differs"),
@@ -147,24 +166,15 @@ fn check_extents(
     entries: &[PackEntry],
     spool: &Spooled,
     base: u64,
-    buffer: &mut [u8],
+    buffer: &mut Vec<u8>,
 ) -> Result<bool> {
     for entry in entries {
         let offset = entry
             .offset
             .checked_sub(base)
             .context("encoding precedes its range")?;
-        let mut done = 0;
-        let mut hash = blake3::Hasher::new();
-        while done < entry.digest.len {
-            let size = usize::try_from(entry.digest.len - done)?.min(buffer.len());
-            let out = buffer.get_mut(..size).context("encoding buffer")?;
-            let n = spool.read_at(out, offset + done)?;
-            anyhow::ensure!(n != 0, "short encoding in proof spool");
-            hash.update(out.get(..n).context("encoding read length")?);
-            done += u64::try_from(n)?;
-        }
-        if hash.finalize().as_bytes() != &entry.digest.hash {
+        let bytes = read_encoding(spool, offset, entry.digest.len, buffer)?;
+        if blake3::hash(bytes).as_bytes() != &entry.digest.hash {
             return Ok(false);
         }
     }
@@ -191,8 +201,8 @@ pub(crate) async fn gather(
     }
     let key = ObjectKey::Pack(source.hash, source.len);
     let mut rejected = Vec::new();
-    for (range, group) in groups(entries) {
-        match read_range(store, &key, &range, scratch).await? {
+    for (range, group) in groups(entries, source.len, merge_range) {
+        match read_blocks(store, &key, &range, scratch).await? {
             Ok(spool) => rejected.extend(
                 gathered
                     .append_from(group, spool, range.start, scratch)
@@ -211,14 +221,14 @@ pub(crate) async fn gather(
             return Ok(gathered);
         }
     }
-    for entry in rejected {
-        if gathered.chunks.contains(&entry.chunk) {
+    for (range, group) in groups(&rejected, source.len, same_blocks) {
+        if gathered.covers(group) {
             continue;
         }
-        match read_range(store, &key, &extent(entry), scratch).await? {
+        match read_blocks(store, &key, &range, scratch).await? {
             Ok(spool) => {
                 gathered
-                    .append_from(&[entry], spool, entry.offset, scratch)
+                    .append_from(group, spool, range.start, scratch)
                     .await?;
             }
             Err(err) if err.is::<Absent>() => break,
@@ -246,21 +256,25 @@ async fn read_whole(
 
 #[test]
 fn prune_repack_builder_bounds_bytes_and_entries_across_sources() -> Result<()> {
-    use super::super::{PACK_MAX_ENCODINGS, PACK_TARGET};
-    use crate::{engine::testing::TempRoot, utils::chunk::MAX_CHUNK_LEN};
+    use crate::{
+        engine::testing::TempRoot,
+        format1::pack::{MAX_ENCODINGS, PACK_TARGET},
+        utils::chunk::MAX_CHUNK_LEN,
+    };
 
     let root = TempRoot::new()?;
     let scratch = Scratch::with_pack_budget(root.path(), 0);
+    // The largest encoding of a raw 4 MiB chunk: the eighth reaches the target.
     for (size, count, first_count) in [
-        (1, PACK_MAX_ENCODINGS + 1, PACK_MAX_ENCODINGS),
-        (MAX_CHUNK_LEN, 8, 7),
+        (17, MAX_ENCODINGS + 1, MAX_ENCODINGS),
+        (MAX_CHUNK_LEN + 1024, 9, 8),
     ] {
         let mut first = Gathered::default();
         let spool = Spooled::of(vec![7; size]);
         let digest = spool.digest();
         let entries: Vec<_> = (0..count)
             .map(|i| PackEntry {
-                chunk: ChunkHash::of(&i.to_le_bytes(), &[7; 32]),
+                chunk: ChunkHash::from_bytes(*blake3::hash(&i.to_le_bytes()).as_bytes()),
                 size: size as u64,
                 key: [7; 16],
                 seq: i as u64,
@@ -281,11 +295,13 @@ fn prune_repack_builder_bounds_bytes_and_entries_across_sources() -> Result<()> 
             anyhow::bail!("Expected one full pack")
         };
         assert_eq!(full.entries.len(), first_count);
-        assert_eq!(full.len, u64::try_from(SALT_LEN + size * first_count)?);
-        assert!(full.len <= PACK_TARGET as u64);
+        assert_eq!(full.body_len, SALT_LEN + (size * first_count) as u64);
+        assert!(full.body_len - size as u64 <= PACK_TARGET);
         let (_, tail) = second
             .builder
-            .and_then(Repack::finish)
+            .map(Repack::finish)
+            .transpose()?
+            .flatten()
             .context("Expected tail")?;
         assert_eq!(tail.entries.len(), 1);
     }
@@ -295,7 +311,7 @@ fn prune_repack_builder_bounds_bytes_and_entries_across_sources() -> Result<()> 
 #[tokio::test]
 async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() -> Result<()> {
     use crate::{
-        engine::{pack::PackBuilder, testing::TempRoot},
+        engine::pack::testing::Writing,
         storage::{
             Namespace,
             s3::{S3Store, mock, target::S3Target},
@@ -303,12 +319,10 @@ async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() ->
         },
     };
     use std::sync::{Arc, Mutex, PoisonError};
-    use x25519_dalek::{PublicKey, StaticSecret};
 
-    let root = TempRoot::new()?;
-    let scratch = Scratch::new(root.path()).keeping_in_memory(0);
-    let recipient = PublicKey::from(&StaticSecret::from([42; 32]));
-    let namespace = Namespace::of(&recipient);
+    let w = Writing::new()?;
+    let scratch = Scratch::new(w.dir.path()).keeping_in_memory(0);
+    let namespace = Namespace::format1(&w.backup);
     let (mock, config) = mock::shared();
     let prefix = format!("prune-missing-{:016x}", rand::random::<u64>());
     let missing = S3Store::open(
@@ -321,11 +335,15 @@ async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() ->
         &namespace,
         config,
     )?;
-    let mut builder = PackBuilder::new(&scratch)?;
+    let mut builder = w.builder(&scratch)?;
     for value in 0..256_u32 {
-        builder.push(&value.to_le_bytes(), &[13; 32])?;
+        w.push(&mut builder, &value.to_le_bytes())?;
     }
-    let (pack, proposal) = builder.finish(&[recipient])?;
+    let filler: Vec<u8> = rand::RngExt::random_iter(rand::rng())
+        .take(1024 * 1024)
+        .collect();
+    w.push(&mut builder, &filler)?;
+    let (pack, proposal) = builder.finish()?;
     store_pack(&healthy, &pack).await?;
     let source = PackToCheck {
         id: 1,
@@ -364,7 +382,7 @@ async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() ->
         None
     });
     for (count, expected) in [
-        (200, &["whole", "head", "list"][..]),
+        (257, &["whole", "head", "list"][..]),
         (100, &["range", "whole", "head", "list"][..]),
     ] {
         let entries = proposal.entries.get(..count).context("Missing encodings")?;
@@ -377,7 +395,9 @@ async fn prune_repack_stops_reading_a_missing_pack_and_uses_the_next_source() ->
         assert!(gathered.covers(entries));
         let (_, replacement) = gathered
             .builder
-            .and_then(Repack::finish)
+            .map(Repack::finish)
+            .transpose()?
+            .flatten()
             .context("Missing replacement")?;
         assert_ne!(replacement.hash, source.hash);
         assert_eq!(replacement.entries.len(), count);

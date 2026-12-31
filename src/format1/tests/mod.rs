@@ -3,7 +3,6 @@ use std::sync::OnceLock;
 use serde_json::Value;
 
 mod anchors;
-mod chunk_timing;
 mod chunks;
 mod codecs;
 mod interoperability;

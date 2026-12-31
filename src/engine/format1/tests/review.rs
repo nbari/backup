@@ -69,6 +69,73 @@ async fn hostile_generation_names_only_cost_occupied_slots() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_observed_uncredited_head_cannot_disappear_before_the_next_run() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let (id, disk) = fixture.disk("first")?;
+    fixture.initial_files(1)?;
+    fixture.provision(id).await?;
+    stop_at(&fixture, "head")?;
+    let configured = fixture.catalog.destinations()?.remove(0);
+    let lock = Arc::new(CatalogLock::try_acquire(&fixture.base, "working")?);
+    let admitted = admit(&fixture.catalog, lock.clone(), &configured).await?;
+    assert_eq!(fixture.floor(id)?, 1);
+    assert_eq!(fixture.catalog.catalog_code(id)?, None);
+    let name = head_name(1, 89, 1)?;
+    fs::remove_file(
+        disk.join(founder()?.identity()?.backup().namespace())
+            .join(name.to_string()),
+    )?;
+    drop(admitted);
+    let refusal = admit(&fixture.catalog, lock, &configured)
+        .await
+        .err()
+        .context("lost head admitted")?;
+    assert!(matches!(
+        refusal.downcast_ref::<FenceError>(),
+        Some(FenceError::Behind)
+    ));
+    assert_eq!(fixture.floor(id)?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_returned_disk_restores_loss_credit_only_for_an_intact_pack() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let (id, disk) = fixture.disk("first")?;
+    fixture.initial_files(1)?;
+    fixture.provision(id).await?;
+    add_pack(&fixture, 1).await?;
+    let hash = fixture
+        .db
+        .query_one("SELECT hash FROM Packs", [], |r| r.get::<_, [u8; 32]>(0))?;
+    let hash = crate::storage::PackHash::from_bytes(hash);
+    fixture.catalog.record_pack_lost(hash, id)?;
+    fixture
+        .db
+        .execute("INSERT INTO LostChunks SELECT chunk_id,42 FROM Chunks", [])?;
+    let path = crate::engine::testing::pack_path(&disk, hash)?;
+    let bytes = fs::read(&path)?;
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().context("Empty pack")? ^= 1;
+    fs::write(&path, damaged)?;
+    let lock = Arc::new(CatalogLock::try_acquire(&fixture.base, "working")?);
+    let probe = || crate::engine::write::probe_losses(&fixture.catalog, lock.clone());
+    assert!(!Box::pin(probe()).await?);
+    assert!(fixture.catalog.any_prune_loss()?);
+    fs::write(&path, bytes)?;
+    assert!(Box::pin(probe()).await?);
+    assert!(!fixture.catalog.any_prune_loss()?);
+    assert_eq!(
+        fixture
+            .db
+            .query_one("SELECT state FROM PackCopies WHERE dest_id=?1", [id], |r| r
+                .get::<_, String>(0))?,
+        "verified"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_head_collisions_are_bounded_and_other_destinations_finish() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (remote, _, root) = bucket(&fixture)?;
@@ -92,6 +159,11 @@ async fn repeated_head_collisions_are_bounded_and_other_destinations_finish() ->
     assert_eq!(acknowledged(&written.destinations, disk)?.0, 1);
     assert!(written.destinations.iter().any(|(id, status)| *id == remote
         && matches!(status, PublicationStatus::Refused(reason) if reason.contains("4 publication attempts"))));
+    let refusal = written
+        .ensure_not_refused()
+        .err()
+        .context("refusal went unreported")?;
+    assert!(refusal.to_string().contains("4 publication attempts"));
     assert_eq!(attempts.load(Ordering::Relaxed), 4);
     let (heads, pieces): (i64, i64) = fixture.db.query_one(
         "SELECT (SELECT count(*) FROM Format1PublicationHeads WHERE dest_id=?1 AND state='cancelled' AND head IS NULL),
@@ -393,6 +465,40 @@ async fn a_staging_directory_that_lost_its_mode_is_closed_and_used() -> Result<(
 }
 
 #[tokio::test]
+async fn a_detached_destination_does_not_hold_a_removed_person() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let (attached, _) = fixture.disk("attached")?;
+    let (other, _) = fixture.disk("other")?;
+    fixture.initial_files(1)?;
+    fixture.provision(attached).await?;
+    fixture.provision(other).await?;
+    let person = activate(&fixture, Role::Reader)?;
+    let written = report(&fixture).await?;
+    assert_eq!(acknowledged(&written.destinations, other)?.0, 1);
+    {
+        let lock = CatalogLock::try_acquire(&fixture.base, "working")?;
+        let writer = fixture.catalog.format1_writer(&lock)?;
+        writer.remove_recipient(person, None)?;
+    }
+    let listed = || {
+        fixture.db.query_one(
+            "SELECT EXISTS(SELECT 1 FROM Recipients WHERE recipient_id=?1)",
+            [person],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(listed()?);
+    fixture.db.execute(
+        "UPDATE Destinations SET kind='detached',target='detached:other' WHERE dest_id=?1",
+        [other],
+    )?;
+    let written = report(&fixture).await?;
+    assert_eq!(acknowledged(&written.destinations, attached)?.0, 2);
+    assert!(!listed()?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_proven_generation_counts_when_the_scan_cannot_end() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let (disk, path) = fixture.disk("disk")?;
@@ -444,6 +550,7 @@ async fn a_destination_that_cannot_be_sealed_does_not_stop_the_others() -> Resul
         fixture.append(2)?;
         SEALING_FAILS.set(Some(failing));
         let written = report(&fixture).await?;
+        assert!(written.ensure_not_refused().is_err());
         assert_eq!(SEALING_FAILS.get(), None);
         for (&disk, at) in disks.iter().zip(0..) {
             if at == failing {
@@ -462,6 +569,7 @@ async fn a_destination_that_cannot_be_sealed_does_not_stop_the_others() -> Resul
 
         fixture.append(3)?;
         let written = report(&fixture).await?;
+        written.ensure_not_refused()?;
         for &disk in &disks {
             let (generation, sent) = acknowledged(&written.destinations, disk)?;
             assert_eq!(generation, 3);

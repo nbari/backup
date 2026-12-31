@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
-    db::sqlite::EncodingSource,
-    engine::{pack::PackBuilder, recover::Recovery, testing::namespace_dir},
+    db::sqlite::{EncodingSource, PackEntry},
+    engine::{
+        recover::Recovery,
+        testing::{namespace_dir, seal_pack},
+    },
+    format1::chunk::{MAX_ENCODING_LEN, MIN_ENCODING_LEN},
     storage::{
         ObjectKey,
         local::LocalStore,
@@ -9,10 +13,7 @@ use crate::{
         spool::Scratch,
         store_pack,
     },
-    utils::{
-        chunk::{MAX_CHUNK_LEN, MIN_ENCODING_LEN, framed_len},
-        cutter::uncut_bytes,
-    },
+    utils::{chunk::MAX_CHUNK_LEN, cutter::uncut_bytes},
 };
 use anyhow::Context as _;
 use rusqlite::{Connection, params};
@@ -189,7 +190,7 @@ async fn issue_70_restore_counts_staging_before_retry_even_if_file_fails() -> Re
         let report = WATCH
             .scope(
                 watch,
-                restore_reporting(selected, &fx.mnemonic, &options, Some(&progress)),
+                restore_reporting(selected, fx.words()?, &options, Some(&progress)),
             )
             .await?;
         let samples = samples.lock().unwrap_or_else(PoisonError::into_inner);
@@ -302,9 +303,7 @@ async fn a_chunk_can_use_another_encoding_when_its_first_key_cannot_open() -> Re
 
     let catalog = fx.catalog()?;
     let scratch = Scratch::new(&fx.cfg);
-    let mut builder = PackBuilder::new(&scratch)?;
-    builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (pack, proposal) = seal_pack(&catalog, &scratch, &[&content[..]])?;
     let dests = fx.destination_ids()?;
     let intents = catalog.propose_pack(&proposal, &dests)?;
     let [intent] = intents.as_slice() else {
@@ -316,7 +315,8 @@ async fn a_chunk_can_use_another_encoding_when_its_first_key_cannot_open() -> Re
     store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
     catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
     Connection::open(fx.cfg.join("t.db"))?.execute(
-        "UPDATE KeyWraps SET wrapped = zeroblob(length(wrapped)) WHERE key_id = ?1",
+        "UPDATE SessionWraps SET wrapped = zeroblob(length(wrapped))
+         WHERE session_id = (SELECT session_id FROM Keys WHERE key_id = ?1)",
         [first.key_id],
     )?;
 
@@ -358,7 +358,7 @@ async fn a_range_out_of_bounds_is_refused_before_reading_the_pack() -> Result<()
         "UPDATE Destinations SET kind = 's3', target = ?1",
         [format!("s3://mock/bucket/{prefix}")],
     )?;
-    for len in [MIN_ENCODING_LEN - 1, framed_len(MAX_CHUNK_LEN) + 1] {
+    for len in [MIN_ENCODING_LEN - 1, MAX_ENCODING_LEN + 1] {
         conn.execute("UPDATE Encodings SET enc_len = ?1", [i64::try_from(len)?])?;
         let out = fx.out(&format!("invalid-{len}"));
         let report = fx.restore_all(&out).await?;
@@ -371,7 +371,14 @@ async fn a_range_out_of_bounds_is_refused_before_reading_the_pack() -> Result<()
         );
         assert!(!fx.restored(&out, "file").exists());
     }
-    assert!(!mock.state().log.iter().any(|line| line.contains(&prefix)));
+    // The restore asks the destination for its marker and its heads first.
+    assert!(
+        !mock
+            .state()
+            .log
+            .iter()
+            .any(|line| line.contains(&prefix) && line.contains("/packs/"))
+    );
     Ok(())
 }
 
@@ -590,7 +597,7 @@ async fn a_location_with_another_chunks_encoding_is_not_published() -> Result<()
             first.cursor.0
         ],
     )?;
-    assert_unpublished(&fx, "content decryption failed").await
+    assert_unpublished(&fx, "frame authentication failed").await
 }
 
 #[tokio::test]
@@ -637,7 +644,7 @@ async fn a_two_destination_pack_backup_recovers_and_restores_from_b_alone() -> R
         .recover(
             &escaped_path(b),
             None,
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -666,11 +673,7 @@ async fn pack_chunks_at(
 ) -> Result<crate::db::sqlite::PackProposal> {
     let catalog = fx.catalog()?;
     let scratch = Scratch::new(&fx.cfg);
-    let mut builder = PackBuilder::new(&scratch)?;
-    for chunk in chunks {
-        builder.push(chunk, &fx.naming_key)?;
-    }
-    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (pack, proposal) = seal_pack(&catalog, &scratch, chunks)?;
     let dests = fx.destination_ids()?;
     let id = *dests.get(index).context("missing destination id")?;
     let dest = fx.dests.get(index).context("missing destination path")?;
@@ -719,7 +722,7 @@ fn manifest_id(fx: &Fixture, bytes: &[u8], chunks: usize) -> ContentId {
         0 => ContentId::Empty,
         1 => ContentId::One(crate::utils::chunk::ChunkHash::of(bytes, &fx.naming_key)),
         _ => {
-            let mut hash = crate::utils::hash::ContentHash::hasher(&fx.naming_key);
+            let mut hash = fx.naming_key.content_hasher();
             hash.update(bytes);
             ContentId::from_bytes(*hash.finalize().as_bytes())
         }
@@ -781,7 +784,7 @@ fn watch_reads_at(
     let (mock, _) = mock::shared();
     let prefix = format!("restore-plan-{:032x}", rand::random::<u128>());
     let catalog = fx.catalog()?;
-    let root = Root::new(Some(&prefix), &Namespace::of(&catalog.public_key()?));
+    let root = Root::new(Some(&prefix), &Namespace::format1(&catalog.backup_id()?));
     for pack in packs {
         let path = crate::engine::testing::pack_path(dest, pack.hash)?;
         let key = root.name(&ObjectKey::Pack(pack.hash, pack.len));
@@ -789,9 +792,11 @@ fn watch_reads_at(
     }
     let reads = Reads::default();
     let hook = reads.clone();
+    // A replan also reads the marker and heads; only pack reads count here.
     mock.add_hook(move |request, _| {
         if request.method == "GET"
             && request.key.starts_with(root.as_str())
+            && request.key.contains("/packs/")
             && let Some((_, hash)) = request.key.rsplit_once('/')
         {
             hook.lock()
@@ -837,7 +842,7 @@ async fn a_short_outage_at_the_only_source_preserves_stdout_and_large_attributes
             time.clone(),
             RANGE_UNREACHABLE.scope(
                 unreachable,
-                restore_to_writer(&selection, Some(&fx.mnemonic), None, Vec::new()),
+                restore_to_writer(&selection, Some(fx.words()?), None, Vec::new()),
             ),
         )
         .await?;
@@ -979,8 +984,9 @@ async fn overlapping_packs_restore_only_the_tail(gap: bool, deny_whole: bool) ->
         assert_eq!(fs::read(fx.restored(&out, name))?, bytes);
     }
     let entry = remote.entries.last().context("missing tail encoding")?;
-    assert_eq!(entry.digest.len, 22);
-    let header = range_header(&(entry.offset..entry.offset + entry.digest.len));
+    // Raw, in one sealed frame: only its tag is added.
+    assert_eq!(entry.digest.len, (tail.len() + MIN_ENCODING_LEN - 1) as u64);
+    let header = blocks_header(entry, remote.len);
     let requests = reads.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(*requests, [(hash, Some(header))]);
     Ok(())
@@ -1036,8 +1042,9 @@ async fn a_partial_pack_merges_close_ranges_and_keeps_distant_ranges_separate() 
     use rand::Rng;
 
     let fx = backup(1)?;
-    let mut gap = vec![0; 128 * 1024];
-    let mut distant = vec![0; 512 * 1024];
+    // One block lies between those of a and b, three between b and c.
+    let mut gap = vec![0; 600 * 1024];
+    let mut distant = vec![0; 1024 * 1024];
     rand::rng().fill_bytes(&mut gap);
     rand::rng().fill_bytes(&mut distant);
     let (a, b, c) = (b"alpha", b"bravo", b"charlie");
@@ -1051,30 +1058,15 @@ async fn a_partial_pack_merges_close_ranges_and_keeps_distant_ranges_separate() 
     let out = fx.out("ranges");
     let report = fx.restore_all(&out).await?;
     assert!(report.is_complete(), "{report:?}");
-    let [a, _, b, _, c] = pack.entries.as_slice() else {
-        return Err(anyhow!("unexpected pack layout"));
-    };
+    let last = pack.entries.last().context("unexpected pack layout")?;
     assert_eq!(
         *reads.lock().unwrap_or_else(PoisonError::into_inner),
         [
-            (
-                pack.hash.to_string(),
-                Some(format!(
-                    "bytes={}-{}",
-                    a.offset,
-                    b.offset + b.digest.len - 1
-                ))
-            ),
-            (
-                pack.hash.to_string(),
-                Some(format!(
-                    "bytes={}-{}",
-                    c.offset,
-                    c.offset + c.digest.len - 1
-                ))
-            ),
+            (pack.hash.to_string(), Some("bytes=0-786431".to_string())),
+            (pack.hash.to_string(), Some(blocks_header(last, pack.len))),
         ]
     );
+    assert!(blocks_header(last, pack.len).starts_with("bytes=1572864-"));
     assert_eq!(fs::read(fx.restored(&out, "c"))?, b"charlie");
     Ok(())
 }
@@ -1160,18 +1152,14 @@ async fn a_damaged_whole_fetch_still_restores_files_with_intact_encodings() -> R
     };
     assert_eq!(path, &fx.src.join("bad"));
     assert!(reason.contains("encoding hash does not match"), "{reason}");
-    let entry = encoding(&fx, bad, 0)?;
+    let damaged = pack.entries.first().context("missing encoding")?;
     assert_eq!(
         *reads.lock().unwrap_or_else(PoisonError::into_inner),
         [
             (pack.hash.to_string(), None),
             (
                 pack.hash.to_string(),
-                Some(format!(
-                    "bytes={}-{}",
-                    entry.offset,
-                    entry.offset + entry.digest.len - 1
-                ))
+                Some(blocks_header(damaged, pack.len))
             ),
         ]
     );
@@ -1221,7 +1209,7 @@ async fn assert_only_a_restored(fx: &Fixture, a: &[u8]) -> Result<()> {
 }
 
 #[tokio::test]
-async fn corrupt_s3_bulk_bytes_are_retried_by_exact_range() -> Result<()> {
+async fn corrupt_s3_bulk_bytes_are_read_again_by_their_blocks() -> Result<()> {
     for merged in [false, true] {
         let fx = backup(1)?;
         let (a, b) = (
@@ -1242,20 +1230,21 @@ async fn corrupt_s3_bulk_bytes_are_retried_by_exact_range() -> Result<()> {
         fx.put("b", replacement)?;
         fx.run().await?;
 
-        let [first, damaged, ..] = pack.entries.as_slice() else {
+        let [_, damaged, ..] = pack.entries.as_slice() else {
             return Err(anyhow!("expected two encodings"));
         };
-        let start = if merged { first.offset } else { 0 };
-        let end = damaged.offset + damaged.digest.len - 1;
-        let bulk_range = merged.then(|| format!("bytes={start}-{end}"));
-        let retry_range = format!("bytes={}-{end}", damaged.offset);
-        let flip = usize::try_from(damaged.offset - start)?;
+        // The small pack is one block, so both reads ask for the same bytes.
+        let retry_range = blocks_header(damaged, pack.len);
+        let bulk_range = merged.then(|| retry_range.clone());
+        let flip = usize::try_from(damaged.offset)?;
         let hash = pack.hash.to_string();
         let expected_bulk = bulk_range.clone();
+        let flipped = std::sync::atomic::AtomicBool::new(false);
         mock::shared().0.add_hook(move |request, state| {
             if request.method != "GET"
                 || !request.key.ends_with(&hash)
                 || request.headers.get("range") != expected_bulk.as_ref()
+                || flipped.swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 return None;
             }
@@ -1291,7 +1280,7 @@ async fn corrupt_s3_bulk_bytes_are_retried_by_exact_range() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_refused_exact_retry_keeps_a_completed_s3_prefetch() -> Result<()> {
+async fn a_refused_retry_keeps_a_completed_s3_prefetch() -> Result<()> {
     use crate::engine::restore::packs::{Event, WATCH};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
@@ -1301,7 +1290,7 @@ async fn a_refused_exact_retry_keeps_a_completed_s3_prefetch() -> Result<()> {
 
     let fx = backup(1)?;
     let (a, b, c) = (b"alpha", b"bravo", b"charlie");
-    let gap: Vec<u8> = (0..512 * 1024).map(|_| rand::random()).collect();
+    let gap: Vec<u8> = (0..1024 * 1024).map(|_| rand::random()).collect();
     let pack = pack_chunks(&fx, &[a, b, &gap, c]).await?;
     fx.put("a", b"previous alpha")?;
     fx.put("b", b)?;
@@ -1312,14 +1301,9 @@ async fn a_refused_exact_retry_keeps_a_completed_s3_prefetch() -> Result<()> {
     let damaged = encoding(&fx, a, 0)?;
     let path = pack_path(&fx, 0, &damaged)?;
     damage_encoding(&path, &damaged)?;
-    let [first, second, _, distant] = pack.entries.as_slice() else {
-        return Err(anyhow!("unexpected pack layout"));
-    };
-    let ranges = [
-        first.offset..second.offset + second.digest.len,
-        distant.offset..distant.offset + distant.digest.len,
-        first.offset..first.offset + first.digest.len,
-    ];
+    let distant = pack.entries.last().context("unexpected pack layout")?;
+    // The first two encodings share a block, which is read again for the first.
+    let ranges = [0..262_144, blocks(distant, pack.len), 0..262_144];
     let (listener, source) = loopback_source(&fx).await?;
     let sources = [source];
     let out = fx.out("refused-retry");
@@ -1391,7 +1375,7 @@ async fn loopback_source(fx: &Fixture) -> Result<(tokio::net::TcpListener, Sourc
     };
     let store = S3Store::open(
         &target,
-        &Namespace::of(&fx.catalog()?.public_key()?),
+        &Namespace::format1(&fx.catalog()?.backup_id()?),
         &config,
     )?;
     let source = Source {
@@ -1437,6 +1421,17 @@ async fn serve_ranges_until_retry_refused(
 
 fn range_header(range: &std::ops::Range<u64>) -> String {
     format!("bytes={}-{}", range.start, range.end - 1)
+}
+
+/// The 256 KiB blocks around an encoding of a pack of `len` bytes.
+fn blocks(entry: &PackEntry, len: u64) -> std::ops::Range<u64> {
+    const BLOCK: u64 = 256 * 1024;
+    let end = entry.offset + entry.digest.len;
+    entry.offset / BLOCK * BLOCK..end.next_multiple_of(BLOCK).min(len)
+}
+
+fn blocks_header(entry: &PackEntry, len: u64) -> String {
+    range_header(&blocks(entry, len))
 }
 
 async fn accept_range(
@@ -1499,55 +1494,58 @@ async fn interrupted_s3_bulk_bodies_are_retried_by_extent() -> Result<()> {
 
     for merged in [false, true] {
         let fx = backup(1)?;
-        let (a, b) = (b"first intact".as_slice(), b"second cut".as_slice());
-        let mut unused = vec![0; 4096];
-        rand::Rng::fill_bytes(&mut rand::rng(), &mut unused);
+        // The first file lies in the first block, the second also in the next.
+        let mut bytes = vec![0; 1424 * 1024];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
+        let (a, rest) = bytes.split_at(100 * 1024);
+        let (b, unused) = rest.split_at(250 * 1024);
         let pack = if merged {
-            pack_chunks(&fx, &[a, b, &unused]).await?
+            pack_chunks(&fx, &[a, b, unused]).await?
         } else {
             pack_chunks(&fx, &[a, b]).await?
         };
         fx.put("a", a)?;
         fx.put("b", b)?;
         fx.run().await?;
-        let entry = encoding(&fx, b, 0)?;
-        let start = encoding(&fx, a, 0)?.offset;
+        let [_, entry, ..] = pack.entries.as_slice() else {
+            return Err(anyhow!("expected two encodings"));
+        };
         let reads = watch_reads(&fx, &[&pack])?;
-        let end = entry.offset + entry.digest.len;
-        let merged_header = format!("bytes={start}-{}", end - 1);
-        let b_header = format!("bytes={}-{}", entry.offset, end - 1);
+        let cut = usize::try_from(entry.offset + entry.digest.len - 1)?;
+        // The merged read asks for the same blocks as the second file alone.
+        let b_blocks = blocks(entry, pack.len);
+        let b_header = range_header(&b_blocks);
         let hash = pack.hash.to_string();
+        let was_cut = std::sync::atomic::AtomicBool::new(!merged);
         let (mock, _) = mock::shared();
         mock.add_hook(move |request, state| {
             if request.method != "GET" || !request.key.ends_with(&hash) {
                 return None;
             }
             let range = request.headers.get("range");
-            if range == Some(&b_header) {
-                return Some(Reply::error(416, "InvalidRange").into());
-            }
             let bytes = state.objects.get(&request.key)?;
-            let head = if merged && range == Some(&merged_header) {
-                Reply::new(206)
-                    .header(
-                        "Content-Range",
-                        format!("bytes {start}-{}/{}", end - 1, bytes.len()),
-                    )
-                    .body(bytes.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)?)
-            } else if !merged && range.is_none() {
+            let head = if range.is_none() {
                 Reply::new(200)
                     .header("ETag", "\"restore\"")
                     .header("Last-Modified", "Tue, 01 Dec 2026 00:00:00 GMT")
                     .body(bytes.clone())
-            } else {
+            } else if range != Some(&b_header) {
                 return None;
+            } else if was_cut.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return Some(Reply::error(416, "InvalidRange").into());
+            } else {
+                Reply::new(206)
+                    .header(
+                        "Content-Range",
+                        format!("bytes 0-{}/{}", b_blocks.end - 1, bytes.len()),
+                    )
+                    .body(bytes.get(..usize::try_from(b_blocks.end).ok()?)?)
             };
-            let cut = if merged { end - start - 1 } else { end - 1 };
-            Some(Answer::Cut(head, usize::try_from(cut).ok()?))
+            Some(Answer::Cut(head, cut))
         });
 
         assert_only_a_restored(&fx, a).await?;
-        let a_header = format!("bytes={start}-{}", entry.offset - 1);
+        let a_header = "bytes=0-262143".to_string();
         let requests = reads.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
             requests
@@ -1604,29 +1602,30 @@ pub(in crate::engine::restore) fn read_context<'a>(
     sources: &'a [Source],
 ) -> Result<Context<'a>> {
     let catalog = fx.catalog()?;
-    let (identity, private_key, _) = keys_of(&catalog, &fx.mnemonic, "t")?;
-    let naming_key = std::sync::Arc::new(identity.naming_key.clone());
-    let keys = crate::engine::restore::packs::PackKeys::new(catalog.public_key()?);
+    let unlocked = Box::leak(Box::new(crate::engine::recipients::unlock(
+        &catalog,
+        fx.words()?,
+        "t",
+    )?));
+    let reader = super::super::reader_of(unlocked);
     Ok(Context {
         metadata_catalog: catalog.clone(),
-        metadata_keys: crate::engine::restore::packs::PackKeys::new(catalog.public_key()?),
+        metadata_keys: crate::engine::restore::packs::PackKeys::new(reader.recipient),
         advance: tokio::sync::Mutex::default(),
-        reader_generation: catalog.catalog_generation()?,
+        reader_generation: catalog.restore_generation()?,
         source_destinations: catalog.destinations()?,
-        version: catalog.latest_version()?.unwrap_or_default(),
         catalog: std::sync::Mutex::new(catalog),
         directory_attributes: std::collections::HashMap::new(),
         attribute_hashes: std::collections::HashMap::new(),
         notices: crate::engine::restore::metadata::Notices::default(),
         source_health: SourceHealth::default(),
         directory_scratch: stream::SharedAttributeScratch::default(),
-        identity: std::sync::Arc::new(identity),
+        reader,
         temp_dir: crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
-        private_key,
-        naming_key,
+        naming_key: fx.naming_key.clone(),
         sources,
         fixed_publication: false,
-        keys,
+        keys: crate::engine::restore::packs::PackKeys::new(reader.recipient),
         output: Output::open(out, output::OutputOptions::default())?,
         root: out,
         kept_out: &[],
@@ -1654,7 +1653,7 @@ async fn a_refused_counted_source_is_tried_once_per_pack_before_off_record_reads
         ),
     )?;
 
-    let filler: Vec<u8> = rand::rng().random_iter().take(300 * 1024).collect();
+    let filler: Vec<u8> = rand::rng().random_iter().take(1024 * 1024).collect();
     let a = pack_chunks(&fx, &[b"a head", &filler, b"a tail"]).await?;
     let b = pack_chunks(&fx, &[b"b head", &filler, b"b tail"]).await?;
     let c = pack_chunks(&fx, &[b"healthy"]).await?;
@@ -1681,7 +1680,7 @@ async fn a_refused_counted_source_is_tried_once_per_pack_before_off_record_reads
             name: target.to_string(),
             store: Store::S3(S3Store::open(
                 &target,
-                &Namespace::of(&fx.catalog()?.public_key()?),
+                &Namespace::format1(&fx.catalog()?.backup_id()?),
                 &config,
             )?),
         },
@@ -1822,7 +1821,7 @@ async fn lost_parked_seed_replay(retiring: bool, off_record: bool) -> Result<()>
     let report = WATCH
         .scope(
             hook,
-            restore_reporting(selection, &fx.mnemonic, &options, Some(&progress)),
+            restore_reporting(selection, fx.words()?, &options, Some(&progress)),
         )
         .await?;
     assert!(matches!(did_remove.get(), Some(Ok(()))));
@@ -1989,7 +1988,7 @@ async fn a_newer_catalog_scratch_failure_is_reported_once_per_affected_path() ->
         .recover(
             &escaped_path(fx.dests.first().context("disk")?),
             Some(1),
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -2000,11 +1999,12 @@ async fn a_newer_catalog_scratch_failure_is_reported_once_per_affected_path() ->
 
     let selection = select(&reader, "t", None, Some(1))?.context("old version")?;
     let out = fx.out("restore-with-scratch-failure");
+    let words = fx.words()?;
     let (report, attempts) = FAIL_READER_SCRATCH
         .scope(std::cell::Cell::new(0), async {
             let result = restore(
                 selection,
-                &fx.mnemonic,
+                words,
                 &RestoreOptions {
                     into: out.clone(),
                     temp_dir: None,
@@ -2209,9 +2209,7 @@ async fn a_new_intent_only_pack_counts_as_restore_progress() -> Result<()> {
     plan.build([1])?;
     let first = plan.peek_pack()?.context("original holder")?;
     plan.take_pack(&first)?;
-    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
-    builder.push(bytes, &fx.naming_key)?;
-    let (_, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (_, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &[&bytes[..]])?;
     catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     assert_eq!(plan.refresh(1)?, Some(true));
     let found = plan.peek_pack()?.context("new off-record pack")?;
@@ -2229,9 +2227,7 @@ async fn an_unchanged_off_record_failure_is_tried_only_once() -> Result<()> {
     let original = encoding(&fx, bytes, 0)?;
     fs::remove_file(pack_path(&fx, 0, &original)?)?;
     let catalog = fx.catalog()?;
-    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
-    builder.push(bytes, &fx.naming_key)?;
-    let (_, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (_, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &[&bytes[..]])?;
     let intent = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let hash = intent.first().context("intent")?.hash;
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2467,7 +2463,6 @@ async fn a_directory_only_selection_refreshes_a_missing_indirect_value() -> Resu
 
 async fn restore_after_attribute_repack(directory: bool, move_body: bool) -> Result<()> {
     use crate::engine::run::pack_testing::{HOOKS, Hooks};
-    use crate::storage::BlobStore as _;
     use crate::utils::attributes::{SYSTEM, encoding::test_snapshot};
 
     let fx = backup(1)?;
@@ -2509,20 +2504,22 @@ async fn restore_after_attribute_repack(directory: bool, move_body: bool) -> Res
     let old_value = pack_path(&fx, 0, &encoding(&fx, &value, 0)?)?;
     let dest = fx.dests.first().context("destination")?;
     let store = LocalStore::new(namespace_dir(dest)?);
-    let old_head = store
-        .highest()
-        .await?
+    let old_head = fx
+        .catalog()?
+        .destinations()?
+        .first()
+        .and_then(|d| d.heads.floor)
         .context("first run must publish")?
-        .get();
+        .0;
     let cfg = fx.out("older-recovered-catalog");
     crate::engine::create::make_config_dir(&cfg)?;
     let catalog = fx.catalog()?;
-    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
-    if move_body {
-        builder.push(content, &fx.naming_key)?;
-    }
-    builder.push(&value, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let chunks: Vec<&[u8]> = if move_body {
+        vec![content, &value[..]]
+    } else {
+        vec![&value[..]]
+    };
+    let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &chunks)?;
     let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let intent = intents.first().context("replacement intent")?;
     store_pack(&store, &pack).await?;
@@ -2538,7 +2535,7 @@ async fn restore_after_attribute_repack(directory: bool, move_body: bool) -> Res
         .recover(
             &escaped_path(&moved),
             Some(old_head),
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -2577,7 +2574,7 @@ async fn assert_repacked_restore(
     let out = fx.out("replanned-output");
     let report = restore(
         selection,
-        &fx.mnemonic,
+        fx.words()?,
         &RestoreOptions {
             temp_dir: None,
             into: out.clone(),
@@ -2630,9 +2627,7 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
     fs::rename(&hidden_b, second)?;
 
     let catalog = fx.catalog()?;
-    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
-    builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &[&content[..]])?;
     let second_id = *fx.destination_ids()?.get(1).context("second id")?;
     let intents = catalog.propose_pack(&proposal, &[second_id])?;
     let intent = intents.first().context("replacement intent")?;
@@ -2651,7 +2646,7 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
         .recover(
             &escaped_path(first),
             Some(1),
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -2659,7 +2654,7 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
     let out = fx.out("newest-head-output");
     let report = restore(
         selection,
-        &fx.mnemonic,
+        fx.words()?,
         &RestoreOptions {
             temp_dir: None,
             into: out.clone(),
@@ -2673,8 +2668,7 @@ async fn restore_chooses_a_newer_usable_head_across_two_disks() -> Result<()> {
     Ok(())
 }
 
-async fn run_recovered_writer(fx: &Fixture, cfg: &Path) -> Result<()> {
-    let keys = crate::engine::wkey::cached_keys(cfg, "t")?;
+async fn run_recovered_writer(cfg: &Path) -> Result<()> {
     crate::engine::run::run(crate::engine::run::RunBackupRequest {
         label: None,
         name: "t".into(),
@@ -2688,8 +2682,6 @@ async fn run_recovered_writer(fx: &Fixture, cfg: &Path) -> Result<()> {
         allow_absent: false,
         temp_dir: None,
         progress: None,
-        naming_key: fx.naming_key.clone(),
-        catalog_key: keys.catalog_key,
         lock: crate::engine::lock::CatalogLock::try_acquire(cfg, "t")?,
     })
     .await?;
@@ -2714,7 +2706,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
             .recover(
                 &escaped_path(dest),
                 Some(1),
-                || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+                || Ok(Zeroizing::new(fx.phrase.clone())),
                 crate::engine::recover::CONFIRMED,
             )
             .await?;
@@ -2726,7 +2718,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
             .recover(
                 &escaped_path(third),
                 Some(1),
-                || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+                || Ok(Zeroizing::new(fx.phrase.clone())),
                 crate::engine::recover::CONFIRMED,
             )
             .await?;
@@ -2744,9 +2736,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
     fx.put("unrelated", b"make a second version")?;
     let missing = if higher_missing_tip {
         let catalog = SqliteCatalog::open(&writer_a.join("t.db"))?;
-        let mut builder = PackBuilder::new(&Scratch::new(&writer_a))?;
-        builder.push(content, &fx.naming_key)?;
-        let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+        let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&writer_a), &[&content[..]])?;
         let id = *fx
             .destination_ids()?
             .first()
@@ -2758,18 +2748,16 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
     } else {
         None
     };
-    run_recovered_writer(&fx, &writer_a).await?;
+    run_recovered_writer(&writer_a).await?;
     if higher_missing_tip {
         fx.put("more-unrelated", b"make a third version")?;
-        run_recovered_writer(&fx, &writer_a).await?;
+        run_recovered_writer(&writer_a).await?;
     }
     fs::rename(&hidden_b, second)?;
     let hidden_a = fx.out("writer-b-hidden-a");
     fs::rename(first, &hidden_a)?;
     let catalog = SqliteCatalog::open(&writer_b.join("t.db"))?;
-    let mut builder = PackBuilder::new(&Scratch::new(&writer_b))?;
-    builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&writer_b), &[&content[..]])?;
     let id = *fx
         .destination_ids()?
         .get(1)
@@ -2777,7 +2765,7 @@ async fn restore_split_writer_images(higher_missing_tip: bool, budget_chain: boo
     let intent = catalog.propose_pack(&proposal, &[id])?.remove(0);
     store_pack(&LocalStore::new(namespace_dir(second)?), &pack).await?;
     catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
-    run_recovered_writer(&fx, &writer_b).await?;
+    run_recovered_writer(&writer_b).await?;
     fs::rename(&hidden_a, first)?;
     if budget_chain {
         fs::rename(
@@ -2804,7 +2792,7 @@ async fn run_third_writer(fx: &Fixture, writer: &Path, first: &Path, second: &Pa
     fs::rename(second, &hidden_b)?;
     for generation in 2..=4 {
         fx.put(&format!("writer-c-{generation}"), b"unrelated bytes")?;
-        run_recovered_writer(fx, writer).await?;
+        run_recovered_writer(writer).await?;
     }
     fs::rename(&hidden_a, first)?;
     fs::rename(&hidden_b, second)?;
@@ -2825,7 +2813,7 @@ async fn restore_split_reader(
         .scope(watch.clone(), async {
             restore(
                 selection,
-                &fx.mnemonic,
+                fx.words()?,
                 &RestoreOptions {
                     temp_dir: None,
                     into: out.clone(),
@@ -2848,6 +2836,78 @@ async fn restore_split_reader(
         }
     );
     assert_eq!(fs::read(fx.restored(&out, "file"))?, content);
+    Ok(())
+}
+
+/// A newer published catalog of another format is not used: the restore goes
+/// on with the catalog it began with, and tells what that one cannot give.
+#[tokio::test]
+async fn a_newer_published_catalog_of_another_format_is_left_unused() -> Result<()> {
+    let fx = backup(1)?;
+    let content = b"the newer catalog knows another pack";
+    fx.put("file", content)?;
+    fx.run().await?;
+    let original = encoding(&fx, content, 0)?;
+    let dest = fx.dests.first().context("disk")?;
+    let catalog = fx.catalog()?;
+    let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &[&content[..]])?;
+    let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
+    let intent = intents.first().context("replacement intent")?;
+    store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
+    catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
+    fx.run().await?;
+    fs::remove_file(pack_path(&fx, 0, &original)?)?;
+    // Not the disk on record: what is off record is found through the head.
+    let moved = fx.out("moved");
+    fs::rename(dest, &moved)?;
+    let cfg = fx.out("older-catalog");
+    crate::engine::create::make_config_dir(&cfg)?;
+    Recovery::begin(&cfg, "t")?
+        .recover(
+            &escaped_path(&moved),
+            Some(1),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+
+    let restored = |name: &str| {
+        let into = fx.out(name);
+        let (cfg, words) = (cfg.clone(), fx.words());
+        async move {
+            let selection = select(&cfg, "t", None, Some(1))?.context("old version")?;
+            let options = RestoreOptions {
+                temp_dir: None,
+                into,
+                overwrite: false,
+                wider_modes: false,
+            };
+            let staged = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let report = super::super::planned::STAGE_WATCH
+                .scope(staged.clone(), restore(selection, words?, &options))
+                .await?;
+            let staged = staged.lock().unwrap_or_else(PoisonError::into_inner).len();
+            anyhow::Ok((report, staged))
+        }
+    };
+    for image in ["names", "content"] {
+        let (report, staged) = crate::engine::format1::WRITTEN_AS
+            .scope(
+                // The format of an image is its schema.
+                (image, "CREATE TABLE Later(x INTEGER PRIMARY KEY) STRICT"),
+                Box::pin(restored(&format!("other-{image}"))),
+            )
+            .await?;
+        assert_eq!(staged, 0, "the {image} image of another format was used");
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+    }
+    let (report, staged) = Box::pin(restored("same-format")).await?;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(staged, 1);
+    assert_eq!(
+        fs::read(fx.restored(&fx.out("same-format"), "file"))?,
+        content
+    );
     Ok(())
 }
 
@@ -2885,9 +2945,7 @@ async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
             }
         }
         let catalog = fx.catalog()?;
-        let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
-        builder.push(content, &fx.naming_key)?;
-        let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+        let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &[&content[..]])?;
         let id = *ids.get(stage).context("destination id")?;
         let intents = catalog.propose_pack(&proposal, &[id])?;
         let intent = intents.first().context("replacement intent")?;
@@ -2913,7 +2971,7 @@ async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
         .recover(
             &escaped_path(fx.dests.first().context("first disk")?),
             Some(1),
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -2921,7 +2979,7 @@ async fn restore_uses_the_last_intact_head_of_four_disks() -> Result<()> {
     let out = fx.out("four-head-output");
     let report = restore(
         selection,
-        &fx.mnemonic,
+        fx.words()?,
         &RestoreOptions {
             temp_dir: None,
             into: out.clone(),
@@ -2950,7 +3008,7 @@ async fn the_same_unhelpful_head_is_staged_once_across_three_disks() -> Result<(
         .recover(
             &escaped_path(fx.dests.first().context("first disk")?),
             Some(1),
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
@@ -2964,7 +3022,7 @@ async fn the_same_unhelpful_head_is_staged_once_across_three_disks() -> Result<(
         .scope(watch.clone(), async {
             restore(
                 selection,
-                &fx.mnemonic,
+                fx.words()?,
                 &RestoreOptions {
                     temp_dir: None,
                     into: out,
@@ -3001,15 +3059,13 @@ async fn a_new_catalog_does_not_reuse_a_cached_numeric_pack_key() -> Result<()> 
         .recover(
             &escaped_path(dest),
             Some(2),
-            || Ok(Zeroizing::new(fx.mnemonic.to_string())),
+            || Ok(Zeroizing::new(fx.phrase.clone())),
             crate::engine::recover::CONFIRMED,
         )
         .await?;
 
     let catalog = fx.catalog()?;
-    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
-    builder.push(second_bytes, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &[&second_bytes[..]])?;
     let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let intent = intents.first().context("replacement intent")?;
     store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
@@ -3026,10 +3082,6 @@ async fn a_new_catalog_does_not_reuse_a_cached_numeric_pack_key() -> Result<()> 
     let tx = db.transaction()?;
     for (from, to) in [(first.key_id, spare), (new_key, first.key_id)] {
         tx.execute("UPDATE Keys SET key_id = ?2 WHERE key_id = ?1", [from, to])?;
-        tx.execute(
-            "UPDATE KeyWraps SET key_id = ?2 WHERE key_id = ?1",
-            [from, to],
-        )?;
         tx.execute(
             "UPDATE Encodings SET key_id = ?2 WHERE key_id = ?1",
             [from, to],
@@ -3050,7 +3102,7 @@ async fn a_new_catalog_does_not_reuse_a_cached_numeric_pack_key() -> Result<()> 
     let out = fx.out("reused-key-output");
     let report = restore(
         selection,
-        &fx.mnemonic,
+        fx.words()?,
         &RestoreOptions {
             temp_dir: None,
             into: out.clone(),
@@ -3073,21 +3125,22 @@ async fn restore_skips_a_pack_whose_wrap_disappeared_after_selection() -> Result
     fx.run().await?;
     let first = encoding(&fx, content, 0)?;
     let catalog = fx.catalog()?;
-    let mut builder = PackBuilder::new(&Scratch::new(&fx.cfg))?;
-    builder.push(content, &fx.naming_key)?;
-    let (pack, proposal) = builder.finish(&[catalog.public_key()?])?;
+    let (pack, proposal) = seal_pack(&catalog, &Scratch::new(&fx.cfg), &[&content[..]])?;
     let intents = catalog.propose_pack(&proposal, &fx.destination_ids()?)?;
     let intent = intents.first().context("alternate encoding intent")?;
     let dest = fx.dests.first().context("destination")?;
     store_pack(&LocalStore::new(namespace_dir(dest)?), &pack).await?;
     catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)?;
     let selection = select(&fx.cfg, "t", None, Some(1))?.context("version")?;
-    Connection::open(fx.cfg.join("t.db"))?
-        .execute("DELETE FROM KeyWraps WHERE key_id = ?1", [first.key_id])?;
+    Connection::open(fx.cfg.join("t.db"))?.execute(
+        "DELETE FROM SessionWraps
+             WHERE session_id = (SELECT session_id FROM Keys WHERE key_id = ?1)",
+        [first.key_id],
+    )?;
     let out = fx.out("lost-wrap");
     let report = restore(
         selection,
-        &fx.mnemonic,
+        fx.words()?,
         &RestoreOptions {
             temp_dir: None,
             into: out.clone(),

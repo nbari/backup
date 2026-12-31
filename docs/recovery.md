@@ -10,9 +10,11 @@ Use `recover` into a separate configuration directory for longer work so you
 can reuse the installed catalog.
 
 When the catalog is lost with the host or the configuration directory, one
-destination and the founding recovery phrase are enough to get the backup
-back. An [added recipient](recipients.md#recovering-as-a-recipient) also needs the
-backup reference.
+destination holding a complete version and the founder's **24 recovery words**
+are enough to get that version back. You do not need the old machine, its
+catalog, its writer file, or a catalog code. For S3 you still need access to
+the bucket. An [added recipient](recipients.md#recovering-as-a-recipient)
+uses their own 24 words and the backup reference supplied by the founder.
 An explicit generation must still have its head at the destination. Prune
 can remove older heads.
 
@@ -22,12 +24,15 @@ backup recover mybackup --from /mnt/disk-a --generation 4   # an older publicati
 backup recover mybackup --from s3://aws/my-bucket/backups   # needs the host in s3m's config
 ```
 
-`recover` asks for the recovery mnemonic on the terminal and checks the
-destination's marker and the latest head (or the generation you ask for).
-The head names one manifest by length and hash. The manifest tells which
-pieces to fetch from that destination and where their pages go. Recovery
-checks the pieces and the assembled catalog before opening it. Missing,
-damaged or mismatched objects stop recovery before installation.
+`recover` asks for the 24 words on the terminal without echo. Do not put
+them on a command line or in a log. It checks the destination marker and
+the signed head of the selected publication. The head names one manifest
+by length and hash. Its two page maps identify the pieces of the names
+and content images. Recovery checks the pieces, both assembled images and
+their commitment before rebuilding the working catalog from the live rows
+and the rows needed to read present packs. A missing or damaged catalog
+object stops installation; installing the catalog does not prove the
+contents of every pack.
 
 A genuine catalog is not necessarily the newest: a destination can serve an
 older one, which hides the versions after it. So before anything is
@@ -59,17 +64,20 @@ cannot be written to the terminal installs nothing.
 `--at-least GENERATION` takes a generation that `run` or `verify` printed
 while the backup was healthy. A catalog below it is refused before anything is
 fetched beyond its head, with status 1 and nothing installed; one that reaches
-it is installed without asking (what it trusts is printed, unless `-q`). A
+it skips the catalog-installation question (what it trusts is printed,
+unless `-q`). If the catalog has active added recipients, you are still
+asked which ones to keep. A
 `--generation` below `--at-least` is a usage error (status 2).
 
 ```bash
 backup recover mybackup --from /mnt/disk-a --at-least 42
 ```
 
-Keep the catalog code from a healthy `run` or `verify` with the 12 recovery
+Keep the catalog code from a healthy `run` or `verify` with the 24 recovery
 words and the destination address. Give the whole `backup-catalog-…` code
 as `--exactly CODE` to recover that specific catalog. The phrase is still
-required, and the report is printed as usual, with no typed confirmation.
+required, and the report is printed as usual, with no catalog-installation
+question. As with `--at-least`, confirm each added recipient separately.
 `restore --from` and `view --from` take the same option. An added recipient
 also gives `--reference`. `--exactly` conflicts with `--generation` and
 `--at-least`.
@@ -151,7 +159,7 @@ single view of the stores and the local install at once, and a head
 published after its look is found by the next run, which refuses what this
 catalog does not know.
 
-The recovered catalog and key cache are installed under a free name in the
+The recovered catalog and private writer file are installed under a free name in the
 configuration directory. If the same backup is already there under another
 name, recovery refuses it. Recovery reads catalog data only from the selected
 destination and leaves destinations unchanged. `restore` works at once.
@@ -179,14 +187,28 @@ detached destination is taken back only at a place of its own kind: a disk
 at a path, an S3 destination at a target.
 
 A backup recovered from an older publication restores what that publication
-has. Runs and repairs leave the destination it came from
-alone while it holds a newer head, and so every destination that holds one:
-each stays refused until those heads are removed by hand, and a backup whose
-every destination holds one stops its runs (see
-[the heads a run checks](backing-up.md#the-heads-a-run-checks)).
+has. What the next run does where a newer head still is depends on the words,
+and the recovery says it before it asks:
+
+- With the **founding words**, the next run publishes a new writer term from
+  this generation, and later recoveries take that one. Nothing is deleted. The
+  versions that only the newer generations have are then reached only with
+  `--generation N`, where N is the newer generation the recovery names. Prune
+  deletes nothing at that destination until the newer head is given up.
+- A **co-owner** stays in the same writer term, so the next run is refused at
+  every destination that holds a newer head: this catalog is behind it (see
+  [the heads a run checks](backing-up.md#the-heads-a-run-checks)). To go on
+  from the older generation, the founder recovers it.
+
+A `view` or `restore` with `--generation` that cannot read the newest head
+there warns that a newer catalog may exist.
 
 Before running, repairing or pruning from the recovered backup, stop the
-original writer, including scheduled jobs: a backup has one writer. The
+original writer, including scheduled jobs: a backup has one writer. Recovery
+with the founding words starts a fresh writer term. A co-owner stays in
+the selected term. Review the role, name, date added and fingerprint of
+each added person before retaining them; do not keep an unfamiliar key.
+A reader can restore, but cannot continue the backup as a writer. The
 destination recovered from is not counted as
 holding a recoverable copy until the next `run` or `verify --repair` publishes
 the catalog there again. Run `backup verify mybackup` (with `--deep` to read
@@ -199,23 +221,25 @@ recovered and its marker and head could be read (the digest of that head is
 the floor the recovery adopted), yet the check fails: the catalog has no
 credit there until it is published there again. After a recovery of an older
 generation chosen with `--generation` or `--exactly`, the newer head still there is not
-this catalog's: the check refuses it, and so does a run. Another destination can show `of this catalog,
+this catalog's: the check refuses it until the founder's next run has published
+there, and a co-owner's run refuses it too. Another destination can show `of this catalog,
 newer than the head on record` (the catalog it was recovered from published
 there after the generation the recovered one knows of), or `as on record`.
 The check passes only once a `run` (or `verify --repair`) of the recovered
 backup has admitted and published to every destination that owes it.
 
 Recovery checkpoints and syncs the staged catalog before installing it.
-After the rename, it syncs the configuration directory. The key cache is
+After the rename, it syncs the configuration directory. The writer file is
 also synced before its rename and the directory is synced again. If the
 command creates the configuration directory, it syncs the parents of the
 new directories as well.
 
 ## Recovering on a new machine
 
-Keep the recovery phrase offline, along with the destination address and a
-catalog code printed while the backup was healthy. An added recipient also
-needs the backup reference. Keep a record of the source paths **and where
+Keep the 24 words offline, along with the destination address. A catalog
+code noted while the backup was healthy is useful to check freshness, not
+required to recover. An added co-owner also needs the backup reference.
+Keep a record of the source paths **and where
 their volumes were mounted**, including mounts within a source. For S3,
 keep the host settings and access to credentials separately. Start with an
 empty configuration directory (`CONFIG` below), separate from the source
@@ -279,8 +303,8 @@ hosts:
 ```
 
 Before enabling a writer here, stop the old host's scheduled runs and
-make sure none is still running. Use the founder's command or the
-recipient's command, not both:
+make sure none is still running. Use the founder's command below. Only
+an added co-owner uses the second command with `--reference`:
 
 <!-- drill:recover -->
 ```bash
@@ -292,7 +316,10 @@ recipient's command, not both:
 /usr/local/bin/backup -c "{CONFIG}" recover "{NAME}" --from "{ADDRESS}" --reference "{REFERENCE}"
 ```
 
-Enter your phrase on the terminal. Compare the name, destination, generation,
+Enter your 24 words when the terminal asks. If it asks `Keep this
+recipient?`, check the role and fingerprint against your independent record
+before typing `yes`. Only the founder can leave someone out; a co-owner
+who answers `no` cannot install the catalog. Compare the name, destination, generation,
 latest version, completed count and the other destinations with what you
 expect before typing `yes`. Stop on a mismatch. If you recorded a catalog
 code while the backup was healthy, use `--exactly` as described above.
@@ -309,10 +336,11 @@ code while the backup was healthy, use `--exactly` as described above.
 
 On a recovered single-destination backup, both checks should still list
 the packs checked and the recovered head `as on record`. They exit 1 before
-the first publication: the expected reason is missing publication credit,
-or `Retention publication is pending` if the recovered image carries a
-retention barrier. There should be no other deficiency. In particular,
-this does not verify the uncredited catalog objects. Stop on damage,
+the first publication: the expected reason is that this catalog has
+published nothing at the destination since recovery. There is no confirmed
+catalog code yet; keep the last code you recorded. This also applies when
+you recovered a head retained by a completed prune. There should be no
+other deficiency. Stop on damage,
 missing packs, a rolled-back or replaced head, a newer head this catalog
 does not know, or any other unexpected result.
 
@@ -389,7 +417,7 @@ the configuration directory (or the directory selected with `--temp-dir`).
 /usr/local/bin/backup -c "{CONFIG}" run "{NAME}"
 ```
 
-With the recovered key cache, the run should not ask for a phrase. Check
+With the recovered writer file, the run should not ask for a phrase. Check
 that it scanned the placed files (not zero for a tree with files), skipped
 nothing, reported no files changed while read, and published a catalog
 from which the new version can be recovered. A successful exit alone does

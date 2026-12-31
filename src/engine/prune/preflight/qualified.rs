@@ -1,6 +1,6 @@
 //! The versioned leg of preflight, under the caller's writer lock.
 
-use super::{Admitted, Destination, Store, destination, history::Gate, private_staging};
+use super::{Admitted, Destination, Store, history::Gate, private_staging};
 use crate::storage::{retention::Clock, s3::canary::Sample};
 use anyhow::{Context, Result, bail, ensure};
 use journal::{Journal, Phase, Record};
@@ -44,7 +44,7 @@ impl Attempt<'_> {
 
     async fn fence(&self) -> Result<()> {
         let site = &self.site;
-        destination::pin_for_prune(
+        super::super::line::preflight(
             &site.admitted.catalog,
             site.dest,
             site.store,
@@ -224,7 +224,7 @@ impl<'a> Site<'a> {
         };
         let marker = self.dest.ident.context("missing marker")?;
         let setting = self.dest.retention;
-        let bytes = rand::random();
+        let bytes = crate::format1::random::canary()?.as_bytes().try_into()?;
         let checked = s3
             .versioned_sample(setting, &bytes)
             .await

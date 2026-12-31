@@ -262,13 +262,13 @@ mod tests {
     /// Under the umask 022 and under 077 alike, the configuration directory
     /// the tool makes is 0700, and every directory and file a `new` and a
     /// `run` make in it is the owner's alone (0700, 0600): the catalog and
-    /// its journal files, the key cache, the locks, the publication state,
+    /// its journal files, the writer file, the locks, the publication state,
     /// the log of skipped files. One readable by others is told, once
     /// someone made it so. Each umask runs in a process of its own, as the
     /// umask is the process's.
     #[tokio::test]
     async fn what_the_tool_makes_in_its_directory_is_private() -> Result<()> {
-        use std::{os::unix::fs::PermissionsExt as _, path::Path};
+        use std::os::unix::fs::PermissionsExt as _;
 
         const CHILD: &str = "BACKUP_TEST_PRIVATE_MODES_UMASK";
         if std::env::var_os(CHILD).is_none() {
@@ -314,7 +314,6 @@ mod tests {
             files: Vec::new(),
             destinations: vec![dest.to_str().context("non-UTF-8 temp path")?.to_string()],
         })?;
-        let keys = crate::engine::wkey::cached_keys(&cfg, "t")?;
         crate::engine::run::run(crate::engine::run::RunBackupRequest {
             label: None,
             name: "t".to_string(),
@@ -328,8 +327,6 @@ mod tests {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key,
-            catalog_key: keys.catalog_key,
             lock: crate::engine::lock::CatalogLock::try_acquire(&cfg, "t")?,
         })
         .await?;
@@ -338,19 +335,24 @@ mod tests {
         }
 
         let made = private_tree(&cfg)?;
-        let mut expected = vec!["t.db", "t.wkey", "t.lock", ".t.publish"];
+        let mut expected = vec![
+            "t.db",
+            "t.writer",
+            "t.lock",
+            ".format1-publication-t.db",
+            "t.images/names.db",
+            "t.images/content.db",
+        ];
         if !root {
             expected.push("t-skipped_files.log");
         }
         for name in expected {
-            assert!(
-                made.iter().any(|made| made == Path::new(name)),
-                "{name}: {made:?}"
-            );
+            assert!(made.contains(&PathBuf::from(name)), "{name}: {made:?}");
         }
         assert!(
             made.iter()
-                .any(|made| made.starts_with(".t.publish") && made != Path::new(".t.publish")),
+                .any(|made| made.starts_with(".format1-publication-t.db")
+                    && made.ends_with("baseline")),
             "{made:?}"
         );
 

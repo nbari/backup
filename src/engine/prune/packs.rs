@@ -5,7 +5,7 @@ use crate::{
     db::sqlite::{DeleteIntent, Destination, PackChecks, PackRetirements, SqliteCatalog},
     engine::{
         pack::repack::prune::prove_survivor,
-        publish::{Outlet, Publisher},
+        prune::{Context as PruneContext, Outlet},
         scratch::SCRATCH_PREFIX,
     },
     storage::{BlobCopy, ObjectKey},
@@ -23,6 +23,7 @@ pub(crate) struct PackDeleteReport {
     pub settled: u64,
     absent_bytes: u64,
     pub kept: u64,
+    pub preserved: u64,
     pub kept_reason: Option<String>,
     pub deferred: u64,
     pub deferred_reason: Option<String>,
@@ -47,7 +48,7 @@ pub(super) struct Preconditions<'a> {
 }
 
 pub(super) async fn prepare_at<'a>(
-    publisher: &'a Publisher<'a>,
+    publisher: &'a PruneContext<'a>,
     catalog: &'a SqliteCatalog,
     outlet: &'a Outlet<'a>,
     gate: Preconditions<'_>,
@@ -117,7 +118,7 @@ impl Prepared<'_> {
 
 #[cfg(test)]
 pub(crate) async fn remove_retiring_packs(
-    publisher: &Publisher<'_>,
+    publisher: &PruneContext<'_>,
     outlets: &[Outlet<'_>],
     heads: &[HeadCleanupReport],
 ) -> Result<Vec<PackDeleteReport>> {
@@ -150,7 +151,7 @@ pub(crate) async fn remove_retiring_packs(
 }
 
 struct Cleanup<'a> {
-    publisher: &'a Publisher<'a>,
+    publisher: &'a PruneContext<'a>,
     outlet: &'a Outlet<'a>,
     catalog: &'a SqliteCatalog,
     dest: Destination,
@@ -220,20 +221,20 @@ impl Cleanup<'_> {
         pending: u64,
     ) -> Result<Gate> {
         let id = self.dest.id;
-        let pair = self.catalog.retained_closures(id)?;
+        let pair = self.catalog.prune_witnesses(id)?;
         let [newer, older] = pair.as_slice() else {
             return Ok(Gate::Kept(
                 "two valid retained acknowledgments are required".into(),
             ));
         };
-        if !newer.valid || !older.valid {
-            return Ok(Gate::Kept(
-                "two valid retained acknowledgments are required".into(),
+        let Some(head) = head.filter(|at| at.matches(self.outlet, &pair)) else {
+            return Ok(Gate::Deferred(
+                "head cleanup and publication must finish for this retained pair".into(),
             ));
-        }
-        let older = older.publication.generation;
-        let newer = newer.publication;
-        if self.dest.heads.floor != Some((newer.generation, newer.head)) {
+        };
+        head.bind_retirements(&self.work)?;
+        let older = older.0;
+        if self.dest.heads.floor != Some(*newer) {
             return Ok(Gate::Deferred(
                 "the tip does not match the newest retained acknowledgment".into(),
             ));
@@ -245,7 +246,7 @@ impl Cleanup<'_> {
         let credit = self.work.credit()?;
         let barrier = credit.min(older_gen);
         let (_, eligible) = self.work.counts(barrier)?;
-        if total > 0 && eligible == 0 {
+        if total > self.work.preserved(barrier)? && eligible == 0 {
             return Ok(Gate::Kept(
                 "a retained acknowledgment is below the pack retirement generation".into(),
             ));
@@ -275,11 +276,6 @@ impl Cleanup<'_> {
                 return Ok(Gate::Publish(u64::try_from(needed)?));
             }
         }
-        let Some(head) = head.filter(|at| at.matches(self.outlet, &pair)) else {
-            return Ok(Gate::Deferred(
-                "head cleanup and publication must finish for this retained pair".into(),
-            ));
-        };
         if !self.catalog.prune_barrier_met(id)? {
             return Ok(Gate::Deferred("the publication barrier is pending".into()));
         }
@@ -289,12 +285,11 @@ impl Cleanup<'_> {
                 return Ok(gate);
             }
         }
-        if let Some(failure) = head.recheck_presence(self.publisher, self.outlet).await? {
-            return Ok(if failure.uncertain {
-                Gate::Deferred(failure.message)
-            } else {
-                Gate::Kept(failure.message)
-            });
+        // A lost closure object has already asked for a fresh publication.
+        if let Err(error) = head.recheck_presence(self.publisher, self.outlet).await {
+            return Ok(Gate::Deferred(format!(
+                "retained closure presence: {error:#}"
+            )));
         }
         Ok(Gate::Ready(barrier))
     }
@@ -390,7 +385,8 @@ impl Cleanup<'_> {
     ) -> Result<()> {
         let (total, eligible) = self.work.counts(barrier)?;
         report.kept = total - eligible;
-        if report.kept > 0 {
+        report.preserved = self.work.preserved(barrier)?;
+        if report.kept > report.preserved {
             report.kept_reason =
                 Some("a retained acknowledgment is below the pack retirement generation".into());
         }

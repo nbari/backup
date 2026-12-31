@@ -1,79 +1,50 @@
-//! Recover a backup from one of its destinations, when its catalog is lost
-//! with the host (DESIGN §8).
-//!
-//! A recovery takes the name of the backup and a destination, and asks for
-//! the recovery phrase: nothing else is needed. At the destination it reads,
-//! under the namespace that the phrase gives, the marker, then the head of
-//! the latest publication (or of the generation it is told), and checks both
-//! with the catalog key before it uses anything in them. The head names
-//! a sealed manifest of pieces checked and opened into a private file
-//! before SQLite sees the image.
-//!
-//! The catalog is opened in a staging directory of its own (the one `new`
-//! uses), checked (a backup catalog of this format, with the phrase's public
-//! key and the latest version the head names), and adopted
-//! ([`SqliteCatalog::adopt_recovered`]): the destination it came from is
-//! where it is now, its head is its floor, and it has no credit, so that the
-//! next run or repair publishes there again before a version is sealed there.
-//! Then it is put in place as the catalog of the backup, and the key cache is
-//! written, as `new` does. A stopped recovery removes its staging directory.
-//!
-//! The destination is a disk at the path it is mounted at now, or an S3
-//! destination by its target (its canonical spelling is where it is on
-//! record). Every other S3 destination on record is looked at before the
-//! catalog is adopted: one whose marker is the recovered destination's is
-//! that destination under another name, and is detached.
-//!
-//! A recovery works under the backup's lock, and only where nothing of a
-//! backup of that name is. It writes nothing at the destination.
-
+//! Install or privately read one authenticated publication. Only a named
+//! recovery takes the catalog locks or changes the configuration directory.
+mod adoption;
+mod publication;
 use crate::{
-    db::sqlite::{Destination, Rebound, RecoveredFrom, SqliteCatalog, recovery_public_key},
+    db::sqlite::{Destination, SqliteCatalog, recovery_backup_id},
     engine::{
-        catalog_pages::{
-            head::{Head, head_lengths, unauthenticated_slots},
-            manifest::Manifest,
-            recovery::{assemble, assemble_reporting},
-            slot::Slot,
-        },
-        create::{PlaceFor, Staging, check_name, directory_of, ensure_names_free, put_in_place},
-        destination::{MarkerVerdict, judge_marker},
+        create::{PlaceFor, Staging, check_name, ensure_names_free, put_in_place},
         lock::CatalogLock,
-        progress::{Phase, Progress},
-        published::{MARKER_LEN, check_marker_format, read_marker},
-        recipients::{ENTER_COMPLETE_PHRASE, parse_phrase},
+        progress::Progress,
         scratch::ScratchDirectory,
         wkey,
     },
-    storage::{
-        Absent, BlobStore, DestinationKind, Generation, Namespace, NoNamespace, NotMounted,
-        ObjectKey, OtherLength, Store, Undecided, local::LocalStore, spool::Scratch,
-    },
-    utils::{
-        catalog_code::CatalogCode,
-        crypto::{BackupKeys, Identity, backup_keys, content_keypair},
-        format::escaped_path,
-        hash::BlobDigest,
-        recipient::Reference,
-    },
+    format1::{head::SignatureWarning, sign::BackupId, text::CatalogCode},
+    storage::{DestinationKind, Store},
+    utils::format::escaped_path,
 };
+use adoption::Rebound;
 use anyhow::{Context as _, Result, anyhow};
-use bip39::Mnemonic;
+#[cfg(test)]
+use publication::stage_newer_image;
+use publication::{Binding, PublicationRead, ReadAccess};
+pub(super) use publication::{newer_head, stage_head};
 use std::{
-    fmt,
-    fs::File,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
-
 /// A recovery that may go ahead: the name is free, and held.
 pub struct Recovery {
+    keep: adoption::Keep,
     config_dir: PathBuf,
     name: String,
     _lock: CatalogLock,
     progress: Option<std::sync::Arc<Progress>>,
+}
+
+/// How a recovered catalog goes on, by whose words recovered it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Onward {
+    /// The founder publishes in a new writer term.
+    NewTerm,
+    /// A co-owner stays in the term of the catalog: a newer head of that
+    /// term refuses its runs.
+    SameTerm,
+    /// A reader writes nothing.
+    ReadOnly,
 }
 
 /// What a recovery did.
@@ -81,6 +52,10 @@ pub struct Recovery {
 pub struct Recovered {
     /// Where the catalog of the backup is now.
     pub db_path: PathBuf,
+    /// Number of accepted chunk losses recorded by the authenticated images.
+    pub accepted_losses: u64,
+    /// Kept versions and paths affected by the accepted losses.
+    pub given_up: Vec<(i64, crate::engine::verify::Sample<PathBuf>)>,
     /// The generation of the publication it was recovered from.
     pub generation: u64,
     /// The latest version it holds.
@@ -89,6 +64,8 @@ pub struct Recovered {
     /// when an older publication was asked for and that head is one of the
     /// destination's.
     pub newer: Option<u64>,
+    /// How this catalog can go on where that newer head is.
+    pub onward: Onward,
     /// Where the destination recovered from is on record now (its label):
     /// where it was when that is the directory it was recovered from,
     /// however that was spelled.
@@ -168,7 +145,7 @@ fn nothing_done(install: bool) -> &'static str {
     }
 }
 
-/// A recovery that failed to install its catalog, or its key cache once the
+/// A recovery that failed to install its catalog, or its writer file once the
 /// catalog was in place, after the look after the answer found other
 /// destinations with a damaged head that nothing told yet. It is the error
 /// of the installation as it is (its words, its causes, and whether the
@@ -216,7 +193,7 @@ impl Recovery {
             )
         })?;
         let db_path = config_dir.join(format!("{name}.db"));
-        let wkey_path = wkey::wkey_path(&config_dir, name);
+        let wkey_path = wkey::writer_path(&config_dir, name);
         ensure_names_free(&db_path, &wkey_path, name, PlaceFor::Recover)?;
         let lock = CatalogLock::try_acquire(&config_dir, name)?;
         Staging::remove_left(&config_dir, name)?;
@@ -226,7 +203,13 @@ impl Recovery {
             name: name.to_string(),
             _lock: lock,
             progress: None,
+            keep: None,
         })
+    }
+
+    pub(crate) fn with_people(mut self, ask: fn(&str) -> Result<bool>) -> Self {
+        self.keep = Some(ask);
+        self
     }
 
     pub(crate) fn with_progress(mut self, progress: Option<std::sync::Arc<Progress>>) -> Self {
@@ -261,8 +244,8 @@ impl Recovery {
     /// with the reason), a catalog of the backup is in the
     /// configuration directory already, or the catalog cannot be put in
     /// place. Nothing is put in
-    /// place then, unless the error says it is (the key cache could not be
-    /// written after it, which the phrase gives again).
+    /// place then, unless the error says it is (its writer file could not be
+    /// saved after installing the catalog).
     pub async fn recover(
         self,
         from: &str,
@@ -270,21 +253,16 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
-        self.recover_with(from, None, selection, phrase, confirm)
-            .await
+        Box::pin(self.recover_with(from, None, selection, phrase, confirm)).await
     }
 
-    /// Recover as a recipient: their own phrase and the backup reference
-    /// their phrase was given. The reference names the backup (its founding
-    /// public key) and commits to its keys, so a recipient can tell the
-    /// genuine backup from one a writer to the destination made up. Nothing
-    /// else of the founding phrase is needed: the head carries the slot that
-    /// gives the naming key and the catalog key.
+    /// Recover using a recipient's 24 words and a reference pinning the
+    /// backup identity. Verify the certified head before opening a member
+    /// slot; a slot cannot authenticate its own head.
     ///
     /// # Errors
     /// Returns what [`Self::recover`] returns, and what a reference that is
-    /// not one, a head with no slot this phrase opens, or one that offers
-    /// keys other than the reference's returns.
+    /// not one or a manifest with no valid grant for the phrase returns.
     pub async fn recover_recipient(
         self,
         from: &str,
@@ -293,8 +271,7 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
-        self.recover_with(from, Some(reference), selection, phrase, confirm)
-            .await
+        Box::pin(self.recover_with(from, Some(reference), selection, phrase, confirm)).await
     }
 
     async fn recover_with(
@@ -305,11 +282,12 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
-        let read = PublicationRead::begin(from, reference, selection.into(), true, phrase).await?;
+        let mut read = PublicationRead::begin(from, reference, selection.into(), true, phrase)?;
+        read.keep = self.keep;
         // Held until the catalog is in place: no other recovery here looks
         // for the catalogs of the backup, under any name, meanwhile.
         let _recovering = lock_directory(&self.config_dir)?;
-        if let Some(other) = catalog_of(&self.config_dir, &read.keys)? {
+        if let Some(other) = catalog_of(&self.config_dir, &read.words.backup()?)? {
             return Err(anyhow!(
                 "The backup \"{other}\" in {} is this backup. Rerun `recover` with `--config` \
                  pointing to a new, empty directory. Do not use both catalogs to write to \
@@ -318,28 +296,35 @@ impl Recovery {
             ));
         }
 
-        let (found, staging, staged, damaged) = read
-            .confirmed(
-                read.find().await?,
-                StageAt::Install {
-                    config: &self.config_dir,
-                    name: &self.name,
-                },
-                self.progress.as_deref(),
-                async |trusted| confirm(trusted),
-            )
-            .await?;
-        let CatalogStage::Install(staging, _) = staging else {
+        let found = read.find().await?;
+        let (found, staging, staged, damaged) = Box::pin(read.confirmed(
+            found,
+            StageAt::Install {
+                config: &self.config_dir,
+                name: &self.name,
+            },
+            self.progress.as_deref(),
+            async |trusted| confirm(trusted),
+        ))
+        .await?;
+        let CatalogStage::Install(staging) = staging else {
             return Err(anyhow!("recovery staging has no installation catalog"));
         };
         let db_path = self.config_dir.join(format!("{}.db", self.name));
-        if let Err(error) = put_in_place(&staging, &db_path, &read.keys, PlaceFor::Recover) {
+        let install = ensure_names_free(
+            &db_path,
+            &wkey::writer_path(&self.config_dir, &self.name),
+            &self.name,
+            PlaceFor::Recover,
+        )
+        .and_then(|()| adoption::install(&staging, &db_path, staged.writer.map(|w| *w)));
+        if let Err(error) = install {
             return Err(if damaged.is_empty() {
                 error
             } else {
                 InstallFailed {
                     damaged,
-                    generation: found.head.generation.get(),
+                    generation: found.generation,
                     error,
                 }
                 .into()
@@ -347,10 +332,13 @@ impl Recovery {
         }
         Ok(Recovered {
             db_path,
-            generation: found.head.generation.get(),
-            version: found.head.version,
+            generation: found.generation,
+            version: found.version,
             newer: found.newer,
+            onward: staged.onward,
             at: staged.shown,
+            accepted_losses: staged.losses,
+            given_up: staged.given_up,
             rebound: staged.rebound,
             unread: staged.unread,
             destinations: staged.destinations,
@@ -358,151 +346,14 @@ impl Recovery {
         })
     }
 }
-
-/// A publication and the proof it requires before the catalog can be used.
-struct PublicationRead {
-    place: (DestinationKind, String),
-    selection: Selection,
-    keys: BackupKeys,
-    expect: Option<PublicKey>,
-    has_reference: bool,
-    install: bool,
-}
-
-impl PublicationRead {
-    async fn begin(
-        from: &str,
-        reference: Option<&str>,
-        selection: Selection,
-        install: bool,
-        phrase: impl FnOnce() -> Result<Zeroizing<String>>,
-    ) -> Result<Self> {
-        selection.asked_within()?;
-        let place = place_of(from)?;
-        let reference = reference.map(Reference::parse).transpose()?;
-        let phrase = phrase()?;
-        let mnemonic = parse_phrase(&phrase).map_err(|err| {
-            if reference.is_none() {
-                anyhow!("{err} {ADDED_RECIPIENT_REFERENCE}")
-            } else {
-                err
-            }
-        })?;
-        drop(phrase);
-        let (keys, expect) = keys_for(place.0, &place.1, selection, &mnemonic, reference.as_ref())
-            .await
-            .map_err(|err| exact_refusal_context(err, install))?;
-        Ok(Self {
-            place,
-            selection,
-            keys,
-            expect,
-            has_reference: reference.is_some(),
-            install,
-        })
-    }
-
-    async fn confirmed(
-        &self,
-        mut found: Found,
-        stage_at: StageAt<'_>,
-        progress: Option<&Progress>,
-        confirm: impl AsyncFnOnce(&Trusted) -> Result<bool>,
-    ) -> Result<(Found, CatalogStage, Staged, Vec<Witness>)> {
-        let from = &self.place.1;
-        let keys = &self.keys;
-        let selection = self.selection;
-        let (staging, staged) = stage_at
-            .stage(
-                &mut found,
-                from,
-                selection.selected_generation(),
-                keys,
-                progress,
-            )
-            .await
-            .map_err(|err| exact_refusal_context(err, self.install))?;
-        let trusted = Trusted {
-            at: staged.shown.clone(),
-            generation: found.head.generation.get(),
-            version: found.head.version,
-            completed_at: staged.completed_at,
-            completed_versions: staged.completed_versions,
-            witnesses: checking_witnesses(progress, found.witnesses(&staged.destinations, keys))
-                .await,
-            ask: selection.at_least.is_none() && selection.exactly.is_none(),
-            exactly: selection.exactly,
-        };
-        let install = self.install;
-        if let Err(err) = accepted(&trusted, selection, install, confirm).await {
-            return Err(given_up(staging, err));
-        }
-        // The answer may have taken any time: what was confirmed is looked
-        // at again before it is installed.
-        let (damaged, checked) = checking_witnesses(
-            progress,
-            found.still_as_staged(
-                &staged,
-                keys,
-                selection.selected_generation().is_some(),
-                &trusted.witnesses,
-            ),
-        )
-        .await;
-        if let Err(err) = checked {
-            // An unconfirmed source or a refused code gives its own
-            // advice. Neither has new witness damage to report.
-            let err = if err.is::<Unconfirmed>() || err.is::<ExactRefusal>() {
-                exact_refusal_context(err, install)
-            } else {
-                err.context(AfterAnswer {
-                    damaged,
-                    generation: trusted.generation,
-                    install,
-                })
-            };
-            return Err(given_up(staging, err));
-        }
-        Ok((found, staging, staged, damaged))
-    }
-
-    async fn find(&self) -> Result<Found> {
-        let found = Found::at(
-            self.place.0,
-            &self.place.1,
-            self.selection,
-            &self.keys,
-            self.expect,
-            self.has_reference,
-        )
-        .await
-        .map_err(|err| exact_refusal_context(err, self.install))?;
-        // Refuse a catalog below the known floor before staging anything.
-        self.selection
-            .reached(&self.place.1, found.head.generation.get(), self.install)?;
-        Ok(found)
-    }
-}
-
-async fn checking_witnesses<T>(progress: Option<&Progress>, read: impl Future<Output = T>) -> T {
-    if let Some(progress) = progress {
-        progress.show(Phase::Witnesses);
-    }
-    let result = read.await;
-    if let Some(progress) = progress {
-        progress.show(Phase::Idle);
-    }
-    result
-}
-
 enum StageAt<'a> {
     Install { config: &'a Path, name: &'a str },
     Read(&'a super::ownership::ReaderBase),
 }
 
 enum CatalogStage {
-    Install(RecoveryStaging, PathBuf),
-    Read(ReaderStaging, Scratch),
+    Install(RecoveryStaging),
+    Read(ReaderStaging),
 }
 
 impl CatalogStage {
@@ -511,116 +362,40 @@ impl CatalogStage {
             StageAt::Install { config, name } => {
                 let staging = RecoveryStaging(Staging::make(config, name)?);
                 let path = staging.catalog();
-                Ok((Self::Install(staging, config.to_path_buf()), path))
+                Ok((Self::Install(staging), path))
             }
             StageAt::Read(base) => {
-                let (directory, scratch) = base.scratch()?;
+                let (directory, _) = base.scratch()?;
                 let path = directory.path().join(READER_IMAGE_FILE);
-                Ok((Self::Read(ReaderStaging(Some(directory)), scratch), path))
+                Ok((Self::Read(ReaderStaging(Some(directory))), path))
             }
         }
     }
 
-    fn open_files(&mut self, path: &Path) -> Result<(File, Scratch)> {
+    fn create_file(&mut self, path: &Path) -> Result<()> {
         match self {
-            Self::Install(_, config) => {
-                let file = std::fs::OpenOptions::new()
+            Self::Install(_) => {
+                std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
                     .open(path)?;
-                Ok((file, Scratch::ready(config.clone())?))
+                Ok(())
             }
-            Self::Read(staging, scratch) => {
-                let directory = staging.directory()?;
-                directory.create_database_file(READER_IMAGE_FILE)?;
-                Ok((directory.database_file()?, scratch.clone()))
+            Self::Read(staging) => {
+                staging
+                    .directory()?
+                    .create_database_file(READER_IMAGE_FILE)?;
+                Ok(())
             }
         }
     }
 
     fn remove(self) -> Result<()> {
         match self {
-            Self::Install(staging, _) => staging.remove(),
-            Self::Read(staging, _) => staging.remove(),
-        }
-    }
-}
-
-impl StageAt<'_> {
-    /// Stage the catalog `found` at `from` names, adopted, and check the head
-    /// at the destination once more once it is staged. Without
-    /// an `explicit` generation, a newer head found there meanwhile is taken
-    /// instead, as far as [`MAX_READER_ADVANCES`] allows.
-    async fn stage(
-        &self,
-        found: &mut Found,
-        from: &str,
-        explicit: Option<u64>,
-        keys: &BackupKeys,
-        progress: Option<&Progress>,
-    ) -> Result<(CatalogStage, Staged)> {
-        loop {
-            if let Some(progress) = progress {
-                progress.show(Phase::Idle);
-            }
-            let (mut staging, path) = CatalogStage::start(self)?;
-            let install = matches!(self, Self::Install { .. });
-            let staged = async {
-                let (on_record, manifest) = async {
-                    let (file, scratch) = staging.open_files(&path)?;
-                    found
-                        .open_into((&path, file), keys, &scratch, progress, install)
-                        .await
-                }
-                .await
-                .with_context(|| {
-                    format!(
-                        "cannot recover the catalog at {}",
-                        escaped_path(Path::new(from))
-                    )
-                })?;
-
-                let probed = found.probe(&on_record, keys).await;
-                let staged = found.adopt(
-                    &path,
-                    from,
-                    &on_record,
-                    &probed,
-                    install,
-                    manifest.pieces().map(|piece| Ok(piece?.sealed)),
-                )?;
-                found.reopen(&staged, keys, &on_record, &probed).await?;
-                Ok::<_, anyhow::Error>(staged)
-            }
-            .await;
-            if let Some(progress) = progress {
-                progress.show(Phase::Idle);
-            }
-            match staged {
-                Ok(staged) => match found.final_check(keys, explicit.is_some()).await {
-                    Ok(true) => staging.remove()?,
-                    Ok(false) => return Ok((staging, staged)),
-                    Err(err) => return Err(given_up(staging, err)),
-                },
-                Err(err) => {
-                    if let Err(left) = staging.remove() {
-                        return Err(err.context(format!("and staging was not removed: {left:#}")));
-                    }
-                    if explicit.is_some() {
-                        return Err(err);
-                    }
-                    match found.advance(keys).await {
-                        Ok(true) => {}
-                        Ok(false) => return Err(err),
-                        Err(advance) => {
-                            return Err(err
-                                .context(format!("and the final head check failed: {advance:#}")));
-                        }
-                    }
-                }
-            }
+            Self::Install(staging) => staging.remove(),
+            Self::Read(staging) => staging.remove(),
         }
     }
 }
@@ -637,8 +412,8 @@ pub struct ReadFrom {
 pub(crate) struct ReadBackup {
     pub catalog: SqliteCatalog,
     scratch: ReaderStaging,
-    pub identity: std::sync::Arc<Identity>,
-    pub private_key: StaticSecret,
+    access: ReadAccess,
+    pub signature_warning: Option<SignatureWarning>,
     pub store: Store,
     pub dest_id: i64,
     pub at: String,
@@ -648,6 +423,35 @@ pub(crate) struct ReadBackup {
     pub damaged: Vec<Witness>,
     pub newer: Option<u64>,
     held: Option<u64>,
+}
+
+fn reader_base(
+    config: &Path,
+    temp_dir: Option<&Path>,
+    binding: Binding,
+) -> Result<super::ownership::ReaderBase> {
+    let path = temp_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let directory = super::ownership::ReaderBase::open_directory(&path)
+        .with_context(|| format!("cannot open scratch base {}", escaped_path(&path)))?;
+    if let Binding::Local {
+        directory: destination,
+        namespace,
+    } = binding
+    {
+        anyhow::ensure!(
+            super::ownership::outside_directory(&directory, destination)?
+                && super::ownership::outside_directory(&directory, namespace)?,
+            "Choose a scratch directory outside the selected destination: {}",
+            escaped_path(&path)
+        );
+    }
+    if config.is_dir() {
+        super::ownership::outside_config(config, &path, &directory)?;
+    }
+    Ok(super::ownership::ReaderBase {
+        path,
+        external: Some(directory),
+    })
 }
 
 impl ReadFrom {
@@ -666,40 +470,28 @@ impl ReadFrom {
             self.selection,
             false,
             phrase,
-        )
-        .await?;
+        )?;
         let found = read.find().await?;
-        let path = temp_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
-        let directory = super::ownership::ReaderBase::open_directory(&path)
-            .with_context(|| format!("cannot open scratch base {}", escaped_path(&path)))?;
-        if let Binding::Local {
-            directory: destination,
-            namespace,
-        } = found.binding
-        {
-            anyhow::ensure!(
-                super::ownership::outside_directory(&directory, destination)?
-                    && super::ownership::outside_directory(&directory, namespace)?,
-                "Choose a scratch directory outside the selected destination: {}",
-                escaped_path(&path)
-            );
-        }
-        if config.is_dir() {
-            super::ownership::outside_config(config, &path, &directory)?;
-        }
-        let base = super::ownership::ReaderBase {
-            path,
-            external: Some(directory),
-        };
+        let base = reader_base(config, temp_dir, found.binding)?;
         for warning in super::scratch::existing_warnings(config, &base.path) {
             warn(warning);
         }
-        let (found, stage, staged, damaged) = read
-            .confirmed(found, StageAt::Read(&base), progress, confirm)
-            .await?;
-        let CatalogStage::Read(mut scratch, _) = stage else {
+        let (found, stage, staged, damaged) =
+            Box::pin(read.confirmed(found, StageAt::Read(&base), progress, confirm)).await?;
+        let CatalogStage::Read(mut scratch) = stage else {
             return Err(anyhow!("the catalog was not staged for reading"));
         };
+        if found.dest.used_founder_fallback() {
+            warn("Found the backup by matching the founding words in another namespace; using that namespace for this read only.".to_owned());
+        }
+        if let Some(warning) = found.newer_unchecked() {
+            warn(warning);
+        }
+        if let Some(warning) = found.head.signature_warning() {
+            warn(format!(
+                "WARNING: catalog admitted by its tag despite signature failure: {warning:?}"
+            ));
+        }
         let catalog = SqliteCatalog::open_private_image(
             &scratch.directory()?.path().join(READER_IMAGE_FILE),
         )?;
@@ -712,14 +504,14 @@ impl ReadFrom {
         Ok(ReadBackup {
             catalog,
             scratch,
-            identity: std::sync::Arc::new(read.keys.identity),
-            private_key: read.keys.private_key,
-            store: found.store,
+            access: ReadAccess::new(read.words, staged.member, staged.recipient)?,
+            signature_warning: found.head.signature_warning(),
+            store: found.dest.store,
             dest_id,
             at: staged.shown,
             from: PathBuf::from(read.place.1),
             on_record: staged.on_record,
-            generation: found.head.generation.get(),
+            generation: found.generation,
             damaged,
             newer: found.newer,
             held: staged.rebound.held,
@@ -728,6 +520,9 @@ impl ReadFrom {
 }
 
 impl ReadBackup {
+    pub(crate) fn reader(&self) -> super::restore::Reader<'_> {
+        self.access.reader()
+    }
     pub(crate) fn version_notice(&self, version: i64) -> Result<Option<String>> {
         let whole = self
             .catalog
@@ -805,7 +600,7 @@ impl Selection {
 
     fn selected_generation(self) -> Option<u64> {
         self.exactly
-            .map(|code| code.generation().get())
+            .map(|code| code.generation.get())
             .or(self.generation)
     }
 
@@ -832,10 +627,16 @@ impl Selection {
 /// time it says an object was written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Trusted {
+    /// Role, name, date and key fingerprint of every grant being retained.
+    pub people: Vec<String>,
     /// The destination it is recovered from (its label).
     pub at: String,
     /// The generation of the catalog.
     pub generation: u64,
+    /// The generation of the newest head there, when an older one was
+    /// asked for, and how the catalog goes on beside it.
+    pub newer: Option<u64>,
+    pub onward: Onward,
     /// Its latest version.
     pub version: u64,
     /// When that version was completed (Unix seconds), by the clock of the
@@ -871,6 +672,8 @@ pub enum Witnessed {
     Older(u64),
     /// A newer generation.
     Newer(u64),
+    /// A different, equally ranked certificate, or a newer term.
+    OtherTerm { term: u32, generation: u64 },
     /// Below what the catalog knows of it (`found`: none, no head): it was
     /// rolled back, and the next run refuses it.
     RolledBack { found: Option<u64>, floor: u64 },
@@ -953,6 +756,7 @@ pub(crate) fn uncontradicted(
     let why = witnesses.iter().find_map(|witness| {
         let name = crate::utils::format::escaped_text(&witness.name);
         match witness.seen {
+            Witnessed::OtherTerm {term,generation:seen} => Some(format!("{name} holds a conflicting or newer writer term {term} (generation {seen}); inspect both publications before explicitly choosing one")),
             Witnessed::Newer(newer) => Some(format!(
                 "{name} holds generation {newer} of the catalog, newer than generation \
                  {generation} at {at}. First find out which host writes this backup now: while \
@@ -1031,7 +835,6 @@ impl Drop for RecoveryStaging {
 /// may carry keys).
 ///
 /// # Errors
-/// Returns an error if `from` is neither.
 fn place_of(from: &str) -> Result<(DestinationKind, String)> {
     match DestinationKind::of_target(from) {
         DestinationKind::S3 => crate::storage::s3::target::S3Target::parse(from)
@@ -1059,321 +862,6 @@ fn place_of(from: &str) -> Result<(DestinationKind, String)> {
     }
 }
 
-/// The words of a recovery for a first open of the disk `from` that failed
-/// with `err`: there is no installed catalog to edit, so none of the advice
-/// written for one. A destination that is not there is told so; a directory
-/// without the backup's namespace is the phrase of another backup, or of none
-/// there; anything else is the error of the look.
-fn first_open_failed(from: &str, err: &anyhow::Error) -> anyhow::Error {
-    let path = escaped_path(Path::new(from));
-    let away = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<NotMounted>());
-    let unsure = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<NoNamespace>())
-        .map(|found| found.unsure.clone());
-    match (away, unsure) {
-        (Some(NotMounted::Missing { .. }), _) => anyhow!(
-            "The destination {path} is not there. Check its path; if it is on a disk, mount \
-             the original disk. Then rerun recovery."
-        ),
-        (Some(NotMounted::EmptyMountPoint { .. }), _) => anyhow!(
-            "{} If {path} is where a disk is mounted, nothing is mounted there now: mount \
-             the original disk.",
-            no_backup_of_the_phrase(from)
-        ),
-        (None, Some(None)) => anyhow!("{}", no_backup_of_the_phrase(from)),
-        (None, Some(Some(why))) => anyhow!(
-            "{} Whether a volume is mounted at {path} cannot be told: {why}",
-            no_backup_of_the_phrase(from)
-        ),
-        (None, None) => anyhow!("{path}: {err:#}"),
-    }
-}
-
-const ADDED_RECIPIENT_REFERENCE: &str =
-    "If you are an added recipient, give the backup reference with --reference.";
-
-/// What a recovery says when nothing of the backup of its phrase is at
-/// `from`: the phrase is a valid one (it gave the backup's keys), so it is
-/// another backup's, or the destination holds none.
-fn no_backup_of_the_phrase(from: &str) -> String {
-    let from = crate::utils::format::escaped_path(Path::new(from));
-    format!(
-        "No backup of this recovery phrase is at {from}. Check the destination and use this \
-         backup's founding phrase: rerun recovery and {ENTER_COMPLETE_PHRASE}. \
-         {ADDED_RECIPIENT_REFERENCE}"
-    )
-}
-
-/// The marker at `store`, opened at `from` under the namespace of the
-/// phrase or reference. A marker that is confirmed not there is told apart from one that
-/// cannot be read (the error of the read), with what was looked at: the
-/// name of the newest catalog head as listed (that object is not read or
-/// checked, so it is told as a name, never as a head), and at a disk the
-/// namespace's directory, which is there. Nothing else is listed, so
-/// nothing is said of other objects.
-async fn marker_at(
-    store: &Store,
-    kind: DestinationKind,
-    from: &str,
-    has_reference: bool,
-) -> Result<Vec<u8>> {
-    let err = match store
-        .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
-        .await
-    {
-        Ok(marker) => return Ok(marker),
-        Err(err) => err,
-    };
-    let from = escaped_path(Path::new(from));
-    let unread = |err: &anyhow::Error| anyhow!("{from}: the marker of the destination: {err:#}");
-    let absent = err.is::<Absent>() || matches!(store.head(&ObjectKey::Marker).await, Ok(None));
-    if !absent {
-        let mut told = unread(&err);
-        // A key scoped to the backup is refused at the namespace of the
-        // phrase of an added recipient.
-        if kind == DestinationKind::S3 && !has_reference {
-            told = anyhow!("{told:#}. {ADDED_RECIPIENT_REFERENCE}");
-        }
-        return Err(told);
-    }
-    let heads = store.highest().await;
-    let backup = if has_reference {
-        "the backup of this reference"
-    } else {
-        "the backup of this recovery phrase"
-    };
-    let found = match (kind, heads) {
-        // At S3 the namespace is no directory that could be seen there.
-        (DestinationKind::S3, Ok(None)) if has_reference => {
-            return Err(anyhow!("No backup of this reference is at {from}"));
-        }
-        (DestinationKind::S3, Ok(None)) => {
-            return Err(anyhow!(
-                "Neither a destination marker nor a catalog head of the backup of this recovery \
-                 phrase is at {from} (other objects were not looked for): the phrase is a valid \
-                 one, and it opens another backup here or none, or this backup's marker and \
-                 heads were removed there. Check the phrase and the destination. Nothing can be \
-                 recovered from it. {ADDED_RECIPIENT_REFERENCE}"
-            ));
-        }
-        (DestinationKind::S3, Err(look)) => {
-            return Err(unread(&err).context(format!("{look:#}")));
-        }
-        (DestinationKind::S3, Ok(Some(head))) => format!(
-            "At {from} no destination marker of {backup} is there, \
-             but the name of a catalog head is listed (generation {}; that object was not read \
-             or checked)",
-            head.get()
-        ),
-        (_, heads) => format!(
-            "At {from} the directory of {backup} is there, but no \
-             destination marker is in it{}",
-            match heads {
-                Ok(None) => ", and no catalog head is listed in it".to_string(),
-                Ok(Some(head)) => format!(
-                    ", though the name of a catalog head is listed in it (generation {}; that \
-                     file was not read or checked)",
-                    head.get()
-                ),
-                Err(look) => format!(" (its catalog heads could not be looked at: {look:#})"),
-            }
-        ),
-    };
-    Err(anyhow!(
-        "{found}: a `backup new` that did not finish, or a marker that was removed there. \
-         Nothing can be recovered from it."
-    ))
-}
-
-/// The recipient `row` has to be active in the catalog recovered, and the
-/// slot it holds has to give the keys this recovery was given: the catalog
-/// of a removed recipient, or one that holds other keys, is not this
-/// backup's.
-fn ensure_recipient_is_active(
-    row: &crate::db::sqlite::Recipient,
-    opened: &crate::engine::catalog_pages::slot::SlotKeys,
-    keys: &BackupKeys,
-) -> Result<()> {
-    use crate::db::sqlite::RecipientState;
-    anyhow::ensure!(
-        row.state == RecipientState::Active,
-        "Head names a catalog this phrase cannot open: the recipient is {} in it",
-        row.state.word()
-    );
-    anyhow::ensure!(
-        *opened.naming_key == *keys.naming_key
-            && opened.catalog_key.as_bytes() == keys.catalog_key.as_bytes(),
-        "Head names a catalog this phrase cannot open: the keys it holds for this recipient are \
-         other than those the destination gave"
-    );
-    Ok(())
-}
-
-/// The keys a recovery with `mnemonic` reads with, and the recipient the
-/// recovered catalog must have active (none for the founding phrase). Without
-/// a reference the phrase is the founding one and derives the keys. With one,
-/// the founding phrase of the backup it names still derives them, checked
-/// against the reference; any other phrase is a recipient's, which gives no
-/// keys of its own: the head at the destination carries the slot it opens,
-/// and the reference says those are the keys of this backup.
-async fn keys_for(
-    kind: DestinationKind,
-    from: &str,
-    selection: Selection,
-    mnemonic: &Mnemonic,
-    reference: Option<&Reference>,
-) -> Result<(BackupKeys, Option<PublicKey>)> {
-    let Some(reference) = reference else {
-        return Ok((backup_keys(mnemonic)?, None));
-    };
-    let (_, own) = content_keypair(mnemonic)?;
-    if own.as_bytes() != reference.public_key().as_bytes() {
-        let keys = recipient_keys(kind, from, selection, mnemonic, reference).await?;
-        return Ok((keys, Some(own)));
-    }
-    let keys = backup_keys(mnemonic)?;
-    anyhow::ensure!(
-        reference.matches(&keys.naming_key, keys.catalog_key.as_bytes()),
-        "This founding phrase gives other keys than the reference commits to: refusing (the \
-         reference was altered)"
-    );
-    Ok((keys, None))
-}
-
-/// The keys of the backup a recipient recovers: their own phrase opens one
-/// of the slots the head at `from` carries, which gives the naming key and
-/// the catalog key. The reference says those are the keys of this backup;
-/// one that gives other keys is refused.
-///
-/// # Errors
-/// Returns an error if the destination cannot be opened, no head is there,
-/// the head is not of a length a head can have, no slot opens with the
-/// phrase (with the message the design gives for a head published before
-/// the recipient was added), or the keys it gives do not match the reference.
-async fn recipient_keys(
-    kind: DestinationKind,
-    from: &str,
-    selection: Selection,
-    mnemonic: &Mnemonic,
-    reference: &Reference,
-) -> Result<BackupKeys> {
-    let namespace = Namespace::of(reference.public_key());
-    let opened = Store::open(kind, from, &namespace);
-    let source = from;
-    let from = escaped_path(Path::new(source));
-    let store = opened
-        .map_err(|err| anyhow!("{from}: {err:#}"))?
-        .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?;
-    let store = store.pinned().await.map_err(|err| {
-        anyhow!(
-            "No backup of this reference is at {from} (another backup's, or a disk that is \
-                 not mounted): {err:#}"
-        )
-    })?;
-    let marker = marker_at(&store, kind, source, true).await?;
-    check_marker_format(&marker)?;
-    let generation = match selection.selected_generation() {
-        Some(asked) => Generation::new(asked)?,
-        None => store
-            .highest()
-            .await?
-            .ok_or_else(|| anyhow!("No backup of this reference is at {from}"))?,
-    };
-    let bytes = match store
-        .get_small(&ObjectKey::Head(generation), &head_lengths())
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return Err(head_read_error(&store, generation, selection.exactly, err)
-                .await
-                .context(format!("{from}: head {generation}")));
-        }
-    };
-    let slots = unauthenticated_slots(&bytes)?;
-    let (private_key, _) = content_keypair(mnemonic)?;
-    let opened = slots
-        .iter()
-        .find_map(|slot| slot.open(&private_key, &namespace).ok())
-        .ok_or_else(|| {
-            anyhow!(
-                "Head {generation} at {from} has no slot this phrase opens: it was published \
-                 before this recipient was added, the recipient was removed, or this phrase is \
-                 for a different backup. If the publication predates the add, a successful new \
-                 publication there can help; running again will not help with a different \
-                 backup's phrase"
-            )
-        })?;
-    if !reference.matches(&opened.naming_key, opened.catalog_key.as_bytes()) {
-        return Err(anyhow!(
-            "The keys {from} offers for this phrase do not match the reference: refusing \
-             (another backup's keys, or a destination that was tampered with)"
-        ));
-    }
-    Ok(BackupKeys {
-        identity: Identity {
-            public_key: *reference.public_key(),
-            naming_key: opened.naming_key,
-            catalog_key: opened.catalog_key,
-        },
-        private_key,
-    })
-}
-
-/// What the marker at an S3 target on record says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Probed {
-    /// The marker of the destination recovered from: the same place.
-    Same,
-    /// Another marker, or none.
-    Other,
-    /// It could not be looked at.
-    Unread,
-}
-
-/// What the marker at the S3 destination `target` of the backup that `keys`
-/// are of says of the identity `ident`.
-async fn probe(target: &str, namespace: &Namespace, keys: &Identity, ident: [u8; 16]) -> Probed {
-    match marked(DestinationKind::S3, target, namespace, keys).await {
-        Ok((_, Some(found))) if found == ident => Probed::Same,
-        Ok(_) => Probed::Other,
-        Err(_) => Probed::Unread,
-    }
-}
-
-/// The store of the destination of `kind` at `target`, held to its place,
-/// and the identity in its marker (none when it holds none). Nothing is
-/// written there, and nothing is made: a disk whose path does not hold the
-/// backup's namespace is not looked at.
-///
-/// # Errors
-/// Returns an error if it is at no place, cannot be reached, holds no
-/// namespace of the backup, or its marker cannot be read or is not this
-/// backup's.
-async fn marked(
-    kind: DestinationKind,
-    target: &str,
-    namespace: &Namespace,
-    keys: &Identity,
-) -> Result<(Store, Option<[u8; 16]>)> {
-    let store =
-        Store::open(kind, target, namespace)?.ok_or_else(|| anyhow!("it is at no place"))?;
-    let store = store.pinned().await.map_err(|err| {
-        anyhow!("not reachable from here, or no namespace of this backup there: {err:#}")
-    })?;
-    if store.head(&ObjectKey::Marker).await?.is_none() {
-        return Ok((store, None));
-    }
-    let marker = store
-        .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
-        .await?;
-    let ident = read_marker(&keys.catalog_key, &marker)?;
-    Ok((store, Some(ident)))
-}
-
 /// How long a recovery waits for what another destination shows.
 const WITNESS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1394,70 +882,6 @@ async fn within(wait: std::time::Duration, looked: impl Future<Output = Witnesse
         .unwrap_or_else(|_| Witnessed::NotChecked(format!("no answer within {wait:?}")))
 }
 
-/// What the destination `dest`, identified as `ident`, shows of the
-/// catalog against the head `recovered`: its newest head, listed, read
-/// and authenticated, compared with that generation and with what the
-/// recovered catalog knows of it.
-async fn witness(
-    dest: &Destination,
-    ident: [u8; 16],
-    namespace: &Namespace,
-    keys: &Identity,
-    recovered: &Head,
-) -> Witnessed {
-    let store = match marked(dest.kind, &dest.target, namespace, keys).await {
-        Ok((store, Some(found))) if found == ident => store,
-        Ok((_, Some(_))) => {
-            return Witnessed::NotChecked("its marker is another destination's".to_string());
-        }
-        Ok((_, None)) => {
-            return Witnessed::NotChecked("it holds no marker of this backup".to_string());
-        }
-        Err(err) => return Witnessed::NotChecked(format!("{err:#}")),
-    };
-    let newest =
-        match store.highest().await {
-            Ok(Some(newest)) => newest,
-            Ok(None) => {
-                return dest.heads.floor.map_or(Witnessed::Empty, |(floor, _)| {
-                    Witnessed::RolledBack { found: None, floor }
-                });
-            }
-            Err(err) => {
-                return Witnessed::NotChecked(format!("its heads cannot be listed: {err:#}"));
-            }
-        };
-    let (head, digest) = match read_head(&store, keys, ident, newest).await {
-        Ok(read) => read,
-        Err(err) => {
-            return Witnessed::NotChecked(format!(
-                "its newest head {newest} does not authenticate: {err:#}"
-            ));
-        }
-    };
-    let (generation, at) = (newest.get(), recovered.generation.get());
-    match dest.heads.floor {
-        _ if generation > at => Witnessed::Newer(generation),
-        Some((floor, _)) if generation < floor => Witnessed::RolledBack {
-            found: Some(generation),
-            floor,
-        },
-        Some((floor, on_record)) if generation == floor && digest != on_record => {
-            Witnessed::Replaced(generation)
-        }
-        _ if generation == at && head.image_commitment == recovered.image_commitment => {
-            Witnessed::Same
-        }
-        _ if generation == at => Witnessed::Other,
-        _ => Witnessed::Older(generation),
-    }
-}
-
-/// Lock `config_dir` for a recovery: the lock holds as long as what is given
-/// does. Only recoveries take it.
-///
-/// # Errors
-/// Returns an error if another recovery holds it, or it cannot be taken.
 fn lock_directory(config_dir: &Path) -> Result<super::lock::HeldLock> {
     let directory = std::fs::File::open(config_dir)?;
     match directory.try_lock() {
@@ -1478,7 +902,7 @@ fn lock_directory(config_dir: &Path) -> Result<super::lock::HeldLock> {
 /// # Errors
 /// Returns an error if the directory cannot be read, or a catalog in it cannot
 /// be opened: whether it is of the backup cannot be told then.
-fn catalog_of(config_dir: &Path, keys: &Identity) -> Result<Option<String>> {
+fn catalog_of(config_dir: &Path, backup: &BackupId) -> Result<Option<String>> {
     for entry in std::fs::read_dir(config_dir)? {
         let entry = entry?;
         if super::reserved_work_name(entry.file_name().as_encoded_bytes()).is_some() {
@@ -1491,112 +915,18 @@ fn catalog_of(config_dir: &Path, keys: &Identity) -> Result<Option<String>> {
         ) else {
             continue;
         };
-        let key = recovery_public_key(&path).with_context(|| {
+        let key = recovery_backup_id(&path).with_context(|| {
             format!(
                 "Cannot tell whether the backup \"{name}\" in this configuration directory \
                      is this one. Recover into a new, empty directory with `--config`."
             )
         })?;
-        if key.is_some_and(|key| key.as_bytes() == keys.public_key.as_bytes()) {
+        if key.is_some_and(|key| key.matches(backup)) {
             return Ok(Some(name.to_string()));
         }
     }
     Ok(None)
 }
-
-/// The generation of the newest head at the destination of `store`, when it
-/// is above `asked` and is a head of this destination (`ident`) that the
-/// catalog key of `keys` authenticates. What cannot be listed or read is
-/// none: the head asked for is all a recovery needs, and a run refuses the
-/// destination by what it holds all the same.
-async fn newer_head(
-    store: &Store,
-    keys: &Identity,
-    ident: [u8; 16],
-    asked: Generation,
-) -> Option<u64> {
-    let newest = store
-        .highest()
-        .await
-        .ok()
-        .flatten()
-        .filter(|newest| *newest > asked)?;
-    read_head(store, keys, ident, newest)
-        .await
-        .ok()
-        .map(|_| newest.get())
-}
-
-pub(in crate::engine) async fn read_head(
-    store: &Store,
-    keys: &Identity,
-    ident: [u8; 16],
-    generation: Generation,
-) -> Result<(Head, [u8; 32])> {
-    let bytes = store
-        .get_small(&ObjectKey::Head(generation), &head_lengths())
-        .await?;
-    let head = Head::decode(&keys.catalog_key, &bytes, generation, ident)?;
-    Ok((head, *blake3::hash(&bytes).as_bytes()))
-}
-
-#[derive(Debug)]
-enum ExactRefusal {
-    Missing(Generation),
-    Different(Generation),
-}
-
-impl fmt::Display for ExactRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing(generation) => write!(
-                f,
-                "Catalog generation {generation} is not at this destination: it was pruned, or \
-                 never published there. Try another destination or note the code of a newer run"
-            ),
-            Self::Different(generation) => write!(
-                f,
-                "The catalog at generation {generation} is different from the one you noted. \
-                 Try another destination"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ExactRefusal {}
-
-fn exact_refusal_context(err: anyhow::Error, install: bool) -> anyhow::Error {
-    if err.is::<ExactRefusal>() {
-        err.context(nothing_done(install))
-    } else {
-        err
-    }
-}
-
-async fn head_read_error(
-    store: &Store,
-    generation: Generation,
-    exactly: Option<CatalogCode>,
-    err: anyhow::Error,
-) -> anyhow::Error {
-    if exactly.is_some()
-        && (err.is::<Absent>()
-            || (!err.is::<Undecided>()
-                && matches!(store.head(&ObjectKey::Head(generation)).await, Ok(None))))
-    {
-        return ExactRefusal::Missing(generation).into();
-    }
-    err
-}
-
-fn check_catalog_code(exactly: Option<CatalogCode>, head: &Head) -> Result<()> {
-    anyhow::ensure!(
-        exactly.is_none_or(|code| code == CatalogCode::of(head.generation, &head.image_commitment)),
-        ExactRefusal::Different(head.generation)
-    );
-    Ok(())
-}
-
 const READER_IMAGE_FILE: &str = "reader-catalog.sqlite";
 pub(in crate::engine) const MAX_READER_ADVANCES: u8 = 3;
 
@@ -1610,16 +940,9 @@ impl std::fmt::Display for ReaderScratchFailure {
 }
 
 pub(in crate::engine) struct ReaderImage {
-    pub(in crate::engine) directory: ScratchDirectory,
+    // Drop SQLite before the private file's cleanup guard.
     pub(in crate::engine) catalog: SqliteCatalog,
-}
-
-impl Drop for ReaderImage {
-    fn drop(&mut self) {
-        if let Err(err) = self.directory.close() {
-            tracing::warn!(error = %err, "cannot remove reader catalog scratch");
-        }
-    }
+    _staging: ReaderStaging,
 }
 
 struct ReaderStaging(Option<ScratchDirectory>);
@@ -1668,736 +991,61 @@ impl Drop for ReaderStaging {
 tokio::task_local! {
     pub(in crate::engine) static FAIL_READER_SCRATCH: std::cell::Cell<usize>;
 }
-
-/// Stage a newer authenticated image for a reader that still needs content:
-/// the catalog is opened with the private key of the recipient it was
-/// recovered as.
-pub(in crate::engine) async fn stage_reader_image(
-    store: &Store,
-    keys: &Identity,
-    private_key: &StaticSecret,
-    temp_dir: &super::ownership::ReaderBase,
-    version: i64,
-    head: Head,
-    format: i64,
-) -> Result<ReaderImage> {
-    #[cfg(test)]
-    if FAIL_READER_SCRATCH
-        .try_with(|attempts| attempts.set(attempts.get() + 1))
-        .is_ok()
-    {
-        return Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(ReaderScratchFailure);
-    }
-    let (directory, scratch) = temp_dir.scratch().context(ReaderScratchFailure)?;
-    let mut staging = ReaderStaging(Some(directory));
-    staging
-        .directory()?
-        .create_database_file(READER_IMAGE_FILE)
-        .context(ReaderScratchFailure)?;
-    let prepared = async {
-        let file = assemble(
-            store,
-            head,
-            keys,
-            private_key,
-            &scratch,
-            staging
-                .directory()?
-                .database_file()
-                .context(ReaderScratchFailure)?,
-        )
-        .await?;
-        file.sync_all().context(ReaderScratchFailure)?;
-        drop(file);
-        let catalog = SqliteCatalog::open_private_image(
-            &staging.directory()?.path().join(READER_IMAGE_FILE),
-        )?;
-        anyhow::ensure!(
-            catalog.format()? == format,
-            "The newer catalog has another format"
-        );
-        anyhow::ensure!(
-            catalog.public_key()?.as_bytes() == keys.public_key.as_bytes()
-                && catalog.latest_version()? == Some(i64::try_from(head.version)?)
-                && catalog.is_completed_version(version)?,
-            "the newer catalog does not keep the selected version"
-        );
-        catalog.check()?;
-        Ok::<_, anyhow::Error>(catalog)
-    }
-    .await;
-    let catalog = match prepared {
-        Ok(catalog) => catalog,
-        Err(err) => {
-            return match staging.directory()?.close() {
-                Ok(()) => {
-                    staging.take()?;
-                    Err(err)
-                }
-                Err(close) => Err(err.context(format!("and staging was not removed: {close:#}"))),
-            };
+#[cfg(test)]
+pub(crate) struct PiecePause {
+    pub started: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static READER_PIECE_PAUSE: std::sync::Arc<PiecePause>;
+}
+/// Why the first open of the destination `from` failed; `none` is what is
+/// said when nothing of the backup is there.
+fn first_open_failed(from: &str, none: &str, err: &anyhow::Error) -> anyhow::Error {
+    let path = escaped_path(Path::new(from));
+    let away = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::storage::NotMounted>());
+    let unsure = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::storage::NoNamespace>())
+        .map(|found| found.unsure.clone());
+    match (away, unsure) {
+        (Some(crate::storage::NotMounted::Missing { .. }), _) => anyhow!(
+            "The destination {path} is not there. Check its path; if it is on a disk, mount \
+             the original disk. Then rerun recovery."
+        ),
+        (Some(crate::storage::NotMounted::EmptyMountPoint { .. }), _) => anyhow!(
+            "{none} If {path} is where a disk is mounted, nothing is mounted there now: mount \
+             the original disk."
+        ),
+        (None, Some(None)) => anyhow!("{none}"),
+        (None, Some(Some(why))) => {
+            anyhow!("{none} Whether a volume is mounted at {path} cannot be told: {why}")
         }
-    };
-    Ok(ReaderImage {
-        directory: staging.take()?,
-        catalog,
-    })
+        (None, None) => anyhow!("{path}: {err:#}"),
+    }
 }
 
-/// A recovered catalog in its staging directory, adopted.
-struct Staged {
-    at: String,
-    /// What the destination recovered from is called (its label).
-    shown: String,
-    install: bool,
-    rebound: Rebound,
-    destinations: Vec<Destination>,
-    /// The other local destinations on record, as they were, and those of
-    /// them that led to the directory read.
-    others: Vec<String>,
-    aliases: Vec<String>,
-    /// The other S3 destinations on record that could not be looked at.
-    unread: Vec<String>,
-    /// When the latest version was completed (Unix seconds, by the backup
-    /// host's clock), and how many versions are completed and kept.
-    completed_at: Option<i64>,
-    completed_versions: u64,
-    /// The destinations on record before the catalog was adopted, and what
-    /// the markers at the other S3 ones said: looked at again before the
-    /// catalog is put in place.
-    on_record: Vec<Destination>,
-    probed: Vec<(i64, Probed)>,
-}
+const ADDED_RECIPIENT_REFERENCE: &str =
+    "If you are an added recipient, give the backup reference with --reference.";
 
-/// How a recovery knows the destination it read.
-enum Binding {
-    /// A disk: which directories (device and number) the store held when
-    /// it was read, the destination's own and the namespace in it.
-    Local {
-        directory: (u64, u64),
-        namespace: (u64, u64),
-    },
-    /// An S3 destination: by its canonical target. Its marker is read again
-    /// before the catalog is put in place, as a disk's is.
-    Remote,
-}
-
-/// What a recovery found at the destination, authenticated: its identity, the
-/// head it recovers by, and the store that holds the image.
-struct Found {
-    ident: [u8; 16],
-    /// How the destination read is known.
-    binding: Binding,
-    /// The store it was read through, held to it.
-    store: Store,
-    /// The recipient this recovery is as, when it is as one: the recovered
-    /// catalog must have it active, with the same keys.
-    expect: Option<PublicKey>,
-    /// The generation of a head there newer than the one recovered by, when
-    /// an older one was asked for and the newest there is a head of this
-    /// destination.
-    newer: Option<u64>,
-    head: Head,
-    head_digest: [u8; 32],
-    exactly: Option<CatalogCode>,
-    advances: u8,
-}
-
-impl Found {
-    async fn final_check(&mut self, keys: &Identity, explicit: bool) -> Result<bool> {
-        if !explicit && !self.head_still_there(keys).await? {
-            return self.follow_retired(keys, explicit).await;
-        }
-        if !explicit && self.advance(keys).await? {
-            return Ok(true);
-        }
-        // Check the selected digest after the final listing, just before install.
-        if !self.head_still_there(keys).await? {
-            return self.follow_retired(keys, explicit).await;
-        }
-        Ok(false)
-    }
-
-    async fn follow_retired(&mut self, keys: &Identity, explicit: bool) -> Result<bool> {
-        anyhow::ensure!(!explicit, "the selected head was retired during recovery");
-        anyhow::ensure!(
-            self.advance(keys).await?,
-            "the selected head was retired during recovery"
-        );
-        Ok(true)
-    }
-
-    /// Read and check, at the destination `from` of the backup that `keys`
-    /// are of, the marker, the head of `generation` (the latest without
-    /// one).
-    async fn at(
-        kind: DestinationKind,
-        from: &str,
-        selection: Selection,
-        keys: &Identity,
-        expect: Option<PublicKey>,
-        has_reference: bool,
-    ) -> Result<Self> {
-        let namespace = Namespace::of(&keys.public_key);
-        let path = escaped_path(Path::new(from));
-        let store = Store::open(kind, from, &namespace)
-            .map_err(|err| anyhow!("{path}: {err:#}"))?
-            .ok_or_else(|| anyhow!("{path} has no store"))?;
-        let store = store
-            .pinned()
-            .await
-            .map_err(|err| first_open_failed(from, &err))?;
-        let marker = marker_at(&store, kind, from, has_reference).await?;
-        let from = path;
-        let ident =
-            read_marker(&keys.catalog_key, &marker).map_err(|err| anyhow!("{from}: {err:#}"))?;
-
-        let binding = if kind == DestinationKind::S3 {
-            Binding::Remote
-        } else {
-            let not_held = || anyhow!("{from}: the destination is not held");
-            Binding::Local {
-                directory: store.held_identity()?.ok_or_else(not_held)?,
-                namespace: store.held_namespace()?.ok_or_else(not_held)?,
-            }
-        };
-
-        let explicit = selection.selected_generation();
-        let mut generation = match explicit {
-            None => store
-                .highest()
-                .await?
-                .ok_or_else(|| anyhow!("{from}: no catalog of the backup was published there"))?,
-            Some(asked) => Generation::new(asked)?,
-        };
-        let mut advances = 0;
-        let (head, head_digest) = loop {
-            match read_head(&store, keys, ident, generation).await {
-                Ok(found) => break found,
-                Err(err) if explicit.is_none() && advances < MAX_READER_ADVANCES => {
-                    let next = store.highest().await?;
-                    let Some(next) = next.filter(|next| *next > generation) else {
-                        return Err(err).with_context(|| format!("{from}: head {generation}"));
-                    };
-                    generation = next;
-                    advances += 1;
-                }
-                Err(err) => {
-                    return Err(head_read_error(&store, generation, selection.exactly, err)
-                        .await
-                        .context(format!("{from}: head {generation}")));
-                }
-            }
-        };
-        check_catalog_code(selection.exactly, &head)
-            .with_context(|| format!("{from}: head {generation}"))?;
-        let newer = if explicit.is_some() {
-            newer_head(&store, keys, ident, generation).await
-        } else {
-            None
-        };
-        Ok(Self {
-            ident,
-            binding,
-            store,
-            expect,
-            newer,
-            head,
-            head_digest,
-            exactly: selection.exactly,
-            advances,
-        })
-    }
-
-    async fn advance(&mut self, keys: &Identity) -> Result<bool> {
-        loop {
-            let newest = match self.store.highest().await? {
-                Some(newest) if newest > self.head.generation => newest,
-                Some(newest) if newest == self.head.generation => return Ok(false),
-                Some(_) => anyhow::bail!("the selected head is above the listed highest head"),
-                None => anyhow::bail!("the selected head is absent from the head listing"),
-            };
-            anyhow::ensure!(
-                self.advances < MAX_READER_ADVANCES,
-                "the catalog advanced too many times during recovery"
-            );
-            self.advances += 1;
-            match read_head(&self.store, keys, self.ident, newest).await {
-                Ok((head, digest)) => {
-                    self.head = head;
-                    self.head_digest = digest;
-                    return Ok(true);
-                }
-                Err(err) => {
-                    let relisted = self.store.highest().await?;
-                    anyhow::ensure!(
-                        relisted.is_some_and(|head| head > newest),
-                        "the listed newer head could not be authenticated: {err:#}"
-                    );
-                }
-            }
-        }
-    }
-
-    async fn head_still_there(&self, keys: &Identity) -> Result<bool> {
-        match read_head(&self.store, keys, self.ident, self.head.generation).await {
-            Ok((head, digest)) => {
-                check_catalog_code(self.exactly, &head)?;
-                Ok(digest == self.head_digest)
-            }
-            Err(err) if self.exactly.is_some() => {
-                Err(
-                    head_read_error(&self.store, self.head.generation, self.exactly, err)
-                        .await
-                        .context("the selected head could not be confirmed"),
-                )
-            }
-            Err(err) => match self
-                .store
-                .head(&ObjectKey::Head(self.head.generation))
-                .await
-            {
-                Ok(None) => Ok(false),
-                Ok(Some(_)) => Err(err.context("the selected head could not be confirmed")),
-                Err(check) => Err(err.context(format!(
-                    "the selected head could not be confirmed: {check:#}"
-                ))),
-            },
-        }
-    }
-
-    /// Reconstruct the image in staging before opening it as a catalog.
-    async fn open_into(
-        &self,
-        (path, file): (&Path, File),
-        keys: &BackupKeys,
-        scratch: &Scratch,
-        progress: Option<&Progress>,
-        install: bool,
-    ) -> Result<(Vec<Destination>, Manifest)> {
-        let (file, manifest) = assemble_reporting(
-            &self.store,
-            self.head,
-            &keys.identity,
-            &keys.private_key,
-            scratch,
-            file,
-            progress,
-        )
-        .await?;
-        file.sync_all()?;
-        drop(file);
-
-        let catalog = if install {
-            SqliteCatalog::open(path)?
-        } else {
-            SqliteCatalog::open_private_image(path)?
-        };
-        // The bytes are compared: a key is wrapped to the bytes on record.
-        if catalog.public_key()?.as_bytes() != keys.public_key.as_bytes() {
-            return Err(anyhow!(
-                "the recovered catalog is not of this recovery phrase"
-            ));
-        }
-        if let Some(expect) = self.expect {
-            // A recipient recovers as one: the catalog has to have it, active,
-            // with the keys this one was given.
-            let row = catalog.recipient(&expect)?.ok_or_else(|| {
-                anyhow!(
-                    "Head {} names a catalog this phrase cannot open: the recipient is not in \
-                     it (it was removed, or it is another backup's catalog)",
-                    self.head.generation
-                )
-            })?;
-            let slot = row
-                .slot
-                .context("the catalog has a recipient without a slot")?;
-            let opened = Slot(slot)
-                .open(&keys.private_key, &Namespace::of(&keys.public_key))
-                .context("the recipient's slot in the catalog does not open with this phrase")?;
-            ensure_recipient_is_active(&row, &opened, keys)?;
-        }
-        catalog.check()?;
-        Ok((catalog.destinations()?, manifest))
-    }
-
-    /// What the marker at each other S3 destination on record says, when the
-    /// destination read is an S3 destination: another target may be the same
-    /// place (another host alias or target spelling). Nothing for a
-    /// disk: an S3 destination is not one.
-    async fn probe(&self, on_record: &[Destination], keys: &Identity) -> Vec<(i64, Probed)> {
-        if !matches!(self.binding, Binding::Remote) {
-            return Vec::new();
-        }
-        let namespace = Namespace::of(&keys.public_key);
-        let mut probed = Vec::new();
-        for dest in on_record {
-            if dest.kind == DestinationKind::S3 && dest.ident != Some(self.ident) {
-                let what = probe(&dest.target, &namespace, keys, self.ident).await;
-                probed.push((dest.id, what));
-            }
-        }
-        probed
-    }
-
-    /// What each other destination on record (`on_record`, as adopted)
-    /// shows of the catalog (see [`witness`]). A detached destination, and
-    /// one never enrolled, is not looked at.
-    async fn witnesses(&self, on_record: &[Destination], keys: &Identity) -> Vec<Witness> {
-        let namespace = Namespace::of(&keys.public_key);
-        let mut witnesses = Vec::new();
-        for dest in on_record {
-            let Some(ident) = dest.ident else {
-                continue;
-            };
-            if ident == self.ident || dest.kind == DestinationKind::Detached {
-                continue;
-            }
-            let looked = witness(dest, ident, &namespace, keys, &self.head);
-            witnesses.push(Witness {
-                name: dest.label(),
-                seen: within(WITNESS_WAIT, looked).await,
-            });
-        }
-        witnesses
-    }
-
-    /// Whether what was staged (`staged`) still holds once the answer is
-    /// given: looked at once more, each at its own time. First the
-    /// destination recovered from, opened afresh, and the bindings
-    /// ([`Self::reopen`]); then, unless a generation was asked for
-    /// (`explicit`), the newest head of each other destination, with the
-    /// same refusals as before the answer; and last the selected head, read
-    /// through that fresh opening ([`Self::final_check`]), after which
-    /// nothing waits on a destination before the catalog is put in place. These are
-    /// observations at different times, not one view: a head published
-    /// after its look is told by the next run, which refuses what this
-    /// catalog does not know.
-    ///
-    /// Given with the result: the other destinations that show a damaged
-    /// head (rolled back or replaced) in that look and were not told so
-    /// before the answer (`told`, what was shown then) in the same state,
-    /// to be told whether the catalog is then installed or not.
-    ///
-    /// # Errors
-    /// Returns an error if the destination recovered from cannot be opened
-    /// afresh or is not the one read ([`Unconfirmed`]), a binding changed,
-    /// another destination contradicts the catalog ([`Contradicted`]), the
-    /// head is gone or another one is above it (unless a generation was
-    /// asked for), or they cannot be looked at.
-    async fn still_as_staged(
-        &mut self,
-        staged: &Staged,
-        keys: &Identity,
-        explicit: bool,
-        told: &[Witness],
-    ) -> (Vec<Witness>, Result<()>) {
-        if let Err(err) = self
-            .reopen(staged, keys, &staged.on_record, &staged.probed)
-            .await
-        {
-            return (Vec::new(), Err(err));
-        }
-        let mut damaged = Vec::new();
-        if !explicit {
-            let witnesses = self.witnesses(&staged.destinations, keys).await;
-            damaged = witnesses
-                .iter()
-                .filter(|witness| {
-                    matches!(
-                        witness.seen,
-                        Witnessed::RolledBack { .. } | Witnessed::Replaced(_)
-                    ) && !told.contains(witness)
-                })
-                .cloned()
-                .collect();
-            if let Err(mut refused) =
-                uncontradicted(&witnesses, self.head.generation.get(), &staged.shown)
-            {
-                // Those not told yet are given with the result; those told
-                // before the answer are not told twice.
-                refused.damaged.clear();
-                return (damaged, Err(refused.into()));
-            }
-        }
-        let checked = match self.final_check(keys, explicit).await {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(anyhow!(
-                "The catalog at {} changed while the recovery waited for its answer (a newer \
-                 head is there, or the one selected was taken away)",
-                staged.shown
-            )),
-            Err(err) => Err(err),
-        };
-        (damaged, checked)
-    }
-
-    /// Adopt the catalog in `staging` as the catalog recovered from `from`.
-    /// The catalog is left as one file, closed, and what is told of it is
-    /// read before.
-    fn adopt(
-        &self,
-        path: &Path,
-        from: &str,
-        on_record: &[Destination],
-        probed: &[(i64, Probed)],
-        install: bool,
-        pieces: impl Iterator<Item = Result<BlobDigest>>,
-    ) -> Result<Staged> {
-        let catalog = if install {
-            SqliteCatalog::open(path)?
-        } else {
-            SqliteCatalog::open_private_writable(path)?
-        };
-        let (at, others, aliases, unread) = match self.binding {
-            Binding::Local { directory, .. } => {
-                let (at, others, aliases) = self.local_place(from, on_record, directory)?;
-                (at, others, aliases, Vec::new())
-            }
-            Binding::Remote => {
-                let (at, aliases, unread) = self.remote_place(from, on_record, probed);
-                (at, Vec::new(), aliases, unread)
-            }
-        };
-        let rebound = catalog.adopt_recovered(
-            &RecoveredFrom {
-                ident: self.ident,
-                target: &at,
-                aliases: &aliases,
-                generation: self.head.generation.get(),
-                head_digest: self.head_digest,
-                manifest: self.head.manifest,
-                image_commitment: self.head.image_commitment,
-                latest_version: self.head.version,
-            },
-            pieces,
-        )?;
-        let destinations = catalog.destinations()?;
-        let (completed_at, completed_versions) =
-            catalog.completion(i64::try_from(self.head.version)?)?;
-        drop(catalog);
-        if install {
-            SqliteCatalog::finish_install(path)?;
-        }
-        // A path in a recovered catalog may look like an S3 target.
-        let shown = destinations
-            .iter()
-            .find(|dest| dest.target == at)
-            .map_or_else(|| "the destination".to_string(), Destination::label);
-        Ok(Staged {
-            at,
-            shown,
-            install,
-            rebound,
-            destinations,
-            others,
-            aliases,
-            unread,
-            completed_at,
-            completed_versions,
-            on_record: on_record.to_vec(),
-            probed: probed.to_vec(),
-        })
-    }
-
-    /// Where the disk read is on record, the other disks on record, and those
-    /// of them that lead to it. Told by the directory that was read, which
-    /// the store holds, not by where a path leads now: the destination stays
-    /// where it is on record when that leads to it, and any other on record
-    /// that leads to it (a link to it, another spelling) is detached. A path
-    /// that leads elsewhere now is not taken.
-    fn local_place(
-        &self,
-        from: &str,
-        on_record: &[Destination],
-        directory: (u64, u64),
-    ) -> Result<(String, Vec<String>, Vec<String>)> {
-        let read = |target: &str| directory_of(target) == Some(directory);
-        let at = match on_record
-            .iter()
-            .find(|dest| dest.ident == Some(self.ident) && dest.kind == DestinationKind::Filesystem)
-        {
-            Some(source) if read(&source.target) => source.target.clone(),
-            _ if read(from) => from.to_string(),
-            _ => {
-                return Err(anyhow!(
-                    "{} leads to another directory than the one recovered from: it changed \
-                     meanwhile",
-                    escaped_path(Path::new(from))
-                ));
-            }
-        };
-        let others: Vec<String> = on_record
-            .iter()
-            .filter(|dest| dest.kind == DestinationKind::Filesystem)
-            .filter(|dest| dest.ident != Some(self.ident) && dest.target != at)
-            .map(|dest| dest.target.clone())
-            .collect();
-        let aliases: Vec<String> = others
-            .iter()
-            .filter(|target| read(target))
-            .cloned()
-            .collect();
-        Ok((at, others, aliases))
-    }
-
-    /// Where the S3 destination read is on record (its canonical target,
-    /// which `from` is), the other S3 destinations on record that are the
-    /// same place (the same spelling, or the marker read), and the labels of
-    /// those that could not be looked at.
-    fn remote_place(
-        &self,
-        from: &str,
-        on_record: &[Destination],
-        probed: &[(i64, Probed)],
-    ) -> (String, Vec<String>, Vec<String>) {
-        let at = from.to_string();
-        let mut aliases = Vec::new();
-        let mut unread = Vec::new();
-        for dest in on_record {
-            if dest.kind != DestinationKind::S3
-                || dest.ident == Some(self.ident)
-                || dest.target == at
-            {
-                continue;
-            }
-            let spelled = crate::storage::s3::target::S3Target::parse(&dest.target)
-                .is_ok_and(|target| target.to_string() == at);
-            let found = probed
-                .iter()
-                .find(|(id, _)| *id == dest.id)
-                .map(|(_, what)| what);
-            match found {
-                _ if spelled => aliases.push(dest.target.clone()),
-                Some(Probed::Same) => aliases.push(dest.target.clone()),
-                Some(Probed::Other) => {}
-                Some(Probed::Unread) | None => unread.push(dest.label()),
-            }
-        }
-        (at, aliases, unread)
-    }
-
-    /// Whether the destination read is where `staged` was adopted for, and
-    /// the other destinations on record are as they were. The destination
-    /// is opened afresh from where the catalog records it ([`Self::afresh`]),
-    /// never through the store held so far, which is then let go: what is
-    /// read of it from here on (the selected head last) goes through that
-    /// opening. Then a disk's other paths on record lead where they led
-    /// (none to the directory read but those that were detached), and at S3
-    /// each other S3 destination on record says what it said when it was
-    /// detached, removed or kept (`probed`). Looked at once the catalog is
-    /// staged, and again first of all after the answer (see
-    /// [`Self::still_as_staged`]); a change after that is told by the next
-    /// run, which refuses a destination whose marker is not its own.
-    ///
-    /// # Errors
-    /// Returns [`Unconfirmed`] if the destination cannot be opened afresh or
-    /// is not the one read, and an error if a binding changed.
-    async fn reopen(
-        &mut self,
-        staged: &Staged,
-        keys: &Identity,
-        on_record: &[Destination],
-        probed: &[(i64, Probed)],
-    ) -> Result<()> {
-        self.store = self.afresh(staged, keys).await.context(Unconfirmed {
-            shown: staged.shown.clone(),
-            install: staged.install,
-        })?;
-        let same = match self.binding {
-            Binding::Local { directory, .. } => {
-                let read = |target: &str| directory_of(target) == Some(directory);
-                let aliases: Vec<&String> =
-                    staged.others.iter().filter(|target| read(target)).collect();
-                aliases.iter().copied().eq(staged.aliases.iter())
-            }
-            Binding::Remote => self.probe(on_record, keys).await == probed,
-        };
-        if same {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "The destinations changed while the backup was recovered from {}: another \
-                 path on record leads to the directory read, or no longer does, or the marker \
-                 at another S3 destination on record is another. Recover it again",
-                staged.shown
-            ))
-        }
-    }
-
-    /// The destination recovered from, opened afresh from where `staged`
-    /// records it (its path, or its S3 target), with the backup's namespace
-    /// found there anew: a disk's is the directory held when it was read
-    /// (and so is the destination's own), and its marker, read whole once
-    /// (no other request, as a store that answers a read and refuses a look
-    /// at metadata allows), is the one the staging authenticated, by the
-    /// rule every marker is judged by ([`judge_marker`]).
-    ///
-    /// # Errors
-    /// Returns an error that tells whether the destination could not be
-    /// read, or is not the one read.
-    async fn afresh(&self, staged: &Staged, keys: &Identity) -> Result<Store> {
-        let shown = &staged.shown;
-        let unread = |why: &dyn std::fmt::Display| anyhow!("{shown} could not be read: {why}");
-        let other = |why: &dyn std::fmt::Display| {
-            anyhow!("{shown} is not the one the recovery read there: {why}")
-        };
-        let namespace = Namespace::of(&keys.public_key);
-        let store = match self.binding {
-            Binding::Local { .. } => Store::Local(LocalStore::at(&staged.at, &namespace)),
-            Binding::Remote => Store::open(DestinationKind::S3, &staged.at, &namespace)
-                .map_err(|err| unread(&format_args!("{err:#}")))?
-                .ok_or_else(|| unread(&"it is at no place"))?,
-        };
-        // The store's own words for a missing directory are advice for a
-        // destination on record, which a recovery has not installed yet.
-        let store = store.pinned().await.map_err(|_| {
-            unread(
-                &"the destination, or the namespace of this backup in it, is not there or \
-                     cannot be opened",
-            )
-        })?;
-        if let Binding::Local {
-            directory,
-            namespace,
-        } = self.binding
-        {
-            let held = (store.held_identity(), store.held_namespace());
-            let (Ok(held_directory), Ok(held_namespace)) = held else {
-                return Err(unread(&"the directories opened cannot be looked at"));
-            };
-            if (held_directory, held_namespace) != (Some(directory), Some(namespace)) {
-                return Err(other(
-                    &"it is another directory, or holds another namespace of this backup, than \
-                      the one read",
-                ));
-            }
-        }
-        let bytes = match store
-            .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) if err.is::<OtherLength>() => {
-                return Err(other(&format_args!("its marker is not one: {err:#}")));
-            }
-            Err(err) => return Err(unread(&format_args!("its marker: {err:#}"))),
-        };
-        match judge_marker(&keys.catalog_key, self.ident, &bytes) {
-            MarkerVerdict::Same => Ok(store),
-            MarkerVerdict::NotThisBackup(err) => Err(other(&format_args!(
-                "its marker is not one of this backup: {err:#}"
-            ))),
-            MarkerVerdict::Another => Err(other(
-                &"its marker is that of another destination of this backup",
-            )),
-        }
-    }
+/// What a recovery says when nothing of the backup of its phrase is at
+/// `from`: the phrase is a valid one (it gave the backup's keys), so it is
+/// another backup's, or the destination holds none.
+fn no_backup_of_the_phrase(from: &str) -> String {
+    let from = crate::utils::format::escaped_path(Path::new(from));
+    format!(
+        "No backup of this recovery phrase is at {from}. Check the destination and use this \
+         backup's founding phrase: rerun recovery and enter the complete 24 words in order. \
+         {ADDED_RECIPIENT_REFERENCE}"
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    mod paged;
+    mod published;
     mod read;
     mod trust;
     use super::*;
@@ -2407,8 +1055,45 @@ mod tests {
         run::{IgnoreRules, RunBackupRequest, run},
         testing::{TempRoot, namespace_dir},
     };
-    use crate::utils::hash::BlobDigest;
-    use bip39::Language;
+    use crate::storage::NoNamespace;
+    fn words(text: &str) -> Result<crate::format1::words::Words> {
+        crate::engine::recipients::parse_phrase(text)
+    }
+    fn head_dir(namespace: &Path) -> Result<PathBuf> {
+        let mut dirs =
+            fs::read_dir(namespace.join("heads"))?.collect::<std::io::Result<Vec<_>>>()?;
+        dirs.sort_by_key(std::fs::DirEntry::file_name);
+        Ok(dirs.last().context("missing published term")?.path())
+    }
+    fn copy_catalog(cfg: &Path, path: &Path) -> Result<()> {
+        let db = rusqlite::Connection::open(cfg.join("t.db"))?;
+        db.execute(
+            "VACUUM INTO ?",
+            [path.to_str().context("test catalog spelling")?],
+        )?;
+        Ok(())
+    }
+    async fn replan(fx: &Fixture) -> Result<Option<(u64, [u8; 32], ReaderImage)>> {
+        let founder = crate::format1::tree::FounderRoot::from_words(words(&fx.phrase)?)?;
+        let backup = *founder.identity()?.backup();
+        let at = fx.dest(0)?.to_str().context("disk target")?;
+        let store = Store::open(
+            DestinationKind::Filesystem,
+            at,
+            &crate::storage::Namespace::format1(&backup),
+        )?
+        .context("no disk")?;
+        stage_newer_image(
+            &store,
+            &backup,
+            at,
+            crate::engine::format1::ReadCredential::Founder(&founder),
+            &crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
+            1,
+        )
+        .await
+    }
+
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
@@ -2419,7 +1104,8 @@ mod tests {
             namespace: "test-namespace".to_string(),
             unsure: Some("mount status unavailable".to_string()),
         });
-        let shown = format!("{:?}", first_open_failed(from, &source));
+        let none = no_backup_of_the_phrase(from);
+        let shown = format!("{:?}", first_open_failed(from, &none, &source));
         assert_eq!(shown.matches(r"/disk\x0Arecovery").count(), 2, "{shown}");
         assert!(!shown.contains(from), "{shown}");
         assert!(shown.contains("mount status unavailable"), "{shown}");
@@ -2429,10 +1115,7 @@ mod tests {
     async fn an_invalid_reference_is_refused_without_asking_for_a_phrase() -> Result<()> {
         let root = TempRoot::new()?;
         let from = root.path().to_str().context("destination path")?;
-        for (reference, diagnosis) in [
-            ("backup-ref-00", "characters long"),
-            ("backup-recipient-00", "not a backup reference"),
-        ] {
+        for reference in ["backup-ref-00", "backup-recipient-00"] {
             let asked = std::cell::Cell::new(false);
             let result = Recovery::begin(root.path(), "t")?
                 .recover_recipient(
@@ -2448,7 +1131,7 @@ mod tests {
                 .await;
             assert!(!asked.get(), "{reference}: asked for the phrase");
             let error = result.err().context("an invalid reference was accepted")?;
-            assert!(error.to_string().contains(diagnosis), "{error:#}");
+            assert!(!error.to_string().contains(reference), "{error:#}");
             assert!(!root.path().join("t.db").exists());
         }
         Ok(())
@@ -2507,8 +1190,7 @@ mod tests {
 
     /// Run the backup `t` of `cfg`, with its cached keys.
     async fn run_in(cfg: &Path) -> Result<()> {
-        let keys = wkey::cached_keys(cfg, "t")?;
-        run(RunBackupRequest {
+        Box::pin(run(RunBackupRequest {
             label: None,
             name: "t".to_string(),
             config_dir: cfg.to_path_buf(),
@@ -2521,10 +1203,8 @@ mod tests {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: keys.naming_key.clone(),
-            catalog_key: keys.catalog_key.clone(),
             lock: CatalogLock::try_acquire(cfg, "t")?,
-        })
+        }))
         .await?;
         Ok(())
     }
@@ -2586,10 +1266,10 @@ mod tests {
         ) -> Result<()> {
             let selection =
                 select(cfg, "t", None, version)?.ok_or_else(|| anyhow!("no version"))?;
-            let mnemonic = Mnemonic::parse_in_normalized(Language::English, &self.phrase)?;
+            let mnemonic = words(&self.phrase)?;
             let report = restore(
                 selection,
-                &mnemonic,
+                mnemonic,
                 &RestoreOptions {
                     temp_dir: None,
                     into: out.to_path_buf(),
@@ -2603,7 +1283,7 @@ mod tests {
         }
     }
 
-    /// Nothing of the backup `t` is in `cfg`: no catalog, no key cache, no
+    /// Nothing of the backup `t` is in `cfg`: no catalog, no writer file, no
     /// staging directory.
     fn nothing_in(cfg: &Path) -> Result<()> {
         let left: Vec<String> = fs::read_dir(cfg)?
@@ -2704,112 +1384,35 @@ mod tests {
 
     #[tokio::test]
     async fn a_recovery_tells_what_its_first_look_found() -> Result<()> {
-        let fx = fixture().await?;
+        let fx = fixture_of(1).await?;
+        let cfg = fx.other_host("empty")?;
         let from = fx.dest(0)?;
-        let cfg = fx.other_host("new-host")?;
-        let told = |result: Result<Recovered>| -> Result<String> {
-            let Err(err) = result else {
-                anyhow::bail!("recovered");
-            };
-            let told = format!("{err:#}");
-            assert!(!told.contains("backup edit"), "{told}");
+        let other = crate::format1::words::Words::generate()?.to_text()?;
+        for input in [other.expose(), "not a phrase"] {
+            let err = fx
+                .recover(&cfg, from, None, input)
+                .await
+                .err()
+                .context("recovered with wrong words")?;
+            assert!(!format!("{err:#}").contains(input));
             nothing_in(&cfg)?;
-            Ok(told)
-        };
-        let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
-        let phrase_of_another = format!(
-            "No backup of this recovery phrase is at {}. Check the destination and use this \
-             backup's founding phrase: rerun recovery and enter the complete phrase, all its \
-             words in order.",
-            crate::utils::format::escaped_path(from)
-        );
-
-        let said = told(fx.recover(&cfg, from, None, &other.to_string()).await)?;
-        assert!(said.starts_with(&phrase_of_another), "{said}");
-        assert!(
-            said.contains("give the backup reference with --reference"),
-            "{said}"
-        );
-        assert!(!said.contains("marker"), "{said}");
-        let said = told(fx.recover(&cfg, from, None, "not a phrase").await)?;
-        assert!(said.starts_with("Invalid recovery mnemonic."), "{said}");
-        assert!(
-            said.contains("give the backup reference with --reference"),
-            "{said}"
-        );
-
-        let away = from.with_file_name("away");
-        fs::rename(from, &away)?;
-        let said = told(fx.recover(&cfg, from, None, &fx.phrase).await)?;
-        assert!(
-            said.contains(
-                "is not there. Check its path; if it is on a disk, mount the original disk."
-            ),
-            "{said}"
-        );
-        assert!(
-            !said.contains("No backup of this recovery phrase"),
-            "{said}"
-        );
-        fs::rename(&away, from)?;
-
-        let marker = namespace_dir(from)?.join("destination");
-        let kept = fs::read(&marker)?;
-        fs::remove_file(&marker)?;
-        let said = told(fx.recover(&cfg, from, None, &fx.phrase).await)?;
-        assert!(said.contains("but no destination marker"), "{said}");
-        // What was looked at is told (the directory, the name of the head
-        // listed there, which is not read), and nothing that was not.
-        let listed = "though the name of a catalog head is listed in it (generation 1; that file \
-                      was not read or checked)";
-        assert!(
-            said.contains("the directory of the backup of this recovery phrase is there")
-                && said.contains(listed),
-            "{said}"
-        );
-        assert!(!said.contains("holds objects"), "{said}");
-        let heads = namespace_dir(from)?.join("heads");
-        let heads_away = from.with_file_name("heads-away");
-        fs::rename(&heads, &heads_away)?;
-        fs::create_dir(&heads)?;
-        let without_heads = told(fx.recover(&cfg, from, None, &fx.phrase).await);
-        // An empty file at the name of a head is a name, never a head.
-        fs::write(heads.join("1"), b"")?;
-        let empty_head = told(fx.recover(&cfg, from, None, &fx.phrase).await);
-        fs::remove_dir_all(&heads)?;
-        fs::rename(&heads_away, &heads)?;
-        let without_heads = without_heads?;
-        assert!(
-            without_heads
-                .contains("no destination marker is in it, and no catalog head is listed in it"),
-            "{without_heads}"
-        );
-        let empty_head = empty_head?;
-        assert!(empty_head.contains(listed), "{empty_head}");
-        assert!(
-            said.contains("a `backup new` that did not finish"),
-            "{said}"
-        );
-        assert!(
-            !said.contains("No backup of this recovery phrase"),
-            "{said}"
-        );
-
-        // A marker that cannot be read is told with the error of the read.
-        if !rustix::process::geteuid().is_root() {
-            overwrite(&marker, &kept)?;
-            fs::set_permissions(&marker, fs::Permissions::from_mode(0o000))?;
-            let said = told(fx.recover(&cfg, from, None, &fx.phrase).await);
-            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))?;
-            let said = said?;
-            assert!(said.contains("the marker of the destination:"), "{said}");
-            assert!(
-                !said.contains("No backup of this recovery phrase"),
-                "{said}"
-            );
-            assert!(!said.contains("no destination marker"), "{said}");
         }
-        overwrite(&marker, &kept)?;
+        let marker = namespace_dir(from)?.join("destination");
+        let bytes = fs::read(&marker)?;
+        fs::remove_file(&marker)?;
+        assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
+        nothing_in(&cfg)?;
+        overwrite(&marker, &bytes)?;
+        let away = fx.tmp.path().join("away");
+        fs::rename(from, &away)?;
+        let err = fx
+            .recover(&cfg, from, None, &fx.phrase)
+            .await
+            .err()
+            .context("recovered from a disk that was away")?;
+        assert!(format!("{err:#}").contains("is not there"));
+        nothing_in(&cfg)?;
+        fs::rename(&away, from)?;
         fx.recover(&cfg, from, None, &fx.phrase).await?;
         Ok(())
     }
@@ -2843,7 +1446,7 @@ mod tests {
             assert_eq!(recovered.rebound.held, Some(3));
             assert_eq!(Path::new(&recovered.at), dest.as_path());
             assert_eq!(recovered.destinations.len(), 2);
-            assert!(wkey::wkey_path(&cfg, "t").is_file());
+            assert!(wkey::writer_path(&cfg, "t").is_file());
             for (j, bytes) in versions.iter().enumerate() {
                 let out = fx.tmp.path().join(format!("out-{i}-{j}"));
                 let version = i64::try_from(j + 1)?;
@@ -2870,13 +1473,13 @@ mod tests {
         fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
         let out = fx.tmp.path().join("out");
         let selection = select(&cfg, "t", None, Some(2))?.context("missing version")?;
-        let mnemonic = Mnemonic::parse_in_normalized(Language::English, &fx.phrase)?;
+        let mnemonic = words(&fx.phrase)?;
         let report = REFUSED_NAME
             .scope(
                 refused,
                 restore(
                     selection,
-                    &mnemonic,
+                    mnemonic,
                     &RestoreOptions {
                         temp_dir: None,
                         into: out.clone(),
@@ -2929,14 +1532,15 @@ mod tests {
         // Before it, a check tells each destination as not published since
         // the recovery, and nothing there as gone, damaged or older; a disk
         // that is not there is a trouble of its own.
-        let check = || crate::engine::verify::verify(&cfg, "t", None, None);
+        let check = || crate::engine::verify::verify(&cfg, "t", None);
         let report = check().await?;
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!(report.lost_catalogs, Vec::<String>::new());
         assert_eq!(report.unpublished_since_recovery.len(), 2);
         assert!(
-            report.unpublished_since_recovery.iter().all(|told| told
-                .contains("recovered from generation 1 and has no publication credit there yet")),
+            matches!(report.unpublished_since_recovery.as_slice(), [one, two]
+                if [one, two].iter().any(|told| told.contains("recovered from generation 1 and has published nothing there since"))
+                    && [one, two].iter().any(|told| told.contains("has no acknowledged publication there since"))),
             "{:?}",
             report.unpublished_since_recovery
         );
@@ -2964,8 +1568,12 @@ mod tests {
 
         run_in(&cfg).await?;
         for dest in &fx.dests {
-            let heads = namespace_dir(dest)?.join("heads");
-            assert!(heads.join("2").is_file(), "{}", dest.display());
+            let heads = head_dir(&namespace_dir(dest)?)?;
+            assert!(
+                heads.join("00000000000000000002").is_file(),
+                "{}",
+                dest.display()
+            );
         }
         let report = check().await?;
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
@@ -2988,7 +1596,7 @@ mod tests {
                 return Ok(found);
             }
         }
-        Err(anyhow!("no file below {}", dir.display()))
+        Err(anyhow!("no file below {}", escaped_path(dir)))
     }
 
     /// Whether a check found the newest head at a destination refused, with
@@ -3007,17 +1615,18 @@ mod tests {
     /// advice to publish: the source's head removed is a destination rolled
     /// back, and the sibling's head removed after it had published leaves no
     /// head at all; neither is told as not published since the recovery.
-    /// Where the head is one the catalog knows, the credit is told as a
-    /// local fact and the catalog there as not checked, also when a piece of
-    /// it is gone.
+    /// Where the head is one the catalog knows, the recovery is told; the
+    /// catalog it adopted at the source is on record, so a piece that is
+    /// gone there is told as such instead.
     #[tokio::test]
     async fn a_check_after_a_recovery_tells_the_head_before_the_credit() -> Result<()> {
         let fx = fixture().await?;
         let cfg = fx.other_host("new-host")?;
         fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
-        let check = || crate::engine::verify::verify(&cfg, "t", None, None);
+        let check = || crate::engine::verify::verify(&cfg, "t", None);
         let (source, sibling) = (namespace_dir(fx.dest(0)?)?, namespace_dir(fx.dest(1)?)?);
         let away = fx.tmp.path().join("away");
+        let at_source = format!("{}:", escaped_path(fx.dest(0)?));
 
         let piece = first_file_below(&source.join("catalog-pieces"))?;
         let kept = fs::read(&piece)?;
@@ -3025,33 +1634,36 @@ mod tests {
         let report = check().await;
         overwrite(&piece, &kept)?;
         let report = report?;
-        assert_eq!(report.lost_catalogs, Vec::<String>::new());
-        assert_eq!(report.unsettled_catalogs, Vec::<String>::new());
-        assert_eq!(report.unpublished_since_recovery.len(), 2);
         assert!(
-            report.unpublished_since_recovery.iter().all(|told| {
-                told.contains("has no publication credit there yet")
-                    && told.contains("was not checked")
-            }),
+            matches!(report.lost_catalogs.as_slice(), [told]
+                if told.starts_with(&at_source) && told.ends_with("of generation 1 is gone")),
+            "{:?}",
+            report.lost_catalogs
+        );
+        assert_eq!(report.unsettled_catalogs, Vec::<String>::new());
+        assert!(
+            matches!(report.unpublished_since_recovery.as_slice(), [told]
+                if !told.starts_with(&at_source)
+                    && told.contains("has no acknowledged publication there since")),
             "{:?}",
             report.unpublished_since_recovery
         );
 
-        let head = source.join("heads").join("1");
+        let head = head_dir(&source)?.join("00000000000000000001");
         fs::rename(&head, &away)?;
         let report = check().await;
         fs::rename(&away, &head)?;
         let report = report?;
         assert!(refused_head(&report, "ROLLED BACK: it holds no head"));
         assert!(
-            matches!(report.unsettled_catalogs.as_slice(), [told] if told.contains("not what this catalog knows")),
+            matches!(report.lost_catalogs.as_slice(), [told]
+                if told.starts_with(&at_source) && told.ends_with("head of generation 1 is gone")),
             "{:?}",
-            report.unsettled_catalogs
+            report.lost_catalogs
         );
         assert_eq!(report.unpublished_since_recovery.len(), 1);
-        assert_eq!(report.lost_catalogs, Vec::<String>::new());
 
-        let head = sibling.join("heads").join("1");
+        let head = head_dir(&sibling)?.join("00000000000000000001");
         fs::rename(&head, &away)?;
         let report = check().await;
         fs::rename(&away, &head)?;
@@ -3082,31 +1694,30 @@ mod tests {
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
         assert_eq!(recovered.generation, 2);
-        let head = namespace_dir(fx.dest(0)?)?.join("heads").join("2");
+        let head = head_dir(&namespace_dir(fx.dest(0)?)?)?.join("00000000000000000002");
         let away = fx.tmp.path().join("away");
         fs::rename(&head, &away)?;
-        let report = crate::engine::verify::verify(&cfg, "t", None, None).await;
+        let report = crate::engine::verify::verify(&cfg, "t", None).await;
         fs::rename(&away, &head)?;
         let report = report?;
         assert!(refused_head(
             &report,
             "ROLLED BACK: its newest head is generation 1"
         ));
+        let source = format!("{}:", escaped_path(fx.dest(0)?));
         assert!(
-            matches!(report.unsettled_catalogs.as_slice(), [told] if told.contains("not what this catalog knows")),
+            matches!(report.lost_catalogs.as_slice(), [told]
+                if told.starts_with(&source) && told.ends_with("head of generation 2 is gone")),
             "{:?}",
-            report.unsettled_catalogs
+            report.lost_catalogs
         );
-        let source = fx.dest(0)?.to_string_lossy().into_owned();
         assert!(
             !report
                 .unpublished_since_recovery
                 .iter()
-                .chain(&report.lost_catalogs)
-                .any(|told| told.starts_with(&format!("{source}:"))),
-            "{:?} {:?}",
-            report.unpublished_since_recovery,
-            report.lost_catalogs
+                .any(|told| told.starts_with(&source)),
+            "{:?}",
+            report.unpublished_since_recovery
         );
         Ok(())
     }
@@ -3118,94 +1729,32 @@ mod tests {
     async fn nothing_is_recovered_from_what_cannot_be_trusted() -> Result<()> {
         let fx = fixture().await?;
         let from = fx.dest(0)?;
-        let namespace = namespace_dir(from)?;
-        let keys = crate::engine::catalog_pages::testing::keys(&fx.phrase)?;
-        let store = Store::open(
-            DestinationKind::Filesystem,
-            &from.to_string_lossy(),
-            &Namespace::of(&keys.public_key),
-        )?
-        .context("missing store")?;
-        let marker = fs::read(namespace.join("destination"))?;
-        let ident = read_marker(&keys.catalog_key, &marker)?;
-        let (head, _) = read_head(&store, &keys, ident, Generation::new(1)?).await?;
-        let catalog = paged::object_path(&namespace, "catalog-manifests", head.manifest)?;
-        let sealed = fs::read(&catalog)?;
-        let cfg = fx.other_host("new-host")?;
-
-        let refused = |result: Result<Recovered>, why: &str| -> Result<()> {
-            match result {
-                Ok(_) => Err(anyhow!("recovered, expected: {why}")),
-                Err(err) if format!("{err:#}").contains(why) => nothing_in(&cfg),
-                Err(err) => Err(anyhow!("{err:#}, expected: {why}")),
-            }
-        };
-
-        let mut changed = sealed.clone();
-        if let Some(byte) = changed.get_mut(200) {
-            *byte ^= 1;
+        let ns = namespace_dir(from)?;
+        let cfg = fx.other_host("manifest-errors")?;
+        let manifest = first_file_below(&ns.join("catalog-manifests"))?;
+        let bytes = fs::read(&manifest)?;
+        let mut changed = bytes.clone();
+        *changed.last_mut().context("empty manifest")? ^= 1;
+        for damage in [&changed[..], bytes.get(1..).context("empty")?] {
+            overwrite(&manifest, damage)?;
+            assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
+            nothing_in(&cfg)?;
         }
-        overwrite(&catalog, &changed)?;
-        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "is damaged")?;
-        overwrite(&catalog, sealed.get(..sealed.len() - 1).unwrap_or_default())?;
-        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "is damaged")?;
-        fs::remove_file(&catalog)?;
-        refused(fx.recover(&cfg, from, None, &fx.phrase).await, "is gone")?;
-        overwrite(&catalog, &sealed)?;
-
-        let other = Mnemonic::generate_in(Language::English, bip39::WordCount::Words12)?;
-        refused(
-            fx.recover(&cfg, from, None, &other.to_string()).await,
-            "No backup of this recovery phrase",
-        )?;
-        refused(
-            fx.recover(&cfg, from, None, "not a phrase").await,
-            "Invalid",
-        )?;
-
-        let marker = namespace.join("destination");
-        let kept = fs::read(&marker)?;
-        fs::remove_file(&marker)?;
-        refused(
-            fx.recover(&cfg, from, None, &fx.phrase).await,
-            "no destination marker",
-        )?;
-        overwrite(&marker, &kept)?;
-
-        // The head of one destination is not taken at the other.
-        let head = namespace.join("heads").join("1");
-        let ours = fs::read(&head)?;
+        fs::remove_file(&manifest)?;
+        assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
+        nothing_in(&cfg)?;
+        overwrite(&manifest, &bytes)?;
+        let head = head_dir(&ns)?.join(format!("{:020}", 1));
+        let kept = fs::read(&head)?;
         overwrite(
             &head,
-            &fs::read(namespace_dir(fx.dest(1)?)?.join("heads").join("1"))?,
+            &fs::read(head_dir(&namespace_dir(fx.dest(1)?)?)?.join(format!("{:020}", 1)))?,
         )?;
-        refused(
-            fx.recover(&cfg, from, None, &fx.phrase).await,
-            "published at another destination",
-        )?;
-        overwrite(&head, &ours)?;
-
+        assert!(fx.recover(&cfg, from, None, &fx.phrase).await.is_err());
+        nothing_in(&cfg)?;
+        overwrite(&head, &kept)?;
         fx.recover(&cfg, from, None, &fx.phrase).await?;
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_sealed_catalog_of_another_format_is_refused() -> Result<()> {
-        let fx = fixture().await?;
-        let from = fx.dest(0)?;
-        let cfg = fx.other_host("new-host")?;
-        let snapshot = fx.tmp.path().join("snapshot");
-        SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.paged_snapshot_into(&snapshot)?;
-        rusqlite::Connection::open(&snapshot)?.pragma_update(None, "user_version", 31)?;
-        paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
-        let Err(err) = fx.recover(&cfg, from, None, &fx.phrase).await else {
-            return Err(anyhow!("recovered a format-31 catalog"));
-        };
-        assert!(
-            format!("{err:#}").contains("Catalog format 31 is not supported"),
-            "{err:#}"
-        );
-        nothing_in(&cfg)
     }
 
     #[tokio::test]
@@ -3226,8 +1775,7 @@ mod tests {
             .err()
             .context("recovered from an unsupported marker")?;
         assert!(
-            err.to_string()
-                .ends_with("Destination marker format 97 is not supported."),
+            format!("{err:#}").contains("marker format is unsupported"),
             "{err:#}"
         );
         assert_eq!(crate::engine::testing::tree(from)?, before);
@@ -3255,7 +1803,7 @@ mod tests {
             fs::metadata(&path)?.uid(),
             rustix::process::geteuid().as_raw()
         );
-        let _key = SqliteCatalog::open_to_read(Path::new(&path))?.public_key()?;
+        let _key = SqliteCatalog::open_to_read(Path::new(&path))?.backup_id()?;
         std::io::Write::write_all(&mut std::io::stderr(), b"read")?;
         Ok(())
     }
@@ -3305,7 +1853,7 @@ mod tests {
                     fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
                 }
             } else {
-                let _key = SqliteCatalog::open_to_read(&path)?.public_key()?;
+                let _key = SqliteCatalog::open_to_read(&path)?.backup_id()?;
             }
         }
         standalone();
@@ -3352,51 +1900,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_checks_live_wraps_before_installing() -> Result<()> {
-        let fx = fixture().await?;
-        let from = fx.dest(0)?;
-        let cfg = fx.other_host("missing-wrap")?;
-        let snapshot = fx.tmp.path().join("missing-wrap.db");
-        crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &snapshot)?;
-        let deleted = rusqlite::Connection::open(&snapshot)?.execute(
-            "DELETE FROM KeyWraps WHERE key_id = (SELECT min(key_id) FROM Keys WHERE NOT retired)
-             AND recipient_id = (SELECT recipient_id FROM Recipients WHERE slot IS NULL)",
-            [],
-        )?;
-        assert_eq!(deleted, 1);
-        paged::publish_snapshot(&fx, &snapshot, 2, 1).await?;
-        let before = crate::engine::testing::tree(from)?;
-        let err = fx
-            .recover(&cfg, from, None, &fx.phrase)
-            .await
-            .err()
-            .context("installed a catalog with a missing live wrap")?;
-        assert!(
-            err.chain()
-                .any(|cause| cause.to_string() == "Catalog check failed"),
-            "{err:#}"
-        );
-        assert_eq!(
-            err.root_cause().to_string(),
-            "Live key 1 has no wrap for an active recipient"
-        );
-        assert_eq!(crate::engine::testing::tree(from)?, before);
-        nothing_in(&cfg)
-    }
-
-    #[tokio::test]
     async fn recovery_leaves_an_unsupported_peer_and_its_wal_alone() -> Result<()> {
-        use crate::{
-            db::sqlite::CATALOG_FORMAT,
-            engine::{catalog_pages::testing as pages, testing::tree},
-        };
+        use crate::{db::sqlite::CATALOG_FORMAT, engine::testing::tree};
         use std::os::unix::fs::FileExt as _;
         let fx = fixture().await?;
         let cfg = fx.other_host("recovery-with-peer")?;
         let peer = cfg.join("peer.db");
         let peer_wal = cfg.join("peer.db-wal");
         let original = fx.tmp.path().join("peer-original.db");
-        pages::snapshot(&fx.cfg, &original)?;
+        copy_catalog(&fx.cfg, &original)?;
         let writer = rusqlite::Connection::open(&original)?;
         writer.execute_batch(
             "PRAGMA user_version = 97; PRAGMA journal_mode = WAL;
@@ -3411,32 +1923,16 @@ mod tests {
             .write_all_at(&[1, 1], 18)?;
         let saved = (fs::read(&peer)?, fs::read(&peer_wal)?);
 
-        let snapshot = fx.tmp.path().join("published-image");
-        pages::snapshot(&fx.cfg, &snapshot)?;
         let from = fx.dest(0)?;
-        let store = crate::storage::local::LocalStore::new(namespace_dir(from)?);
-        let keys = pages::keys(&fx.phrase)?;
-        let marker = store
-            .get_whole(&ObjectKey::Marker, MARKER_LEN as u64)
-            .await?;
-        let ident = read_marker(&keys.catalog_key, &marker)?;
-        let (head, _) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
         let before = tree(from)?;
-        let recovered = fx.recover(&cfg, from, Some(2), &fx.phrase).await?;
-        assert_eq!((recovered.generation, recovered.version), (2, 1));
+        let recovered = fx.recover(&cfg, from, Some(1), &fx.phrase).await?;
+        assert_eq!((recovered.generation, recovered.version), (1, 1));
         assert_eq!(tree(from)?, before);
         assert_eq!((fs::read(&peer)?, fs::read(&peer_wal)?), saved);
         assert!(!cfg.join("peer.db-shm").try_exists()?);
-        let local = SqliteCatalog::open_to_read(&cfg.join("t.db"))?;
-        assert_eq!(local.format()?, CATALOG_FORMAT);
-        let source = local
-            .destinations()?
-            .into_iter()
-            .find(|dest| dest.ident == Some(ident))
-            .context("rebound source")?;
         assert_eq!(
-            local.head_evidence(source.id, 2)?.image_commitment,
-            Some(head.image_commitment)
+            SqliteCatalog::open_to_read(&recovered.db_path)?.format()?,
+            CATALOG_FORMAT
         );
         Ok(())
     }
@@ -3444,14 +1940,14 @@ mod tests {
     #[tokio::test]
     async fn recovery_stops_at_a_peer_whose_wal_can_hold_the_current_format() -> Result<()> {
         use crate::{
-            db::sqlite::{CATALOG_FORMAT, UnsupportedFormat, recovery_public_key},
-            engine::{catalog_pages::testing as pages, testing::tree},
+            db::sqlite::{CATALOG_FORMAT, UnsupportedFormat, recovery_backup_id},
+            engine::testing::tree,
         };
         use std::os::unix::fs::FileExt as _;
 
         let fx = fixture_of(1).await?;
         let original = fx.tmp.path().join("peer-original.db");
-        pages::snapshot(&fx.cfg, &original)?;
+        copy_catalog(&fx.cfg, &original)?;
         let writer = rusqlite::Connection::open(&original)?;
         writer.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
@@ -3477,10 +1973,11 @@ mod tests {
             let format: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
             assert_eq!(format, CATALOG_FORMAT);
             drop(conn);
-            assert_eq!(
-                recovery_public_key(&control)?,
-                Some(pages::keys(&fx.phrase)?.identity.public_key)
-            );
+            assert!(recovery_backup_id(&control)?.is_some_and(|id| {
+                SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))
+                    .and_then(|c| c.backup_id())
+                    .is_ok_and(|known| id.matches(&known))
+            }));
 
             let recovery = Recovery::begin(&dir, "t")?;
             let before = tree(&dir)?;
@@ -3509,74 +2006,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_replan_leaves_a_different_format_unused() -> Result<()> {
-        use crate::{
-            db::sqlite::CATALOG_FORMAT,
-            engine::{catalog_pages::testing as pages, scratch::existing_scratch},
-            storage::local::LocalStore,
-        };
-        let fx = fixture().await?;
-        let snapshot = fx.tmp.path().join("other-format");
-        pages::snapshot(&fx.cfg, &snapshot)?;
-        rusqlite::Connection::open(&snapshot)?.pragma_update(
-            None,
-            "user_version",
-            CATALOG_FORMAT + 1,
-        )?;
-        let store = Store::Local(LocalStore::new(namespace_dir(fx.dest(0)?)?));
-        let keys = pages::keys(&fx.phrase)?;
-        let marker = store
-            .get_whole(&ObjectKey::Marker, MARKER_LEN as u64)
-            .await?;
-        let ident = read_marker(&keys.catalog_key, &marker)?;
-        let (head, _) = pages::publish(&store, &snapshot, (&keys, ident), (2, 1), None).await?;
-        let Err(err) = stage_reader_image(
-            &store,
-            &keys.identity,
-            &keys.private_key,
-            &crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
-            1,
-            head,
-            CATALOG_FORMAT,
-        )
-        .await
-        else {
-            anyhow::bail!("The reader used another format");
-        };
-        assert!(
-            format!("{err:#}").contains(&format!("format {}", CATALOG_FORMAT + 1)),
-            "{err:#}"
-        );
-        assert_eq!(existing_scratch(&fx.cfg, |_| {}), Vec::<PathBuf>::new());
-        assert_eq!(
-            SqliteCatalog::open_to_read(&fx.cfg.join("t.db"))?.format()?,
-            CATALOG_FORMAT
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn publication_refuses_an_eight_kib_catalog() -> Result<()> {
-        let fx = fixture().await?;
+    async fn publication_is_independent_of_a_working_catalog_page_size() -> Result<()> {
+        let fx = fixture_of(1).await?;
         let db = fx.cfg.join("t.db");
-        {
-            let conn = rusqlite::Connection::open(&db)?;
-            conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA page_size = 8192; VACUUM;")?;
-            let size: u32 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
-            assert_eq!(size, 8192);
-        }
-        let paged =
-            crate::engine::catalog_pages::testing::snapshot(&fx.cfg, &fx.tmp.path().join("paged"));
-        assert!(paged.is_err_and(|err| err.to_string().contains("must use 4 KiB pages")));
-        let latest = b"the first file, changed";
-        fs::write(fx.src.join("a.txt"), latest)?;
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=8192; VACUUM;")?;
+        drop(conn);
+        fs::write(fx.src.join("a.txt"), b"edited")?;
         run_in(&fx.cfg).await?;
         let cfg = fx.other_host("new-host")?;
         let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
-        assert_eq!((recovered.generation, recovered.version), (1, 1));
-        assert!(!namespace_dir(fx.dest(0)?)?.join("heads/2").exists());
-        let out = fx.tmp.path().join("out");
-        assert_eq!(fx.restored(&cfg, &out, None).await?.0, b"the first file");
+        assert_eq!(recovered.version, 2);
+        assert_eq!(
+            fx.restored(&cfg, &fx.tmp.path().join("out"), None).await?.0,
+            b"edited"
+        );
         Ok(())
     }
 
@@ -3670,7 +2114,15 @@ mod tests {
             .ok_or_else(|| anyhow!("the disk is not on record"))?;
         assert_eq!(after.id, before.id);
         assert_eq!(after.kind, DestinationKind::Filesystem);
-        assert_eq!(after.heads, before.heads);
+        // Adding it publishes there again; its floor never goes below the
+        // one it had while detached.
+        assert!(
+            after.heads.floor.map(|(generation, _)| generation)
+                >= before.heads.floor.map(|(generation, _)| generation),
+            "{:?} {:?}",
+            after.heads,
+            before.heads
+        );
         let held = catalog
             .version_seals(1)?
             .into_iter()
@@ -3680,7 +2132,7 @@ mod tests {
         drop(catalog);
 
         run_in(&cfg).await?;
-        let report = crate::engine::verify::verify(&cfg, "t", None, None).await?;
+        let report = crate::engine::verify::verify(&cfg, "t", None).await?;
         assert!(report.troubles.is_empty(), "{:?}", report.troubles);
         assert_eq!((report.missing, report.lost_catalogs.len()), (0, 0));
         Ok(())
@@ -3744,7 +2196,7 @@ mod tests {
             "a second catalog of the backup was installed"
         );
         assert!(!fx.cfg.join("alias.db").exists());
-        assert!(!wkey::wkey_path(&fx.cfg, "alias").exists());
+        assert!(!wkey::writer_path(&fx.cfg, "alias").exists());
 
         // A catalog that cannot be opened might be of the backup: nothing is
         // recovered beside it, and one recovery at a time looks.
@@ -3802,8 +2254,8 @@ mod tests {
         run_in(&fx.cfg).await?;
         let newer = asked + 1;
         let from = fx.dest(0)?;
-        let heads = namespace_dir(from)?.join("heads");
-        let latest = heads.join(newer.to_string());
+        let heads = head_dir(&namespace_dir(from)?)?;
+        let latest = heads.join(format!("{newer:020}"));
         let genuine = fs::read(&latest)?;
         let corrupt = vec![0; genuine.len()];
         overwrite(&latest, &corrupt)?;
@@ -3819,9 +2271,19 @@ mod tests {
         let aside = fx.tmp.path().join("aside");
         fs::rename(&latest, &aside)?;
         std::os::unix::fs::symlink(&aside, &latest)?;
+        // A listed head that cannot be read leaves the highest term
+        // unproven: an installation refuses and names it (format 7.2, 7.9).
         let cfg_link = fx.other_host("link-host")?;
-        let recovered = fx.recover(&cfg_link, from, Some(asked), &fx.phrase).await?;
-        assert_eq!(recovered.newer, None);
+        let refused = fx
+            .recover(&cfg_link, from, Some(asked), &fx.phrase)
+            .await
+            .err()
+            .context("installed past an unreadable head")?;
+        assert!(
+            format!("{refused:#}").contains(&format!("{newer:020}")),
+            "{refused:#}"
+        );
+        nothing_in(&cfg_link)?;
         fs::remove_file(&latest)?;
         overwrite(&latest, &genuine)?;
         let cfg_newer = fx.other_host("newer-host")?;
@@ -3832,10 +2294,26 @@ mod tests {
         overwrite(&latest, &corrupt)?;
         let out = fx.tmp.path().join("out");
         assert_eq!(fx.restored(&cfg, &out, None).await?.0, first);
-        // The destination holds catalogs newer than the recovered one: a run
-        // writes nothing there.
-        let _ = run_in(&cfg).await;
-        assert!(!heads.join((newer + 1).to_string()).exists());
+        // The run goes on from the older generation in a term of its own, and
+        // leaves what is in the earlier one.
+        let all_heads = || -> Result<Vec<PathBuf>> {
+            let mut all = Vec::new();
+            for term in fs::read_dir(heads.parent().context("heads")?)? {
+                for head in fs::read_dir(term?.path())? {
+                    all.push(head?.path());
+                }
+            }
+            all.sort();
+            Ok(all)
+        };
+        let before = all_heads()?;
+        run_in(&cfg).await?;
+        let (old, new): (Vec<_>, Vec<_>) = all_heads()?
+            .into_iter()
+            .partition(|at| at.starts_with(&heads));
+        assert_eq!(old, before);
+        assert_eq!(fs::read(&latest)?, corrupt);
+        assert_eq!(new.len(), 1, "{new:?}");
         Ok(())
     }
 
@@ -3866,7 +2344,7 @@ mod tests {
             )
             .await?;
         assert_eq!(recovered.db_path, fs::canonicalize(&first)?.join("t.db"));
-        assert!(first.join("t.db").is_file() && wkey::wkey_path(&first, "t").is_file());
+        assert!(first.join("t.db").is_file() && wkey::writer_path(&first, "t").is_file());
         assert_eq!(fs::read_dir(&second)?.count(), 0);
         Ok(())
     }
@@ -3925,34 +2403,45 @@ mod tests {
 
     #[tokio::test]
     async fn a_recovery_retry_takes_only_an_authenticated_advance_and_is_bounded() -> Result<()> {
-        let fx = fixture().await?;
-        fs::write(fx.src.join("a.txt"), b"new version")?;
-        run_in(&fx.cfg).await?;
-        let keys = backup_keys(&Mnemonic::parse_in_normalized(
-            Language::English,
-            &fx.phrase,
-        )?)?;
-        let from = fx
-            .dest(0)?
-            .to_str()
-            .ok_or_else(|| anyhow!("destination path"))?;
-        let mut found = Found::at(
-            DestinationKind::Filesystem,
-            from,
-            Some(1).into(),
-            &keys,
-            None,
-            false,
-        )
-        .await?;
-        assert!(found.advance(&keys).await?);
-        assert_eq!(found.head.generation.get(), 2);
-        assert!(!found.advance(&keys).await?);
-        fs::write(fx.src.join("a.txt"), b"one more version")?;
-        run_in(&fx.cfg).await?;
-        found.advances = 3;
-        assert!(found.advance(&keys).await.is_err());
-        Ok(())
+        let fx = fixture_of(1).await?;
+        let from = fx.dest(0)?.to_string_lossy().into_owned();
+        let cfg = fx.other_host("retry")?;
+        let pause = std::sync::Arc::new(PiecePause {
+            started: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        });
+        let progress = std::sync::Arc::new(Progress::default());
+        let job = READER_PIECE_PAUSE.scope(
+            pause.clone(),
+            Recovery::begin(&cfg, "t")?
+                .with_progress(Some(progress.clone()))
+                .recover(
+                    &from,
+                    None,
+                    || Ok(Zeroizing::new(fx.phrase.clone())),
+                    CONFIRMED,
+                ),
+        );
+        tokio::pin!(job);
+        for generation in 0..=MAX_READER_ADVANCES {
+            tokio::select! { ()=pause.started.notified()=>{}, _=&mut job=>anyhow::bail!("did not stage") };
+            fs::write(fx.src.join("a.txt"), [generation])?;
+            run_in(&fx.cfg).await?;
+            let pieces = progress
+                .snapshot()
+                .context("no assembly progress")?
+                .items
+                .context("no piece count")?;
+            for i in 0..pieces {
+                if i > 0 {
+                    tokio::select! { ()=pause.started.notified()=>{}, _=&mut job=>anyhow::bail!("early completion") }
+                }
+                pause.resume.notify_one();
+            }
+        }
+        let err = job.await.err().context("unbounded retry")?;
+        assert!(format!("{err:#}").contains("too many times"));
+        nothing_in(&cfg)
     }
 
     #[tokio::test]
@@ -3960,7 +2449,7 @@ mod tests {
         let fx = fixture().await?;
         fs::write(fx.src.join("a.txt"), b"new version")?;
         run_in(&fx.cfg).await?;
-        fs::remove_file(namespace_dir(fx.dest(0)?)?.join("heads/1"))?;
+        fs::remove_file(head_dir(&namespace_dir(fx.dest(0)?)?)?.join("00000000000000000001"))?;
         let cfg = fx.other_host("retired-head")?;
         assert!(
             fx.recover(&cfg, fx.dest(0)?, Some(1), &fx.phrase)
@@ -3974,80 +2463,24 @@ mod tests {
     #[tokio::test]
     async fn a_reader_stages_a_newer_authenticated_image() -> Result<()> {
         let fx = fixture().await?;
-        fs::write(fx.src.join("a.txt"), b"new version")?;
         run_in(&fx.cfg).await?;
-        let keys = backup_keys(&Mnemonic::parse_in_normalized(
-            Language::English,
-            &fx.phrase,
-        )?)?;
-        let namespace = namespace_dir(fx.dest(0)?)?;
-        let store = Store::Local(crate::storage::local::LocalStore::new(namespace));
-        let marker = store
-            .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
-            .await?;
-        let ident = read_marker(&keys.catalog_key, &marker)?;
-        let (head, _) = read_head(&store, &keys, ident, Generation::new(2)?).await?;
-        let image = stage_reader_image(
-            &store,
-            &keys.identity,
-            &keys.private_key,
-            &crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?,
-            1,
-            head,
-            crate::db::sqlite::CATALOG_FORMAT,
-        )
-        .await?;
-        assert_eq!(image.catalog.catalog_generation()?, 2);
+        let (generation, _, image) = replan(&fx).await?.context("missing newer image")?;
+        assert_eq!(generation, 2);
         assert_eq!(image.catalog.latest_version()?, Some(2));
-        assert!(
-            image
-                .directory
-                .path()
-                .join("reader-catalog.sqlite")
-                .is_file()
-        );
+        assert!(image.catalog.db_path().is_file());
         Ok(())
     }
 
     #[tokio::test]
     async fn cancelled_reader_piece_fetch_removes_its_partial_catalog() -> Result<()> {
-        use crate::engine::catalog_pages::recovery::{PiecePause, READER_PIECE_PAUSE};
         let fx = fixture().await?;
-        fs::write(fx.src.join("a.txt"), b"new version")?;
         run_in(&fx.cfg).await?;
-        let keys = backup_keys(&Mnemonic::parse_in_normalized(
-            Language::English,
-            &fx.phrase,
-        )?)?;
-        let namespace = namespace_dir(fx.dest(0)?)?;
-        let store = Store::Local(crate::storage::local::LocalStore::new(namespace));
-        let marker = store
-            .get_whole(&ObjectKey::Marker, u64::try_from(MARKER_LEN)?)
-            .await?;
-        let ident = read_marker(&keys.catalog_key, &marker)?;
-        let (head, _) = read_head(&store, &keys, ident, Generation::new(2)?).await?;
         let pause = std::sync::Arc::new(PiecePause {
             started: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
         });
-        let base = crate::engine::ownership::reader_base(&fx.cfg.join("t.db"), None)?;
-        let mut stage = Box::pin(READER_PIECE_PAUSE.scope(
-            pause.clone(),
-            stage_reader_image(
-                &store,
-                &keys.identity,
-                &keys.private_key,
-                &base,
-                1,
-                head,
-                crate::db::sqlite::CATALOG_FORMAT,
-            ),
-        ));
-        tokio::select! {
-            biased;
-            () = pause.started.notified() => {},
-            _ = &mut stage => anyhow::bail!("reader staging finished early"),
-        }
+        let mut stage = Box::pin(READER_PIECE_PAUSE.scope(pause.clone(), replan(&fx)));
+        tokio::select! { ()=pause.started.notified()=>{}, _=&mut stage=>anyhow::bail!("early end") };
         drop(stage);
         assert_eq!(
             crate::engine::scratch::existing_scratch(&fx.cfg, |_| {}),

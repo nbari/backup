@@ -174,7 +174,7 @@ def drive(argv: Sequence[str], turns: Sequence[Turn], *,
 
 
 def phrase_from(argv: Sequence[str], *, timeout: float, input_fd: int = subprocess.DEVNULL) -> bytes:
-    """Read the bracketed rendering privately; discard the numbered grid."""
+    """Read the single bracketed phrase privately."""
     with subprocess.Popen(
         argv, stdin=input_fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         start_new_session=True, close_fds=True,

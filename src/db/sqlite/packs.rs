@@ -5,18 +5,18 @@ use super::{
     holding::lose_pack_holding, holds_records, note_copies_changed,
 };
 use crate::{
-    storage::PackHash,
-    utils::{
-        chunk::{
-            ChunkHash, KeyId, MAX_CHUNK_LEN, PACK_MAX_ENCODINGS, PackKeyWrap, valid_encoding_length,
-        },
-        hash::BlobDigest,
+    format1::{
+        chunk::{MAX_CHUNK_LEN, valid_encoding_length},
+        hpke::SessionWrap,
+        pack::PackExtent,
+        tree::{KeyIdent, SessionIdent},
     },
+    storage::PackHash,
+    utils::{chunk::ChunkHash, hash::BlobDigest},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
-use x25519_dalek::PublicKey;
 
 #[cfg(test)]
 mod tests;
@@ -24,23 +24,18 @@ mod tests;
 pub(super) const SCHEMA: &str = "
 CREATE TABLE Recipients (
     recipient_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    public_key   BLOB NOT NULL UNIQUE,
+    public_key   BLOB NOT NULL UNIQUE CHECK (length(public_key) = 1216),
     state        TEXT NOT NULL DEFAULT 'active',
     slot         BLOB,
-    suite        INTEGER NOT NULL DEFAULT 0,
-    role         INTEGER,
+    suite        INTEGER NOT NULL CHECK (suite = 1),
+    role         INTEGER NOT NULL,
     name         TEXT,
     added_at     INTEGER NOT NULL DEFAULT (unixepoch()),
     CHECK (
-        (suite = 0 AND recipient_id > 0 AND length(public_key) = 32
-            AND state IN ('adding','active','removing')
-            AND (slot IS NULL OR length(slot) = 186) AND role IS NULL AND name IS NULL)
-        OR (suite = 1 AND length(public_key) = 1216 AND role IS NOT NULL AND (
-            (recipient_id = 0 AND role = 0 AND state = 'active' AND slot IS NULL)
-            OR (recipient_id > 0 AND role IN (1,2) AND (
-                (state = 'active' AND slot IS NOT NULL AND length(slot) = 1241)
-                OR (state IN ('pending','removing') AND slot IS NULL)
-            ))
+        (recipient_id = 0 AND role = 0 AND state = 'active' AND slot IS NULL)
+        OR (recipient_id > 0 AND role IN (1,2) AND (
+            (state = 'active' AND slot IS NOT NULL AND length(slot) = 1241)
+            OR (state IN ('pending','removing') AND slot IS NULL)
         ))
     )
 ) STRICT;
@@ -82,25 +77,12 @@ CREATE TABLE SessionWraps (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX idx_sessionwraps_recipient ON SessionWraps(recipient_id);
 
-CREATE TABLE Keys (                -- one per pack key
+CREATE TABLE Keys (                -- one per pack key, derived from its session key
     key_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (key_id > 0),
     ident  BLOB NOT NULL CHECK (length(ident) = 16),
-    kind   TEXT NOT NULL CHECK (kind IN ('pack', 'catalog')),
-    retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    session_id INTEGER REFERENCES Sessions(session_id) CHECK (session_id IS NULL OR kind = 'pack'),
+    session_id INTEGER NOT NULL REFERENCES Sessions(session_id),
     UNIQUE (session_id, ident)
 ) STRICT;
-CREATE UNIQUE INDEX idx_keys_without_session ON Keys(ident) WHERE session_id IS NULL;
-
-CREATE TABLE KeyWraps (
-    key_id INTEGER NOT NULL REFERENCES Keys(key_id),
-    recipient_id INTEGER NOT NULL REFERENCES Recipients(recipient_id),
-    ephemeral_public_key BLOB NOT NULL CHECK (length(ephemeral_public_key) = 32),
-    wrapped BLOB NOT NULL CHECK (length(wrapped) = 61),
-    PRIMARY KEY (key_id, recipient_id)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX idx_keywraps_recipient ON KeyWraps(recipient_id);
 
 CREATE TABLE Chunks (
     chunk_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (chunk_id > 0),
@@ -124,8 +106,8 @@ CREATE INDEX idx_encodings_chunk ON Encodings(chunk_id);
 CREATE TABLE Packs (
     pack_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (pack_id > 0),
     hash BLOB NOT NULL CHECK (length(hash) = 32),
-    len  INTEGER NOT NULL CHECK (len > 0 AND len <= 41943040),
-    body_len INTEGER NOT NULL CHECK (body_len BETWEEN 16 AND len),
+    len  INTEGER NOT NULL CHECK (len BETWEEN body_len AND 38797312),
+    body_len INTEGER NOT NULL CHECK (body_len BETWEEN 33 AND 37749776),
     orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0, 1))
 ) STRICT;
 CREATE UNIQUE INDEX idx_packs_hash ON Packs(hash);
@@ -162,43 +144,36 @@ CREATE TABLE WriteIntents (
 CREATE INDEX idx_writeintents_destination ON WriteIntents(dest_id, pack_id);
 ";
 
-/// One encoding in the pack, in order of its byte offset.
+/// One encoding in the pack, in order of its absolute byte offset. `key` is
+/// the key ident, unique within the encoding's session.
 #[derive(Clone, Copy)]
 pub struct PackEntry {
     pub chunk: ChunkHash,
     pub size: u64,
-    pub key: KeyId,
+    pub key: [u8; 16],
     pub seq: u64,
     pub codec: u8,
     pub offset: u64,
     pub digest: BlobDigest,
 }
 
-/// The recipients a new pack key is wrapped to: each one being added or
-/// active, by number. At most 16 rows, read whole.
-pub(super) const WRAP_RECIPIENTS: &str = "SELECT recipient_id, public_key FROM Recipients
-    WHERE suite = 0 AND state IN ('adding', 'active') ORDER BY recipient_id";
-/// The first active recipient a reused key has no wrap for.
-pub(super) const UNWRAPPED_RECIPIENT: &str = "SELECT r.recipient_id FROM Recipients AS r
-    WHERE r.suite = 0 AND r.state = 'active' AND NOT EXISTS (
-        SELECT 1 FROM KeyWraps AS w WHERE w.key_id = ?1 AND w.recipient_id = r.recipient_id
-    ) ORDER BY r.recipient_id LIMIT 1";
-
-/// A new pack key wrapped to one recipient.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecipientWrap {
-    /// The recipient the key is wrapped to.
-    pub recipient: PublicKey,
-    /// The wrap.
-    pub wrap: PackKeyWrap,
-}
-
-/// An immutable map of a pack and the wraps of its new keys.
+/// An immutable map of a padded pack and the session keys it brings.
 pub struct PackProposal {
     pub hash: PackHash,
+    /// The padded object length.
     pub len: u64,
+    /// The salt and the encodings, without padding.
+    pub body_len: u64,
     pub entries: Vec<PackEntry>,
-    pub wraps: Vec<RecipientWrap>,
+    /// The keys first used by this pack. A repack brings none.
+    pub keys: Option<super::format1::NewKeys>,
+}
+
+/// What opens the encodings of one pack key for one recipient.
+pub(crate) struct KeyOpening {
+    pub session: SessionIdent,
+    pub key: KeyIdent,
+    pub wrap: SessionWrap,
 }
 
 /// A pack write as reconciliation found it on record.
@@ -226,6 +201,7 @@ pub(crate) struct EncodingSource {
     pub cursor: (i64, i64),
     pub key_id: i64,
     pub seq: u64,
+    pub codec: u8,
     pub pack: PackHash,
     pub pack_len: u64,
     pub offset: u64,
@@ -323,7 +299,7 @@ impl SqliteCatalog {
         let mut stmt = conn.prepare_cached(
             "WITH locations AS MATERIALIZED (
                  SELECT e.enc_id, pe.pack_id, e.key_id, e.seq, p.hash, p.len,
-                        pe.offset, e.enc_len, e.enc_hash
+                        pe.offset, e.enc_len, e.enc_hash, e.codec
                  FROM Chunks AS c
                  CROSS JOIN Encodings AS e USING (chunk_id)
                  CROSS JOIN PackEntries AS pe USING (enc_id)
@@ -332,7 +308,7 @@ impl SqliteCatalog {
                  ORDER BY e.enc_id, pe.pack_id LIMIT 16
              )
              SELECT l.enc_id, l.pack_id, l.key_id, l.seq, l.hash, l.len,
-                    l.offset, l.enc_len, l.enc_hash, pc.dest_id
+                    l.offset, l.enc_len, l.enc_hash, pc.dest_id, l.codec
              FROM locations AS l
              LEFT JOIN PackCopies AS pc ON pc.pack_id = l.pack_id
                  AND pc.state IN ('uploaded', 'verified')
@@ -351,6 +327,7 @@ impl SqliteCatalog {
                 cursor,
                 key_id: row.get(2)?,
                 seq: u64::try_from(row.get::<_, i64>(3)?)?,
+                codec: row.get(10)?,
                 pack: PackHash::from_bytes(row.get(4)?),
                 pack_len: u64::from(row.get::<_, u32>(5)?),
                 offset: u64::try_from(row.get::<_, i64>(6)?)?,
@@ -364,87 +341,98 @@ impl SqliteCatalog {
         Ok(sources)
     }
 
-    /// The public keys a new pack key is wrapped to: every recipient that is
-    /// being added or is active, by number.
+    /// The wrap of recipient row `recipient` for the session of pack key
+    /// `key_id`, with the idents that derive the pack key from the session key.
     ///
     /// # Errors
-    /// Returns an error if the catalog cannot be read.
-    pub(crate) fn wrap_recipients(&self) -> Result<Vec<PublicKey>> {
-        Ok(wrapping_in(&*self.pool.get()?)?
-            .into_iter()
-            .map(|(_, key)| key)
-            .collect())
-    }
-
-    pub(crate) fn pack_key_wrap(&self, key_id: i64, recipient: &PublicKey) -> Result<PackKeyWrap> {
+    /// Returns an error if the key or the recipient's wrap is not on record.
+    pub(crate) fn key_opening(&self, key_id: i64, recipient: i64) -> Result<KeyOpening> {
         let conn = self.pool.get()?;
-        conn.prepare_cached(
-            "SELECT k.ident, w.ephemeral_public_key, w.wrapped
-             FROM Keys AS k JOIN KeyWraps AS w USING (key_id)
-             JOIN Recipients AS r USING (recipient_id)
-             WHERE k.key_id = ?1 AND k.kind = 'pack' AND k.retired = 0 AND r.public_key = ?2",
-        )?
-        .query_one(params![key_id, recipient.as_bytes().as_slice()], |row| {
-            Ok(PackKeyWrap {
-                key_id: row.get(0)?,
-                ephemeral_public_key: row.get(1)?,
-                wrapped: row.get(2)?,
+        let (session, key, enc, wrapped): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = conn
+            .prepare_cached(
+                "SELECT s.ident, k.ident, w.enc, w.wrapped
+                 FROM Keys AS k CROSS JOIN Sessions AS s USING (session_id)
+                 CROSS JOIN SessionWraps AS w USING (session_id)
+                 WHERE k.key_id = ?1 AND w.recipient_id = ?2",
+            )?
+            .query_row(params![key_id, recipient], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
+            .optional()?
+            .context("The recipient has no session wrap for this pack key")?;
+        Ok(KeyOpening {
+            session: SessionIdent::parse(&session)?,
+            key: KeyIdent::parse(&key)?,
+            wrap: SessionWrap::parse(&[enc, wrapped].concat())?,
         })
-        .context("Cannot read the pack key wrap for the recipient")
     }
 
-    /// Record a pack map, its keys and its initial write attempts together.
+    /// Record a pack map, the session keys it brings and its initial write
+    /// attempts together. An encoding under a key the pack does not bring
+    /// must already be on record.
     ///
     /// # Errors
-    /// Returns an error for an invalid map, an unavailable
-    /// key or recipient, an unwritable destination, or a catalog write
-    /// failure. The whole proposal is rolled back on error.
+    /// Returns an error for an invalid map, a refused key, an encoding not
+    /// on record, an unwritable destination, or a catalog write failure.
+    /// The whole proposal is rolled back on error.
     pub fn propose_pack(&self, proposal: &PackProposal, dests: &[i64]) -> Result<Vec<WriteIntent>> {
-        self.propose_pack_using(proposal, dests, false)
+        self.propose_pack_using(proposal, dests, |tx| {
+            super::format1::record_new_keys(tx, proposal.keys.as_ref())
+        })
     }
 
-    /// A repack can name only encodings and wraps already on record.
+    /// A repack copies encodings on record unchanged and brings no key.
     pub(crate) fn propose_repack(&self, proposal: &PackProposal, dest: i64) -> Result<()> {
-        ensure!(proposal.wraps.is_empty(), "A repack cannot bring key wraps");
-        self.propose_pack_using(proposal, &[dest], true)?;
+        ensure!(proposal.keys.is_none(), "A repack cannot bring keys");
+        self.propose_pack_using(proposal, &[dest], |_| Ok(HashMap::new()))?;
         Ok(())
+    }
+
+    /// Record a map with any chunk hashes, as a session would: one new
+    /// session with placeholder wraps, and one new key per key ident.
+    #[cfg(test)]
+    pub(crate) fn propose_test_pack(
+        &self,
+        proposal: &PackProposal,
+        dests: &[i64],
+    ) -> Result<Vec<WriteIntent>> {
+        ensure!(proposal.keys.is_none(), "A test pack makes its own keys");
+        self.propose_pack_using(proposal, dests, |tx| test_keys(tx, &proposal.entries))
     }
 
     fn propose_pack_using(
         &self,
         proposal: &PackProposal,
         dests: &[i64],
-        reuse_only: bool,
+        new_keys: impl FnOnce(&Transaction<'_>) -> Result<HashMap<[u8; 16], i64>>,
     ) -> Result<Vec<WriteIntent>> {
         ensure!(!dests.is_empty(), "A pack proposal needs a destination");
-        let wraps = validate_map(proposal)?;
+        validate_map(proposal)?;
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::check::pack_and_content_counters(&tx)?;
-        let recipients = wrapping_in(&tx)?;
-        let pack_id = record_pack(&tx, proposal.hash, proposal.len, proposal.len)?;
-        let mut keys = HashMap::new();
+        let keys = new_keys(&tx)?;
+        let pack_id = record_pack(&tx, proposal.hash, proposal.len, proposal.body_len)?;
         {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO PackEntries (pack_id, offset, enc_id) VALUES (?1, ?2, ?3)",
             )?;
             for entry in &proposal.entries {
-                let key_id = match keys.entry(entry.key) {
-                    std::collections::hash_map::Entry::Occupied(key) => *key.get(),
-                    std::collections::hash_map::Entry::Vacant(key) => *key.insert(record_key(
-                        &tx,
-                        &recipients,
-                        &entry.key,
-                        wraps.get(&entry.key).map(Vec::as_slice),
-                    )?),
+                let enc_id = match keys.get(&entry.key) {
+                    Some(&key_id) => record_encoding(&tx, key_id, entry)?,
+                    None => recorded_encoding(&tx, entry)?,
                 };
-                let enc_id = record_encoding(&tx, key_id, entry, reuse_only)?;
                 insert.execute(params![pack_id, i64::try_from(entry.offset)?, enc_id])?;
             }
         }
+        #[cfg(test)]
+        super::format1::probe(super::format1::Boundary::Map)?;
         let intents = record_intents(&tx, pack_id, proposal.hash, proposal.len, dests)?;
+        #[cfg(test)]
+        super::format1::probe(super::format1::Boundary::Intents)?;
         tx.commit()?;
+        #[cfg(test)]
+        super::format1::probe(super::format1::Boundary::Committed)?;
         Ok(intents)
     }
 
@@ -521,21 +509,13 @@ impl SqliteCatalog {
             intent_at(&tx, pack_id, dest_id)? == Some((attempt, false)),
             "Cannot record a copy of pack {hash}: that write was not intended there"
         );
-        let inserted = tx.execute(
+        tx.execute(
             "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, uploaded_at)
-             SELECT ?1, ?2, 'uploaded', catalog_gen + 1, unixepoch() FROM Generations",
-            params![pack_id, dest_id],
+             VALUES (?1, ?2, 'uploaded', ?3, unixepoch())",
+            params![pack_id, dest_id, super::next_generation(&tx)?],
         )?;
-        ensure!(inserted == 1, "Cannot record the generation of pack {hash}");
-        super::contents::clear_confirmed_loss(&tx, pack_id)?;
         delete_intent(&tx, pack_id, dest_id)?;
-        tx.prepare_cached("UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1")?
-            .execute([pack_id])?;
-        tx.prepare_cached(
-            "UPDATE DestinationAttempts SET pack_hold_dirty = 1 WHERE dest_id = ?1 AND pack_hold_dirty = 0",
-        )?
-        .execute([dest_id])?;
-        note_copies_changed(&tx)?;
+        copy_counted(&tx, pack_id, dest_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -752,14 +732,8 @@ pub(super) fn record_intents(
         .collect()
 }
 
-fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, Vec<&RecipientWrap>>> {
+fn validate_map(proposal: &PackProposal) -> Result<()> {
     ensure!(!proposal.entries.is_empty(), "A pack needs an encoding");
-    ensure!(
-        proposal.entries.len() <= PACK_MAX_ENCODINGS,
-        "A pack has too many encodings"
-    );
-    let mut offset = 16_u64;
-    let mut used_keys = HashSet::new();
     for entry in &proposal.entries {
         let size = usize::try_from(entry.size)?;
         ensure!(
@@ -768,177 +742,188 @@ fn validate_map(proposal: &PackProposal) -> Result<HashMap<KeyId, Vec<&Recipient
             entry.offset,
             proposal.hash
         );
-        let len = usize::try_from(entry.digest.len)?;
         ensure!(
-            entry.offset == offset && valid_encoding_length(entry.codec, size, len),
+            valid_encoding_length(entry.codec, size, usize::try_from(entry.digest.len)?),
             "Invalid encoding extent at offset {} in pack {}",
             entry.offset,
             proposal.hash
         );
-        offset = offset
-            .checked_add(entry.digest.len)
-            .ok_or_else(|| anyhow!("Pack extent overflows"))?;
-        used_keys.insert(entry.key);
     }
-    ensure!(offset == proposal.len, "Pack extents do not cover the pack");
-    let mut wraps: HashMap<KeyId, Vec<&RecipientWrap>> = HashMap::new();
-    for wrap in &proposal.wraps {
-        ensure!(
-            used_keys.contains(&wrap.wrap.key_id),
-            "Pack has a wrap for an unused key"
-        );
-        let of_key = wraps.entry(wrap.wrap.key_id).or_default();
-        ensure!(
-            of_key
+    PackExtent::new(proposal.body_len, proposal.len)
+        .with_context(|| format!("Invalid lengths of pack {}", proposal.hash))?
+        .check_encodings(
+            proposal
+                .entries
                 .iter()
-                .all(|other| other.recipient.as_bytes() != wrap.recipient.as_bytes()),
-            "Pack has two wraps of one key for one recipient"
-        );
-        of_key.push(wrap);
-    }
-    Ok(wraps)
-}
-
-/// The recipients new keys are wrapped to, with their numbers.
-fn wrapping_in(conn: &Connection) -> Result<Vec<(i64, PublicKey)>> {
-    conn.prepare_cached(WRAP_RECIPIENTS)?
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?
-        .map(|row| {
-            let (id, key) = row?;
-            let key: [u8; 32] = key
-                .try_into()
-                .map_err(|_| anyhow!("A recipient's public key is damaged"))?;
-            Ok((id, PublicKey::from(key)))
-        })
-        .collect()
-}
-
-/// A reused key keeps its wraps, and has one for every active recipient. A
-/// new key brings one for each recipient being added or active
-/// (`recipients`), and none for another.
-fn record_key(
-    conn: &Connection,
-    recipients: &[(i64, PublicKey)],
-    key: &KeyId,
-    wraps: Option<&[&RecipientWrap]>,
-) -> Result<i64> {
-    if let Some(wraps) = wraps {
-        ensure!(
-            wraps.iter().all(|wrap| recipients
-                .iter()
-                .any(|(_, recipient)| recipient.as_bytes() == wrap.recipient.as_bytes())),
-            "Pack key has a wrap for a recipient that is neither being added nor active"
-        );
-        conn.prepare_cached(
-            "INSERT INTO Keys (ident, kind)
-             SELECT ?1, 'pack' WHERE NOT EXISTS (SELECT 1 FROM Keys WHERE ident = ?1 AND session_id IS NULL)",
-        )?
-        .execute([key.as_slice()])?;
-    }
-    let (id, retired): (i64, bool) = conn
-        .prepare_cached("SELECT key_id, retired FROM Keys WHERE ident = ?1 AND session_id IS NULL AND kind = 'pack'")?
-        .query_row([key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    ensure!(!retired, "Pack key is retired");
-    let Some(wraps) = wraps else {
-        let unwrapped: Option<i64> = conn
-            .prepare_cached(UNWRAPPED_RECIPIENT)?
-            .query_row([id], |row| row.get(0))
-            .optional()?;
-        return match unwrapped {
-            Some(recipient) => Err(anyhow!("Pack key has no wrap for recipient {recipient}")),
-            None => Ok(id),
-        };
-    };
-    for (recipient_id, recipient) in recipients {
-        let wrap = wraps
-            .iter()
-            .find(|wrap| wrap.recipient.as_bytes() == recipient.as_bytes())
-            .map(|wrap| &wrap.wrap)
-            .with_context(|| format!("Pack key has no wrap for recipient {recipient_id}"))?;
-        record_wrap(conn, id, *recipient_id, wrap)?;
-    }
-    Ok(id)
-}
-
-/// Record `wrap` of key `id` for a recipient, or find it on record already.
-fn record_wrap(conn: &Connection, id: i64, recipient: i64, wrap: &PackKeyWrap) -> Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO KeyWraps (key_id, recipient_id, ephemeral_public_key, wrapped)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (key_id, recipient_id) DO NOTHING",
-    )?
-    .execute(params![
-        id,
-        recipient,
-        wrap.ephemeral_public_key.as_slice(),
-        wrap.wrapped
-    ])?;
-    let (ephemeral, wrapped): (Vec<u8>, Vec<u8>) = conn
-        .prepare_cached(
-            "SELECT ephemeral_public_key, wrapped FROM KeyWraps
-             WHERE key_id = ?1 AND recipient_id = ?2",
-        )?
-        .query_row(params![id, recipient], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    ensure!(
-        ephemeral == wrap.ephemeral_public_key && wrapped == wrap.wrapped,
-        "Pack key wrap differs from the one on record"
-    );
+                .map(|entry| entry.offset..entry.offset.saturating_add(entry.digest.len)),
+        )
+        .with_context(|| format!("Pack extents do not cover pack {}", proposal.hash))?;
     Ok(())
 }
 
-/// A repack can reuse an encoding only with the same chunk and sealed bytes.
-pub(super) fn record_encoding(
-    conn: &Connection,
-    key_id: i64,
-    entry: &PackEntry,
-    reuse_only: bool,
-) -> Result<i64> {
-    let seq = i64::try_from(entry.seq)?;
-    let len = i64::try_from(entry.digest.len)?;
-    let exists: bool = conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1 AND seq = ?2)")?
-        .query_one(params![key_id, seq], |row| row.get(0))?;
-    if !reuse_only && !exists {
-        let chunk_id = record_chunk(conn, entry.chunk, entry.size)?;
-        return Ok(conn
-            .prepare_cached(
-                "INSERT INTO Encodings (key_id, seq, chunk_id, codec, enc_len, enc_hash)
+/// A new encoding under a key the pack brings.
+pub(super) fn record_encoding(conn: &Connection, key_id: i64, entry: &PackEntry) -> Result<i64> {
+    let chunk_id = record_chunk(conn, entry.chunk, entry.size)?;
+    Ok(conn
+        .prepare_cached(
+            "INSERT INTO Encodings (key_id, seq, chunk_id, codec, enc_len, enc_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING enc_id",
-            )?
-            .query_one(
-                params![
-                    key_id,
-                    seq,
-                    chunk_id,
-                    entry.codec,
-                    len,
-                    entry.digest.hash.as_slice()
-                ],
-                |row| row.get(0),
-            )?);
-    }
+        )?
+        .query_one(
+            params![
+                key_id,
+                i64::try_from(entry.seq)?,
+                chunk_id,
+                entry.codec,
+                i64::try_from(entry.digest.len)?,
+                entry.digest.hash.as_slice()
+            ],
+            |row| row.get(0),
+        )?)
+}
+
+/// An encoding on record with the same chunk, key ident, sequence and
+/// sealed bytes. Two such rows would hold the same bytes, so either serves.
+fn recorded_encoding(conn: &Connection, entry: &PackEntry) -> Result<i64> {
     conn.prepare_cached(
-        "SELECT enc_id FROM Encodings AS e JOIN Chunks AS c USING (chunk_id)
-         WHERE e.key_id = ?1 AND e.seq = ?2 AND c.hash = ?3 AND c.size = ?4
-           AND e.codec = ?5 AND e.enc_len = ?6 AND e.enc_hash = ?7",
+        "SELECT e.enc_id FROM Chunks AS c CROSS JOIN Encodings AS e USING (chunk_id)
+         CROSS JOIN Keys AS k USING (key_id)
+         WHERE c.hash = ?1 AND c.size = ?2 AND k.ident = ?3 AND e.seq = ?4
+           AND e.codec = ?5 AND e.enc_len = ?6 AND e.enc_hash = ?7
+         LIMIT 1",
     )?
     .query_row(
         params![
-            key_id,
-            seq,
             entry.chunk.as_bytes().as_slice(),
             i64::try_from(entry.size)?,
+            entry.key.as_slice(),
+            i64::try_from(entry.seq)?,
             entry.codec,
-            len,
+            i64::try_from(entry.digest.len)?,
             entry.digest.hash.as_slice()
         ],
         |row| row.get(0),
     )
     .optional()?
-    .ok_or_else(|| {
-        anyhow!("Pack encoding differs from the one on record for this key and sequence")
-    })
+    .ok_or_else(|| anyhow!("Pack encoding at offset {} is not on record", entry.offset))
+}
+
+/// One new session of the current term and epoch, with placeholder wraps
+/// for the active recipients.
+#[cfg(test)]
+fn test_session(conn: &Connection) -> Result<i64> {
+    let ident: [u8; 16] = rand::random();
+    conn.execute("INSERT INTO SessionIdents VALUES (?1)", [ident.as_slice()])?;
+    let session: i64 = conn.query_row(
+        "INSERT INTO Sessions (ident, created_at, term, epoch)
+         SELECT ?1, 0, coalesce(max(term), 1), coalesce(max(epoch), 1) FROM Format1State
+         RETURNING session_id",
+        [ident.as_slice()],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO SessionWraps SELECT ?1, recipient_id, zeroblob(1120), zeroblob(48)
+         FROM Recipients WHERE state = 'active'",
+        [session],
+    )?;
+    Ok(session)
+}
+
+/// A test session with one key for each key ident of `entries`.
+#[cfg(test)]
+fn test_keys(tx: &Transaction<'_>, entries: &[PackEntry]) -> Result<HashMap<[u8; 16], i64>> {
+    let session = test_session(tx)?;
+    let mut keys = HashMap::new();
+    for entry in entries {
+        if let std::collections::hash_map::Entry::Vacant(key) = keys.entry(entry.key) {
+            key.insert(tx.query_row(
+                "INSERT INTO Keys (ident, session_id) VALUES (?1, ?2) RETURNING key_id",
+                params![entry.key.as_slice(), session],
+                |row| row.get(0),
+            )?);
+        }
+    }
+    Ok(keys)
+}
+
+/// Pack key number `key_id` with `ident`, in a test session of its own, for
+/// tests that write pack maps directly.
+#[cfg(test)]
+pub(crate) fn insert_test_key(conn: &Connection, key_id: i64, ident: [u8; 16]) -> Result<()> {
+    let session = test_session(conn)?;
+    conn.execute(
+        "INSERT INTO Keys (key_id, ident, session_id) VALUES (?1, ?2, ?3)",
+        params![key_id, ident.as_slice(), session],
+    )?;
+    Ok(())
+}
+
+/// Install the first writer of a fixed founder, as `new` does, so that the
+/// catalog has a term, an epoch and its founding recipient.
+#[cfg(test)]
+pub(crate) fn initialize_test_writer(catalog: &SqliteCatalog) -> Result<()> {
+    use crate::format1::{
+        text::SecretText,
+        tree::{FounderRoot, Generation, Term, TermSalt},
+        words::Words,
+    };
+    let path = catalog.db_path();
+    let dir = path.parent().context("The catalog has no directory")?;
+    let name = path
+        .file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("The catalog has no name")?;
+    let lock = crate::engine::lock::CatalogLock::try_acquire(dir, name)?;
+    let words = Words::parse(SecretText::new(["abandon"; 23].join(" ") + " art"))?;
+    let writer = FounderRoot::from_words(words)?.issue_writer(
+        Term::new(1)?,
+        TermSalt::parse(&[1; 32])?,
+        Generation::new(1)?,
+    )?;
+    catalog.initialize_format1(&lock, writer, 0)
+}
+
+/// The salt plus `encodings`, and the padded length of that body.
+#[cfg(test)]
+pub(crate) fn test_extent(encodings: u64) -> Result<(u64, u64)> {
+    let body_len = 16 + encodings;
+    Ok((body_len, crate::format1::padding::padme(body_len)?))
+}
+
+/// Count a copy that a probe under the writer lock read whole and verified
+/// at `dest_id`: one on record stays, one being retired or deleted counts
+/// again from the next generation, and an absent one is added. The caller
+/// cancels the pending deletes of the pack there in the same transaction.
+pub(super) fn count_found_copy(tx: &Transaction<'_>, pack_id: i64, dest_id: i64) -> Result<()> {
+    holds_records(tx, dest_id)?;
+    ensure!(
+        intent_at(tx, pack_id, dest_id)?.is_none_or(|(_, conflict)| !conflict),
+        "Another object is at the name of pack {pack_id} there, and is left as it is"
+    );
+    delete_intent(tx, pack_id, dest_id)?;
+    tx.prepare_cached(
+        "INSERT INTO PackCopies (pack_id, dest_id, state, recorded_gen, verified_at)
+         VALUES (?1, ?2, 'verified', ?3, unixepoch())
+         ON CONFLICT (pack_id, dest_id) DO UPDATE SET
+             recorded_gen = CASE WHEN state IN ('retiring', 'deleted')
+                 THEN excluded.recorded_gen ELSE recorded_gen END,
+             state = 'verified', retired_gen = NULL, verified_at = excluded.verified_at",
+    )?
+    .execute(params![pack_id, dest_id, super::next_generation(tx)?])?;
+    copy_counted(tx, pack_id, dest_id)
+}
+
+/// A counted copy clears the accepted losses of its chunks, keeps its map
+/// and owes the destination's holdings and a publication.
+fn copy_counted(tx: &Transaction<'_>, pack_id: i64, dest_id: i64) -> Result<()> {
+    super::contents::clear_confirmed_loss(tx, pack_id)?;
+    tx.prepare_cached("UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1")?
+        .execute([pack_id])?;
+    tx.prepare_cached(
+        "UPDATE DestinationAttempts SET pack_hold_dirty = 1 WHERE dest_id = ?1 AND pack_hold_dirty = 0",
+    )?
+    .execute([dest_id])?;
+    note_copies_changed(tx)
 }
 
 fn pack_at(conn: &Connection, hash: PackHash) -> Result<(i64, u64)> {
@@ -1069,17 +1054,33 @@ fn reclaim_pack(
         }
     }
     for key_id in keys {
-        // Keep the identifier so the key's sequence can never start over.
-        let retired = tx
-            .prepare_cached(
-                "UPDATE Keys SET retired = 1 WHERE key_id = ?1
-                 AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1)",
-            )?
-            .execute([key_id])?;
-        if retired != 0 {
-            tx.prepare_cached("DELETE FROM KeyWraps WHERE key_id = ?1")?
-                .execute([key_id])?;
-        }
+        drop_unused_key(tx, key_id)?;
+    }
+    Ok(())
+}
+
+/// A key without encodings goes, and a session without keys goes with its
+/// wraps. `SessionIdents` keeps the ident, so no other session reuses it.
+pub(super) fn drop_unused_key(tx: &Transaction<'_>, key_id: i64) -> Result<()> {
+    let session: Option<i64> = tx
+        .prepare_cached(
+            "DELETE FROM Keys WHERE key_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM Encodings WHERE key_id = ?1)
+             RETURNING session_id",
+        )?
+        .query_row([key_id], |row| row.get(0))
+        .optional()?;
+    let Some(session) = session else {
+        return Ok(());
+    };
+    let unused = tx
+        .prepare_cached("SELECT NOT EXISTS (SELECT 1 FROM Keys WHERE session_id = ?1)")?
+        .query_one([session], |row| row.get::<_, bool>(0))?;
+    if unused {
+        tx.prepare_cached("DELETE FROM SessionWraps WHERE session_id = ?1")?
+            .execute([session])?;
+        tx.prepare_cached("DELETE FROM Sessions WHERE session_id = ?1")?
+            .execute([session])?;
     }
     Ok(())
 }

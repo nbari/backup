@@ -63,7 +63,7 @@ torn and recent files each hold up to 16,384 entries and 4 MiB of paths and
 tag prefixes. After the walk, up to two rounds reopen the parent by path
 without following links and check its recorded directory and mount identity.
 A regular replacement on the original mount can be read there. The walk's
-selection stands, the key-cache check runs again, and cache tags still require
+selection stands, the check that excludes the writer credential runs again, and cache tags still require
 the original file and prefix.
 
 Each round waits once for the latest ctime, capped at 3 seconds. A stable

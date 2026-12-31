@@ -1,6 +1,6 @@
 //! Record pack writes and reconcile interrupted attempts.
 //!
-//! A write intent preserves the pack map and its key wraps before the put.
+//! A write intent preserves the pack map and its session wraps before the put.
 //! The store creates the pack or confirms matching bytes already in place.
 //! A copy counts after the catalog commits it. Reconciliation confirms a
 //! complete pack (by creating it again where a read does not confirm a
@@ -18,6 +18,9 @@ use crate::{
 };
 use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
+
+mod loss;
+pub(crate) use loss::probe_losses;
 
 pub(super) const DESTINATION_WRITES: usize = 4;
 

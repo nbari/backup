@@ -1648,7 +1648,8 @@ impl Output {
         };
         // Tell changes since the directory was found, before it was filled.
         let had = |mode| taken.is_some_and(|taken| taken.had_owner_and_time && taken.mode == mode);
-        // A matching legacy directory only needs its flags settled.
+        // A matching directory without captured attributes only needs its
+        // flags settled.
         if found
             && !self.overwrite
             && metadata.uncaptured()

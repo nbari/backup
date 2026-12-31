@@ -20,7 +20,8 @@ pub(crate) fn owns(db: &Path) -> Result<bool> {
     Ok(rustix::fs::stat(db)?.st_uid == uid && rustix::fs::stat(config)?.st_uid == uid)
 }
 
-pub(super) fn catalog_uid(config: &Path, name: &str) -> Result<u32> {
+#[cfg(test)]
+fn catalog_uid(config: &Path, name: &str) -> Result<u32> {
     match rustix::fs::stat(config.join(format!("{name}.db"))) {
         Ok(stat) => Ok(stat.st_uid),
         Err(Errno::NOENT) => Ok(geteuid().as_raw()),
@@ -269,9 +270,13 @@ pub(crate) fn writer(config: &Path, name: &str) -> Result<OwnedFd> {
     };
     allow(uid, owner, catalog).map_err(|reason| reason.at(&path, name))?;
     for (entry, kind) in [
-        (format!(".{name}.publish"), FileType::Directory),
-        (format!("{name}.wkey"), FileType::RegularFile),
-        (format!(".{name}.tmp.wkey"), FileType::RegularFile),
+        (
+            format!("{}{file}", super::format1::stage::PREFIX),
+            FileType::Directory,
+        ),
+        (format!("{name}.images"), FileType::Directory),
+        (format!("{name}.writer"), FileType::RegularFile),
+        (format!(".{name}.tmp.writer"), FileType::RegularFile),
     ] {
         match statat(&directory, entry.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) == kind => {

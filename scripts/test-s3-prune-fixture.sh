@@ -11,6 +11,18 @@ endpoint=http://unused
 bucket=fixture
 
 fail() { echo "$*" >&2; exit 1; }
+(
+  BACKUP_TEST_S3_ENDPOINT=http://127.0.0.1
+  source "$repo/scripts/s3-checks.bash"
+  root=p/case/0123456789abcdef0123456789abcdef
+  directory="$root/heads/0000000001-ba9876543210fedc"
+  key="$directory/00000000000000000001"
+  [[ "$(first_head_directory <<<"$key id")" == "$directory" ]] || fail "first term not identified"
+  if printf '%s id\n' "$key" "${key/ba987654/aa987654}" | first_head_directory; then
+    fail "accepted two first heads"
+  fi
+  if first_head_directory <<<"$key marker"; then fail "accepted a deleted first head"; fi
+)
 date() {
   if [[ "$*" == +%s ]]; then echo "$clock"; return; fi
   if command date "$@" 2>/dev/null; then return; fi

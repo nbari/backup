@@ -24,6 +24,26 @@ if TYPE_CHECKING:
     from drill_s3 import S3
 
 
+KEEP = b"Keep this recipient? Type yes or no: "
+PERSON = rb"CoOwner \(unnamed\), added [0-9]+, fingerprint [0-9a-f]{4}(?:-[0-9a-f]{4}){7}"
+
+
+def recovery_turns(phrase: bytes, reference: str, *, member: bool) -> tuple[Answer, ...]:
+    prompt = (f'Enter the 24 recovery words of a recipient of "{NAME}": ' if reference
+              else f'Enter the 24 founding recovery words for "{NAME}": ')
+    turns = (Answer(prompt.encode(), phrase),)
+    if member:
+        turns += (Answer(rb"\nRecipient: " + PERSON + rb"\n" + re.escape(KEEP), b"yes", KEEP),)
+    return turns
+
+
+def install_question(tip: Tip, address: str) -> bytes:
+    question = tip.question(address)
+    if tip.version == 1:
+        return question
+    return rb"Retain recipient: " + PERSON + question
+
+
 class Disk:
     def __init__(self, run: Run, procedure: Procedure, store: "S3 | Remote | None" = None) -> None:
         self.run = run
@@ -78,7 +98,7 @@ class Disk:
         with self.store.client() as client:
             status, head = client.request("GET", key=self.run.remote.object_name(name) if self.run.remote else name)
             require(status == 200, "cannot read S3 head for catalog manifest evidence")
-            return manifest_from_head(name, head[:81])
+            return manifest_from_head(name, head)
 
     def marked(self, guest: Session, action: str, **values: str) -> Result:
         return guest.command(self.procedure.args(guest, action, **values))
@@ -134,14 +154,12 @@ class Disk:
                 extra: tuple[str, ...] = (), failure: bytes = b"", floor: bool = False) -> None:
         action = "recover-recipient" if reference else "recover"
         values = {"REFERENCE": reference} if reference else {}
-        prompt = (f'Enter the recovery phrase of a recipient of "{NAME}": ' if reference
-                  else f'Enter the recovery mnemonic for "{NAME}": ')
         argv = self.procedure.args(guest, action, extra=extra, **values)
-        turns = (Answer(prompt.encode(), phrase),)
+        turns = recovery_turns(phrase, reference, member=not failure and tip.version > 1)
         if not failure and not floor:
-            turns += (Answer(tip.question(self.address), b"yes", QUESTION),)
+            turns += (Answer(install_question(tip, self.address), b"yes", QUESTION),)
         if floor:
-            question = tip.question(self.address)
+            question = install_question(tip, self.address)
             marker = re.escape(b"If you noted a generation while the backup was healthy, recover with --at-least GENERATION.\n"
                                + QUESTION)
             promptless = question.removesuffix(marker)
@@ -164,9 +182,9 @@ class Disk:
     def wrong_generation(self, guest: Session, tip: Tip, phrase: bytes) -> None:
         wrong = Tip(tip.generation + 1, tip.version, tip.completed)
         argv = self.procedure.args(guest, "recover")
-        prompt = f'Enter the recovery mnemonic for "{NAME}": '.encode()
-        outcome = guest.command(argv, turns=(Answer(prompt, phrase),
-                                             Answer(wrong.question(self.address), b"yes", QUESTION)),
+        turns = recovery_turns(phrase, "", member=tip.version > 1)
+        outcome = guest.command(argv, turns=(*turns, Answer(install_question(wrong, self.address),
+                                                           b"yes", QUESTION)),
                                 tail=wrong.recovered(self.address))
         require(outcome.status == 30, "wrong-generation report was not refused by the terminal gate")
 
@@ -183,7 +201,7 @@ class Disk:
         folder = f"v{version}{suffix}"
         argv = self.procedure.args(guest, "restore", VERSION=str(version), OUTPUT=f"{OUT}/{folder}")
         result = guest.command(argv, turns=(Answer(
-            f'Enter the recovery mnemonic for "{NAME}" to restore: '.encode(), phrase),),
+            f'Enter the 24 recovery words for "{NAME}" to restore: '.encode(), phrase),),
             tail=b"\n", split=True)
         result.ok(f"{guest.role.role} restore v{version}")
         logical = self.manifest(f"{key or guest.role.role.lower()}-output", version, output=folder)
@@ -192,13 +210,16 @@ class Disk:
               f"logical_bytes={logical} seconds={result.seconds:.4f} retries=0 result=matched", flush=True)
         return folder
 
-    def pruned(self, guest: Session, key: str) -> None:
+    def pruned(self, guest: Session, key: str, *, recovered: bool = False) -> None:
         for version in (1, 2, 3):
             folder = f"expired-{version}"
             result = self.marked(guest, "restore", VERSION=str(version), OUTPUT=f"{OUT}/{folder}")
-            require(result.status == 1 and not result.out and result.err == (
-                f'Error: Backup "{NAME}" has no version {version}: version {version} was removed by prune.\n'
-            ).encode() and not (self.run.path / f"{key}-output" / folder).exists(),
+            # Only the working catalog which pruned the versions has its local
+            # pruning log. A recovered catalog has the kept versions only.
+            detail = "" if recovered else f": version {version} was removed by prune"
+            expected = f'Error: Backup "{NAME}" has no version {version}{detail}.\n'.encode()
+            require(result.status == 1 and not result.out and result.err == expected
+                    and not (self.run.path / f"{key}-output" / folder).exists(),
                 f"v{version} was not refused as pruned before output or phrase")
         print(f"{self.kind} {guest.role.role} refused pruned versions 1, 2, 3", flush=True)
 

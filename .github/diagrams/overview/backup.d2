@@ -1,37 +1,99 @@
 direction: down
+style.fill: transparent
 
 classes: {
+  frame: {
+    style.fill: transparent
+    style.stroke: "#788292"
+    style.stroke-width: 2
+    style.stroke-dash: 5
+    style.border-radius: 10
+    style.font-size: 18
+  }
+  plain: {
+    style.fill: transparent
+    style.stroke: "#788292"
+    style.stroke-width: 2
+    style.font-size: 17
+  }
   step: {
+    style.fill: transparent
+    style.stroke: "#788292"
+    style.stroke-width: 2
     style.border-radius: 8
+    style.font-size: 17
   }
   store: {
     shape: cylinder
+    style.fill: transparent
+    style.stroke: "#788292"
+    style.stroke-width: 2
+    style.font-size: 17
+  }
+  locked: {
+    style.fill: "#0f766e"
+    style.stroke: "#0d9488"
+    style.stroke-width: 2
+    style.border-radius: 8
+    style.font-color: "#ffffff"
+    style.font-size: 17
   }
 }
 
 machine: "Your machine" {
-  source: "Files and directories"
-  scan: "Scan\nRead what may have changed" {
+  class: frame
+
+  files: "Your files" {
+    class: plain
+  }
+  chunks: "Split into chunks\nKept once" {
     class: step
   }
-  split: "Split into chunks\nKeep each one once" {
-    class: step
-  }
-  seal: "Compress and encrypt\nnew chunks into packs" {
-    class: step
-  }
-  catalog: "Catalog\nNames, versions and\nwhere each chunk is" {
+  catalog: "Catalog" {
     class: store
   }
-  source -> scan -> split -> seal
-  split -> catalog: "record"
+  lock: "Encrypt & sign\nLocked on your machine" {
+    class: locked
+  }
+
+  files -> chunks {
+    style.stroke: "#788292"
+    style.stroke-width: 2
+  }
+  chunks -> catalog: "record" {
+    style.stroke: "#788292"
+    style.stroke-width: 2
+    style.font-size: 15
+  }
+  chunks -> lock {
+    style.stroke: "#788292"
+    style.stroke-width: 2
+  }
+  catalog -> lock {
+    style.stroke: "#788292"
+    style.stroke-width: 2
+  }
 }
 
-destinations: "Each usable destination: a disk or S3" {
+destination: "S3 bucket or disk" {
+  class: frame
   label.near: bottom-center
-  packs: "Encrypted packs"
-  copy: "Encrypted copy\nof the catalog"
+
+  packs: "Encrypted packs" {
+    class: locked
+  }
+  copy: "Encrypted catalog\nSigned" {
+    class: locked
+  }
 }
 
-machine.seal -> destinations.packs: "store"
-machine.catalog -> destinations.copy: "publish"
+machine.lock -> destination.packs: "next run:\nonly what is new" {
+  style.stroke: "#0d9488"
+  style.stroke-width: 2
+  style.font-size: 15
+}
+machine.lock -> destination.copy: "publish" {
+  style.stroke: "#0d9488"
+  style.stroke-width: 2
+  style.font-size: 15
+}

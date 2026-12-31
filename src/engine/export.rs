@@ -140,7 +140,7 @@ fn write_export(
 ) -> Result<Exported> {
     let (key, key_file) = match &request.sealing {
         Sealing::Plain => (None, None),
-        Sealing::FreshKey => (Some(ViewKey::random()), None),
+        Sealing::FreshKey => (Some(ViewKey::random()?), None),
         Sealing::KeyFile(path) => {
             let (key, created) = ViewKey::from_file_outside(path, excluded)?;
             (Some(key), Some((path.clone(), created)))
@@ -203,12 +203,15 @@ fn in_scratch(
         });
     };
     let mut work = directory.database_file()?;
+    if key.is_some() && work.metadata()?.len() > seal::LIMIT {
+        bail!("export database exceeds 1 TiB");
+    }
     work.rewind()?;
     let work = BufReader::new(work);
     let out = BufWriter::new(output.file());
     let out = match key {
         None => copy(work, out)?,
-        Some(key) => seal::seal(work, out, key)?,
+        Some(key) => seal::seal(work, out, key, catalog.backup_id()?, directory.path())?,
     };
     out.into_inner().map_err(io::IntoInnerError::into_error)?;
     output.sync()?;

@@ -61,7 +61,7 @@ async fn clean_checks_both_reads_but_does_not_test_deletion() -> Result<()> {
     fx.prune(None, 2).await?.0?;
     cloud().state().log.clear();
     let mut phases = Vec::new();
-    run(
+    Box::pin(run(
         &Request {
             config: &fx.config,
             name: "t",
@@ -79,7 +79,7 @@ async fn clean_checks_both_reads_but_does_not_test_deletion() -> Result<()> {
             }
             Ok(())
         },
-    )
+    ))
     .await?;
     // Drop the shared bucket guard before an assertion can poison it.
     let log = cloud().state().log.clone();

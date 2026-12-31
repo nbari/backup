@@ -1,15 +1,14 @@
 use anyhow::{Context as _, Result};
 use backup::{
-    db::sqlite::SqliteCatalog,
+    db::sqlite::{SqliteCatalog, get_backup_id},
     engine::{
         create::{CreateBackupRequest, create},
         lock::CatalogLock,
         recover::{Recovery, Selection},
         restore::{RestoreOptions, restore, select},
         run::{CarryUnmounted, IgnoreRules, RunBackupRequest, RunProgress, run},
-        wkey,
     },
-    storage::Namespace,
+    format1::{text::SecretText, words::Words},
     utils::{format::escaped_path, stat::Unchecked},
 };
 use std::{
@@ -111,8 +110,6 @@ impl Backup {
     }
 
     fn request(&self, name: &str) -> Result<RunBackupRequest> {
-        let keys = wkey::load_keys(&self.cfg, NAME, &self.catalog()?.public_key()?)?
-            .context("missing cache")?;
         Ok(RunBackupRequest {
             label: None,
             name: name.into(),
@@ -126,8 +123,6 @@ impl Backup {
             allow_absent: false,
             temp_dir: None,
             progress: None,
-            naming_key: Arc::new(keys.naming_key),
-            catalog_key: Arc::new(keys.catalog_key),
             lock: CatalogLock::try_acquire(&self.cfg, name)?,
         })
     }
@@ -139,7 +134,7 @@ impl Backup {
     fn store_dir(&self) -> Result<PathBuf> {
         Ok(self
             .dest
-            .join(Namespace::of(&self.catalog()?.public_key()?).as_str()))
+            .join(get_backup_id(&self.cfg.join(format!("{NAME}.db")))?.namespace()))
     }
 
     async fn restored(&self, version: i64, file: &Path) -> Result<Vec<u8>> {
@@ -149,7 +144,7 @@ impl Backup {
         let into = tempfile::tempdir()?;
         let report = restore(
             selection,
-            &self.phrase.parse()?,
+            Words::parse(SecretText::new(self.phrase.clone()))?,
             &RestoreOptions {
                 temp_dir: None,
                 into: into.path().to_path_buf(),
@@ -161,6 +156,17 @@ impl Backup {
         assert!(report.is_complete(), "{report:?}");
         Ok(fs::read(into.path().join(file.strip_prefix("/")?))?)
     }
+}
+
+fn count_heads(directory: &Path) -> Result<usize> {
+    let mut count = 0;
+    for term in fs::read_dir(directory)? {
+        for head in fs::read_dir(term?.path())? {
+            assert!(head?.file_type()?.is_file());
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn identity(path: &Path) -> Result<(i64, i64)> {
@@ -219,8 +225,8 @@ async fn recovery_refuses_whole_sources_above_and_at_but_not_partial_sources_bel
         fs::write(&log, "keep this log")?;
         let left = backup.store_dir()?.join(".tmp/.1.123.0.tmp");
         fs::File::create(&left)?.set_modified(std::time::UNIX_EPOCH)?;
-        let key_left = backup.cfg.join(format!(".{NAME}.tmp.wkey"));
-        fs::write(&key_left, "keep this cache staging file")?;
+        let key_left = backup.cfg.join(format!(".{NAME}.tmp.writer"));
+        fs::write(&key_left, "keep this writer staging file")?;
         let error_or_warning = backup.cli(&["run", NAME])?;
         if relation == "below" {
             assert!(error_or_warning.status.success(), "{error_or_warning:?}");
@@ -243,7 +249,7 @@ async fn recovery_refuses_whole_sources_above_and_at_but_not_partial_sources_bel
             );
             assert_eq!(fs::read_to_string(&log)?, "keep this log");
             assert!(left.is_file(), "admission swept the destination");
-            assert!(key_left.is_file(), "run reached the key cache");
+            assert!(key_left.is_file(), "run removed the staged writer");
             assert_eq!(backup.catalog()?.latest_version()?, Some(1));
             let dry = backup.cli(&["run", NAME, "--dry-run"])?;
             assert!(dry.status.success(), "{dry:?}");
@@ -332,8 +338,7 @@ async fn file_and_directory_are_reported_and_both_overrides_can_be_used() -> Res
 #[tokio::test]
 async fn loss_during_scan_refuses_before_version_and_publication() -> Result<()> {
     let backup = Backup::recovered().await?;
-    let head_count =
-        || Ok::<_, anyhow::Error>(fs::read_dir(backup.store_dir()?.join("heads"))?.count());
+    let head_count = || count_heads(&backup.store_dir()?.join("heads"));
     let heads = head_count()?;
     fs::write(&backup.extra, b"new before the scan")?;
     backup.record_mount(&backup.source, identity(&backup.source)?)?;
@@ -441,6 +446,12 @@ async fn missing_nested_mounts_are_named_once_and_a_walk_without_files_refuses()
 async fn assert_guard_after_publication(args: &[&str], add_second: bool) -> Result<()> {
     let backup = Backup::recovered().await?;
     backup.record_mount(&backup.source, (7, 2))?;
+    if args.first() == Some(&"prune") {
+        // The adopted head is a known one, so a prune without work publishes
+        // nothing. A barrier that is still open is work.
+        rusqlite::Connection::open(backup.cfg.join(format!("{NAME}.db")))?
+            .execute("UPDATE DestinationAttempts SET prune_barrier_gen = 1", [])?;
+    }
     success(backup.cli(args)?)?;
     let error = refused(backup.cli(&["run", NAME])?)?;
     assert!(error.contains("No version was recorded") && error.contains("--carry-unmounted"));
@@ -469,7 +480,7 @@ async fn assert_guard_after_publication(args: &[&str], add_second: bool) -> Resu
                 .iter()
                 .filter(|d| d.publication.credited_gen.is_some())
                 .count(),
-            1
+            2
         );
         let error = refused(backup.cli(&["run", NAME])?)?;
         assert!(error.contains("No version was recorded") && error.contains("--carry-unmounted"));
@@ -538,8 +549,9 @@ async fn replacing_the_recovered_destination_does_not_end_the_guard() -> Result<
 async fn a_completed_unpublished_version_resumes_before_a_scan_that_fails() -> Result<()> {
     let backup = Backup::recovered().await?;
     let heads = backup.store_dir()?.join("heads");
-    let parked = heads.with_extension("parked");
-    let (hide, hidden) = (heads.clone(), parked.clone());
+    let manifests = backup.store_dir()?.join("catalog-manifests");
+    let parked = manifests.with_extension("parked");
+    let (hide, hidden) = (manifests.clone(), parked.clone());
     let changed = backup.source.join("file");
     fs::write(&changed, b"version two")?;
     let mut request = backup.request(NAME)?;
@@ -550,8 +562,8 @@ async fn a_completed_unpublished_version_resumes_before_a_scan_that_fails() -> R
         }
     }));
     assert_eq!(run(request).await?.version, 2);
-    fs::remove_file(&heads)?;
-    fs::rename(&parked, &heads)?;
+    fs::remove_file(&manifests)?;
+    fs::rename(&parked, &manifests)?;
     let status = backup.catalog()?.status()?;
     let dest = status.destinations.first().context("missing destination")?;
     let pending = dest
@@ -559,7 +571,7 @@ async fn a_completed_unpublished_version_resumes_before_a_scan_that_fails() -> R
         .pending_gen
         .context("head write left no pending attempt")?;
     assert!(!dest.sealed_latest);
-    assert_eq!(fs::read_dir(&heads)?.count(), 1);
+    assert_eq!(count_heads(&heads)?, 1);
 
     let moved = backup.source.with_extension("parked");
     fs::rename(&backup.source, &moved)?;
@@ -582,7 +594,7 @@ async fn a_completed_unpublished_version_resumes_before_a_scan_that_fails() -> R
     let dest = status.destinations.first().context("missing destination")?;
     assert_eq!(dest.publication.credited_gen, Some(pending));
     assert_eq!(dest.publication.pending_gen, None);
-    assert_eq!(fs::read_dir(&heads)?.count(), 2);
+    assert_eq!(count_heads(&heads)?, 2);
     drop(catalog);
     assert_eq!(backup.restored(2, &changed).await?, b"version two");
 

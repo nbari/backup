@@ -5,7 +5,7 @@ use super::*;
 async fn crossing(check: String) -> Result<(Mock, S3Store)> {
     let (mock, s3) = store().await?;
     let root = s3.root().heads();
-    let key = format!("{root}1");
+    let key = format!("{root}{}", suffix("1"));
     let cursor = Some(("1", "v"));
     pages(
         &mock,
@@ -17,7 +17,10 @@ async fn crossing(check: String) -> Result<(Mock, S3Store)> {
                 cursor,
                 None,
             ),
-            check.replace("<Prefix>ROOT</Prefix>", "<Prefix>ROOT1</Prefix>"),
+            check.replace(
+                "<Prefix>ROOT</Prefix>",
+                &format!("<Prefix>ROOT{}</Prefix>", suffix("1")),
+            ),
         ],
     );
     let mut calls = 0;
@@ -40,10 +43,7 @@ async fn crossing(check: String) -> Result<(Mock, S3Store)> {
 
 #[tokio::test]
 async fn an_echoed_but_ignored_version_marker_cannot_hide_an_older_version() -> Result<()> {
-    let rows = entry("1", "v", true, true)
-        + &entry("1", "old", false, true)
-        + &entry("10", "next", true, true)
-        + &entry("100", "last", true, true);
+    let rows = entry("1", "v", true, true) + &entry("1", "old", false, true);
     let (_mock, s3) = crossing(listing(&rows, None, None)).await?;
     let error = scan(&s3).await.err().context("older version missed")?;
     assert_eq!(error.to_string(), "head history boundary mismatch");
@@ -52,8 +52,9 @@ async fn an_echoed_but_ignored_version_marker_cannot_hide_an_older_version() -> 
 
 #[tokio::test]
 async fn a_key_change_needs_one_check_even_with_a_suffix_neighbor() -> Result<()> {
-    let rows = entry("1", "v", true, true) + &entry("10", "next", true, true);
-    let (mock, s3) = crossing(listing(&rows, None, Some(("10", "next")))).await?;
+    let neighbor = format!("{}.other", suffix("1"));
+    let rows = entry("1", "v", true, true) + &entry(&neighbor, "next", true, true);
+    let (mock, s3) = crossing(listing(&rows, None, Some((&neighbor, "next")))).await?;
     assert_eq!(scan(&s3).await?, ["1", "10", "100"]);
     let state = mock.state();
     let requests = state.log.iter().filter(|line| line.contains("versions"));

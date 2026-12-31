@@ -7,91 +7,45 @@ We know of no independent audit of the program or of the way it uses encryption.
 To report a security problem in private, follow the
 [security policy](../.github/SECURITY.md).
 
-Backups are designed around an untrusted remote store: the backup host holds
-the public key and the cached naming and catalog keys. It never stores the
-content-decryption (private) key, and with a usable key cache a run does not
-need it. A command that makes or takes a recovery phrase has the private key
-in memory while it works. `new` and `recipient --new` make and print a
-phrase. `recipient`, `restore`, `recover`, `view --from` and
-`edit --add-recipient` ask for one.
-A command that needs the key cache asks when the cache is missing, and
-`prune` can also ask when it has to open the manifest of a locked head. A
-host that somebody else controls at that moment can read the phrase.
+The storage account and the backup's keys give different powers. A storage
+key can read or delete objects to the extent the service allows it. It cannot
+read encrypted files or sign a new catalog. It can withhold a good copy, so
+keep a separate copy and record a catalog code from a healthy run offline.
 
-- **Recovery root:** a 12-word BIP-39 mnemonic. Three independent keys are
-  derived from it with HKDF-SHA256, each under a label of its own: the X25519
-  recipient keypair, the naming key and the catalog key. The catalog stores
-  the recipient's public key and the wrapped pack keys. The private key is
-  derived transiently from the mnemonic.
-- **Recipients:** every other recipient has a phrase of their own, from
-  which the same labels derive their own X25519 keypair (their naming and
-  catalog keys from it are not used). The catalog records each recipient's
-  public key. Every pack key is wrapped to every recipient that is active
-  or being added, and the key of each catalog piece and manifest is wrapped
-  to every active recipient. Each recipient but the founding one has a
-  **slot**: the backup's naming key and catalog key, each wrapped to that
-  recipient's public key, kept in the catalog and carried in every head.
-  So every recipient can restore, recover, run, repair, prune and change
-  the recipients: each one is a co-owner, and nothing of it is read-only.
-  A backup host still stores no private key, the founding one or any
-  other; adding a recipient needs the phrase of an active one, because
-  only a private key opens the pack keys that are wrapped again.
-- **Backup reference:** `backup-ref-...`, the backup's founding public key
-  and a 16-byte commitment to its naming key and catalog key. It is not
-  secret. A recipient recovers with it: anyone can seal a slot to a public
-  key, so a destination could offer a recipient other keys, and the
-  reference is how the recovery tells the backup's own keys and refuses
-  others. A recipient string (`backup-recipient-...`) is a public key with
-  a check; it tells nothing else.
-- **Removing a recipient is not revocation.** The removed recipient keeps
-  the catalog key and the naming key, and can still open retained heads
-  with their slot, the catalogs those heads name, every pack key wrapped
-  to them then, and anything they copied.
-  New pack keys are not wrapped to them, and catalogs published after the
-  removal are not sealed to them, though reused pack keys and inherited
-  catalog pieces can still be readable. A separate backup made with a
-  new phrase has different keys; it does not invalidate old keys or
-  copies. See [Removing a recipient](recipients.md#removing-a-recipient) for when
-  `prune` removes old heads.
-- **A recipient with write access to a destination** holds the catalog
-  key, so it can publish there a head and catalog that the other
-  recipients' fresh `recover` takes (a forged catalog at a higher
-  generation), a head without another recipient's slot (that recipient
-  cannot recover from it, and recovers with `--generation` or from another
-  destination), or a head that makes the writer's runs refuse that
-  destination. A writer trusts its own catalog over the destinations, so
-  this does not change it. Recovery and restore write nothing at a
-  destination, so give recipients who are not the writer credentials that
-  can only read (an S3 key with `s3:GetObject` and `s3:ListBucket`, a
-  read-only mount). Heads that a recipient can check but not make
-  (signatures) are not implemented.
-- **A holder of the routine S3 key** (without the catalog key) can read
-  the heads and their slots, which open only for their recipients, and
-  learns the number of recipients: a head is 146 bytes plus 186 per slot,
-  and a catalog piece or manifest carries one wrap per active recipient.
-  It cannot change, remove, add or reorder a slot in a head that
-  authenticates (the head's tag covers every slot, and a head copied to
-  another generation's name is refused). It can replace an existing head
-  only where create-only is not enforced. Even with a create-only policy,
-  it can take an unused future head name and block publication at that
-  generation. A recovery from such a head is refused, never given other
-  keys (the reference check). Trying an earlier generation with
-  `--generation` or another destination helps only if a usable copy is
-  still there.
-- **Naming key:** keys the BLAKE3 content identifiers, so the ids stored in the
-  catalog are opaque to anyone without it (no known-file confirmation, no
-  cross-backup correlation).
-- **Catalog key:** tags the destination marker and publication heads. A new
-  machine with only the mnemonic can check the head and the manifest it
-  names. The manifest gives the hashes of the pieces.
-- **Key cache:** the naming key and the catalog key are cached in
-  `<name>.wkey` (owner-only, never uploaded) so routine runs stay unattended.
-  It is bound to the backup's public key, so the cache of another backup is
-  refused. Deleting `<name>.wkey` forces a one-time mnemonic prompt, which
-  doubles as a recovery-phrase self-test.
-- **What stays plaintext (by design):** file paths and names in the local
-  catalog, so the metadata can be browsed. Decrypting file contents requires
-  the mnemonic.
+| What you hold | What it lets you do |
+|---|---|
+| The founding **24 words** | Recover the backup's identity and keys, restore files, and certify a new writer term. Keep them offline. |
+| The owner's `NAME.writer` file | Open catalogs and publish for the certified term. It contains signing and naming secrets, **not** the recipient private key needed to decrypt stored file contents. Guard both the host and the file. |
+| An active co-owner's 24 words and the public backup reference | Open their catalog slot and session wraps, restore content and act as a writer for their certified term. |
+| An active reader's 24 words and the reference | Read catalogs and restore files for which the reader has a grant; **not** certify or sign heads. |
+| A browse credential | Read the names image for its term and epoch; not the content image, session keys or file data. Treat the credential as secret. |
+
+`backup-recipient-1…` is a public recipient key. `backup-ref-1…` pins the
+full backup identity, not a catalog generation. Neither contains a secret;
+exchange them through a channel where you can verify whom you are adding.
+Never send the words, writer credentials, or browse keys with a reference.
+A compromised host can capture a phrase whenever you type it there.
+
+A destination marker pins the founder's public keys and destination identity.
+The founder certifies the term's writer; that writer signs each head with
+ML-DSA-65 and Ed25519. Catalog slots and session keys are wrapped using
+X-Wing (ML-KEM-768 and X25519). A head selects the encrypted manifest that
+maps the names and content images to sealed pieces. Hashes, signatures and
+authenticated encryption protect integrity; they do not guarantee storage
+availability or show that a fresh machine was offered the latest catalog.
+`--at-least` checks a generation floor; `--exactly` checks the catalog code
+you recorded. Losing a destination or a writer credential is not the same as
+losing all copies of the words.
+
+Removing a reader changes the epoch and removing a co-owner changes the term.
+Neither erases keys, catalogs, or files the person already obtained. See
+[Removing a recipient](recipients.md#removing-a-recipient).
+
+The store sees the public marker, term, epoch, generation, slot counts,
+object names and padded lengths, and when objects are read or written. The
+local working catalog and image files contain **unencrypted names and
+history**. Protect the configuration directory as well as the words.
+
 - **Who can write a backup:** run `new`, `recover`, `edit`, `run`,
   `verify --repair` and live `prune` as the owner. Even root cannot write
   another user's backup. The configuration directory must belong to the
@@ -104,7 +58,7 @@ host that somebody else controls at that moment can read the phrase.
 
   Root can still use `show`, `status`, `view`, `verify` (including
   `--protection`), `restore`, `export` and `prune --dry-run`. The protection
-  check still sends its S3 probes. Readers do not write a key cache.
+  check still sends its S3 probes. Readers do not install writer credentials.
   `show` lists nothing when the configuration directory is missing; it
   doesn't create it. If the configuration directory itself is a dangling
   link, `show` reports an error. Use a directory outside the backup for
@@ -124,7 +78,7 @@ host that somebody else controls at that moment can read the phrase.
   the reader lock, new files in it are `0600` (a umask can only take more away):
   the catalog (SQLite gives its `-wal` and `-shm` the same mode), the
   writer lock, the publication state, the scratch, the logs of skipped
-  files and the key cache.
+  files and the writer file.
 
   A missing reader lock (`NAME.read`) takes the catalog's owner and mode
   before publication, even under a stricter umask. The configuration
@@ -157,48 +111,17 @@ host that somebody else controls at that moment can read the phrase.
   to another file of root's): remove it and run again.
   Everything else that is there keeps its mode: the configuration
   directory, the catalog, its `-wal` and `-shm`, the reader lock
-  (`NAME.read`, made with the catalog's mode), the lock, the key cache and
+  (`NAME.read`, made with the catalog's mode), the lock, the writer file and
   the publication state. The catalog is told, not changed: `new`,
   `run` and `recover` say once, on standard error (not with `-q`), when it
   can be read by other users: `NAME.db is readable by other users (mode
   0644) and holds every path in plain text: chmod 600 it, and chmod 700 its
   directory.` A configuration directory of mode `0700` keeps every file in
   it from other users, whatever the file's own mode.
-- **What leaves the host:** only an export you make (`backup export`). The
+- **What an export reveals:** an export you make (`backup export`). The
   tool writes it to the file you name and publishes none to a destination (a
   file you name inside one is there). It lists the tree with its names, paths and link
   targets as they are (whatever they spell, a destination's path included),
   sizes and times, but no content, keys or catalog record of a destination's
-  address; sealed (the default), it is readable by whoever holds its view key,
-  plain by whoever has the file.
-- **Limitation:** because `<name>.wkey` is a persistent plaintext cache, a local
-  root user can read the naming key and de-anonymize the identifiers. With the
-  catalog key and write access to a destination, whoever has the cache can
-  also publish a false catalog there that passes every check of its
-  authenticity. `run` and `verify --repair` refuse to write to a destination
-  whose newest head is one they do not know of or a replacement of the one on
-  record. `verify` reports it when it has a usable key cache to check the head
-  with. A run that is not a dry run stops before it scans when no destination
-  is left to write to and one of them holds such a newer head.
-  A recovery on a new machine knows less. The version and the date that it
-  shows come from the catalog it was offered, and so does the list of the
-  other destinations it checks. If one of those holds a newer publication, or
-  another one of the same generation, the recovery is refused; a false catalog
-  can leave them out. If you suspect one, recover from a copy you trust, or
-  give `--generation` a publication that you checked in another way and that is
-  still whole: naming a generation skips the refusal for other publications at
-  the other destinations.
-  `--at-least` checks only the generation. With a code recorded while the
-  backup was healthy, `--exactly` also checks which catalog was published at
-  that generation, even if someone has the catalog key. A code recorded
-  from an attacker's publication names that catalog. A code cannot keep a
-  head from being pruned or prove anything about newer versions.
-  Recipients who received the backup's catalog key keep it when they are
-  removed.
-  Content still needs the mnemonic to decrypt. Keyring/TPM-backed key storage is future work.
-
-Primitives: X25519, ChaCha20-Poly1305 (AEAD), HKDF-SHA256, BLAKE3 (keyed), and
-BIP-39. Keys, and the buffers that hold an opened frame or chunk, are wiped
-from memory when they are dropped (`Zeroizing`); the buffers inside zstd, the
-state of the keyed hash and the buffered readers and writers of the standard
-library (an export and an unsealed file pass through one) are not.
+  address; sealed (the default), it shows the public backup ID and is readable by whoever holds its separate
+  24-word export phrase. A plain export is readable by whoever has the file.

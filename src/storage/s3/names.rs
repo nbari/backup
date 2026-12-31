@@ -1,10 +1,10 @@
 //! The names of a backup's objects in a bucket: archival objects under
 //! `<prefix>/<namespace>/`, with packs named by BLAKE3 (`packs/<ab>/<hash>`),
 //! catalog pieces and manifests by BLAKE3 in their own sharded directories,
-//! heads by generation and the marker. Temporary probes have a sibling
+//! heads by term, salt mark and generation, and the marker. Temporary probes have a sibling
 //! prefix at R2 and live under the namespace elsewhere.
 
-use crate::storage::{CatalogObjects, Generation, Namespace, ObjectKey, PACK_DIR};
+use crate::storage::{CatalogObjects, Namespace, ObjectKey, PACK_DIR};
 use anyhow::Result;
 
 const HEADS: &str = "heads/";
@@ -70,9 +70,8 @@ impl Root {
                 CatalogObjects::Manifests.directory(),
                 hex::encode(digest.hash),
             ),
-            ObjectKey::Head(generation) => format!("{root}{HEADS}{generation}"),
             ObjectKey::Format1Head(path) => format!("{root}{}", path.as_str()),
-            ObjectKey::Format1Marker | ObjectKey::Marker => format!("{root}{MARKER}"),
+            ObjectKey::Format1Marker => format!("{root}{MARKER}"),
         }
     }
 
@@ -161,7 +160,7 @@ impl Root {
     /// only be a stopped write of this backup.
     #[must_use]
     pub fn is_ours(&self, name: &str) -> bool {
-        name == self.name(&ObjectKey::Marker)
+        name == self.name(&ObjectKey::Format1Marker)
             || self.is_probe(name)
             || [
                 PACK_DIR,
@@ -170,21 +169,18 @@ impl Root {
             ]
             .into_iter()
             .any(|dir| Self::sharded_hash(&self.sharded_prefix(dir), name).is_some())
-            || self.generation(name).is_ok()
+            || self.head_name(name).is_ok()
     }
 
-    /// The generation that the head name `name` spells.
+    /// Parse a canonical head under this backup's namespace.
     ///
     /// # Errors
-    /// Returns an error if `name` is not under the heads prefix, or
-    /// is not that of a generation: something else is kept where only
-    /// generations are, which fails closed.
-    pub fn generation(&self, name: &str) -> Result<Generation> {
-        let prefix = self.heads();
-        let rest = name
-            .strip_prefix(&prefix)
-            .ok_or_else(|| anyhow::anyhow!("an object listed outside of where it was asked for"))?;
-        Generation::from_name(rest)
+    /// Refuses a foreign name or a noncanonical term directory or generation.
+    pub fn head_name(&self, name: &str) -> Result<crate::format1::object_name::HeadName> {
+        let relative = name
+            .strip_prefix(&self.archive)
+            .ok_or_else(|| anyhow::anyhow!("head outside backup namespace"))?;
+        Ok(crate::format1::object_name::HeadName::parse(relative)?)
     }
 }
 
@@ -193,7 +189,7 @@ mod tests {
     use super::*;
 
     fn root(prefix: Option<&str>) -> Root {
-        let namespace = Namespace::of(&x25519_dalek::PublicKey::from([7_u8; 32]));
+        let namespace = crate::storage::test_namespace(7);
         Root::new(prefix, &namespace)
     }
 
@@ -201,9 +197,14 @@ mod tests {
     fn every_key_has_its_name_under_the_root() -> Result<()> {
         let root = root(Some("backups/home"));
         assert!(root.as_str().starts_with("backups/home/"));
-        let five = Generation::new(5)?;
-        assert!(root.name(&ObjectKey::Head(five)).ends_with("/heads/5"));
-        assert!(root.name(&ObjectKey::Marker).ends_with("/destination"));
+        let five = crate::storage::test_head_name(5)?;
+        let name = root.name(&ObjectKey::Format1Head(five.into()));
+        assert_eq!(root.head_name(&name)?, five);
+        assert!(root.is_ours(&name));
+        assert!(
+            root.name(&ObjectKey::Format1Marker)
+                .ends_with("/destination")
+        );
         Ok(())
     }
 
@@ -245,9 +246,9 @@ mod tests {
             format!("{heads}0"),
             format!("{heads}x"),
         ] {
-            assert!(root.generation(&stray).is_err(), "{stray}");
+            assert!(root.head_name(&stray).is_err(), "{stray}");
         }
-        assert!(root.generation("other/5").is_err());
+        assert!(root.head_name("other/5").is_err());
         assert!(!root.is_ours(&format!("{}destination.bak", root.as_str())));
     }
 
@@ -289,7 +290,7 @@ mod tests {
         }
         let head = root.delete_probe("heads", nonce);
         assert!(head.starts_with(&root.heads()), "{head}");
-        assert!(root.generation(&head).is_err() && !root.is_ours(&head));
+        assert!(root.head_name(&head).is_err() && !root.is_ours(&head));
         assert_ne!(root.delete_probe("heads", 2), root.delete_probe("heads", 3));
     }
 }

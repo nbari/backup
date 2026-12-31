@@ -50,6 +50,17 @@ fn debt(path: &std::path::Path) -> Result<i64> {
     )?)
 }
 
+/// Raise the generation the next publication takes, as a publication at
+/// the disk does with its floor.
+fn advance_generation(path: &std::path::Path) -> Result<()> {
+    Connection::open(path)?.execute(
+        "UPDATE Destinations SET floor_gen = floor_gen + 5, floor_head = zeroblob(32)
+         WHERE target = ?1",
+        [DISK],
+    )?;
+    Ok(())
+}
+
 #[test]
 fn the_catalog_checks_the_pair_the_range_the_mode_and_the_kind() -> Result<()> {
     let (_dir, _catalog, path) = catalog()?;
@@ -83,7 +94,7 @@ fn an_edit_sets_changes_and_clears_one_destination_and_owes_only_a_change() -> R
         catalog.set_destinations_with(&targets(), &idents(), &[(BUCKET.to_string(), wanted)])
     };
     assert_eq!(recorded(&catalog, BUCKET)?, None);
-    Connection::open(&path)?.execute("UPDATE Generations SET catalog_gen = catalog_gen + 5", [])?;
+    advance_generation(&path)?;
     let before = debt(&path)?;
     ask(None)?;
     assert_eq!(debt(&path)?, before, "clearing an unset one owes nothing");
@@ -97,7 +108,7 @@ fn an_edit_sets_changes_and_clears_one_destination_and_owes_only_a_change() -> R
     );
     let owed = debt(&path)?;
     assert!(owed > before);
-    Connection::open(&path)?.execute("UPDATE Generations SET catalog_gen = catalog_gen + 5", [])?;
+    advance_generation(&path)?;
     ask(Some(thirty))?;
     assert_eq!(debt(&path)?, owed, "an identical setting owes nothing new");
 

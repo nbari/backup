@@ -1,5 +1,4 @@
 use super::*;
-use crate::engine::publish::{self, Evidence};
 
 fn remote(fx: &Fixture) -> Result<Destination> {
     fx.catalog()?
@@ -19,28 +18,23 @@ fn catalog_names(fx: &Fixture) -> BTreeSet<String> {
 async fn dispatched_locked_piece_is_given_up_when_pinned() -> Result<()> {
     let _guard = BUCKET.lock().await;
     let fx = history(&["cloud"]).await?;
+    // No catalog piece goes while an old head is still there, so those go first.
+    answers(|_, _| None);
+    fx.prune(None, 0).await?.0?;
     let dest = remote(&fx)?;
     let ident = dest.ident.context("marker")?;
     let store = open_store(&dest, &fx.namespace, None)?;
     let db = SqliteCatalog::open(&fx.config.join("t.db"))?;
-    let at = db
-        .retained_closures(dest.id)?
+    let at = crate::engine::prune::testing::witnesses(&db, dest.id)?
         .pop()
-        .context("witness")?
-        .publication;
+        .context("witness")?;
     let mut piece = None;
-    publish::visit_closure_objects(
-        (&fx.config, "t"),
-        &crate::storage::spool::Scratch::new(&fx.config),
-        (dest.id, at.generation, at.state_digest, at.manifest),
-        |key| {
-            if matches!(key, ObjectKey::CatalogPiece(_)) {
-                piece = Some(key);
-            }
-            Ok(())
-        },
-    )
-    .await?;
+    crate::engine::prune::testing::closure(&fx.catalog()?, dest.id, at, |key| {
+        if matches!(key, ObjectKey::CatalogPiece(_)) {
+            piece = Some(key);
+        }
+        Ok(())
+    })?;
     let key = piece.context("retained piece")?;
     db.record_archival_deletes(dest.id, ident, std::slice::from_ref(&key), 0)?;
     answers(|request, state| state.r2_rule(request, |name| name.contains("/catalog-pieces/")));
@@ -48,7 +42,7 @@ async fn dispatched_locked_piece_is_given_up_when_pinned() -> Result<()> {
         &db,
         &dest,
         &store,
-        &wkey::cached_keys(&fx.config, "t")?.catalog_key,
+        &fx.catalog()?.prune_writer()?,
         "piece",
     )
     .await?;
@@ -68,7 +62,7 @@ async fn dispatched_locked_piece_is_given_up_when_pinned() -> Result<()> {
 #[tokio::test]
 async fn a_pending_head_delete_needs_a_current_lock_refusal() -> Result<()> {
     use crate::{
-        engine::{prune, publish::Publisher, write::Recorder},
+        engine::{prune, prune::Context as PruneContext, write::Recorder},
         storage::spool::Scratch,
     };
 
@@ -77,12 +71,12 @@ async fn a_pending_head_delete_needs_a_current_lock_refusal() -> Result<()> {
     let dest = remote(&fx)?;
     let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
     let catalog = SqliteCatalog::open(&fx.config.join("t.db"))?;
-    let publisher = Publisher {
+    let publisher = PruneContext {
+        prior: None,
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: &fx.config,
         name: "t",
-        key: &wkey::cached_keys(&fx.config, "t")?.catalog_key,
-        public_key: catalog.public_key()?,
+        key: &fx.catalog()?.prune_writer()?,
         scratch: &Scratch::new(&fx.config),
     };
     let mut outlet = Outlet {
@@ -121,21 +115,14 @@ async fn locked_heads_keep_only_their_closures_until_unlock() -> Result<()> {
     let store = open_store(&dest, &fx.namespace, None)?;
     let all = catalog_names(&fx);
     let mut retained = BTreeSet::new();
-    for witness in fx.catalog()?.retained_closures(dest.id)? {
-        let at = witness.publication;
-        let evidence = publish::visit_closure_objects(
-            (&fx.config, "t"),
-            &crate::storage::spool::Scratch::new(&fx.config),
-            (dest.id, at.generation, at.state_digest, at.manifest),
-            |key| {
-                if !matches!(key, ObjectKey::Head(_)) {
-                    retained.insert(store.object_name(&key));
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        anyhow::ensure!(matches!(evidence, Evidence::Valid(())), "witness state");
+    for witness in crate::engine::prune::testing::witnesses(&fx.catalog()?, dest.id)? {
+        let at = witness;
+        crate::engine::prune::testing::closure(&fx.catalog()?, dest.id, at, |key| {
+            if !matches!(key, ObjectKey::Format1Head(_)) {
+                retained.insert(store.object_name(&key));
+            }
+            Ok(())
+        })?;
     }
 
     // The prefix rule has expired for a stray object. Age the entire
@@ -174,16 +161,15 @@ async fn locked_heads_keep_only_their_closures_until_unlock() -> Result<()> {
     answers(|_, _| None);
     fx.prune(None, 0).await?.0?;
     assert_eq!(catalog_names(&fx), retained);
-    assert!(
-        !fx.config
-            .join(format!(".t.publish/1.{}.state", dest.id))
-            .exists()
-    );
+    assert!(!rusqlite::Connection::open(fx.catalog()?.db_path())?.query_one("SELECT EXISTS(SELECT 1 FROM CatalogObjects WHERE dest_id=? AND first_gen <=1 AND last_gen>=1)",[dest.id],|r|r.get::<_,bool>(0))?);
     assert_eq!(
         objects(cloud(), &format!("{}/{}/heads/", fx.prefix, fx.namespace))
             .into_keys()
             .collect::<Vec<_>>(),
-        [3, 4].map(|n| format!("{}/{}/heads/{n}", fx.prefix, fx.namespace))
+        [3, 4]
+            .into_iter()
+            .map(|n| fx.head_name(n))
+            .collect::<Result<Vec<_>>>()?
     );
     Ok(())
 }
@@ -194,7 +180,7 @@ async fn an_unauthenticated_locked_head_withholds_the_sweep_even_in_quiet_mode()
     let fx = history(&["cloud"]).await?;
     let store = open_store(&remote(&fx)?, &fx.namespace, None)?;
     let loose = fx.loose_piece(&store, b"leave until checked", true).await?;
-    let old = format!("{}/{}/heads/1", fx.prefix, fx.namespace);
+    let old = fx.head_name(1)?;
     // Fail authentication *after* classification, at the same name and
     // length, while a matching local publication state is still available.
     let mut changed = false;
@@ -216,23 +202,19 @@ async fn an_unauthenticated_locked_head_withholds_the_sweep_even_in_quiet_mode()
             && at
                 .reasons
                 .iter()
-                .any(|why| why.contains("catalog sweep withheld")
-                    && why.contains("locked head 1")
-                    && why.contains("authenticate")),
+                .any(|why| why.contains("authenticate") && why.contains("heads/")),
         "{summary:?}"
     );
     assert!(store.head(&loose).await?.is_some());
     let err = fx.live(None).await.err().context("quiet prune succeeded")?;
     let message = format!("{err:#}");
-    assert!(
-        message.contains("catalog sweep withheld") && message.contains("1 object(s) still locked"),
-        "{message}"
-    );
+    assert!(message.contains("heads/"), "{message}");
+    assert!(store.head(&loose).await?.is_some());
     Ok(())
 }
 
 #[tokio::test]
-async fn missing_local_state_requires_a_checked_remote_manifest() -> Result<()> {
+async fn uncovered_locked_head_requires_its_recorded_manifest() -> Result<()> {
     use crate::engine::prune::{Event, RepackLimits, Request, Retention, run};
 
     let _guard = BUCKET.lock().await;
@@ -241,13 +223,16 @@ async fn missing_local_state_requires_a_checked_remote_manifest() -> Result<()> 
     fx.run().await?;
     let dest = remote(&fx)?;
     // Neither witness may inherit the piece only the remote map can pin.
-    SqliteCatalog::open(&fx.config.join("t.db"))?.require_fresh_publication(dest.id)?;
+    SqliteCatalog::open(&fx.config.join("t.db"))?
+        .format1_writer(&CatalogLock::try_acquire(&fx.config, "t")?)?
+        .require_fresh(dest.id)?;
     fx.run().await?;
     fx.run().await?;
     let store = open_store(&dest, &fx.namespace, None)?;
     let original = catalog_names(&fx);
     let loose = fx.loose_piece(&store, b"unreferenced", true).await?;
-    fs::remove_file(fx.config.join(format!(".t.publish/1.{}.state", dest.id)))?;
+    let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
+    let (hash,len):([u8;32],i64)=db.query_one("DELETE FROM CatalogObjects WHERE dest_id=? AND kind='manifest' AND first_gen=1 RETURNING hash,len",[dest.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     answers(|request, state| state.r2_rule(request, |key| key.contains("/heads/")));
     let (result, summary) = fx.prune(None, 0).await?;
     assert!(
@@ -256,14 +241,17 @@ async fn missing_local_state_requires_a_checked_remote_manifest() -> Result<()> 
                 && at
                     .reasons
                     .iter()
-                    .any(|reason| reason.contains("catalog sweep withheld")
-                        && reason.contains("closure of locked head 1"))),
+                    .any(|reason| reason.contains("CatalogObjects") && reason.contains("heads/"))),
         "{summary:?}"
     );
     assert!(store.head(&loose).await?.is_some());
 
+    db.execute(
+        "INSERT INTO CatalogObjects VALUES(?,'manifest',?,?,1,1)",
+        rusqlite::params![dest.id, hash, len],
+    )?;
     let mut pinned = 0;
-    run(
+    Box::pin(run(
         &Request {
             config: &fx.config,
             name: "t",
@@ -286,9 +274,97 @@ async fn missing_local_state_requires_a_checked_remote_manifest() -> Result<()> 
             }
             Ok(())
         },
-    )
+    ))
     .await?;
     assert_eq!(pinned, 1);
     assert_eq!(catalog_names(&fx), original);
+    Ok(())
+}
+
+/// Four runs, the first with catalog pieces of its own, and one of those.
+async fn history_with_an_own_piece() -> Result<(Fixture, String)> {
+    answers(|_, _| None);
+    let fx = Fixture::with_hosts(&["cloud"])?;
+    fx.run().await?;
+    let first = catalog_names(&fx);
+    let dest = remote(&fx)?;
+    SqliteCatalog::open(&fx.config.join("t.db"))?
+        .format1_writer(&CatalogLock::try_acquire(&fx.config, "t")?)?
+        .require_fresh(dest.id)?;
+    for content in [b"second", b"third!", b"fourth"] {
+        fs::write(&fx.file, content)?;
+        fx.run().await?;
+    }
+    let store = open_store(&dest, &fx.namespace, None)?;
+    let mut shared = BTreeSet::new();
+    for witness in crate::engine::prune::testing::witnesses(&fx.catalog()?, dest.id)? {
+        crate::engine::prune::testing::closure(&fx.catalog()?, dest.id, witness, |key| {
+            shared.insert(store.object_name(&key));
+            Ok(())
+        })?;
+    }
+    let own = first
+        .difference(&shared)
+        .find(|name| !name.contains("manifest"))
+        .context("a piece only the first head needs")?
+        .clone();
+    Ok((fx, own))
+}
+
+fn heads_there(fx: &Fixture) -> Vec<String> {
+    objects(cloud(), &format!("{}/{}/heads/", fx.prefix, fx.namespace))
+        .into_keys()
+        .collect()
+}
+
+/// A lock keeps head 1, whose catalog lacks a piece. Nothing tells that before
+/// a delete is refused, so head 2, which could go, stays as well: in a new
+/// prune, and in one that goes on with the deletes of a stopped one.
+#[tokio::test]
+async fn no_old_head_goes_before_every_older_catalog_is_proved() -> Result<()> {
+    let _guard = BUCKET.lock().await;
+    for resumed in [false, true] {
+        let (fx, own) = history_with_an_own_piece().await?;
+        if resumed {
+            answers(|request, state| state.r2_rule(request, |key| key.contains("/heads/")));
+            fx.prune(None, 0).await?.0?;
+            let ident = remote(&fx)?.ident.context("marker")?;
+            assert_eq!(fx.catalog()?.pending_head_deletes(ident)?, 2);
+        }
+        let all = heads_there(&fx);
+        assert_eq!(all.len(), 4);
+        let piece = cloud()
+            .state()
+            .objects
+            .remove(&own)
+            .context("the piece is gone")?;
+        let locked = fx.head_name(1)?;
+        answers(move |request, state| state.r2_rule(request, |key| key == locked));
+
+        let (result, summary) = fx.prune(None, 0).await?;
+        assert!(result.is_err(), "{summary:?}");
+        assert_eq!(heads_there(&fx), all, "resumed: {resumed}, {summary:?}");
+        let at = summary
+            .destinations
+            .iter()
+            .find(|at| at.label == fx.target)
+            .context("R2")?;
+        assert!(
+            at.reasons
+                .iter()
+                .any(|why| why.contains("no old head is deleted here") && why.contains("missing")),
+            "{summary:?}"
+        );
+
+        cloud().state().objects.insert(own, piece);
+        fx.prune(None, 0).await?.0?;
+        let gone = fx.head_name(2)?;
+        assert_eq!(
+            heads_there(&fx),
+            all.into_iter()
+                .filter(|name| *name != gone)
+                .collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }

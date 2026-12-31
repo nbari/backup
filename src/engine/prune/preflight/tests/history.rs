@@ -2,11 +2,10 @@ use super::*;
 use crate::{
     engine::{
         prune::{
+            Context as PruneContext,
             fault::{HOOK, Point},
             live::{Prune, Summary, scratch_directory},
-            sweep::Recipient,
         },
-        publish::Publisher,
         write::Recorder,
     },
     storage::{
@@ -157,19 +156,20 @@ async fn pass(
         fx.admin()?;
     }
     let mut entries = Vec::new();
-    let key = wkey::cached_keys(&fx.config, "t")?.catalog_key;
+    let key = Arc::new(catalog.prune_writer()?);
     for dest in catalog.destinations()? {
         let store = open_store(
             &dest,
             &fx.namespace,
             (dest.target == fx.target).then_some(&admin),
         )?;
-        let (store, tip) = destination::pin_for_prune(&catalog, &dest, &store, &key).await?;
+        let store = crate::engine::prune::line::fence(&dest, &store, &key).await?;
+        let tip = dest.heads.floor.map(|p| p.0);
         entries.push((dest.clone(), dest.label(), store, tip));
     }
     let sites = Admitted {
+        refused: Vec::new(),
         versioned: BTreeSet::new(),
-        public: catalog.public_key()?,
         catalog: catalog.clone(),
         key,
         entries,
@@ -189,20 +189,15 @@ async fn pass(
             .find(|at| at.name == fx.target)
             .context("missing S3 outlet")?,
     );
-    let publisher = Publisher {
+    let publisher = PruneContext {
+        prior: None,
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: &fx.config,
         name: "t",
         key: &sites.key,
-        public_key: sites.public,
         scratch: &Scratch::ready(directory.path())?,
     };
-    let mut prune = Prune::new(
-        &publisher,
-        &outlets,
-        &catalog,
-        Recipient::new(|| anyhow::bail!("unexpected phrase")),
-    );
+    let mut prune = Prune::new(&publisher, &outlets, &catalog);
     match action {
         ActionAt::Clean => {
             prune

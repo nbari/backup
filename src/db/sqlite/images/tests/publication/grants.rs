@@ -176,7 +176,7 @@ fn the_image_uses_the_committed_pack_session_and_wrap() -> Result<()> {
         [p.marker.destination().as_bytes()],
     )?;
     let writer = p.f.catalog.format1_writer(&p.f.lock)?;
-    let mut session = writer.open_session(53)?;
+    let session = writer.session_sealer(&p.f.lock, 53)?;
     let mut building = session.begin_pack(Vec::new())?;
     building.append(b"native chunk")?;
     let (_, pack) = building.finish()?;
@@ -384,7 +384,7 @@ fn a_rolled_back_catalog_cannot_use_the_second_writer_for_publication() -> Resul
     let sentence = "Ask the founder to recover the backup before writing.";
     assert_eq!(
         writer
-            .open_session(10)
+            .session_sealer(&old.f.lock, 10)
             .err()
             .context("Old term opened a session")?
             .to_string(),

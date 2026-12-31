@@ -203,11 +203,11 @@ impl SqliteCatalog {
 /// Keep the physical encodings. Drop the expired logical identities and
 /// their dependents so rediscovered bytes get a fresh chunk number.
 pub(super) fn discard_unusable_expired_chunks(tx: &Transaction<'_>) -> Result<()> {
-    use crate::utils::chunk::valid_encoding_length;
+    use crate::format1::chunk::valid_encoding_length;
 
     {
         let mut encodings = tx.prepare(
-            "SELECT e.chunk_id, e.codec, c.size, e.enc_len, k.kind IS 'pack' AND NOT k.retired
+            "SELECT e.chunk_id, e.codec, c.size, e.enc_len, k.key_id IS NOT NULL
              FROM Encodings AS e CROSS JOIN Chunks AS c USING (chunk_id)
              LEFT JOIN Keys AS k USING (key_id)
              WHERE EXISTS (SELECT 1 FROM PackEntries WHERE enc_id = e.enc_id)",
@@ -323,6 +323,7 @@ pub(super) fn accept_loss(conn: &Connection, chunk: i64, accepted_at: i64) -> Re
 }
 
 impl SqliteCatalog {
+    #[cfg(test)]
     pub(crate) fn check_publication_locations(&self) -> Result<()> {
         let conn = self.pool.get()?;
         if let Some(chunk) = unlocated_chunk(&conn, None)? {

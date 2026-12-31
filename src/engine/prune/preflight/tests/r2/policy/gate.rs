@@ -94,7 +94,8 @@ async fn clean_disk_and_s3_allow_a_scheduled_policy_with_only_r2_locks() -> Resu
         .find(|at| at.label == fx.target)
         .context("R2")?;
     let count = only_r2_locks(&fx)?;
-    assert_eq!(remote.deferred_packs, 2);
+    // The packs of the locked heads stay, and nobody asks for their deletion.
+    assert_eq!((remote.preserved_packs, remote.deferred_packs), (2, 0));
     let locked = remote.locked.as_deref().context("missing lock report")?;
     assert!(
         locked.contains(&format!("{count} object(s) still locked")),

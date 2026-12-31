@@ -18,8 +18,10 @@ pub fn command() -> Command {
              --overwrite is given: then a file, a link or a pipe is replaced, and a \
              directory that exists takes the mode, owner and time on record. A directory \
              made on the way that is not restored itself is mode 0700.\n\n\
-             The recovery mnemonic is asked for. With --from, the published catalog is fetched \
-             into private scratch and checked like `recover`. Only the chosen destination \
+             The 24 recovery words of an active recipient are asked for. With --from, the \
+             published catalog is fetched into private scratch and checked like `recover`. \
+             A complete restore from a catalog that was admitted by its tag while a signature \
+             of its head failed ends with exit status 5. Only the chosen destination \
              supplies file bytes. This takes longer for many individual files because each \
              command fetches the catalog. For longer work, use `recover` into a separate \
              configuration directory.\n\n\

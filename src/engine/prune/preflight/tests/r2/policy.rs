@@ -70,7 +70,10 @@ async fn r2_restart_under_a_standing_lock_applies_the_scheduled_policy() -> Resu
         anyhow::bail!("expected just R2");
     };
     assert_eq!(at.label, fx.target);
-    assert!(at.locked_heads > 0 && at.deferred_packs == 2, "{at:?}");
+    assert!(
+        at.locked_heads > 0 && at.preserved_packs == 2 && at.deferred_packs == 0,
+        "{at:?}"
+    );
     Ok(())
 }
 
@@ -81,7 +84,17 @@ async fn scheduled() -> Result<Fixture> {
 }
 
 async fn scheduled_at(hosts: &[&str]) -> Result<Fixture> {
-    answers(|request, state| state.r2_rule(request, |key| !key.contains(".tmp/")));
+    scheduled_under(hosts, |key| !key.contains(".tmp/")).await
+}
+
+// Only the packs are locked in the first prune: its old heads go, and the
+// delete of the retired pack is journaled and waits.
+async fn scheduled_with_a_pack_delete() -> Result<Fixture> {
+    scheduled_under(&["cloud"], |key| key.contains("/packs/")).await
+}
+
+async fn scheduled_under(hosts: &[&str], locked: fn(&str) -> bool) -> Result<Fixture> {
+    answers(move |request, state| state.r2_rule(request, locked));
     let fx = Fixture::with_hosts(hosts)?;
     fx.run().await?;
     fs::write(&fx.file, b"second")?;
@@ -94,15 +107,16 @@ async fn scheduled_at(hosts: &[&str]) -> Result<Fixture> {
     Ok(fx)
 }
 
+/// The retired packs a locked head still needs: no delete is on record.
 fn pending_retirements(fx: &Fixture) -> Result<Vec<(i64, i64)>> {
     let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
     let mut query = db.prepare(
         "SELECT pc.pack_id, pc.retired_gen, d.prune_barrier_gen
          FROM DestinationState d JOIN PackCopies pc USING (dest_id)
          JOIN Packs p USING (pack_id)
-         JOIN DeleteIntents i ON i.ident = d.ident AND i.hash = p.hash
-         WHERE d.target = ?1 AND pc.state = 'retiring' AND i.kind = 'pack'
-           AND i.active = 1 AND i.state = 'pending' AND i.confirmed = 0
+         WHERE d.target = ?1 AND pc.state = 'retiring'
+           AND NOT EXISTS (SELECT 1 FROM DeleteIntents i
+                           WHERE i.ident = d.ident AND i.kind = 'pack' AND i.hash = p.hash)
          ORDER BY pc.retired_gen",
     )?;
     let mut rows = query.query([&fx.target])?;
@@ -135,7 +149,7 @@ async fn scheduled_policy_expires_versions_under_a_standing_prefix_lock() -> Res
     let heads = format!("{}/{}/heads/", fx.prefix, fx.namespace);
     let old = objects(cloud(), &heads).len() - 2;
     assert_eq!(remote.locked_heads, u64::try_from(old)?);
-    assert_eq!(remote.deferred_packs, 2);
+    assert_eq!((remote.preserved_packs, remote.deferred_packs), (2, 0));
     let after = pending_retirements(&fx)?;
     let [earlier, new] = after.as_slice() else {
         anyhow::bail!("expected both locked retirements: {after:?}");
@@ -146,8 +160,9 @@ async fn scheduled_policy_expires_versions_under_a_standing_prefix_lock() -> Res
     let locked = remote.locked.as_deref().context("missing lock report")?;
     assert!(
         locked.contains(&format!(
-            "{heads}1 pending; {} object(s) still locked",
-            old + 2
+            "{} pending; {} object(s) still locked",
+            fx.head_name(1)?,
+            old
         )),
         "{locked}"
     );
@@ -187,7 +202,7 @@ async fn a_locked_canary_still_blocks_the_scheduled_policy() -> Result<()> {
 #[tokio::test]
 async fn an_unacknowledged_pack_among_locked_heads_delays_the_policy() -> Result<()> {
     let _guard = BUCKET.lock().await;
-    let fx = scheduled().await?;
+    let fx = scheduled_with_a_pack_delete().await?;
     answers(|request, state| {
         if deleted_name(request).is_some_and(|name| name.contains("/packs/")) {
             return Some(Reply::new(200).body("<DeleteResult/>").into());
@@ -270,7 +285,7 @@ async fn a_failed_fence_after_a_lock_refusal_does_not_make_the_locks_uncertain()
 #[tokio::test]
 async fn live_json_reports_an_unacknowledged_r2_delete_until_settled() -> Result<()> {
     let _guard = BUCKET.lock().await;
-    let fx = scheduled().await?;
+    let fx = scheduled_with_a_pack_delete().await?;
     answers(|request, state| {
         if deleted_name(request).is_some_and(|name| name.contains("/packs/")) {
             return Some(Reply::new(200).body("<DeleteResult/>").into());
@@ -363,7 +378,7 @@ async fn live_json_reports_an_unacknowledged_r2_delete_until_settled() -> Result
 #[tokio::test]
 async fn a_denied_pack_among_locked_heads_blocks_the_scheduled_policy() -> Result<()> {
     let _guard = BUCKET.lock().await;
-    let fx = scheduled().await?;
+    let fx = scheduled_with_a_pack_delete().await?;
     answers(|request, state| {
         if deleted_name(request).is_some_and(|name| name.contains("/packs/")) {
             return Some(Reply::error(403, "AccessDenied").into());
@@ -406,8 +421,8 @@ async fn status_reports_a_retry_not_expired_history_for_an_r2_lock() -> Result<(
     let text = String::from_utf8(text)?;
     assert!(
         text.contains(&format!(
-            "  Locked delete:      head: R2 bucket lock: {}/{}/heads/1 pending; the next prune tries it again",
-            fx.prefix, fx.namespace
+            "  Locked delete:      head: R2 bucket lock: {} pending; the next prune tries it again",
+            fx.head_name(1)?
         )) && !text.contains("Refused delete:")
             && !text.contains("history may already have expired"),
         "{text}"

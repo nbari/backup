@@ -1,4 +1,5 @@
 use crate::{
+    format1::{sign::BackupId, text::WriterCredential},
     storage::{DestinationKind, retention::Retention},
     utils::{
         chunk::ChunkHash,
@@ -9,6 +10,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose};
+use format1::publications::GENERATION_HIGHWATER;
 use r2d2::{ManageConnection, Pool};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{
@@ -24,7 +26,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use x25519_dalek::PublicKey;
 
 pub(crate) mod admission;
 mod attributes;
@@ -40,7 +41,6 @@ mod pack_supply;
 mod packs;
 mod probe;
 mod prune;
-mod recipients;
 mod restore;
 mod scan_files;
 mod status;
@@ -51,18 +51,17 @@ pub use history::{UnreadKind, VersionDetails};
 pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
-pub use packs::{PackEntry, PackProposal, RecipientWrap, WriteIntent};
+pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::{
     OrphanSummary, PackChecks, PackRead, PackRetirements, PlannedPrune, RepackLimits, RetentionMark,
 };
 pub(crate) use prune::{PruneRecord, SelectionSummary};
-pub use recipients::{Begun, Recipient, RecipientState, Unwrapped};
 pub(crate) use scan_files::{AttributeLook, SCAN_BATCH, ScanFile, ScanFiles};
-pub(crate) use status::UnreadDiagnostic;
 pub use status::{
     CatalogStatus, Coverage, Deletes, DestinationStatus, LatestVersion, Publication,
     REFUSALS_SHOWN, Tally,
 };
+pub(crate) use status::{PublishedFloor, UnreadDiagnostic};
 
 /// The only working catalog format this release opens.
 pub(crate) const CATALOG_FORMAT: i64 = 60;
@@ -325,40 +324,6 @@ pub(crate) struct DefinitionSettings<'a> {
     pub versions: &'a [history::VersionEdit],
 }
 
-/// What a catalog knows of one generation that a destination may hold.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct HeadEvidence {
-    /// The BLAKE3 of the head this catalog made for the destination, if it
-    /// made one.
-    pub ours: Option<[u8; 32]>,
-    /// The commitment of a recovered paged generation, for late siblings.
-    pub image_commitment: Option<[u8; 32]>,
-}
-
-/// What a recovery took from the destination it recovers from, once it was
-/// authenticated: the head it recovers by, and where the destination is now
-/// ([`SqliteCatalog::adopt_recovered`]).
-#[derive(Clone, Copy, Debug)]
-pub struct RecoveredFrom<'a> {
-    /// The identity in the destination's marker, which the head binds.
-    pub ident: [u8; 16],
-    /// Where the destination is now.
-    pub target: &'a str,
-    /// The other targets on record that lead to the directory where it is
-    /// now (another spelling of it, a link to it): they are detached too.
-    pub aliases: &'a [String],
-    /// The generation of the head.
-    pub generation: u64,
-    /// The BLAKE3 of the head's bytes.
-    pub head_digest: [u8; 32],
-    /// The sealed manifest the head names.
-    pub manifest: BlobDigest,
-    /// The image commitment in the head.
-    pub image_commitment: [u8; 32],
-    /// The latest completed version the head says its catalog holds.
-    pub latest_version: u64,
-}
-
 /// What a recovery changed of the destinations on record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rebound {
@@ -374,100 +339,6 @@ pub struct Rebound {
     /// The S3 destinations on record where it is now that were never
     /// enrolled, removed (by their labels): nothing was on record of them.
     pub removed: Vec<String>,
-}
-
-/// The publication a destination has the credit of
-/// ([`SqliteCatalog::credited_publications`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CreditedPublication {
-    pub dest_id: i64,
-    pub generation: u64,
-    /// The BLAKE3 of the head made for the destination.
-    pub head: [u8; 32],
-    /// The digest of the sealed manifest.
-    pub manifest: BlobDigest,
-    /// The anchor of the credited local state.
-    pub state_digest: [u8; 32],
-    /// A replacement must be built without reusing this state.
-    pub fresh_required: bool,
-}
-
-#[derive(Default, PartialEq, Eq)]
-pub(crate) struct PublicationCredits {
-    pub valid: Vec<CreditedPublication>,
-    /// Destination and generation of each credit without matching evidence.
-    pub inconsistent: Vec<(i64, u64)>,
-}
-
-/// Each credited destination with the acknowledged head of its credited
-/// generation and state digest and that generation's publication, looked up
-/// by their keys; a credit without both is inconsistent evidence.
-const CREDITED: &str = "SELECT d.dest_id, d.acked_gen, h.head_digest,
-        h.manifest_len, h.manifest_digest,
-        d.acked_state_digest, d.publication_fresh,
-        p.gen IS NOT NULL AND h.state_digest IS NOT NULL
-    FROM DestinationState d
-    LEFT JOIN PublicationHeads h
-      ON h.dest_id = d.dest_id AND h.gen = d.acked_gen AND h.state = 'acknowledged'
-      AND h.state_digest = d.acked_state_digest
-    LEFT JOIN Publications p ON p.gen = h.gen
-    WHERE d.acked_gen > 0
-    ORDER BY d.dest_id";
-
-/// The credited state used to plan a paged publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PublicationBase {
-    pub generation: u64,
-    pub digest: [u8; 32],
-}
-
-/// What a paged publication records for one destination.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PagedPublication {
-    pub dest_id: i64,
-    pub head: [u8; 32],
-    pub manifest: BlobDigest,
-    pub state_digest: [u8; 32],
-    pub base: Option<PublicationBase>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PendingPagedPublication {
-    pub generation: u64,
-    pub latest_version: u64,
-    pub image_commitment: [u8; 32],
-    pub publication: PagedPublication,
-}
-
-/// An acknowledged head selected as one of a marker's two witnesses.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RetainedClosure {
-    pub publication: CreditedPublication,
-    pub valid: bool,
-}
-
-/// Checked local evidence needed to pin a pending publication or its base.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SweepClosure {
-    pub generation: u64,
-    pub state_digest: [u8; 32],
-    pub manifest: BlobDigest,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PendingSweepClosure {
-    pub pending: SweepClosure,
-    pub base: Option<SweepClosure>,
-}
-
-/// A generation burned before a snapshot. Only the command that reserved it
-/// can record a new intent for it.
-pub(crate) struct PublicationReservation(u64);
-
-impl PublicationReservation {
-    pub(crate) fn generation(&self) -> u64 {
-        self.0
-    }
 }
 
 /// What one destination holds of a version.
@@ -983,6 +854,7 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn format(&self) -> Result<i64> {
         let conn = self.pool.get()?;
         format_number(&conn)
@@ -1002,35 +874,17 @@ impl SqliteCatalog {
         &self.db_path
     }
 
-    /// Read the backup public key.
-    ///
-    /// # Errors
-    /// Returns an error if the public key cannot be read or decoded.
-    pub fn public_key(&self) -> Result<PublicKey> {
-        public_key_in(&*self.pool.get()?).map_err(|err| read_error(&self.db_path, err))
-    }
-
-    /// Save the backup public key.
-    ///
-    /// # Errors
-    /// Returns an error if the key cannot be stored.
-    pub fn save_public_key(&self, public_key: &PublicKey) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
-        save_public_key_in(&tx, public_key)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Save the definition of a new backup in one transaction: its public
-    /// key, directories, files and destinations (see [`Self::save_files`] and
-    /// [`Self::save_destinations`]). A catalog has all of it or none.
+    /// Save the definition of a new backup in one transaction: the first
+    /// certified writer with its founding recipient and identity
+    /// (`format1::initialize_in`), directories, files and destinations (see
+    /// [`Self::save_files`] and [`Self::save_destinations`]). A catalog has
+    /// all of it or none.
     ///
     /// # Errors
     /// Returns an error if the definition cannot be written.
     pub fn save_definition(
         &self,
-        public_key: &PublicKey,
+        writer: &WriterCredential,
         directories: &[PathBuf],
         files: &[PathBuf],
         destinations: &[String],
@@ -1039,7 +893,11 @@ impl SqliteCatalog {
     ) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        save_public_key_in(&tx, public_key)?;
+        format1::initialize_in(
+            &tx,
+            writer,
+            history::unix_seconds(std::time::SystemTime::now()),
+        )?;
         add_sources(&tx, "dir", directories)?;
         add_sources(&tx, "file", files)?;
         for target in destinations {
@@ -1184,135 +1042,6 @@ impl SqliteCatalog {
         configured_files(&conn)
     }
 
-    /// Adopt this catalog, which a recovery took from the destination
-    /// `from` (see DESIGN §8), in one transaction: its latest version must be
-    /// the one the head names. The destination with the identity of the head
-    /// is where it is now (one that was on record there is detached: its disk
-    /// is at no path until `edit` points it at one). The publication of the
-    /// head, which the catalog it seals could not hold, is on record. Its
-    /// head raises the source's floor, and every destination starts without
-    /// credit and publishes again. Pending attempts have no kept bytes on
-    /// the recovered host. No generation up to the head's is allocated again.
-    ///
-    /// Supply every sealed piece named by the recovered manifest in `pieces`.
-    ///
-    /// ```compile_fail
-    /// use backup::db::sqlite::{RecoveredFrom, SqliteCatalog};
-    /// fn adopt(catalog: &SqliteCatalog, from: &RecoveredFrom<'_>) {
-    ///     let _ = catalog.adopt_recovered(from);
-    /// }
-    /// ```
-    ///
-    /// # Errors
-    /// Returns an error if the catalog is not the one the head names (another
-    /// latest version, no destination of that identity, a publication of that
-    /// generation on record already), a piece cannot be read, or the catalog
-    /// cannot be written.
-    pub fn adopt_recovered(
-        &self,
-        from: &RecoveredFrom<'_>,
-        pieces: impl Iterator<Item = Result<BlobDigest>>,
-    ) -> Result<Rebound> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let generation = i64::try_from(from.generation)?;
-        let latest_version = i64::try_from(from.latest_version)?;
-
-        let latest: Option<i64> = tx.query_row(
-            "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        if latest != Some(latest_version) {
-            return Err(anyhow!(
-                "the catalog holds {} as its latest version, and its head names version \
-                 {latest_version}",
-                latest.map_or_else(|| "no version".to_string(), |latest| latest.to_string())
-            ));
-        }
-        let layout = DestinationKind::of_target(from.target);
-        let (dest_id, kind, target) = destination_of_identity(&tx, &from.ident, layout)?;
-
-        let mut rebound = Rebound::default();
-        let mut at_its_place: Vec<&str> = from.aliases.iter().map(String::as_str).collect();
-        if target != from.target {
-            at_its_place.push(from.target);
-        }
-        for there in at_its_place {
-            give_up_place(&tx, there, dest_id, &mut rebound)?;
-        }
-        if target != from.target {
-            tx.execute(
-                "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
-                params![dest_id, from.target, layout.tag()],
-            )?;
-            rebound.moved_from = Some(crate::storage::label(kind, dest_id, &target));
-        }
-        let held: Option<i64> = tx.query_row(
-            "SELECT MAX(version_id) FROM HeldVersions WHERE dest_id = ?1",
-            params![dest_id],
-            |row| row.get(0),
-        )?;
-        rebound.held = held.map(u64::try_from).transpose()?;
-
-        tx.execute(
-            "INSERT INTO Publications (gen, latest_version, image_commitment, state, recovered)
-             VALUES (?1, ?2, ?3, 'published', 1)",
-            params![generation, latest_version, from.image_commitment.as_slice()],
-        )
-        .map_err(|err| anyhow!("the publication of generation {generation}: {err}"))?;
-        tx.execute(
-            "INSERT INTO PublicationHeads
-                 (gen, dest_id, head_digest, manifest_len, manifest_digest, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'acknowledged')",
-            params![
-                generation,
-                dest_id,
-                from.head_digest.as_slice(),
-                i64::try_from(from.manifest.len)?,
-                from.manifest.hash.as_slice()
-            ],
-        )?;
-        record_catalog_objects(&tx, dest_id, generation, pieces)?;
-        tx.execute(
-            "UPDATE Destinations SET floor_gen = ?2, floor_head = ?3
-             WHERE dest_id = ?1 AND floor_gen < ?2",
-            params![dest_id, generation, from.head_digest.as_slice()],
-        )?;
-        tx.execute(
-            "UPDATE DestinationAttempts
-             SET acked_gen = 0, acked_state_digest = NULL, publication_fresh = 1",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE PublicationHeads SET retained = 0, closure_valid = 0
-             WHERE retained = 1",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE PublicationHeads SET state = 'cancelled' WHERE state = 'pending'",
-            [],
-        )?;
-        // A recovered image can still name bytes being retired. Keep their
-        // maps for reads, but discard the old policy's retirement decision.
-        contents::discard_unusable_expired_chunks(&tx)?;
-        delete_intents::discard_recovered(&tx)?;
-        discard_retiring_copies(&tx)?;
-        finish_publications(&tx)?;
-        tx.execute(
-            "UPDATE Generations SET catalog_gen = MAX(catalog_gen, ?1)",
-            params![generation],
-        )?;
-        // The next catalog says where the destinations are now, as after an
-        // `edit`: every destination is owed it.
-        if rebound.moved_from.is_some() || !rebound.detached.is_empty() {
-            note_copies_changed(&tx)?;
-        }
-
-        tx.commit()?;
-        Ok(rebound)
-    }
-
     /// How many copies that counted were recorded lost, ever: a number that
     /// only grows.
     ///
@@ -1363,7 +1092,9 @@ impl SqliteCatalog {
     ///
     /// A destination that stays keeps its row, and with it the record of the
     /// packs it holds and the versions sealed there. One that is dropped takes
-    /// that record with it: added again later, it starts as an empty destination.
+    /// that record with it: added again later, it holds nothing. What proves
+    /// its place in the line stays with its marker: added again with it, it
+    /// takes back its number, floor and exact heads, without credit.
     ///
     /// A local destination that is added comes with the identity that
     /// enrollment gave it in `idents`. One with the identity of a detached
@@ -1405,77 +1136,6 @@ impl SqliteCatalog {
         tx.commit()?;
 
         Ok(reattached)
-    }
-
-    /// What this catalog knows of generation `generation` at the destination
-    /// `dest_id`.
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be read.
-    pub fn head_evidence(&self, dest_id: i64, generation: u64) -> Result<HeadEvidence> {
-        let conn = self.pool.get()?;
-        let generation = i64::try_from(generation)?;
-        let ours: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT head_digest FROM PublicationHeads WHERE gen = ?1 AND dest_id = ?2
-                 UNION ALL
-                 SELECT a.head_digest FROM ArchivedPublicationHeads a
-                 JOIN Destinations d ON d.ident = a.ident AND d.dest_id = ?2
-                 WHERE a.gen = ?1 AND a.layout = CASE
-                     WHEN d.kind = 'detached' AND d.target GLOB 'detached-s3:*' THEN 's3'
-                     WHEN d.kind = 'detached' THEN 'filesystem'
-                     ELSE d.kind
-                 END
-                 LIMIT 1",
-                params![generation, dest_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let image_commitment = conn
-            .query_row(
-                "SELECT image_commitment FROM Publications WHERE gen = ?1 AND recovered = 1",
-                params![generation],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-
-        Ok(HeadEvidence {
-            ours: ours.map(digest_of).transpose()?,
-            image_commitment: image_commitment.map(digest_of).transpose()?,
-        })
-    }
-
-    /// The image commitment of this head, if it was acknowledged here.
-    /// A floor can advance on admission before a pending head is confirmed.
-    /// Archived digests also include pending heads, without their state.
-    pub(crate) fn acknowledged_image(
-        &self,
-        dest_id: i64,
-        generation: u64,
-        digest: &[u8; 32],
-    ) -> Result<Option<[u8; 32]>> {
-        let conn = self.pool.get()?;
-        conn.query_row(
-            "SELECT p.image_commitment FROM PublicationHeads h JOIN Publications p ON p.gen = h.gen
-             WHERE h.dest_id = ?1 AND h.gen = ?2 AND h.head_digest = ?3
-               AND h.state = 'acknowledged'",
-            params![dest_id, i64::try_from(generation)?, digest.as_slice()],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()?
-        .map(digest_of)
-        .transpose()
-    }
-
-    /// Whether a newer head could have reached the destination without an acknowledgment.
-    pub(crate) fn pending_head_after(&self, dest_id: i64, generation: u64) -> Result<bool> {
-        let conn = self.pool.get()?;
-        Ok(conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM PublicationHeads
-             WHERE dest_id = ?1 AND gen > ?2 AND state = 'pending')",
-            params![dest_id, i64::try_from(generation)?],
-            |row| row.get(0),
-        )?)
     }
 
     /// Finish the private staging file, after dropping every catalog handle.
@@ -1573,255 +1233,9 @@ impl SqliteCatalog {
         }
     }
 
-    /// Raise the floor of the destination `dest_id` to the head `generation`,
-    /// whose bytes have the BLAKE3 `head`: a head that was authenticated
-    /// there and taken as this catalog's. The floor never goes down, and
-    /// credit is not touched: it needs the catalog confirmed there as well.
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be written, or the generation is
-    /// past [`GENERATION_MAX`].
-    pub fn raise_floor(&self, dest_id: i64, generation: u64, head: &[u8; 32]) -> Result<()> {
-        let generation = i64::try_from(generation)?;
-        self.pool.get()?.execute(
-            "UPDATE Destinations SET floor_gen = ?1, floor_head = ?2
-             WHERE dest_id = ?3 AND floor_gen < ?1",
-            params![generation, head.as_slice(), dest_id],
-        )?;
-        Ok(())
-    }
-
-    /// Settle the publications that nothing is waiting for any more: a head
-    /// still to be confirmed at a destination where a newer publication was
-    /// made is given up (that one is confirmed instead), and a publication
-    /// with no head left to confirm is done. Gives the generations of the
-    /// publications that are done now, whose kept catalogs can go.
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be written.
-    pub fn settle_publications(&self) -> Result<Vec<u64>> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE PublicationHeads SET state = 'cancelled'
-             WHERE state = 'pending'
-               AND EXISTS (
-                   SELECT 1 FROM PublicationHeads AS newer
-                   WHERE newer.dest_id = PublicationHeads.dest_id
-                     AND newer.gen > PublicationHeads.gen
-                     AND newer.state IN ('pending', 'acknowledged')
-               )",
-            [],
-        )?;
-        let done = finish_publications(&tx)?;
-        tx.commit()?;
-        Ok(done)
-    }
-
-    pub(crate) fn pending_paged_publications(&self) -> Result<Vec<PendingPagedPublication>> {
-        let conn = self.pool.get()?;
-        Self::pending_paged_in(&conn)
-    }
-
-    /// Read both sets of evidence from one snapshot for a lock-free check.
-    pub(crate) fn publication_evidence(
-        &self,
-    ) -> Result<(PublicationCredits, Vec<PendingPagedPublication>)> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction()?;
-        Ok((Self::credited_in(&tx)?, Self::pending_paged_in(&tx)?))
-    }
-
-    fn pending_paged_in(conn: &Connection) -> Result<Vec<PendingPagedPublication>> {
-        let mut stmt = conn.prepare(
-            "SELECT h.gen, h.dest_id, h.head_digest, h.manifest_len, h.manifest_digest,
-                    h.state_digest, h.base_gen, h.base_state_digest,
-                    p.latest_version, p.image_commitment
-             FROM PublicationHeads h JOIN Publications p ON p.gen = h.gen
-             WHERE h.state = 'pending' ORDER BY h.gen, h.dest_id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut pending = Vec::new();
-        while let Some(row) = rows.next()? {
-            let base = row
-                .get::<_, Option<i64>>(6)?
-                .map(|generation| -> Result<_> {
-                    Ok(PublicationBase {
-                        generation: u64::try_from(generation)?,
-                        digest: digest_of(row.get(7)?)?,
-                    })
-                })
-                .transpose()?;
-            pending.push(PendingPagedPublication {
-                generation: u64::try_from(row.get::<_, i64>(0)?)?,
-                latest_version: u64::try_from(row.get::<_, i64>(8)?)?,
-                image_commitment: digest_of(row.get(9)?)?,
-                publication: PagedPublication {
-                    dest_id: row.get(1)?,
-                    head: digest_of(row.get(2)?)?,
-                    manifest: BlobDigest {
-                        len: u64::try_from(row.get::<_, i64>(3)?)?,
-                        hash: digest_of(row.get(4)?)?,
-                    },
-                    state_digest: digest_of(row.get(5)?)?,
-                    base,
-                },
-            });
-        }
-        Ok(pending)
-    }
-
-    /// Which per-destination files are still selected by the catalog.
-    pub(crate) fn kept_paged_publications(&self) -> Result<Vec<(i64, u64, bool)>> {
-        let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT dest_id, gen, 1 FROM PublicationHeads
-             WHERE state = 'pending'
-             UNION ALL
-             SELECT dest_id, gen, 0 FROM PublicationHeads WHERE retained = 1",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut kept = Vec::new();
-        while let Some(row) = rows.next()? {
-            kept.push((
-                row.get(0)?,
-                u64::try_from(row.get::<_, i64>(1)?)?,
-                row.get(2)?,
-            ));
-        }
-        Ok(kept)
-    }
-
-    /// An attempt that must prove every inherited piece before its head.
-    pub(crate) fn pending_prune_proof(&self, dest_id: i64, generation: u64) -> Result<bool> {
-        self.pool
-            .get()?
-            .query_row(
-                "SELECT prune_proof FROM PublicationHeads
-             WHERE dest_id = ?1 AND gen = ?2 AND state = 'pending'",
-                params![dest_id, i64::try_from(generation)?],
-                |row| row.get(0),
-            )
-            .map_err(Into::into)
-    }
-
-    /// The retained witnesses, newest first. Validity is withdrawn on a
-    /// confirmed loss or when the local evidence cannot be used.
-    pub(crate) fn retained_closures(&self, dest_id: i64) -> Result<Vec<RetainedClosure>> {
-        let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT gen, head_digest, manifest_len, manifest_digest, state_digest, closure_valid
-             FROM PublicationHeads
-             WHERE dest_id = ?1 AND retained = 1 ORDER BY gen DESC",
-        )?;
-        let mut rows = stmt.query([dest_id])?;
-        let mut found = Vec::new();
-        while let Some(row) = rows.next()? {
-            let Some(state) = row.get::<_, Option<Vec<u8>>>(4)? else {
-                continue;
-            };
-            found.push(RetainedClosure {
-                publication: CreditedPublication {
-                    dest_id,
-                    generation: u64::try_from(row.get::<_, i64>(0)?)?,
-                    head: digest_of(row.get(1)?)?,
-                    manifest: BlobDigest {
-                        len: u64::try_from(row.get::<_, i64>(2)?)?,
-                        hash: digest_of(row.get(3)?)?,
-                    },
-                    state_digest: digest_of(state)?,
-                    fresh_required: false,
-                },
-                valid: row.get(5)?,
-            });
-        }
-        Ok(found)
-    }
-
-    /// An old head is not credit. Its state can still protect the objects of
-    /// the exact manifest named by the authenticated head.
-    pub(crate) fn state_for_manifest(
-        &self,
-        dest: i64,
-        generation: u64,
-        manifest: BlobDigest,
-    ) -> Result<Option<[u8; 32]>> {
-        self.pool
-            .get()?
-            .query_row(
-                "SELECT state_digest FROM PublicationHeads WHERE dest_id = ?1 AND gen = ?2
-             AND manifest_digest = ?3 AND manifest_len = ?4 AND state_digest IS NOT NULL",
-                params![
-                    dest,
-                    i64::try_from(generation)?,
-                    manifest.hash.as_slice(),
-                    i64::try_from(manifest.len)?
-                ],
-                |row| row.get(0),
-            )
-            .optional()?
-            .map(digest_of)
-            .transpose()
-    }
-
-    /// Page pending closures and the exact checked base named by each attempt.
-    pub(crate) fn pending_sweep_closures(
-        &self,
-        dest_id: i64,
-        after: u64,
-    ) -> Result<Vec<PendingSweepClosure>> {
-        let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT h.gen, h.state_digest, h.manifest_digest, h.manifest_len,
-                    h.base_gen, b.state_digest, b.manifest_digest, b.manifest_len
-             FROM PublicationHeads h LEFT JOIN PublicationHeads b
-               ON b.dest_id = h.dest_id AND b.gen = h.base_gen
-                 AND b.state_digest = h.base_state_digest
-             WHERE h.dest_id = ?1 AND h.state = 'pending' AND h.gen > ?2
-             ORDER BY h.gen LIMIT 64",
-        )?;
-        let rows = stmt.query_map(params![dest_id, i64::try_from(after)?], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<Vec<u8>>>(5)?,
-                row.get::<_, Option<Vec<u8>>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (generation, state, hash, len, base_generation, base_state, base_hash, base_size) =
-                row?;
-            let pending = SweepClosure {
-                generation: u64::try_from(generation)?,
-                state_digest: digest_of(state)?,
-                manifest: BlobDigest {
-                    hash: digest_of(hash)?,
-                    len: u64::try_from(len)?,
-                },
-            };
-            let base = match (base_generation, base_state, base_hash, base_size) {
-                (None, _, _, _) => None,
-                (Some(base_generation), Some(state), Some(hash), Some(len)) => Some(SweepClosure {
-                    generation: u64::try_from(base_generation)?,
-                    state_digest: digest_of(state)?,
-                    manifest: BlobDigest {
-                        hash: digest_of(hash)?,
-                        len: u64::try_from(len)?,
-                    },
-                }),
-                _ => return Err(anyhow!("pending publication reuse base is unavailable")),
-            };
-            Ok(PendingSweepClosure { pending, base })
-        })
-        .collect()
-    }
-
-    /// The older retained witness must cover both the retirement and seal
-    /// threshold. A destination without attempt state supplies no proof.
+    /// The older of the two newest acknowledged heads must cover both the
+    /// retirement and seal threshold. A destination without attempt state,
+    /// or one owed a fresh publication, supplies no proof.
     pub(crate) fn prune_barrier_met(&self, dest_id: i64) -> Result<bool> {
         let conn = self.pool.get()?;
         conn.query_row(
@@ -1858,276 +1272,12 @@ impl SqliteCatalog {
         self.pool
             .get()?
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM PublicationHeads
+                "SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads
              WHERE dest_id = ?1 AND state = 'pending' LIMIT 1)",
                 [dest_id],
                 |row| row.get(0),
             )
             .map_err(Into::into)
-    }
-
-    /// A failed closure check leaves its exact head and floor on record,
-    /// while requiring a new generation in the retained pair.
-    pub(crate) fn invalidate_retained(&self, dest_id: i64, generation: u64) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE PublicationHeads SET closure_valid = 0
-             WHERE dest_id = ?1 AND gen = ?2 AND retained = 1",
-            params![dest_id, i64::try_from(generation)?],
-        )?;
-        tx.execute(
-            "UPDATE DestinationAttempts SET publication_fresh = 1
-             WHERE dest_id = ?1 AND acked_gen = ?2",
-            params![dest_id, i64::try_from(generation)?],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Require a fresh publication when credited evidence is unusable.
-    /// Existing credit still describes what was confirmed at the destination.
-    pub(crate) fn require_fresh_publication(&self, dest_id: i64) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE DestinationAttempts SET publication_fresh = 1 WHERE dest_id = ?1",
-            params![dest_id],
-        )?;
-        tx.execute(
-            "UPDATE PublicationHeads SET closure_valid = 0
-             WHERE dest_id = ?1 AND gen =
-               (SELECT acked_gen FROM DestinationState WHERE dest_id = ?1)",
-            params![dest_id],
-        )?;
-        tx.execute(
-            "UPDATE PublicationHeads SET state = 'cancelled'
-             WHERE dest_id = ?1 AND state = 'pending' AND base_gen IS NOT NULL",
-            params![dest_id],
-        )?;
-        finish_publications(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// A piece of the credited catalog was found missing or damaged at the
-    /// destination: no closure retained there is valid any more (an older
-    /// one may map the same piece), the attempts that inherit from it are
-    /// given up, and the next publication is a fresh one. Credit, floors and
-    /// head evidence stay as they were; `verify --repair` withdraws credit.
-    pub(crate) fn distrust_closures(&self, dest_id: i64) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE DestinationAttempts SET publication_fresh = 1 WHERE dest_id = ?1",
-            params![dest_id],
-        )?;
-        tx.execute(
-            "UPDATE PublicationHeads SET closure_valid = 0
-             WHERE dest_id = ?1 AND retained = 1",
-            params![dest_id],
-        )?;
-        tx.execute(
-            "UPDATE PublicationHeads SET state = 'cancelled'
-             WHERE dest_id = ?1 AND state = 'pending' AND base_gen IS NOT NULL",
-            params![dest_id],
-        )?;
-        finish_publications(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Give up one paged attempt while retaining its exact head evidence.
-    pub(crate) fn cancel_paged_publication(&self, dest_id: i64, generation: u64) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE PublicationHeads SET state = 'cancelled'
-             WHERE dest_id = ?1 AND gen = ?2 AND state = 'pending'",
-            params![dest_id, i64::try_from(generation)?],
-        )?;
-        finish_publications(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Record that the new pieces, the manifest and the head of `generation`
-    /// are confirmed at `dest_id`. The head's bytes have the BLAKE3 `head`.
-    /// The newest head sets the destination's floor, and credit for the
-    /// generation seals the versions it holds.
-    ///
-    /// Supply every confirmed piece named by the manifest in `pieces`,
-    /// including pieces inherited from an earlier publication.
-    ///
-    /// ```compile_fail
-    /// use backup::db::sqlite::SqliteCatalog;
-    /// fn confirm(catalog: &SqliteCatalog) {
-    ///     let _ = catalog.acknowledge(1, 1, &[0; 32]);
-    /// }
-    /// ```
-    ///
-    /// # Errors
-    /// Returns an error if no such head is pending, the destination is known
-    /// to have another head of that generation, or the catalog cannot be
-    /// written. A piece iterator error also rolls back the acknowledgement.
-    pub fn acknowledge(
-        &self,
-        generation: u64,
-        dest_id: i64,
-        head: &[u8; 32],
-        pieces: impl Iterator<Item = Result<BlobDigest>>,
-    ) -> Result<()> {
-        let generation = i64::try_from(generation)?;
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            has_destination_attempt(&tx, dest_id)?,
-            "Cannot acknowledge a publication without destination attempt state"
-        );
-        let confirmed = tx.execute(
-            "UPDATE PublicationHeads SET state = 'acknowledged'
-             WHERE gen = ?1 AND dest_id = ?2 AND state = 'pending' AND head_digest = ?3
-               AND (base_gen IS NULL OR EXISTS (
-                   SELECT 1 FROM DestinationState d WHERE d.dest_id = ?2
-                     AND d.acked_gen = base_gen AND d.acked_state_digest = base_state_digest
-                     AND d.publication_fresh = 0
-               ))",
-            params![generation, dest_id, head.as_slice()],
-        )?;
-        if confirmed != 1 {
-            return Err(Refused(format!(
-                "Cannot confirm generation {generation} of the catalog at a destination it was \
-                 not to be published at"
-            ))
-            .into());
-        }
-        tx.execute(
-            "UPDATE PublicationHeads SET retained = 1
-             WHERE gen = ?1 AND dest_id = ?2",
-            params![generation, dest_id],
-        )?;
-        tx.execute(
-            "UPDATE Destinations SET floor_gen = ?1, floor_head = ?2
-             WHERE dest_id = ?3 AND floor_gen < ?1",
-            params![generation, head.as_slice(), dest_id],
-        )?;
-        let other: bool = tx.query_row(
-            "SELECT floor_gen = ?1 AND floor_head != ?2 FROM Destinations WHERE dest_id = ?3",
-            params![generation, head.as_slice(), dest_id],
-            |row| row.get(0),
-        )?;
-        if other {
-            return Err(Refused(format!(
-                "Cannot confirm generation {generation} of the catalog at a destination: \
-                 another head of that generation is on record there"
-            ))
-            .into());
-        }
-        tx.execute(
-            "UPDATE DestinationAttempts
-             SET acked_gen = ?1,
-                 acked_state_digest = (SELECT state_digest FROM PublicationHeads
-                                       WHERE gen = ?1 AND dest_id = ?2),
-                 publication_fresh = 0
-             WHERE dest_id = ?2 AND acked_gen < ?1",
-            params![generation, dest_id],
-        )?;
-        let third: Option<i64> = tx
-            .query_row(
-                "SELECT gen FROM PublicationHeads
-             WHERE dest_id = ?1 AND retained = 1
-             ORDER BY gen DESC LIMIT 1 OFFSET 2",
-                params![dest_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(third) = third {
-            tx.execute(
-                "UPDATE PublicationHeads SET retained = 0
-                 WHERE gen = ?1 AND dest_id = ?2",
-                params![third, dest_id],
-            )?;
-        }
-        record_catalog_objects(&tx, dest_id, generation, pieces)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Each destination's credited generation, with the BLAKE3 of its head,
-    /// the sealed manifest's digest and length, and the local state digest.
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be read.
-    pub fn credited_publications(&self) -> Result<Vec<CreditedPublication>> {
-        Ok(self.publication_credits()?.valid)
-    }
-
-    pub(crate) fn publication_credits(&self) -> Result<PublicationCredits> {
-        let conn = self.pool.get()?;
-        Self::credited_in(&conn)
-    }
-
-    /// Each credit with its evidence, or as inconsistent where it has none
-    /// (`verify` and `status` ask this).
-    fn credited_in(conn: &Connection) -> Result<PublicationCredits> {
-        let mut stmt = conn.prepare_cached(CREDITED)?;
-        let mut rows = stmt.query([])?;
-        let mut credits = PublicationCredits::default();
-        while let Some(row) = rows.next()? {
-            let dest_id = row.get(0)?;
-            let generation = u64::try_from(row.get::<_, i64>(1)?)?;
-            if !row.get::<_, bool>(7)? {
-                credits.inconsistent.push((dest_id, generation));
-                continue;
-            }
-            credits.valid.push(CreditedPublication {
-                dest_id,
-                generation,
-                head: digest_of(row.get(2)?)?,
-                manifest: BlobDigest {
-                    len: u64::try_from(row.get::<_, i64>(3)?)?,
-                    hash: digest_of(row.get(4)?)?,
-                },
-                state_digest: digest_of(row.get(5)?)?,
-                fresh_required: row.get(6)?,
-            });
-        }
-        Ok(credits)
-    }
-
-    /// Take the credit of the publication `generation` from the destination
-    /// `dest_id`, whose catalog or head was found gone or damaged there: the
-    /// versions it sealed there are not sealed any more, and the destination
-    /// is owed a fresh publication. Its floor stays where it is. Pending
-    /// paged attempts survive only with checked evidence of independence.
-    ///
-    /// # Errors
-    /// Returns an error if the catalog cannot be written.
-    pub(crate) fn withdraw_credit(
-        &self,
-        dest_id: i64,
-        generation: u64,
-        independent: &[u64],
-    ) -> Result<()> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let withdrawn = tx.execute(
-            "UPDATE DestinationAttempts
-             SET acked_gen = 0, acked_state_digest = NULL, publication_fresh = 1
-             WHERE dest_id = ?1 AND acked_gen = ?2",
-            params![dest_id, i64::try_from(generation)?],
-        )?;
-        if withdrawn != 0 {
-            tx.execute(
-                "UPDATE PublicationHeads SET closure_valid = 0
-                 WHERE dest_id = ?1 AND gen = ?2",
-                params![dest_id, i64::try_from(generation)?],
-            )?;
-            cancel_dependent_heads(&tx, dest_id, independent)?;
-            finish_publications(&tx)?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     /// Which destinations lack catalog credit for the latest completed version.
@@ -2155,8 +1305,10 @@ impl SqliteCatalog {
                  SELECT version_id, needs_gen FROM Versions
                  WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1
              )
-             SELECT d.dest_id, d.acked_gen IS NULL OR d.acked_gen < d.prune_barrier_gen AS pending,
-                    coalesce(d.acked_gen < coalesce(h.seal_gen, latest.needs_gen), 0) AS behind
+             SELECT d.dest_id,
+                    d.prune_barrier_gen IS NULL OR d.acked_gen < d.prune_barrier_gen AS pending,
+                    latest.version_id IS NOT NULL AND (d.publication_fresh IS NOT 0
+                        OR d.acked_gen < coalesce(h.seal_gen, latest.needs_gen)) AS behind
              FROM DestinationState AS d
              LEFT JOIN latest ON true
              LEFT JOIN HeldVersions AS h
@@ -2187,90 +1339,6 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let ids = owed_publication_in(&conn)?;
         Ok(ids.into_iter().filter(|id| dest_ids.contains(id)).collect())
-    }
-
-    /// Take a single-file snapshot with the layout required for page publication.
-    pub(crate) fn paged_snapshot_into(&self, path: &Path) -> Result<()> {
-        let conn = self.pool.get()?;
-        let mut snapshot = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        catalog_cache(&snapshot)?;
-        {
-            let backup = rusqlite::backup::Backup::new(&conn, &mut snapshot)?;
-            backup.run_to_completion(1024, std::time::Duration::ZERO, None)?;
-        }
-        snapshot.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
-        let mode: String =
-            snapshot.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            return Err(anyhow!("The copy of the catalog cannot be made one file"));
-        }
-        let page_size: u32 = snapshot.pragma_query_value(None, "page_size", |row| row.get(0))?;
-        let auto_vacuum: u32 =
-            snapshot.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-        anyhow::ensure!(
-            page_size == crate::engine::catalog_pages::PAGE_SIZE && auto_vacuum == 0,
-            "the catalog snapshot must use 4 KiB pages and no auto-vacuum"
-        );
-        // What is sealed opens as a catalog: one that a recovery would refuse
-        // is never published.
-        check_catalog_format(&snapshot, path)?;
-        let started = std::time::Instant::now();
-        check::catalog(&snapshot)?;
-        tracing::debug!("Checked the catalog snapshot in {:?}", started.elapsed());
-        snapshot
-            .close()
-            .map_err(|(_, err)| anyhow!("The copy of the catalog cannot be closed: {err}"))?;
-        Ok(())
-    }
-
-    /// Burn a paged generation without changing what any destination owes.
-    pub(crate) fn reserve_paged_generation(
-        &self,
-        seen: u64,
-    ) -> Result<Option<PublicationReservation>> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let allocated: i64 = tx.query_row(CATALOG_GENERATION, [], |row| row.get(0))?;
-        let generation = u64::try_from(allocated)?.max(seen).saturating_add(1);
-        if generation > GENERATION_MAX.unsigned_abs() {
-            return Ok(None);
-        }
-        allocate_publication(&tx, i64::try_from(generation)?)?;
-        tx.commit()?;
-        Ok(Some(PublicationReservation(generation)))
-    }
-
-    /// Record a paged generation and the exact objects and baseline at each
-    /// destination. The whole image commitment is common to all its heads.
-    pub(crate) fn record_paged_publication(
-        &self,
-        PublicationReservation(generation): PublicationReservation,
-        latest_version: u64,
-        image_commitment: &[u8; 32],
-        publications: &[PagedPublication],
-    ) -> Result<()> {
-        let generation = i64::try_from(generation)?;
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO Publications (gen, image_commitment, latest_version, state)
-             VALUES (?1, ?2, ?3, 'pending')",
-            params![
-                generation,
-                image_commitment.as_slice(),
-                i64::try_from(latest_version)?
-            ],
-        )?;
-        for publication in publications {
-            record_paged_head(&tx, generation, publication)?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     /// Return the targets of the configured backup destinations.
@@ -2706,19 +1774,19 @@ impl SqliteCatalog {
     }
 
     /// Whether recovery is on record and no newer version has completed.
+    /// A recovery's adoption records the latest version of the catalog it
+    /// recovered as the `Config` value [`RECOVERED_VERSION`].
     pub(crate) fn before_first_recovered_version(&self) -> Result<bool> {
         Ok(self.pool.get()?.query_row(
             "SELECT EXISTS (
-                 SELECT 1 FROM (
-                     SELECT latest_version FROM Publications
-                     WHERE recovered = 1 ORDER BY gen DESC LIMIT 1
-                 ) AS recovery
-                 WHERE NOT EXISTS (
+                 SELECT 1 FROM Config AS recovery
+                 WHERE recovery.name = ?1 AND NOT EXISTS (
                      SELECT 1 FROM Versions
-                     WHERE version_id > recovery.latest_version AND completed_at IS NOT NULL
+                     WHERE version_id > CAST(recovery.value AS INTEGER)
+                       AND completed_at IS NOT NULL
                  )
              )",
-            [],
+            [RECOVERED_VERSION],
             |row| row.get(0),
         )?)
     }
@@ -2888,7 +1956,10 @@ const ADOPT_RETIRING_PAGE: &str = "SELECT pack_id, dest_id FROM PackCopies
 const ADOPT_ORPHAN_MAP: &str = "UPDATE Packs SET orphaned = 1 WHERE pack_id = ?1";
 const ADOPT_DELETE_RETIRING: &str = "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2";
 
-fn discard_retiring_copies(tx: &Transaction<'_>) -> Result<()> {
+/// Discard the retirement decisions a recovered image carries: the maps of
+/// the packs stay for reads, but their copies being retired or deleted are
+/// no longer on record (part of a recovery's adoption).
+pub(crate) fn discard_retiring_copies(tx: &Transaction<'_>) -> Result<()> {
     let mut after = (0_i64, 0_i64);
     loop {
         let page = {
@@ -3040,25 +2111,21 @@ const CATALOG_RANGE_INDEXES: &str = concat!(
 );
 
 /// The tables that say where the packs and the catalogs are: the
-/// destinations, the pack copies a destination holds, the versions
-/// a destination holds in full and those it has sealed, the catalogs published
-/// at them, and the pack write intents that may have left an object there.
+/// destinations, the local state kept beside each, the catalog objects the
+/// retained heads there need, the generations of the catalog and the
+/// versions a destination holds in full. The publications and heads are the
+/// format 1 tables (`format1::publications::SCHEMA`); the credit derived
+/// from them is in `CREDIT_SCHEMA`.
 const DESTINATION_SCHEMA: &str = "
     -- Where the packs are stored. `target` is a path or an `s3://` URL.
-    -- Credentials are never kept here: `credential_ref` only names where a
-    -- backend finds them. created_at is Unix seconds.
+    -- Credentials are never kept here. created_at is Unix seconds.
     --
     -- `ident` is the identity written in the destination's marker when it
-    -- was enrolled. `acked_gen` is the last generation whose catalog and head
-    -- are confirmed there (0: none): the credit a seal needs. Paged credit
-    -- also selects its state by digest. Publication debt can require a fresh
-    -- image regardless of the credit. `floor_gen` and
-    -- `floor_head` are the newest authenticated head known to be there (the
-    -- digest of its bytes), which the destination may never go below: a
-    -- confirmation raises both, and a recovered catalog knows the floor of
-    -- its source before any credit. Generations go up to GENERATION_MAX.
-    -- pack_hold_dirty marks a new destination, an added pack copy, or a
-    -- completed version skipped since holding was checked there.
+    -- was enrolled. `floor_gen` and `floor_head` are the newest authenticated
+    -- head known to be there (the digest of its bytes), which the destination
+    -- may never go below: a confirmation raises both, and a recovered catalog
+    -- knows the floor of its source before any credit. Generations go up to
+    -- GENERATION_MAX.
     CREATE TABLE Destinations (
         dest_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (dest_id > 0),
         kind TEXT NOT NULL CHECK (kind IN ('filesystem', 's3', 'detached')),
@@ -3080,38 +2147,26 @@ const DESTINATION_SCHEMA: &str = "
         CHECK (kind = 's3' OR ident IS NOT NULL)
     ) STRICT;
 
+    -- Local state beside each destination. pack_hold_dirty marks a new
+    -- destination, an added pack copy, or a completed version skipped since
+    -- holding was checked there. prune_barrier_gen is the generation that
+    -- the older of the two newest acknowledged heads there must reach before
+    -- a prune deletes there again. publication_fresh: a publication found
+    -- damaged there must be replaced by one that inherits nothing; until a
+    -- fresh one is confirmed, the heads there seal nothing and meet no
+    -- barrier.
     CREATE TABLE DestinationAttempts (
         dest_id INTEGER PRIMARY KEY REFERENCES Destinations(dest_id) ON DELETE CASCADE,
-        acked_gen INTEGER NOT NULL DEFAULT 0 CHECK (acked_gen BETWEEN 0 AND 4611686018427387904),
-        acked_state_digest BLOB CHECK (length(acked_state_digest) = 32),
         publication_fresh INTEGER NOT NULL DEFAULT 0 CHECK (publication_fresh IN (0, 1)),
         pack_hold_dirty INTEGER NOT NULL DEFAULT 1 CHECK (pack_hold_dirty IN (0, 1)),
         prune_barrier_gen INTEGER NOT NULL DEFAULT 0
-            CHECK (prune_barrier_gen BETWEEN 0 AND 4611686018427387904),
-        CHECK ((acked_gen = 0) = (acked_state_digest IS NULL))
+            CHECK (prune_barrier_gen BETWEEN 0 AND 4611686018427387904)
     ) STRICT;
 
     CREATE TRIGGER destination_initial_attempt AFTER INSERT ON Destinations
     BEGIN
         INSERT INTO DestinationAttempts(dest_id) VALUES (NEW.dest_id);
     END;
-
-    CREATE TRIGGER destination_credit_floor BEFORE UPDATE OF acked_gen ON DestinationAttempts
-    WHEN NEW.acked_gen > (SELECT floor_gen FROM Destinations WHERE dest_id = NEW.dest_id)
-    BEGIN
-        SELECT RAISE(ABORT, 'destination credit exceeds the floor');
-    END;
-
-    CREATE TRIGGER destination_floor_credit BEFORE UPDATE OF floor_gen ON Destinations
-    WHEN NEW.floor_gen < (SELECT acked_gen FROM DestinationAttempts WHERE dest_id = NEW.dest_id)
-    BEGIN
-        SELECT RAISE(ABORT, 'destination floor is below the credited head');
-    END;
-
-    CREATE VIEW DestinationState AS
-        SELECT d.*, a.acked_gen, a.acked_state_digest, a.publication_fresh,
-               a.pack_hold_dirty, a.prune_barrier_gen
-        FROM Destinations AS d LEFT JOIN DestinationAttempts AS a USING (dest_id);
 
     CREATE TABLE CatalogObjects (
         dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
@@ -3124,15 +2179,13 @@ const DESTINATION_SCHEMA: &str = "
         PRIMARY KEY (dest_id, kind, hash, first_gen)
     ) STRICT, WITHOUT ROWID;
 
-    -- The generations of the catalog, in one row. `catalog_gen` is the
-    -- highest generation allocated (0: none). `copies_changed_gen` is the
-    -- generation owed to every destination after a copy is recorded or lost.
-    -- `losses` counts the copies that counted and were recorded lost: a check,
-    -- which takes no lock, tells by it whether one was while it went on.
+    -- The counters of the catalog, in one row. `copies_changed_gen` is the
+    -- generation owed to every destination after a copy is recorded or lost
+    -- (the generations themselves: `GENERATION_HIGHWATER`). `losses` counts
+    -- the copies that counted and were recorded lost: a check, which takes no
+    -- lock, tells by it whether one was while it went on.
     CREATE TABLE Generations (
         one INTEGER PRIMARY KEY CHECK (one = 1),
-        catalog_gen INTEGER NOT NULL DEFAULT 0
-            CHECK (catalog_gen BETWEEN 0 AND 4611686018427387904),
         copies_changed_gen INTEGER NOT NULL DEFAULT 0
             CHECK (copies_changed_gen BETWEEN 0 AND 4611686018427387905),
         losses INTEGER NOT NULL DEFAULT 0 CHECK (losses >= 0)
@@ -3151,94 +2204,172 @@ const DESTINATION_SCHEMA: &str = "
         FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
     ) STRICT, WITHOUT ROWID;
 
+    CREATE INDEX idx_heldversions_destination
+        ON HeldVersions(dest_id, version_id);
+";
+
+/// The credit of each destination, derived from the format 1 heads and
+/// nothing else: the newest generation whose catalog and head are confirmed
+/// there (0: none). Created after `format1::publications::SCHEMA`.
+const CREDIT_SCHEMA: &str = "
+    CREATE INDEX idx_format1_acknowledged
+        ON Format1PublicationHeads(dest_id, gen) WHERE state = 'acknowledged';
+
+    CREATE VIEW DestinationState AS
+        SELECT d.*, coalesce((
+                   SELECT max(h.gen) FROM Format1PublicationHeads AS h
+                   WHERE h.dest_id = d.dest_id AND h.state = 'acknowledged'
+               ), 0) AS acked_gen,
+               a.publication_fresh, a.pack_hold_dirty, a.prune_barrier_gen
+        FROM Destinations AS d LEFT JOIN DestinationAttempts AS a USING (dest_id);
+
     -- The one rule of a seal: a version is sealed at a destination when the
     -- destination holds it and has the credit of a catalog that describes its
     -- entries and the pack maps and keys needed to restore them (`seal_gen`).
-    -- Such a version can be recovered from that destination alone.
+    -- Such a version can be recovered from that destination alone. A
+    -- destination owed a fresh publication seals nothing.
     CREATE VIEW VersionSeals AS
-        SELECT HeldVersions.version_id, HeldVersions.dest_id
-        FROM HeldVersions
-        JOIN DestinationAttempts ON DestinationAttempts.dest_id = HeldVersions.dest_id
-        WHERE DestinationAttempts.acked_gen >= HeldVersions.seal_gen;
+        SELECT h.version_id, h.dest_id FROM HeldVersions AS h
+        JOIN DestinationAttempts AS a ON a.dest_id = h.dest_id AND a.publication_fresh = 0
+        WHERE h.seal_gen <= (
+            SELECT max(f.gen) FROM Format1PublicationHeads AS f
+            WHERE f.dest_id = h.dest_id AND f.state = 'acknowledged'
+        );
+";
 
-    -- A catalog generation records its image commitment and latest completed
-    -- version.
-    -- An attempt starts 'pending'. Settling marks it 'published' when no heads
-    -- are pending, including when all its heads were cancelled or removed.
-    -- Recovery records a 'published' generation. No generation is used again.
-    CREATE TABLE Publications (
-        gen INTEGER PRIMARY KEY CHECK (gen BETWEEN 1 AND 4611686018427387904),
-        image_commitment BLOB NOT NULL CHECK (length(image_commitment) = 32),
-        latest_version INTEGER NOT NULL CHECK (latest_version >= 1),
-        state TEXT NOT NULL CHECK (state IN ('pending', 'published')),
-        recovered INTEGER NOT NULL DEFAULT 0 CHECK (recovered IN (0, 1))
-    ) STRICT;
+/// What a destination given up keeps, and the rules that protect the
+/// evidence of the line: a floor never goes down and a publication record is
+/// never deleted (its generation is never used again). Created after
+/// `CREDIT_SCHEMA`.
+const REMOVAL_SCHEMA: &str = "
+    -- The layout a destination's objects are in: its kind, or what a
+    -- detached one was.
+    CREATE VIEW DestinationLayouts AS
+        SELECT dest_id, ident, CASE
+            WHEN kind != 'detached' THEN kind
+            WHEN target GLOB 'detached-s3:*' THEN 's3'
+            ELSE 'filesystem'
+        END AS layout
+        FROM Destinations;
 
-    -- The head of a publication at one destination (it binds the
-    -- destination's ident): the BLAKE3 of its bytes, recorded before it is
-    -- written; 'acknowledged' once the catalog and the head are confirmed
-    -- there. A cancelled head still identifies an exact publication made
-    -- here. Paged heads carry a manifest and a digest for their local state.
-    -- A reused map also records its exact credit and state digest.
-    -- Retained selects the latest two acknowledged heads with local state.
-    -- Closure validity can be withdrawn without losing exact head evidence.
-    -- Prune proof survives a stopped send and requires inherited piece reads.
-    CREATE TABLE PublicationHeads (
-        gen INTEGER NOT NULL,
-        dest_id INTEGER NOT NULL,
-        head_digest BLOB NOT NULL CHECK (length(head_digest) = 32),
-        state TEXT NOT NULL CHECK (state IN ('pending', 'acknowledged', 'cancelled')),
-        manifest_len INTEGER NOT NULL CHECK (manifest_len > 0),
-        manifest_digest BLOB NOT NULL CHECK (length(manifest_digest) = 32),
-        state_digest BLOB CHECK (length(state_digest) = 32),
-        retained INTEGER NOT NULL DEFAULT 0 CHECK (retained IN (0, 1)),
-        closure_valid INTEGER NOT NULL DEFAULT 1 CHECK (closure_valid IN (0, 1)),
-        prune_proof INTEGER NOT NULL DEFAULT 0 CHECK (prune_proof IN (0, 1)),
-        base_gen INTEGER CHECK (base_gen > 0 AND base_gen < gen),
-        base_state_digest BLOB CHECK (length(base_state_digest) = 32),
-
-        CHECK (state_digest IS NOT NULL OR state = 'acknowledged'),
-        CHECK ((base_gen IS NULL) = (base_state_digest IS NULL)),
-        CHECK (base_gen IS NULL OR state_digest IS NOT NULL),
-        PRIMARY KEY (gen, dest_id),
-        FOREIGN KEY (gen) REFERENCES Publications(gen),
-        FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
-    ) STRICT, WITHOUT ROWID;
-
-    -- Removing a destination clears its credit and floor. Its exact heads
-    -- still identify publications made here if the same marker comes back.
-    CREATE TABLE ArchivedPublicationHeads (
+    -- A destination given up keeps, for its marker (identity and layout),
+    -- what proves its place in the line: its number, floor, seen term and
+    -- prune barrier, the catalog objects its heads need, and the exact heads
+    -- this catalog made or adopted there, those that may be there without an
+    -- acknowledgement included, with their pieces. Its records of copies and
+    -- holdings go. Added again with the same marker, it takes all of it back,
+    -- under its own number when that is free, without credit.
+    CREATE TABLE RemovedDestinations (
         ident BLOB NOT NULL CHECK (length(ident) = 16),
         layout TEXT NOT NULL CHECK (layout IN ('filesystem', 's3')),
-        gen INTEGER NOT NULL REFERENCES Publications(gen),
-        head_digest BLOB NOT NULL CHECK (length(head_digest) = 32),
-        PRIMARY KEY (ident, layout, gen)
+        dest_id INTEGER NOT NULL CHECK (dest_id > 0),
+        floor_gen INTEGER NOT NULL CHECK (floor_gen BETWEEN 0 AND 4611686018427387904),
+        floor_head BLOB CHECK (length(floor_head) = 32),
+        term_seen INTEGER NOT NULL CHECK (term_seen >= 0),
+        prune_barrier_gen INTEGER NOT NULL
+            CHECK (prune_barrier_gen BETWEEN 0 AND 4611686018427387904),
+        CHECK ((floor_gen = 0) = (floor_head IS NULL)),
+        PRIMARY KEY (ident, layout)
     ) STRICT, WITHOUT ROWID;
 
-    CREATE TRIGGER archive_publication_heads BEFORE DELETE ON Destinations
+    CREATE TABLE RemovedCatalogObjects (
+        ident BLOB NOT NULL,
+        layout TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('manifest', 'piece')),
+        hash BLOB NOT NULL CHECK (length(hash) = 32),
+        len INTEGER NOT NULL CHECK (len > 0),
+        first_gen INTEGER NOT NULL CHECK (first_gen > 0),
+        last_gen INTEGER NOT NULL CHECK (last_gen BETWEEN first_gen AND 4611686018427387904),
+        PRIMARY KEY (ident, layout, kind, hash, first_gen),
+        FOREIGN KEY (ident, layout) REFERENCES RemovedDestinations(ident, layout)
+            ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+
+    -- An acknowledged head is kept as adopted: evidence, not credit. A head
+    -- still pending is kept as an attempt given up, as a cancellation keeps
+    -- it: with its manifest and pieces when it may have been sent.
+    CREATE TABLE RemovedPublicationHeads (
+        ident BLOB NOT NULL,
+        layout TEXT NOT NULL,
+        gen INTEGER NOT NULL REFERENCES Format1Publications(gen),
+        head_hash BLOB NOT NULL CHECK (length(head_hash) = 32),
+        manifest_hash BLOB CHECK (length(manifest_hash) = 32),
+        manifest_len INTEGER CHECK (manifest_len BETWEEN 114 AND 1099511627776),
+        state TEXT NOT NULL CHECK (state IN ('adopted', 'cancelled')),
+        sent INTEGER NOT NULL CHECK (sent IN (0, 1)),
+        CHECK ((manifest_hash IS NULL) = (manifest_len IS NULL)),
+        CHECK (state != 'cancelled' OR sent = (manifest_hash IS NOT NULL)),
+        PRIMARY KEY (ident, layout, gen),
+        FOREIGN KEY (ident, layout) REFERENCES RemovedDestinations(ident, layout)
+            ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE RemovedPublicationPieces (
+        ident BLOB NOT NULL,
+        layout TEXT NOT NULL,
+        gen INTEGER NOT NULL,
+        hash BLOB NOT NULL CHECK (length(hash) = 32),
+        len INTEGER NOT NULL CHECK (len BETWEEN 25 AND 2097152),
+        staged INTEGER NOT NULL CHECK (staged IN (0, 1)),
+        PRIMARY KEY (ident, layout, gen, hash),
+        FOREIGN KEY (ident, layout, gen) REFERENCES RemovedPublicationHeads(ident, layout, gen)
+            ON DELETE CASCADE
+    ) STRICT, WITHOUT ROWID;
+
+    -- Runs before the rows of the destination cascade away. A marker given
+    -- up twice keeps the higher floor, term and barrier and every head.
+    CREATE TRIGGER keep_removed_destination BEFORE DELETE ON Destinations
     WHEN OLD.ident IS NOT NULL
     BEGIN
-        INSERT INTO ArchivedPublicationHeads (ident, layout, gen, head_digest)
-        SELECT OLD.ident, CASE
-            WHEN OLD.kind = 'detached' AND OLD.target GLOB 'detached-s3:*' THEN 's3'
-            WHEN OLD.kind = 'detached' THEN 'filesystem'
-            ELSE OLD.kind
-        END, gen, head_digest
-        FROM PublicationHeads WHERE dest_id = OLD.dest_id;
+        INSERT INTO RemovedDestinations
+            (ident, layout, dest_id, floor_gen, floor_head, term_seen, prune_barrier_gen)
+        SELECT l.ident, l.layout, OLD.dest_id, OLD.floor_gen, OLD.floor_head, OLD.term_seen,
+               coalesce(a.prune_barrier_gen, 0)
+        FROM DestinationLayouts AS l LEFT JOIN DestinationAttempts AS a USING (dest_id)
+        WHERE l.dest_id = OLD.dest_id
+        ON CONFLICT (ident, layout) DO UPDATE SET
+            floor_head = CASE WHEN excluded.floor_gen > floor_gen
+                THEN excluded.floor_head ELSE floor_head END,
+            floor_gen = max(floor_gen, excluded.floor_gen),
+            term_seen = max(term_seen, excluded.term_seen),
+            prune_barrier_gen = max(prune_barrier_gen, excluded.prune_barrier_gen);
+        INSERT INTO RemovedCatalogObjects
+            (ident, layout, kind, hash, len, first_gen, last_gen)
+        SELECT l.ident, l.layout, o.kind, o.hash, o.len, o.first_gen, o.last_gen
+        FROM DestinationLayouts AS l JOIN CatalogObjects AS o USING (dest_id)
+        WHERE l.dest_id = OLD.dest_id
+        ON CONFLICT DO NOTHING;
+        INSERT INTO RemovedPublicationHeads
+            (ident, layout, gen, head_hash, manifest_hash, manifest_len, state, sent)
+        SELECT l.ident, l.layout, h.gen, h.head_hash,
+               CASE WHEN h.state = 'pending' AND NOT h.sent THEN NULL ELSE h.manifest_hash END,
+               CASE WHEN h.state = 'pending' AND NOT h.sent THEN NULL ELSE h.manifest_len END,
+               CASE h.state WHEN 'acknowledged' THEN 'adopted'
+                   WHEN 'pending' THEN 'cancelled' ELSE h.state END,
+               h.sent
+        FROM DestinationLayouts AS l JOIN Format1PublicationHeads AS h USING (dest_id)
+        WHERE l.dest_id = OLD.dest_id
+        ON CONFLICT DO NOTHING;
+        INSERT INTO RemovedPublicationPieces (ident, layout, gen, hash, len, staged)
+        SELECT l.ident, l.layout, p.gen, p.hash, p.len, p.staged
+        FROM DestinationLayouts AS l
+        JOIN Format1PublicationHeads AS h USING (dest_id)
+        JOIN Format1PublicationPieces AS p ON p.dest_id = h.dest_id AND p.gen = h.gen
+        WHERE l.dest_id = OLD.dest_id AND h.sent = 1
+        ON CONFLICT DO NOTHING;
     END;
 
-    CREATE INDEX idx_heldversions_destination
-        ON HeldVersions(dest_id, version_id);
+    CREATE TRIGGER destination_floor_stays BEFORE UPDATE OF floor_gen, floor_head ON Destinations
+    WHEN NEW.floor_gen < OLD.floor_gen
+      OR (NEW.floor_gen = OLD.floor_gen AND NEW.floor_head IS NOT OLD.floor_head)
+    BEGIN
+        SELECT RAISE(ABORT, 'a destination floor never goes down');
+    END;
 
-    CREATE INDEX idx_publicationheads_destination
-        ON PublicationHeads(dest_id, gen);
-
-    CREATE INDEX idx_publicationheads_pending
-        ON PublicationHeads(dest_id, gen) WHERE state = 'pending';
-
-    CREATE INDEX idx_publicationheads_retained
-        ON PublicationHeads(dest_id, gen) WHERE retained = 1;
-
+    CREATE TRIGGER publication_record_stays BEFORE DELETE ON Format1Publications
+    BEGIN
+        SELECT RAISE(ABORT, 'a publication record is never deleted');
+    END;
 ";
 
 /// Create the metadata schema used by backup databases.
@@ -3283,7 +2414,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
         }
     }
     let mut conn = Connection::open(db_path)?;
-    conn.pragma_update(None, "page_size", crate::engine::catalog_pages::PAGE_SIZE)?;
+    conn.pragma_update(None, "page_size", crate::format1::page_map::PAGE_SIZE)?;
     conn.pragma_update(None, "auto_vacuum", "NONE")?;
     // Decide and create under one write lock: only a database with nothing in it
     // and no mark of its own is initialized.
@@ -3300,6 +2431,8 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     tx.execute_batch(CATALOG_RANGE_INDEXES)?;
     tx.execute_batch(packs::SCHEMA)?;
     tx.execute_batch(format1::publications::SCHEMA)?;
+    tx.execute_batch(CREDIT_SCHEMA)?;
+    tx.execute_batch(REMOVAL_SCHEMA)?;
     tx.execute_batch(pack_reads::SCHEMA)?;
     tx.execute_batch(delete_intents::SCHEMA)?;
     tx.execute_batch(contents::SCHEMA)?;
@@ -3325,7 +2458,7 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Contents (
             chunk_id INTEGER REFERENCES Chunks(chunk_id),
             size INTEGER NOT NULL CHECK (size >= 0),
             chunks INTEGER NOT NULL CHECK (chunks >= 0),
-            profile INTEGER NOT NULL CHECK (profile = 1),
+            profile INTEGER NOT NULL CHECK (profile > 0),
             CHECK (
                 (form = 0 AND hash IS NULL AND chunk_id IS NULL AND size = 0 AND chunks = 0)
                 OR (form = 1 AND hash IS NULL AND chunk_id IS NOT NULL AND size > 0 AND chunks = 1)
@@ -3455,7 +2588,7 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Contents (
             kind TEXT NOT NULL CHECK (kind IN ('dir', 'file')),
             path BLOB NOT NULL,
             explicit INTEGER NOT NULL CHECK (explicit IN (0, 1)),
-            profile INTEGER NOT NULL CHECK (profile = 1),
+            profile INTEGER NOT NULL CHECK (profile > 0),
             added_at INTEGER NOT NULL DEFAULT (unixepoch()),
             UNIQUE (kind, path)
         ) STRICT;
@@ -3544,54 +2677,80 @@ fn check_catalog_format(conn: &Connection, path: &Path) -> Result<()> {
         .require_current()
 }
 
-/// Read the backup public key from a `SQLite` database.
+/// The `Config` name of the catalog's identity: the base64 of its 32-byte
+/// backup ID.
+const IDENTITY: &str = "public_key";
+
+/// The `Config` name under which a recovery's adoption records the latest
+/// version of the catalog it recovered (canonical decimal).
+pub(crate) const RECOVERED_VERSION: &str = "recovered_version";
+
+/// Read the backup ID from a `SQLite` catalog.
+///
 /// # Errors
-/// Returns an error if the database cannot be read or the stored key is invalid.
-pub fn get_public_key(db_path: &Path) -> Result<PublicKey> {
+/// Returns an error if the catalog cannot be read, is in another format, or
+/// its stored identity is invalid.
+pub fn get_backup_id(db_path: &Path) -> Result<BackupId> {
     let db_path = &catalog_file(db_path)?;
     let conn = probe::open(db_path)?;
     check_catalog_format(&conn, db_path)?;
 
-    public_key_in(&conn).map_err(|err| read_error(db_path, err))
+    backup_id_in(&conn).map_err(|err| read_error(db_path, err))
 }
 
-// Take the format and key from the same SQLite snapshot. Catalogs in
+// Take the format and identity from the same SQLite snapshot. Catalogs in
 // other formats cannot establish identity for this recovery.
-pub(crate) fn recovery_public_key(path: &Path) -> Result<Option<PublicKey>> {
+pub(crate) fn recovery_backup_id(path: &Path) -> Result<Option<BackupId>> {
     let result = read_probe(&catalog_file(path)?, probe::open, |conn| {
         let _read = conn.unchecked_transaction()?;
         classify(conn)?.require_current()?;
-        public_key_in(conn)
+        backup_id_in(conn)
     });
     match result {
-        Ok((_, key)) => Ok(Some(key)),
+        Ok((_, id)) => Ok(Some(id)),
         Err(err) if err.is::<UnsupportedFormat>() => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// The public key that a catalog holds.
-fn public_key_in(conn: &Connection) -> Result<PublicKey> {
-    let mut stmt = conn.prepare("SELECT value FROM Config WHERE name='public_key'")?;
-
-    let key: String = stmt.query_row([], |row| row.get(0))?;
-
-    decode_public_key(&key)
+/// The backup ID that a catalog holds.
+fn backup_id_in(conn: &Connection) -> Result<BackupId> {
+    let encoded: String = conn
+        .prepare_cached("SELECT value FROM Config WHERE name = ?1")?
+        .query_row([IDENTITY], |row| row.get(0))?;
+    decode_backup_id(&encoded)
 }
 
-fn decode_public_key(key: &str) -> Result<PublicKey> {
-    let key = general_purpose::STANDARD.decode(key)?;
+fn decode_backup_id(encoded: &str) -> Result<BackupId> {
+    let bytes = general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| anyhow!("The backup identity in the catalog is damaged"))?;
+    ensure!(
+        bytes.len() == 32,
+        "The backup identity in the catalog is damaged"
+    );
+    Ok(BackupId::parse(&bytes)?)
+}
 
-    if key.len() != 32 {
-        return Err(anyhow!("Invalid public key length"));
-    }
-
-    // Convert Vec<u8> to [u8; 32]
-    let key_array: [u8; 32] = key
-        .try_into()
-        .map_err(|_| anyhow!("Failed to convert key to 32-byte array"))?;
-
-    Ok(PublicKey::from(key_array))
+/// Record the catalog's identity, in `conn`. Recording the identity it has
+/// already succeeds; another one is refused.
+///
+/// # Errors
+/// Returns an error if the catalog holds another identity or cannot be
+/// written.
+pub(crate) fn save_backup_id_in(conn: &Connection, backup: &BackupId) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO Config (name, value) VALUES (?1, ?2) ON CONFLICT (name) DO NOTHING",
+    )?
+    .execute([
+        IDENTITY,
+        &general_purpose::STANDARD.encode(backup.as_bytes()),
+    ])?;
+    ensure!(
+        backup_id_in(conn)?.matches(backup),
+        "The catalog belongs to another backup"
+    );
+    Ok(())
 }
 
 // Keep caches and temporary query results bounded on every catalog connection.
@@ -4016,22 +3175,9 @@ fn version_seals_in(conn: &Connection, version: i64) -> Result<Vec<DestinationSe
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn record_catalog_objects(
-    tx: &Transaction<'_>,
-    dest: i64,
-    generation: i64,
-    pieces: impl Iterator<Item = Result<BlobDigest>>,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO CatalogObjects (dest_id, kind, hash, len, first_gen, last_gen)
-         SELECT dest_id, 'manifest', manifest_digest, manifest_len, gen, gen
-         FROM PublicationHeads WHERE gen = ?1 AND dest_id = ?2",
-        params![generation, dest],
-    )?;
-    record_catalog_pieces(tx, dest, generation, pieces)
-}
-
-fn record_catalog_pieces(
+/// Record the pieces a confirmed head at `dest` of `generation` needs, in
+/// `tx`: a piece needed by the generation before extends its range.
+pub(crate) fn record_catalog_pieces(
     tx: &Transaction<'_>,
     dest: i64,
     generation: i64,
@@ -4222,131 +3368,11 @@ fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {
         .collect()
 }
 
-fn allocate_publication(tx: &Transaction<'_>, generation: i64) -> Result<()> {
-    let changed = tx.execute(
-        "UPDATE Generations SET catalog_gen = ?1 WHERE catalog_gen < ?1",
-        params![generation],
-    )?;
-    if changed == 0 {
-        return Err(anyhow!(
-            "Generation {generation} of the catalog was allocated already"
-        ));
-    }
-    Ok(())
-}
-
-fn has_destination_attempt(conn: &Connection, dest: i64) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM DestinationAttempts WHERE dest_id = ?1)")?
-        .query_one([dest], |row| row.get(0))?)
-}
-
-fn record_paged_head(tx: &Transaction<'_>, generation: i64, at: &PagedPublication) -> Result<()> {
-    ensure!(
-        has_destination_attempt(tx, at.dest_id)?,
-        "Cannot record a publication without destination attempt state"
-    );
-    let (base_gen, base_digest) = match &at.base {
-        Some(base) => {
-            let base_gen = i64::try_from(base.generation)?;
-            let current: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM DestinationState
-                 WHERE dest_id = ?1 AND acked_gen = ?2 AND acked_state_digest = ?3
-                   AND publication_fresh = 0)",
-                params![at.dest_id, base_gen, base.digest.as_slice()],
-                |row| row.get(0),
-            )?;
-            if !current {
-                return Err(anyhow!(
-                    "The base of generation {generation} is no longer credited"
-                ));
-            }
-            (Some(base_gen), Some(base.digest.as_slice()))
-        }
-        None => (None, None),
-    };
-    tx.execute(
-        &format!(
-            "INSERT INTO PublicationHeads
-             (gen, dest_id, head_digest, state, manifest_len, manifest_digest,
-              state_digest, base_gen, base_state_digest, prune_proof)
-         VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8,
-                 EXISTS (SELECT 1 FROM DestinationState d WHERE d.dest_id = ?2
-                   AND {BARRIER_PENDING}))"
-        ),
-        params![
-            generation,
-            at.dest_id,
-            at.head.as_slice(),
-            i64::try_from(at.manifest.len)?,
-            at.manifest.hash.as_slice(),
-            at.state_digest.as_slice(),
-            base_gen,
-            base_digest,
-        ],
-    )?;
-    Ok(())
-}
-
-fn cancel_dependent_heads(tx: &Transaction<'_>, dest_id: i64, independent: &[u64]) -> Result<()> {
-    // A fresh attempt can survive withdrawal when its checked state
-    // proves that it needs none of the lost pieces.
-    let mut query = tx.prepare(
-        "SELECT gen, base_gen IS NOT NULL FROM PublicationHeads
-         WHERE dest_id = ?1 AND state = 'pending'",
-    )?;
-    let mut rows = query.query(params![dest_id])?;
-    let mut cancelled = Vec::new();
-    while let Some(row) = rows.next()? {
-        let generation = row.get::<_, i64>(0)?;
-        if row.get::<_, bool>(1)? || !independent.contains(&u64::try_from(generation)?) {
-            cancelled.push(generation);
-        }
-    }
-    let mut cancel = tx.prepare(
-        "UPDATE PublicationHeads SET state = 'cancelled' WHERE dest_id = ?1 AND gen = ?2",
-    )?;
-    for generation in cancelled {
-        cancel.execute(params![dest_id, generation])?;
-    }
-    Ok(())
-}
-
-fn finish_publications(tx: &Transaction<'_>) -> Result<Vec<u64>> {
-    tx.prepare(
-        "UPDATE Publications SET state = 'published'
-         WHERE state = 'pending'
-           AND NOT EXISTS (
-               SELECT 1 FROM PublicationHeads
-               WHERE PublicationHeads.gen = Publications.gen
-                 AND PublicationHeads.state = 'pending'
-           )
-         RETURNING gen",
-    )?
-    .query_map([], |row| row.get::<_, i64>(0))?
-    .map(|generation| Ok(u64::try_from(generation?)?))
-    .collect()
-}
-
 /// A BLAKE3 digest as the catalog keeps it.
 fn digest_of(bytes: Vec<u8>) -> Result<[u8; 32]> {
     bytes
         .try_into()
         .map_err(|_| anyhow!("A digest in the catalog is damaged"))
-}
-
-fn save_public_key_in(conn: &Transaction<'_>, public_key: &PublicKey) -> Result<()> {
-    // Pack keys are wrapped to the backup public key while there is one recipient.
-    let public_key_b64 = general_purpose::STANDARD.encode(public_key.as_bytes());
-    conn.execute(
-        "INSERT INTO Config (name, value) VALUES ('public_key', ?1)",
-        params![public_key_b64],
-    )?;
-    conn.execute(
-        "INSERT INTO Recipients (public_key) VALUES (?1)",
-        [public_key.as_bytes().as_slice()],
-    )?;
-    Ok(())
 }
 
 pub(crate) fn validate_source(path: &Path) -> Result<()> {
@@ -4405,22 +3431,95 @@ fn add_destination(conn: &Connection, target: &str, ident: Option<&[u8; 16]>) ->
             "Cannot add the destination {target}: it was not enrolled (it has no marker)"
         ));
     }
-    let added = conn.execute(
-        "INSERT INTO Destinations (kind, target, ident, host_can_delete) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            kind.tag(),
-            target,
-            ident.map(<[u8; 16]>::as_slice),
-            kind == DestinationKind::Filesystem
-        ],
-    )?;
+    let added = conn.prepare_cached(ADD_DESTINATION)?.execute(params![
+        kind.tag(),
+        target,
+        ident.map(<[u8; 16]>::as_slice),
+        kind == DestinationKind::Filesystem
+    ])?;
+    if let Some(ident) = ident {
+        restore_removed(conn, ident, kind, conn.last_insert_rowid())?;
+    }
 
     Ok(added == 1)
 }
 
+/// A destination is added with what its marker kept when it was given up
+/// (`REMOVAL_SCHEMA`): its number when that is free, its floor and seen term.
+const ADD_DESTINATION: &str = "INSERT INTO Destinations
+        (dest_id, kind, target, ident, host_can_delete, floor_gen, floor_head, term_seen)
+    SELECT CASE WHEN r.dest_id IS NULL
+                  OR EXISTS (SELECT 1 FROM Destinations WHERE dest_id = r.dest_id)
+                THEN NULL ELSE r.dest_id END,
+           ?1, ?2, ?3, ?4, coalesce(r.floor_gen, 0), r.floor_head, coalesce(r.term_seen, 0)
+    FROM (SELECT 1) LEFT JOIN RemovedDestinations AS r ON r.ident = ?3 AND r.layout = ?1";
+
+/// The evidence a marker kept, given back to the destination `?3` that has
+/// it again, in this order.
+const RESTORE_REMOVED: [&str; 4] = [
+    "UPDATE DestinationAttempts SET publication_fresh = 1, prune_barrier_gen = (
+         SELECT prune_barrier_gen FROM RemovedDestinations WHERE ident = ?1 AND layout = ?2
+     ) WHERE dest_id = ?3",
+    "INSERT INTO CatalogObjects (dest_id, kind, hash, len, first_gen, last_gen)
+     SELECT ?3, kind, hash, len, first_gen, last_gen FROM RemovedCatalogObjects
+     WHERE ident = ?1 AND layout = ?2",
+    "INSERT INTO Format1PublicationHeads
+         (dest_id, gen, head_hash, manifest_hash, manifest_len, state, sent)
+     SELECT ?3, gen, head_hash, manifest_hash, manifest_len, state, sent
+     FROM RemovedPublicationHeads WHERE ident = ?1 AND layout = ?2",
+    "INSERT INTO Format1PublicationPieces (dest_id, gen, hash, len, staged)
+     SELECT ?3, gen, hash, len, staged FROM RemovedPublicationPieces
+     WHERE ident = ?1 AND layout = ?2",
+];
+
+/// Give the destination `dest_id`, just added with the marker `ident` at a
+/// place of the kind `kind`, what that marker kept when it was given up:
+/// the heads and catalog objects as evidence without credit, and a fresh
+/// publication owed, as nothing is known of what happened there meanwhile.
+fn restore_removed(
+    conn: &Connection,
+    ident: &[u8; 16],
+    kind: DestinationKind,
+    dest_id: i64,
+) -> Result<()> {
+    let kept: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM RemovedDestinations WHERE ident = ?1 AND layout = ?2)",
+        )?
+        .query_row(params![ident.as_slice(), kind.tag()], |row| row.get(0))?;
+    if kept {
+        for statement in RESTORE_REMOVED {
+            conn.prepare_cached(statement)?.execute(params![
+                ident.as_slice(),
+                kind.tag(),
+                dest_id
+            ])?;
+        }
+        // The kept rows cascade with it: the evidence is the destination's again.
+        conn.prepare_cached("DELETE FROM RemovedDestinations WHERE ident = ?1 AND layout = ?2")?
+            .execute(params![ident.as_slice(), kind.tag()])?;
+    }
+    Ok(())
+}
+
+/// The generation the next publication takes: one above every generation
+/// reserved, accepted as a floor or seen ([`GENERATION_HIGHWATER`]). One
+/// above [`GENERATION_MAX`] is a threshold no credit reaches.
+pub(super) fn next_generation(conn: &Connection) -> Result<i64> {
+    let highwater: i64 = conn
+        .prepare_cached(GENERATION_HIGHWATER)?
+        .query_row([], |row| row.get(0))?;
+    ensure!(
+        (0..=GENERATION_MAX).contains(&highwater),
+        "The generations of the catalog are damaged"
+    );
+    Ok(highwater + 1)
+}
+
+/// Owe every destination the next publication.
 fn note_copies_changed(conn: &Connection) -> Result<()> {
-    conn.prepare_cached("UPDATE Generations SET copies_changed_gen = catalog_gen + 1")?
-        .execute([])?;
+    conn.prepare_cached("UPDATE Generations SET copies_changed_gen = ?1")?
+        .execute([next_generation(conn)?])?;
 
     Ok(())
 }
@@ -4479,7 +3578,7 @@ fn unmoved_disk(tx: &Connection, destinations: &[&String], adding: bool) -> Resu
                  OR EXISTS (SELECT 1 FROM PackCopies WHERE dest_id = ?1 AND state != 'deleted')
                  OR EXISTS (SELECT 1 FROM WriteIntents WHERE dest_id = ?1)
                  OR EXISTS (SELECT 1 FROM HeldVersions WHERE dest_id = ?1)
-                 OR EXISTS (SELECT 1 FROM PublicationHeads WHERE dest_id = ?1)
+                 OR EXISTS (SELECT 1 FROM Format1PublicationHeads WHERE dest_id = ?1)
              FROM DestinationState WHERE dest_id = ?1",
             params![row.id],
             |found| found.get(0),
@@ -4494,6 +3593,21 @@ fn unmoved_disk(tx: &Connection, destinations: &[&String], adding: bool) -> Resu
             ));
         }
     }
+    Ok(())
+}
+
+/// Put the detached destination `id` at `target`. Its newest head can be of
+/// an epoch before a removal that no longer waited for it, so nothing there
+/// counts before a new publication.
+fn take_back(tx: &Transaction<'_>, id: i64, target: &str, kind: DestinationKind) -> Result<()> {
+    tx.execute(
+        "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
+        params![id, target, kind.tag()],
+    )?;
+    tx.execute(
+        "UPDATE DestinationAttempts SET publication_fresh = 1 WHERE dest_id = ?1",
+        [id],
+    )?;
     Ok(())
 }
 
@@ -4533,10 +3647,7 @@ fn set_destinations_in(
                     }
                 ));
             }
-            tx.execute(
-                "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
-                params![detached.id, target, kind.tag()],
-            )?;
+            take_back(tx, detached.id, target, kind)?;
             reattached.push((detached.target, target.clone()));
         }
     }
@@ -4648,6 +3759,53 @@ fn set_retention(tx: &Connection, retention: &[(String, Option<Retention>)]) -> 
         changed = true;
     }
     Ok(changed)
+}
+
+/// Bind the destination of identity `ident` that a recovery is from to where
+/// it is now, `target`, in `tx`: another destination on record there or at
+/// one of `aliases` (other spellings of that place, links to it) is
+/// detached, an S3 destination there that was never enrolled is removed, and
+/// when anything moved the next catalog is owed to every destination, as
+/// after an `edit`. Call it after the adopted publication is on record
+/// (`Format1Publications`), so that the debt is above its generation. Returns the id
+/// of the destination and what changed.
+///
+/// # Errors
+/// Returns an error if no destination of that identity and layout is on
+/// record, or the catalog cannot be written.
+pub(crate) fn rebind_source(
+    tx: &Transaction<'_>,
+    ident: &[u8; 16],
+    target: &str,
+    aliases: &[String],
+) -> Result<(i64, Rebound)> {
+    let layout = DestinationKind::of_target(target);
+    let (dest_id, kind, recorded) = destination_of_identity(tx, ident, layout)?;
+    let mut rebound = Rebound::default();
+    let mut at_its_place: Vec<&str> = aliases.iter().map(String::as_str).collect();
+    if recorded != target {
+        at_its_place.push(target);
+    }
+    for there in at_its_place {
+        give_up_place(tx, there, dest_id, &mut rebound)?;
+    }
+    if recorded != target {
+        tx.execute(
+            "UPDATE Destinations SET kind = ?3, target = ?2 WHERE dest_id = ?1",
+            params![dest_id, target, layout.tag()],
+        )?;
+        rebound.moved_from = Some(crate::storage::label(kind, dest_id, &recorded));
+    }
+    let held: Option<i64> = tx.query_row(
+        "SELECT MAX(version_id) FROM HeldVersions WHERE dest_id = ?1",
+        params![dest_id],
+        |row| row.get(0),
+    )?;
+    rebound.held = held.map(u64::try_from).transpose()?;
+    if rebound.moved_from.is_some() || !rebound.detached.is_empty() {
+        note_copies_changed(tx)?;
+    }
+    Ok((dest_id, rebound))
 }
 
 /// The destination on record with the identity `ident` of the destination
@@ -6148,8 +5306,9 @@ impl<'a> IndexedQuery<'a> for (&'a str, &'a str, bool) {
     }
 }
 
-const CATALOG_GENERATION: &str = "SELECT catalog_gen FROM Generations";
-const PUBLICATION_VERSION: &str = "SELECT latest_version FROM Publications WHERE gen = ?1";
+const CATALOG_GENERATION: &str = GENERATION_HIGHWATER;
+const PUBLICATION_VERSION: &str =
+    "SELECT latest_version FROM Format1Publications WHERE gen = ?1 AND latest_version IS NOT NULL";
 const VERSION_COMPLETED_AT: &str = "SELECT completed_at FROM Versions WHERE version_id = ?1";
 const COMPLETED_VERSIONS: &str = "SELECT count(*) FROM Versions WHERE completed_at IS NOT NULL";
 
@@ -6183,20 +5342,19 @@ fn prune_barrier_source(conn: &Connection, dest: i64, generation: i64) -> Result
     Ok("prune barrier".into())
 }
 
-/// Whether the retention barrier of the `Destinations` row `d` is pending:
-/// it is until the older of two valid closures retained there covers the
-/// barrier and the highest seal threshold the destination keeps.
-const BARRIER_PENDING: &str =
-    "(d.prune_barrier_gen IS NULL OR (d.prune_barrier_gen > 0 AND NOT EXISTS (
-     SELECT 1 FROM PublicationHeads AS older
-     WHERE older.dest_id = d.dest_id AND older.retained = 1
-       AND older.closure_valid = 1 AND older.gen >= max(
+/// Whether the retention barrier of the `DestinationState` row `d` is
+/// pending: it is until the older of the two newest acknowledged heads there
+/// covers the barrier and the highest seal threshold the destination keeps,
+/// and always while the destination is owed a fresh publication (its heads
+/// describe a publication found damaged) or has no attempt state.
+const BARRIER_PENDING: &str = "(d.prune_barrier_gen IS NULL OR d.publication_fresh IS NOT 0
+     OR (d.prune_barrier_gen > 0 AND coalesce((
+         SELECT older.gen FROM Format1PublicationHeads AS older
+         WHERE older.dest_id = d.dest_id AND older.state = 'acknowledged'
+         ORDER BY older.gen DESC LIMIT 1 OFFSET 1
+     ), 0) < max(
          d.prune_barrier_gen,
-         coalesce((SELECT max(seal_gen) FROM HeldVersions
-                   WHERE dest_id = d.dest_id), 0))
-       AND EXISTS (SELECT 1 FROM PublicationHeads AS newer
-           WHERE newer.dest_id = older.dest_id AND newer.retained = 1
-             AND newer.closure_valid = 1 AND newer.gen > older.gen))))";
+         coalesce((SELECT max(seal_gen) FROM HeldVersions WHERE dest_id = d.dest_id), 0))))";
 
 /// Whether the version `?1` was completed, and whether it was removed by
 /// prune (which keeps its row): one row by its key.
@@ -6271,7 +5429,6 @@ mod tests {
     use super::*;
     use anyhow::Context as _;
     use std::ffi::OsStr;
-    use x25519_dalek::StaticSecret;
 
     pub(super) fn vm_steps(conn: &Connection, run: impl FnOnce() -> Result<()>) -> Result<u64> {
         use rusqlite::ffi;
@@ -6324,8 +5481,36 @@ mod tests {
         crate::utils::hash::blake3_keyed_bytes(label.as_bytes(), &[0; 32])
     }
 
-    pub(super) fn public_key() -> PublicKey {
-        PublicKey::from(&StaticSecret::from([7u8; 32]))
+    /// The writer of the test backup: the founder of fixed words, in its
+    /// first term.
+    pub(super) fn test_writer() -> Result<&'static WriterCredential> {
+        use crate::format1::{
+            text::SecretText,
+            tree::{FounderRoot, Generation, Term, TermSalt},
+            words::Words,
+        };
+        static WRITER: std::sync::OnceLock<WriterCredential> = std::sync::OnceLock::new();
+        if let Some(writer) = WRITER.get() {
+            return Ok(writer);
+        }
+        let words = ["abandon"; 23].join(" ") + " art";
+        let founder = FounderRoot::from_words(Words::parse(SecretText::new(words))?)?;
+        let writer = founder.issue_writer(
+            Term::new(1)?,
+            TermSalt::parse(&[1; 32])?,
+            Generation::new(1)?,
+        )?;
+        Ok(WRITER.get_or_init(|| writer))
+    }
+
+    /// Save an empty definition: the identity and founder of the test writer.
+    fn define(catalog: &SqliteCatalog) -> Result<()> {
+        catalog.save_definition(test_writer()?, &[], &[], &[], &Idents::new(), &[])
+    }
+
+    /// The chunk ID of `bytes` under a synthetic chunk ID key.
+    fn chunk_id(bytes: &[u8]) -> ChunkHash {
+        ChunkHash::from_bytes(*blake3::keyed_hash(&[0; 32], bytes).as_bytes())
     }
 
     /// An identity for each destination among `targets` that is at a place
@@ -6343,7 +5528,7 @@ mod tests {
     }
 
     fn catalog() -> Result<(tempfile::TempDir, SqliteCatalog)> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
         Ok((dir, catalog))
     }
@@ -6372,21 +5557,43 @@ mod tests {
         Ok(version)
     }
 
-    fn store_test_pack(
+    /// Record a pack of one encoding of `label` and its copy at `dest`, as a
+    /// run does: intent, confirmation, commit. Every call makes another pack.
+    pub(super) fn store_test_pack(
         catalog: &SqliteCatalog,
         label: &str,
         dest: i64,
     ) -> Result<crate::storage::PackHash> {
-        use crate::{engine::pack::PackBuilder, storage::spool::Scratch};
-        let bytes = label.as_bytes();
+        static PACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         record_test_manifest(catalog, label)?;
-        let mut builder = PackBuilder::new(&Scratch::new(std::env::temp_dir()))?;
-        builder.push(bytes, &[0; 32])?;
-        if catalog.public_key().is_err() {
-            catalog.save_public_key(&public_key())?;
-        }
-        let (_, proposal) = builder.finish(&[public_key()])?;
-        let intents = catalog.propose_pack(&proposal, &[dest])?;
+        let bytes = label.as_bytes();
+        let number = PACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let unique = blake3::hash(&[bytes, &number.to_be_bytes()].concat());
+        let enc_len = u64::try_from(bytes.len())? + 16;
+        let (body_len, len) = packs::test_extent(enc_len)?;
+        let proposal = PackProposal {
+            hash: crate::storage::PackHash::from_bytes(*unique.as_bytes()),
+            len,
+            body_len,
+            entries: vec![PackEntry {
+                chunk: chunk_id(bytes),
+                size: u64::try_from(bytes.len())?,
+                key: unique
+                    .as_bytes()
+                    .first_chunk::<16>()
+                    .copied()
+                    .unwrap_or_default(),
+                seq: 0,
+                codec: 0,
+                offset: 16,
+                digest: BlobDigest {
+                    hash: *blake3::hash(unique.as_bytes()).as_bytes(),
+                    len: enc_len,
+                },
+            }],
+            keys: None,
+        };
+        let intents = catalog.propose_test_pack(&proposal, &[dest])?;
         let [intent] = intents.as_slice() else {
             return Err(anyhow!("expected one intent"));
         };
@@ -6395,7 +5602,6 @@ mod tests {
     }
 
     fn record_test_manifest(catalog: &SqliteCatalog, label: &str) -> Result<()> {
-        use crate::utils::chunk::ChunkHash;
         let hash = id(label);
         if catalog.content_manifest(&hash).is_ok() {
             return Ok(());
@@ -6406,7 +5612,7 @@ mod tests {
             Ok(ManifestChunk {
                 seq: 0,
                 offset: 0,
-                hash: ChunkHash::of(bytes, &[0; 32]),
+                hash: chunk_id(bytes),
                 size,
             })
         });
@@ -6450,7 +5656,7 @@ mod tests {
     pub(super) fn catalog_with(
         targets: &[&str; 2],
     ) -> Result<(tempfile::TempDir, SqliteCatalog, i64, i64)> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::engine::testing::temp_config()?;
         let catalog = SqliteCatalog::initialize(&dir.path().join("t.db"))?;
         let targets = targets.map(str::to_string);
         catalog.save_destinations(&targets, &idents_of(&targets))?;
@@ -6634,34 +5840,88 @@ mod tests {
     }
 
     /// Credit a destination with generation `generation`, as the
-    /// confirmation of a publication there does: with its head as the floor.
-    /// Credit for a destination that is not enrolled is refused.
-    fn credit(catalog: &SqliteCatalog, dest_id: i64, generation: i64) -> Result<()> {
-        let conn = catalog.pool.get()?;
-        conn.execute(
-            "UPDATE Generations SET catalog_gen = max(catalog_gen, ?1)",
+    /// confirmation of a publication there does: an acknowledged head of a
+    /// reserved generation, with its head as the floor when it is the newest.
+    /// Crediting a generation again, or one below the credit, changes nothing
+    /// that is on record. A catalog without a writer can be credited.
+    pub(super) fn credit(catalog: &SqliteCatalog, dest_id: i64, generation: i64) -> Result<()> {
+        acknowledge_head(catalog, dest_id, generation, None)
+    }
+
+    /// Reserve generation `generation` without acknowledging it anywhere, so
+    /// that the next publication takes the one after it. Idempotent.
+    pub(super) fn raise_generation(catalog: &SqliteCatalog, generation: i64) -> Result<()> {
+        catalog.pool.get()?.execute(
+            "INSERT INTO Format1Publications (gen, term, term_salt, epoch, parent, published_at)
+             VALUES (?1, 1, zeroblob(32), 1, zeroblob(32), 0)
+             ON CONFLICT (gen) DO NOTHING",
             params![generation],
-        )?;
-        conn.execute(
-            "UPDATE Destinations
-             SET floor_gen = ?1, floor_head = randomblob(32) WHERE dest_id = ?2",
-            params![generation, dest_id],
-        )?;
-        conn.execute(
-            "UPDATE DestinationAttempts SET acked_gen = ?1, acked_state_digest = zeroblob(32)
-             WHERE dest_id = ?2",
-            params![generation, dest_id],
         )?;
         Ok(())
     }
 
-    /// `catalog_gen` and `copies_changed_gen`.
+    /// [`credit`], with the manifest the head names and its coverage row
+    /// when `manifest` is given.
+    fn acknowledge_head(
+        catalog: &SqliteCatalog,
+        dest_id: i64,
+        generation: i64,
+        manifest: Option<BlobDigest>,
+    ) -> Result<()> {
+        let mut conn = catalog.pool.get()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE Destinations SET floor_gen = ?1, floor_head = randomblob(32)
+             WHERE dest_id = ?2 AND floor_gen < ?1",
+            params![generation, dest_id],
+        )?;
+        tx.execute(
+            "INSERT INTO Format1Publications
+                 (gen, term, term_salt, epoch, parent, published_at, latest_version,
+                  image_commitment, acknowledged)
+             VALUES (?1, 1, zeroblob(32), 1, zeroblob(32), 0, 0, randomblob(32), 1)
+             ON CONFLICT (gen) DO UPDATE SET acknowledged = 1,
+                 latest_version = coalesce(latest_version, 0),
+                 image_commitment = coalesce(image_commitment, randomblob(32))",
+            params![generation],
+        )?;
+        tx.execute(
+            "INSERT INTO Format1PublicationHeads
+                 (dest_id, gen, head_hash, manifest_hash, manifest_len, state)
+             VALUES (?1, ?2, randomblob(32), ?3, ?4, 'acknowledged')
+             ON CONFLICT (dest_id, gen) DO NOTHING",
+            params![
+                dest_id,
+                generation,
+                manifest.map(|at| at.hash.to_vec()),
+                manifest.map(|at| i64::try_from(at.len)).transpose()?
+            ],
+        )?;
+        if let Some(manifest) = manifest {
+            tx.execute(
+                "INSERT INTO CatalogObjects (dest_id, kind, hash, len, first_gen, last_gen)
+                 VALUES (?1, 'manifest', ?2, ?3, ?4, ?4)",
+                params![
+                    dest_id,
+                    manifest.hash.as_slice(),
+                    i64::try_from(manifest.len)?,
+                    generation
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The generation the catalog has reached and `copies_changed_gen`.
     pub(super) fn generations(catalog: &SqliteCatalog) -> Result<(i64, i64)> {
-        Ok(catalog.pool.get()?.query_row(
-            "SELECT catalog_gen, copies_changed_gen FROM Generations",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
+        let conn = catalog.pool.get()?;
+        Ok((
+            next_generation(&conn)? - 1,
+            conn.query_row("SELECT copies_changed_gen FROM Generations", [], |row| {
+                row.get(0)
+            })?,
+        ))
     }
 
     /// A version held at a destination is sealed there only once the
@@ -6727,39 +5987,14 @@ mod tests {
         Ok(())
     }
 
-    fn paged(dest_id: i64, byte: u8) -> PagedPublication {
-        PagedPublication {
-            dest_id,
-            head: [byte; 32],
-            manifest: BlobDigest {
-                len: 512,
-                hash: [byte; 32],
-            },
-            state_digest: [byte; 32],
-            base: None,
-        }
-    }
-
-    fn reserve(catalog: &SqliteCatalog, generation: u64) -> Result<PublicationReservation> {
-        let reservation = catalog
-            .reserve_paged_generation(generation - 1)?
-            .ok_or_else(|| anyhow!("no generation left"))?;
-        assert_eq!(reservation.generation(), generation);
-        Ok(reservation)
-    }
-
     fn check_retained_manifest_corruption(sql: &str) -> Result<()> {
         let (_dir, catalog, dest, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
-        catalog.save_public_key(&public_key())?;
-        let version = u64::try_from(scan(&catalog, &[])?)?;
-        let publication = paged(dest, 1);
-        catalog.record_paged_publication(
-            reserve(&catalog, 1)?,
-            version,
-            &[1; 32],
-            &[publication],
-        )?;
-        catalog.acknowledge(1, dest, &publication.head, std::iter::empty())?;
+        scan(&catalog, &[])?;
+        let manifest = BlobDigest {
+            len: 512,
+            hash: [1; 32],
+        };
+        acknowledge_head(&catalog, dest, 1, Some(manifest))?;
         catalog.check()?;
         assert_eq!(catalog.pool.get()?.execute(sql, [])?, 1);
         let error = catalog
@@ -6784,103 +6019,57 @@ mod tests {
         )
     }
 
+    /// The barrier is met once the older of the two newest acknowledged
+    /// heads reaches it, and never while the destination is owed a fresh
+    /// publication: then nothing is sealed there and a publication is owed.
     #[test]
-    fn two_retained_acknowledgments_cross_the_prune_barrier() -> Result<()> {
+    fn two_acknowledged_heads_cross_the_prune_barrier() -> Result<()> {
         let (_dir, catalog, dest, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
-        let version = u64::try_from(scan(&catalog, &[])?)?;
-        let baseline = paged(dest, 1);
-        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[1; 32], &[baseline])?;
-        catalog.acknowledge(1, dest, &baseline.head, std::iter::empty())?;
+        let version = scan(&catalog, &[])?;
+        credit(&catalog, dest, 1)?;
         assert_eq!(catalog.owed_publication(&[dest])?, Vec::<i64>::new());
-        catalog.pool.get()?.execute(
-            "UPDATE DestinationAttempts SET prune_barrier_gen = 2 WHERE dest_id = ?1",
-            [dest],
-        )?;
-        let mut count = 0;
-        for generation in 2..=3_u64 {
+        assert!(catalog.prune_barrier_met(dest)?);
+        catalog.advance_prune_barrier(dest, 2)?;
+        for generation in 2..=3 {
             assert!(!catalog.prune_barrier_met(dest)?);
-            let publication = paged(dest, u8::try_from(generation)?);
-            catalog.record_paged_publication(
-                reserve(&catalog, generation)?,
-                version,
-                &[2; 32],
-                &[publication],
-            )?;
-            assert!(catalog.pending_prune_proof(dest, generation)?);
-            catalog.acknowledge(generation, dest, &publication.head, std::iter::empty())?;
-            count += 1;
+            assert_eq!(catalog.owed_publication(&[dest])?, [dest]);
+            credit(&catalog, dest, generation)?;
         }
-        assert_eq!(count, 2);
         assert!(catalog.prune_barrier_met(dest)?);
         assert_eq!(catalog.owed_publication(&[dest])?, Vec::<i64>::new());
-        let retained = catalog.retained_closures(dest)?;
-        assert_eq!(
-            retained
-                .iter()
-                .map(|at| at.publication.generation)
-                .collect::<Vec<_>>(),
-            [3, 2]
-        );
-        assert!(retained.iter().all(|at| at.valid));
+        assert_eq!(sealed(&catalog, version)?, vec![true, false]);
         assert_eq!(
             catalog
-                .kept_paged_publications()?
-                .iter()
-                .filter(|at| at.0 == dest)
-                .count(),
-            2
+                .destinations()?
+                .first()
+                .map(|at| (at.heads.acked_gen, at.heads.floor.map(|floor| floor.0))),
+            Some((3, Some(3)))
         );
-        assert_eq!(
-            catalog.destinations()?.first().map(|at| at.heads.floor),
-            Some(Some((3, paged(dest, 3).head)))
-        );
-        catalog.invalidate_retained(dest, 2)?;
+
+        let fresh = |value: bool| -> Result<()> {
+            catalog.pool.get()?.execute(
+                "UPDATE DestinationAttempts SET publication_fresh = ?2 WHERE dest_id = ?1",
+                params![dest, value],
+            )?;
+            Ok(())
+        };
+        fresh(true)?;
         assert!(!catalog.prune_barrier_met(dest)?);
         assert_eq!(catalog.owed_publication(&[dest])?, [dest]);
-        assert_eq!(
-            catalog.destinations()?.first().map(|at| at.heads.floor),
-            Some(Some((3, paged(dest, 3).head)))
-        );
-        for generation in 4..=5_u64 {
-            let publication = paged(dest, u8::try_from(generation)?);
-            catalog.record_paged_publication(
-                reserve(&catalog, generation)?,
-                version,
-                &[3; 32],
-                &[publication],
-            )?;
-            catalog.acknowledge(generation, dest, &publication.head, std::iter::empty())?;
-        }
+        assert_eq!(catalog.without_latest_catalog(&[dest])?, [dest]);
+        assert_eq!(sealed(&catalog, version)?, vec![false, false]);
+        fresh(false)?;
         assert!(catalog.prune_barrier_met(dest)?);
-        assert_eq!(
-            catalog
-                .retained_closures(dest)?
-                .iter()
-                .map(|at| at.publication.generation)
-                .collect::<Vec<_>>(),
-            [5, 4]
-        );
-        catalog.withdraw_credit(dest, 5, &[])?;
+        assert_eq!(sealed(&catalog, version)?, vec![true, false]);
+
+        // A barrier above the catalog's generations is damage, not a demand.
+        assert!(catalog.advance_prune_barrier(dest, 5).is_err());
+        catalog.advance_prune_barrier(dest, 4)?;
         assert!(!catalog.prune_barrier_met(dest)?);
-        assert_eq!(
-            catalog.destinations()?.first().map(|at| at.heads.floor),
-            Some(Some((5, paged(dest, 5).head)))
-        );
-        for generation in 6..=7_u64 {
-            let publication = paged(dest, u8::try_from(generation)?);
-            catalog.record_paged_publication(
-                reserve(&catalog, generation)?,
-                version,
-                &[4; 32],
-                &[publication],
-            )?;
-            catalog.acknowledge(generation, dest, &publication.head, std::iter::empty())?;
+        for generation in 4..=5 {
+            credit(&catalog, dest, generation)?;
         }
         assert!(catalog.prune_barrier_met(dest)?);
-        assert_eq!(
-            catalog.destinations()?.first().map(|at| at.heads.floor),
-            Some(Some((7, paged(dest, 7).head)))
-        );
         Ok(())
     }
 
@@ -6900,46 +6089,22 @@ mod tests {
     }
 
     #[test]
-    fn retained_closure_queries_use_index_order() -> Result<()> {
+    fn credit_and_barrier_queries_use_index_order() -> Result<()> {
         let (_dir, catalog, _, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
         let conn = catalog.pool.get()?;
+        let barrier =
+            format!("SELECT NOT {BARRIER_PENDING} FROM DestinationState AS d WHERE d.dest_id = ?1");
         assert_indexed_queries(
             &conn,
             [
                 (
-                    "retained heads",
-                    "SELECT gen, head_digest FROM PublicationHeads
-              WHERE dest_id = ?1 AND retained = 1 ORDER BY gen DESC",
+                    "destination credit",
+                    "SELECT acked_gen FROM DestinationState WHERE dest_id = ?1",
                 ),
-                (
-                    "older retained head",
-                    "SELECT gen FROM PublicationHeads
-              WHERE dest_id = ?1 AND retained = 1
-              ORDER BY gen DESC LIMIT 1 OFFSET 2",
-                ),
-                (
-                    "distrust retained closures",
-                    "UPDATE PublicationHeads SET closure_valid = 0
-             WHERE dest_id = ?1 AND retained = 1",
-                ),
-                (
-                    "drop third witness",
-                    "UPDATE PublicationHeads SET retained = 0
-                 WHERE gen = ?1 AND dest_id = ?2",
-                ),
-                (
-                    "retain acknowledged witness",
-                    "UPDATE PublicationHeads SET retained = 1
-                 WHERE gen = ?1 AND dest_id = ?2",
-                ),
-                (
-                    "pending proof",
-                    "SELECT prune_proof FROM PublicationHeads
-              WHERE dest_id = ?1 AND gen = ?2 AND state = 'pending'",
-                ),
+                ("prune barrier", barrier.as_str()),
                 (
                     "pending head publication",
-                    "SELECT EXISTS(SELECT 1 FROM PublicationHeads
+                    "SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads
                      WHERE dest_id = ?1 AND state = 'pending' LIMIT 1)",
                 ),
                 (
@@ -6947,105 +6112,8 @@ mod tests {
                     "UPDATE DestinationAttempts SET prune_barrier_gen = max(prune_barrier_gen, ?2)
                      WHERE dest_id = ?1",
                 ),
-                (
-                    "pending sweep closure",
-                    "SELECT h.gen FROM PublicationHeads h
-                     LEFT JOIN PublicationHeads b ON b.dest_id = h.dest_id
-                       AND b.gen = h.base_gen AND b.state_digest = h.base_state_digest
-                     WHERE h.dest_id = ?1 AND h.state = 'pending' AND h.gen > ?2
-                     ORDER BY h.gen LIMIT 64",
-                ),
             ],
         )
-    }
-
-    #[test]
-    fn pending_sweep_closure_keeps_its_exact_reuse_base() -> Result<()> {
-        let (_dir, catalog, dest, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
-        let version = u64::try_from(scan(&catalog, &[])?)?;
-        let first = paged(dest, 1);
-        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[7; 32], &[first])?;
-        catalog.acknowledge(1, dest, &first.head, std::iter::empty())?;
-        let mut second = paged(dest, 2);
-        second.base = Some(PublicationBase {
-            generation: 1,
-            digest: first.state_digest,
-        });
-        catalog.record_paged_publication(reserve(&catalog, 2)?, version, &[8; 32], &[second])?;
-        let page = catalog.pending_sweep_closures(dest, 0)?;
-        let found = page
-            .first()
-            .ok_or_else(|| anyhow!("pending sweep closure"))?;
-        assert_eq!(found.pending.generation, 2);
-        assert_eq!(found.pending.manifest, second.manifest);
-        assert_eq!(found.base.map(|at| at.generation), Some(1));
-        assert_eq!(found.base.map(|at| at.manifest), Some(first.manifest));
-        assert!(catalog.pending_sweep_closures(dest, 2)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn publication_state_withdrawal_cancels_reuse_and_keeps_exact_head_evidence() -> Result<()> {
-        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
-        let version = u64::try_from(scan(&catalog, &[])?)?;
-        let first = paged(a, 1);
-        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[7; 32], &[first])?;
-        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
-        assert_eq!(
-            catalog
-                .pending_paged_publications()?
-                .first()
-                .map(|at| at.publication),
-            Some(first)
-        );
-        catalog.acknowledge(1, a, &first.head, std::iter::empty())?;
-        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![b]);
-        let mut reuse = paged(a, 2);
-        reuse.base = Some(PublicationBase {
-            generation: 1,
-            digest: first.state_digest,
-        });
-        let independent = paged(b, 3);
-        catalog.record_paged_publication(
-            reserve(&catalog, 2)?,
-            version,
-            &[8; 32],
-            &[reuse, independent],
-        )?;
-
-        catalog.withdraw_credit(a, 1, &[])?;
-        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
-        assert_eq!(catalog.owed_publication(&[a])?, vec![a]);
-        let pending = catalog.pending_paged_publications()?;
-        assert!(matches!(pending.as_slice(), [at] if at.publication == independent));
-        assert!(
-            catalog
-                .acknowledge(2, a, &reuse.head, std::iter::empty())
-                .is_err()
-        );
-        assert!(
-            catalog
-                .record_paged_publication(reserve(&catalog, 3)?, version, &[9; 32], &[reuse])
-                .is_err()
-        );
-        assert_eq!(generations(&catalog)?.0, 3);
-        assert_eq!(catalog.head_evidence(a, 2)?.ours, Some(reuse.head));
-        let saved = catalog.destinations()?;
-        assert!(matches!(saved.as_slice(), [d, _] if d.heads.floor == Some((1, first.head))));
-
-        let fresh = paged(a, 4);
-        catalog.record_paged_publication(reserve(&catalog, 4)?, version, &[9; 32], &[fresh])?;
-        catalog.acknowledge(4, a, &fresh.head, std::iter::empty())?;
-        catalog.withdraw_credit(a, 1, &[])?;
-        catalog.settle_publications()?;
-        assert_eq!(catalog.owed_publication(&[a])?, Vec::<i64>::new());
-        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![b]);
-        assert_eq!(catalog.head_evidence(a, 2)?.ours, Some(reuse.head));
-        assert!(
-            matches!(catalog.credited_publications()?.as_slice(), [credit]
-            if credit.generation == 4 && credit.state_digest == fresh.state_digest)
-        );
-        Ok(())
     }
 
     #[test]
@@ -7056,7 +6124,7 @@ mod tests {
             .first()
             .and_then(|dest| dest.ident)
             .context("missing destination marker")?;
-        let version = u64::try_from(scan(&catalog, &[])?)?;
+        scan(&catalog, &[])?;
         let shared = BlobDigest {
             len: 128,
             hash: [99; 32],
@@ -7065,16 +6133,19 @@ mod tests {
             len: 128,
             hash: [98; 32],
         };
+        let manifest = |generation: i64| -> Result<BlobDigest> {
+            Ok(BlobDigest {
+                len: 512,
+                hash: [u8::try_from(generation)?; 32],
+            })
+        };
         for generation in 1..=4 {
-            let publication = paged(dest, u8::try_from(generation)?);
-            catalog.record_paged_publication(
-                reserve(&catalog, generation)?,
-                version,
-                &[8; 32],
-                &[publication],
-            )?;
+            acknowledge_head(&catalog, dest, generation, Some(manifest(generation)?))?;
             let pieces = std::iter::once(shared).chain((generation == 2).then_some(unique));
-            catalog.acknowledge(generation, dest, &publication.head, pieces.map(Ok))?;
+            let mut conn = catalog.pool.get()?;
+            let tx = conn.transaction()?;
+            record_catalog_pieces(&tx, dest, generation, pieces.map(Ok))?;
+            tx.commit()?;
         }
         let db = catalog.pool.get()?;
         let rows = || -> Result<Vec<(String, i64, i64)>> {
@@ -7088,7 +6159,14 @@ mod tests {
         };
         let before = rows()?;
         assert_eq!(before.len(), 6);
-        let key = crate::storage::ObjectKey::Head(crate::storage::Generation::new(2)?);
+        let key = crate::storage::ObjectKey::Format1Head(
+            crate::format1::object_name::HeadName::new(
+                crate::format1::tree::Term::new(1)?,
+                &crate::format1::tree::TermSalt::parse(&[0; 32])?,
+                crate::format1::tree::Generation::new(2)?,
+            )
+            .into(),
+        );
         catalog.record_delete_intents(dest, ident, &[key], 1, 4)?;
         let intents = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
         catalog.settle_delete_page(dest, &intents, &[false])?;
@@ -7108,10 +6186,15 @@ mod tests {
                 ("piece", 3, 4)
             ]
         );
-        assert!(catalog.head_evidence(dest, 2)?.ours.is_some());
+        // The head evidence of the publication stays.
+        assert!(db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM Format1PublicationHeads WHERE dest_id = ?1 AND gen = 2)",
+            [dest],
+            |row| row.get::<_, bool>(0),
+        )?);
         // A proved orphan can also be absent while the catalog still has
-        // its mapping from a snapshot made before the head disappeared.
-        let orphan_manifest = crate::storage::ObjectKey::CatalogManifest(paged(dest, 1).manifest);
+        // its mapping from an image made before the head disappeared.
+        let orphan_manifest = crate::storage::ObjectKey::CatalogManifest(manifest(1)?);
         catalog.record_delete_intents(dest, ident, &[orphan_manifest], 2, 4)?;
         let intents = catalog.delete_intents_page(ident, "pending", true, 0, 10)?;
         catalog.settle_delete_page(dest, &intents, &[true])?;
@@ -7193,72 +6276,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn publication_state_adoption_clears_all_credit_and_preserves_floors() -> Result<()> {
-        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
-        let version = u64::try_from(scan(&catalog, &[])?)?;
-        let (one, two) = (paged(a, 1), paged(b, 2));
-        catalog.record_paged_publication(reserve(&catalog, 1)?, version, &[7; 32], &[one, two])?;
-        catalog.acknowledge(1, a, &one.head, std::iter::empty())?;
-        catalog.acknowledge(1, b, &two.head, std::iter::empty())?;
-        let pending = paged(b, 3);
-        catalog.record_paged_publication(reserve(&catalog, 2)?, version, &[8; 32], &[pending])?;
-        catalog.raise_floor(b, 2, &pending.head)?;
-        let source = "/mnt/a";
-        let ident = idents_of(&[source.to_string()])
-            .get(source)
-            .copied()
-            .ok_or_else(|| anyhow!("no marker"))?;
-        let recovered = RecoveredFrom {
-            ident,
-            target: source,
-            aliases: &[],
-            generation: 3,
-            head_digest: [4; 32],
-            manifest: one.manifest,
-            image_commitment: [9; 32],
-            latest_version: version,
-        };
-        let piece = BlobDigest {
-            hash: [5; 32],
-            len: 128,
-        };
-        catalog.adopt_recovered(&recovered, std::iter::once(Ok(piece)))?;
-        let conn = catalog.pool.get()?;
-        let mut objects = conn.prepare(
-            "SELECT kind, hash FROM CatalogObjects WHERE dest_id = ?1
-             AND first_gen <= 3 AND last_gen >= 3 ORDER BY kind",
-        )?;
-        let objects = objects
-            .query_map([a], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, [u8; 32]>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            objects,
-            [
-                ("manifest".into(), one.manifest.hash),
-                ("piece".into(), piece.hash)
-            ]
-        );
-        let destinations = catalog.destinations()?;
-        assert!(matches!(destinations.as_slice(), [first, second]
-            if first.heads.floor == Some((3, recovered.head_digest))
-            && second.heads.floor == Some((2, pending.head))
-            && first.heads.acked_gen == 0 && second.heads.acked_gen == 0));
-        assert_eq!(catalog.pending_paged_publications()?, []);
-        assert_eq!(catalog.credited_publications()?, []);
-        assert_eq!(catalog.kept_paged_publications()?, []);
-        assert_eq!(catalog.head_evidence(b, 2)?.ours, Some(pending.head));
-        assert_eq!(
-            catalog.head_evidence(b, 3)?.image_commitment,
-            Some(recovered.image_commitment)
-        );
-        assert_eq!(catalog.owed_publication(&[a, b])?, vec![a, b]);
-        assert_eq!(catalog.without_latest_catalog(&[a, b])?, vec![a, b]);
-        Ok(())
-    }
-
     /// A destination given up is owed to the others, like a copy that is lost:
     /// the next catalog says it is gone. An edit that changes nothing owes
     /// nothing.
@@ -7290,7 +6307,7 @@ mod tests {
             "PackCopies",
             "HeldVersions",
             "WriteIntents",
-            "PublicationHeads",
+            "Format1PublicationHeads",
         ] {
             let mut statement = raw.prepare(&format!("SELECT * FROM {table}"))?;
             let width = statement.column_count();
@@ -7307,6 +6324,209 @@ mod tests {
         Ok(all)
     }
 
+    /// A pending head of `generation` at `dest_id` that was sent, with one
+    /// staged piece.
+    fn sent_pending_head(catalog: &SqliteCatalog, dest_id: i64, generation: i64) -> Result<()> {
+        raise_generation(catalog, generation)?;
+        let conn = catalog.pool.get()?;
+        conn.execute(
+            "INSERT INTO Format1PublicationHeads
+                 (dest_id, gen, head, head_hash, manifest_hash, manifest_len, baseline_hash,
+                  stage, state, sent)
+             VALUES (?1, ?2, zeroblob(8956), randomblob(32), randomblob(32), 600,
+                     zeroblob(32), 'stage', 'pending', 1)",
+            params![dest_id, generation],
+        )?;
+        conn.execute(
+            "INSERT INTO Format1PublicationPieces VALUES (?1, ?2, randomblob(32), 100, 1)",
+            params![dest_id, generation],
+        )?;
+        Ok(())
+    }
+
+    /// Rows of each table that keeps what a marker kept.
+    fn kept(catalog: &SqliteCatalog) -> Result<[i64; 4]> {
+        let conn = catalog.pool.get()?;
+        let mut counts = [0; 4];
+        for (count, table) in counts.iter_mut().zip([
+            "RemovedDestinations",
+            "RemovedCatalogObjects",
+            "RemovedPublicationHeads",
+            "RemovedPublicationPieces",
+        ]) {
+            *count = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?;
+        }
+        Ok(counts)
+    }
+
+    /// A disk given up and added again with its marker, at another path,
+    /// takes back its number, floor, seen term, barrier, catalog objects and
+    /// exact heads, the one that may be there without an acknowledgement
+    /// with its pieces; its acknowledged heads come back as evidence, not
+    /// credit, and a fresh publication is owed there.
+    #[test]
+    fn a_removed_destination_keeps_its_floor_and_heads_for_its_marker() -> Result<()> {
+        let (_dir, catalog, a, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let marker = *idents_of(&["/mnt/a".to_string()])
+            .get("/mnt/a")
+            .context("no marker")?;
+        credit(&catalog, a, 1)?;
+        let manifest = BlobDigest {
+            len: 512,
+            hash: [2; 32],
+        };
+        acknowledge_head(&catalog, a, 2, Some(manifest))?;
+        {
+            let mut conn = catalog.pool.get()?;
+            let tx = conn.transaction()?;
+            let piece = BlobDigest {
+                len: 128,
+                hash: [9; 32],
+            };
+            record_catalog_pieces(&tx, a, 2, std::iter::once(Ok(piece)))?;
+            tx.execute(
+                "UPDATE Destinations SET term_seen = 4 WHERE dest_id = ?1",
+                [a],
+            )?;
+            tx.commit()?;
+        }
+        sent_pending_head(&catalog, a, 3)?;
+        catalog.advance_prune_barrier(a, 3)?;
+        let floor = catalog
+            .destinations()?
+            .first()
+            .and_then(|at| at.heads.floor)
+            .context("no floor")?;
+        assert_eq!(floor.0, 2);
+        let heads = |dest: i64| -> Result<Vec<(i64, String, bool, bool)>> {
+            Ok(catalog
+                .pool
+                .get()?
+                .prepare(
+                    "SELECT gen, state, sent, manifest_hash IS NOT NULL
+                     FROM Format1PublicationHeads WHERE dest_id = ?1 ORDER BY gen",
+                )?
+                .query_map([dest], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+
+        catalog.set_destinations(&["/mnt/b".to_string()], &idents_of(&["/mnt/b".to_string()]))?;
+        assert_eq!(catalog.destinations()?.len(), 1);
+        assert_eq!(heads(a)?.len(), 0);
+        assert_eq!(kept(&catalog)?, [1, 2, 3, 1]);
+
+        let moved = "/mnt/a-moved".to_string();
+        let mut idents = idents_of(&["/mnt/b".to_string()]);
+        idents.insert(moved.clone(), marker);
+        catalog.set_destinations(&["/mnt/b".to_string(), moved.clone()], &idents)?;
+        let back = catalog
+            .destinations()?
+            .into_iter()
+            .find(|at| at.ident == Some(marker))
+            .context("the marker was not added again")?;
+        assert_eq!((back.id, back.target.as_str()), (a, moved.as_str()));
+        assert_eq!(back.heads.floor, Some(floor));
+        assert_eq!(back.heads.acked_gen, 0);
+        assert_eq!(
+            heads(a)?,
+            [
+                (1, "adopted".to_string(), false, false),
+                (2, "adopted".to_string(), false, true),
+                (3, "cancelled".to_string(), true, true),
+            ]
+        );
+        let conn = catalog.pool.get()?;
+        let state: (i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT d.term_seen, d.publication_fresh, d.prune_barrier_gen,
+                    (SELECT count(*) FROM CatalogObjects WHERE dest_id = d.dest_id),
+                    (SELECT count(*) FROM Format1PublicationPieces WHERE dest_id = d.dest_id)
+             FROM DestinationState AS d WHERE d.dest_id = ?1",
+            [a],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        drop(conn);
+        assert_eq!(state, (4, 1, 3, 2, 1));
+        assert_eq!(kept(&catalog)?, [0; 4]);
+        assert!(!catalog.prune_barrier_met(a)?);
+        assert_eq!(catalog.owed_publication(&[a])?, [a]);
+        catalog.check()?;
+        Ok(())
+    }
+
+    /// A marker given up again keeps the higher floor of what it kept and of
+    /// its row; another marker, or the same one at a place of another kind,
+    /// takes nothing of it and leaves it kept.
+    #[test]
+    fn what_a_marker_kept_never_goes_down_and_is_its_own() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let marker = *idents_of(&["/mnt/a".to_string()])
+            .get("/mnt/a")
+            .context("no marker")?;
+        credit(&catalog, a, 2)?;
+        catalog.pool.get()?.execute(
+            "INSERT INTO RemovedDestinations
+                 (ident, layout, dest_id, floor_gen, floor_head, term_seen, prune_barrier_gen)
+             VALUES (?1, 'filesystem', ?2, 7, ?3, 0, 0)",
+            params![marker.as_slice(), a, [7_u8; 32].as_slice()],
+        )?;
+        catalog.set_destinations(&["/mnt/b".to_string()], &Idents::new())?;
+        let kept_floor: (i64, Vec<u8>) = catalog.pool.get()?.query_row(
+            "SELECT floor_gen, floor_head FROM RemovedDestinations WHERE ident = ?1",
+            [marker.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(kept_floor, (7, vec![7; 32]));
+
+        let bucket = "s3://bucket/a".to_string();
+        let other = "/mnt/c".to_string();
+        let idents = Idents::from([(bucket.clone(), marker), (other.clone(), [5; 16])]);
+        catalog.set_destinations(&["/mnt/b".to_string(), bucket, other], &idents)?;
+        let added: Vec<_> = catalog
+            .destinations()?
+            .into_iter()
+            .filter(|at| at.id != b)
+            .map(|at| (at.id > b, at.heads.floor))
+            .collect();
+        assert_eq!(added, [(true, None), (true, None)]);
+        assert_eq!(kept(&catalog)?, [1, 0, 1, 0]);
+        Ok(())
+    }
+
+    /// A floor never goes down, nor changes its head at its generation, and a
+    /// publication record is never deleted: its generation is never used
+    /// again.
+    #[test]
+    fn a_floor_never_goes_down_and_a_publication_record_stays() -> Result<()> {
+        let (_dir, catalog, a, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        credit(&catalog, a, 2)?;
+        let conn = catalog.pool.get()?;
+        for refused in [
+            "UPDATE Destinations SET floor_gen = 1, floor_head = randomblob(32) WHERE dest_id = ?1",
+            "UPDATE Destinations SET floor_head = randomblob(32) WHERE dest_id = ?1",
+            "DELETE FROM Format1Publications WHERE gen = 2 AND ?1 > 0",
+        ] {
+            let error = conn.execute(refused, [a]).err().context(refused)?;
+            assert!(error.to_string().contains("never"), "{refused}: {error}");
+        }
+        conn.execute(
+            "UPDATE Destinations SET floor_gen = 3, floor_head = randomblob(32) WHERE dest_id = ?1",
+            [a],
+        )?;
+        Ok(())
+    }
+
     /// A disk on record at a path that cannot be used, with records of any
     /// one kind, is not given up in an edit that adds a destination, unless
     /// one added has its marker: not for a new disk, nor for another disk
@@ -7319,8 +6539,8 @@ mod tests {
             "INSERT INTO HeldVersions (version_id, dest_id, seal_gen) VALUES (1, ?1, 1)",
             "INSERT INTO WriteIntents (pack_id, dest_id, state, attempt)
              VALUES (1, ?1, 'intended', 1)",
-            "INSERT INTO PublicationHeads (gen, dest_id, head_digest, manifest_len, manifest_digest, state_digest, state)
-             VALUES (1, ?1, zeroblob(32), 1, zeroblob(32), zeroblob(32), 'pending')",
+            "INSERT INTO Format1PublicationHeads (dest_id, gen, head_hash, state, sent)
+             VALUES (?1, 1, zeroblob(32), 'cancelled', 0)",
         ];
         for record in records {
             let (dir, catalog) = catalog()?;
@@ -7338,6 +6558,11 @@ mod tests {
             raw.execute(
                 "INSERT INTO Destinations (kind, target, ident) VALUES ('detached', ?1, ?2)",
                 params![detached, [2_u8; 16].as_slice()],
+            )?;
+            raw.execute(
+                "INSERT INTO Format1Publications (gen, term, term_salt, epoch, parent, published_at)
+                 VALUES (1, 1, zeroblob(32), 1, zeroblob(32), 0)",
+                [],
             )?;
             raw.execute(record, params![id])?;
             let before = rows(&raw)?;
@@ -7459,6 +6684,14 @@ mod tests {
             .find(|destination| destination.ident == Some([6; 16]))
             .ok_or_else(|| anyhow!("gone"))?;
         assert_eq!((back.kind, back.target), (DestinationKind::S3, bucket));
+        // A person can have been removed while it was detached: it owes a
+        // catalog before anything there counts.
+        let fresh: bool = Connection::open(dir.path().join("t.db"))?.query_row(
+            "SELECT publication_fresh FROM DestinationAttempts WHERE dest_id = ?1",
+            [back.id],
+            |row| row.get(0),
+        )?;
+        assert!(fresh);
         Ok(())
     }
 
@@ -7522,14 +6755,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("catalog");
         let catalog = SqliteCatalog::initialize(&db_path)?;
-        catalog.save_definition(
-            &PublicKey::from([7; 32]),
-            &[],
-            &[],
-            &[],
-            &Idents::new(),
-            &[],
-        )?;
+        define(&catalog)?;
         drop(catalog);
 
         let holder = Connection::open(&db_path)?;
@@ -7547,9 +6773,10 @@ mod tests {
             .collect::<Result<_>>()?;
         names.sort();
         assert_eq!(names, ["catalog"]);
-        assert_eq!(
-            SqliteCatalog::open_to_read(&db_path)?.public_key()?,
-            PublicKey::from([7; 32])
+        assert!(
+            SqliteCatalog::open_to_read(&db_path)?
+                .backup_id()?
+                .matches(test_writer()?.backup())
         );
 
         let missing = dir.path().join("missing");
@@ -7560,14 +6787,7 @@ mod tests {
         // it, nor of its log, changes.
         let other = dir.path().join("other");
         let catalog = SqliteCatalog::initialize(&other)?;
-        catalog.save_definition(
-            &PublicKey::from([7; 32]),
-            &[],
-            &[],
-            &[],
-            &Idents::new(),
-            &[],
-        )?;
+        define(&catalog)?;
         let raw = Connection::open(&other)?;
         raw.pragma_update(None, "wal_autocheckpoint", 0)?;
         raw.pragma_update(None, "user_version", 31)?;
@@ -7588,7 +6808,7 @@ mod tests {
     #[test]
     fn a_definition_is_saved_whole_or_not_at_all() -> Result<()> {
         let (_dir, catalog) = catalog()?;
-        let public_key = PublicKey::from([7_u8; 32]);
+        let writer = test_writer()?;
         let directories = [PathBuf::from("/src")];
         let targets = ["/mnt/a".to_string(), "/mnt/b".to_string()];
         let mut idents = idents_of(&targets);
@@ -7596,22 +6816,23 @@ mod tests {
 
         assert!(
             catalog
-                .save_definition(&public_key, &directories, &[], &targets, &idents, &[])
+                .save_definition(writer, &directories, &[], &targets, &idents, &[])
                 .is_err()
         );
-        assert!(catalog.public_key().is_err());
+        assert!(catalog.backup_id().is_err());
         assert_eq!(catalog.configured_directories()?, Vec::<PathBuf>::new());
         assert_eq!(catalog.configured_destinations()?, Vec::<String>::new());
 
         catalog.save_definition(
-            &public_key,
+            writer,
             &directories,
             &[],
             &targets,
             &idents_of(&targets),
             &[],
         )?;
-        assert_eq!(catalog.public_key()?.as_bytes(), public_key.as_bytes());
+        assert!(catalog.backup_id()?.matches(writer.backup()));
+        assert!(get_backup_id(catalog.db_path())?.matches(writer.backup()));
         assert_eq!(catalog.configured_directories()?, directories);
         assert_eq!(catalog.configured_destinations()?, targets);
 
@@ -7694,10 +6915,7 @@ mod tests {
 
         // Nothing goes past the last generation.
         let conn = catalog.pool.get()?;
-        assert!(
-            conn.execute("UPDATE Generations SET catalog_gen = catalog_gen + 1", [])
-                .is_err()
-        );
+        assert!(raise_generation(&catalog, GENERATION_MAX + 1).is_err());
         assert!(
             conn.execute(
                 "UPDATE Destinations SET floor_gen = floor_gen + 1 WHERE dest_id = ?1",
@@ -7718,7 +6936,6 @@ mod tests {
         let v1 = scan_storing(&catalog, &[(b"/b/x", "h")], &[("h", a)])?;
         {
             let conn = catalog.pool.get()?;
-            conn.execute("UPDATE Generations SET catalog_gen = 3", [])?;
             conn.execute(
                 "UPDATE Destinations SET floor_gen = 3, floor_head = ?1 WHERE dest_id = ?2",
                 params![[7_u8; 32].as_slice(), a],
@@ -9118,7 +8335,7 @@ mod tests {
 
         assert!(SqliteCatalog::open(&spelled_as_uri).is_err());
         assert!(SqliteCatalog::initialize(&spelled_as_uri).is_err());
-        assert!(get_public_key(&spelled_as_uri).is_err());
+        assert!(get_backup_id(&spelled_as_uri).is_err());
         assert_eq!(std::fs::read(&db_path)?, before);
 
         Ok(())
@@ -9225,7 +8442,7 @@ mod tests {
         )?)
     }
 
-    /// A catalog that is closed, with its keys in it, in a directory of its own
+    /// A catalog that is closed, with its identity in it, in a directory of its own
     /// whose name has what a URI gives a meaning to.
     fn closed_catalog() -> Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
@@ -9233,7 +8450,7 @@ mod tests {
         std::fs::create_dir(&home)?;
         let db = home.join("t.db");
         let catalog = SqliteCatalog::initialize(&db)?;
-        catalog.save_public_key(&public_key())?;
+        define(&catalog)?;
         drop(catalog);
         // The last connection folds the log into the database and removes it.
         let log = home.join("t.db-wal");
@@ -9265,8 +8482,8 @@ mod tests {
         let (_dir, db) = closed_catalog()?;
 
         let catalog = SqliteCatalog::open_to_read(&db)?;
-        assert_eq!(catalog.public_key()?, public_key());
-        assert!(catalog.save_public_key(&public_key()).is_err());
+        assert!(catalog.backup_id()?.matches(test_writer()?.backup()));
+        assert!(catalog.save_directories(&[PathBuf::from("/src")]).is_err());
         assert!(catalog.create_version().is_err());
         Ok(())
     }
@@ -9276,10 +8493,10 @@ mod tests {
     fn a_reader_sees_what_is_committed_meanwhile() -> Result<()> {
         let (_dir, writer) = catalog()?;
         let reader = SqliteCatalog::open_to_read(writer.db_path())?;
-        assert!(reader.public_key().is_err());
+        assert!(reader.backup_id().is_err());
 
-        writer.save_public_key(&public_key())?;
-        assert_eq!(reader.public_key()?, public_key());
+        define(&writer)?;
+        assert!(reader.backup_id()?.matches(test_writer()?.backup()));
         Ok(())
     }
 
@@ -9296,15 +8513,14 @@ mod tests {
         // place and no host.
         let mut doubled = OsString::from("/");
         doubled.push(&db);
-        let read = [db.clone(), PathBuf::from(doubled)].map(|path| {
-            SqliteCatalog::open_to_read(&path).and_then(|catalog| catalog.public_key())
-        });
+        let read = [db.clone(), PathBuf::from(doubled)]
+            .map(|path| SqliteCatalog::open_to_read(&path).and_then(|catalog| catalog.backup_id()));
         // Nothing was made beside it.
         let beside = std::fs::read_dir(home)?.count();
         set_mode(home, 0o755)?;
 
         for read in read {
-            assert_eq!(read?, public_key());
+            assert!(read?.matches(test_writer()?.backup()));
         }
         assert_eq!(beside, 1);
         Ok(())
@@ -9316,7 +8532,7 @@ mod tests {
     #[test]
     fn changes_waiting_in_the_log_are_not_passed_over() -> Result<()> {
         let (dir, writer) = catalog()?;
-        writer.save_public_key(&public_key())?;
+        define(&writer)?;
         // The database and its log as they are while the writer is at work,
         // without the file that readers and writers share.
         let home = dir.path().join("copy");
@@ -9380,26 +8596,122 @@ mod tests {
     }
 
     #[test]
-    fn public_key_is_read_from_a_catalog_only() -> Result<()> {
+    fn the_backup_id_is_read_from_a_catalog_only() -> Result<()> {
         let (dir, catalog) = catalog()?;
-        catalog.save_public_key(&public_key())?;
-        assert_eq!(get_public_key(catalog.db_path())?, public_key());
+        define(&catalog)?;
+        assert!(get_backup_id(catalog.db_path())?.matches(test_writer()?.backup()));
 
-        // A database that only looks like one where the key is.
+        // A database that only looks like one where the identity is.
         let foreign = dir.path().join("foreign.db");
         Connection::open(&foreign)?.execute_batch(
             "CREATE TABLE Config (name TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT INTO Config VALUES
                  ('public_key', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=');",
         )?;
-        let error = get_public_key(&foreign)
+        let error = get_backup_id(&foreign)
             .err()
-            .ok_or_else(|| anyhow!("a key was read from a database that is not a catalog"))?;
+            .ok_or_else(|| anyhow!("an identity was read from a database that is not a catalog"))?;
         assert!(
             error.to_string().contains("Not a backup catalog"),
             "{error}"
         );
 
+        Ok(())
+    }
+
+    /// The identity is recorded once: the same backup ID again changes
+    /// nothing, another is refused, and a check refuses an identity that is
+    /// not the writer's or is missing beside a writer.
+    #[test]
+    fn the_identity_is_the_backup_id_of_the_writer() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        catalog.check()?;
+        define(&catalog)?;
+        let backup = *test_writer()?.backup();
+        let conn = catalog.pool.get()?;
+        save_backup_id_in(&conn, &backup)?;
+        assert!(save_backup_id_in(&conn, &BackupId::parse(&[9; 32])?).is_err());
+        assert!(get_backup_id(catalog.db_path())?.matches(&backup));
+        assert!(recovery_backup_id(catalog.db_path())?.is_some_and(|id| id.matches(&backup)));
+        catalog.check()?;
+
+        conn.execute(
+            "UPDATE Config SET value = ?1 WHERE name = 'public_key'",
+            [general_purpose::STANDARD.encode([9_u8; 32])],
+        )?;
+        let error = catalog.check().err().context("accepted another identity")?;
+        assert!(
+            format!("{error:#}").contains("not the backup ID of its writer"),
+            "{error:#}"
+        );
+        conn.execute("DELETE FROM Config WHERE name = 'public_key'", [])?;
+        assert!(catalog.check().is_err());
+        Ok(())
+    }
+
+    /// A recovery is on record until a version newer than the one it
+    /// recovered completes.
+    #[test]
+    fn a_recovery_is_on_record_until_a_newer_version_completes() -> Result<()> {
+        let (_dir, catalog) = catalog()?;
+        let recovered = scan(&catalog, &[])?;
+        assert!(!catalog.before_first_recovered_version()?);
+        catalog.pool.get()?.execute(
+            "INSERT INTO Config (name, value) VALUES (?1, ?2)",
+            params![RECOVERED_VERSION, recovered.to_string()],
+        )?;
+        assert!(catalog.before_first_recovered_version()?);
+        scan(&catalog, &[])?;
+        assert!(!catalog.before_first_recovered_version()?);
+        Ok(())
+    }
+
+    /// The destination a recovery is from takes its place: the one on record
+    /// there is detached with its records, and every destination is owed the
+    /// next catalog, above the adopted generation.
+    #[test]
+    fn a_recovered_source_takes_its_place_and_detaches_the_other() -> Result<()> {
+        let (_dir, catalog, a, b) = catalog_with(&["/mnt/a", "/mnt/b"])?;
+        let ident = idents_of(&["/mnt/a".to_string()])
+            .get("/mnt/a")
+            .copied()
+            .context("no identity")?;
+        raise_generation(&catalog, 3)?;
+        {
+            let mut conn = catalog.pool.get()?;
+            let tx = conn.transaction()?;
+            let (id, rebound) = rebind_source(&tx, &ident, "/mnt/b", &[])?;
+            tx.commit()?;
+            assert_eq!(id, a);
+            assert_eq!(
+                rebound.moved_from,
+                Some(crate::storage::label(
+                    DestinationKind::Filesystem,
+                    a,
+                    "/mnt/a"
+                ))
+            );
+            assert_eq!(rebound.detached.len(), 1);
+            assert_eq!(rebound.removed.len(), 0);
+        }
+        let destinations = catalog.destinations()?;
+        let kinds: Vec<_> = destinations
+            .iter()
+            .map(|at| (at.id, at.kind, at.target == "/mnt/b"))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (a, DestinationKind::Filesystem, true),
+                (b, DestinationKind::Detached, false)
+            ]
+        );
+        assert_eq!(generations(&catalog)?, (3, 4));
+
+        // No destination of that identity: nothing changes.
+        let mut conn = catalog.pool.get()?;
+        let tx = conn.transaction()?;
+        assert!(rebind_source(&tx, &[5; 16], "/mnt/c", &[]).is_err());
         Ok(())
     }
 

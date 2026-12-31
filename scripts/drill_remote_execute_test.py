@@ -548,8 +548,9 @@ def lifecycle_from_start(base: Path) -> None:
     pause = start + 9 * 3600 * 10**9
     obsolete = "example/catalog-manifests/old"
     row = [1, pause - 60 * 10**9, "example"]
-    before = {name: row for name in ("example/heads/1", "example/heads/2", obsolete)}
-    after = {name: row for name in ("example/heads/2", "example/heads/3", obsolete)}
+    directory = f"{NAMESPACE}/heads/0000000001-aaaaaaaaaaaaaaaa/"
+    before = {name: row for name in (directory + f"{1:020}", directory + f"{2:020}", obsolete)}
+    after = {name: row for name in (directory + f"{2:020}", directory + f"{3:020}", obsolete)}
     (base / "manifests").mkdir()
     save_evidence(base / "manifests" / "procedure.json", {"started_at_ns": start})
     run = SimpleNamespace(path=base, scale=SimpleNamespace(mib=1), remote=SimpleNamespace(approval=profile),
