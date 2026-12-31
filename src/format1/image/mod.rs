@@ -13,6 +13,7 @@ mod read;
 
 pub use attributes::{AttributeIssue, AttributeItem, AttributeItems};
 pub use database::{ImageKind, create_empty};
+pub(crate) use names::RESOLVED_PATH;
 pub use read::{CatalogPiece, Chunk, Content, Entry, Location, ReadQuery, RetainedHead, Version};
 
 use std::{fmt, path::Path, time::Duration};
@@ -47,6 +48,8 @@ impl fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 pub type Result<T> = std::result::Result<T, Refusal>;
+
+pub(crate) const CHECK_SCRATCH_PREFIX: &str = ".backup-image-check-";
 
 fn refuse(table: &'static str, rule: &'static str) -> Refusal {
     Refusal::Invalid { table, rule }
@@ -172,7 +175,12 @@ impl NamesImage {
         pinned: [u8; 32],
         options: AdmissionOptions,
     ) -> Result<Self> {
-        let scratch = local(tempfile::tempdir_in(scratch), "scratch directory")?;
+        let scratch = local(
+            tempfile::Builder::new()
+                .prefix(CHECK_SCRATCH_PREFIX)
+                .tempdir_in(scratch),
+            "scratch directory",
+        )?;
         let mut db = database::scratch(scratch.path())?;
         database::admit(
             &mut db,
@@ -203,7 +211,7 @@ impl NamesImage {
             "Meta",
             "backup ID",
         )?;
-        database::previous_highwater(&self.db, &previous.db, ImageKind::Names)
+        database::previous_highwater(&self.db, "n.Meta", &previous.db, ImageKind::Names)
     }
 
     /// Admit the content image and match its recipient rows to the marker and
@@ -275,7 +283,12 @@ impl ImagePair {
     /// Refuses a changed backup identity or a decreased floor.
     pub fn check_highwater_since(&self, previous: &Self) -> Result<()> {
         self.names.check_highwater_since(&previous.names)?;
-        database::previous_highwater(&self.names.db, &previous.names.db, ImageKind::Content)
+        database::previous_highwater(
+            &self.names.db,
+            "c.Meta",
+            &previous.names.db,
+            ImageKind::Content,
+        )
     }
 
     #[must_use]
@@ -314,3 +327,34 @@ pub fn fuzz_image(input: &[u8], names: &[u8], pinned: [u8; 32]) {
 
 #[cfg(test)]
 mod tests;
+
+/// Admit committed writer images through the same schema and row checks as
+/// recovery. Head and manifest bindings are checked after sealing.
+pub(crate) fn check_writer_images(
+    names: ImageFile<'_>,
+    content: ImageFile<'_>,
+    scratch: &Path,
+    pinned: [u8; 32],
+) -> Result<ImagePair> {
+    let options = AdmissionOptions::default();
+    NamesImage::open_input(names.path, Some(names.digest), scratch, pinned, options)?.content_input(
+        content.path,
+        Some(content.digest),
+        options,
+    )
+}
+
+impl ImagePair {
+    pub(crate) const fn checked_rows(&self) -> &Connection {
+        &self.names.db
+    }
+
+    pub(crate) fn check_writer_highwater(
+        &self,
+        working: &Connection,
+        working_meta: &str,
+        kind: ImageKind,
+    ) -> Result<()> {
+        database::previous_highwater(working, working_meta, self.checked_rows(), kind)
+    }
+}

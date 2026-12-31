@@ -33,6 +33,7 @@ pub(crate) mod contents;
 mod delete_intents;
 pub(crate) mod history;
 mod holding;
+pub mod images;
 pub(crate) mod pack_reads;
 mod pack_supply;
 mod packs;
@@ -3282,6 +3283,8 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     tx.execute_batch(delete_intents::SCHEMA)?;
     tx.execute_batch(contents::SCHEMA)?;
     tx.execute_batch(attributes::SCHEMA)?;
+    tx.execute_batch(images::SCHEMA)?;
+    tx.execute_batch(images::expiry::SCHEMA)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", CATALOG_FORMAT)?;
     tx.commit()?;

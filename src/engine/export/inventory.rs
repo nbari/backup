@@ -248,6 +248,29 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         &[("name_id", Left(S)), ("kind", Left(S)), ("name", Left(S))],
     ),
     (
+        "ImageExpiry",
+        &[
+            ("table_name", Left(E)),
+            ("first_id", Left(E)),
+            ("second_id", Left(E)),
+            ("expired_at", Left(E)),
+        ],
+    ),
+    (
+        "ImageMark",
+        &[
+            ("one", Left(E)),
+            ("revision", Left(E)),
+            ("backup_id", Left(E)),
+            ("floors", Left(E)),
+            ("names_len", Left(E)),
+            ("names_digest", Left(E)),
+            ("content_len", Left(E)),
+            ("content_digest", Left(E)),
+            ("checked_at", Left(E)),
+        ],
+    ),
+    (
         "PrunedVersions",
         &[("version_id", Left(E)), ("created_gen", Left(E))],
     ),

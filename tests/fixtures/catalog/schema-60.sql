@@ -221,6 +221,30 @@ CREATE TABLE HeldVersions (
         FOREIGN KEY (dest_id) REFERENCES Destinations(dest_id) ON DELETE CASCADE
     ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE ImageExpiry (
+        table_name TEXT NOT NULL,
+        first_id INTEGER NOT NULL,
+        second_id INTEGER NOT NULL,
+        expired_at INTEGER NOT NULL,
+        PRIMARY KEY (table_name, first_id, second_id)
+    ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE ImageMark (
+        one INTEGER PRIMARY KEY CHECK (one = 1),
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        backup_id BLOB NOT NULL CHECK (length(backup_id) = 32),
+        floors BLOB NOT NULL,
+        names_len INTEGER CHECK (names_len > 0),
+        names_digest BLOB CHECK (length(names_digest) = 32),
+        content_len INTEGER CHECK (content_len > 0),
+        content_digest BLOB CHECK (length(content_digest) = 32),
+        checked_at INTEGER,
+        CHECK ((checked_at IS NULL) = (names_len IS NULL)),
+        CHECK ((names_len IS NULL) = (names_digest IS NULL)),
+        CHECK ((names_len IS NULL) = (content_len IS NULL)),
+        CHECK ((names_len IS NULL) = (content_digest IS NULL))
+    ) STRICT;
+
 CREATE TABLE KeyWraps (
     key_id INTEGER NOT NULL REFERENCES Keys(key_id),
     recipient_id INTEGER NOT NULL REFERENCES Recipients(recipient_id),

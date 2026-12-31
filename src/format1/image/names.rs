@@ -9,7 +9,7 @@ const MAX_GENERATION: u64 = 1 << 62;
 const ZERO: [u8; 32] = [0; 32];
 
 /// Expand a directory path and a single component without decoding either.
-pub(super) const RESOLVED_PATH: &str = "
+pub(crate) const RESOLVED_PATH: &str = "
     CAST(CASE WHEN e.name=x'' THEN p.path
               WHEN p.path=x'2f' THEN p.path || e.name
               ELSE p.path || x'2f' || e.name END AS BLOB)";

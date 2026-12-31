@@ -101,7 +101,7 @@ fn writer(path: &Path) -> Result<Connection> {
         "image",
         "create image",
     )?;
-    sql(db.execute_batch("PRAGMA secure_delete=ON;"))?;
+    sql(db.execute_batch("PRAGMA secure_delete=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;"))?;
     Ok(db)
 }
 
@@ -791,11 +791,15 @@ pub(super) fn shared_meta(db: &Connection) -> Result<()> {
 
 pub(super) fn previous_highwater(
     db: &Connection,
+    current_meta: &str,
     previous: &Connection,
     kind: ImageKind,
 ) -> Result<()> {
     let query = format!("SELECT value FROM {}.Meta WHERE name=?", kind.alias());
-    let mut current = sql(prepare(db, &query))?;
+    let mut current = sql(prepare(
+        db,
+        &format!("SELECT value FROM {current_meta} WHERE name=?"),
+    ))?;
     let mut earlier = sql(prepare(previous, &query))?;
     for table in kind.autoincrement() {
         let key = format!("highwater/{table}");

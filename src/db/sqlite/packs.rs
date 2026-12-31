@@ -964,6 +964,7 @@ fn reclaim_pack(
         return Ok(());
     }
     super::check::pack_and_content_counters(tx)?;
+    super::images::expiry::pack_removed(tx, pack_id)?;
     let encodings = tx
         .prepare_cached("DELETE FROM PackEntries WHERE pack_id = ?1 RETURNING enc_id")?
         .query_map([pack_id], |row| row.get::<_, i64>(0))?

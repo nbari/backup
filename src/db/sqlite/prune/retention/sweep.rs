@@ -25,6 +25,7 @@ const DELETE_WRAPS: &str = "DELETE FROM KeyWraps WHERE key_id = ?1 AND recipient
 )";
 
 pub(super) fn history(tx: &Transaction<'_>) -> Result<bool> {
+    crate::db::sqlite::images::expiry::retention(tx)?;
     let mut changed = false;
     let mut remember = tx.prepare(
         "INSERT INTO PrunedVersions (version_id, created_gen)
