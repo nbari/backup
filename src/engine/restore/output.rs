@@ -5625,7 +5625,7 @@ mod tests {
 fn staging_and_new_directories_do_not_keep_the_targets_inherited_acl() -> Result<()> {
     use crate::{
         engine::restore::tests::extended::named_acl,
-        utils::attributes::restore::{ACCESS, DEFAULT, acl_absent},
+        utils::attributes::restore::{DEFAULT, Slot, acl_absent},
     };
     let dir = tempfile::tempdir()?;
     let into = File::open(dir.path())?;
@@ -5639,16 +5639,16 @@ fn staging_and_new_directories_do_not_keep_the_targets_inherited_acl() -> Result
     let Stage::At(direct) = output.stage(&[OsString::from("file")])? else {
         anyhow::bail!("no stage");
     };
-    for acl in [ACCESS, DEFAULT] {
+    for acl in [Slot::Access, Slot::Default] {
         assert!(acl_absent(direct.staging.private.fd.as_fd(), acl));
     }
     let Stage::At(nested) = output.stage(&[OsString::from("new"), OsString::from("file")])? else {
         anyhow::bail!("no nested stage");
     };
-    for acl in [ACCESS, DEFAULT] {
+    for acl in [Slot::Access, Slot::Default] {
         assert!(acl_absent(nested.directory.as_fd(), acl));
     }
-    assert!(!acl_absent(into.as_fd(), DEFAULT));
+    assert!(!acl_absent(into.as_fd(), Slot::Default));
     Ok(())
 }
 
@@ -5657,7 +5657,7 @@ fn staging_and_new_directories_do_not_keep_the_targets_inherited_acl() -> Result
 fn a_staged_file_has_no_inherited_access_acl_when_its_mode_is_given() -> Result<()> {
     use crate::{
         engine::restore::tests::extended::named_acl,
-        utils::attributes::restore::{ACCESS, acl_absent},
+        utils::attributes::restore::{ACCESS, Slot, acl_absent},
     };
     let dir = tempfile::tempdir()?;
     let output = Output::open(dir.path(), OutputOptions::default())?;
@@ -5679,7 +5679,7 @@ fn a_staged_file_has_no_inherited_access_acl_when_its_mode_is_given() -> Result<
         ..Attributes::default()
     };
     staged.apply_metadata(&wanted, false, &Metadata::default())?;
-    assert!(acl_absent(file.as_fd(), ACCESS));
+    assert!(acl_absent(file.as_fd(), Slot::Access));
     assert_eq!(permissions_of(&fstat(&**file)?), 0o644);
     Ok(())
 }

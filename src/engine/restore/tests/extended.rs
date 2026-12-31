@@ -429,7 +429,10 @@ async fn a_revoked_acl_is_not_reissued_for_a_carried_file() -> Result<()> {
     assert!(report.is_complete(), "{report:#?}");
     let path = fx.restored(&out, "closed/file");
     assert_eq!(mode(&path)?, 0o600);
-    assert!(xattrs::acl_absent(File::open(&path)?.as_fd(), ACCESS));
+    assert!(xattrs::acl_absent(
+        File::open(&path)?.as_fd(),
+        xattrs::Slot::Access
+    ));
     assert_eq!(fs::read(&path)?, b"carried content");
     assert!(
         report
@@ -488,7 +491,10 @@ async fn unknown_acl_or_invalid_set_does_not_hold_back_content() -> Result<()> {
         assert_eq!(fs::read(&path)?, name.as_bytes());
         if name != "foreign" {
             assert_eq!(mode(&path)?, 0o600, "{name}");
-            assert!(xattrs::acl_absent(File::open(&path)?.as_fd(), ACCESS));
+            assert!(xattrs::acl_absent(
+                File::open(&path)?.as_fd(),
+                xattrs::Slot::Access
+            ));
         }
     }
     assert_eq!(

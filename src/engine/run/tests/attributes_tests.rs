@@ -47,12 +47,29 @@ fn at_the_path_limit(
     Ok((path, directory, sibling))
 }
 
+/// A POSIX ACL in which this user has an entry of their own.
+fn acl_with_an_entry_for_this_user(owner: u16) -> Vec<u8> {
+    let mut value = 2_u32.to_le_bytes().to_vec();
+    for (tag, mode, id) in [
+        (1_u16, owner, u32::MAX),
+        (2, 4, rustix::process::geteuid().as_raw()),
+        (4, 0, u32::MAX),
+        (16, 4, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        value.extend(tag.to_le_bytes());
+        value.extend(mode.to_le_bytes());
+        value.extend(id.to_le_bytes());
+    }
+    value
+}
+
 #[tokio::test]
 async fn a_real_path_limit_report_preserves_the_directory_and_sibling_acls() -> Result<()> {
     use crate::{
         db::sqlite::PATH_LIMIT_REPORT,
         engine::restore::{RestoreOptions, restore, select},
-        utils::attributes::restore::{ACCESS, POSIX, acl_matches, write_acl},
+        utils::attributes::restore::{Acl, POSIX, Slot, acl_matches, write_acl},
     };
     use anyhow::Context as _;
     use rustix::{
@@ -72,24 +89,17 @@ async fn a_real_path_limit_report_preserves_the_directory_and_sibling_acls() -> 
         }
         Err(err) => return Err(err.into()),
     };
-    let acl = |owner: u16| {
-        let mut value = 2_u32.to_le_bytes().to_vec();
-        for (tag, mode, id) in [
-            (1_u16, owner, u32::MAX),
-            (2, 4, rustix::process::geteuid().as_raw()),
-            (4, 0, u32::MAX),
-            (16, 4, u32::MAX),
-            (32, 0, u32::MAX),
-        ] {
-            value.extend(tag.to_le_bytes());
-            value.extend(mode.to_le_bytes());
-            value.extend(id.to_le_bytes());
-        }
-        value
+    let posix = |value| Acl {
+        kind: encoding::POSIX_ACCESS,
+        value,
     };
+    let (seven, six) = (
+        acl_with_an_entry_for_this_user(7),
+        acl_with_an_entry_for_this_user(6),
+    );
     let check_acls = POSIX
-        && write_acl(directory.as_fd(), ACCESS, &acl(7))
-        && write_acl(sibling.as_fd(), ACCESS, &acl(6));
+        && write_acl(directory.as_fd(), posix(&seven))
+        && write_acl(sibling.as_fd(), posix(&six));
     if !check_acls {
         eprintln!("Skipping ACL assertions: the system refused the POSIX ACL fixture");
     }
@@ -145,8 +155,16 @@ async fn a_real_path_limit_report_preserves_the_directory_and_sibling_acls() -> 
     }
     let restored_sibling = openat(&restored, "a", OFlags::RDONLY, Mode::empty())?;
     if check_acls {
-        assert!(acl_matches(restored.as_fd(), ACCESS, Some(&acl(7))));
-        assert!(acl_matches(restored_sibling.as_fd(), ACCESS, Some(&acl(6))));
+        assert!(acl_matches(
+            restored.as_fd(),
+            Slot::Access,
+            Some(posix(&seven))
+        ));
+        assert!(acl_matches(
+            restored_sibling.as_fd(),
+            Slot::Access,
+            Some(posix(&six))
+        ));
     }
     Ok(())
 }

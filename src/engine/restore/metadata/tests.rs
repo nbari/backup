@@ -3,6 +3,7 @@ use crate::engine::restore::{
     output::{Examined, Output, OutputOptions, Settled, Stage},
     tests::extended::{named_acl, wire},
 };
+use crate::utils::attributes::restore::{ACCESS, DEFAULT};
 use std::{ffi::OsString, fs, os::unix::fs::MetadataExt as _};
 
 fn attr(file: &File, name: &[u8]) -> Result<Option<Vec<u8>>> {

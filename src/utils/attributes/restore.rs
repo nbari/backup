@@ -17,6 +17,41 @@ pub(crate) use super::posix::{ACCESS, DEFAULT};
 use encoding::{POSIX_ACCESS, POSIX_DEFAULT, XATTR};
 pub(crate) const POSIX: bool = SYSTEM == policy::LINUX;
 
+/// The two places an entry has for an ACL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Slot {
+    Access,
+    Default,
+}
+
+impl Slot {
+    /// The attribute in which Linux keeps it.
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Access => ACCESS,
+            Self::Default => DEFAULT,
+        }
+    }
+}
+
+/// An ACL in its stored form, with the type of its item.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Acl<'a> {
+    pub kind: u8,
+    pub value: &'a [u8],
+}
+
+impl Acl<'_> {
+    /// Where it belongs, whether or not this system can hold it.
+    fn slot(self) -> Option<Slot> {
+        match self.kind {
+            POSIX_ACCESS => Some(Slot::Access),
+            POSIX_DEFAULT => Some(Slot::Default),
+            _ => None,
+        }
+    }
+}
+
 /// A checked wire set, retaining only its original bytes.
 #[derive(Default)]
 pub(crate) struct Set(Vec<u8>, Option<(File, Vec<Indirect>)>, InlineResults);
@@ -368,7 +403,7 @@ impl Set {
             .collect()
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub fn checked(
         bytes: Vec<u8>,
         system: u8,
@@ -424,8 +459,11 @@ impl Set {
     }
 
     /// The ACL of this item type.
-    pub fn acl(&self, wanted: u8) -> Option<&[u8]> {
-        encoding::members(&self.0).find_map(|(kind, _, value)| (kind == wanted).then_some(value))
+    /// The ACL on record for this place.
+    pub fn acl(&self, slot: Slot) -> Option<Acl<'_>> {
+        encoding::members(&self.0)
+            .map(|(kind, _, value)| Acl { kind, value })
+            .find(|acl| acl.slot() == Some(slot))
     }
 
     fn plain(&self) -> impl Iterator<Item = (&[u8], Plain<'_>)> {
@@ -526,13 +564,8 @@ impl Set {
         )
     }
 
-    pub fn write_priority_acl(
-        &self,
-        fd: BorrowedFd<'_>,
-        name: &[u8],
-        value: &[u8],
-    ) -> Result<(bool, bool)> {
-        match set_acl(fd, name, value) {
+    pub fn write_priority_acl(&self, fd: BorrowedFd<'_>, acl: Acl<'_>) -> Result<(bool, bool)> {
+        match set_acl(fd, acl) {
             Ok(()) => Ok((true, true)),
             Err(err) if space_error(&err) => {
                 let mut removed = true;
@@ -543,10 +576,10 @@ impl Set {
                     };
                     value.note(name, false);
                 }
-                let acl = set_acl(fd, name, value).is_ok();
-                let plain = (!acl || name != ACCESS || open_acl_to_owner(fd))
+                let given = set_acl(fd, acl).is_ok();
+                let plain = (!given || acl.slot() != Some(Slot::Access) || open_acl_to_owner(fd))
                     && self.write_plain(fd, false)?;
-                Ok((acl, plain && removed))
+                Ok((given, plain && removed))
             }
             Err(_) => Ok((false, true)),
         }
@@ -585,9 +618,9 @@ fn matches_value(fd: BorrowedFd<'_>, name: &[u8], expected: &[u8]) -> bool {
     matches!(platform::get(fd, name, &mut actual), Ok(n) if actual.get(..n) == Some(expected))
 }
 
-pub(crate) fn acl_absent(fd: BorrowedFd<'_>, name: &[u8]) -> bool {
+pub(crate) fn acl_absent(fd: BorrowedFd<'_>, slot: Slot) -> bool {
     !POSIX
-        || platform::get(fd, name, &mut [])
+        || platform::get(fd, slot.name(), &mut [])
             .is_err_and(|err| platform::no_data(&err) || err.kind() == io::ErrorKind::Unsupported)
 }
 
@@ -597,35 +630,43 @@ pub(crate) fn acl_unsupported(fd: BorrowedFd<'_>) -> bool {
             .is_err_and(|err| err.kind() == io::ErrorKind::Unsupported)
 }
 
-pub(crate) fn acl_present(fd: BorrowedFd<'_>, name: &[u8]) -> bool {
-    POSIX && platform::get(fd, name, &mut []).is_ok()
+pub(crate) fn acl_present(fd: BorrowedFd<'_>, slot: Slot) -> bool {
+    POSIX && platform::get(fd, slot.name(), &mut []).is_ok()
 }
 
-pub(crate) fn clear_acl(fd: BorrowedFd<'_>, name: &[u8]) -> bool {
-    if acl_absent(fd, name) {
+pub(crate) fn clear_acl(fd: BorrowedFd<'_>, slot: Slot) -> bool {
+    if acl_absent(fd, slot) {
         return true;
     }
     // The read-back, not the remove's result, decides whether it is gone.
-    match platform::remove(fd, name) {
-        Ok(()) | Err(_) => acl_absent(fd, name),
+    match platform::remove(fd, slot.name()) {
+        Ok(()) | Err(_) => acl_absent(fd, slot),
     }
 }
 
-pub(crate) fn acl_matches(fd: BorrowedFd<'_>, name: &[u8], expected: Option<&[u8]>) -> bool {
+pub(crate) fn acl_matches(fd: BorrowedFd<'_>, slot: Slot, expected: Option<Acl<'_>>) -> bool {
     let Some(expected) = expected else {
-        return acl_absent(fd, name);
+        return acl_absent(fd, slot);
     };
-    compare_acl(fd, name, expected, |actual, expected| actual == expected)
+    expected.slot() == Some(slot)
+        && compare_acl(fd, slot, expected.value, |actual, expected| {
+            actual == expected
+        })
 }
 
-pub(crate) fn same_access(fd: BorrowedFd<'_>, expected: &[u8]) -> bool {
-    compare_acl(fd, ACCESS, expected, posix::same_access)
+/// Whether the entry has this access ACL, or had it before a stopped restore
+/// closed it.
+pub(crate) fn same_access(fd: BorrowedFd<'_>, expected: Acl<'_>) -> bool {
+    expected.slot() == Some(Slot::Access)
+        && compare_acl(fd, Slot::Access, expected.value, posix::same_access)
 }
 
 /// The group and other bits of a plain mode that lets in nobody whom this ACL
 /// kept out.
-pub(crate) fn plain_fallback(acl: &[u8]) -> Option<u32> {
-    posix::plain_fallback(acl)
+pub(crate) fn plain_fallback(acl: Acl<'_>) -> Option<u32> {
+    (acl.kind == POSIX_ACCESS)
+        .then(|| posix::plain_fallback(acl.value))
+        .flatten()
 }
 
 pub(crate) fn access_with_mode(acl: &[u8], mode: u32) -> Vec<u8> {
@@ -634,12 +675,12 @@ pub(crate) fn access_with_mode(acl: &[u8], mode: u32) -> Vec<u8> {
 
 fn compare_acl(
     fd: BorrowedFd<'_>,
-    name: &[u8],
+    slot: Slot,
     expected: &[u8],
     compare: impl FnOnce(&[u8], &[u8]) -> bool,
 ) -> bool {
     let mut actual = vec![0; expected.len() + 1];
-    let Ok(n) = platform::get(fd, name, &mut actual) else {
+    let Ok(n) = platform::get(fd, slot.name(), &mut actual) else {
         return false;
     };
     let Some(actual) = actual.get_mut(..n) else {
@@ -652,7 +693,7 @@ fn compare_acl(
 pub(crate) fn acl_grants_more(
     fd: BorrowedFd<'_>,
     ids: (u32, u32),
-    recorded: Option<&[u8]>,
+    recorded: Option<Acl<'_>>,
     mode: u32,
     recorded_ids: (u32, u32),
 ) -> bool {
@@ -664,14 +705,14 @@ pub(crate) fn acl_grants_more(
         return false;
     }
     posix::sort_named(&mut raw);
-    posix::grants_more(&raw, ids, recorded, mode, recorded_ids)
+    posix::grants_more(&raw, ids, recorded.map(|acl| acl.value), mode, recorded_ids)
 }
 
-pub(crate) fn write_acl(fd: BorrowedFd<'_>, name: &[u8], value: &[u8]) -> bool {
-    set_acl(fd, name, value).is_ok()
+pub(crate) fn write_acl(fd: BorrowedFd<'_>, acl: Acl<'_>) -> bool {
+    set_acl(fd, acl).is_ok()
 }
 
-fn set_acl(fd: BorrowedFd<'_>, name: &[u8], value: &[u8]) -> io::Result<()> {
+fn set_acl(fd: BorrowedFd<'_>, acl: Acl<'_>) -> io::Result<()> {
     #[cfg(test)]
     if REFUSE_ACL_WRITE.get() {
         return Err(io::ErrorKind::Unsupported.into());
@@ -680,10 +721,9 @@ fn set_acl(fd: BorrowedFd<'_>, name: &[u8], value: &[u8]) -> io::Result<()> {
     if SPACE_FOR_ACL.get() && platform::get(fd, b"user.crowds-acl", &mut []).is_ok() {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
-    if POSIX {
-        platform::set(fd, name, value)
-    } else {
-        Err(io::ErrorKind::Unsupported.into())
+    match acl.slot() {
+        Some(slot) if POSIX => platform::set(fd, slot.name(), acl.value),
+        _ => Err(io::ErrorKind::Unsupported.into()),
     }
 }
 
@@ -697,7 +737,7 @@ fn set_plain(fd: BorrowedFd<'_>, name: &[u8], value: &[u8]) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(errno));
     }
     #[cfg(test)]
-    if SPACE_FOR_ACL.get() && name == b"user.crowds-acl" && acl_present(fd, ACCESS) {
+    if SPACE_FOR_ACL.get() && name == b"user.crowds-acl" && acl_present(fd, Slot::Access) {
         return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     platform::set(fd, name, value)
