@@ -2,8 +2,11 @@
 
 use super::{
     ABSENT, ACL_KIND, CAPABILITY, COMPLETE, INCOMPLETE, LIMIT, OTHER, RECORDED, REFUSED, Snapshot,
-    State, UNKNOWN, UNSTABLE,
-    encoding::{self, INDIRECT_BYTES, INLINE, MAX_ENCODED, VALUE, item_length},
+    State, UNKNOWN, UNSTABLE, acl_items,
+    encoding::{
+        self, INDIRECT_BYTES, INLINE, ITEM_HEADER, MACOS_ACL, MAX_ENCODED, NFS4_ACL, POSIX_ACCESS,
+        POSIX_DEFAULT, VALUE, XATTR, item_length,
+    },
     nfs4, platform,
     policy::{self, Name},
     posix, resource,
@@ -11,22 +14,25 @@ use super::{
 use crate::utils::{hash::BlobDigest, stat::Observed};
 use std::{collections::BTreeMap, io, io::Read, os::fd::BorrowedFd, sync::Arc};
 
+#[cfg(all(test, any(target_os = "macos", target_os = "freebsd")))]
+mod native_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 #[derive(Eq, PartialEq)]
 pub(super) enum Acl {
     Absent,
-    Found(Vec<u8>),
+    /// The type of the item and its value.
+    Found(u8, Vec<u8>),
     Unsupported,
     Unknown(u8),
 }
 
-impl From<Result<Option<Vec<u8>>, u8>> for Acl {
-    fn from(read: Result<Option<Vec<u8>>, u8>) -> Self {
+impl Acl {
+    fn of(kind: u8, read: Result<Option<Vec<u8>>, u8>) -> Self {
         match read {
             Ok(None) => Self::Absent,
-            Ok(Some(value)) => Self::Found(value),
+            Ok(Some(value)) => Self::Found(kind, value),
             Err(bit) => Self::Unknown(bit),
         }
     }
@@ -35,11 +41,14 @@ impl From<Result<Option<Vec<u8>>, u8>> for Acl {
 #[derive(Default, Eq, PartialEq)]
 pub(super) struct Plain {
     kept: BTreeMap<Vec<u8>, Vec<u8>>,
+    acls: BTreeMap<u8, Vec<u8>>,
     indirect: BTreeMap<Vec<u8>, Indirect>,
     missing: u8,
     ignored: bool,
     unsupported: bool,
     nfs4: Option<Acl>,
+    /// The names could not be listed.
+    unlisted: bool,
 }
 
 pub(super) fn stable(
@@ -100,33 +109,61 @@ fn acl_failure((access, default): &(Acl, Acl)) -> u8 {
     bit(access) | bit(default)
 }
 
+/// Take over an `NFSv4` ACL that says more than the mode does, and return the
+/// bits of what is missing without it.
+fn listed_nfs4(listed: Option<Acl>, access: &mut Acl) -> u8 {
+    match listed {
+        None => 0,
+        Some(Acl::Found(_, bytes)) if nfs4::mode_only(&bytes) => 0,
+        Some(Acl::Found(kind, bytes))
+            if matches!(access, Acl::Absent | Acl::Unsupported)
+                && acl_items::nfs4(&bytes).is_some() =>
+        {
+            *access = Acl::Found(kind, bytes);
+            0
+        }
+        Some(Acl::Found(..)) => ACL_KIND,
+        Some(Acl::Absent | Acl::Unsupported) => ACL_KIND | UNSTABLE,
+        Some(Acl::Unknown(bit)) => ACL_KIND | bit,
+    }
+}
+
 fn assemble(
     mut plain: Plain,
-    (access, default): (Acl, Acl),
+    (mut access, default): (Acl, Acl),
     expected: Observed,
     directory: bool,
     record_access: bool,
 ) -> Snapshot {
     let attrs_missing = plain.missing;
-    let nfs4_missing = match &plain.nfs4 {
-        None => 0,
-        Some(Acl::Found(bytes)) if nfs4::mode_only(bytes) => 0,
-        Some(Acl::Found(_)) => ACL_KIND,
-        Some(Acl::Absent | Acl::Unsupported) => ACL_KIND | UNSTABLE,
-        Some(Acl::Unknown(bit)) => ACL_KIND | bit,
-    };
+    // A name that nothing listed and that cannot be read takes nothing from an
+    // ACL that was read.
+    let nfs4 = plain.nfs4.take().filter(|acl| {
+        !(plain.unlisted && matches!((acl, &access), (Acl::Unknown(_), Acl::Found(..))))
+    });
+    let nfs4_missing = listed_nfs4(nfs4, &mut access);
     let listed_acl_missing = (plain.missing & ACL_KIND) | nfs4_missing;
     plain.missing |= listed_acl_missing;
-    let mut state = |name: &[u8], acl, valid: &dyn Fn(&[u8]) -> bool| match acl {
+    let mut state = |acl, confirmed| match acl {
         Acl::Absent => (ABSENT, State::Absent),
         // There are no restorable bytes on this filesystem.
         Acl::Unsupported => (ABSENT, State::Unsupported),
-        Acl::Found(mut value) => {
-            posix::sort_named(&mut value);
-            if valid(&value) {
-                plain.kept.insert(name.to_vec(), value);
+        Acl::Found(kind, mut value) => {
+            let valid = match kind {
+                POSIX_ACCESS | POSIX_DEFAULT => {
+                    posix::sort_named(&mut value);
+                    posix::mode(&value).is_some_and(|mode| {
+                        kind == POSIX_DEFAULT || mode == expected.attributes.mode & 0o777
+                    })
+                }
+                NFS4_ACL => acl_items::nfs4(&value).is_some(),
+                MACOS_ACL => acl_items::macos(&value),
+                _ => false,
+            };
+            if confirmed && valid {
+                plain.acls.insert(kind, value);
                 (RECORDED, State::Present)
-            } else if name == posix::ACCESS && !record_access {
+            } else if !confirmed {
                 plain.missing |= UNSTABLE;
                 (UNKNOWN, State::Omitted)
             } else {
@@ -145,7 +182,6 @@ fn assemble(
         }
     };
     let (access, access_state) = state(
-        posix::ACCESS,
         if listed_acl_missing != 0
             && !matches!(access, Acl::Unknown(bit) if bit & (REFUSED | UNSTABLE) != 0)
         {
@@ -153,12 +189,10 @@ fn assemble(
         } else {
             access
         },
-        &|value| record_access && posix::mode(value) == Some(expected.attributes.mode & 0o777),
+        record_access,
     );
     let (default, default_state) = if directory {
-        state(posix::DEFAULT, default, &|value| {
-            posix::mode(value).is_some()
-        })
+        state(default, true)
     } else {
         (0, State::Absent)
     };
@@ -174,14 +208,7 @@ fn assemble(
     let mut attrs_missing = attrs_missing;
     let attrs_state = finish_plain(&mut plain, &mut attrs_missing);
     plain.missing |= attrs_missing;
-    let data = encoding::encode(
-        platform::SYSTEM,
-        plain
-            .kept
-            .iter()
-            .map(|(name, value)| (name.as_slice(), value.as_slice())),
-    )
-    .map(Arc::new);
+    let data = encoded(&plain).map(Arc::new);
     Snapshot {
         data,
         indirect: plain
@@ -206,6 +233,18 @@ fn assemble(
     }
 }
 
+fn encoded(plain: &Plain) -> Option<Vec<u8>> {
+    let attributes = plain
+        .kept
+        .iter()
+        .map(|(name, value)| (XATTR, name.as_slice(), value.as_slice()));
+    let acls = plain
+        .acls
+        .iter()
+        .map(|(kind, value)| (*kind, &[][..], value.as_slice()));
+    encoding::encode(platform::SYSTEM, attributes.chain(acls))
+}
+
 fn finish_plain(plain: &mut Plain, attrs_missing: &mut u8) -> State {
     let mut size = 4
         + plain
@@ -216,14 +255,15 @@ fn finish_plain(plain: &mut Plain, attrs_missing: &mut u8) -> State {
         + plain
             .kept
             .iter()
-            .map(|(name, value)| stored_length(name, value))
+            .map(|(name, value)| item_length(platform::SYSTEM, name, value.len()))
+            .sum::<usize>()
+        + plain
+            .acls
+            .values()
+            .map(|value| ITEM_HEADER + value.len())
             .sum::<usize>();
     while size > MAX_ENCODED {
-        let last = plain
-            .kept
-            .keys()
-            .rev()
-            .find(|name| policy::classify(platform::SYSTEM, name) == Name::Plain);
+        let last = plain.kept.last_key_value().map(|(name, _)| name);
         if let Some((name, _)) = plain.indirect.last_key_value()
             && last.is_none_or(|last| last < name)
         {
@@ -231,19 +271,14 @@ fn finish_plain(plain: &mut Plain, attrs_missing: &mut u8) -> State {
             plain.indirect.pop_last();
         } else if let Some(last) = last.cloned() {
             if let Some(value) = plain.kept.remove(&last) {
-                size -= stored_length(&last, &value);
+                size -= item_length(platform::SYSTEM, &last, value.len());
             }
         } else {
             break;
         }
         *attrs_missing |= LIMIT;
     }
-    if !plain.indirect.is_empty()
-        || plain
-            .kept
-            .keys()
-            .any(|name| policy::classify(platform::SYSTEM, name) == Name::Plain)
-    {
+    if !plain.indirect.is_empty() || !plain.kept.is_empty() {
         State::Present
     } else if *attrs_missing & (REFUSED | UNSTABLE) != 0 {
         State::Unreadable
@@ -254,18 +289,6 @@ fn finish_plain(plain: &mut Plain, attrs_missing: &mut u8) -> State {
     } else {
         State::Absent
     }
-}
-
-fn stored_length(name: &[u8], value: &[u8]) -> usize {
-    let name = if matches!(
-        policy::classify(platform::SYSTEM, name),
-        Name::Access | Name::Default
-    ) {
-        &[][..]
-    } else {
-        name
-    };
-    item_length(platform::SYSTEM, name, value.len())
 }
 
 pub(super) fn plain(fd: BorrowedFd<'_>, scratch: Option<&crate::storage::spool::Scratch>) -> Plain {
@@ -286,14 +309,33 @@ pub(super) fn plain(fd: BorrowedFd<'_>, scratch: Option<&crate::storage::spool::
         })
     }) {
         Ok(plain) => plain,
-        Err(err) if platform::unsupported(&err) => Plain {
-            unsupported: true,
-            ..Plain::default()
-        },
-        Err(err) => Plain {
-            missing: reason(&err),
-            ..Plain::default()
-        },
+        Err(err) => unlisted(&err, own_nfs4(fd)),
+    }
+}
+
+/// The `NFSv4` ACL that Linux gives by name, also where it lists no names.
+/// Elsewhere the name is one that anybody can give to a file.
+fn own_nfs4(fd: BorrowedFd<'_>) -> Option<Acl> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let size = platform::get(fd, nfs4::NAME, &mut []);
+    if let Err(err) = &size
+        && (platform::unsupported(err) || platform::no_data(err))
+    {
+        return None;
+    }
+    Some(Acl::of(NFS4_ACL, read_value(fd, nfs4::NAME, VALUE, size)))
+}
+
+fn unlisted(err: &io::Error, nfs4: Option<Acl>) -> Plain {
+    let unsupported = platform::unsupported(err);
+    Plain {
+        missing: if unsupported { 0 } else { reason(err) },
+        unsupported,
+        nfs4,
+        unlisted: true,
+        ..Plain::default()
     }
 }
 
@@ -436,12 +478,13 @@ fn read_values(
             Name::Ignore => plain.ignored = true,
             Name::Access | Name::Default => (),
             Name::Nfs4 => {
-                plain.nfs4 = Some(Acl::from(read(name, VALUE, staged.as_deref_mut()).map(
-                    |value| match value {
+                plain.nfs4 = Some(Acl::of(
+                    NFS4_ACL,
+                    read(name, VALUE, staged.as_deref_mut()).map(|value| match value {
                         Some(PlainValue::Bytes(bytes)) => Some(bytes),
                         _ => None,
-                    },
-                )));
+                    }),
+                ));
             }
             Name::Excluded(bit) => plain.missing |= bit,
             Name::Plain => {
@@ -488,20 +531,20 @@ fn read_values(
 }
 
 pub(super) fn nfs4_acl(fd: BorrowedFd<'_>) -> Acl {
-    value(fd, nfs4::NAME, VALUE).into()
+    Acl::of(NFS4_ACL, value(fd, nfs4::NAME, VALUE))
 }
 
 pub(super) fn acls(fd: BorrowedFd<'_>, directory: bool) -> (Acl, Acl) {
     #[cfg(target_os = "linux")]
     {
-        let read = |name| match platform::get(fd, name, &mut []) {
+        let read = |kind, name| match platform::get(fd, name, &mut []) {
             Err(err) if platform::unsupported(&err) => Acl::Unsupported,
-            size => read_value(fd, name, VALUE, size).into(),
+            size => Acl::of(kind, read_value(fd, name, VALUE, size)),
         };
         (
-            read(posix::ACCESS),
+            read(POSIX_ACCESS, posix::ACCESS),
             if directory {
-                read(posix::DEFAULT)
+                read(POSIX_DEFAULT, posix::DEFAULT)
             } else {
                 Acl::Absent
             },
@@ -509,10 +552,13 @@ pub(super) fn acls(fd: BorrowedFd<'_>, directory: bool) -> (Acl, Acl) {
     }
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     {
-        let (access, default) = platform::excluded_acls(fd, directory);
-        let state = |found| match found {
-            Ok(false) => Acl::Absent,
-            Ok(true) => Acl::Unknown(ACL_KIND),
+        let (access, default) = platform::acls(fd, directory);
+        let state = |found: io::Result<platform::Found>| match found {
+            Ok(None) => Acl::Absent,
+            Ok(Some((kind, Some(value)))) if value.len() <= VALUE => Acl::Found(kind, value),
+            Ok(Some((_, Some(_)))) => Acl::Unknown(LIMIT),
+            // It holds something the stored form has no place for.
+            Ok(Some((_, None))) => Acl::Unknown(ACL_KIND),
             Err(err) if platform::unsupported(&err) => Acl::Unsupported,
             Err(_) => Acl::Unknown(REFUSED),
         };

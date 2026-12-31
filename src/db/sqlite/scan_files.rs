@@ -684,6 +684,7 @@ mod tests {
         let scan = ScanFiles::of_slice(&[])?;
         let mut data = vec![1, 1];
         for name in [b"user.a", b"user.b", b"user.c", b"user.d"] {
+            data.push(1);
             data.push(u8::try_from(name.len())?);
             data.extend(61_440_u32.to_le_bytes());
             data.extend(name);

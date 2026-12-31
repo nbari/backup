@@ -5731,6 +5731,39 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_version_with_acls_is_published() -> Result<()> {
+        let backup = FileBackup::new()?;
+        let file = backup.src.join("with-acl");
+        fs::write(&file, b"content")?;
+        for (rule, path) in [
+            ("everyone deny delete", &file),
+            (
+                "root allow list,file_inherit,directory_inherit",
+                &backup.src,
+            ),
+        ] {
+            let chmod = std::process::Command::new("/bin/chmod")
+                .args(["+a", rule])
+                .arg(path)
+                .status()?;
+            anyhow::ensure!(chmod.success(), "chmod +a {rule}");
+        }
+        let version = backup.run().await?.version;
+        let catalog = backup.catalog()?;
+        catalog.check()?;
+        let db = rusqlite::Connection::open(catalog.db_path())?;
+        let acls: i64 = db.query_row(
+            "SELECT count(*) FROM Entries WHERE access_acl = 2 AND acl_state = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(acls, 2);
+        // The same check stands before every publication.
+        publish_history_after_stop(&backup, version).await
+    }
+
     #[tokio::test]
     async fn an_unchanged_returning_mount_keeps_cached_file_contents() -> Result<()> {
         let backup = FileBackup::new()?;

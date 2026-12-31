@@ -1,5 +1,7 @@
 //! Observe attributes only on held, checked file or directory descriptors.
 
+#[allow(dead_code)] // no system uses the forms of all the others
+mod acl_items;
 mod capture;
 pub(crate) mod encoding;
 mod nfs4;

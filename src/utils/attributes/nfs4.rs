@@ -1,36 +1,55 @@
 //! Recognize the mode-only subset of Linux's `NFSv4` ACL xattr (XDR).
 
+use super::acl_items;
+
 pub(super) const NAME: &[u8] = b"system.nfs4_acl";
 
+/// Write and append.
+const WRITE: u32 = 0x06;
+/// Read, write, append and execute: the rights a mode speaks of.
+const MODE: u32 = 0x27;
+const DELETE_CHILD: u32 = 0x40;
+/// Named attributes, attributes and the ACL read, synchronize: everybody has
+/// them whatever the mode.
+const EVERYBODY: u32 = 0x0012_0088;
+/// Write named attributes, attributes, the ACL or the owner: only the owner
+/// can, whatever the mode.
+const OWNER: u32 = 0x000c_0110;
+
+/// Whether the ACL says nothing that the mode does not say.
 pub(super) fn mode_only(bytes: &[u8]) -> bool {
-    decode_mode_only(bytes).is_some()
+    acl_items::nfs4(bytes).is_some_and(|entries| {
+        // The write bit of a mode is the right to write and to append, and in
+        // a directory to delete too. They have to go together in every entry:
+        // the first that speaks of a right decides it. The owner may have the
+        // right to delete on its own.
+        let deletes = entries
+            .iter()
+            .any(|ace| ace.who != b"OWNER@" && ace.mask & DELETE_CHILD != 0);
+        entries.iter().all(|ace| {
+            let write = if deletes && ace.who != b"OWNER@" {
+                WRITE | DELETE_CHILD
+            } else {
+                WRITE
+            };
+            says_a_mode(ace) && [0, write].contains(&(ace.mask & write))
+        })
+    })
 }
 
-fn decode_mode_only(mut bytes: &[u8]) -> Option<()> {
-    fn word(bytes: &mut &[u8]) -> Option<u32> {
-        let (value, rest) = bytes.split_first_chunk::<4>()?;
-        *bytes = rest;
-        Some(u32::from_be_bytes(*value))
+fn says_a_mode(ace: &acl_items::Ace<'_>) -> bool {
+    if ace.flags & !0x40 != 0 {
+        return false;
     }
-    let count = word(&mut bytes)?;
-    for _ in 0..count {
-        let kind = word(&mut bytes)?;
-        let flags = word(&mut bytes)?;
-        let mask = word(&mut bytes)?;
-        let size = usize::try_from(word(&mut bytes)?).ok()?;
-        if kind > 1 || flags & !0x40 != 0 || mask & !0x001f_07ff != 0 {
-            return None;
-        }
-        let (who, rest) = bytes.split_at_checked(size)?;
-        let (padding, rest) = rest.split_at_checked(size.wrapping_neg() & 3)?;
-        if !matches!(who, b"OWNER@" | b"GROUP@" | b"EVERYONE@")
-            || padding.iter().any(|&byte| byte != 0)
-        {
-            return None;
-        }
-        bytes = rest;
-    }
-    bytes.is_empty().then_some(())
+    let mode = MODE | DELETE_CHILD;
+    let usual = match (ace.kind, ace.who) {
+        (0, b"OWNER@") => u32::MAX,
+        (0, b"GROUP@" | b"EVERYONE@") => mode | EVERYBODY,
+        (1, b"OWNER@") => mode,
+        (1, b"GROUP@" | b"EVERYONE@") => mode | OWNER,
+        _ => return false,
+    };
+    ace.mask & !usual == 0
 }
 
 #[cfg(test)]
@@ -65,10 +84,15 @@ mod tests {
         };
         let good = acl(&[
             ace(0, 0, 0x1f_01ff, b"OWNER@"),
-            ace(1, 0x40, 2, b"GROUP@"),
+            ace(1, 0x40, 6, b"GROUP@"),
             ace(0, 0, 1, b"EVERYONE@"),
         ]);
         assert!(mode_only(&good));
+        assert!(mode_only(&acl(&[
+            ace(1, 0x40, 0x46, b"GROUP@"),
+            ace(1, 0, 0x000c_0110, b"EVERYONE@"),
+            ace(0, 0, 0x0012_00a9, b"EVERYONE@"),
+        ])));
         for end in 0..good.len() {
             assert!(good.get(..end).is_some_and(|bytes| !mode_only(bytes)));
         }
@@ -76,6 +100,17 @@ mod tests {
             assert!(!mode_only(&acl(&[ace(0, flags, 1, b"OWNER@")])));
         }
         for bad in [
+            // Deleting is denied apart from writing, or allowed without it.
+            acl(&[ace(1, 0x40, 0x0001_0000, b"GROUP@")]),
+            acl(&[ace(1, 0x40, 0x40, b"GROUP@")]),
+            acl(&[ace(0, 0, 0x40, b"EVERYONE@")]),
+            acl(&[ace(0, 0, 0x27, b"GROUP@"), ace(1, 0, 0x46, b"GROUP@")]),
+            acl(&[ace(1, 0, 0x06, b"GROUP@"), ace(0, 0, 0x46, b"GROUP@")]),
+            // Writing without appending.
+            acl(&[ace(1, 0, 0x04, b"OWNER@"), ace(0, 0, 0x1f_01ff, b"OWNER@")]),
+            acl(&[ace(0, 0, 0x27, b"OWNER@"), ace(0, 0, 0x23, b"GROUP@")]),
+            acl(&[ace(1, 0, 0x80, b"OWNER@")]),
+            acl(&[ace(0, 0, 0x0004_0000, b"GROUP@")]),
             acl(&[ace(2, 0, 1, b"OWNER@")]),
             acl(&[ace(3, 0, 1, b"OWNER@")]),
             acl(&[ace(0, 0, 1, b"alice@example.org")]),

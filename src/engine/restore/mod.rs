@@ -2500,6 +2500,52 @@ mod tests {
         Ok(b"user.note".to_vec())
     }
 
+    /// Its mode would let the user in whom the ACL keeps out.
+    #[tokio::test]
+    async fn an_acl_with_denials_that_is_not_given_back_leaves_the_file_to_its_owner() -> Result<()>
+    {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{SYSTEM, encoding::test_denying_snapshot};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fx = backup(1)?;
+        for name in ["denying", "plain"] {
+            fx.put(name, b"body")?;
+            fs::set_permissions(fx.src.join(name), fs::Permissions::from_mode(0o646))?;
+        }
+        let source = fx.src.join("denying");
+        let snapshot = test_denying_snapshot();
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        (path == source).then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+        let out = fx.out("denied");
+        let report = fx.restore_all(&out).await?;
+        assert_eq!(report.failed, [], "{report:?}");
+        let mode = |name| -> Result<u32> {
+            Ok(fx.restored(&out, name).metadata()?.permissions().mode() & 0o777)
+        };
+        assert_eq!((mode("denying")?, mode("plain")?), (0o600, 0o646));
+        let kind = if SYSTEM == 2 { 5 } else { 4 };
+        assert_eq!(
+            report.unread_attribute_values,
+            [(
+                fx.src.join("denying"),
+                kind,
+                Vec::new(),
+                AttributeFailure::InlineUnapplied
+            )]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn linked_names_share_an_inode_and_each_reports_the_missing_value() -> Result<()> {
         use crate::engine::run::pack_testing::{HOOKS, Hooks};

@@ -9,6 +9,7 @@ use crate::{
     utils::{
         attributes::{
             self,
+            encoding::{POSIX_ACCESS, POSIX_DEFAULT},
             restore::{self, ACCESS, DEFAULT, Set},
         },
         format::escaped_path,
@@ -250,9 +251,12 @@ impl Notices {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // independent findings about one set
 pub(super) struct Metadata {
     record: RestoreAttributes,
     set: Set,
+    /// An ACL was saved that can deny what no mode can.
+    denying: bool,
     invalid: bool,
     omitted: bool,
     unread: bool,
@@ -274,13 +278,13 @@ impl Metadata {
                     .map(|name| (1, name, AttributeFailure::InlineUnapplied)),
             )
             .collect();
-        for (kind, name, bits) in [
-            (2, ACCESS, ACCESS_LOST | PRIVATE),
-            (3, DEFAULT, DEFAULT_LOST),
+        for (kind, bits) in [
+            (POSIX_ACCESS, ACCESS_LOST | PRIVATE),
+            (POSIX_DEFAULT, DEFAULT_LOST),
         ] {
             if self.record.system == attributes::SYSTEM
                 && problems.0 & bits != 0
-                && self.set.acl(name).is_some()
+                && self.set.acl(kind).is_some()
             {
                 values.push((kind, Vec::new(), AttributeFailure::InlineUnapplied));
             }
@@ -302,6 +306,7 @@ impl Metadata {
         }
         let mut unread = false;
         let mut unsupported = false;
+        let mut denying = false;
         let mut indirect_unread = Vec::new();
         let mut inline_unapplied = Vec::new();
         let set = match (record.id, hash) {
@@ -328,6 +333,7 @@ impl Metadata {
                         .await?;
                         if let Some(loaded) = loaded {
                             unsupported = loaded.omitted;
+                            denying = loaded.denying;
                             indirect_unread = loaded.indirect_unread;
                             inline_unapplied = loaded.inline_unapplied;
                             Some(loaded.set)
@@ -343,6 +349,7 @@ impl Metadata {
         };
         Ok(Self {
             record,
+            denying,
             invalid: set.is_none(),
             omitted: unsupported,
             unread,
@@ -385,23 +392,24 @@ impl Metadata {
             && self.indirect_unread.is_empty()
     }
 
-    fn lost(&self, state: u8, name: &[u8]) -> bool {
+    fn lost(&self, state: u8, kind: u8) -> bool {
         !matches!(i64::from(state), 0 | attributes::ABSENT)
             && (i64::from(state) != attributes::RECORDED
                 || self.record.carried
                 || self.invalid
                 || !restore::POSIX
-                || self.set.acl(name).is_none())
+                || self.record.system != attributes::SYSTEM
+                || self.set.acl(kind).is_none())
     }
 
     fn access(&self, wanted: &Attributes, stat: &rustix::fs::Stat) -> Access<'_> {
         let state = i64::from(self.record.access);
-        if self.invalid || self.lost(self.record.access, ACCESS) {
+        if self.invalid || self.lost(self.record.access, POSIX_ACCESS) {
             Access::Private
         } else if state != attributes::RECORDED {
             Access::Mode
         } else if (stat.st_uid, stat.st_gid) == (wanted.uid, wanted.gid)
-            && let Some(value) = self.set.acl(ACCESS)
+            && let Some(value) = self.set.acl(POSIX_ACCESS)
         {
             Access::Recorded(value)
         } else {
@@ -411,9 +419,27 @@ impl Metadata {
 
     fn default_acl(&self) -> Option<&[u8]> {
         (i64::from(self.record.default) == attributes::RECORDED
-            && !self.lost(self.record.default, DEFAULT))
-        .then(|| self.set.acl(DEFAULT))
+            && !self.lost(self.record.default, POSIX_DEFAULT))
+        .then(|| self.set.acl(POSIX_DEFAULT))
         .flatten()
+    }
+
+    /// The mode a directory is held to as long as it does not have its ACL.
+    /// What another ACL that it has may give, [`Self::wider_access_acl`] says.
+    pub fn mode_without_acl(
+        &self,
+        fd: BorrowedFd<'_>,
+        wanted: &Attributes,
+        stat: &rustix::fs::Stat,
+        mode: u32,
+    ) -> u32 {
+        // Only ACLs of the same system can be compared.
+        let compared = self.record.system == attributes::SYSTEM && restore::acl_present(fd, ACCESS);
+        if self.denying || self.captured_access() && !compared {
+            mode & self.fallback_mode(wanted, stat)
+        } else {
+            mode
+        }
     }
 
     pub fn legacy(&self) -> bool {
@@ -431,11 +457,11 @@ impl Metadata {
             || !restore::POSIX
             || self.record.system != attributes::SYSTEM
             || self.invalid
-            || self.lost(self.record.access, ACCESS)
+            || self.lost(self.record.access, POSIX_ACCESS)
         {
             return false;
         }
-        let recorded = self.set.acl(ACCESS);
+        let recorded = self.set.acl(POSIX_ACCESS);
         restore::acl_grants_more(
             fd,
             (stat.st_uid, stat.st_gid),
@@ -492,7 +518,7 @@ impl Metadata {
             }
         };
         if directory {
-            if self.lost(self.record.default, DEFAULT) {
+            if self.lost(self.record.default, POSIX_DEFAULT) {
                 problems.0 |= DEFAULT_LOST;
             }
             if !restore::acl_matches(fd, DEFAULT, self.default_acl()) {
@@ -503,8 +529,8 @@ impl Metadata {
     }
 
     pub fn probe_plain(&self, file: BorrowedFd<'_>, stage: BorrowedFd<'_>) -> bool {
-        if let Some(value) = self.set.acl(ACCESS)
-            && !self.lost(self.record.access, ACCESS)
+        if let Some(value) = self.set.acl(POSIX_ACCESS)
+            && !self.lost(self.record.access, POSIX_ACCESS)
             && !restore::acl_absent(file, ACCESS)
             && !(restore::write_acl(stage, ACCESS, value) && restore::open_acl_to_owner(stage))
         {
@@ -552,7 +578,9 @@ impl Metadata {
                     false
                 }
             }
-            None => restore::clear_acl(fd, DEFAULT) && !self.lost(self.record.default, DEFAULT),
+            None => {
+                restore::clear_acl(fd, DEFAULT) && !self.lost(self.record.default, POSIX_DEFAULT)
+            }
         };
         if !given {
             problems.0 |= DEFAULT_LOST;
@@ -584,7 +612,7 @@ impl Metadata {
             fd,
             DEFAULT,
             self.default_acl(),
-            self.lost(self.record.default, DEFAULT),
+            self.lost(self.record.default, POSIX_DEFAULT),
         );
         default.note(&mut problems, DEFAULT_LOST);
         added |= default == Fill::Added;
@@ -597,6 +625,8 @@ impl Metadata {
         if unknown {
             limited &= !0o6000;
         }
+        // Left without its ACL, whatever it has instead.
+        let refused = self.mode_without_acl(fd, wanted, stat, limited);
         let (target, outcome) = match access {
             Access::Mode if absent => (mode, Fill::Same),
             Access::Recorded(value) if restore::same_access(fd, value) => (mode, Fill::Same),
@@ -604,16 +634,11 @@ impl Metadata {
                 if give_missing_access(file, mode, limited, value, (wanted.uid, wanted.gid))? {
                     (mode, Fill::Added)
                 } else {
-                    (limited & !0o6000, Fill::Refused)
+                    (refused & !0o6000, Fill::Refused)
                 }
             }
-            Access::Private if absent => {
-                if self.captured_access() {
-                    limited &= self.fallback_mode(wanted, stat);
-                }
-                (limited, Fill::Refused)
-            }
-            Access::Mode | Access::Recorded(_) | Access::Private => (limited, Fill::Local),
+            Access::Private if absent => (refused, Fill::Refused),
+            Access::Mode | Access::Recorded(_) | Access::Private => (refused, Fill::Local),
         };
         outcome.note(&mut problems, ACCESS_LOST);
         if outcome != Fill::Added && permissions_of(&rustix::fs::fstat(file)?) != target {
@@ -653,15 +678,15 @@ impl Metadata {
             && i64::from(self.record.access) == attributes::RECORDED
     }
 
+    /// Without the ACL that said so, a mode must not let in anybody the ACL
+    /// may have kept out.
     fn fallback_mode(&self, wanted: &Attributes, stat: &rustix::fs::Stat) -> u32 {
-        if self.captured_access() {
+        if self.captured_access() && !self.denying {
             let mut plain = *wanted;
-            let group = self
-                .set
-                .acl(ACCESS)
-                .and_then(restore::owning_group)
-                .unwrap_or(0);
-            plain.mode = (plain.mode & !0o6070) | group;
+            plain.mode = match self.set.acl(POSIX_ACCESS).and_then(restore::plain_fallback) {
+                Some(bits) => (plain.mode & !0o6077) | bits,
+                None => plain.mode & !0o6070,
+            };
             mode_for(&plain, stat.st_uid, stat.st_gid)
         } else {
             private_mode(wanted)
@@ -728,6 +753,7 @@ impl Metadata {
 
 struct LoadedItems {
     set: Set,
+    denying: bool,
     omitted: bool,
     indirect_unread: Vec<UnreadValue>,
     inline_unapplied: Vec<UnreadValue>,
@@ -802,6 +828,7 @@ async fn load_items(
         .ok()
         .map(|set| LoadedItems {
             set,
+            denying: items.iter().any(catalog::denying_acl),
             omitted: omitted || !omitted_inline.is_empty(),
             indirect_unread: unavailable,
             inline_unapplied: omitted_inline
@@ -894,6 +921,7 @@ fn a_native_value_is_reused_only_for_its_keyed_identity() -> Result<()> {
 #[test]
 fn a_restore_value_gap_does_not_report_incomplete_source_capture() {
     let metadata = Metadata {
+        denying: false,
         record: RestoreAttributes {
             state: 1,
             system: attributes::SYSTEM,
@@ -1025,6 +1053,92 @@ pub(super) fn clear_inherited(fd: BorrowedFd<'_>) -> bool {
 
 #[cfg(test)]
 #[test]
+fn an_existing_directory_is_closed_before_it_is_filled_when_an_acl_denied() -> Result<()> {
+    use super::output::{Output, OutputOptions};
+
+    let dir = tempfile::tempdir()?;
+    let at = dir.path().join("d");
+    for (denying, expected) in [(false, 0o755), (true, 0o700)] {
+        std::fs::create_dir(&at)?;
+        let file = File::open(&at)?;
+        set_mode(&file, 0o755)?;
+        let stat = rustix::fs::fstat(&file)?;
+        let wanted = crate::utils::stat::Observed::of_stat(&stat).attributes;
+        let output = Output::open(dir.path(), OutputOptions::default())?;
+        let metadata = Metadata {
+            denying,
+            ..Metadata::default()
+        };
+        output.prepare_directory(&["d".into()], &wanted, None, Some(&metadata))?;
+        assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), expected);
+        // Above what is restored it is used as it is, or not at all.
+        set_mode(&file, 0o755)?;
+        let next = Some(std::ffi::OsStr::new("file"));
+        let used = Output::open(dir.path(), OutputOptions::default())?.prepare_directory(
+            &["d".into()],
+            &wanted,
+            next,
+            Some(&metadata),
+        );
+        assert_eq!(used.is_err(), denying, "{used:?}");
+        std::fs::remove_dir(&at)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn settling_a_directory_does_not_open_its_own_acl_when_the_saved_one_denied() -> Result<()> {
+    use super::output::{Output, OutputOptions};
+
+    let dir = tempfile::tempdir()?;
+    let at = dir.path().join("d");
+    std::fs::create_dir(&at)?;
+    let file = File::open(&at)?;
+    // rwx for the owner, r-x for user 1001 and the mask, nothing for others.
+    let mut local = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1_u16, 7_u16, u32::MAX),
+        (2, 5, 1001),
+        (4, 5, u32::MAX),
+        (16, 5, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        local.extend(tag.to_le_bytes());
+        local.extend(perm.to_le_bytes());
+        local.extend(id.to_le_bytes());
+    }
+    anyhow::ensure!(restore::write_acl(file.as_fd(), ACCESS, &local));
+    let stat = rustix::fs::fstat(&file)?;
+    let wanted = crate::utils::stat::Observed::of_stat(&stat).attributes;
+    assert_eq!(permissions_of(&stat), 0o750);
+    let mut metadata = Metadata {
+        denying: true,
+        ..Metadata::default()
+    };
+    metadata.record.state = u8::try_from(attributes::COMPLETE)?;
+    metadata.record.access = u8::try_from(attributes::RECORDED)?;
+    metadata.record.default = u8::try_from(attributes::ABSENT)?;
+    metadata.record.system = attributes::SYSTEM;
+    let output = Output::open(dir.path(), OutputOptions::default())?;
+    let names = ["d".into()];
+    let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&metadata))?;
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
+    output.settle_directory_metadata(&names, inode, &wanted, false, &metadata)?;
+    assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
+
+    // The ACL of another system says nothing that this one can be held to.
+    set_mode(&file, 0o750)?;
+    metadata.denying = false;
+    metadata.record.system = attributes::SYSTEM + 1;
+    let next = Some(std::ffi::OsStr::new("file"));
+    let used = output.prepare_directory(&names, &wanted, next, Some(&metadata));
+    assert!(used.is_err(), "{used:?}");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn metadata_notice_counts_every_entry_but_shows_only_four_escaped_paths() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
@@ -1065,6 +1179,7 @@ fn a_volume_that_refuses_an_access_acl_gets_an_owner_only_mode() -> Result<()> {
     };
     let data = wire(1, ACCESS, &named_acl(6));
     let metadata = Metadata {
+        denying: false,
         record: RestoreAttributes {
             state: 1,
             access: 2,

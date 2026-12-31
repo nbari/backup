@@ -28,16 +28,16 @@ fn metadata(access: u8, default: u8, acl: &[u8], plain: &[(&[u8], &[u8])]) -> Re
         return Ok(Metadata::default());
     }
     let mut data = vec![1, 1];
-    for (name, value) in [(ACCESS, acl), (DEFAULT, acl)]
+    let acls = [(ACCESS, acl), (DEFAULT, acl)]
         .into_iter()
         .zip([access, default])
-        .filter_map(|(item, state)| (state == 2).then_some(item))
-        .chain(plain.iter().copied())
-    {
+        .filter_map(|(item, state)| (state == 2).then_some(item));
+    for (name, value) in plain.iter().copied().chain(acls) {
         let encoded = wire(1, name, value);
         data.extend_from_slice(encoded.get(2..).context("missing attribute")?);
     }
     Ok(Metadata {
+        denying: false,
         record: RestoreAttributes {
             state: 1,
             system: 1,
@@ -433,10 +433,7 @@ fn a_refused_access_acl_leaves_existing_mode_or_overwrites_it_privately() -> Res
             let (settled, _, notes) = settled?;
             assert_eq!(attr(&file, ACCESS)?, None);
             assert_eq!(attr(&file, DEFAULT)?, None);
-            assert_eq!(
-                permissions_of(&rustix::fs::fstat(&file)?),
-                if overwrite { 0o700 } else { initial & 0o740 }
-            );
+            assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
             assert_eq!(
                 notes.0,
                 (if overwrite { PRIVATE } else { ACCESS_LOST }) | DEFAULT_LOST

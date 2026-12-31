@@ -333,7 +333,7 @@ fn macos_acl(mut value: &[u8]) -> Option<bool> {
     if u64::from(count) * 24 != value.len() as u64 {
         return None;
     }
-    let mut supported = acl_flags & !3 == 0;
+    let mut supported = acl_flags & !0x0003_0000 == 0;
     for _ in 0..count {
         take(&mut value, 16)?;
         let flags = u32::from_be_bytes(take_array(&mut value)?);

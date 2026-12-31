@@ -7,27 +7,29 @@ See the [overview](../README.md) and the [command reference](commands.md).
 
 Scans record extended attributes of regular files and directories: `user.*`
 except `user.overlay.*` on Linux, ordinary attributes (including resource
-forks) on macOS, and the user namespace on FreeBSD. Linux access and default
-ACLs are also recorded. Values up to 64 KiB are stored inline in the private
+forks) on macOS, and the user namespace on FreeBSD. ACLs are also recorded:
+POSIX access and default ACLs on Linux and FreeBSD, NFSv4 ACLs on both, and
+the ACLs of macOS. Values up to 64 KiB are stored inline in the private
 local catalog and sealed in catalog publications. Larger ordinary values
 are stored in encrypted packs, with a reference in the catalog. Each
 attribute set has an 8 MiB framing limit that includes inline values and
 the names and headers of all items. Native capture reads ordinary values up
-to 8 MiB each and Linux ACLs up to 64 KiB. On macOS, resource forks larger
+to 8 MiB each and ACLs up to 64 KiB. On macOS, resource forks larger
 than 64 KiB are streamed, subject to native filesystem limits.
 Exports contain neither names nor values. Restore gives ordinary attributes
 on the same kind of system and restores Linux POSIX access and default ACLs.
 
 Scans report missing attributes by kind, with a count and up to four affected
 paths, never values. This includes oversize and unreadable attributes, file
-capabilities, and ACL kinds not kept (including NFSv4, macOS and FreeBSD ACLs).
+capabilities, and ACLs that cannot be stored, such as rich and CIFS ACLs or an
+NFSv4 ACL that names users by text instead of number.
 Each recorded version also reports how many of its entries have missing
 attributes or ACLs, including entries reused from earlier runs.
 On Linux a readable NFSv4 ACL with only non-inheriting allow/deny entries for
 `OWNER@`, `GROUP@` and `EVERYONE@` is treated as mode-only, with no omission.
-NFSv4 ACLs are not saved or restored. Other or unreadable NFSv4 ACLs are
-recorded as unknown; restore makes those entries private
-to their owner rather than trust the recorded mode alone.
+The ACLs of macOS and FreeBSD and NFSv4 ACLs are saved but not yet restored.
+A restore reports each of them and makes the entry private to its owner,
+because such an ACL can deny what the mode allows.
 Scans silently ignore security labels (`security.selinux`, `security.ima`,
 `security.evm`, Smack and others), `trusted.*`, `user.overlay.*`,
 system-managed macOS names such as `com.apple.provenance`, and file flags.

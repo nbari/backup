@@ -1,6 +1,8 @@
 //! Typed attribute items in the working catalog.
 
-use super::{INLINE, MAX_ENCODED, encode, members};
+use super::{
+    INLINE, MACOS_ACL, MAX_ENCODED, NFS4_ACL, POSIX_ACCESS, POSIX_DEFAULT, XATTR, encode, members,
+};
 use crate::utils::attributes::{policy, posix, resource::Staged};
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
@@ -119,7 +121,14 @@ pub(crate) fn captured_items(
     let captured: Vec<_> = data
         .into_iter()
         .flat_map(members)
-        .map(|(name, value)| (name_in_catalog(name), value))
+        .map(|(kind, name, value)| {
+            let name = if kind == XATTR {
+                name_in_catalog(name)
+            } else {
+                Vec::new()
+            };
+            (kind, name, value)
+        })
         .collect();
     let indirect_names: Vec<_> = staged
         .iter()
@@ -127,15 +136,10 @@ pub(crate) fn captured_items(
         .collect();
     let mut items: Vec<_> = captured
         .iter()
-        .map(|(name, value)| {
-            let (kind, name) = match (system, name.as_slice()) {
-                (policy::LINUX, posix::ACCESS) => (2, &[][..]),
-                (policy::LINUX, posix::DEFAULT) => (3, &[][..]),
-                (_, name) => (1, name),
-            };
+        .map(|(kind, name, value)| {
             (
                 Item {
-                    kind,
+                    kind: *kind,
                     name,
                     size: value.len() as u64,
                     value: Some(value),
@@ -146,7 +150,7 @@ pub(crate) fn captured_items(
         .chain(indirect_names.iter().map(|(name, value)| {
             (
                 Item {
-                    kind: 1,
+                    kind: XATTR,
                     name,
                     size: value.size,
                     value: None,
@@ -182,12 +186,12 @@ pub(crate) fn native<'a>(
     let mut omitted = Vec::new();
     for item in items.iter().filter(|item| item.value.is_some()) {
         let name = native_name(item, system).filter(|_| match item.kind {
-            2 => item.value.and_then(posix::mode) == Some(mode & 0o777),
-            3 => valid_posix(item),
+            POSIX_ACCESS => item.value.and_then(posix::mode) == Some(mode & 0o777),
+            POSIX_DEFAULT => valid_posix(item),
             _ => true,
         });
         if let (Some(name), Some(bytes)) = (name, item.value) {
-            supported.push((name, bytes));
+            supported.push((item.kind, name, bytes));
             if system != super::super::SYSTEM {
                 omitted.push((item.kind, item.name.to_vec()));
             }
@@ -195,7 +199,7 @@ pub(crate) fn native<'a>(
             omitted.push((item.kind, item.name.to_vec()));
         }
     }
-    supported.sort_unstable_by_key(|(name, _)| *name);
+    supported.sort_unstable_by_key(|(kind, name, _)| (*kind, *name));
     (encode(system, supported.into_iter()), omitted)
 }
 
@@ -203,8 +207,8 @@ pub(crate) fn native<'a>(
 #[test]
 fn freebsd_uses_the_native_namespace_even_for_a_name_that_starts_with_system() -> Result<()> {
     let native_names = [
-        (b"note".as_slice(), b"x".as_slice()),
-        (b"system.note", b"y"),
+        (XATTR, b"note".as_slice(), b"x".as_slice()),
+        (XATTR, b"system.note", b"y"),
     ];
     let captured = encode(policy::FREEBSD, native_names.into_iter()).context("Capture")?;
     let data = self::captured(&captured, |_, _| unreachable!())?;
@@ -226,14 +230,23 @@ fn freebsd_uses_the_native_namespace_even_for_a_name_that_starts_with_system() -
 
 pub(crate) fn native_name<'a>(item: &Item<'a>, system: u8) -> Option<&'a [u8]> {
     match (item.kind, system, item.name) {
-        (1, policy::FREEBSD, name) => name
+        (XATTR, policy::FREEBSD, name) => name
             .strip_prefix(b"user.")
             .filter(|name| policy::classify(system, name) == policy::Name::Plain),
-        (1, _, name) if policy::classify(system, name) == policy::Name::Plain => Some(name),
-        (2, policy::LINUX, []) => Some(posix::ACCESS),
-        (3, policy::LINUX, []) => Some(posix::DEFAULT),
+        (XATTR, _, name) if policy::classify(system, name) == policy::Name::Plain => Some(name),
+        (POSIX_ACCESS | POSIX_DEFAULT, policy::LINUX | policy::FREEBSD, []) => Some(&[]),
         _ => None,
     }
+}
+
+/// Whether the item describes the access of everybody, whatever its form.
+pub(crate) fn access_acl(item: &Item<'_>) -> bool {
+    item.kind == POSIX_ACCESS || denying_acl(item)
+}
+
+/// Whether the item is an ACL whose denials no mode can express.
+pub(crate) fn denying_acl(item: &Item<'_>) -> bool {
+    matches!(item.kind, NFS4_ACL | MACOS_ACL)
 }
 
 fn valid_posix(item: &Item<'_>) -> bool {
@@ -243,7 +256,7 @@ fn valid_posix(item: &Item<'_>) -> bool {
 pub(crate) fn access_mode(items: &[Item<'_>]) -> Option<u32> {
     items
         .iter()
-        .find(|item| item.kind == 2 && item.name.is_empty())?
+        .find(|item| item.kind == POSIX_ACCESS && item.name.is_empty())?
         .value
         .and_then(posix::mode)
 }
@@ -252,6 +265,8 @@ pub(crate) fn access_mode(items: &[Item<'_>]) -> Option<u32> {
 pub(crate) fn observed(items: &[Item<'_>]) -> (Option<u32>, bool) {
     (
         access_mode(items),
-        items.iter().any(|item| item.kind == 3 && valid_posix(item)),
+        items
+            .iter()
+            .any(|item| item.kind == POSIX_DEFAULT && valid_posix(item)),
     )
 }

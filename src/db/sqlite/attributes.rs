@@ -96,7 +96,7 @@ impl Metadata {
             let mut items = catalog::read(&data)?;
             let old_index = items
                 .iter()
-                .position(|item| item.kind == 2)
+                .position(catalog::access_acl)
                 .context("Attribute set has no access ACL to remove")?;
             items.remove(old_index);
             self.id = if items.is_empty() {
@@ -142,7 +142,7 @@ impl Metadata {
                 .prepare_cached("SELECT mode & 511 FROM Entries WHERE entry_id = ?1")?
                 .query_row([entry], |row| row.get::<_, u32>(0))?;
             ensure!(
-                expected == Some(mode),
+                observed.denying || expected == Some(mode),
                 "Access ACL disagrees with the entry's mode"
             );
         }
@@ -208,12 +208,17 @@ impl Sets {
 #[derive(Clone, Copy, Default)]
 struct ObservedSet {
     access: Option<u32>,
+    /// An ACL that has no mode of its own.
+    denying: bool,
 }
 
 impl ObservedSet {
     fn read(data: &[u8]) -> Result<Self> {
-        let access = catalog::access_mode(&catalog::read(data)?);
-        Ok(Self { access })
+        let items = catalog::read(data)?;
+        Ok(Self {
+            access: catalog::access_mode(&items),
+            denying: items.iter().any(catalog::denying_acl),
+        })
     }
 }
 
@@ -405,19 +410,32 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
         "SELECT EXISTS (SELECT 1 FROM Entries AS e CROSS JOIN LiveEntries USING (entry_id)
             WHERE e.attrs_id = ?1
               AND ((e.access_acl = 2) != ?2 OR (e.default_acl = 2) != ?3
-                   OR (e.acl_state = 1 AND NOT ?4)))",
+                   OR (e.acl_state = 1 AND NOT ?4)
+                   OR (?5 AND e.attrs_system != 2) OR (?6 AND e.attrs_system = 2)))",
     )?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let hash = row.get_ref(1)?.as_blob()?;
         let data = row.get_ref(2)?.as_blob()?;
         let items = catalog::read(data)?;
-        let access = items.iter().any(|item| item.kind == 2);
-        let default = items.iter().any(|item| item.kind == 3);
-        let acl = items.iter().any(|item| (2..=5).contains(&item.kind));
+        let access = items
+            .iter()
+            .filter(|item| catalog::access_acl(item))
+            .count();
+        ensure!(access <= 1, "Attribute set {id} has two access ACLs");
+        let access = access == 1;
+        let default = items
+            .iter()
+            .any(|item| item.kind == encoding::POSIX_DEFAULT);
+        // An ACL of macOS is of macOS only, and the others never are.
+        let macos = items.iter().any(|item| item.kind == encoding::MACOS_ACL);
+        let other = default || (access && !macos);
         checked_bindings(conn, id, data, &items, hash)
             .with_context(|| format!("Invalid attribute set {id}"))?;
-        let invalid: bool = users.query_row(params![id, access, default, acl], |row| row.get(0))?;
+        let invalid: bool = users.query_row(
+            params![id, access, default, access || default, macos, other],
+            |row| row.get(0),
+        )?;
         ensure!(
             !invalid,
             "Attribute set {id} disagrees with its entries' platform, ACL states or mode"
@@ -441,7 +459,7 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
                  AND (attrs_system != 1 OR (attrs_missing & ?4) = 0))
              OR ((attrs_missing & ?2) != 0 AND access_acl != 3 AND default_acl != 3)
              OR ((attrs_missing & ?3) != 0 AND attrs_system != 1)
-             OR (attrs_system != 1 AND (access_acl = 2 OR default_acl = 2))
+             OR (attrs_system = 2 AND default_acl = 2)
              OR (attrs_id IS NULL AND (attrs_state = 1 OR acl_state = 1))
              OR (acl_state != 1 AND (access_acl = 2 OR default_acl = 2))
              OR (attrs_id IS NOT NULL AND (attrs_capture NOT IN (1, 2)
@@ -519,12 +537,12 @@ mod tests {
         let path = temp.path().join("t.db");
         let catalog = SqliteCatalog::initialize(&path)?;
         let db = catalog.pool.get()?;
-        let data = b"\x01\x01\x06\x01\0\0\0user.xa";
+        let data = b"\x01\x01\x01\x06\x01\0\0\0user.xa";
         let (data, refs) = prepare_set(data, |_| anyhow::bail!("Unexpected indirect value"))?;
         let id = intern(&db, &data, &refs)?;
         assert_eq!(intern(&db, &data, &refs)?, id);
         check(&db)?;
-        let truncated = b"\x01\x01\x06\x01\0\0\0user.x";
+        let truncated = b"\x01\x01\x01\x06\x01\0\0\0user.x";
         db.execute(
             "UPDATE AttributeSets SET hash = ?1, data = ?2",
             params![blake3::hash(truncated).as_bytes(), truncated],
@@ -609,7 +627,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
         let db = catalog.pool.get()?;
-        let mut data = b"\x01\x01\x17\x1c\0\0\0system.posix_acl_access\x02\0\0\0".to_vec();
+        let mut data = b"\x01\x01\x02\0\x1c\0\0\0\x02\0\0\0".to_vec();
         for (tag, perm) in [(1_u16, 6_u16), (4, 4), (32, 0)] {
             data.extend(tag.to_le_bytes());
             data.extend(perm.to_le_bytes());
@@ -618,6 +636,11 @@ mod tests {
         let (data, refs) = prepare_set(&data, |_| anyhow::bail!("Unexpected indirect value"))?;
         let id = intern(&db, &data, &refs)?;
         db.execute("INSERT INTO Paths (path_id,path) VALUES (1,x'2f')", [])?;
+        db.execute(
+            "INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1, 1, 1, 'linux')",
+            [],
+        )?;
         db.execute(
             "INSERT INTO Entries (path_id,name,kind,first_version,mode,uid,gid,mtime_sec,mtime_nsec,
                                   state,attrs_id,attrs_capture,attrs_system,access_acl,default_acl,acl_state)
@@ -677,12 +700,56 @@ mod tests {
         )?;
         check(&db)?;
         assert_eq!(set_bytes(&db, id)?, unsupported);
-        let malformed = b"\x01\x01\x17\0\0\0\0system.posix_acl_access";
+        let malformed = b"\x01\x01\x02\0\0\0\0\0";
         db.execute(
             "UPDATE AttributeSets SET hash = ?1, data = ?2",
             params![blake3::hash(malformed).as_bytes(), malformed],
         )?;
         assert!(check(&db).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_acl_of_each_system_passes_the_check_with_its_own_system_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+        let db = catalog.pool.get()?;
+        db.execute("INSERT INTO Paths (path_id,path) VALUES (1,x'2f')", [])?;
+        db.execute(
+            "INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1, 1, 1, 'linux')",
+            [],
+        )?;
+        // One entry for OWNER@, and no entry but the flag NO_INHERIT.
+        let nfs4 = b"\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\x06OWNER@\0\0";
+        for (kind, value, systems) in [
+            (encoding::NFS4_ACL, &nfs4[..], &[1, 3][..]),
+            (encoding::MACOS_ACL, b"\0\x02\0\0\0\0\0\0", &[2]),
+        ] {
+            let mut data = vec![1, *systems.first().context("no system")?, kind, 0];
+            data.extend(u32::try_from(value.len())?.to_le_bytes());
+            data.extend(value);
+            let (data, refs) = prepare_set(&data, |_| anyhow::bail!("Unexpected indirect value"))?;
+            let id = intern(&db, &data, &refs)?;
+            for system in 1..=3_u8 {
+                db.execute("DELETE FROM Entries", [])?;
+                db.execute(
+                    "UPDATE Versions SET system = CASE ?1 WHEN 1 THEN 'linux' WHEN 2 THEN 'macos' ELSE 'freebsd' END",
+                    [i64::from(system)],
+                )?;
+                db.execute(
+                    "INSERT INTO Entries (path_id,name,kind,first_version,mode,uid,gid,mtime_sec,mtime_nsec,
+                                          state,attrs_id,attrs_capture,attrs_system,access_acl,default_acl,acl_state)
+                     VALUES (1,x'61','dir',1,448,1,1,0,0,0,?1,1,?2,2,1,1)",
+                    [id, i64::from(system)],
+                )?;
+                assert_eq!(
+                    check(&db).is_ok(),
+                    systems.contains(&system),
+                    "type {kind} on system {system}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -746,7 +813,7 @@ mod tests {
         scratch
             .execute_batch("CREATE TABLE AttributeSets (set_id INTEGER PRIMARY KEY, data BLOB);
                 CREATE TABLE StagedAttributeContents(set_id INTEGER, item INTEGER, content_id INTEGER, identity BLOB);")?;
-        let data = b"\x01\x01\x06\x01\0\0\0user.xa";
+        let data = b"\x01\x01\x01\x06\x01\0\0\0user.xa";
         let (data, _) = prepare_set(data, |_| anyhow::bail!("Unexpected indirect value"))?;
         scratch.execute("INSERT INTO AttributeSets VALUES (42, ?1)", [&data])?;
         let mut sets = Sets::default();

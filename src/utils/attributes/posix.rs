@@ -62,6 +62,25 @@ pub(super) fn mode(bytes: &[u8]) -> Option<u32> {
     Some((owner? << 6) | (mask.unwrap_or(group?) << 3) | other?)
 }
 
+/// The group and other bits that let in nobody whom the ACL kept out: a named
+/// user may be in the owning group, and a user or member of a group with an
+/// entry of its own is one of the others without it.
+pub(super) fn plain_fallback(acl: &[u8]) -> Option<u32> {
+    let mode = mode(acl)?;
+    let (mut group, mut other) = (7, mode & 7);
+    for &entry in entries(acl) {
+        let (tag, _, perm) = acl_entry(entry);
+        let given = perm & (mode >> 3);
+        match tag {
+            2 => (group, other) = (group & given, other & given),
+            4 => group &= given,
+            8 => other &= given,
+            _ => {}
+        }
+    }
+    Some((group << 3) | other)
+}
+
 /// Compare grants, not the raw entries or the mask itself. The caller has
 /// already checked the ordinary mode, including the owner's permissions.
 pub(super) fn grants_more(
@@ -214,6 +233,31 @@ mod tests {
         ] {
             assert_eq!(mode(&invalid), None, "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn a_plain_mode_lets_in_nobody_whom_the_acl_kept_out() {
+        const NONE: u32 = u32::MAX;
+        let acl = |user, group, named, mask, other| {
+            encode(&[
+                (1, 6, NONE),
+                (2, user, 1001),
+                (4, group, NONE),
+                (8, named, 1002),
+                (16, mask, NONE),
+                (32, other, NONE),
+            ])
+        };
+        for (acl, bits) in [
+            (acl(7, 5, 7, 7, 4), 0o54),
+            (acl(0, 4, 4, 7, 4), 0o00),
+            (acl(4, 6, 0, 7, 4), 0o40),
+            (acl(7, 6, 7, 4, 7), 0o44),
+            (encode(&[(1, 6, NONE), (4, 4, NONE), (32, 4, NONE)]), 0o44),
+        ] {
+            assert_eq!(plain_fallback(&acl), Some(bits), "{bits:03o}");
+        }
+        assert_eq!(plain_fallback(b"bad"), None);
     }
 
     #[test]

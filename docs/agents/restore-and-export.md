@@ -140,7 +140,9 @@ before the modification time. An unsupported ACL payload is preserved in the
 catalog and reported on restore. When a captured POSIX access ACL cannot be
 applied, plain mode uses the owning-group permissions limited by the mask. A
 value that cannot establish safe group permissions gives the group no access.
-An unknown or unconfirmed capture can require owner-only permissions. The
+An NFSv4 or macOS ACL that is not applied leaves owner-only permissions: it can
+deny what the mode allows. An unknown or unconfirmed capture can require them
+too. The
 existing wider-mode rule applies. Native macOS and FreeBSD ACLs and
 server-enforced permissions are not under this guarantee.
 

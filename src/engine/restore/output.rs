@@ -1110,6 +1110,11 @@ impl Output {
         if selected && metadata.is_none() {
             recorded &= 0o700;
         }
+        // Without the ACL that kept somebody out, the mode on record is too
+        // much, both to be filled with and to be used as it is.
+        if let Some(metadata) = metadata {
+            recorded = metadata.mode_without_acl(directory.as_fd(), attributes, &stat, recorded);
+        }
         let taken = selected && (self.overwrite || is_own(&stat, attributes));
         if !taken {
             // Kept as it is, it has to keep what is restored into it from

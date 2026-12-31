@@ -151,7 +151,9 @@ without advancing ctime or mtime. These cases limit what timestamps can prove.
 
 ## Ignore Rules and Progress
 
-The catalog records descriptor-only attribute looks and validated Linux ACLs.
+The catalog records descriptor-only attribute looks and validated ACLs. An ACL
+keeps the type of its catalog item from the look to the restore: on FreeBSD an
+ordinary attribute can have the name that Linux gives an ACL.
 Large macOS resource forks are read positionally into private scratch so
 only their framing counts toward the set limit. The hard-link cache keeps the
 file’s content identity and releases the fork with the scan worker.

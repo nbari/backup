@@ -52,4 +52,13 @@ jobs:
             rustc --version
             cp -R "$GITHUB_WORKSPACE" /home/ci/backup
             chown -R ci /home/ci/backup
-            su -l ci -c 'cd backup && RUST_BACKTRACE=1 cargo test --locked --no-fail-fast'
+            # One small volume with each kind of ACL: a volume has only one of them.
+            for kind in acls nfsv4acls; do
+              disk=$(mdconfig -a -t swap -s 64m)
+              newfs -U "/dev/$disk" >/dev/null
+              mkdir "/mnt/$kind"
+              mount -o "$kind" "/dev/$disk" "/mnt/$kind"
+              chown ci "/mnt/$kind"
+            done
+            su -l ci -c 'cd backup && BACKUP_TEST_POSIX_ACLS=/mnt/acls BACKUP_TEST_NFS4_ACLS=/mnt/nfsv4acls \
+              RUST_BACKTRACE=1 cargo test --locked --no-fail-fast'

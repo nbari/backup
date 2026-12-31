@@ -205,7 +205,7 @@ fn capture_sorts_named_acl_ids_without_accepting_duplicates() -> Result<()> {
     let capture = |bytes| {
         assemble(
             Plain::default(),
-            (Acl::Found(bytes), Acl::Absent),
+            (Acl::Found(POSIX_ACCESS, bytes), Acl::Absent),
             recorded,
             false,
             true,
@@ -323,7 +323,7 @@ fn listed_nfs4_acl_compares_raw_bytes_and_omits_only_mode_only_values() {
                 })
             },
             || (Acl::Absent, Acl::Absent),
-            || Acl::Found(second.to_vec()),
+            || Acl::Found(NFS4_ACL, second.to_vec()),
             observed,
             false,
             true,
@@ -364,7 +364,7 @@ fn capture_outcomes_keep_distinct_metadata_states() {
         (
             "captured",
             listing(vec![b"user.keep"]),
-            Acl::Found(acl()),
+            Acl::Found(POSIX_ACCESS, acl()),
             Some(1),
             (Present, Present, Present),
         ),
@@ -442,4 +442,82 @@ fn capture_outcomes_keep_distinct_metadata_states() {
         (failed.attrs_state, failed.acl_state, State::of_flags(None)),
         (Unreadable, Unreadable, Omitted)
     );
+}
+
+#[test]
+fn an_nfs4_acl_that_says_more_than_the_mode_is_saved_as_it_is() -> Result<()> {
+    // Users 1001 may not write; the owner may.
+    let acl = b"\0\0\0\x02\0\0\0\x01\0\0\0\0\0\0\0\x06\0\0\0\x041001\
+\0\0\0\0\0\0\0\0\0\x16\x01\xbf\0\0\0\x06OWNER@\0\0";
+    let read = |_: &[u8], _| Ok(Some(acl.to_vec()));
+    let missing = io::Error::from_raw_os_error(libc::EIO);
+    let no_list = io::Error::from_raw_os_error(libc::EOPNOTSUPP);
+    let unread = assemble(
+        unlisted(&missing, Some(Acl::Unknown(REFUSED))),
+        (Acl::Unsupported, Acl::Unsupported),
+        Observed::default(),
+        true,
+        true,
+    );
+    assert_eq!((unread.access, unread.data), (UNKNOWN, None));
+    let mut posix = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1_u16, 0_u16, u32::MAX),
+        (2, 0, 1001),
+        (4, 0, u32::MAX),
+        (16, 0, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        posix.extend(tag.to_le_bytes());
+        posix.extend(perm.to_le_bytes());
+        posix.extend(id.to_le_bytes());
+    }
+    let kept = assemble(
+        unlisted(&no_list, Some(Acl::Unknown(REFUSED))),
+        (Acl::Found(POSIX_ACCESS, posix), Acl::Absent),
+        Observed::default(),
+        true,
+        true,
+    );
+    assert_eq!((kept.access, kept.missing), (RECORDED, 0));
+    for (plain, lacks) in [
+        (read_plain(Ok(vec![nfs4::NAME]), read), 0),
+        (
+            unlisted(&missing, Some(Acl::Found(NFS4_ACL, acl.to_vec()))),
+            REFUSED,
+        ),
+        (
+            unlisted(&no_list, Some(Acl::Found(NFS4_ACL, acl.to_vec()))),
+            0,
+        ),
+    ] {
+        let look = assemble(
+            plain,
+            (Acl::Unsupported, Acl::Unsupported),
+            Observed::default(),
+            true,
+            true,
+        );
+        assert_eq!(
+            (look.access, look.acl_state, look.missing),
+            (RECORDED, State::Present, lacks)
+        );
+        let data = look.data.context("no ACL")?;
+        assert_eq!(
+            encoding::members(&data).collect::<Vec<_>>(),
+            [(NFS4_ACL, &b""[..], &acl[..])]
+        );
+    }
+    // One that belongs to a name nobody could look at again.
+    let named = b"\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x05a@b.c\0\0\0";
+    let look = assemble(
+        read_plain(Ok(vec![nfs4::NAME]), |_, _| Ok(Some(named.to_vec()))),
+        (Acl::Unsupported, Acl::Absent),
+        Observed::default(),
+        false,
+        true,
+    );
+    assert_eq!((look.access, look.missing), (UNKNOWN, ACL_KIND));
+    assert!(look.data.is_none());
+    Ok(())
 }

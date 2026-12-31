@@ -29,7 +29,17 @@ pub(in crate::engine::restore) fn named_acl(owner: u16) -> Vec<u8> {
 }
 
 pub(in crate::engine::restore) fn wire(system: u8, name: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![1, system, u8::try_from(name.len()).unwrap_or_default()];
+    let (kind, name) = match name {
+        ACCESS => (2, &[][..]),
+        DEFAULT => (3, &[][..]),
+        name => (1, name),
+    };
+    let mut bytes = vec![
+        1,
+        system,
+        kind,
+        u8::try_from(name.len()).unwrap_or_default(),
+    ];
     bytes.extend(u32::try_from(value.len()).unwrap_or_default().to_le_bytes());
     bytes.extend(name);
     bytes.extend(value);

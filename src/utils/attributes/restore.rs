@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(crate) use super::posix::{ACCESS, DEFAULT};
+use encoding::{POSIX_ACCESS, POSIX_DEFAULT, XATTR};
 pub(crate) const POSIX: bool = SYSTEM == policy::LINUX;
 
 /// A checked wire set, retaining only its original bytes.
@@ -406,7 +407,9 @@ impl Set {
 
     #[cfg(test)]
     pub(crate) fn test_value(&self, key: &[u8]) -> Option<Vec<u8>> {
-        if let Some(bytes) = self.acl(key) {
+        if let Some((_, _, bytes)) =
+            encoding::members(&self.0).find(|(kind, name, _)| *kind == XATTR && *name == key)
+        {
             return Some(bytes.to_vec());
         }
         let (file, values) = self.1.as_ref()?;
@@ -420,14 +423,16 @@ impl Set {
         )
     }
 
-    pub fn acl(&self, key: &[u8]) -> Option<&[u8]> {
-        encoding::members(&self.0).find_map(|(name, value)| (name == key).then_some(value))
+    /// The ACL of this item type.
+    pub fn acl(&self, wanted: u8) -> Option<&[u8]> {
+        encoding::members(&self.0).find_map(|(kind, _, value)| (kind == wanted).then_some(value))
     }
 
     fn plain(&self) -> impl Iterator<Item = (&[u8], Plain<'_>)> {
         encoding::members(&self.0)
-            .filter_map(|(name, value)| {
-                (self.0.get(1) == Some(&SYSTEM)
+            .filter_map(|(kind, name, value)| {
+                (kind == XATTR
+                    && self.0.get(1) == Some(&SYSTEM)
                     && policy::classify(SYSTEM, name) == policy::Name::Plain)
                     .then_some((name, Plain::Inline(value, &self.2)))
             })
@@ -439,15 +444,13 @@ impl Set {
     }
 
     pub fn omitted(&self) -> bool {
-        encoding::members(&self.0).any(|(name, _)| {
-            if self.0.get(1) == Some(&SYSTEM) {
-                !matches!(
-                    policy::classify(SYSTEM, name),
-                    policy::Name::Plain | policy::Name::Access | policy::Name::Default
-                )
-            } else {
-                true
-            }
+        encoding::members(&self.0).any(|(kind, name, _)| {
+            self.0.get(1) != Some(&SYSTEM)
+                || match kind {
+                    XATTR => policy::classify(SYSTEM, name) != policy::Name::Plain,
+                    POSIX_ACCESS | POSIX_DEFAULT => !POSIX,
+                    _ => true,
+                }
         })
     }
 
@@ -619,13 +622,10 @@ pub(crate) fn same_access(fd: BorrowedFd<'_>, expected: &[u8]) -> bool {
     compare_acl(fd, ACCESS, expected, posix::same_access)
 }
 
-pub(crate) fn owning_group(acl: &[u8]) -> Option<u32> {
-    let mode = posix::mode(acl)?;
-    let group = acl.get(4..)?.as_chunks::<8>().0.iter().find_map(|entry| {
-        let [tag_lo, tag_hi, lo, hi, ..] = *entry;
-        (u16::from_le_bytes([tag_lo, tag_hi]) == 4).then(|| u32::from(u16::from_le_bytes([lo, hi])))
-    })?;
-    Some((group << 3) & mode)
+/// The group and other bits of a plain mode that lets in nobody whom this ACL
+/// kept out.
+pub(crate) fn plain_fallback(acl: &[u8]) -> Option<u32> {
+    posix::plain_fallback(acl)
 }
 
 pub(crate) fn access_with_mode(acl: &[u8], mode: u32) -> Vec<u8> {

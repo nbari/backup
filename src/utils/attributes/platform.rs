@@ -6,12 +6,7 @@ use std::{io, os::fd::BorrowedFd};
 mod acl;
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-pub(super) fn excluded_acls(
-    fd: BorrowedFd<'_>,
-    directory: bool,
-) -> (io::Result<bool>, io::Result<bool>) {
-    acl::excluded(fd, directory)
-}
+pub(super) use acl::{Found, acls};
 
 pub(super) fn no_data(err: &io::Error) -> bool {
     #[cfg(target_os = "linux")]
