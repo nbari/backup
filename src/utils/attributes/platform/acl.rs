@@ -413,7 +413,8 @@ fn access_kind(fd: BorrowedFd<'_>) -> io::Result<c_int> {
     } else if has_kind(fd, libc::_PC_ACL_EXTENDED)? {
         Ok(ACCESS)
     } else {
-        Err(io::ErrorKind::Unsupported.into())
+        // With its number: `acls` says the same of the default ACL by it.
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
     }
 }
 
