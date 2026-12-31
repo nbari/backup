@@ -433,10 +433,11 @@ impl Metadata {
         stat: &rustix::fs::Stat,
         mode: u32,
     ) -> u32 {
-        // Only ACLs of the same system can be compared.
-        let compared = self.record.system == attributes::SYSTEM && restore::acl_present(fd, ACCESS);
-        if self.denying || self.captured_access() && !compared {
+        if self.denying || self.captured_access() && !restore::acl_present(fd, ACCESS) {
             mode & self.fallback_mode(wanted, stat)
+        } else if self.captured_access() && self.record.system != attributes::SYSTEM {
+            // Two ACLs of different systems cannot be compared.
+            mode & private_mode(wanted)
         } else {
             mode
         }
@@ -455,7 +456,9 @@ impl Metadata {
     ) -> bool {
         if self.legacy()
             || !restore::POSIX
-            || self.record.system != attributes::SYSTEM
+            // Without an ACL, a record of another system is a mode like any.
+            || (self.record.system != attributes::SYSTEM
+                && i64::from(self.record.access) != attributes::ABSENT)
             || self.invalid
             || self.lost(self.record.access, POSIX_ACCESS)
         {
@@ -1128,10 +1131,38 @@ fn settling_a_directory_does_not_open_its_own_acl_when_the_saved_one_denied() ->
     assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), 0o700);
 
     // The ACL of another system says nothing that this one can be held to.
-    set_mode(&file, 0o750)?;
+    // Not even when the mode is one that the ACL on record would allow.
+    set_mode(&file, 0o710)?;
+    let wanted = Attributes {
+        mode: 0o710,
+        ..wanted
+    };
     metadata.denying = false;
     metadata.record.system = attributes::SYSTEM + 1;
+    let mut other = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1_u16, 7_u16, u32::MAX),
+        (2, 1, 1002),
+        (4, 1, u32::MAX),
+        (16, 1, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        other.extend(tag.to_le_bytes());
+        other.extend(perm.to_le_bytes());
+        other.extend(id.to_le_bytes());
+    }
+    let mut data = vec![1, attributes::SYSTEM, POSIX_ACCESS, 0];
+    data.extend(u32::try_from(other.len())?.to_le_bytes());
+    data.extend(&other);
+    metadata.set = Set::checked(data, attributes::SYSTEM, 0o710, true, false)?;
+    assert_eq!(metadata.fallback_mode(&wanted, &stat), 0o710);
     let next = Some(std::ffi::OsStr::new("file"));
+    let used = output.prepare_directory(&names, &wanted, next, Some(&metadata));
+    assert!(used.is_err(), "{used:?}");
+
+    // One without an ACL is a mode like any: user 1001 has more here.
+    metadata.set = Set::default();
+    metadata.record.access = u8::try_from(attributes::ABSENT)?;
     let used = output.prepare_directory(&names, &wanted, next, Some(&metadata));
     assert!(used.is_err(), "{used:?}");
     Ok(())

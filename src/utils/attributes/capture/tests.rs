@@ -311,8 +311,10 @@ fn visible_foreign_acl_and_capability_are_missing_but_labels_are_not() {
 
 #[test]
 fn listed_nfs4_acl_compares_raw_bytes_and_omits_only_mode_only_values() {
-    let owner = b"\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x06OWNER@\0\0";
-    let observed = Observed::default();
+    let owner = b"\0\0\0\x02\0\0\0\0\0\0\0\0\0\x02\0\x81\0\0\0\x06OWNER@\0\0\
+\0\0\0\0\0\0\0\0\0\x02\0\x80\0\0\0\x09EVERYONE@\0\0\0";
+    let mut observed = Observed::default();
+    observed.attributes.mode = 0o400;
     let look = |first: &[u8], second: &[u8]| {
         stable(
             || Ok(observed),

@@ -25,8 +25,9 @@ capabilities, and ACLs that cannot be stored, such as rich and CIFS ACLs or an
 NFSv4 ACL that names users by text instead of number.
 Each recorded version also reports how many of its entries have missing
 attributes or ACLs, including entries reused from earlier runs.
-On Linux a readable NFSv4 ACL with only non-inheriting allow/deny entries for
-`OWNER@`, `GROUP@` and `EVERYONE@` is treated as mode-only, with no omission.
+On Linux an NFSv4 ACL that gives the owner, the group and everybody else what
+the mode gives them is not saved: the mode says it all. Further rights of the
+owner alone are not kept, because an owner can change the ACL anyway.
 The ACLs of macOS and FreeBSD and NFSv4 ACLs are saved but not yet restored.
 A restore reports each of them and makes the entry private to its owner,
 because such an ACL can deny what the mode allows.

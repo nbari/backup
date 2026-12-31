@@ -111,10 +111,10 @@ fn acl_failure((access, default): &(Acl, Acl)) -> u8 {
 
 /// Take over an `NFSv4` ACL that says more than the mode does, and return the
 /// bits of what is missing without it.
-fn listed_nfs4(listed: Option<Acl>, access: &mut Acl) -> u8 {
+fn listed_nfs4(listed: Option<Acl>, access: &mut Acl, mode: u32, directory: bool) -> u8 {
     match listed {
         None => 0,
-        Some(Acl::Found(_, bytes)) if nfs4::mode_only(&bytes) => 0,
+        Some(Acl::Found(_, bytes)) if nfs4::mode_only(&bytes, mode, directory) => 0,
         Some(Acl::Found(kind, bytes))
             if matches!(access, Acl::Absent | Acl::Unsupported)
                 && acl_items::nfs4(&bytes).is_some() =>
@@ -141,7 +141,7 @@ fn assemble(
     let nfs4 = plain.nfs4.take().filter(|acl| {
         !(plain.unlisted && matches!((acl, &access), (Acl::Unknown(_), Acl::Found(..))))
     });
-    let nfs4_missing = listed_nfs4(nfs4, &mut access);
+    let nfs4_missing = listed_nfs4(nfs4, &mut access, expected.attributes.mode, directory);
     let listed_acl_missing = (plain.missing & ACL_KIND) | nfs4_missing;
     plain.missing |= listed_acl_missing;
     let mut state = |acl, confirmed| match acl {
