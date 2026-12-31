@@ -51,6 +51,21 @@ impl TempRoot {
     }
 }
 
+/// The volume that `variable` names, for a test that needs one with a kind of
+/// ACL, or nothing: the test is skipped then. Where all of them are promised, a
+/// missing one is an error, as a skipped test looks like one that passed.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn acl_volume(variable: &str) -> Result<Option<PathBuf>> {
+    let volume = std::env::var_os(variable)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    anyhow::ensure!(
+        volume.is_some() || std::env::var_os("BACKUP_TEST_REQUIRE_VOLUMES").is_none(),
+        "{variable} names no volume"
+    );
+    Ok(volume)
+}
+
 /// A directory in which nothing can be made or removed, for as long as this
 /// lives: what a read-only volume is to a command that only reads.
 pub(crate) struct Unwritable(PathBuf);

@@ -2,6 +2,7 @@
 //! mounted with them. The tests are skipped without one.
 
 use super::*;
+use crate::engine::testing::acl_volume;
 use std::process::Command;
 
 fn tool(program: &str, args: &[&str], path: &Path) -> Result<String> {
@@ -37,11 +38,9 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 }
 
 fn backup() -> Result<Option<Fixture>> {
-    let Some(volume) = std::env::var_os("BACKUP_TEST_POSIX_ACLS") else {
-        eprintln!("Skipping the ACL test: BACKUP_TEST_POSIX_ACLS names no volume");
-        return Ok(None);
-    };
-    backup_in(TempRoot::new_in(Path::new(&volume))?, 1).map(Some)
+    acl_volume("BACKUP_TEST_POSIX_ACLS")?
+        .map(|volume| backup_in(TempRoot::new_in(&volume)?, 1))
+        .transpose()
 }
 
 #[tokio::test]
@@ -53,9 +52,9 @@ async fn posix_acls_come_back_as_setfacl_made_them() -> Result<()> {
     fx.put("d/plain", b"without one")?;
     let (dir, file) = (fx.src.join("d"), fx.src.join("d/file"));
     set_mode(&fx.src.join("d/plain"), 0o640)?;
-    setfacl(&["-m", "u:1001:---,g:1002:rw-,m::r--"], &file)?;
-    setfacl(&["-m", "u:1001:r-x,g::r-x,m::r-x"], &dir)?;
-    let default = "u::rwx,u:1001:rwx,g::r-x,m::r-x,o::---";
+    setfacl(&["-m", "u:12345:---,g:12346:rw-,m::r--"], &file)?;
+    setfacl(&["-m", "u:12345:r-x,g::r-x,m::r-x"], &dir)?;
+    let default = "u::rwx,u:12345:rwx,g::r-x,m::r-x,o::---";
     setfacl(&["-d", "-m", default], &dir)?;
     set_mode(&file, 0o4440)?;
     let expected = [&dir, &file].map(|path| (getfacl(path), mode(path)));
@@ -76,18 +75,18 @@ async fn posix_acls_come_back_as_setfacl_made_them() -> Result<()> {
         // Nothing of the default ACL of its directory.
         let plain = fx.restored(&out, "d/plain");
         assert_eq!(mode(&plain)?, 0o640);
-        assert!(!getfacl(&plain)?.0.contains("1001"));
+        assert!(!getfacl(&plain)?.0.contains("12345"));
     }
 
     let file = fx.restored(&out, "d/file");
-    setfacl(&["-m", "u:1003:r--,m::r--"], &file)?;
+    setfacl(&["-m", "u:12347:r--,m::r--"], &file)?;
     let local = getfacl(&file)?;
     let report = fx.restore_all(&out).await?;
     assert_eq!(report.metadata_warnings.len(), 1, "{report:#?}");
     assert_eq!(getfacl(&file)?, local);
     let report = fx.restore(&out, None, None, true).await?;
     assert!(report.metadata_warnings.is_empty(), "{report:#?}");
-    assert!(!getfacl(&file)?.0.contains("1003"));
+    assert!(!getfacl(&file)?.0.contains("12347"));
     Ok(())
 }
 
@@ -96,18 +95,17 @@ async fn a_volume_without_posix_acls_gets_a_mode_that_opens_nothing() -> Result<
     let Some(fx) = backup()? else {
         return Ok(());
     };
-    let Some(volume) = std::env::var_os("BACKUP_TEST_NO_ACLS") else {
-        eprintln!("Skipping the ACL test: BACKUP_TEST_NO_ACLS names no volume");
+    let Some(volume) = acl_volume("BACKUP_TEST_NO_ACLS")? else {
         return Ok(());
     };
-    let other = TempRoot::new_in(Path::new(&volume))?;
+    let other = TempRoot::new_in(&volume)?;
     let probe = other.path().join("probe");
     fs::write(&probe, b"")?;
-    assert!(setfacl(&["-m", "u:1001:r--,m::r--"], &probe).is_err());
-    fx.put("file", b"closed to 1001")?;
+    assert!(setfacl(&["-m", "u:12345:r--,m::r--"], &probe).is_err());
+    fx.put("file", b"closed to 12345")?;
     let file = fx.src.join("file");
     set_mode(&file, 0o644)?;
-    setfacl(&["-m", "u:1001:---,m::r--"], &file)?;
+    setfacl(&["-m", "u:12345:---,m::r--"], &file)?;
     fx.run().await?;
 
     let out = other.path().join("out");
@@ -115,7 +113,7 @@ async fn a_volume_without_posix_acls_gets_a_mode_that_opens_nothing() -> Result<
     assert!(report.is_complete(), "{report:#?}");
     assert_eq!(report.metadata_warnings.len(), 1, "{report:#?}");
     let restored = fx.restored(&out, "file");
-    assert_eq!(fs::read(&restored)?, b"closed to 1001");
+    assert_eq!(fs::read(&restored)?, b"closed to 12345");
     assert_eq!(mode(&restored)? & 0o077, 0);
     Ok(())
 }
@@ -128,7 +126,7 @@ fn taking_a_posix_acl_away_leaves_the_mode() -> Result<()> {
     let Some(fx) = backup()? else {
         return Ok(());
     };
-    setfacl(&["-m", "u:1001:rwx,g::rwx,m::r-x"], &fx.src)?;
+    setfacl(&["-m", "u:12345:rwx,g::rwx,m::r-x"], &fx.src)?;
     setfacl(&["-d", "-m", "u::rwx,g::r-x,o::---"], &fx.src)?;
     let before = mode(&fx.src)?;
     let dir = File::open(&fx.src)?;
@@ -139,6 +137,6 @@ fn taking_a_posix_acl_away_leaves_the_mode() -> Result<()> {
     }
     assert_eq!(mode(&fx.src)?, before);
     let (access, default) = getfacl(&fx.src)?;
-    assert!(!access.contains("1001") && default.trim().is_empty());
+    assert!(!access.contains("12345") && default.trim().is_empty());
     Ok(())
 }

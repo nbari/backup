@@ -21,6 +21,14 @@ unsafe extern "C" {
     fn acl_delete_fd_np(fd: c_int, kind: c_int) -> c_int;
     #[cfg(target_os = "freebsd")]
     fn __acl_set_fd(fd: c_int, kind: c_int, acl: *mut Native) -> c_int;
+    #[cfg(all(test, target_os = "freebsd"))]
+    fn acl_strip_np(acl: *mut c_void, recalculate_mask: c_int) -> *mut c_void;
+    #[cfg(all(test, any(target_os = "macos", target_os = "freebsd")))]
+    fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
+    #[cfg(all(test, target_os = "macos"))]
+    fn acl_copy_int(buf: *const c_void) -> *mut c_void;
+    #[cfg(all(test, target_os = "macos"))]
+    fn acl_init(count: c_int) -> *mut c_void;
     #[cfg(target_os = "macos")]
     fn acl_size(acl: *mut c_void) -> isize;
     #[cfg(target_os = "macos")]
@@ -146,6 +154,76 @@ impl Acl {
     }
 }
 
+#[cfg(test)]
+impl Acl {
+    fn owned(acl: *mut c_void) -> io::Result<Self> {
+        NonNull::new(acl)
+            .map(Self)
+            .ok_or_else(io::Error::last_os_error)
+    }
+
+    fn give(&self, fd: BorrowedFd<'_>, kind: c_int) -> io::Result<()> {
+        // SAFETY: the borrowed fd and the ACL stay live through the call, which
+        // takes ownership of neither.
+        if unsafe { acl_set_fd_np(fd.as_raw_fd(), self.0.as_ptr(), kind) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+/// `ACL_TYPE_EXTENDED`.
+#[cfg(target_os = "macos")]
+const EXTENDED: c_int = 0x100;
+
+/// Give the entry a stored macOS ACL.
+#[cfg(all(test, target_os = "macos"))]
+pub(in super::super) fn give_macos(fd: BorrowedFd<'_>, value: &[u8]) -> io::Result<()> {
+    let external = acl_items::macos_to_external(value)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    // The call reads 32-bit numbers.
+    let external: Vec<u32> = external
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&word| u32::from_ne_bytes(word))
+        .collect();
+    // SAFETY: the buffer is a whole external ACL, whose count says how much of
+    // it is read, and the call keeps no pointer to it.
+    Acl::owned(unsafe { acl_copy_int(external.as_ptr().cast()) })?.give(fd, EXTENDED)
+}
+
+/// Take the ACL away: one without entries takes its place.
+#[cfg(all(test, target_os = "macos"))]
+pub(in super::super) fn take_macos(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: the call takes a count and returns an ACL of its own.
+    Acl::owned(unsafe { acl_init(1) })?.give(fd, EXTENDED)
+}
+
+/// `ACL_TYPE_NFS4`.
+#[cfg(target_os = "freebsd")]
+const NFS4: c_int = 4;
+
+/// Give the entry a stored `NFSv4` ACL.
+#[cfg(all(test, target_os = "freebsd"))]
+pub(in super::super) fn give_nfs4(fd: BorrowedFd<'_>, value: &[u8]) -> io::Result<()> {
+    acl_items::nfs4_to_freebsd(value)
+        .and_then(|entries| Native::of(&entries))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+        .give(fd, NFS4)
+}
+
+/// Take the ACL away: the one that the mode says takes its place.
+#[cfg(all(test, target_os = "freebsd"))]
+pub(in super::super) fn take_nfs4(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let Some(acl) = Acl::read(fd, NFS4)? else {
+        return Ok(());
+    };
+    // SAFETY: the ACL is live, and the call returns one of its own.
+    Acl::owned(unsafe { acl_strip_np(acl.0.as_ptr(), 0) })?.give(fd, NFS4)
+}
+
 const fn absent(errno: Option<c_int>) -> bool {
     matches!(errno, Some(libc::ENOENT | libc::ENOATTR))
 }
@@ -169,7 +247,6 @@ pub(in super::super) fn acls(
     fd: BorrowedFd<'_>,
     _directory: bool,
 ) -> (io::Result<Found>, io::Result<Found>) {
-    const EXTENDED: c_int = 0x100;
     let access = Acl::read(fd, EXTENDED).and_then(|acl| match acl {
         // No entry and no flag: it says nothing.
         Some(acl) => Ok(match acl.stored()? {
@@ -266,7 +343,6 @@ pub(in super::super) fn acls(
     fd: BorrowedFd<'_>,
     directory: bool,
 ) -> (io::Result<Found>, io::Result<Found>) {
-    const NFS4: c_int = 4;
     let access = |native, kind| {
         Acl::read(fd, native).and_then(|acl| match acl {
             Some(acl) if acl.nontrivial()? => Ok(Some((kind, acl.stored(kind)))),

@@ -66,4 +66,5 @@ jobs:
               chown ci "/mnt/$kind"
             done
             su -l ci -c 'cd backup && BACKUP_TEST_POSIX_ACLS=/mnt/acls BACKUP_TEST_NFS4_ACLS=/mnt/nfsv4acls BACKUP_TEST_NO_ACLS=/mnt/noacls \
+              BACKUP_TEST_REQUIRE_VOLUMES=1 \
               RUST_BACKTRACE=1 cargo test --locked --no-fail-fast'
