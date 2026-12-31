@@ -4377,3 +4377,58 @@ async fn a_directory_attribute_waits_for_the_only_pack_worker() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_changed_file_is_first_recognized_as_a_writer_file_on_reread() -> Result<()> {
+    let backup = PackBackup::new(1)?;
+    let path = backup.source()?.join("changed-source");
+    fs::write(&path, b"ordinary source contents to read first")?;
+    fs::File::open(&path)?.set_modified(std::time::SystemTime::now() + Duration::from_hours(1))?;
+    let opens = Arc::new(AtomicUsize::new(0));
+    let mut request = backup.request(None)?;
+    request.rehash = true;
+    let report = HOOKS
+        .scope(
+            Hooks {
+                after_first_scan: Some(Arc::new({
+                    let path = path.clone();
+                    move || {
+                        fs::write(
+                            &path,
+                            format!(
+                                "{} secret writer bytes",
+                                crate::format1::text::WRITER_PREFIX
+                            ),
+                        )?;
+                        Ok(())
+                    }
+                })),
+                source_opened: Some(Arc::new({
+                    let (path, opens) = (path.clone(), Arc::clone(&opens));
+                    move |opened| {
+                        if opened == path {
+                            opens.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    }
+                })),
+                ..Hooks::default()
+            },
+            run(request),
+        )
+        .await?;
+    assert_eq!(opens.load(Ordering::Relaxed), 2);
+    let log = fs::read_to_string(backup.root.path().join("pack-skipped_files.log"))?;
+    assert!(log.contains(&format!(
+        "Key cache left out: {}",
+        crate::utils::format::escaped_path(&path)
+    )));
+    let catalog = backup.catalog()?;
+    assert!(
+        !catalog
+            .restore_entries(report.version)?
+            .iter()
+            .any(|entry| entry.path == path)
+    );
+    Ok(())
+}

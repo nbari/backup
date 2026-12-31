@@ -472,21 +472,19 @@ async fn a_weak_content_hit_cannot_assert_a_new_acl() -> Result<()> {
 /// Asked of the system itself: no hook of the scan can miss an opening.
 #[tokio::test]
 async fn an_unchanged_file_is_not_opened() -> Result<()> {
-    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    use crate::engine::testing::watch_inode;
+    use rustix::fs::inotify::{ReadFlags, WatchFlags};
 
     let backup = private_backup()?;
     let path = backup.src.join("ordinary");
     fs::write(&path, b"longer than the first line of a key file")?;
     tokio::time::sleep(RACY_MARGIN + Duration::from_millis(50)).await;
     backup.run().await?;
-    let watch = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-    inotify::add_watch(&watch, &path, WatchFlags::OPEN)?;
-    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
-    let mut opened = || inotify::Reader::new(&watch, &mut buffer).next().is_ok();
+    let opened = watch_inode(&path, WatchFlags::OPEN, ReadFlags::OPEN)?;
     assert_eq!(backup.run().await?.read_files, 0);
-    assert!(!opened());
+    assert!(!opened()?);
     drop(File::open(&path)?);
-    assert!(opened());
+    assert!(opened()?);
     Ok(())
 }
 

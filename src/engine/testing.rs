@@ -400,8 +400,18 @@ pub(crate) fn record_test_contents(
 /// Watch the inode (including opens through aliases), not its directory.
 #[cfg(target_os = "linux")]
 pub(crate) fn writable_close(path: &Path) -> Result<impl Fn() -> Result<bool> + use<>> {
+    use rustix::fs::inotify::{ReadFlags, WatchFlags};
+    watch_inode(path, WatchFlags::CLOSE_WRITE, ReadFlags::CLOSE_WRITE)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn watch_inode(
+    path: &Path,
+    flags: rustix::fs::inotify::WatchFlags,
+    event: rustix::fs::inotify::ReadFlags,
+) -> Result<impl Fn() -> Result<bool> + use<>> {
     use rustix::{
-        fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags},
+        fs::inotify::{self, CreateFlags, Reader},
         io::Errno,
     };
     use std::mem::MaybeUninit;
@@ -416,13 +426,13 @@ pub(crate) fn writable_close(path: &Path) -> Result<impl Fn() -> Result<bool> + 
             watch => break watch?,
         }
     };
-    let wd = inotify::add_watch(&watch, path, WatchFlags::CLOSE_WRITE)?;
+    let wd = inotify::add_watch(&watch, path, flags)?;
     Ok(move || {
         let mut buf = [MaybeUninit::uninit(); 256];
         match Reader::new(&watch, &mut buf).next() {
-            Ok(event) => {
-                assert_eq!(event.wd(), wd);
-                assert!(event.events().contains(ReadFlags::CLOSE_WRITE));
+            Ok(found) => {
+                assert_eq!(found.wd(), wd);
+                assert!(found.events().contains(event));
                 Ok(true)
             }
             Err(Errno::AGAIN) => Ok(false),

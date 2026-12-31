@@ -13,12 +13,6 @@ use crate::format1::{
     sign::BackupId,
 };
 
-#[derive(Clone, Copy)]
-struct Placement {
-    position: u32,
-    run: PageRun,
-}
-
 pub(super) fn image(
     path: &Path,
     expected: (u64, blake3::Hash),
@@ -38,15 +32,7 @@ pub(super) fn image(
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    let mut by_piece = vec![Vec::new(); map.pieces().len()];
-    let mut position = 0;
-    for &run in map.runs() {
-        by_piece
-            .get_mut(usize::try_from(run.piece)?)
-            .context("Unknown mapped piece")?
-            .push(Placement { position, run });
-        position += u32::from(run.pages);
-    }
+    let by_piece = map.placements()?;
     let current = previous
         .map(|_| super::super::mark::open_image(current).map(|(file, _)| file))
         .transpose()?;
@@ -102,12 +88,12 @@ fn original<'a>(
 
 fn write_piece(
     output: &File,
-    runs: Vec<Placement>,
+    runs: Vec<(u32, PageRun)>,
     plain: &mut [u8],
     previous: Option<(&File, &PieceEvidence)>,
 ) -> Result<PieceEvidence> {
     let mut evidence = vec![None; plain.len() / PAGE];
-    for Placement { position, run } in runs {
+    for (position, run) in runs {
         let start = usize::from(run.first_slot);
         let end = start + usize::from(run.pages);
         let pages = plain

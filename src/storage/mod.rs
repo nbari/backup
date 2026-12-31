@@ -10,6 +10,7 @@
 //! destination, which its public key gives: two backups can be given one
 //! destination, and a machine that has only the mnemonic finds them there.
 
+pub(crate) mod format1;
 pub mod local;
 pub mod retention;
 pub mod s3;
@@ -174,11 +175,20 @@ pub enum ObjectKey {
     CatalogManifest(BlobDigest),
     /// The head of a publication: which catalog it is, and its tag.
     Head(Generation),
+    /// A checked locator under the format 1 heads directory.
+    Format1Head(format1::HeadPath),
+    /// The immutable format 1 marker.
+    Format1Marker,
     /// What tells that the destination is the one on record.
     Marker,
 }
 
 impl ObjectKey {
+    fn create_only(&self) -> bool {
+        self.encoding_digest().is_some()
+            || matches!(self, Self::Format1Head(_) | Self::Format1Marker)
+    }
+
     fn encoding_digest(&self) -> Option<BlobDigest> {
         match self {
             Self::Pack(hash, len) => Some(BlobDigest {
@@ -224,7 +234,8 @@ impl fmt::Display for ObjectKey {
                 write!(f, "catalog manifest {}", hex::encode(digest.hash))
             }
             Self::Head(generation) => write!(f, "head {generation}"),
-            Self::Marker => f.write_str("the destination marker"),
+            Self::Format1Head(path) => write!(f, "{}", path.printable()),
+            Self::Format1Marker | Self::Marker => f.write_str("the destination marker"),
         }
     }
 }

@@ -39,13 +39,20 @@ ID and the marker, then tests a head at its canonical path. The manifest
 target uses selector 0 for the stored envelope, 1 for a names map and 2 for
 a content map. It recomputes the manifest hash for envelope mutations so
 they can reach framing checks. The dedicated names and content map targets
-take the raw map bytes without a selector. Successful parses must round-trip.
+take the raw map bytes without a selector. The object-name target checks the
+canonical spelling of an accepted locator. The piece input prefixes the
+backup ID, the piece key and the expected two-byte page count. Successful
+parses must round-trip where the format is canonical.
 
 ```sh
 export CARGO_BUILD_JOBS=6 CARGO_INCREMENTAL=0
-for target in marker head manifest names_map content_map; do
+for target in marker head manifest names_map content_map piece object_name; do
   mkdir -p "fuzz/corpus/$target"
   cp "fuzz/seeds/$target/"* "fuzz/corpus/$target/"
-  cargo +nightly fuzz run "$target" -- -max_total_time=60 -max_len=22000
+  case "$target" in
+    piece) max_len=256000 ;;
+    *) max_len=22000 ;;
+  esac
+  cargo +nightly fuzz run "$target" -- -max_total_time=60 -max_len="$max_len"
 done
 ```

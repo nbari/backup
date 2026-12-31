@@ -14,6 +14,7 @@ use super::{
     sign::BackupId,
 };
 
+const MAGIC: &[u8] = b"backupP\0";
 const HEADER: &[u8] = b"backupP\0\x03";
 const _: () = assert!(HEADER.len() as u64 == PIECE_HEADER_LEN);
 
@@ -56,8 +57,10 @@ impl PieceRecord {
     pub fn open_piece(&self, stored: &[u8], backup: &BackupId, scratch: &Path) -> io::Result<File> {
         self.verify_bytes(stored)?;
         let body = stored
-            .strip_prefix(HEADER)
-            .ok_or_else(|| invalid("piece header"))?;
+            .strip_prefix(MAGIC)
+            .ok_or_else(|| invalid("piece magic"))?
+            .strip_prefix(&[3])
+            .ok_or_else(|| invalid("piece format"))?;
         let length = StreamLength::from_sealed(body.len() as u64)?;
         let output = u64::from(self.pages()) * u64::from(PAGE_SIZE);
         let (file, len) = InnerFrame::open(
@@ -129,7 +132,7 @@ mod tests {
             .open_piece(&wire, &backup, dir.path())
             .err()
             .context("Invalid piece header accepted")?;
-        assert_eq!(error.to_string(), "piece header");
+        assert_eq!(error.to_string(), "piece magic");
         Ok(())
     }
 }

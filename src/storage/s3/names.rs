@@ -71,7 +71,8 @@ impl Root {
                 hex::encode(digest.hash),
             ),
             ObjectKey::Head(generation) => format!("{root}{HEADS}{generation}"),
-            ObjectKey::Marker => format!("{root}{MARKER}"),
+            ObjectKey::Format1Head(path) => format!("{root}{}", path.as_str()),
+            ObjectKey::Format1Marker | ObjectKey::Marker => format!("{root}{MARKER}"),
         }
     }
 

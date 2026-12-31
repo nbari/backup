@@ -28,6 +28,8 @@ use crate::{
 };
 
 pub(super) use mark::SCHEMA;
+#[cfg(test)]
+pub(crate) use publication::SEALING_FAILS;
 pub use publication::{
     Baseline, BaselineBinding, BaselineData, BaselineExport, CheckedPublication,
     PublicationRequest, StagedPiece,
@@ -71,6 +73,7 @@ trait FormatRows {
     fn floor(&self, table: &str) -> Result<i64>;
 }
 
+#[cfg(test)]
 const PUBLICATIONS: &str = "
     CREATE TEMP TABLE ImagePublications(
         gen INTEGER PRIMARY KEY,image_commitment BLOB,parent BLOB,
@@ -91,7 +94,11 @@ fn stage_working(db: &Connection, backup: &[u8; 32]) -> Result<super::format1::S
         "Image backup ID differs from the catalog"
     );
     db.execute_batch(WORKING_ROWS)?;
-    db.execute_batch(PUBLICATIONS)?;
+    db.execute_batch(
+        "CREATE TEMP VIEW ImagePublications AS
+         SELECT gen,image_commitment,parent,latest_version,published_at,term,epoch
+         FROM main.Format1Publications WHERE acknowledged",
+    )?;
     Ok(state)
 }
 
@@ -312,7 +319,13 @@ impl SqliteCatalog {
                 private_expiry,
             } = build.attempt(append, mark.private_expiry())?;
             let revision = mark.checked_revision(rebuilt, private_expiry)?;
-            let checked = check(build.db, &files, fingerprints, revision)?;
+            // The images were checked. A local failure of what follows (no
+            // space to seal them) says nothing against them: they stay
+            // current, for the next destination and the next run.
+            let checked = match check(build.db, &files, fingerprints, revision) {
+                Err(error) if !local_error(&error) => return Err(error),
+                checked => checked,
+            };
             Ok((fingerprints, rebuilt, revision, checked))
         };
         let (fingerprints, rebuilt, revision, checked) = retry_mismatch(&files, carry, attempt)?;
@@ -336,7 +349,7 @@ impl SqliteCatalog {
             content: files.built(ImageKind::Content, content, content_rebuilt),
             revision: revision.number,
         };
-        Ok((pair, checked))
+        Ok((pair, checked?))
     }
 }
 

@@ -110,3 +110,17 @@ path = "fuzz_targets/content_map.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "object_name"
+path = "fuzz_targets/object_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "piece"
+path = "fuzz_targets/piece.rs"
+test = false
+doc = false
+bench = false

@@ -359,7 +359,8 @@ impl LocalStore {
                 hex::encode(digest.hash),
             ),
             ObjectKey::Head(generation) => (vec![HEADS_DIR.to_string()], generation.to_string()),
-            ObjectKey::Marker => (Vec::new(), MARKER_NAME.to_string()),
+            ObjectKey::Format1Head(path) => path.components(),
+            ObjectKey::Format1Marker | ObjectKey::Marker => (Vec::new(), MARKER_NAME.to_string()),
         }
     }
 
@@ -880,7 +881,7 @@ impl BlobStore for LocalStore {
     /// in place: a put whose caller is dropped meanwhile still goes through or
     /// leaves nothing, while the guard is held.
     async fn put_spooled(&self, key: &ObjectKey, blob: &Spooled) -> Result<()> {
-        if key.encoding_digest().is_some() {
+        if key.create_only() {
             bail!("{key} must be created with create_spooled");
         }
         let (components, name) = Self::components(key);
@@ -2610,6 +2611,110 @@ fn sync_directory(directory: &Path) -> Result<()> {
 /// opposed to a sync that failed.
 fn cannot_be_asked_of_a_directory(err: &io::Error) -> bool {
     matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+}
+
+impl LocalStore {
+    pub(super) async fn format1_entries(
+        &self,
+        prefix: &str,
+        before: Option<&super::format1::Entry>,
+        limit: usize,
+    ) -> Result<Vec<super::format1::Entry>> {
+        let prefix = prefix.to_owned();
+        let before = before.cloned();
+        self.blocking(move |store| {
+            let Some(root) = store.open_root_to_read()? else {
+                return Ok(Vec::new());
+            };
+            let components: Vec<_> = prefix.split('/').map(str::to_owned).collect();
+            let path = store.path_for_components(&components);
+            let mut fd = root;
+            for component in &components {
+                fd = match open_directory_below(&fd, component.as_str()) {
+                    Ok(next) => next,
+                    Err(Errno::NOENT) if prefix == "heads" => return Ok(Vec::new()),
+                    Err(err) => return Err(directory_error("open", &path, err)),
+                };
+            }
+            format1_window(&fd, &path, Some(&prefix), before.as_ref(), limit)
+        })
+        .await
+    }
+
+    pub(super) async fn format1_namespace_exists(&self) -> Result<bool> {
+        self.blocking(move |store| {
+            let (base, _) = store.open_base()?;
+            let name = store.root.file_name().context("Invalid backup namespace")?;
+            match rustix::fs::statat(&base, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Ok(true),
+                Err(Errno::NOENT) => Ok(false),
+                Err(err) => Err(entry_error("look at", &store.root, err)),
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn format1_namespaces(
+        &self,
+        before: Option<&super::format1::Entry>,
+        limit: usize,
+    ) -> Result<Vec<super::format1::Entry>> {
+        let before = before.cloned();
+        self.blocking(move |store| {
+            let (fd, path) = store.open_base()?;
+            format1_window(&fd, path, None, before.as_ref(), limit)
+        })
+        .await
+    }
+}
+
+fn format1_window(
+    fd: &OwnedFd,
+    path: &Path,
+    prefix: Option<&str>,
+    before: Option<&super::format1::Entry>,
+    limit: usize,
+) -> Result<Vec<super::format1::Entry>> {
+    use super::format1::{Entry, Window, namespace_name};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut window = Window::new(before, limit);
+    let unreadable = |err| directory_error("list", path, err);
+    for item in rustix::fs::Dir::read_from(fd).map_err(unreadable)? {
+        let item = item.map_err(unreadable)?;
+        let name = item.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let Ok(text) = name.to_str() else {
+            if let Some(prefix) = prefix {
+                let child = std::ffi::OsStr::from_bytes(name.to_bytes());
+                window.add(Entry {
+                    path: format!("{prefix}/{}", escaped_path(Path::new(child))),
+                    directory: false,
+                    unreadable: true,
+                });
+            }
+            continue;
+        };
+        if prefix.is_none() && !namespace_name(text) {
+            continue;
+        }
+        let directory = item.file_type() == FileType::Directory
+            || (item.file_type() == FileType::Unknown
+                && rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                }));
+        if prefix.is_none() && !directory {
+            continue;
+        }
+        window.add(Entry {
+            path: prefix.map_or_else(|| text.to_owned(), |prefix| format!("{prefix}/{text}")),
+            directory,
+            unreadable: false,
+        });
+    }
+    Ok(window.finish())
 }
 
 #[cfg(test)]

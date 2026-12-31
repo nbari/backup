@@ -58,6 +58,8 @@ CREATE TABLE Format1State (
     epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295),
     writer_digest BLOB NOT NULL CHECK (length(writer_digest) = 32),
     open_ident BLOB REFERENCES SessionIdents(ident),
+    seen_gen INTEGER NOT NULL DEFAULT 0 CHECK (seen_gen BETWEEN 0 AND 4611686018427387904),
+    outranked INTEGER NOT NULL DEFAULT 0 CHECK (outranked IN (0, 1)),
     changing_recipient INTEGER REFERENCES Recipients(recipient_id) CHECK (changing_recipient > 0),
     changing_certificate BLOB CHECK (length(changing_certificate) = 32),
     CHECK ((changing_recipient IS NULL) = (changing_certificate IS NULL))

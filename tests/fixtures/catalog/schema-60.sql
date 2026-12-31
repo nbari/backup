@@ -659,6 +659,8 @@ CREATE TABLE Format1State (
     epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295),
     writer_digest BLOB NOT NULL CHECK (length(writer_digest) = 32),
     open_ident BLOB REFERENCES SessionIdents(ident),
+    seen_gen INTEGER NOT NULL DEFAULT 0 CHECK (seen_gen BETWEEN 0 AND 4611686018427387904),
+    outranked INTEGER NOT NULL DEFAULT 0 CHECK (outranked IN (0, 1)),
     changing_recipient INTEGER REFERENCES Recipients(recipient_id) CHECK (changing_recipient > 0),
     changing_certificate BLOB CHECK (length(changing_certificate) = 32),
     CHECK ((changing_recipient IS NULL) = (changing_certificate IS NULL))
@@ -683,3 +685,52 @@ CREATE TABLE SessionWraps (
 CREATE INDEX idx_sessionwraps_recipient ON SessionWraps(recipient_id);
 
 CREATE UNIQUE INDEX idx_keys_legacy_ident ON Keys(ident) WHERE session_id IS NULL;
+
+CREATE TABLE Format1Publications (
+    gen INTEGER PRIMARY KEY CHECK (gen BETWEEN 1 AND 4611686018427387904),
+    term INTEGER NOT NULL CHECK (term BETWEEN 1 AND 4294967295),
+    term_salt BLOB NOT NULL CHECK (length(term_salt) = 32),
+    epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295),
+    parent BLOB NOT NULL CHECK (length(parent) = 32),
+    published_at INTEGER NOT NULL,
+    latest_version INTEGER CHECK (latest_version >= 0),
+    image_commitment BLOB CHECK (length(image_commitment) = 32),
+    acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (0, 1)),
+    CHECK ((latest_version IS NULL) = (image_commitment IS NULL)),
+    CHECK (NOT acknowledged OR image_commitment IS NOT NULL)
+) STRICT;
+
+CREATE TABLE Format1PublicationHeads (
+    dest_id INTEGER NOT NULL REFERENCES Destinations(dest_id) ON DELETE CASCADE,
+    gen INTEGER NOT NULL REFERENCES Format1Publications(gen),
+    head BLOB CHECK (length(head) = 8956),
+    head_hash BLOB NOT NULL CHECK (length(head_hash) = 32),
+    manifest_hash BLOB CHECK (length(manifest_hash) = 32),
+    manifest_len INTEGER CHECK (manifest_len BETWEEN 114 AND 1099511627776),
+    baseline_hash BLOB CHECK (length(baseline_hash) = 32),
+    stage TEXT UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'acknowledged', 'cancelled')),
+    sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
+    PRIMARY KEY (dest_id, gen),
+    CHECK ((stage IS NULL) = (head IS NULL) AND (stage IS NULL) = (baseline_hash IS NULL)),
+    CHECK ((manifest_hash IS NULL) = (manifest_len IS NULL)),
+    CHECK (state != 'pending' OR stage IS NOT NULL),
+    CHECK (stage IS NULL OR manifest_hash IS NOT NULL),
+    CHECK (state != 'cancelled' OR (sent = (manifest_hash IS NOT NULL) AND stage IS NULL))
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX idx_format1_pending ON Format1PublicationHeads(dest_id) WHERE state='pending';
+
+CREATE TABLE Format1PublicationPieces (
+    dest_id INTEGER NOT NULL,
+    gen INTEGER NOT NULL,
+    hash BLOB NOT NULL CHECK (length(hash) = 32),
+    len INTEGER NOT NULL CHECK (len BETWEEN 25 AND 2097152),
+    staged INTEGER NOT NULL CHECK (staged IN (0, 1)),
+    PRIMARY KEY (dest_id, gen, hash),
+    FOREIGN KEY (dest_id, gen) REFERENCES Format1PublicationHeads(dest_id, gen) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE Format1Removals (
+    recipient_id INTEGER PRIMARY KEY REFERENCES Recipients(recipient_id) ON DELETE CASCADE,
+    epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295)
+) STRICT;

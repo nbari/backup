@@ -328,6 +328,109 @@ fn check(
     }
 }
 
+impl S3Store {
+    pub(in crate::storage) async fn format1_entries(
+        &self,
+        directory: &str,
+        before: Option<&crate::storage::format1::Entry>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::storage::format1::Entry>> {
+        use crate::storage::format1::{Entry, Window};
+
+        let root = self.root().as_str();
+        let prefix = format!("{root}{directory}/");
+        let mut window = Window::new(before, limit);
+        self.list_names::<anyhow::Error>(&prefix, self.inner.policy.page, &"head names", |entry| {
+            let path = entry
+                .key
+                .strip_prefix(root)
+                .ok_or_else(|| anyhow::anyhow!("Invalid head listing"))?;
+            let entry = if directory == "heads" {
+                let rest = entry
+                    .key
+                    .strip_prefix(&prefix)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid head listing"))?;
+                match rest.split_once('/') {
+                    Some((first, _)) if !first.is_empty() => Entry {
+                        path: format!("{directory}/{first}"),
+                        directory: true,
+                        unreadable: false,
+                    },
+                    _ => Entry {
+                        path: path.to_owned(),
+                        directory: false,
+                        unreadable: false,
+                    },
+                }
+            } else {
+                Entry {
+                    path: path.to_owned(),
+                    directory: false,
+                    unreadable: false,
+                }
+            };
+            window.add(entry);
+            Ok(())
+        })
+        .await?;
+        Ok(window.finish())
+    }
+
+    pub(in crate::storage) async fn format1_namespace_exists(&self) -> anyhow::Result<bool> {
+        let mut exists = false;
+        self.list_names::<anyhow::Error>(
+            self.root().as_str(),
+            self.inner.policy.page,
+            &"backup namespace",
+            |_| {
+                exists = true;
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(exists)
+    }
+
+    pub(in crate::storage) async fn format1_namespaces(
+        &self,
+        before: Option<&crate::storage::format1::Entry>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::storage::format1::Entry>> {
+        use crate::storage::format1::{Entry, Window, namespace_name};
+
+        let root = self.root().as_str().trim_end_matches('/');
+        let prefix = root.rsplit_once('/').map_or("", |(prefix, _)| prefix);
+        let prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}/")
+        };
+        let mut window = Window::new(before, limit);
+        self.list_names::<anyhow::Error>(
+            &prefix,
+            self.inner.policy.page,
+            &"backup namespaces",
+            |entry| {
+                if let Some((name, _)) = entry
+                    .key
+                    .strip_prefix(&prefix)
+                    .and_then(|path| path.split_once('/'))
+                    && namespace_name(name)
+                {
+                    window.add(Entry {
+                        path: name.to_owned(),
+                        directory: true,
+                        unreadable: false,
+                    });
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(window.finish())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::proof_xml::mixed_content;

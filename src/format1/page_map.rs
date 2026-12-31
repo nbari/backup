@@ -245,6 +245,21 @@ impl PageMap {
         &self.runs
     }
 
+    pub(crate) fn placements(&self) -> io::Result<Vec<Vec<(u32, PageRun)>>> {
+        let mut pieces = reserved(u32::try_from(self.pieces.len()).map_err(io::Error::other)?)?;
+        pieces.resize_with(self.pieces.len(), Vec::new);
+        let mut position = 0;
+        for &run in &self.runs {
+            let placements = pieces
+                .get_mut(run.piece as usize)
+                .ok_or_else(|| invalid("invalid piece placement"))?;
+            placements.try_reserve(1).map_err(io::Error::other)?;
+            placements.push((position, run));
+            position += u32::from(run.pages);
+        }
+        Ok(pieces)
+    }
+
     pub(crate) fn same_map(&self, other: &Self) -> bool {
         self.pages == other.pages
             && self.digest == other.digest

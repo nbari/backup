@@ -572,7 +572,7 @@ fn compaction_crash_child() -> Result<()> {
 }
 
 #[test]
-fn local_sealing_error_keeps_the_pair_unchecked_and_does_not_retry() -> Result<()> {
+fn local_sealing_error_keeps_the_checked_pair_and_does_not_retry() -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
     for first_mismatch in [false, true] {
@@ -609,7 +609,7 @@ fn local_sealing_error_keeps_the_pair_unchecked_and_does_not_retry() -> Result<(
             Some(libc::ENOSPC)
         );
         assert_eq!(attempts, 1 + usize::from(first_mismatch));
-        assert!(!p.f.current()?);
+        assert!(p.f.current()?);
         for (path, inode) in paths.into_iter().zip(preserved) {
             assert_eq!(fs::metadata(path)?.ino(), inode?);
         }

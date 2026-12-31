@@ -270,7 +270,7 @@ impl<W: Copy> AdmittedHead<'_, W> {
     }
 
     #[must_use]
-    pub(super) fn warning(&self) -> W {
+    pub(crate) fn warning(&self) -> W {
         self.warning
     }
 
@@ -321,6 +321,10 @@ impl<W: Copy> AdmittedHead<'_, W> {
         if !founder.identity()?.backup().matches(self.backup()) {
             return Err(Error::Binding);
         }
+        self.check_founder_tag(founder)
+    }
+
+    pub(super) fn check_founder_tag(&self, founder: &FounderRoot) -> Result<()> {
         founder_tag(self.as_bytes(), &signed_message(self.as_bytes())?, founder)
     }
 
@@ -372,6 +376,20 @@ impl<'a, W: Copy> SelectedHead<'a, W> {
             return Err(Error::Wire("head commitment"));
         }
         Ok(Self { head })
+    }
+
+    pub(crate) fn from_selected(
+        wire: &'a [u8],
+        path: &str,
+        marker: &Marker,
+        warning: W,
+    ) -> Result<Self> {
+        Ok(Self {
+            head: AdmittedHead {
+                fields: fields(wire, path, marker)?,
+                warning,
+            },
+        })
     }
 
     #[must_use]
@@ -492,15 +510,21 @@ fn tag_proof<'a>(
     wire: &'a [u8],
     marker: &Marker,
     authority: &Authority<'_>,
+    operation: Operation,
 ) -> Result<Option<TagEvidence<'a>>> {
+    let message = signed_message(wire)?;
     let writer = match authority {
         Authority::Public | Authority::Browse(_) => return Ok(None),
         Authority::Founder(root) => {
-            if !root
-                .identity()?
-                .backup()
-                .matches(marker.identity().backup())
-            {
+            if operation == Operation::Strict {
+                if !root
+                    .identity()?
+                    .backup()
+                    .matches(marker.identity().backup())
+                {
+                    return Err(Error::Binding);
+                }
+            } else if !marker.identity().matches_words(root)? {
                 return Err(Error::Binding);
             }
             None
@@ -515,7 +539,6 @@ fn tag_proof<'a>(
             Some(*writer)
         }
     };
-    let message = signed_message(wire)?;
     let term = message.term()?;
     let salt = message.salt()?;
     let writer_key = field::<PUBLIC_LEN>(wire, HEAD_WRITER_OFFSET)?;
@@ -582,7 +605,7 @@ pub fn inspect<'a>(
     operation: Operation,
 ) -> Inspection<'a> {
     let structural = fields(wire, path, marker);
-    let tag = tag_proof(wire, marker, &authority);
+    let tag = tag_proof(wire, marker, &authority, operation);
     let certificate =
         signed_message(wire).and_then(|message| marker.identity().verify_term(&message));
     let admission = structural.and_then(|fields| {

@@ -113,6 +113,13 @@ impl CheckedPublication {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many publications are sealed before one finds no space.
+    pub(crate) static SEALING_FAILS: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn seal(
     working: &Connection,
     files: &Files,
@@ -120,6 +127,13 @@ pub(super) fn seal(
     revision: Revision,
     request: &PublicationRequest<'_>,
 ) -> Result<CheckedPublication> {
+    #[cfg(test)]
+    if let Some(left) = SEALING_FAILS.get() {
+        SEALING_FAILS.set(left.checked_sub(1));
+        if left == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+    }
     seal_with(
         working,
         files,

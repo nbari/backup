@@ -297,6 +297,24 @@ impl FounderIdentity {
         })
     }
 
+    pub(super) fn from_marker_keys(
+        signing: &[u8; PUBLIC_LEN],
+        recipient: &[u8; super::kem::PUBLIC_LEN],
+    ) -> Result<Self> {
+        Self::parse(
+            &BackupId::derive_wire(signing, recipient),
+            signing,
+            recipient,
+        )
+    }
+
+    pub(super) fn matches_words(&self, founder: &FounderRoot) -> Result<bool> {
+        let ed = EdSigningKey::from_bytes(founder.founder_ed_seed()?.bytes()).verifying_key();
+        let (_, marker_ed) = self.signing.as_bytes().split_at(ML_PUBLIC_LEN);
+        Ok(bool::from(marker_ed.ct_eq(ed.as_bytes()))
+            && self.recipient.as_bytes() == founder.recipient_root().recipient_key()?.as_bytes())
+    }
+
     #[must_use]
     pub fn backup(&self) -> &BackupId {
         &self.backup

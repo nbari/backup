@@ -190,7 +190,7 @@ impl S3Store {
 
 /// Whether `key` may be written over.
 pub(super) fn replaceable(key: &ObjectKey) -> Result<()> {
-    if key.encoding_digest().is_some() {
+    if key.create_only() {
         bail!("{key} is only ever created at an S3 destination, never written over");
     }
     Ok(())

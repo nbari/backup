@@ -423,3 +423,48 @@ fn versions_restore_the_content_sealed_for_each_scan() -> Result<()> {
     pack.claims.release();
     Ok(())
 }
+
+#[test]
+fn resealing_leaves_a_writer_file_out_before_using_any_matching_chunk() -> Result<()> {
+    let dir = TempRoot::new()?;
+    let (sealing, recipients) = sealing(dir.path(), &StaticSecret::from([42; 32]));
+    let path = dir.path().join("changed-source");
+    let mut scanned = vec![b'x'; 2 * CHUNK_LEN];
+    let id = blake3_keyed_bytes(&scanned, &sealing.naming_key);
+    let catalog = SqliteCatalog::initialize(&dir.path().join("catalog"))?;
+    let (_, manifest) = sealing.chunk_opened(
+        scanned.as_slice(),
+        &gear_table(&sealing.naming_key),
+        |_, _| Ok(()),
+        &AtomicBool::default(),
+    )??;
+    catalog.record_content(&id, scanned.len() as u64, manifest)?;
+
+    let prefix = crate::format1::text::WRITER_PREFIX.as_bytes();
+    scanned
+        .get_mut(..prefix.len())
+        .context("Missing prefix")?
+        .copy_from_slice(prefix);
+    fs::write(&path, &scanned)?;
+    let (pool, mut packs) = PackPool::new(sealing.scratch.clone(), recipients, 1, 1);
+    let mut worker = pool.checkout().context("No pack worker available")?;
+    let mut asked = 0;
+    assert!(matches!(
+        sealing.reseal(
+            &path,
+            &id,
+            &catalog,
+            |_| {
+                asked += 1;
+                Ok(true)
+            },
+            &mut worker,
+            || Ok(())
+        )?,
+        Resealed::Changed
+    ));
+    assert_eq!(asked, 0);
+    worker.finish()?;
+    assert!(packs.try_recv().is_err());
+    Ok(())
+}

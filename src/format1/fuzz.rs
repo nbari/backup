@@ -293,10 +293,16 @@ pub fn manifest(input: &[u8]) {
                 term,
                 epoch,
             };
-            if let Ok(envelope) = Envelope::parse(wire, binding, extent) {
-                let mut round_trip = Vec::new();
-                assert!(envelope.encode(&mut round_trip).is_ok());
-                assert_eq!(round_trip, wire);
+            let slice = Envelope::parse(wire, binding, extent);
+            let spooled = crate::storage::spool::Spooled::of(wire.to_vec());
+            let stored = Envelope::from_spooled(&spooled, binding, extent);
+            assert_eq!(slice.is_ok(), stored.is_ok());
+            if let (Ok(slice), Ok(stored)) = (slice, stored) {
+                for envelope in [slice, stored] {
+                    let mut round_trip = Vec::new();
+                    assert!(envelope.encode(&mut round_trip).is_ok());
+                    assert_eq!(round_trip, wire);
+                }
             }
         }
         _ => {}
@@ -319,5 +325,50 @@ fn page_map(wire: &[u8], kind: super::page_map::MapKind) {
         let mut round_trip = Zeroizing::new(Vec::new());
         assert!(map.encode(&mut *round_trip).is_ok());
         assert!(round_trip.as_slice() == wire);
+    }
+}
+
+pub fn object_name(input: &[u8]) {
+    use super::object_name::{ArchiveName, HeadName, TermDirectory};
+
+    if let Ok(input) = std::str::from_utf8(input) {
+        if let Ok(name) = ArchiveName::parse(input) {
+            assert_eq!(name.to_string(), input);
+        }
+        if let Ok(name) = HeadName::parse(input) {
+            assert_eq!(name.to_string(), input);
+        }
+        if let Ok(name) = TermDirectory::parse(input) {
+            assert_eq!(name.to_string(), input);
+        }
+    }
+}
+
+pub fn piece(input: &[u8], scratch: &Path) {
+    use super::page_map::PieceRecord;
+
+    let Some((backup, tail)) = input.split_first_chunk::<32>() else {
+        return;
+    };
+    let Some((key, tail)) = tail.split_first_chunk::<32>() else {
+        return;
+    };
+    let Some((count, wire)) = tail.split_first_chunk::<2>() else {
+        return;
+    };
+    let Ok(backup) = BackupId::parse(backup) else {
+        return;
+    };
+    let Ok(key) = PieceKey::parse(key) else {
+        return;
+    };
+    let pages = u16::from_be_bytes(*count);
+    if let Ok(piece) = PieceRecord::new(blake3::hash(wire), wire.len() as u64, pages, key)
+        && let Ok(plain) = piece.open_piece(wire, &backup, scratch)
+    {
+        assert_eq!(
+            plain.metadata().map(|meta| meta.len()).ok(),
+            Some(u64::from(pages) * u64::from(super::page_map::PAGE_SIZE))
+        );
     }
 }

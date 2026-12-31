@@ -4,6 +4,7 @@ pub mod create;
 pub(crate) mod destination;
 pub mod edit;
 pub mod export;
+pub mod format1;
 pub mod lock;
 pub(crate) mod ownership;
 // The run starts building packs in a later step.
@@ -35,7 +36,9 @@ pub(crate) mod write;
 
 /// Why an entry directly in the configuration directory is reserved.
 fn reserved_work_name(name: &[u8]) -> Option<&'static str> {
-    if scratch::is_scratch_name(name) {
+    if name.starts_with(format1::stage::PREFIX.as_bytes()) {
+        Some("Private catalog publication left out")
+    } else if scratch::is_scratch_name(name) {
         Some("Scratch left out")
     } else if name
         .strip_prefix(b".")

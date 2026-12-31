@@ -322,6 +322,10 @@ fn term_change_survives_a_stop_after_replacing_the_key_file() -> Result<()> {
     refusal(session.propose(&pack, &[f.dest]), FINISH_TERM)?;
     refusal(session.begin_pack(Vec::new()), FINISH_TERM)?;
 
+    refusal(
+        writer.note_seen_generation(Generation::new(800)?),
+        FINISH_TERM,
+    )?;
     let resumed = f.writer()?;
     assert_eq!(resumed.credential()?.term().get(), 2);
     assert_eq!(resumed.epoch()?.get(), 2);
@@ -393,9 +397,22 @@ fn first_generation_of_a_new_term_is_above_all_published_and_seen_generations() 
         writer.remove_recipient(id, Some(issue(2, 2, 61)?)),
         generation_error,
     )?;
+    writer.note_seen_generation(Generation::new(66)?)?;
+    let reserved = writer.reserve_publication(35)?;
+    assert_eq!(reserved.generation.get(), 67);
+    refusal(
+        writer.remove_recipient(id, Some(issue(2, 2, 67)?)),
+        generation_error,
+    )?;
+    writer.note_seen_generation(Generation::new(74)?)?;
+    writer.note_seen_generation(Generation::new(71)?)?;
+    refusal(
+        writer.remove_recipient(id, Some(issue(2, 2, 74)?)),
+        generation_error,
+    )?;
     assert_eq!(writer.credential()?.term().get(), 1);
     assert_eq!(
-        writer.remove_recipient(id, Some(issue(2, 2, 62)?))?.get(),
+        writer.remove_recipient(id, Some(issue(2, 2, 75)?))?.get(),
         2
     );
     assert_eq!(
@@ -404,7 +421,7 @@ fn first_generation_of_a_new_term_is_above_all_published_and_seen_generations() 
             .certificate()
             .first_generation()
             .get(),
-        62
+        75
     );
     Ok(())
 }

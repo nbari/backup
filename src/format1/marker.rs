@@ -31,6 +31,23 @@ impl Marker {
     /// # Errors
     /// Refuses the wrong length, magic, format, suites or pinned identity.
     pub fn parse(input: &[u8], pinned: &BackupId) -> Result<Self> {
+        let (destination, signing, recipient) = Self::fields(input)?;
+        Ok(Self::new(
+            destination,
+            FounderIdentity::parse(pinned, signing, recipient)?,
+        ))
+    }
+
+    pub(crate) fn fallback(input: &[u8], founder: &super::tree::FounderRoot) -> Result<Self> {
+        let (destination, signing, recipient) = Self::fields(input)?;
+        let identity = FounderIdentity::from_marker_keys(signing, recipient)?;
+        if !identity.matches_words(founder)? {
+            return Err(Error::Binding);
+        }
+        Ok(Self::new(destination, identity))
+    }
+
+    fn fields(input: &[u8]) -> Result<(DestinationId, &[u8; 1984], &[u8; 1216])> {
         let input: &[u8; MARKER_LEN] = bytes(input)?;
         if field::<8>(input, 0)? != MAGIC {
             return Err(Error::Wire("invalid destination marker magic"));
@@ -41,13 +58,10 @@ impl Marker {
         if *field::<2>(input, 9)? != SUITES {
             return Err(Error::Wire("The destination marker suite is unsupported."));
         }
-        Ok(Self::new(
+        Ok((
             DestinationId::parse(field::<16>(input, 11)?)?,
-            FounderIdentity::parse(
-                pinned,
-                field::<1984>(input, 27)?,
-                field::<1216>(input, 2011)?,
-            )?,
+            field(input, 27)?,
+            field(input, 2011)?,
         ))
     }
 

@@ -166,7 +166,7 @@ impl Format1Writer<'_> {
                     removal_role(tx, id)? == Role::Reader,
                     "Removing a co-owner requires the next certified term"
                 );
-                mark_removing(tx, id)?;
+                mark_removing(tx, id, state.epoch.next()?)?;
                 rotate(tx, state, &self.credential, None)
             });
         };
@@ -174,7 +174,7 @@ impl Format1Writer<'_> {
         self.catalog.ensure_writer_lock(self.lock)?;
         let mut db = self.catalog.pool.get()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let state = State::require(&tx)?;
+        let state = State::require(&tx)?.require_unblocked()?;
         ensure!(
             state.matches(&self.credential),
             "Format 1 writer term has changed"
@@ -217,8 +217,12 @@ fn removal_role(db: &Connection, id: i64) -> Result<Role> {
     recipient_role(role)
 }
 
-fn mark_removing(tx: &Transaction<'_>, id: i64) -> Result<()> {
+fn mark_removing(tx: &Transaction<'_>, id: i64, epoch: Epoch) -> Result<()> {
     tx.execute("DELETE FROM SessionWraps WHERE recipient_id=?1", [id])?;
+    tx.execute(
+        "INSERT INTO Format1Removals VALUES(?1,?2)",
+        params![id, epoch.get()],
+    )?;
     tx.execute(
         "UPDATE Recipients SET state='removing',slot=NULL,name=NULL WHERE recipient_id=?1",
         [id],
@@ -244,12 +248,9 @@ fn validate_replacement(
             && new.first > state.first,
         "The replacement writer needs the next term, a fresh salt and a later first generation"
     );
-    let latest: i64 = db.query_one(
-        "SELECT max(COALESCE((SELECT max(gen) FROM Publications),0),
-                    COALESCE((SELECT max(floor_gen) FROM Destinations),0))",
-        [],
-        |row| row.get(0),
-    )?;
+    let latest: i64 = db.query_one(super::publications::GENERATION_HIGHWATER, [], |row| {
+        row.get(0)
+    })?;
     ensure!(
         new.first.get() > u64::try_from(latest)?,
         "The replacement writer must start after every publication and destination floor"
@@ -269,7 +270,7 @@ pub(super) fn finish_term(
         "{FINISH_TERM}"
     );
     let new = validate_replacement(tx, state, id, next)?;
-    mark_removing(tx, id)?;
+    mark_removing(tx, id, state.epoch.next()?)?;
     rotate(tx, new, next, None)
 }
 
@@ -347,6 +348,18 @@ pub(super) fn check(db: &Connection, initialized: bool) -> Result<()> {
         RecipientKey::parse(row.get_ref(1)?.as_blob()?)?;
         count += 1;
     }
+    ensure!(
+        !db.query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM Recipients r LEFT JOIN Format1Removals m USING(recipient_id)
+                WHERE r.suite=1 AND ((r.state='removing')!=(m.epoch IS NOT NULL)
+                  OR m.epoch>(SELECT epoch FROM Format1State WHERE one=1))
+            )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?,
+        "Format 1 recipient removal has inconsistent publication evidence",
+    );
     ensure!(
         initialized == (count > 0),
         "Format 1 writer state and recipients disagree"

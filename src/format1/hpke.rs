@@ -782,7 +782,17 @@ impl FounderRoot {
         salt: &TermSalt,
         epoch: Epoch,
     ) -> Result<ReaderCredential> {
-        let keys = self.backup_keys()?;
+        self.read_epoch_for(*self.identity()?.backup(), term, salt, epoch)
+    }
+
+    pub(super) fn read_epoch_for(
+        &self,
+        backup: BackupId,
+        term: Term,
+        salt: &TermSalt,
+        epoch: Epoch,
+    ) -> Result<ReaderCredential> {
+        let keys = BackupKeys::new(backup, self.shared()?);
         let owner = self.owner(term, salt)?;
         Ok(ReaderCredential {
             browse: BrowseCredential::from_owner(*keys.backup(), &owner, epoch)?,

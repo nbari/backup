@@ -311,6 +311,27 @@ fn piece_and_zstd_vectors() -> TestResult {
 }
 
 #[test]
+fn piece_outer_refusal_vector() -> TestResult {
+    use crate::format1::{page_map::PieceRecord, random::PieceKey};
+    let name = "piece.bad_magic";
+    let change = source(name)?;
+    let fixture = txt(change, "fixture")?;
+    let input = source(fixture)?;
+    let mut wire = expected(fixture)?;
+    flip(&mut wire, change)?;
+    assert!(flag(change, "refresh_hash")?);
+    let key = PieceKey::parse(&expected(txt(input, "key")?)?)?;
+    let record = PieceRecord::new(blake3::hash(&wire), wire.len() as u64, 1, key)?;
+    let scratch = tempfile::tempdir()?;
+    let backup = BackupId::parse(&expected("backup_id")?)?;
+    assert_refused(
+        record.open_piece(&wire, &backup, scratch.path()),
+        txt(target(name)?, "refuse")?,
+        name,
+    )
+}
+
+#[test]
 fn piece_inner_refusal_vectors() -> TestResult {
     let scratch = tempfile::tempdir()?;
     let scratch = scratch.path();

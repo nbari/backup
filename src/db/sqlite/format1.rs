@@ -1,6 +1,7 @@
 //! Format 1 writer state beside the running CLI's existing format.
 
 mod people;
+pub(crate) mod publications;
 mod sessions;
 
 use std::path::PathBuf;
@@ -32,6 +33,7 @@ pub(super) struct State {
     pub epoch: Epoch,
     writer_digest: blake3::Hash,
     change: Option<TermChange>,
+    outranked: bool,
 }
 
 const FINISH_TERM: &str =
@@ -57,7 +59,7 @@ impl State {
     pub(super) fn read(db: &Connection) -> Result<Option<Self>> {
         let mut query = db.prepare_cached(
             "SELECT backup_id,term,term_salt,first_gen,epoch,writer_digest,
-             changing_recipient,changing_certificate FROM Format1State WHERE one=1",
+             changing_recipient,changing_certificate,outranked FROM Format1State WHERE one=1",
         )?;
         let mut rows = query.query([])?;
         let Some(row) = rows.next()? else {
@@ -79,6 +81,7 @@ impl State {
             epoch: Epoch::new(row.get(4)?)?,
             writer_digest: blake3::Hash::from_bytes(row.get_ref(5)?.as_blob()?.try_into()?),
             change,
+            outranked: row.get(8)?,
         }))
     }
 
@@ -86,9 +89,14 @@ impl State {
         Self::read(db)?.ok_or_else(|| anyhow::anyhow!("Format 1 writer state is missing"))
     }
 
+    fn require_unblocked(self) -> Result<Self> {
+        ensure!(!self.outranked, "{OUTRANKED}");
+        Ok(self)
+    }
+
     pub(super) fn require_ready(self) -> Result<Self> {
         ensure!(self.change.is_none(), "{FINISH_TERM}");
-        Ok(self)
+        self.require_unblocked()
     }
 
     pub(super) fn matches(self, writer: &WriterCredential) -> bool {
@@ -108,6 +116,7 @@ impl State {
             epoch,
             writer_digest: writer_digest(writer),
             change: None,
+            outranked: false,
         }
     }
 

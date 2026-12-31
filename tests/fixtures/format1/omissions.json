@@ -44,36 +44,6 @@
       "local.rewrap_answer_zero_incomplete",
       "local.rewrap_request"
     ],
-    "The outer piece envelope is checked in the piece object step.": [
-      "piece.bad_magic"
-    ],
-    "Head and destination selection belong to the recovery step.": [
-      "selection.conflict",
-      "selection.copied_head",
-      "selection.directories_1024",
-      "selection.directories_1025",
-      "selection.directories_below_1025",
-      "selection.exact_1024",
-      "selection.exact_1025",
-      "selection.exact_directories_1025",
-      "selection.exact_listing_failed",
-      "selection.exact_newest_1024",
-      "selection.exact_newest_1025",
-      "selection.exact_no_target_1024",
-      "selection.exact_no_target_1025",
-      "selection.exact_old",
-      "selection.exact_unreadable_junk",
-      "selection.exact_unreadable_target_everywhere",
-      "selection.exact_unreadable_target_one",
-      "selection.invalid_certificate_numbers",
-      "selection.late_old_term",
-      "selection.ordinary_unreadable_junk",
-      "selection.proven_higher",
-      "selection.proven_unreadable",
-      "selection.refused_1023",
-      "selection.refused_1024",
-      "selection.refused_1025"
-    ],
     "Published standards vectors are exercised through published.json.": [
       "standard.acvp",
       "standard.bip39",

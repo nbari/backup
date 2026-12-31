@@ -1,12 +1,15 @@
 //! The authenticated manifest envelope and its separately sealed page maps.
 
 use std::{
+    borrow::Cow,
     fs::File,
     io::{self, Read, Seek, Write},
     path::Path,
 };
 
 use subtle::ConstantTimeEq;
+
+use crate::storage::spool::Spooled;
 
 use super::{
     Error, Result, field,
@@ -85,20 +88,74 @@ impl ManifestExtent {
 pub(super) struct Envelope<'a> {
     binding: ManifestBinding,
     salt: ManifestSalt,
-    slots: &'a [[u8; SLOT_LEN]],
+    slots: Cow<'a, [[u8; SLOT_LEN]]>,
     names: SealedPart<'a>,
     content: SealedPart<'a>,
 }
 
 struct SealedPart<'a> {
-    wire: &'a [u8],
+    wire: PartBytes<'a>,
     length: StreamLength,
+}
+
+enum PartBytes<'a> {
+    Slice(&'a [u8]),
+    Spooled(&'a Spooled, u64),
+}
+
+struct PartReader<'a> {
+    file: &'a Spooled,
+    offset: u64,
+    left: u64,
+}
+
+struct OptionalReader<'a>(Option<PartReader<'a>>);
+
+impl Read for OptionalReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.0.as_mut().map_or(Ok(0), |reader| reader.read(output))
+    }
+}
+
+impl Read for PartReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let size = usize::try_from(self.left)
+            .unwrap_or(usize::MAX)
+            .min(output.len());
+        let read = self.file.read_at(
+            output
+                .get_mut(..size)
+                .ok_or_else(|| invalid("manifest extent"))?,
+            self.offset,
+        )?;
+        self.offset += read as u64;
+        self.left -= read as u64;
+        Ok(read)
+    }
 }
 
 impl<'a> SealedPart<'a> {
     fn new(wire: &'a [u8]) -> Result<Self> {
         let length = stream_length(wire.len() as u64)?;
-        Ok(Self { wire, length })
+        Ok(Self {
+            wire: PartBytes::Slice(wire),
+            length,
+        })
+    }
+
+    fn reader(&self) -> impl Read + '_ {
+        let (slice, reader) = match self.wire {
+            PartBytes::Slice(slice) => (slice, None),
+            PartBytes::Spooled(file, offset) => (
+                &[][..],
+                Some(PartReader {
+                    file,
+                    offset,
+                    left: self.length.sealed(),
+                }),
+            ),
+        };
+        slice.chain(OptionalReader(reader))
     }
 
     fn open(
@@ -108,7 +165,7 @@ impl<'a> SealedPart<'a> {
         kind: MapKind,
         scratch: &Path,
     ) -> io::Result<PageMap> {
-        open_part(self.wire, self.length, key, context, kind, scratch)
+        open_part(self.reader(), self.length, key, context, kind, scratch)
     }
 }
 
@@ -149,6 +206,53 @@ impl<'a> Envelope<'a> {
         extent.check(input)?;
         let (salt, count) = Self::parse_prefix(input, expected)?;
         Self::parse_body(input, expected, salt, count)
+    }
+
+    pub(super) fn from_spooled(
+        file: &'a Spooled,
+        binding: ManifestBinding,
+        extent: ManifestExtent,
+    ) -> io::Result<Self> {
+        if file.digest().len != extent.length() {
+            return Err(invalid("manifest extent"));
+        }
+        if file.digest().hash != *extent.hash().as_bytes() {
+            return Err(invalid("manifest hash"));
+        }
+        let mut input = PartReader {
+            file,
+            offset: 0,
+            left: extent.length(),
+        };
+        let mut prefix = [0; SLOT_START];
+        input.read_exact(&mut prefix)?;
+        let (salt, count) = Self::parse_prefix(&prefix, binding).map_err(io::Error::other)?;
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut wire = [0; SLOT_LEN];
+            input.read_exact(&mut wire)?;
+            slots.push(wire);
+        }
+        let mut names_length = [0; 8];
+        input.read_exact(&mut names_length)?;
+        let names = u64::from_be_bytes(names_length);
+        let content = input
+            .left
+            .checked_sub(names)
+            .ok_or_else(|| invalid("manifest extent"))?;
+        let part = |offset, length| -> io::Result<SealedPart<'a>> {
+            Ok(SealedPart {
+                wire: PartBytes::Spooled(file, offset),
+                length: stream_length(length).map_err(io::Error::other)?,
+            })
+        };
+        Ok(Self {
+            binding,
+            salt,
+            slots: Cow::Owned(slots),
+            names: part(input.offset, names)?,
+            content: part(input.offset + names, content)?,
+        })
     }
 
     fn parse_prefix(input: &[u8], expected: ManifestBinding) -> Result<(ManifestSalt, usize)> {
@@ -197,7 +301,7 @@ impl<'a> Envelope<'a> {
         Ok(Self {
             binding,
             salt,
-            slots,
+            slots: Cow::Borrowed(slots),
             names: SealedPart::new(names)?,
             content: SealedPart::new(content)?,
         })
@@ -205,12 +309,13 @@ impl<'a> Envelope<'a> {
 
     pub(super) fn encode(&self, mut output: impl Write) -> io::Result<()> {
         write_header(&mut output, self.binding, &self.salt, self.slots.len())?;
-        for slot in self.slots {
+        for slot in self.slots.iter() {
             output.write_all(slot)?;
         }
         output.write_all(&self.names.length.sealed().to_be_bytes())?;
-        output.write_all(self.names.wire)?;
-        output.write_all(self.content.wire)
+        io::copy(&mut self.names.reader(), &mut output)?;
+        io::copy(&mut self.content.reader(), &mut output)?;
+        Ok(())
     }
 }
 
@@ -254,6 +359,25 @@ impl<'wire, 'head, W: Copy> Manifest<'wire, 'head, W> {
         })
     }
 
+    pub(crate) fn from_spooled(
+        file: &'wire Spooled,
+        selected: &'head SelectedHead<'head, W>,
+    ) -> io::Result<Self> {
+        let head = selected.admitted();
+        Ok(Self {
+            envelope: Envelope::from_spooled(file, head.binding(), head.manifest_extent())?,
+            head,
+        })
+    }
+
+    pub(crate) fn slots(&self) -> Vec<&[u8]> {
+        self.envelope
+            .slots
+            .iter()
+            .map(<[u8; SLOT_LEN]>::as_slice)
+            .collect()
+    }
+
     /// Serialize these same sealed bytes for a retry.
     ///
     /// # Errors
@@ -270,7 +394,7 @@ impl<'wire, 'head, W: Copy> Manifest<'wire, 'head, W> {
     pub fn open_member(&self, marker: &Marker, recipient: &Root) -> Result<Member> {
         let term = self.head.certificate(marker)?;
         let mut matched = None;
-        for bytes in self.envelope.slots {
+        for bytes in self.envelope.slots.iter() {
             let slot = Slot::parse(bytes)?;
             for role in [Role::CoOwner, Role::Reader] {
                 let member =
@@ -301,7 +425,7 @@ impl<'wire, 'head, W: Copy> Manifest<'wire, 'head, W> {
             return Err(Error::Wire("manifest slots"));
         }
         let mut matches = subtle::Choice::from(1);
-        for (slot, wire) in active.iter().zip(self.envelope.slots) {
+        for (slot, wire) in active.iter().zip(self.envelope.slots.iter()) {
             matches &= slot.as_bytes().ct_eq(wire);
         }
         if !bool::from(matches) {
@@ -383,9 +507,42 @@ impl<'wire, 'head, W: Copy> Manifest<'wire, 'head, W> {
         scratch: &Path,
     ) -> io::Result<ManifestMaps<W>> {
         self.head.check_founder(founder).map_err(io::Error::other)?;
+        self.open_founder_parts(founder, scratch)
+    }
+
+    pub(crate) fn open_as_founder_fallback(
+        &self,
+        founder: &FounderRoot,
+        marker: &Marker,
+        scratch: &Path,
+    ) -> io::Result<ManifestMaps<W>> {
+        if !marker.identity().backup().matches(self.head.backup())
+            || !marker
+                .identity()
+                .matches_words(founder)
+                .map_err(io::Error::other)?
+        {
+            return Err(invalid("founder credentials do not match the marker"));
+        }
+        self.head
+            .check_founder_tag(founder)
+            .map_err(io::Error::other)?;
+        self.open_founder_parts(founder, scratch)
+    }
+
+    fn open_founder_parts(
+        &self,
+        founder: &FounderRoot,
+        scratch: &Path,
+    ) -> io::Result<ManifestMaps<W>> {
         let binding = self.envelope.binding;
         let reader = founder
-            .read_epoch(binding.term, self.head.term_salt(), binding.epoch)
+            .read_epoch_for(
+                *self.head.backup(),
+                binding.term,
+                self.head.term_salt(),
+                binding.epoch,
+            )
             .map_err(io::Error::other)?;
         self.open_as_reader(&reader, scratch)
     }
@@ -501,6 +658,10 @@ impl<W> ManifestMaps<W> {
             content,
             warning,
         })
+    }
+
+    pub(crate) fn into_maps(self) -> (PageMap, PageMap) {
+        (self.names, self.content)
     }
 
     #[must_use]

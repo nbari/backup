@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read, Seek as _, Write};
 
 use zeroize::Zeroizing;
 
@@ -68,6 +68,19 @@ impl BaselineExport {
             names_slots,
             content_slots,
         }
+    }
+
+    pub(crate) fn write(&self, mut file: impl Write) -> io::Result<()> {
+        file.write_all(&self.revision.to_be_bytes())?;
+        file.write_all(&self.rebuild_id)?;
+        for map in &self.maps {
+            write_part(&mut file, map)?;
+        }
+        for hashes in &self.slots {
+            file.write_all(&(hashes.len() as u64).to_be_bytes())?;
+            file.write_all(hashes.as_flattened())?;
+        }
+        Ok(())
     }
 
     /// Store this with the acknowledgement and use it to check the loaded fields.
@@ -155,6 +168,56 @@ impl Baseline {
         })
     }
 
+    pub(crate) fn read(
+        binding: BaselineBinding,
+        expected: blake3::Hash,
+        mut file: std::fs::File,
+    ) -> io::Result<Option<Self>> {
+        const MAX_SLOTS: u64 = 1 << 28;
+        const MAX_LEN: u64 =
+            56 + MapKind::Names.max_plain_len() + MapKind::Content.max_plain_len() + 64 * MAX_SLOTS;
+        let length = file.metadata()?.len();
+        if !(56..=MAX_LEN).contains(&length) {
+            return Ok(None);
+        }
+        let mut hash = binding_hasher(binding);
+        hash.update_reader((&mut file).take(length))?;
+        if hash.finalize() != expected || file.stream_position()? != length {
+            return Ok(None);
+        }
+        file.rewind()?;
+        let mut revision = [0; 8];
+        let mut rebuild_id = [0; 16];
+        file.read_exact(&mut revision)?;
+        file.read_exact(&mut rebuild_id)?;
+        let mut left = length.checked_sub(24).ok_or(io::ErrorKind::InvalidData)?;
+        let names_map = read_part(&mut file, &mut left, MapKind::Names.max_plain_len(), 1)?;
+        let content_map = read_part(&mut file, &mut left, MapKind::Content.max_plain_len(), 1)?;
+        let names_slots = read_part(&mut file, &mut left, MAX_SLOTS, 32)?;
+        let content_slots = read_part(&mut file, &mut left, MAX_SLOTS, 32)?;
+        let (names_slots, names_trailing) = names_slots.as_chunks::<32>();
+        let (content_slots, content_trailing) = content_slots.as_chunks::<32>();
+        if left != 0 || !names_trailing.is_empty() || !content_trailing.is_empty() {
+            return Ok(None);
+        }
+        Ok(Self::load(
+            binding,
+            expected,
+            BaselineData {
+                revision: i64::from_be_bytes(revision),
+                rebuild_id,
+                names_map: &names_map,
+                content_map: &content_map,
+                names_slots,
+                content_slots,
+            },
+        ))
+    }
+
+    pub(crate) fn matches_maps(&self, maps: &ManifestMaps<impl Copy>) -> bool {
+        self.maps.names().same_map(maps.names()) && self.maps.content().same_map(maps.content())
+    }
+
     pub(super) fn image(&self, kind: ImageKind) -> (&PageMap, &[PieceEvidence]) {
         let [names, content] = &self.slots;
         match kind {
@@ -162,6 +225,34 @@ impl Baseline {
             ImageKind::Content => (self.maps.content(), content),
         }
     }
+}
+
+fn write_part(mut file: impl Write, part: &[u8]) -> io::Result<()> {
+    file.write_all(&(part.len() as u64).to_be_bytes())?;
+    file.write_all(part)
+}
+
+fn read_part(
+    mut input: impl Read,
+    left: &mut u64,
+    limit: u64,
+    unit: u64,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut length = [0; 8];
+    input.read_exact(&mut length)?;
+    let count = u64::from_be_bytes(length);
+    let length = count.checked_mul(unit).ok_or(io::ErrorKind::InvalidData)?;
+    *left = left
+        .checked_sub(8)
+        .and_then(|left| left.checked_sub(length))
+        .filter(|_| count <= limit)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut data = Zeroizing::new(Vec::new());
+    input.take(length).read_to_end(&mut data)?;
+    if data.len() as u64 != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(data)
 }
 
 fn encode(map: &PageMap) -> io::Result<Zeroizing<Vec<u8>>> {
@@ -173,7 +264,7 @@ fn encode(map: &PageMap) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-fn commitment(binding: BaselineBinding, data: BaselineData<'_>) -> blake3::Hash {
+fn binding_hasher(binding: BaselineBinding) -> Zeroizing<blake3::Hasher> {
     let mut hash = Zeroizing::new(blake3::Hasher::new());
     hash.update(b"backup image publication baseline")
         .update(binding.backup.as_bytes())
@@ -183,8 +274,13 @@ fn commitment(binding: BaselineBinding, data: BaselineData<'_>) -> blake3::Hash 
         .update(&binding.manifest.epoch.get().to_be_bytes())
         .update(&binding.manifest.generation.get().to_be_bytes())
         .update(&binding.extent.length().to_be_bytes())
-        .update(binding.extent.hash().as_bytes())
-        .update(&data.revision.to_be_bytes())
+        .update(binding.extent.hash().as_bytes());
+    hash
+}
+
+fn commitment(binding: BaselineBinding, data: BaselineData<'_>) -> blake3::Hash {
+    let mut hash = binding_hasher(binding);
+    hash.update(&data.revision.to_be_bytes())
         .update(&data.rebuild_id);
     for bytes in [data.names_map, data.content_map] {
         hash.update(&(bytes.len() as u64).to_be_bytes())

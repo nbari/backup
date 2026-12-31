@@ -3280,6 +3280,7 @@ pub fn create_metadata_schema(db_path: &Path) -> Result<()> {
     tx.execute_batch(DESTINATION_SCHEMA)?;
     tx.execute_batch(CATALOG_RANGE_INDEXES)?;
     tx.execute_batch(packs::SCHEMA)?;
+    tx.execute_batch(format1::publications::SCHEMA)?;
     tx.execute_batch(pack_reads::SCHEMA)?;
     tx.execute_batch(delete_intents::SCHEMA)?;
     tx.execute_batch(contents::SCHEMA)?;
@@ -4008,6 +4009,15 @@ fn record_catalog_objects(
          FROM PublicationHeads WHERE gen = ?1 AND dest_id = ?2",
         params![generation, dest],
     )?;
+    record_catalog_pieces(tx, dest, generation, pieces)
+}
+
+fn record_catalog_pieces(
+    tx: &Transaction<'_>,
+    dest: i64,
+    generation: i64,
+    pieces: impl Iterator<Item = Result<BlobDigest>>,
+) -> Result<()> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO CatalogObjects (dest_id, kind, hash, len, first_gen, last_gen)
          VALUES (?1, 'piece', ?2, ?3, ?4, ?4)",

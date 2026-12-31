@@ -15,17 +15,13 @@
 //!   import. `browse-key` uses `WriterCredential::browse_credential` and `to_text`.
 //! - To publish, pass the result of `WriterCredential::seal_manifest` to
 //!   `head::HeadDraft`. `CatalogCode` formats the image commitment.
-//! - Check the pinned marker with `marker::Marker`. Use `head::inspect` for
-//!   certificate and tag evidence and candidate admission. An admitted head
-//!   still needs destination selection before `manifest::Manifest` opens its
-//!   slots and maps. For an exact lookup, parse the user's `CatalogCode` and
-//!   use `head::SelectedHead::select_by_exact_code` on the admitted candidate.
-//!   Ordinary selection will check the term evidence and destination floors.
-//!   Strict operations require a clean admission. Read-only operations must
-//!   report any warning carried by a warned head. `BackupKeys::open_session`
-//!   opens sessions with the recipient's words. Founder recovery uses
-//!   `issue_writer` to start its next term.
-//! - Step 8 must handle the founder's read-only marker fallback (format §7 step 1).
+//! - Destination selection checks the pinned marker and uses `head::inspect`
+//!   for certificate and tag evidence. It passes a selected head to
+//!   `manifest::Manifest`. Strict operations require a clean admission.
+//!   Read-only operations report any signature warning and any use of the
+//!   founding phrase's namespace fallback.
+//! - `BackupKeys::open_session` opens sessions with the recipient's words.
+//!   Founder recovery uses `issue_writer` to start its next term.
 //!
 //! The public constructors of one-use stream sealers are:
 //!
