@@ -190,6 +190,9 @@ async fn look(
     if separate && entry.link_group.is_some() {
         problems.kept_apart();
     }
+    if entry.link_group.is_some() && !metadata.link_capability_matches(existing.file()) {
+        problems.note_capability_apart();
+    }
     if let Some(set) = seen.files.get(&existing.inode()) {
         // One file under two names: as on record only for two names of a
         // set. Files of their own on record are not one file.
@@ -429,6 +432,7 @@ fn keep(
     outcome.placed(context.progress, entry.size);
     outcome.already += 1;
     outcome.linked += usize::from(linked);
+    outcome.apart += usize::from(problems.capability_apart() && existing.links() == 1);
     outcome.tally(&entry.path, given, &entry.attributes);
     context.notices.note(&entry.path, problems);
     if entry.link_group.is_none() || problems.set_unavailable() || problems.split() {

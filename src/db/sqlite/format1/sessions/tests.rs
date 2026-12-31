@@ -4,7 +4,10 @@ use anyhow::Context as _;
 
 use super::*;
 use crate::db::sqlite::format1::tests::Fixture;
-use crate::{db::sqlite::SqliteCatalog, engine::lock::CatalogLock};
+use crate::{
+    db::sqlite::SqliteCatalog,
+    engine::{lock::CatalogLock, testing::crash},
+};
 
 const ROOT: &str = "BACKUP_TEST_SESSION_CRASH_ROOT";
 const POINT: &str = "BACKUP_TEST_SESSION_CRASH_POINT";
@@ -96,33 +99,28 @@ fn crash_child() -> Result<()> {
     let catalog = SqliteCatalog::open(&root.join("t.db"))?;
     let writer = catalog.format1_writer(&lock)?;
     if point == 0 {
-        kill()?;
+        crash();
     }
     let mut session = writer.open_session(29)?;
     if point == 1 {
-        kill()?;
+        crash();
     }
     let mut pack = session.begin_pack(Vec::new())?;
     pack.append(b"crash proof")?;
     let (_, pack) = pack.finish()?;
     if point == 2 {
-        kill()?;
+        crash();
     }
     let boundary = PROPOSAL
         .get(point - 3)
         .context("Missing proposal crash boundary")?;
     session.propose_with(&pack, &[1], |at| {
         if &at == boundary {
-            kill()?;
+            crash();
         }
         Ok(())
     })?;
     anyhow::bail!("Process survived the requested crash boundary")
-}
-
-fn kill() -> Result<()> {
-    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)?;
-    Ok(())
 }
 
 #[test]

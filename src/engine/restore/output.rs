@@ -109,6 +109,10 @@ thread_local! {
     /// Between the read of a link that is there and the look that ties
     /// what was read to it.
     static AFTER_READ_LINK: Hook = std::cell::Cell::new(None);
+    static BEFORE_LINK_METADATA: Hook = std::cell::Cell::new(None);
+    // A chown to the same UID still clears capabilities, also with a single-ID map.
+    #[cfg(target_os = "linux")]
+    static FORCE_STAGE_CHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run the test hook `hook` holds, once.
@@ -1596,6 +1600,7 @@ impl Output {
                     value: &value,
                 },
                 before,
+                owner,
             );
             let settled = settled.map(|(mut settled, problems)| {
                 if let Settled::Found { changed, .. } = &mut settled {
@@ -1701,7 +1706,7 @@ impl Output {
         leftover: bool,
     ) -> Result<(Given, Problems, u32, bool)> {
         let preserve = matches!(policy, DirectoryWrite::Fill(_));
-        let (applied, problems, mode, added) = match apply_extended(
+        let (applied, mut problems, mode, added) = match apply_extended(
             directory,
             attributes,
             owner,
@@ -1748,7 +1753,9 @@ impl Output {
                 narrow(directory, taken.mode & 0o700)
             ));
         }
-        Ok((applied, problems, mode, added))
+        let protected =
+            metadata.protected(directory, attributes, owner, preserve, &mut problems)?;
+        Ok((applied, problems, mode, added || protected))
     }
 
     /// The names in `directory` of the temporary directories of another
@@ -1834,15 +1841,11 @@ impl Output {
         {
             let same = already_made(&directory, name, &stat, special, attributes, owner)?;
             if same.0 == Made::InPlace {
-                if kind == FileType::Symlink {
-                    self.flags.withheld(&path(), attributes.flags);
-                } else {
-                    self.flags.kept_bits(
-                        &path(),
-                        attributes.flags,
-                        crate::utils::file_flags::from_stat(&stat).bits(),
-                    );
-                }
+                self.flags.kept_bits(
+                    &path(),
+                    attributes.flags,
+                    crate::utils::file_flags::from_stat(&stat).bits(),
+                );
             }
             return Ok(same);
         }
@@ -1861,13 +1864,49 @@ impl Output {
         if made == Made::Restored {
             let path = path();
             if let Some(file) = held {
-                self.flags
-                    .give_file(&path, file.as_fd(), attributes.flags, settled.then_some(1));
+                if kind == FileType::Symlink {
+                    #[cfg(target_os = "linux")]
+                    self.flags.withheld(&path, attributes.flags);
+                    #[cfg(not(target_os = "linux"))]
+                    self.give_link_flags(&path, &file, &directory, name, attributes, settled);
+                } else {
+                    self.flags.give_file(
+                        &path,
+                        file.as_fd(),
+                        attributes.flags,
+                        settled.then_some(1),
+                    );
+                }
             } else {
                 self.flags.withheld(&path, attributes.flags);
             }
         }
         Ok((made, given))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn give_link_flags(
+        &self,
+        path: &Path,
+        file: &File,
+        directory: &OwnedFd,
+        name: &OsStr,
+        attributes: &Attributes,
+        settled: bool,
+    ) {
+        if let Ok(held) = fstat(file)
+            && statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|named| inode_of(&named) == inode_of(&held))
+        {
+            self.flags.give_link(
+                path,
+                file.as_fd(),
+                attributes.flags,
+                settled && held.st_nlink == 1,
+            );
+        } else {
+            self.flags.withheld(path, attributes.flags);
+        }
     }
 
     /// Make `special` in the directory `private` (in `directory`), give it
@@ -1895,7 +1934,11 @@ impl Output {
             .entry_inode
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(inode);
-        let (whole, held) = give_attributes(&private.fd, entry, special, attributes, owner)?;
+        #[cfg(test)]
+        if kind == FileType::Symlink {
+            run_hook(&BEFORE_LINK_METADATA);
+        }
+        let (whole, held) = give_attributes(&private.fd, entry, special, attributes, owner, inode)?;
         if let Given::Wider(taken) = whole
             && !self.wider_modes
         {
@@ -3038,7 +3081,7 @@ impl Staged {
         owner: bool,
         metadata: &Metadata,
     ) -> Result<(Given, Problems)> {
-        let (applied, problems, _, _) =
+        let (applied, mut problems, _, _) =
             apply_extended(&self.file, attributes, owner, metadata, None, false)?;
         if let Given::Wider(taken) = applied
             && !self.output.wider_modes
@@ -3048,6 +3091,7 @@ impl Staged {
                 taken.mode
             ));
         }
+        metadata.protected(&self.file, attributes, owner, false, &mut problems)?;
         Ok((applied, problems))
     }
 
@@ -3102,6 +3146,7 @@ impl Staged {
             && self.only_private_name()
             && has_nfs4_acl(self.file.as_fd()).unwrap_or(false)
         {
+            metadata.drop_protected(&self.file, wanted, &mut applied.1)?;
             placed = match self.private_fallback(wanted, applied) {
                 Ok(()) => self.place(&mut moved),
                 Err(err) => placed.context(err),
@@ -3562,6 +3607,7 @@ fn settle_kept_whole_directory(
     metadata: &Metadata,
     acl: Acl<'_>,
     before: TakenDirectory,
+    owner: bool,
 ) -> Result<(Settled, Problems)> {
     let same = metadata.recorded_whole(acl, attributes, stat);
     let now = permissions_of(stat);
@@ -3598,10 +3644,11 @@ fn settle_kept_whole_directory(
     if let Given::Wider(taken) = applied {
         return Err(directory_too_wide(taken.mode, mode, false, true));
     }
+    let protected = metadata.protected(file, attributes, owner, true, &mut problems)?;
     Ok((
         Settled::Found {
             given: applied,
-            changed: !before.had_owner_and_time || before.mode != mode || added,
+            changed: !before.had_owner_and_time || before.mode != mode || added || protected,
         },
         problems,
     ))
@@ -3640,7 +3687,11 @@ fn apply_extended(
     let mut stat = fstat(file)?;
     let time_already = as_restored(&stat, attributes, owner, false);
     let wanted = (attributes.uid, attributes.gid);
-    if (stat.st_uid, stat.st_gid) != wanted {
+    #[cfg(all(test, target_os = "linux"))]
+    let force_chown = FORCE_STAGE_CHOWN.with(|force| force.replace(false));
+    #[cfg(not(all(test, target_os = "linux")))]
+    let force_chown = false;
+    if (stat.st_uid, stat.st_gid) != wanted || force_chown {
         // An ACL may let in a new owning group that an entry of it kept out:
         // closed until it is settled.
         if directory.is_some() && !metadata::without_acl(file) {
@@ -3882,54 +3933,18 @@ fn give_attributes(
     special: &Special,
     attributes: &Attributes,
     owner: bool,
+    inode: Inode,
 ) -> Result<(Given, Option<File>)> {
-    if let Special::Symlink(_) = special {
-        let wanted = (attributes.uid, attributes.gid);
-        let mut stat = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if (stat.st_uid, stat.st_gid) != wanted {
-            let uid = owner.then(|| rustix::fs::Uid::from_raw(attributes.uid));
-            // Not given, it is told by the owner it has.
-            let given = rustix::fs::chownat(
-                private,
-                name,
-                uid,
-                Some(rustix::fs::Gid::from_raw(attributes.gid)),
-                AtFlags::SYMLINK_NOFOLLOW,
-            );
-            match given {
-                Ok(()) => stat = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?,
-                Err(err) if is_owner_not_given(err) => {}
-                Err(err) => return Err(anyhow!("cannot give it its owner: {err}")),
-            }
+    if matches!(special, Special::Symlink(_)) {
+        let link = open_link(private, name)?;
+        let before = fstat(&link)?;
+        if inode_of(&before) != inode
+            || FileType::from_raw_mode(before.st_mode) != FileType::Symlink
+        {
+            return Err(anyhow!("the temporary link changed during the restore"));
         }
-        let mode = mode_for(attributes, stat.st_uid, stat.st_gid);
-        match rustix::fs::chmodat(private, name, as_mode(mode), AtFlags::SYMLINK_NOFOLLOW) {
-            // A system that keeps no mode for a link (they are one number
-            // on Linux, two on the BSDs).
-            Ok(()) => {}
-            Err(err) if [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::INVAL].contains(&err) => {}
-            Err(err) => return Err(anyhow!("cannot give it its mode: {err}")),
-        }
-        let modified = rustix::fs::Timespec {
-            tv_sec: attributes.mtime_sec,
-            tv_nsec: attributes.mtime_nsec.into(),
-        };
-        let omitted = rustix::fs::Timespec {
-            tv_sec: 0,
-            tv_nsec: rustix::fs::UTIME_OMIT,
-        };
-        rustix::fs::utimensat(
-            private,
-            name,
-            &rustix::fs::Timestamps {
-                last_access: omitted,
-                last_modification: modified,
-            },
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-        .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
-        let now = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        return Ok((link_given(&now, mode, wanted), None));
+        let given = give_link_attributes(&link, private, name, &before, attributes, owner)?;
+        return Ok((given, Some(link)));
     }
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let opened = openat(private, name, flags, Mode::empty())?;
@@ -3938,6 +3953,100 @@ fn give_attributes(
     }
     let file = File::from(opened);
     Ok((apply(&file, attributes, owner)?, Some(file)))
+}
+
+fn open_link(directory: &OwnedFd, name: &OsStr) -> rustix::io::Result<File> {
+    // Darwin opens the link itself with O_SYMLINK and rejects it with O_NOFOLLOW.
+    #[cfg(target_os = "macos")]
+    let link = OFlags::from_bits_retain(libc::O_SYMLINK.cast_unsigned()) | OFlags::NONBLOCK;
+    #[cfg(not(target_os = "macos"))]
+    let link = OFlags::PATH | OFlags::NOFOLLOW;
+    openat(directory, name, link | OFlags::CLOEXEC, Mode::empty()).map(File::from)
+}
+
+fn give_link_attributes(
+    link: &File,
+    private: &OwnedFd,
+    name: &OsStr,
+    before: &rustix::fs::Stat,
+    attributes: &Attributes,
+    owner: bool,
+) -> Result<Given> {
+    use rustix::fs::{Gid, Uid};
+    let wanted = (attributes.uid, attributes.gid);
+    let mut stat = *before;
+    if (stat.st_uid, stat.st_gid) != wanted {
+        let uid = owner.then(|| Uid::from_raw(wanted.0));
+        let gid = Some(Gid::from_raw(wanted.1));
+        #[cfg(target_os = "macos")]
+        let given = rustix::fs::fchown(link, uid, gid);
+        #[cfg(not(target_os = "macos"))]
+        let given = rustix::fs::chownat(link, "", uid, gid, AtFlags::EMPTY_PATH);
+        let given = link_or_private_name(given, link, private, name, before, || {
+            rustix::fs::chownat(private, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)
+        });
+        match given {
+            Ok(()) => stat = fstat(link)?,
+            Err(err) if is_owner_not_given(err) => (),
+            Err(err) => return Err(anyhow!("cannot give it its owner: {err}")),
+        }
+    }
+    let mode = mode_for(attributes, stat.st_uid, stat.st_gid);
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let given = rustix::fs::fchmod(link, as_mode(mode));
+        #[cfg(target_os = "freebsd")]
+        let given = rustix::fs::chmodat(link, "", as_mode(mode), AtFlags::EMPTY_PATH);
+        match link_or_private_name(given, link, private, name, before, || {
+            rustix::fs::chmodat(private, name, as_mode(mode), AtFlags::SYMLINK_NOFOLLOW)
+        }) {
+            Ok(()) | Err(Errno::NOTSUP | Errno::INVAL) => (),
+            Err(err) => return Err(anyhow!("cannot give it its mode: {err}")),
+        }
+    }
+    let times = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec {
+            tv_sec: 0,
+            tv_nsec: rustix::fs::UTIME_OMIT,
+        },
+        last_modification: rustix::fs::Timespec {
+            tv_sec: attributes.mtime_sec,
+            tv_nsec: attributes.mtime_nsec.into(),
+        },
+    };
+    #[cfg(target_os = "macos")]
+    let given = rustix::fs::futimens(link, &times);
+    #[cfg(not(target_os = "macos"))]
+    let given = rustix::fs::utimensat(link, "", &times, AtFlags::EMPTY_PATH);
+    link_or_private_name(given, link, private, name, before, || {
+        rustix::fs::utimensat(private, name, &times, AtFlags::SYMLINK_NOFOLLOW)
+    })
+    .map_err(|err| anyhow!("cannot give it its modification time: {err}"))?;
+    Ok(link_given(&fstat(link)?, mode, wanted))
+}
+
+/// Older kernels may require the name. It is in a private directory, and
+/// the descriptor prevents reuse of its inode while checking the name.
+fn link_or_private_name(
+    result: rustix::io::Result<()>,
+    link: &File,
+    private: &OwnedFd,
+    name: &OsStr,
+    before: &rustix::fs::Stat,
+    by_name: impl FnOnce() -> rustix::io::Result<()>,
+) -> rustix::io::Result<()> {
+    if !matches!(
+        result,
+        Err(Errno::INVAL | Errno::NOSYS | Errno::BADF | Errno::NOTSUP)
+    ) {
+        return result;
+    }
+    let named = statat(private, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if inode_of(&named) != inode_of(before) || fstat(link)?.st_nlink != 1 {
+        return Err(Errno::STALE);
+    }
+    by_name()
 }
 
 /// The modification time on record, as the system takes it.
@@ -4511,21 +4620,25 @@ mod tests {
         );
         assert!(there.join(&stale).is_dir());
 
-        let changed = (metadata.ctime(), metadata.ctime_nsec());
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // Another restore finds it with them.
-        let output = open(dir.path(), false)?;
-        let made = output.make_directory(&names(&["there"]), &mine, None)?.0;
-        let again = output.settle_directory(&names(&["there"]), made, &mine, false)?;
-        let found = Settled::Found {
-            given: Given::Whole,
-            changed: false,
-        };
-        assert_eq!(again.0, found);
-        let metadata = std::fs::metadata(&there)?;
-        assert_eq!((metadata.ctime(), metadata.ctime_nsec()), changed);
-
-        Ok(())
+        // Another restore finds it with them. UFS can still update ctime
+        // while settling the link count from an earlier staging removal.
+        for _ in 0..5 {
+            let before = std::fs::metadata(&there)?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let output = open(dir.path(), false)?;
+            let made = output.make_directory(&names(&["there"]), &mine, None)?.0;
+            let again = output.settle_directory(&names(&["there"]), made, &mine, false)?;
+            let found = Settled::Found {
+                given: Given::Whole,
+                changed: false,
+            };
+            assert_eq!(again.0, found);
+            let after = std::fs::metadata(&there)?;
+            if (after.ctime(), after.ctime_nsec()) == (before.ctime(), before.ctime_nsec()) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("directory change time moved on every restore");
     }
 
     /// As root, a selected directory of another owner than the one on record
@@ -6177,6 +6290,148 @@ mod tests {
         assert_eq!(made.0, Made::Exists);
         let after = std::fs::metadata(&outside)?;
         assert_eq!((mode(&outside)?, modified(&outside)?, after.uid()), before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_substituted_staged_link_gives_nothing_to_the_substitute_or_its_target() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        std::fs::write(&target, b"x")?;
+        let before = modified(&target)?;
+        let wanted = recorded(
+            0o777,
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        let output = open(root.path(), false)?;
+        let staged_name = Arc::new(Mutex::new(None));
+        let result = staged_name.clone();
+        let victim = target.clone();
+        let root_path = root.path().to_path_buf();
+        BEFORE_LINK_METADATA.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                let swap = || -> Result<PathBuf> {
+                    let stage = leftovers(&root_path)?.pop().context("missing stage")?;
+                    let name = stage.join(PRIVATE_ENTRY);
+                    std::fs::rename(&name, stage.join("original"))?;
+                    // A hard link makes an accidental metadata write observable
+                    // on a file outside the stage, even with no-follow operations.
+                    std::fs::hard_link(&victim, &name)?;
+                    Ok(stage)
+                };
+                *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(swap());
+            })));
+        });
+        let failed = output.make_special(
+            &names(&["link"]),
+            &Special::Symlink(target.clone()),
+            &wanted,
+            false,
+        );
+        let stage = staged_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .context("missing substituted name")??;
+        std::fs::remove_dir_all(stage)?;
+        assert_eq!(modified(&target)?, before);
+        assert!(failed.is_err());
+        assert!(!root.path().join("link").exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_capability_is_replayed_after_chown() -> Result<()> {
+        use crate::utils::attributes::{CAPABILITY_NAME, test_set_native};
+        use rustix::fs::{fgetxattr, fremovexattr};
+        if !rustix::process::geteuid().is_root()
+            || !std::fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| {
+                let mut fields = map.split_whitespace();
+                fields.next() == Some("0")
+                    && fields.next().is_some_and(|outside| outside != "0")
+                    && fields.next() == Some("1")
+            })
+        {
+            eprintln!(
+                "Skipped native file capabilities: requires root mapped from an unprivileged user."
+            );
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let output = open(root.path(), false)?;
+        let Stage::At(stage) = output.stage(&names(&["program"]))? else {
+            anyhow::bail!("could not stage the test file");
+        };
+        let wanted = recorded(
+            0o750,
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        set_mode(&stage.file, wanted.mode)?;
+        let cap = metadata::test_capability_value();
+        if let Err(err) = test_set_native(stage.file.as_fd(), CAPABILITY_NAME, &cap)
+            && matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            )
+        {
+            eprintln!(
+                "Skipped native file capabilities: the test filesystem refused the attribute."
+            );
+            return Ok(());
+        }
+        fremovexattr(stage.file.as_fd(), CAPABILITY_NAME)?;
+        FORCE_STAGE_CHOWN.with(|force| force.set(true));
+        let saved = Metadata::test_capability(&cap)?;
+        let (written, _, _, _) = stage.publish_metadata(0, &wanted, true, &saved)?;
+        assert_eq!(written, Written::Restored(0));
+        let file = File::open(root.path().join("program"))?;
+        let mut actual = [0; 32];
+        let size = fgetxattr(&file, CAPABILITY_NAME, &mut actual)?;
+        assert_eq!(actual.get(..size), Some(cap.as_slice()));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repeat_unprivileged_restore_ignores_capabilities_it_cannot_give() -> Result<()> {
+        if rustix::process::geteuid().is_root() {
+            eprintln!(
+                "Skipped unprivileged file capability comparison: requires an ordinary user."
+            );
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let output = open(root.path(), false)?;
+        let path = Path::new("/program");
+        let names = names(&["program"]);
+        let Stage::At(stage) = output.stage(&names)? else {
+            anyhow::bail!("could not stage the test file");
+        };
+        let wanted = recorded(
+            0o640,
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        let saved = Metadata::test_capability(&metadata::test_capability_value())?;
+        let (written, _, problems, _) = stage.publish_metadata(0, &wanted, false, &saved)?;
+        assert_eq!(written, Written::Restored(0));
+        let notices = metadata::Notices::default();
+        notices.note(path, problems);
+        assert_eq!(notices.warnings().len(), 1);
+        assert!(notices.warnings().join("").contains("file capabilities"));
+        drop(output);
+        let repeat = open(root.path(), false)?;
+        let Examined::File(existing) = repeat.examine(&names, 0)? else {
+            anyhow::bail!("could not examine the placed file");
+        };
+        let (same, repeat) = existing.compare_metadata(&wanted, false, &saved);
+        assert!(same && !repeat.differs());
+        let notices = metadata::Notices::default();
+        notices.note(path, repeat);
+        assert_eq!(notices.warnings(), Vec::<String>::new());
         Ok(())
     }
 

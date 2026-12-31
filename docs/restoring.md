@@ -430,20 +430,26 @@ Current limits of `restore`:
   only the intended permissions or reapplying a trusted ACL. A missing
   default ACL also changes what future children may inherit. If the volume
   will not keep private permissions, the usual `--wider-modes` rule applies
-  to plain and POSIX modes. File capabilities and security labels are left
-  out. Use the same mapping of numeric users and groups for backup and restore.
+  to plain and POSIX modes. Use the same mapping of numeric users and groups
+  for backup and restore.
+- **Protected attributes.** Restore as root on the kind of system that saved
+  them. Restore sets and checks them after the recorded owner, group and mode
+  are in place. File capabilities also require the recorded file data.
+  `--wider-modes` does not relax these checks. Run restore as an ordinary
+  user to skip setting protected attributes.
 - **File flags.** Restore sets supported flags on the original kind of
   system and reads them back. It sets them after the last hard-link name and
   after directories are filled and staging is removed. A selected directory
   of your own gets its flags during settlement if its current flags allow it.
   Without `--overwrite`, an existing file keeps its flags and can still
   supply missing names of its set. A restore that was stopped can leave
-  flags off; the next one reports them as missing, and `--overwrite` gives
-  them. A flag that protects an entry from
+  flags off files. The next restore reports missing flags, and `--overwrite`
+  gives them. A flag that protects an entry from
   replacement makes an attempted replacement fail. No-unlink on a directory
   still allows a restore inside it. System flags need root, including Linux
-  immutable and append-only. Differences in flags, including flags the volume
-  refuses and flags on symlinks, are notices and leave the exit status alone.
+  immutable and append-only. On macOS and FreeBSD, restore gives flags to
+  the held symbolic link after it is in place. Differences and flags the
+  volume refuses are notices and leave the exit status alone.
 - Hard links: the names in the backup of one file (one device and file
   number, read with the same content and attributes) are recorded as a set,
   and a restore gives the second and later names of a set as links to the

@@ -259,10 +259,7 @@ fn crash_child() -> Result<()> {
         false,
         &mut |boundary, _, _| {
             if boundary == point {
-                rustix::process::kill_process(
-                    rustix::process::getpid(),
-                    rustix::process::Signal::KILL,
-                )?;
+                crate::engine::testing::crash();
             }
             Ok(())
         },

@@ -14,6 +14,7 @@ pub(crate) const POSIX_ACCESS: u8 = 2;
 pub(crate) const POSIX_DEFAULT: u8 = 3;
 pub(crate) const NFS4_ACL: u8 = 4;
 pub(crate) const MACOS_ACL: u8 = 5;
+pub(crate) const PROTECTED: u8 = 6;
 
 pub(crate) const INLINE: usize = 64 * 1024;
 pub(crate) const VALUE: usize = 64 * 1024;
@@ -25,11 +26,27 @@ pub(super) const MAX_NATIVE: usize = MAX_ENCODED + INDIRECT_BYTES;
 pub(super) const NAME_LIST: usize = MAX_ENCODED;
 pub(super) const ITEM_HEADER: usize = 13;
 
-pub(super) fn item_length(system: u8, name: &[u8], value_len: usize) -> usize {
+pub(super) fn item_length(system: u8, kind: u8, name: &[u8], value_len: usize) -> usize {
     ITEM_HEADER
         + name.len()
-        + usize::from(system == policy::FREEBSD) * b"user.".len()
+        + usize::from(system == policy::FREEBSD && kind == XATTR) * b"user.".len()
         + if value_len <= INLINE { value_len } else { 0 }
+}
+
+/// Staged keys share the existing map with ordinary names. Native names
+/// cannot contain NUL, including on FreeBSD where both namespaces may use
+/// the same suffix.
+pub(super) fn staged_key(kind: u8, name: Vec<u8>) -> Vec<u8> {
+    if kind == PROTECTED {
+        [&[0], name.as_slice()].concat()
+    } else {
+        name
+    }
+}
+
+pub(super) fn staged_name(key: &[u8]) -> (u8, &[u8]) {
+    key.strip_prefix(&[0])
+        .map_or((XATTR, key), |name| (PROTECTED, name))
 }
 
 struct Record<'a> {
@@ -40,7 +57,7 @@ struct Record<'a> {
 }
 
 /// Borrow the members of a set after `check` has validated the whole encoding.
-pub(super) fn members(data: &[u8]) -> impl Iterator<Item = (u8, &[u8], &[u8])> {
+pub(super) fn members(data: &[u8]) -> impl Iterator<Item = (u8, &[u8], &[u8])> + Clone {
     let mut rest = data.get(2..).unwrap_or_default();
     std::iter::from_fn(move || {
         let next = record(rest).ok()?;
@@ -139,6 +156,9 @@ pub(crate) fn check(data: &[u8]) -> Result<(u8, Option<u32>, bool)> {
             }
             (XATTR, policy::MACOS | policy::FREEBSD, [_, ..])
             | (XATTR, policy::LINUX, [b'u', b's', b'e', b'r', b'.', _, ..]) => (),
+            (PROTECTED, system, name)
+                if policy::protected(system, name) == policy::Name::Protected
+                    && (name != policy::CAPABILITY_NAME || policy::portable_capability(value)) => {}
             _ => anyhow::bail!("Forbidden name in attribute set"),
         }
     }
@@ -316,7 +336,7 @@ mod tests {
             (policy::LINUX, MACOS_ACL, b"", &[0; 8]),
             (policy::MACOS, NFS4_ACL, b"", &[0; 4]),
             (policy::FREEBSD, XATTR, b"", b"no name"),
-            (policy::FREEBSD, 6, b"system.x", b""),
+            (policy::FREEBSD, PROTECTED, b"user.x", b""),
         ] {
             let data = encode(system, std::iter::once((kind, name, value))).context("set")?;
             assert!(check(&data).is_err(), "{system} {kind}");

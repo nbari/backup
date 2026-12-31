@@ -24,6 +24,44 @@ fn put(file: &File, name: &[u8], bytes: &[u8]) -> Result<()> {
     )?)
 }
 
+#[test]
+fn an_unreadable_protected_scratch_value_is_reported_and_comparison_continues() -> Result<()> {
+    let scratch = tempfile::tempfile()?;
+    std::os::unix::fs::FileExt::write_all_at(&scratch, b"x", 0)?;
+    let values =
+        [(b"security.first".as_slice(), 1), (b"trusted.second", 0)].map(|(name, offset)| {
+            restore::Indirect::new(PROTECTED, name.to_vec(), name.to_vec(), offset, 1)
+        });
+    let file = tempfile::tempfile()?;
+    let set = Set::supported(None, Some((scratch, Vec::from(values))))?;
+    let mut failures = Vec::new();
+    assert!(set.inspect_protected(file.as_fd(), |name| failures.push(name.to_vec())));
+    assert_eq!(failures, [b"trusted.second".to_vec()]);
+    if rustix::process::geteuid().is_root() {
+        let metadata = Metadata {
+            record: RestoreAttributes {
+                state: u8::try_from(attributes::COMPLETE)?,
+                access: u8::try_from(attributes::ABSENT)?,
+                system: attributes::SYSTEM,
+                ..RestoreAttributes::default()
+            },
+            set,
+            ..Metadata::default()
+        };
+        let (_, problems) =
+            metadata.compare(&file, &wanted(&file)?, &rustix::fs::fstat(&file)?, false);
+        let notices = Notices::default();
+        notices.note(Path::new("/file"), problems.left_alone());
+        assert!(
+            notices
+                .warnings()
+                .join("")
+                .contains("could not be read for comparison")
+        );
+    }
+    Ok(())
+}
+
 fn metadata(access: u8, default: u8, acl: &[u8], plain: &[(&[u8], &[u8])]) -> Result<Metadata> {
     if access == 0 {
         return Ok(Metadata::default());
@@ -38,7 +76,6 @@ fn metadata(access: u8, default: u8, acl: &[u8], plain: &[(&[u8], &[u8])]) -> Re
         data.extend_from_slice(encoded.get(2..).context("missing attribute")?);
     }
     Ok(Metadata {
-        denying: false,
         record: RestoreAttributes {
             state: 1,
             system: 1,
@@ -51,11 +88,7 @@ fn metadata(access: u8, default: u8, acl: &[u8], plain: &[(&[u8], &[u8])]) -> Re
         } else {
             Set::checked(data, 1, 0o740, access == 2, default == 2)?
         },
-        invalid: false,
-        omitted: false,
-        unread: false,
-        indirect_unread: Vec::new(),
-        inline_unapplied: Vec::new(),
+        ..Metadata::default()
     })
 }
 

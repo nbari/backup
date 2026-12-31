@@ -12,6 +12,7 @@ pub(crate) mod resource;
 pub(crate) mod restore;
 
 pub(crate) const SYSTEM: u8 = platform::SYSTEM;
+pub(crate) use policy::CAPABILITY_NAME;
 
 use crate::utils::{format::escaped_path, stat::Observed};
 use std::{
@@ -97,6 +98,29 @@ impl Snapshot {
         }
     }
 
+    pub fn withhold_capability(&mut self) {
+        let Some(bytes) = &self.data else { return };
+        let items = encoding::members(bytes);
+        if !items
+            .clone()
+            .any(|(kind, name, _)| kind == encoding::PROTECTED && name == CAPABILITY_NAME)
+        {
+            return;
+        }
+        let remaining = items
+            .filter(|(kind, name, _)| *kind != encoding::PROTECTED || *name != CAPABILITY_NAME);
+        if self.indirect.is_empty()
+            && !remaining
+                .clone()
+                .any(|(kind, _, _)| matches!(kind, encoding::XATTR | encoding::PROTECTED))
+        {
+            self.attrs_state = State::Omitted;
+        }
+        self.data = encoding::encode(self.system, remaining).map(Arc::new);
+        self.missing |= CAPABILITY;
+        self.state = INCOMPLETE;
+    }
+
     pub fn reusable(&self) -> bool {
         self.missing & (REFUSED | UNSTABLE) == 0
     }
@@ -118,7 +142,7 @@ impl Notices {
             (REFUSED, "attribute or ACL unread"),
             (UNSTABLE, "attribute or ACL unstable or unconfirmed"),
             (ACL_KIND, "unsupported ACL"),
-            (CAPABILITY, "file capabilities"),
+            (CAPABILITY, "file capabilities could not be saved"),
             (OTHER, "other attributes left out"),
         ] {
             if missing & bit == 0 {

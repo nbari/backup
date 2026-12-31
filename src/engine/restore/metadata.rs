@@ -9,6 +9,7 @@ use crate::{
     utils::{
         attributes::{
             self,
+            encoding::{PROTECTED, XATTR},
             restore::{self, Acl, Set, Slot},
         },
         format::escaped_path,
@@ -63,27 +64,39 @@ pub(super) fn link_metadata(
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Problems(u16);
+pub(super) struct Problems(u32);
 
-const PLAIN: u16 = 1;
-const ACCESS_LOST: u16 = 2;
-const DEFAULT_LOST: u16 = 4;
-const INVALID: u16 = 8;
-const OMITTED: u16 = 16;
-const DIFFERENT_PLAIN: u16 = 32;
-const DIFFERENT_ACL: u16 = 64;
+const PLAIN: u32 = 1;
+const ACCESS_LOST: u32 = 2;
+const DEFAULT_LOST: u32 = 4;
+const INVALID: u32 = 8;
+const OMITTED: u32 = 16;
+const DIFFERENT_PLAIN: u32 = 32;
+const DIFFERENT_ACL: u32 = 64;
 pub(super) const SPLIT: Problems = Problems(128);
-const INCOMPLETE: u16 = 256;
-const CORRECTED_PLAIN: u16 = 512;
-const CORRECTED_ACL: u16 = 1024;
-const UNREAD: u16 = 2048;
-const PRIVATE: u16 = 4096;
-const INDIRECT_UNREAD: u16 = 8192;
+const INCOMPLETE: u32 = 256;
+const CORRECTED_PLAIN: u32 = 512;
+const CORRECTED_ACL: u32 = 1024;
+const UNREAD: u32 = 2048;
+const PRIVATE: u32 = 4096;
+const INDIRECT_UNREAD: u32 = 8192;
 // A macOS volume without ACL support gets the plain-permissions notice only.
-const ACCESS_UNSUPPORTED: u16 = 16384;
+const ACCESS_UNSUPPORTED: u32 = 16384;
 
-const KINDS: [(u16, &str); 14] = [
+const CAPABILITY: u32 = 1 << 15;
+const SECURITY: u32 = 1 << 16;
+const TRUSTED: u32 = 1 << 17;
+const SYSTEM_ATTR: u32 = 1 << 18;
+const CAPABILITY_APART: u32 = 1 << 19;
+const PROTECTED_UNREAD: u32 = 1 << 20;
+const PROTECTED_SKIPS: u32 = CAPABILITY | SECURITY | TRUSTED | SYSTEM_ATTR;
+
+const KINDS: [(u32, &str); 20] = [
     (PLAIN, "plain attributes could not be given"),
+    (CAPABILITY, "file capabilities could not be given"),
+    (SECURITY, "security attributes could not be given"),
+    (TRUSTED, "trusted attributes could not be given"),
+    (SYSTEM_ATTR, "system attributes could not be given"),
     (ACCESS_LOST, "access ACL could not be given"),
     (
         PRIVATE,
@@ -101,6 +114,10 @@ const KINDS: [(u16, &str); 14] = [
         SPLIT.0,
         "hard-link names with different metadata were kept apart",
     ),
+    (
+        CAPABILITY_APART,
+        "hard-link names with a different or unconfirmed file capability were kept apart",
+    ),
     (INCOMPLETE, "the source recorded incomplete attributes"),
     (CORRECTED_PLAIN, "existing plain attributes corrected"),
     (CORRECTED_ACL, "existing ACL corrected"),
@@ -109,19 +126,44 @@ const KINDS: [(u16, &str); 14] = [
         INDIRECT_UNREAD,
         "stored attribute values could not be restored",
     ),
+    (
+        PROTECTED_UNREAD,
+        "stored protected attribute values could not be read for comparison",
+    ),
 ];
 
 impl Problems {
+    fn protected_missing(&mut self, name: &[u8]) {
+        self.0 |= if name == attributes::CAPABILITY_NAME {
+            CAPABILITY
+        } else if name.starts_with(b"security.") {
+            SECURITY
+        } else if name.starts_with(b"trusted.") {
+            TRUSTED
+        } else {
+            SYSTEM_ATTR
+        };
+    }
+
     pub(super) fn differs(self) -> bool {
         self.0 & (DIFFERENT_PLAIN | DIFFERENT_ACL) != 0
     }
 
     pub(super) fn left_alone(self) -> Self {
-        Self(self.0 & (DIFFERENT_PLAIN | DIFFERENT_ACL | INVALID | UNREAD | OMITTED | INCOMPLETE))
+        Self(
+            self.0
+                & (DIFFERENT_PLAIN
+                    | DIFFERENT_ACL
+                    | INVALID
+                    | UNREAD
+                    | OMITTED
+                    | INCOMPLETE
+                    | PROTECTED_UNREAD),
+        )
     }
 
     pub(super) fn corrected(self, compared: Self) -> Self {
-        let mut result = self.0;
+        let mut result = self.0 | (compared.0 & PROTECTED_UNREAD);
         if compared.0 & DIFFERENT_PLAIN != 0 && result & PLAIN == 0 {
             result |= CORRECTED_PLAIN;
         }
@@ -159,8 +201,16 @@ impl Problems {
         self.0 |= SPLIT.0;
     }
 
+    pub(super) fn note_capability_apart(&mut self) {
+        self.0 |= CAPABILITY_APART;
+    }
+
+    pub(super) fn capability_apart(self) -> bool {
+        self.0 & CAPABILITY_APART != 0
+    }
+
     pub(super) fn split(self) -> bool {
-        self.0 & SPLIT.0 != 0
+        self.0 & (SPLIT.0 | CAPABILITY_APART) != 0
     }
 
     pub(super) fn set_unavailable(self) -> bool {
@@ -287,6 +337,7 @@ pub(super) struct Metadata {
     unread: bool,
     pub(super) indirect_unread: Vec<UnreadValue>,
     inline_unapplied: Vec<UnreadValue>,
+    protected_unavailable: Problems,
 }
 
 impl Metadata {
@@ -335,6 +386,7 @@ impl Metadata {
         let mut denying = false;
         let mut indirect_unread = Vec::new();
         let mut inline_unapplied = Vec::new();
+        let mut protected_unavailable = Problems::default();
         let set = match (record.id, hash) {
             (Some(id), Some(hash)) => {
                 let catalog = reader.catalog;
@@ -362,6 +414,7 @@ impl Metadata {
                             denying = loaded.denying;
                             indirect_unread = loaded.indirect_unread;
                             inline_unapplied = loaded.inline_unapplied;
+                            protected_unavailable = loaded.protected_unavailable;
                             Some(loaded.set)
                         } else {
                             None
@@ -381,7 +434,31 @@ impl Metadata {
             unread,
             indirect_unread,
             inline_unapplied,
+            protected_unavailable,
             set: set.unwrap_or_default(),
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn test_capability(bytes: &[u8]) -> Result<Self> {
+        let item = attributes::encoding::catalog::Item {
+            kind: PROTECTED,
+            name: attributes::CAPABILITY_NAME,
+            size: bytes.len() as u64,
+            value: Some(bytes),
+        };
+        let (encoded, omitted) =
+            attributes::encoding::catalog::native(&[item], attributes::SYSTEM, 0);
+        anyhow::ensure!(omitted.is_empty());
+        Ok(Self {
+            record: RestoreAttributes {
+                state: u8::try_from(attributes::COMPLETE)?,
+                access: u8::try_from(attributes::ABSENT)?,
+                system: attributes::SYSTEM,
+                ..RestoreAttributes::default()
+            },
+            set: Set::supported(encoded, None)?,
+            ..Self::default()
         })
     }
 
@@ -417,7 +494,7 @@ impl Metadata {
     }
 
     fn problems(&self) -> Problems {
-        let mut bits = 0;
+        let mut bits = self.protected_unavailable.0;
         if self.invalid {
             bits |= if self.unread { UNREAD } else { INVALID };
         }
@@ -503,6 +580,10 @@ impl Metadata {
         self.record.state == 0
     }
 
+    pub(super) fn link_capability_matches(&self, file: &File) -> bool {
+        self.set.link_capability_matches(file.as_fd())
+    }
+
     /// Whether the access ACL that is there gives somebody more than the one
     /// on record, with the mode it has or `at` another one. Unknown and
     /// unsupported kinds do not establish a grant.
@@ -550,6 +631,17 @@ impl Metadata {
             if !self.denying {
                 return (None, problems);
             }
+        }
+        if rustix::process::geteuid().is_root() {
+            if self.check_plain()
+                && self
+                    .set
+                    .inspect_protected(fd, |name| problems.protected_missing(name))
+            {
+                problems.0 |= PROTECTED_UNREAD;
+            }
+        } else {
+            problems.0 &= !PROTECTED_SKIPS;
         }
         if self.check_plain() {
             let (matches, refused) = self.set.plain_matches(fd, self.complete(), None);
@@ -704,6 +796,52 @@ impl Metadata {
             problems.0 |= ACCESS_UNSUPPORTED;
         }
         Self::close_whole(file, wanted)
+    }
+
+    pub(super) fn protected(
+        &self,
+        file: &File,
+        wanted: &Attributes,
+        owner: bool,
+        preserve: bool,
+        problems: &mut Problems,
+    ) -> Result<bool> {
+        let root = owner && rustix::process::geteuid().is_root();
+        if preserve && !root {
+            problems.0 &= !PROTECTED_SKIPS;
+            return Ok(false);
+        }
+        if !self.set.has_protected() {
+            return Ok(false);
+        }
+        let stat = rustix::fs::fstat(file)?;
+        let eligible = protected_eligible(root, wanted, &stat)
+            && !self.record.carried
+            && !problems.access_fallback();
+        self.set.write_protected(
+            file.as_fd(),
+            eligible,
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile,
+            preserve,
+            |name| problems.protected_missing(name),
+        )
+    }
+
+    pub(super) fn drop_protected(
+        &self,
+        file: &File,
+        wanted: &Attributes,
+        problems: &mut Problems,
+    ) -> Result<()> {
+        if self.set.has_protected()
+            && rustix::process::geteuid().is_root()
+            && protected_eligible(true, wanted, &rustix::fs::fstat(file)?)
+            && self.check_plain()
+        {
+            self.set
+                .clear_protected(file.as_fd(), |name| problems.protected_missing(name))?;
+        }
+        Ok(())
     }
 
     pub fn write_plain(&self, fd: BorrowedFd<'_>, existing: bool) -> Result<Problems> {
@@ -937,6 +1075,7 @@ struct LoadedItems {
     omitted: bool,
     indirect_unread: Vec<UnreadValue>,
     inline_unapplied: Vec<UnreadValue>,
+    protected_unavailable: Problems,
 }
 
 async fn load_items(
@@ -948,23 +1087,35 @@ async fn load_items(
     mode: u32,
 ) -> Result<Option<LoadedItems>> {
     use crate::utils::attributes::encoding::catalog;
-    let Ok(items) = catalog::read(data) else {
+    let Ok(mut items) = catalog::read(data) else {
         return Ok(None);
     };
+    let root = rustix::process::geteuid().is_root();
+    let skip_protected = !root && reader.existing.is_some();
     let mut unavailable = Vec::new();
     let mut values = Vec::new();
     let mut omitted = false;
+    let mut protected_unavailable = Problems::default();
     let mut scratch = None;
     let mut offset = 0_u64;
     for (index, id) in bindings {
         let Some(item) = items.get(index as usize) else {
             return Ok(None);
         };
-        let Some(name) = catalog::native_name(item, system)
-            .filter(|_| item.kind == 1 && system == attributes::SYSTEM)
-        else {
-            omitted = true;
-            unavailable.push((item.kind, item.name.to_vec(), AttributeFailure::Unapplied));
+        if skip_protected && item.kind == PROTECTED {
+            continue;
+        }
+        let Some(name) = catalog::native_name(item, system).filter(|_| {
+            (item.kind == XATTR || (root && item.kind == PROTECTED))
+                && system == attributes::SYSTEM
+                && item.size <= attributes::encoding::INDIRECT_BYTES as u64
+        }) else {
+            if item.kind == PROTECTED {
+                protected_unavailable.protected_missing(item.name);
+            } else {
+                omitted = true;
+                unavailable.push((item.kind, item.name.to_vec(), AttributeFailure::Unapplied));
+            }
             continue;
         };
         let end = offset
@@ -974,7 +1125,7 @@ async fn load_items(
             Some(file) => file,
             none => none.insert(reader.attribute_scratch()?),
         };
-        let local = match reader.existing {
+        let local = match reader.existing.filter(|_| item.kind == XATTR) {
             Some(existing) => read_existing_value(
                 existing,
                 name,
@@ -995,6 +1146,7 @@ async fn load_items(
             unavailable.push((item.kind, item.name.to_vec(), failure));
         } else {
             values.push(restore::Indirect::new(
+                item.kind,
                 name.to_vec(),
                 item.name.to_vec(),
                 offset,
@@ -1003,18 +1155,29 @@ async fn load_items(
             offset = end;
         }
     }
+    if skip_protected {
+        // An unprivileged restore can still compare an inline capability
+        // before giving the existing inode another name.
+        items.retain(|item| item.kind != PROTECTED || item.name == attributes::CAPABILITY_NAME);
+    }
     let (bytes, omitted_inline) = catalog::native(&items, system, mode);
+    let mut inline_unapplied = Vec::new();
+    for (kind, name) in omitted_inline {
+        if kind == PROTECTED {
+            protected_unavailable.protected_missing(&name);
+        } else {
+            inline_unapplied.push((kind, name, AttributeFailure::InlineUnapplied));
+        }
+    }
     Ok(Set::supported(bytes, scratch.map(|file| (file, values)))
         .ok()
         .map(|set| LoadedItems {
             set,
             denying: items.iter().any(catalog::denying_acl),
-            omitted: omitted || !omitted_inline.is_empty(),
+            omitted: omitted || !inline_unapplied.is_empty(),
             indirect_unread: unavailable,
-            inline_unapplied: omitted_inline
-                .into_iter()
-                .map(|(kind, name)| (kind, name, AttributeFailure::InlineUnapplied))
-                .collect(),
+            inline_unapplied,
+            protected_unavailable,
         }))
 }
 
@@ -1196,6 +1359,66 @@ fn give_missing_access(
     Ok(false)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn test_capability_value() -> [u8; 20] {
+    // Format 2 with CAP_NET_BIND_SERVICE permitted and effective.
+    [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+#[test]
+fn protected_attributes_require_root_and_exact_ownership_and_mode() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    let stat = rustix::fs::fstat(&file)?;
+    let exact = crate::utils::stat::Observed::of_stat(&stat).attributes;
+    assert!(protected_eligible(true, &exact, &stat));
+    assert!(!protected_eligible(false, &exact, &stat));
+    for changed in [
+        Attributes {
+            mode: exact.mode ^ 0o040,
+            ..exact
+        },
+        Attributes {
+            uid: exact.uid.wrapping_add(1),
+            ..exact
+        },
+        Attributes {
+            gid: exact.gid.wrapping_add(1),
+            ..exact
+        },
+    ] {
+        assert!(!protected_eligible(true, &changed, &stat));
+    }
+    Ok(())
+}
+
+#[test]
+fn protected_skips_are_reported_by_family_and_ignored_when_preserving_without_privilege()
+-> Result<()> {
+    let file = tempfile::tempfile()?;
+    let wanted = crate::utils::stat::Observed::of_stat(&rustix::fs::fstat(&file)?).attributes;
+    let mut unavailable = Problems::default();
+    unavailable.protected_missing(b"trusted.one");
+    unavailable.protected_missing(b"trusted.two");
+    unavailable.protected_missing(b"system.example");
+    let metadata = Metadata {
+        protected_unavailable: unavailable,
+        ..Metadata::default()
+    };
+    let mut problems = metadata.problems();
+    let notices = Notices::default();
+    notices.note(Path::new("/one"), problems);
+    notices.note(Path::new("/two"), problems);
+    assert_eq!(notices.warnings().len(), 2);
+    assert!(!metadata.protected(&file, &wanted, false, true, &mut problems)?);
+    assert_eq!(problems.0, 0);
+    Ok(())
+}
+
+fn protected_eligible(root: bool, wanted: &Attributes, stat: &rustix::fs::Stat) -> bool {
+    root && (stat.st_uid, stat.st_gid, permissions_of(stat))
+        == (wanted.uid, wanted.gid, wanted.mode)
+}
+
 fn invalid_set_read(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<rusqlite::Error>(),
@@ -1218,7 +1441,7 @@ enum Fill {
 }
 
 impl Fill {
-    fn note(self, problems: &mut Problems, refusal: u16) {
+    fn note(self, problems: &mut Problems, refusal: u32) {
         problems.0 |= match self {
             Self::Same | Self::Added => 0,
             Self::Local => DIFFERENT_ACL,
@@ -1570,7 +1793,6 @@ fn a_volume_that_refuses_an_access_acl_gets_an_owner_only_mode() -> Result<()> {
     };
     let data = wire(1, restore::ACCESS, &named_acl(6));
     let metadata = Metadata {
-        denying: false,
         record: RestoreAttributes {
             state: 1,
             access: 2,
@@ -1578,11 +1800,7 @@ fn a_volume_that_refuses_an_access_acl_gets_an_owner_only_mode() -> Result<()> {
             ..RestoreAttributes::default()
         },
         set: Set::checked(data, 1, wanted.mode, true, false)?,
-        invalid: false,
-        omitted: false,
-        unread: false,
-        indirect_unread: Vec::new(),
-        inline_unapplied: Vec::new(),
+        ..Metadata::default()
     };
     let mut problems = Problems::default();
     let mode = restore::REFUSE_ACL_WRITE.with(|refuse| {

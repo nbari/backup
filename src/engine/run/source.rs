@@ -446,8 +446,11 @@ impl SourceScan {
             {
                 return Err(attributes::UNSTABLE);
             }
-            let snapshot =
+            let mut snapshot =
                 self.capture_attributes(path, file.as_fd(), *listed, false, record_access);
+            if !record_access {
+                snapshot.withhold_capability();
+            }
             opened.capture_flags(file.as_fd());
             check_named(path, directory, *listed)?;
             listed.attributes.flags = opened.attributes.flags;
@@ -720,7 +723,8 @@ impl SourceScan {
         if let Some(packing) = packing {
             packing.source_read(path)?;
         }
-        let attrs = self.capture_attributes(path, file.as_fd(), observation.observed, false, true);
+        let mut attrs =
+            self.capture_attributes(path, file.as_fd(), observation.observed, false, true);
         let named = || observe_at(path, directory).ok().map(|now| now.signature);
         #[cfg(test)]
         let checked = if packing.is_some_and(|packing| packing.same_source_tick(path)) {
@@ -740,6 +744,9 @@ impl SourceScan {
             Ok(checked) => checked,
             Err(err) => return Ok(Err(err)),
         };
+        if torn {
+            attrs.withhold_capability();
+        }
         Ok(Ok(Some(Reading {
             hash,
             manifest,

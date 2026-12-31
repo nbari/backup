@@ -5,7 +5,7 @@ use super::{
     State, UNKNOWN, UNSTABLE, acl_items,
     encoding::{
         self, INDIRECT_BYTES, INLINE, ITEM_HEADER, MACOS_ACL, MAX_ENCODED, NFS4_ACL, POSIX_ACCESS,
-        POSIX_DEFAULT, VALUE, XATTR, item_length,
+        POSIX_DEFAULT, PROTECTED, VALUE, XATTR, item_length,
     },
     nfs4, platform,
     policy::{self, Name},
@@ -40,9 +40,9 @@ impl Acl {
 
 #[derive(Default, Eq, PartialEq)]
 pub(super) struct Plain {
-    kept: BTreeMap<Vec<u8>, Vec<u8>>,
+    kept: BTreeMap<(u8, Vec<u8>), Vec<u8>>,
     acls: BTreeMap<u8, Vec<u8>>,
-    indirect: BTreeMap<Vec<u8>, Indirect>,
+    indirect: BTreeMap<(u8, Vec<u8>), Indirect>,
     missing: u8,
     ignored: bool,
     unsupported: bool,
@@ -215,7 +215,7 @@ fn assemble(
             .indirect
             .into_iter()
             .filter_map(|(name, value)| match value {
-                Indirect::Staged(value) => Some((name, value)),
+                Indirect::Staged(value) => Some((encoding::staged_key(name.0, name.1), value)),
                 Indirect::Preview(_) => None,
             })
             .collect(),
@@ -237,42 +237,30 @@ fn encoded(plain: &Plain) -> Option<Vec<u8>> {
     let attributes = plain
         .kept
         .iter()
-        .map(|(name, value)| (XATTR, name.as_slice(), value.as_slice()));
+        .map(|((kind, name), value)| (*kind, name.as_slice(), value.as_slice()));
     let acls = plain
         .acls
         .iter()
         .map(|(kind, value)| (*kind, &[][..], value.as_slice()));
-    encoding::encode(platform::SYSTEM, attributes.chain(acls))
+    let ordinary = attributes.clone().take_while(|(kind, _, _)| *kind == XATTR);
+    let protected = attributes.skip_while(|(kind, _, _)| *kind == XATTR);
+    encoding::encode(platform::SYSTEM, ordinary.chain(acls).chain(protected))
 }
 
 fn finish_plain(plain: &mut Plain, attrs_missing: &mut u8) -> State {
-    let mut size = 4
-        + plain
-            .indirect
-            .keys()
-            .map(|name| item_length(platform::SYSTEM, name, 0))
-            .sum::<usize>()
-        + plain
-            .kept
-            .iter()
-            .map(|(name, value)| item_length(platform::SYSTEM, name, value.len()))
-            .sum::<usize>()
-        + plain
-            .acls
-            .values()
-            .map(|value| ITEM_HEADER + value.len())
-            .sum::<usize>();
+    let mut size = plain.size();
     while size > MAX_ENCODED {
-        let last = plain.kept.last_key_value().map(|(name, _)| name);
-        if let Some((name, _)) = plain.indirect.last_key_value()
-            && last.is_none_or(|last| last < name)
+        let last = plain.kept.last_key_value().map(|(key, _)| key);
+        if plain
+            .indirect
+            .last_key_value()
+            .is_some_and(|(key, _)| last.is_none_or(|last| last < key))
         {
-            size -= item_length(platform::SYSTEM, name, 0);
-            plain.indirect.pop_last();
-        } else if let Some(last) = last.cloned() {
-            if let Some(value) = plain.kept.remove(&last) {
-                size -= item_length(platform::SYSTEM, &last, value.len());
+            if let Some(((kind, name), _)) = plain.indirect.pop_last() {
+                size -= item_length(platform::SYSTEM, kind, &name, 0);
             }
+        } else if let Some(((kind, name), value)) = plain.kept.pop_last() {
+            size -= item_length(platform::SYSTEM, kind, &name, value.len());
         } else {
             break;
         }
@@ -291,11 +279,36 @@ fn finish_plain(plain: &mut Plain, attrs_missing: &mut u8) -> State {
     }
 }
 
+impl Plain {
+    fn size(&self) -> usize {
+        4 + self
+            .indirect
+            .keys()
+            .map(|(kind, name)| item_length(platform::SYSTEM, *kind, name, 0))
+            .sum::<usize>()
+            + self
+                .kept
+                .iter()
+                .map(|((kind, name), value)| {
+                    item_length(platform::SYSTEM, *kind, name, value.len())
+                })
+                .sum::<usize>()
+            + self
+                .acls
+                .values()
+                .map(|value| ITEM_HEADER + value.len())
+                .sum::<usize>()
+    }
+}
+
 pub(super) fn plain(fd: BorrowedFd<'_>, scratch: Option<&crate::storage::spool::Scratch>) -> Plain {
     let open = scratch.map(|scratch| move || scratch.file());
     let mut staged = open.as_ref().map(|open| resource::Capture::new(open));
-    match platform::with_names(fd, |names| {
+    let ordinary = match platform::with_names(fd, |names| {
         read_values(Ok(names), staged.as_mut(), |name, limit, staged| {
+            if policy::classify(platform::SYSTEM, name) == Name::Protected {
+                return read_protected(fd, name, limit);
+            }
             let size = platform::get(fd, name, &mut []);
             if resource::native(name)
                 && let Ok(size) = size
@@ -310,6 +323,80 @@ pub(super) fn plain(fd: BorrowedFd<'_>, scratch: Option<&crate::storage::spool::
     }) {
         Ok(plain) => plain,
         Err(err) => unlisted(&err, own_nfs4(fd)),
+    };
+    #[cfg(target_os = "freebsd")]
+    return system_plain(fd, ordinary, staged.as_mut());
+    #[cfg(not(target_os = "freebsd"))]
+    ordinary
+}
+
+fn read_protected(fd: BorrowedFd<'_>, name: &[u8], limit: usize) -> Result<Option<PlainValue>, u8> {
+    let size = platform::get_protected(fd, name, &mut []);
+    read_sized(limit, size, |buf| platform::get_protected(fd, name, buf)).and_then(|value| {
+        if name == policy::CAPABILITY_NAME
+            && value.as_ref().is_some_and(|bytes| {
+                !policy::portable_capability(bytes) || !platform::can_capture_capability(fd)
+            })
+        {
+            return Err(CAPABILITY);
+        }
+        Ok(value.map(PlainValue::Bytes))
+    })
+}
+
+#[cfg(target_os = "freebsd")]
+fn system_plain(
+    fd: BorrowedFd<'_>,
+    mut plain: Plain,
+    staged: Option<&mut resource::Capture<'_>>,
+) -> Plain {
+    let listed = platform::with_system_names(fd, |names| {
+        let names = names
+            .into_iter()
+            .map(|name| [b"system.", name].concat())
+            .collect::<Vec<_>>();
+        read_names(
+            &mut plain,
+            names.iter().map(Vec::as_slice),
+            staged,
+            |name| policy::protected(platform::SYSTEM, name),
+            |name, limit, _| read_protected(fd, name, limit),
+        );
+    });
+    if let Err(err) = listed {
+        plain.missing |= system_list_missing(&err);
+    }
+    plain
+}
+
+#[cfg(target_os = "freebsd")]
+fn system_list_missing(err: &io::Error) -> u8 {
+    // extattr_check_cred requires PRIV_VFS_EXTATTR_SYSTEM, including in a jail.
+    if err.raw_os_error() == Some(libc::EPERM) || platform::unsupported(err) {
+        0
+    } else {
+        reason(err)
+    }
+}
+
+#[cfg(all(test, target_os = "freebsd"))]
+#[test]
+fn a_closed_system_namespace_leaves_capture_reusable() {
+    for (err, reusable) in [(libc::EPERM, true), (libc::EIO, false)] {
+        let plain = Plain {
+            missing: system_list_missing(&io::Error::from_raw_os_error(err)),
+            ..Plain::default()
+        };
+        let look = assemble(
+            plain,
+            (Acl::Absent, Acl::Absent),
+            Observed::default(),
+            false,
+            true,
+        );
+        assert_eq!(look.missing == 0, reusable);
+        assert_eq!(look.state == COMPLETE, reusable);
+        assert_eq!(look.reusable(), reusable);
     }
 }
 
@@ -457,24 +544,37 @@ enum PlainValue {
 
 fn read_values(
     names: Result<Vec<&[u8]>, u8>,
+    staged: Option<&mut resource::Capture<'_>>,
+    read: impl FnMut(&[u8], usize, Option<&mut resource::Capture<'_>>) -> Result<Option<PlainValue>, u8>,
+) -> Plain {
+    let mut plain = Plain::default();
+    match names {
+        Ok(names) => read_names(
+            &mut plain,
+            names.into_iter(),
+            staged,
+            |name| policy::classify(platform::SYSTEM, name),
+            read,
+        ),
+        Err(bit) => plain.missing = bit,
+    }
+    plain
+}
+
+fn read_names<'a>(
+    plain: &mut Plain,
+    names: impl Iterator<Item = &'a [u8]>,
     mut staged: Option<&mut resource::Capture<'_>>,
+    classify: impl Fn(&[u8]) -> Name,
     mut read: impl FnMut(
         &[u8],
         usize,
         Option<&mut resource::Capture<'_>>,
     ) -> Result<Option<PlainValue>, u8>,
-) -> Plain {
-    let mut plain = Plain::default();
-    let names = match names {
-        Ok(names) => names,
-        Err(bit) => {
-            plain.missing = bit;
-            return plain;
-        }
-    };
-    let mut remaining = MAX_ENCODED - 4;
+) {
+    let mut remaining = MAX_ENCODED.saturating_sub(plain.size());
     for name in names {
-        match policy::classify(platform::SYSTEM, name) {
+        match classify(name) {
             Name::Ignore => plain.ignored = true,
             Name::Access | Name::Default => (),
             Name::Nfs4 => {
@@ -487,8 +587,13 @@ fn read_values(
                 ));
             }
             Name::Excluded(bit) => plain.missing |= bit,
-            Name::Plain => {
-                let header = item_length(platform::SYSTEM, name, 0);
+            kind @ (Name::Plain | Name::Protected) => {
+                let kind = if kind == Name::Plain {
+                    XATTR
+                } else {
+                    PROTECTED
+                };
+                let header = item_length(platform::SYSTEM, kind, name, 0);
                 if remaining < header {
                     plain.missing |= LIMIT;
                     remaining = 0;
@@ -508,18 +613,18 @@ fn read_values(
                     );
                 match value {
                     Ok(Some(PlainValue::Bytes(value))) => {
-                        let length = item_length(platform::SYSTEM, name, value.len());
+                        let length = item_length(platform::SYSTEM, kind, name, value.len());
                         if length > remaining {
                             plain.missing |= LIMIT;
                             remaining = 0;
                             continue;
                         }
                         remaining -= length;
-                        plain.kept.insert(name.to_vec(), value);
+                        plain.kept.insert((kind, name.to_vec()), value);
                     }
                     Ok(Some(PlainValue::Indirect(value))) => {
                         remaining -= header;
-                        plain.indirect.insert(name.to_vec(), value);
+                        plain.indirect.insert((kind, name.to_vec()), value);
                     }
                     Ok(None) => plain.missing |= UNSTABLE,
                     Err(bit) => plain.missing |= bit,
@@ -527,7 +632,6 @@ fn read_values(
             }
         }
     }
-    plain
 }
 
 pub(super) fn nfs4_acl(fd: BorrowedFd<'_>) -> Acl {

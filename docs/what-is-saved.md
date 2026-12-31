@@ -22,8 +22,8 @@ default ACLs and tries to give NFSv4 and macOS ACLs. On NFS, the server
 decides which ACLs it keeps.
 
 Scans report missing attributes by kind, with a count and up to four affected
-paths, never values. This includes oversize and unreadable attributes, file
-capabilities, and ACLs that cannot be stored, such as rich and CIFS ACLs or an
+paths, never values. This includes oversize and unreadable attributes and
+ACLs that cannot be stored, such as rich and CIFS ACLs or an
 NFSv4 ACL that names users by text instead of number.
 Each recorded version also reports how many of its entries have missing
 attributes or ACLs, including entries reused from earlier runs.
@@ -33,10 +33,26 @@ owner alone are not kept, because an owner can change the ACL anyway.
 Restore checks the mode, owner and group and reads NFSv4 and macOS ACLs
 back byte for byte. A refused or changed list leaves the entry private and
 is reported.
-Scans silently ignore security labels (`security.selinux`, `security.ima`,
-`security.evm`, Smack and others), `trusted.*`, `user.overlay.*`,
-and system-managed macOS names such as `com.apple.provenance`.
-Extended attributes of links and special files are left out.
+Scans save readable Linux `security.*` and `trusted.*` attributes and
+FreeBSD system attributes. A name the kernel hides from ordinary users
+causes no warning. A visible name that cannot be read is recorded as a
+shortfall on the entry.
+
+- The destination's policy supplies SELinux, AppArmor and Smack labels and
+  rebuilds the SELinux relabeling cache.
+- Linux file capabilities can be saved with confirmed file data. The scan
+  leaves them out if a user namespace or mount can hide their original UID
+  binding, or the kernel cannot confirm the mount's ID mapping.
+- IMA and EVM record integrity information tied to the file or local policy.
+- `trusted.overlay.*` and `user.overlay.*` describe the source overlay.
+- XFS `trusted.SGI_ACL_FILE` and `trusted.SGI_ACL_DEFAULT` are saved through
+  their POSIX ACLs.
+- FreeBSD UFS `posix1e.*` and `nfs4.acl` are saved through the ACLs they hold.
+
+Scans also skip system-managed macOS names such as `com.apple.provenance`.
+Symbolic links are saved with their target, owner, mode and modification
+time. BSD systems also supply link flags. Extended attributes and ACLs of
+links and special files are left out.
 
 Scans save native file flags on FreeBSD and macOS. On Linux they read the
 flags of open files and directories and keep append-only, immutable, nodump,

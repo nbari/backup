@@ -142,17 +142,15 @@ async fn whole_lists_come_back_byte_for_byte_with_modes_and_times() -> Result<()
     assert_eq!(acl(&fx.restored(&out, ""))?, None);
 
     let parent = fx.restored(&out, "parent");
-    let before = parent.metadata()?;
-    let report = fx.restore_all(&out).await?;
-    assert!(
-        report.is_complete() && report.metadata_warnings.is_empty(),
-        "{report:#?}"
-    );
-    let now = parent.metadata()?;
-    assert_eq!(
-        (now.ctime(), now.ctime_nsec()),
-        (before.ctime(), before.ctime_nsec())
-    );
+    super::file_flags::assert_directory_unchanged(&parent, async || {
+        let report = fx.restore_all(&out).await?;
+        assert!(
+            report.is_complete() && report.metadata_warnings.is_empty(),
+            "{report:#?}"
+        );
+        Ok(())
+    })
+    .await?;
 
     // A stage created inside an existing, matching inheritable directory
     // must lose its inherited access before this plain file is put in it.

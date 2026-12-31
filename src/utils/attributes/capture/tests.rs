@@ -236,8 +236,8 @@ fn catalog_budget_leaves_out_the_last_inline_items() {
     });
     assert_eq!(look.missing, LIMIT);
     assert_eq!(look.kept.len(), 127);
-    assert!(look.kept.contains_key(b"user.126".as_slice()));
-    assert!(!look.kept.contains_key(b"user.127".as_slice()));
+    assert!(look.kept.contains_key(&(XATTR, b"user.126".to_vec())));
+    assert!(!look.kept.contains_key(&(XATTR, b"user.127".to_vec())));
 }
 
 #[test]
@@ -276,13 +276,15 @@ fn a_300_kib_value_costs_only_its_catalog_framing() -> Result<()> {
 }
 
 #[test]
-fn visible_foreign_acl_and_capability_are_missing_but_labels_are_not() {
+fn protected_names_are_read_and_local_labels_are_ignored() -> Result<()> {
     let names = vec![
         &b"security.capability"[..],
         b"security.selinux",
         b"security.ima",
         b"security.evm",
         b"security.SMACK64",
+        b"trusted.SGI_ACL_FILE",
+        b"trusted.SGI_ACL_DEFAULT",
         b"trusted.name",
         b"user.overlay.test",
         b"system.nfs4_acl",
@@ -292,11 +294,25 @@ fn visible_foreign_acl_and_capability_are_missing_but_labels_are_not() {
         b"user.plain",
     ];
     let mut queried = Vec::new();
+    let capability = [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let plain = read_plain(Ok(names), |name, _| {
         queried.push(name.to_vec());
-        Ok(Some(vec![0]))
+        Ok(Some(if name == policy::CAPABILITY_NAME {
+            capability.to_vec()
+        } else {
+            vec![0]
+        }))
     });
-    assert_eq!(queried, [nfs4::NAME.to_vec(), b"user.plain".to_vec()]);
+    assert_eq!(
+        queried,
+        [
+            policy::CAPABILITY_NAME,
+            b"trusted.name",
+            nfs4::NAME,
+            b"user.plain"
+        ]
+        .map(<[u8]>::to_vec)
+    );
     let look = assemble(
         plain,
         (Acl::Absent, Acl::Absent),
@@ -304,9 +320,50 @@ fn visible_foreign_acl_and_capability_are_missing_but_labels_are_not() {
         false,
         true,
     );
-    assert_eq!(look.missing, ACL_KIND | super::super::CAPABILITY);
+    assert_eq!(look.missing, ACL_KIND);
+    let bytes = look.data.as_deref().context("attributes")?;
+    assert!(
+        encoding::members(bytes)
+            .any(|item| item == (PROTECTED, policy::CAPABILITY_NAME, &capability))
+    );
+    assert!(encoding::members(bytes).any(|item| item == (PROTECTED, b"trusted.name", &[0])));
     assert_eq!(look.access, UNKNOWN);
     assert!(look.data.is_some() && look.reusable());
+    Ok(())
+}
+
+#[test]
+fn a_refused_security_value_marks_the_entry_and_keeps_other_values() -> Result<()> {
+    let plain = read_plain(
+        Ok(vec![b"security.readable", b"security.refused"]),
+        |name, _| {
+            if name == b"security.readable" {
+                Ok(Some(b"kept".to_vec()))
+            } else {
+                Err(REFUSED)
+            }
+        },
+    );
+    let look = assemble(
+        plain,
+        (Acl::Absent, Acl::Absent),
+        Observed::default(),
+        false,
+        true,
+    );
+    assert_eq!(look.missing, REFUSED);
+    assert_eq!(look.state, INCOMPLETE);
+    assert_eq!(look.attrs_state, State::Present);
+    let data = look.data.as_deref().context("attributes")?;
+    assert_eq!(
+        encoding::members(data).collect::<Vec<_>>(),
+        [(
+            PROTECTED,
+            b"security.readable".as_slice(),
+            b"kept".as_slice()
+        )]
+    );
+    Ok(())
 }
 
 #[test]
@@ -393,8 +450,8 @@ fn capture_outcomes_keep_distinct_metadata_states() {
             (Omitted, Absent, Omitted),
         ),
         (
-            "ignored trusted name",
-            listing(vec![b"trusted.x"]),
+            "ignored overlay name",
+            listing(vec![b"trusted.overlay.opaque"]),
             Acl::Absent,
             FlagsOmitted,
             (Omitted, Absent, Omitted),

@@ -15,6 +15,15 @@ pub(crate) fn check_name(name: &std::ffi::OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
+/// End this process as a crash does, here: macOS lets the calling thread run
+/// on for a moment after the signal.
+pub(crate) fn crash() {
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    loop {
+        std::thread::park();
+    }
+}
+
 pub(crate) fn temp_config() -> std::io::Result<tempfile::TempDir> {
     temp_config_in(&std::env::temp_dir())
 }

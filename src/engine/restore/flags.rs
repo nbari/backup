@@ -177,6 +177,48 @@ impl Flags {
         settled: bool,
     ) -> bool {
         let found = self.read(wanted, fd);
+        self.give_with(
+            path,
+            wanted,
+            settled,
+            found,
+            || file_flags::read(fd),
+            |bits| file_flags::write(fd, bits),
+            Some(fd),
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn give_link(
+        &self,
+        path: &Path,
+        fd: BorrowedFd<'_>,
+        wanted: Observation,
+        settled: bool,
+    ) {
+        let found = self.read(wanted, fd);
+        self.give_with(
+            path,
+            wanted,
+            settled,
+            found,
+            || file_flags::read(fd),
+            |bits| write_link(fd, bits),
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn give_with(
+        &self,
+        path: &Path,
+        wanted: Observation,
+        settled: bool,
+        found: Option<u64>,
+        read: impl Fn() -> rustix::io::Result<u64>,
+        write: impl Fn(u64) -> rustix::io::Result<()>,
+        sync: Option<BorrowedFd<'_>>,
+    ) -> bool {
         let bits = self.requested(path, wanted, found.unwrap_or(0));
         let table = self.system.table();
         let Some(mut now) = found else {
@@ -213,10 +255,10 @@ impl Flags {
             if part == 0 {
                 continue;
             }
-            if file_flags::write(fd, (now & !part) | (bits & part)).is_err() {
+            if write((now & !part) | (bits & part)).is_err() {
                 refused |= part;
             }
-            let read_back = file_flags::read(fd);
+            let read_back = read();
             let Ok(found) = read_back else {
                 self.note(path, "could not be verified", delta & (now ^ bits));
                 verified = false;
@@ -229,6 +271,7 @@ impl Flags {
         }
         self.note(path, "could not be given", refused);
         if (before != now || !verified)
+            && let Some(fd) = sync
             && let Err(err) = crate::utils::durability::sync(fd)
             && !crate::utils::durability::unsupported(err)
         {
@@ -289,6 +332,26 @@ impl Flags {
                     .map(|(reason, paths)| paths.describe(reason)),
             )
             .collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_link(fd: BorrowedFd<'_>, bits: u64) -> rustix::io::Result<()> {
+    file_flags::write(fd, bits)
+}
+
+#[cfg(target_os = "freebsd")]
+fn write_link(fd: BorrowedFd<'_>, bits: u64) -> rustix::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: an empty pathname uses only the held O_PATH descriptor.
+    let result =
+        unsafe { libc::chflagsat(fd.as_raw_fd(), c"".as_ptr(), bits, libc::AT_EMPTY_PATH) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .map_or(rustix::io::Errno::IO, rustix::io::Errno::from_raw_os_error))
     }
 }
 

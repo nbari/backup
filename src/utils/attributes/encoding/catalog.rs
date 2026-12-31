@@ -1,7 +1,8 @@
 //! Typed attribute items in the working catalog.
 
 use super::{
-    INLINE, MACOS_ACL, MAX_ENCODED, NFS4_ACL, POSIX_ACCESS, POSIX_DEFAULT, XATTR, encode, members,
+    INLINE, MACOS_ACL, MAX_ENCODED, NFS4_ACL, POSIX_ACCESS, POSIX_DEFAULT, PROTECTED, XATTR,
+    encode, members, staged_name,
 };
 use crate::utils::attributes::{policy, posix, resource::Staged};
 use anyhow::{Context, Result, ensure};
@@ -109,8 +110,8 @@ pub(crate) fn captured_items(
             "Capture system disagrees with its items"
         );
     }
-    // The FreeBSD descriptor API lists names only in EXTATTR_NAMESPACE_USER.
-    // A native name such as "system.note" is still in that namespace.
+    // Ordinary names returned from the FreeBSD user namespace are unqualified.
+    // Protected names include their system namespace in both encodings.
     let name_in_catalog = |name: &'_ [u8]| {
         if system == policy::FREEBSD {
             [b"user.", name].concat()
@@ -125,14 +126,22 @@ pub(crate) fn captured_items(
             let name = if kind == XATTR {
                 name_in_catalog(name)
             } else {
-                Vec::new()
+                name.to_vec()
             };
             (kind, name, value)
         })
         .collect();
     let indirect_names: Vec<_> = staged
         .iter()
-        .map(|(name, value)| (name_in_catalog(name), value))
+        .map(|(key, value)| {
+            let (kind, name) = staged_name(key);
+            let name = if kind == XATTR {
+                name_in_catalog(name)
+            } else {
+                name.to_vec()
+            };
+            (kind, name, value)
+        })
         .collect();
     let mut items: Vec<_> = captured
         .iter()
@@ -147,10 +156,10 @@ pub(crate) fn captured_items(
                 None,
             )
         })
-        .chain(indirect_names.iter().map(|(name, value)| {
+        .chain(indirect_names.iter().map(|(kind, name, value)| {
             (
                 Item {
-                    kind: XATTR,
+                    kind: *kind,
                     name,
                     size: value.size,
                     value: None,
@@ -256,6 +265,13 @@ pub(crate) fn native_name<'a>(item: &Item<'a>, system: u8) -> Option<&'a [u8]> {
             .strip_prefix(b"user.")
             .filter(|name| policy::classify(system, name) == policy::Name::Plain),
         (XATTR, _, name) if policy::classify(system, name) == policy::Name::Plain => Some(name),
+        (PROTECTED, _, name)
+            if policy::protected(system, name) == policy::Name::Protected
+                && (name != policy::CAPABILITY_NAME
+                    || item.value.is_some_and(policy::portable_capability)) =>
+        {
+            Some(name)
+        }
         (POSIX_ACCESS | POSIX_DEFAULT, policy::LINUX | policy::FREEBSD, []) => Some(&[]),
         (NFS4_ACL, policy::LINUX | policy::FREEBSD, []) | (MACOS_ACL, policy::MACOS, []) => {
             Some(&[])
@@ -286,6 +302,27 @@ pub(crate) fn access_mode(items: &[Item<'_>]) -> Option<u32> {
         .and_then(posix::mode)
 }
 
+#[cfg(test)]
+#[test]
+fn xfs_acl_aliases_cannot_be_restored_as_protected_attributes() -> Result<()> {
+    let names = [
+        b"trusted.SGI_ACL_DEFAULT".as_slice(),
+        b"trusted.SGI_ACL_FILE",
+    ];
+    let items = names.map(|name| Item {
+        kind: PROTECTED,
+        name,
+        size: 1,
+        value: Some(b"x"),
+    });
+    let data = write(&items)?;
+    let items = read(&data)?;
+    let (restored, omitted) = native(&items, policy::LINUX, 0o640);
+    assert!(restored.is_none());
+    assert_eq!(omitted, names.map(|name| (PROTECTED, name.to_vec())));
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn observed(items: &[Item<'_>]) -> (Option<u32>, bool) {
     (
@@ -294,4 +331,70 @@ pub(crate) fn observed(items: &[Item<'_>]) -> (Option<u32>, bool) {
             .iter()
             .any(|item| item.kind == POSIX_DEFAULT && valid_posix(item)),
     )
+}
+
+#[test]
+fn protected_and_user_names_keep_distinct_types_and_namespaces() -> Result<()> {
+    let set = [
+        (XATTR, b"system.note".as_slice(), b"user value".as_slice()),
+        (PROTECTED, b"system.note", b"system value"),
+    ];
+    let captured = encode(policy::FREEBSD, set.into_iter()).context("capture")?;
+    let data = self::captured(&captured, |_, _| unreachable!())?;
+    let items = read(&data)?;
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| (i.kind, i.name, i.value))
+            .collect::<Vec<_>>(),
+        [
+            (
+                XATTR,
+                b"user.system.note".as_slice(),
+                Some(b"user value".as_slice())
+            ),
+            (
+                PROTECTED,
+                b"system.note".as_slice(),
+                Some(b"system value".as_slice())
+            ),
+        ],
+    );
+    let (native, _) = native(&items, policy::FREEBSD, 0);
+    assert_eq!(native, Some(captured));
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| native_name(item, policy::LINUX))
+            .collect::<Vec<_>>(),
+        [Some(b"user.system.note".as_slice()), None],
+    );
+    Ok(())
+}
+
+#[test]
+fn protected_indirect_items_keep_their_type_and_value_reference() -> Result<()> {
+    let value = vec![7; INLINE + 1];
+    let captured = encode(
+        policy::FREEBSD,
+        [(PROTECTED, b"system.archive".as_slice(), value.as_slice())].into_iter(),
+    )
+    .context("capture")?;
+    let data = self::captured(&captured, |index, bytes| {
+        assert_eq!(index, 0);
+        assert_eq!(bytes, value);
+        Ok(())
+    })?;
+    let items = read(&data)?;
+    let [item] = items.as_slice() else {
+        anyhow::bail!("expected one item")
+    };
+    assert_eq!(item.kind, PROTECTED);
+    assert!(item.value.is_none());
+    assert_eq!(
+        native_name(item, policy::FREEBSD),
+        Some(b"system.archive".as_slice())
+    );
+    assert_eq!(item.size, value.len() as u64);
+    Ok(())
 }

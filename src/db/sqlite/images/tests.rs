@@ -1420,10 +1420,7 @@ fn image_crash_child() -> Result<()> {
     f.catalog
         .build_images_with(&f.files, &META, &f.rows, 6, compact, &mut |point, _, _| {
             if point == *boundary {
-                rustix::process::kill_process(
-                    rustix::process::getpid(),
-                    rustix::process::Signal::KILL,
-                )?;
+                crate::engine::testing::crash();
             }
             Ok(())
         })?;

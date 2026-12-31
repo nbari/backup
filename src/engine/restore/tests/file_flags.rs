@@ -48,6 +48,21 @@ fn change_time(path: &Path) -> Result<(i64, i64)> {
     Ok((stat.ctime(), stat.ctime_nsec()))
 }
 
+pub(super) async fn assert_directory_unchanged(
+    path: &Path,
+    mut restore: impl AsyncFnMut() -> Result<()>,
+) -> Result<()> {
+    // UFS soft updates can touch the parent after removing a staging directory.
+    for _ in 0..5 {
+        let before = change_time(path)?;
+        restore().await?;
+        if change_time(path)? == before {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("directory change time moved on every restore");
+}
+
 /// Cover each name before a restore can make it immutable, including on
 /// panic or an early return. All paths belong to this test's private tree.
 struct ClearFlag(u64, Vec<PathBuf>);
@@ -118,6 +133,199 @@ async fn a_flagged_hard_link_set_resumes_from_its_first_name() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+async fn capability_link_source(recorded: Option<&[u8]>) -> Result<Option<Fixture>> {
+    use crate::utils::attributes::{
+        CAPABILITY_NAME,
+        encoding::{PROTECTED, catalog},
+        test_set_native,
+    };
+    if !in_root_user_namespace()? {
+        eprintln!("Skipped native capability hard links: requires root in a user namespace.");
+        return Ok(None);
+    }
+    let fx = backup(1)?;
+    let probe = File::create(fx.out("capability-probe"))?;
+    let cap = super::super::metadata::test_capability_value();
+    match test_set_native(probe.as_fd(), CAPABILITY_NAME, &cap) {
+        Ok(()) => (),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            eprintln!(
+                "Skipped native capability hard links: the test filesystem refused the attribute."
+            );
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    }
+    fx.put("d/a", b"same capable inode")?;
+    fs::hard_link(fx.src.join("d/a"), fx.src.join("d/b"))?;
+    fx.run().await?;
+    if let Some(value) = recorded {
+        // Capture in a user namespace cannot prove the capability's UID binding.
+        let bytes = catalog::write(&[catalog::Item {
+            kind: PROTECTED,
+            name: CAPABILITY_NAME,
+            size: value.len() as u64,
+            value: Some(value),
+        }])?;
+        let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
+        db.execute(
+            "INSERT INTO AttributeSets(hash, data) VALUES (?1, ?2)",
+            rusqlite::params![blake3::hash(&bytes).as_bytes(), bytes],
+        )?;
+        db.execute(
+            "UPDATE Entries SET attrs_id = ?1, attrs_capture = 1, attrs_system = 1, attrs_state = 1
+             WHERE kind = 'file'",
+            [db.last_insert_rowid()],
+        )?;
+    }
+    Ok(Some(fx))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_capability(path: &Path, value: &[u8]) -> Result<()> {
+    let file = File::open(path)?;
+    let mut actual = [0; 32];
+    let size = rustix::fs::fgetxattr(
+        &file,
+        crate::utils::attributes::CAPABILITY_NAME,
+        &mut actual,
+    )?;
+    assert_eq!(actual.get(..size), Some(value));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hard_link_with_its_recorded_capability_supplies_a_missing_name() -> Result<()> {
+    let cap = super::super::metadata::test_capability_value();
+    let Some(fx) = capability_link_source(Some(&cap)).await? else {
+        return Ok(());
+    };
+    let out = fx.out("capability-links");
+    stopped(&fx, &out, stop::Point::Placed(0)).await?;
+    let [a, b] = ["d/a", "d/b"].map(|name| fx.restored(&out, name));
+    assert_capability(&a, &cap)?;
+    let inode = fs::metadata(&a)?.ino();
+    for attempt in 0..2 {
+        if attempt == 1 {
+            fs::remove_file(&b)?;
+        }
+        assert!(!b.exists());
+        let resumed = fx.restore_all(&out).await?;
+        assert!(resumed.is_complete(), "{resumed:#?}");
+        assert_eq!(
+            (
+                resumed.already,
+                resumed.linked,
+                resumed.apart,
+                resumed.bytes
+            ),
+            (1, 1, 0, 0)
+        );
+        assert_eq!(fs::metadata(&a)?.ino(), inode);
+        assert_eq!(fs::metadata(&b)?.ino(), inode);
+        assert_capability(&b, &cap)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn different_and_unrecorded_capabilities_keep_hard_link_names_apart() -> Result<()> {
+    use crate::utils::attributes::{CAPABILITY_NAME, test_set_native};
+    let cap = super::super::metadata::test_capability_value();
+    let mut other = cap;
+    other[0] ^= 1;
+    for recorded in [Some(cap.as_slice()), None] {
+        let Some(fx) = capability_link_source(recorded).await? else {
+            return Ok(());
+        };
+        let out = fx.out("apart-capability-links");
+        stopped(&fx, &out, stop::Point::Placed(0)).await?;
+        let [a, b] = ["d/a", "d/b"].map(|name| fx.restored(&out, name));
+        test_set_native(File::open(&a)?.as_fd(), CAPABILITY_NAME, &other)?;
+        let before = change_time(&a)?;
+        for already in [1, 2] {
+            let report = fx.restore_all(&out).await?;
+            assert!(report.is_complete(), "{report:#?}");
+            assert_eq!(
+                (report.already, report.linked, report.apart),
+                (already, 0, 1)
+            );
+            assert!(
+                report
+                    .metadata_warnings
+                    .iter()
+                    .any(|warning| { warning.contains("file capability were kept apart") }),
+                "{report:#?}"
+            );
+            assert_ne!(fs::metadata(&a)?.ino(), fs::metadata(&b)?.ino());
+            assert_eq!(change_time(&a)?, before);
+            assert_capability(&a, &other)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_restores_the_metadata_of_links_in_a_tree() -> Result<()> {
+    use rustix::fs::{AtFlags, CWD, Mode, chmodat};
+    use std::os::unix::fs::symlink;
+
+    let fx = backup(1)?;
+    let targets = fx.out("link-targets");
+    fs::create_dir_all(targets.join("dir"))?;
+    fs::write(targets.join("file"), b"target contents")?;
+    fs::create_dir(fx.src.join("links"))?;
+    let saved_stat = |path: &Path| -> Result<_> {
+        let stat = fs::symlink_metadata(path)?;
+        Ok((
+            stat.uid(),
+            stat.gid(),
+            stat.mode(),
+            stat.mtime(),
+            stat.mtime_nsec(),
+        ))
+    };
+    let [file, missing, dir] = ["file", "missing", "dir"].map(|name| targets.join(name));
+    let target_stat = |path: &Path| -> Result<_> { Ok((saved_stat(path)?, change_time(path)?)) };
+    let before = [target_stat(&file)?, target_stat(&dir)?];
+    let links = ["links/file", "links/dangling", "links/dir"];
+    for (name, target) in links.into_iter().zip([&file, &missing, &dir]) {
+        let source = fx.src.join(name);
+        symlink(target, &source)?;
+        chmodat(
+            CWD,
+            &source,
+            Mode::from_bits_truncate(0o751),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+        date(&source, 1_600_000_000, 5)?;
+        assert_eq!(saved_stat(&source)?.2 & 0o777, 0o751);
+    }
+    fx.run().await?;
+    let out = fx.out("macos-links");
+    let report = fx.restore_all(&out).await?;
+    assert!(report.is_complete(), "{report:#?}");
+    for (name, target) in links.into_iter().zip([&file, &missing, &dir]) {
+        let restored = fx.restored(&out, name);
+        assert_eq!(fs::read_link(&restored)?, *target);
+        assert_eq!(saved_stat(&restored)?, saved_stat(&fx.src.join(name))?);
+    }
+    assert_eq!([target_stat(&file)?, target_stat(&dir)?], before);
+    assert_eq!(fs::read(file)?, b"target contents");
+    assert_eq!(fs::read_dir(dir)?.count(), 0);
+    assert!(!missing.exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_flagged_directory_settles_on_the_next_run() -> Result<()> {
     let Some(fx) = linked_nodump_source().await? else {
@@ -150,14 +358,18 @@ async fn a_flagged_directory_settles_on_the_next_run() -> Result<()> {
     for path in [&dir, &a, &b] {
         assert_eq!(flags(path)? & NODUMP, NODUMP);
     }
-    let before = (change_time(&dir)?, change_time(&a)?);
-    let repeat = fx.restore_all(&before_directories).await?;
-    assert!(
-        repeat.is_complete() && repeat.metadata_warnings.is_empty(),
-        "{repeat:#?}"
-    );
-    assert_eq!(repeat.already, 2);
-    assert_eq!((change_time(&dir)?, change_time(&a)?), before);
+    let before = change_time(&a)?;
+    assert_directory_unchanged(&dir, async || {
+        let repeat = fx.restore_all(&before_directories).await?;
+        assert!(
+            repeat.is_complete() && repeat.metadata_warnings.is_empty(),
+            "{repeat:#?}"
+        );
+        assert_eq!(repeat.already, 2);
+        assert_eq!(change_time(&a)?, before);
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
 
@@ -277,19 +489,26 @@ async fn symlink_flags_are_not_a_difference_on_either_run() -> Result<()> {
     let repeat = fx.restore_all(&out).await?;
     assert_eq!(initial.others_already, 0, "{initial:#?}");
     assert_eq!(repeat.others_already, repeat.others_selected, "{repeat:#?}");
+    let path = fx.restored(&out, "link");
+    let stat = rustix::fs::statat(
+        rustix::fs::CWD,
+        &path,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )?;
+    let given = file_flags::from_stat(&stat)
+        .bits()
+        .is_some_and(|bits| bits & NODUMP != 0);
     for report in [initial, repeat] {
         assert!(report.is_complete(), "{report:#?}");
-        assert!(
-            report
-                .metadata_warnings
-                .iter()
-                .any(|note| { note.contains("nodump file flag could not be given") }),
-            "{report:#?}"
-        );
-        assert_eq!(
-            fs::read_link(fx.restored(&out, "link"))?,
-            Path::new("absent")
-        );
+        let warned = report
+            .metadata_warnings
+            .iter()
+            .any(|note| note.starts_with("the nodump file flag"));
+        assert_ne!(given, warned, "{report:#?}");
+        assert_eq!(fs::read_link(&path)?, Path::new("absent"));
+    }
+    if !given {
+        eprintln!("The test filesystem or system did not accept flags on symbolic links.");
     }
     Ok(())
 }
@@ -482,13 +701,15 @@ async fn immutable_inode_can_be_finished_but_cannot_be_replaced() -> Result<()> 
         "{again:#?}"
     );
 
-    let directory_before = change_time(&out_dir)?;
-    let rejected = fx.restore(&out, None, None, true).await?;
-    assert!(
-        rejected.failed.iter().any(|(path, _)| path == &dir),
-        "{rejected:#?}"
-    );
-    assert_eq!(change_time(&out_dir)?, directory_before);
+    assert_directory_unchanged(&out_dir, async || {
+        let rejected = fx.restore(&out, None, None, true).await?;
+        assert!(
+            rejected.failed.iter().any(|(path, _)| path == &dir),
+            "{rejected:#?}"
+        );
+        Ok(())
+    })
+    .await?;
     assert_eq!(flags(&out_dir)? & IMMUTABLE, IMMUTABLE);
 
     // Expose the file to the overwrite path without lifting its own flag.

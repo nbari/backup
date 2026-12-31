@@ -245,10 +245,7 @@ fn sealed_crash_child() -> Result<()> {
                     let mut burned = manifest_salt(&wire)?.to_vec();
                     burned.extend(piece_key_hashes(maps).into_iter().flatten());
                     fs::write(p.f.dir.path().join("burned"), burned)?;
-                    rustix::process::kill_process(
-                        rustix::process::getpid(),
-                        rustix::process::Signal::KILL,
-                    )?;
+                    crate::engine::testing::crash();
                     Ok(())
                 },
             )
@@ -557,10 +554,7 @@ fn compaction_crash_child() -> Result<()> {
         |db| stage_fixture(db, &p.f.rows),
         &mut |phase, _, _| {
             if phase == boundary {
-                rustix::process::kill_process(
-                    rustix::process::getpid(),
-                    rustix::process::Signal::KILL,
-                )?;
+                crate::engine::testing::crash();
             }
             Ok(())
         },

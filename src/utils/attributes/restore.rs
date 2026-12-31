@@ -15,7 +15,7 @@ use std::{
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use super::posix::{ACCESS, DEFAULT};
-use encoding::{MACOS_ACL, NFS4_ACL, POSIX_ACCESS, POSIX_DEFAULT, XATTR};
+use encoding::{MACOS_ACL, NFS4_ACL, POSIX_ACCESS, POSIX_DEFAULT, PROTECTED, XATTR};
 use platform::posix_acl;
 pub(crate) use platform::posix_acl::Slot;
 /// Whether this system knows POSIX ACLs. Whether a volume does, it tells.
@@ -68,6 +68,7 @@ struct InlineResults {
 }
 
 pub(crate) struct Indirect {
+    kind: u8,
     name: Vec<u8>,
     stored_name: Vec<u8>,
     offset: u64,
@@ -262,6 +263,51 @@ impl Plain<'_> {
     }
 }
 
+impl Plain<'_> {
+    fn protected_bytes(self) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+        match self {
+            Self::Inline(bytes, _) => Ok(zeroize::Zeroizing::new(bytes.to_vec())),
+            Self::Indirect(file, value) => value.bytes(file),
+        }
+    }
+}
+
+fn matches_protected(fd: BorrowedFd<'_>, name: &[u8], expected: &[u8]) -> bool {
+    let mut bytes = zeroize::Zeroizing::new(vec![0; expected.len() + 1]);
+    platform::get_protected(fd, name, &mut bytes).ok() == Some(expected.len())
+        && bytes.get(..expected.len()) == Some(expected)
+}
+
+fn remove_protected(fd: BorrowedFd<'_>, name: &[u8]) -> io::Result<()> {
+    remove_value(|| platform::remove_protected(fd, name))?;
+    match platform::get_protected(fd, name, &mut []) {
+        Err(err) if platform::no_data(&err) => Ok(()),
+        Err(err) => Err(err),
+        Ok(_) => Err(io::Error::other("the protected attribute is still present")),
+    }
+}
+
+fn apply_protected(fd: BorrowedFd<'_>, name: &[u8], bytes: &[u8]) -> Result<bool> {
+    match platform::set_protected(fd, name, bytes) {
+        Ok(()) if matches_protected(fd, name, bytes) => return Ok(true),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Ok(false);
+        }
+        _ => (),
+    }
+    remove_protected(fd, name).map_err(|err| {
+        anyhow!("cannot confirm removal of a protected attribute that failed read-back: {err}")
+    })?;
+    Ok(false)
+}
+
 fn scratch_read_failed(err: io::Error) -> WriteError {
     if err.kind() == io::ErrorKind::Unsupported {
         WriteError::Refused(err)
@@ -293,8 +339,15 @@ fn discard_failed_write(write: io::Error, remove: impl FnOnce() -> io::Result<()
 }
 
 impl Indirect {
-    pub(crate) fn new(name: Vec<u8>, stored_name: Vec<u8>, offset: u64, size: u64) -> Self {
+    pub(crate) fn new(
+        kind: u8,
+        name: Vec<u8>,
+        stored_name: Vec<u8>,
+        offset: u64,
+        size: u64,
+    ) -> Self {
         Self {
+            kind,
             name,
             stored_name,
             offset,
@@ -480,19 +533,125 @@ impl Set {
             .chain(self.1.iter().flat_map(|(file, values)| {
                 values
                     .iter()
+                    .filter(|value| value.kind == XATTR)
                     .map(move |value| (value.name.as_slice(), Plain::Indirect(file, value)))
             }))
     }
 
+    fn protected(&self) -> impl Iterator<Item = (&[u8], Plain<'_>)> {
+        encoding::members(&self.0)
+            .filter(|(kind, _, _)| *kind == PROTECTED)
+            .map(|(_, name, value)| (name, Plain::Inline(value, &self.2)))
+            .chain(self.1.iter().flat_map(|(file, values)| {
+                values
+                    .iter()
+                    .filter(|value| value.kind == PROTECTED)
+                    .map(move |value| (value.name.as_slice(), Plain::Indirect(file, value)))
+            }))
+    }
+
+    pub(crate) fn has_protected(&self) -> bool {
+        self.protected().next().is_some()
+    }
+
+    pub(crate) fn link_capability_matches(&self, fd: BorrowedFd<'_>) -> bool {
+        let name = policy::CAPABILITY_NAME;
+        if SYSTEM != policy::LINUX {
+            return true;
+        }
+        match platform::get_protected(fd, name, &mut []) {
+            // The destination may have been restored without capability support or privilege.
+            Err(err) => platform::no_data(&err) || platform::unsupported(&err),
+            Ok(size) => {
+                self.0.get(1) == Some(&SYSTEM)
+                    && self.protected().any(|(key, value)| {
+                        key == name
+                            && matches!(value, Plain::Inline(bytes, _) if bytes.len() == size
+                                && matches_protected(fd, name, bytes))
+                    })
+            }
+        }
+    }
+
+    /// Reports differences by name and returns whether a stored value was unreadable.
+    pub(crate) fn inspect_protected(
+        &self,
+        fd: BorrowedFd<'_>,
+        mut missing: impl FnMut(&[u8]),
+    ) -> bool {
+        let mut unread = false;
+        for (name, value) in self.protected() {
+            match value.protected_bytes() {
+                Ok(bytes) if !matches_protected(fd, name, &bytes) => missing(name),
+                Ok(_) => (),
+                Err(_) => unread = true,
+            }
+        }
+        unread
+    }
+
+    pub(crate) fn write_protected(
+        &self,
+        fd: BorrowedFd<'_>,
+        eligible: bool,
+        regular: bool,
+        preserve: bool,
+        mut missing: impl FnMut(&[u8]),
+    ) -> Result<bool> {
+        let native = self.0.get(1).is_none_or(|system| *system == SYSTEM);
+        let mut added = false;
+        for (name, value) in self.protected() {
+            if !native || !eligible || (name == policy::CAPABILITY_NAME && !regular) {
+                missing(name);
+                continue;
+            }
+            let bytes = value.protected_bytes()?;
+            if preserve {
+                match platform::get_protected(fd, name, &mut []) {
+                    Ok(_) if matches_protected(fd, name, &bytes) => continue,
+                    Err(err) if platform::no_data(&err) => (),
+                    _ => {
+                        missing(name);
+                        continue;
+                    }
+                }
+            }
+            if apply_protected(fd, name, &bytes)? {
+                added = true;
+            } else {
+                missing(name);
+            }
+        }
+        Ok(added)
+    }
+
+    /// The staging inode is still private when an access fallback is needed.
+    pub(crate) fn clear_protected(
+        &self,
+        fd: BorrowedFd<'_>,
+        mut missing: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        for (name, _) in self.protected() {
+            match platform::get_protected(fd, name, &mut []) {
+                Ok(_) => remove_protected(fd, name)?,
+                Err(err) if platform::no_data(&err) || platform::unsupported(&err) => (),
+                Err(err) => return Err(err.into()),
+            }
+            missing(name);
+        }
+        Ok(())
+    }
+
     pub fn omitted(&self) -> bool {
         encoding::members(&self.0).any(|(kind, name, _)| {
-            self.0.get(1) != Some(&SYSTEM)
-                || match kind {
-                    XATTR => policy::classify(SYSTEM, name) != policy::Name::Plain,
-                    POSIX_ACCESS | POSIX_DEFAULT => !POSIX,
-                    NFS4_ACL | MACOS_ACL => false,
-                    _ => true,
-                }
+            kind != PROTECTED
+                && (self.0.get(1) != Some(&SYSTEM)
+                    || match kind {
+                        XATTR => policy::classify(SYSTEM, name) != policy::Name::Plain,
+                        POSIX_ACCESS | POSIX_DEFAULT => !POSIX,
+                        NFS4_ACL | MACOS_ACL => false,
+                        _ => true,
+                    })
         })
     }
 
