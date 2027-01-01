@@ -343,15 +343,19 @@ fn missing_coverage(name: HeadName) -> String {
 
 impl SqliteCatalog {
     pub(crate) fn prune_writer(&self) -> Result<WriterCredential> {
+        let writer = crate::engine::wkey::load_writer(&self.format1_key_path())?.into_current();
+        self.check_prune_writer(&writer)?;
+        Ok(writer)
+    }
+
+    pub(crate) fn check_prune_writer(&self, writer: &WriterCredential) -> Result<()> {
         let db = self.pool.get()?;
         let state = super::format1::State::require(&db)?.require_ready()?;
-        let writer = crate::engine::wkey::load_writer(&self.format1_key_path())?.into_current();
         anyhow::ensure!(
-            state.matches(&writer),
+            state.matches(writer),
             "Writer file does not match this catalog"
         );
-        super::format1::check_founder(&db, &writer)?;
-        Ok(writer)
+        super::format1::check_founder(&db, writer)
     }
 
     pub(crate) fn any_prune_loss(&self) -> Result<bool> {

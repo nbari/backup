@@ -10,6 +10,7 @@ use crate::{
         marker::Marker,
         object_name::{HeadName, TermDirectory},
         text::WriterCredential,
+        tree::Term,
     },
     storage::{BlobStore, ObjectKey, OtherLength, Store, format1::HeadPath},
     utils::{format::escaped_text, hash::BlobDigest},
@@ -50,7 +51,7 @@ impl StopsHere {
 /// certificate of its own. It stops every deletion everywhere, whatever else
 /// is wrong at the destination that shows it.
 #[derive(Debug)]
-struct Disputed(String);
+struct Disputed(String, Term);
 
 impl std::fmt::Display for Disputed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -59,6 +60,10 @@ impl std::fmt::Display for Disputed {
 }
 
 impl std::error::Error for Disputed {}
+
+pub(super) fn disputed_term(error: &anyhow::Error) -> Option<Term> {
+    error.downcast_ref::<Disputed>().map(|d| d.1)
+}
 
 pub(super) fn dispute(error: &anyhow::Error) -> bool {
     error.is::<Disputed>() || error.is::<format1::WriterBlocked>()
@@ -112,7 +117,10 @@ pub(super) fn judge(
             ensure!(
                 cert.term() < writer.term()
                     || cert.description_digest() == writer.certificate().description_digest(),
-                Disputed(format!("Conflicting certificate at {}", escaped_text(path)))
+                Disputed(
+                    format!("Conflicting certificate at {}", escaped_text(path)),
+                    cert.term()
+                )
             );
             return Err(StopsHere::new("Certified head does not authenticate at", path).into());
         }
@@ -126,10 +134,10 @@ pub(super) fn judge(
     ensure!(
         cert.term() < own.term()
             || (cert.term() == own.term() && cert.description_digest() == own.description_digest()),
-        Disputed(format!(
-            "Head outside the adopted line: {}",
-            escaped_text(path)
-        ))
+        Disputed(
+            format!("Head outside the adopted line: {}", escaped_text(path)),
+            cert.term()
+        )
     );
     if cert.term() < own.term() && name.generation >= own.first_generation() {
         return Err(StopsHere(format!(
@@ -420,7 +428,7 @@ fn inspect_authority(
     ensure!(
         cert.term() < writer.term()
             || cert.description_digest() == writer.certificate().description_digest(),
-        Disputed(format!("Conflicting certificate at {path}"))
+        Disputed(format!("Conflicting certificate at {path}"), cert.term())
     );
     Ok(())
 }
@@ -477,13 +485,16 @@ pub(super) async fn scan(
     super::fault::check(super::fault::Point::BeforeHeadScan)?;
     let floor = dest.heads.floor.map_or(0, |(generation, _)| generation);
     let mut look = |path: &str, head: Option<Head>| {
-        let checked = head.map(|h| super::heads::check_seen(dest.id, path, Some(h.digest)));
+        let checked = match head {
+            Some(h) => super::heads::check_seen(dest.id, path, Some(h.digest)),
+            None => super::heads::excluded(dest.id, path, false),
+        };
         if let Some(old) = head
             && old.name.generation.get() < floor
         {
             check_recorded(catalog, dest.id, &old)?;
         }
-        checked.transpose()?;
+        checked?;
         visit(path, head)
     };
     let mut stops = Stops::default();
@@ -530,9 +541,10 @@ pub(super) async fn scan(
                             Box::pin(exclusion(catalog, &d, dest, store, marker, writer)).await;
                         stops.keep(match checked {
                             Ok(Exclusion::Restored(h)) => look(&entry.path, Some(h)),
-                            Ok(Exclusion::Decided) => super::heads::excluded(dest.id, &entry.path),
-                            Ok(Exclusion::Invalid) => super::heads::excluded(dest.id, &entry.path)
-                                .and_then(|()| look(&entry.path, None)),
+                            Ok(Exclusion::Decided) => {
+                                super::heads::excluded(dest.id, &entry.path, true)
+                            }
+                            Ok(Exclusion::Invalid) => look(&entry.path, None),
                             Err(e) => Err(changed(e, &entry.path)),
                         })?;
                         continue;

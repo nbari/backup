@@ -9,6 +9,180 @@ fn head(fx: &Fixture, n: u64) -> Result<PathBuf> {
     Ok(namespace_dir(&fx.disk)?.join(testing::name(&fx.catalog()?, n)?.to_string()))
 }
 
+fn first_object(fx: &Fixture, dest: &Destination, kind: &str) -> Result<ObjectKey> {
+    let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
+    let (hash,len) = db.query_one(
+        "SELECT hash,len FROM CatalogObjects WHERE dest_id=? AND kind=? AND first_gen=1 AND last_gen=1 LIMIT 1",
+        rusqlite::params![dest.id, kind], |r| Ok((r.get(0)?,r.get::<_,i64>(1)?)))?;
+    let digest = BlobDigest {
+        hash,
+        len: u64::try_from(len)?,
+    };
+    Ok(if kind == "piece" {
+        ObjectKey::CatalogPiece(digest)
+    } else {
+        ObjectKey::CatalogManifest(digest)
+    })
+}
+
+async fn locked_missing(kind: &str) -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.run().await?;
+    let dest = remote(&fx)?;
+    // Give the first catalog a piece neither witness inherits.
+    SqliteCatalog::open(&fx.config.join("t.db"))?
+        .format1_writer(&CatalogLock::try_acquire(&fx.config, "t")?)?
+        .require_fresh(dest.id)?;
+    fx.history().await?;
+    let object = first_object(&fx, &dest, kind)?;
+    let missing = open_store(&dest, &fx.namespace, None)?.object_name(&object);
+    let name = fx.head_name(1)?;
+    let key = testing::name(&fx.catalog()?, 1)?;
+    let toggle = || -> Result<()> {
+        *shared()
+            .0
+            .state()
+            .objects
+            .get_mut(&name)
+            .and_then(|b| b.last_mut())
+            .context("head")? ^= 1;
+        Ok(())
+    };
+    toggle()?;
+    decide(&fx, &fx.target, || Ok(format!("{key}\n"))).await?;
+    toggle()?;
+    shared()
+        .0
+        .state()
+        .objects
+        .remove(&missing)
+        .context("object")?;
+    let admin = fx.admin()?;
+    let sibling = fx.head_name(2)?;
+    let locked = name.clone();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let gate = mode.clone();
+    let bad = serve(&fx, move |r, _| {
+        if r.key == locked && r.query.contains_key("retention") {
+            return Some(dated(100).into());
+        }
+        if r.query.contains_key("versions") && r.query.get("prefix") == Some(&missing) {
+            match gate.load(Ordering::Relaxed) {
+                0 => return Some(page(&missing, &marker(&missing, "hidden", true))),
+                1 => return Some(Reply::error(403, "AccessDenied").into()),
+                _ => {}
+            }
+        }
+        None
+    });
+    for step in 0..3 {
+        // A settled sweep also removed the piece from the working catalog.
+        if step == 2
+            && let ObjectKey::CatalogPiece(piece) = &object
+        {
+            let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM CatalogObjects WHERE dest_id=? AND kind='piece' AND hash=?",
+                    rusqlite::params![dest.id, piece.hash]
+                )?,
+                1
+            );
+        }
+        mode.store(step, Ordering::Relaxed);
+        let (result, summary) = fx.prune(Some(&admin), 0).await?;
+        assert_eq!(
+            result.is_ok(),
+            step == 2,
+            "{kind} step {step}: {result:?} {summary:?}"
+        );
+        assert!(shared().0.state().objects.contains_key(&name));
+        assert_eq!(shared().0.state().objects.contains_key(&sibling), step != 2);
+    }
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopted_witness_needs_another_run() -> Result<()> {
+    let mut fx = Fixture::on_disk()?;
+    fx.history().await?;
+    let key = testing::name(&fx.catalog()?, 1)?;
+    let recovered = retained::recover_from(&fx, 3, disk(&fx)?).await?;
+    fx.config = recovered.path().to_owned();
+    fx.run().await?;
+    let err = give_up_head::local_pair(&fx.catalog()?, disk(&fx)?, key)
+        .err()
+        .context("accepted")?;
+    assert!(
+        err.to_string()
+            .contains("Run the backup once more, then try again."),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_manifest_is_not_gone() -> Result<()> {
+    locked_missing("manifest").await
+}
+
+#[tokio::test]
+async fn locked_head_with_missing_piece() -> Result<()> {
+    locked_missing("piece").await
+}
+
+#[tokio::test]
+async fn damaged_manifest_names_head_to_remove() -> Result<()> {
+    let fx = Fixture::on_disk()?;
+    fx.history().await?;
+    let dest = fx.catalog()?.destinations()?.pop().context("disk")?;
+    let key = testing::name(&fx.catalog()?, 1)?;
+    let path = head(&fx, 1)?;
+    flip(&path)?;
+    decide(&fx, &dest.target, || Ok(format!("{key}\n"))).await?;
+    flip(&path)?;
+    flip(
+        &open_store(&dest, &fx.namespace, None)?
+            .report_path(&first_object(&fx, &dest, "manifest")?),
+    )?;
+    let (result, summary) = fx.prune(None, 0).await?;
+    let reason = summary
+        .destinations
+        .first()
+        .context("disk")?
+        .reasons
+        .join(" ");
+    assert!(
+        result.is_err()
+            && path.exists()
+            && reason.contains("by hand")
+            && reason.contains(&key.to_string()),
+        "{reason}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpublished_completion_needs_a_run() -> Result<()> {
+    let fx = Fixture::on_disk()?;
+    fx.history().await?;
+    flip(&head(&fx, 1)?)?;
+    rusqlite::Connection::open(fx.catalog()?.db_path())?.execute(
+        "INSERT INTO Versions(scanned_at,completed_at,system,created_gen,needs_gen) VALUES(unixepoch(),unixepoch(),'linux',4,4)",[])?;
+    let err = decide(&fx, disk(&fx)?, || anyhow::bail!("unexpected consent"))
+        .await
+        .err()
+        .context("accepted")?;
+    let reason = format!("{err:#}");
+    assert!(
+        reason.contains("version 4")
+            && reason.contains("Run the backup once more, then try again."),
+        "{reason}"
+    );
+    Ok(())
+}
+
 async fn barrier(fx: &Fixture, id: i64, target: &str) -> Result<()> {
     let db = fx.catalog()?;
     assert!(!db.prune_barrier_met(id)?);

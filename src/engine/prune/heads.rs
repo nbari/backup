@@ -38,7 +38,7 @@ pub(super) async fn in_pass<T>(pass: impl Future<Output = T>) -> T {
 }
 
 // The history listing still has this name. It supplies no witness or pin.
-pub(super) fn excluded(dest: i64, name: &str) -> Result<()> {
+pub(super) fn excluded(dest: i64, name: &str, decided: bool) -> Result<()> {
     let Ok(Some(index)) = PROOFS.try_with(|pass| pass.borrow().sites.get(&dest).cloned()) else {
         return Ok(());
     };
@@ -55,10 +55,14 @@ pub(super) fn excluded(dest: i64, name: &str) -> Result<()> {
         return unexpected(name);
     }
     if PROOFS.with(|pass| pass.borrow().collecting == Some(dest)) {
-        db.execute("INSERT OR IGNORE INTO Invalid VALUES(?)", [name])?;
-    } else if !db.query_one(
-        "SELECT EXISTS(SELECT 1 FROM Invalid WHERE name=?)",
-        [name],
+        db.execute(
+            "INSERT OR IGNORE INTO Excluded VALUES(?,?)",
+            params![name, decided],
+        )?;
+    }
+    if !db.query_one(
+        "SELECT EXISTS(SELECT 1 FROM Excluded WHERE name=? AND decided=?)",
+        params![name, decided],
         |r| r.get::<_, bool>(0),
     )? {
         return unexpected(name);
@@ -84,7 +88,7 @@ pub(super) fn check_seen(dest: i64, name: &str, digest: Option<[u8; 32]>) -> Res
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM Heads h WHERE h.name=?1
         AND (?2 IS NULL OR h.digest=?2))
-        OR (?2 IS NULL AND EXISTS(SELECT 1 FROM Invalid WHERE name=?1))",
+        OR (?2 IS NULL AND EXISTS(SELECT 1 FROM Excluded WHERE name=?1))",
         )?
         .query_one(params![name, digest], |r| r.get::<_, bool>(0))?;
     if !known {
@@ -157,7 +161,7 @@ const INDEX_SCHEMA:&str="CREATE TABLE Heads(name TEXT PRIMARY KEY,gen INTEGER UN
  CREATE TABLE Previous(name TEXT PRIMARY KEY,refused INTEGER NOT NULL) WITHOUT ROWID;
  CREATE TABLE Retained(name TEXT PRIMARY KEY) WITHOUT ROWID;
  CREATE TABLE Swept(name TEXT PRIMARY KEY) WITHOUT ROWID;
- CREATE TABLE Invalid(name TEXT PRIMARY KEY) WITHOUT ROWID;
+ CREATE TABLE Excluded(name TEXT PRIMARY KEY,decided INTEGER NOT NULL) WITHOUT ROWID;
  CREATE TABLE Observed(name TEXT,digest BLOB,PRIMARY KEY(name,digest)) WITHOUT ROWID;
  CREATE TABLE Packs(hash BLOB PRIMARY KEY) WITHOUT ROWID;
  CREATE TABLE PresentChunks(id INTEGER PRIMARY KEY);
@@ -316,20 +320,18 @@ impl Proof {
             _ => anyhow::bail!("Invalid catalog object"),
         }
     }
-    // Recovery at a peer or a cancelled send can leave an ancestor
-    // without a manifest row here. Its signed digest binds the missing map.
-    async fn rebuild(
+    // Read the actual map. A sweep can remove a given-up head's piece
+    // from CatalogObjects while the manifest is still locked.
+    async fn mapped_pieces(
         &self,
         site: &crate::engine::format1::Destination,
         ctx: &PruneContext<'_>,
-        catalog: &SqliteCatalog,
-        at: &Outlet<'_>,
         h: Head,
-    ) -> Result<()> {
+    ) -> Result<Vec<ObjectKey>> {
         let selected = site.retained_head(h.name, h.digest).await?;
         let credential = Self::credential(ctx, h).with_context(|| {
             format!(
-                "The manifest of {} is not on record here. Retry prune at a terminal \
+                "Cannot open the manifest of {}. Retry prune at a terminal \
                  with the recovery words to check this catalog",
                 h.name
             )
@@ -338,9 +340,7 @@ impl Proof {
             .await?
             .with_context(|| format!("The manifest of {} is missing or damaged. Check access and restore the original object from a trusted copy before retrying prune", h.name))?;
         Self::note_checked(&*self.db()?, "manifest", h.manifest)?;
-        let objects: Vec<_> = pieces.into_iter().map(ObjectKey::CatalogPiece).collect();
-        self.check_closure(at, &objects).await?;
-        catalog.record_recovered_closure(at.dest_id, h.name, h.manifest, &objects)
+        Ok(pieces.into_iter().map(ObjectKey::CatalogPiece).collect())
     }
     /// What opens the catalog of `h`: a writer opens those of its own term.
     fn credential<'a>(ctx: &'a PruneContext<'_>, h: Head) -> Result<ReadCredential<'a>> {
@@ -634,7 +634,10 @@ impl Proof {
                     })?;
                     // Prove all bytes now. Only a fresh refusal makes this
                     // a retained image; open it then, from checked pieces.
-                    self.check_closure(at, &objects).await
+                    if let Some(key) = self.check_closure(at, &objects).await? {
+                        anyhow::bail!("{key} is missing");
+                    }
+                    anyhow::Ok(())
                 };
                 proved.await.with_context(|| {
                     format!(
@@ -646,7 +649,11 @@ impl Proof {
             }
         }
     }
-    async fn check_closure(&self, at: &Outlet<'_>, objects: &[ObjectKey]) -> Result<()> {
+    async fn check_closure<'a>(
+        &self,
+        at: &Outlet<'_>,
+        objects: &'a [ObjectKey],
+    ) -> Result<Option<&'a ObjectKey>> {
         for key in objects {
             let (kind, digest) = Self::catalog_object(key)?;
             if self.db()?.query_one(
@@ -670,12 +677,12 @@ impl Proof {
                 crate::storage::BlobCopy::Unread(e) => {
                     return Err(e.context(format!("Cannot read {key}")));
                 }
-                crate::storage::BlobCopy::Gone => anyhow::bail!("{key} is missing"),
+                crate::storage::BlobCopy::Gone => return Ok(Some(key)),
                 crate::storage::BlobCopy::Damaged => anyhow::bail!("{key} is damaged"),
             }
             Self::note_checked(&*self.db()?, kind, digest)?;
         }
-        Ok(())
+        Ok(None)
     }
     pub(super) fn retained(&self, key: &ObjectKey) -> Result<bool> {
         let ObjectKey::Format1Head(path) = key else {
@@ -695,21 +702,57 @@ impl Proof {
         )?)
     }
 
-    // A decision may have let an earlier sweep remove the manifest.
-    // Only a confirmed miss qualifies, never damaged or unread bytes.
-    async fn check_decided(&self, at: &Outlet<'_>, h: Head) -> Result<()> {
-        use crate::storage::{BlobCopy, check_object};
-        let key = ObjectKey::CatalogManifest(h.manifest);
-        match check_object(at.store, &key, h.manifest).await? {
-            BlobCopy::Gone => {
-                self.db()?
-                    .execute("INSERT INTO Swept VALUES(?)", [h.name.to_string()])?;
-            }
-            BlobCopy::Blob(()) => {}
-            BlobCopy::Damaged => anyhow::bail!("{key} is damaged"),
-            BlobCopy::Unread(e) => return Err(e.context(format!("Cannot read {key}"))),
+    // A decision may have let an earlier sweep remove the manifest or
+    // a piece. An ordinary miss can hide a version behind a delete marker.
+    async fn check_decided(
+        &self,
+        at: &Outlet<'_>,
+        h: Head,
+        versioned: bool,
+        missing: &ObjectKey,
+    ) -> Result<()> {
+        if versioned && let Store::S3(s3) = at.store {
+            ensure!(
+                s3.archive_version(missing).await?.is_none(),
+                "A version of {missing} remains"
+            );
         }
+        self.db()?
+            .execute("INSERT INTO Swept VALUES(?)", [h.name.to_string()])?;
         Ok(())
+    }
+
+    async fn check_map(
+        &self,
+        site: &crate::engine::format1::Destination,
+        ctx: &PruneContext<'_>,
+        at: &Outlet<'_>,
+        h: Head,
+        decided: bool,
+        versioned: bool,
+    ) -> Result<Option<Vec<ObjectKey>>> {
+        use crate::storage::{BlobCopy, check_object};
+        if decided {
+            let key = ObjectKey::CatalogManifest(h.manifest);
+            match check_object(at.store, &key, h.manifest).await? {
+                BlobCopy::Gone => {
+                    self.check_decided(at, h, versioned, &key).await?;
+                    return Ok(None);
+                }
+                BlobCopy::Blob(()) => {}
+                BlobCopy::Damaged => {
+                    anyhow::bail!("{key} is damaged. Remove head {} by hand.", h.name)
+                }
+                BlobCopy::Unread(e) => return Err(e.context(format!("Cannot read {key}"))),
+            }
+        }
+        let objects = self.mapped_pieces(site, ctx, h).await?;
+        if let Some(key) = self.check_closure(at, &objects).await? {
+            ensure!(decided, "{key} is missing");
+            self.check_decided(at, h, versioned, key).await?;
+            return Ok(None);
+        }
+        Ok(Some(objects))
     }
 
     async fn keep_locked(
@@ -746,18 +789,20 @@ impl Proof {
                 if recorded && (h.ancestor || decided) {
                     catalog.check_prune_manifest(at.dest_id, h.name, h.manifest)?;
                 }
-                if decided {
-                    self.check_decided(at, h).await?;
-                }
-                if h.ancestor && !recorded && !self.swept(h)? {
-                    self.rebuild(site, ctx, catalog, at, h)
+                let rebuild = h.ancestor && !recorded;
+                if (decided || rebuild)
+                    && let Some(objects) = self
+                        .check_map(site, ctx, at, h, decided, qualified.is_some())
                         .await
                         .with_context(|| {
                             format!(
                                 "no old head is deleted here: the catalog of {} is not proved",
                                 h.name
                             )
-                        })?;
+                        })?
+                    && rebuild
+                {
+                    catalog.record_recovered_closure(at.dest_id, h.name, h.manifest, &objects)?;
                 }
                 let key = ObjectKey::Format1Head(h.name.into());
                 let locked = matches!(at.store,Store::S3(s) if s.locked(&key)?);
@@ -822,11 +867,7 @@ impl Proof {
     }
 }
 impl HeadCleanupReport {
-    fn invalid(&mut self, proof: &Proof, path: &str) -> Result<()> {
-        // A listing of versions names it again, without its bytes.
-        proof
-            .db()?
-            .execute("INSERT OR IGNORE INTO Invalid VALUES(?)", [path])?;
+    fn invalid(&mut self, path: &str) {
         self.kept_invalid += 1;
         if self.invalid_keys.len() < 3 {
             self.invalid_keys
@@ -834,7 +875,6 @@ impl HeadCleanupReport {
                     path,
                 )));
         }
-        Ok(())
     }
 
     pub(super) fn sweep_warning(&self) -> Option<String> {
@@ -1044,8 +1084,9 @@ pub(super) async fn check_survivors(
             {
                 ensure!(
                     proof.pair.last() == Some(&(generation, h.digest)),
-                    "Catalog {} does not cover version {id}",
-                    h.name
+                    "Catalog {} does not cover version {id}. {}",
+                    h.name,
+                    super::give_up_head::RUN_AGAIN
                 );
                 // Still prove both images, seals, locations and gaps before writing.
                 needs_publication = true;
@@ -1064,7 +1105,7 @@ pub(super) async fn check_survivors(
 
 fn retry_coverage(error: anyhow::Error) -> anyhow::Error {
     if error.is::<Uncovered>() {
-        anyhow!("{error}. Run the backup once more, then try again.")
+        anyhow!("{error}. {}", super::give_up_head::RUN_AGAIN)
     } else {
         error
     }
@@ -1179,7 +1220,8 @@ async fn clean_at(
             if let Some(h) = found {
                 proof.covered(&catalog, at, h)
             } else {
-                report.invalid(&proof, path)
+                report.invalid(path);
+                Ok(())
             }
         },
     )

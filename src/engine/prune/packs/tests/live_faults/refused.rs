@@ -190,11 +190,23 @@ fn later_head(backup: &Backup) -> Result<PathBuf> {
 
 #[tokio::test]
 async fn give_up_saves_maximum_with_block() -> Result<()> {
+    for stray in [false, true] {
+        check_block(stray).await?;
+    }
+    Ok(())
+}
+
+async fn check_block(stray: bool) -> Result<()> {
     let backup = Backup::new(&[false])?;
     backup.history().await?;
     let db = backup.catalog()?;
-    let expected = dest(&db)?.heads.floor.context("floor")?.0 + 50;
-    later_head(&backup)?;
+    let floor = dest(&db)?.heads.floor.context("floor")?.0;
+    let expected = if stray { floor } else { floor + 50 };
+    let later = later_head(&backup)?;
+    if stray {
+        let current = namespace_dir(backup.disk()?)?.join(testing::name(&db, 1)?.to_string());
+        fs::rename(later, current.with_file_name(".old"))?;
+    }
     let lock = Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
     let result = Box::pin(crate::engine::prune::give_up_head::execute(
         &db,
@@ -208,11 +220,17 @@ async fn give_up_saves_maximum_with_block() -> Result<()> {
     .await;
     assert!(result.is_err());
     let state = rusqlite::Connection::open(db.db_path())?.query_one(
-        "SELECT seen_gen,outranked FROM Format1State",
+        "SELECT seen_gen,outranked,term_seen FROM Format1State CROSS JOIN Destinations",
         [],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        },
     )?;
-    assert_eq!(state, (i64::try_from(expected)?, true), "{result:?}");
+    assert_eq!(state, (i64::try_from(expected)?, true, 2), "{result:?}");
     Ok(())
 }
 

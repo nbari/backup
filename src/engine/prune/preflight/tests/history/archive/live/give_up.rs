@@ -218,11 +218,21 @@ async fn give_up_checks_local_acknowledgments_before_unlock() -> Result<()> {
         let db = fx.catalog()?;
         give_up_head::prepare(&db, &lock, target, testing::name(&db, generation)?, None)
     };
-    assert!(check(target, 1).is_err());
+    let advice = |n| -> Result<()> {
+        let err = check(target, n).err().context("accepted")?;
+        ensure!(
+            err.to_string()
+                .contains("Run the backup once more, then try again."),
+            "{err:#}"
+        );
+        Ok(())
+    };
+    advice(1)?;
     fx.run().await?;
     fx.run().await?;
     assert!(check("unknown", 1).is_err());
-    assert!(check(target, 2).is_err());
+    advice(2)?;
+    advice(3)?;
     check(target, 1)
 }
 

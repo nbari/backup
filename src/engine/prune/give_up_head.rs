@@ -50,7 +50,7 @@ pub(crate) fn prepare(
 }
 
 type Witness = (u64, [u8; 32]);
-const RUN_AGAIN: &str = "Run the backup once more, then try again.";
+pub(super) const RUN_AGAIN: &str = "Run the backup once more, then try again.";
 
 pub(super) fn local_pair(
     db: &SqliteCatalog,
@@ -62,20 +62,15 @@ pub(super) fn local_pair(
         .into_iter()
         .find(|d| d.target == target)
         .context("Use the exact destination on record")?;
-    let pair: [Witness; 2] = db
-        .prune_witnesses(dest.id)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Two newer acknowledged catalogs are required"))?;
-    let [latest, older] = pair;
-    ensure!(
-        older.0 != key.generation.get(),
-        "Two newer acknowledged catalogs are required. {RUN_AGAIN}"
-    );
+    let pair: [Witness; 2] = db.prune_witnesses(dest.id)?.try_into().map_err(|_| {
+        anyhow::anyhow!("Two newer acknowledged catalogs are required. {RUN_AGAIN}")
+    })?;
+    let [latest, _] = pair;
     for (generation, hash) in pair {
         ensure!(
             generation > key.generation.get()
                 && db.prune_acknowledged(dest.id, generation, hash)?,
-            "Two newer acknowledged catalogs are required"
+            "Two newer acknowledged catalogs are required. {RUN_AGAIN}"
         );
     }
     ensure!(
@@ -204,7 +199,9 @@ impl Request<'_> {
                     .db_path()
                     .parent()
                     .context("Missing configuration directory")?;
-                history = Some(preflight::history::snapshot(s3, base).await?);
+                // A stray can fail history validation and still prove a
+                // writer dispute. Inspect it before returning that error.
+                history = Some(preflight::history::snapshot(s3, base).await);
             }
         }
         let mut scan = Inventory {
@@ -231,6 +228,7 @@ impl Request<'_> {
             local.block_at(dest.id, term, seen)?;
             anyhow::bail!("Conflicting writer certificate. Recover with the founder's words.")
         }
+        let history = history.transpose()?;
         successor?;
         if scan.maximum > 0 {
             local.note_seen_generation(Generation::new(scan.maximum)?)?;
@@ -445,6 +443,7 @@ impl Inventory {
             at.writer,
         ))
         .await
+        .inspect_err(|e| self.dispute = self.dispute.max(line::disputed_term(e)))
         .with_context(|| escaped_path(std::path::Path::new(path)))?;
         ensure!(
             found.is_none(),

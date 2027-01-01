@@ -264,9 +264,12 @@ not in the retained set, witness pair, delete candidates or pack pins. Keep
 every other closure and pending publication. Withdraw prior attempts for
 the exact key only after fresh admission; keep the receipts, not an absence
 claim. A readable head that authenticates on the line goes through normal
-checks again. Only for a decided old key here, confirmed manifest absence
-leaves no catalog or pack pins, even under lock. Changed certified damage
-stops cleanup. Confirmed invalid objects withhold the sweep with a warning.
+checks again. Only for a decided old key here, confirmed absence of its
+manifest or a piece named by that manifest leaves no catalog or pack pins,
+even under lock. Versioned absence also requires empty history at that key.
+Changed certified damage stops cleanup. Confirmed invalid objects withhold
+the sweep with a warning. A change between decided and invalid after
+collection stops the pass before the next delete.
 No decision overrides a writer dispute.
 Below the older witness, confirm invalid objects as prune does. Bind other
 certified damage and outside-line heads to the preview. Name each undecided
@@ -314,7 +317,7 @@ catalog objects of **every** older head are read and compared by hash
 heads. A previously refused or unanswered head needs proof on every backend
 before another attempt. One that is missing, damaged, unread or not covered keeps all
 old heads there. Recovery at a peer or a cancelled publication can leave an
-ancestor without a manifest row. Even if a receipt exists, `Proof::rebuild`
+ancestor without a manifest row. Even if a receipt exists, `Proof::check_map`
 reads the manifest by the digest in that head and checks the pieces by hash.
 Commit that coverage before a
 sibling goes. Opening a catalog from an earlier term needs the recovery

@@ -161,7 +161,7 @@ async fn decisions(
         if writer.is_none() {
             notice.push_str(" Writer tag and publication line not checked.");
         }
-        match checked.context("Evidence changed or cannot be checked; cleanup blocked") {
+        match checked.context("Evidence changed or cannot be checked") {
             Ok(note) => report.given_up_heads.push(format!("{notice}{note}")),
             Err(error) => report.troubles.push(format!("{notice} {error:#}")),
         }
@@ -290,7 +290,12 @@ pub(super) async fn check(
         }
     };
     report.heads = looked_at(catalog, stores, writer.as_deref()).await?;
-    decisions(catalog, stores, report, writer.as_deref()).await?;
+    // A replacement file can be ahead of the committed term. It cannot
+    // establish that an older head authenticates again.
+    let checked = writer
+        .as_deref()
+        .filter(|w| catalog.check_prune_writer(w).is_ok());
+    decisions(catalog, stores, report, checked).await?;
     for head in &report.heads {
         if let HeadState::Unknown(why) = &head.state {
             report.troubles.push(why.clone());

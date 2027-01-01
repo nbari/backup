@@ -190,8 +190,11 @@ or a different version require a fresh decision. A request already sent
 cannot be recalled. Independent recovery may still find the head, but its
 data may be gone. A recovered working catalog has no such decision.
 If the catalog authenticates again, prune protects it normally. If its
-manifest is already gone, it cannot protect data. Prune can still remove
-the old head when unlocked. An uncertain read still stops cleanup.
+manifest or a piece it needs is already gone, it cannot protect data.
+Prune can still remove the old head when unlocked. An uncertain read
+still stops cleanup. At a versioned bucket, the missing object's version
+history must also be empty. If the manifest is damaged, remove the
+given-up head by hand using the key in the refusal.
 If you remove the object by hand, prune can proceed once it confirms absence.
 At a versioned bucket, remove the exact version. An ordinary delete can
 leave a delete marker over that version. Remove the marker to expose it again.

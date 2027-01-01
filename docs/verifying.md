@@ -100,9 +100,10 @@ Keep a code from a healthy check or run for `recover --exactly`.
 
 `status` names each [catalog given up for pruning](pruning.md#give-up-one-catalog)
 and the problem recorded then. It does not check the object. `verify` checks
-again. Without the writer file it compares the recorded digest but cannot
-check the writer tag or publication line. A catalog that authenticates
-again on the line gets normal protection if its manifest remains. That is a
+again. Without a writer file matching the committed state it compares the
+recorded digest but cannot check the writer tag or publication line.
+Changed bytes then fail verification. A catalog that authenticates
+again on the line gets normal protection if its manifest and pieces remain. That is a
 note, as is confirmed absence. If the routine key lacks permission to read
 the stored version, `verify` says it was not checked. Notes do not change
 the exit status. Changed damage, a changed version or another failed check
