@@ -53,7 +53,8 @@ pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
 pub(crate) use prune::{
-    OrphanSummary, PackChecks, PackRead, PackRetirements, PlannedPrune, RepackLimits, RetentionMark,
+    OrphanSummary, PackChecks, PackListing, PackRead, PackRetirements, PlannedPrune, RepackLimits,
+    RetentionMark,
 };
 pub(crate) use prune::{PruneRecord, SelectionSummary};
 pub(crate) use scan_files::{AttributeLook, SCAN_BATCH, ScanFile, ScanFiles};

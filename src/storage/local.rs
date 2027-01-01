@@ -839,12 +839,29 @@ fn open_directory_below<P: rustix::path::Arg, Fd: rustix::fd::AsFd>(
     )
 }
 
+/// Every directory that a store of this test process synced, in order.
+#[cfg(test)]
+static DIRECTORY_SYNCS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// How often the directory `path` was synced.
+#[cfg(test)]
+pub(crate) fn directory_syncs(path: &Path) -> usize {
+    locked(&DIRECTORY_SYNCS)
+        .iter()
+        .filter(|synced| synced.as_path() == path)
+        .count()
+}
+
 /// Put the entries of the directory held open as `directory` (at `path`) on
 /// disk. Whether that was done: a filesystem that has no such thing for a
 /// directory says so, which is not a failure where `durability` is lenient.
 fn sync_directory_fd(directory: &OwnedFd, path: &Path, durability: Durability) -> Result<bool> {
     match crate::utils::durability::sync(directory) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            #[cfg(test)]
+            locked(&DIRECTORY_SYNCS).push(path.to_path_buf());
+            Ok(true)
+        }
         Err(err)
             if durability == Durability::Lenient
                 && (err == Errno::INVAL || is_unsupported(err)) =>
@@ -1310,9 +1327,30 @@ impl LocalStore {
         self.unlink_object_with(key, || Ok(()))
     }
 
+    /// Put the absence of an object on disk, and remove nothing: after a crash,
+    /// an unlink whose directory was not synced can be undone. An object that
+    /// is there has no absence to settle.
+    pub(crate) async fn sync_absent(&self, key: &ObjectKey) -> Result<()> {
+        let (key, hold) = (key.clone(), self.hold.clone());
+        self.blocking(move |store| {
+            let _hold = hold;
+            store.settle_absence(&key, false, || Ok(()))
+        })
+        .await
+    }
+
     fn unlink_object_with(
         &self,
         key: &ObjectKey,
+        after_open: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.settle_absence(key, true, after_open)
+    }
+
+    fn settle_absence(
+        &self,
+        key: &ObjectKey,
+        unlink: bool,
         after_open: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let (components, name) = Self::components(key);
@@ -1345,6 +1383,7 @@ impl LocalStore {
         let object = path.join(&name);
         let look = || rustix::fs::statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW);
         match look() {
+            Ok(_) if !unlink => return Ok(()),
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
                 match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
                     Ok(()) | Err(Errno::NOENT) => {}

@@ -207,7 +207,10 @@ impl Backup {
             limits,
             &publisher,
             &outlets,
-            Some(&checks),
+            super::Evidence {
+                checks: Some(&checks),
+                listing: None,
+            },
             before_write,
             &mut OrphanSummary::default(),
         )

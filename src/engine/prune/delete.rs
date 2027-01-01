@@ -721,7 +721,8 @@ mod tests {
         let journal = rusqlite::Connection::open(catalog.db_path())?;
         for slot in 1..=5_u8 {
             journal.execute("INSERT INTO Format1Publications(gen,term,term_salt,epoch,parent,published_at) VALUES(?,1,?,1,zeroblob(32),0)",rusqlite::params![slot,writer.certificate().salt().as_bytes()])?;
-            journal.execute("INSERT INTO Format1PublicationHeads(dest_id,gen,state,head_hash) VALUES(?,?,'adopted',zeroblob(32))",rusqlite::params![dest.id,slot])?;
+            // Known by name. None is a retained head, which a fence has to see.
+            journal.execute("INSERT INTO Format1PublicationHeads(dest_id,gen,state,head_hash) VALUES(?,?,'acknowledged',zeroblob(32))",rusqlite::params![dest.id,slot])?;
             keys.push(ObjectKey::Format1Head(
                 crate::engine::prune::testing::name(&catalog, u64::from(slot))?.into(),
             ));

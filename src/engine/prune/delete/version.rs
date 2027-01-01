@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 use super::kind_of;
@@ -26,6 +27,7 @@ pub(in crate::engine::prune) struct Qualified<'a> {
     store: &'a S3Store,
     binding: &'a Binding,
     gate: &'a Gate,
+    troubled: AtomicBool,
 }
 
 pub(in crate::engine::prune) enum Reproof {
@@ -61,7 +63,18 @@ impl<'a> Qualified<'a> {
             store,
             binding,
             gate,
+            troubled: AtomicBool::new(false),
         }))
+    }
+
+    /// Whether a fence refused here, or a delete or its proof failed. The
+    /// journal row tells why. A lock that waits is none of these.
+    pub(in crate::engine::prune) fn troubled(&self) -> bool {
+        self.troubled.load(Ordering::Relaxed)
+    }
+
+    fn trouble(&self) {
+        self.troubled.store(true, Ordering::Relaxed);
     }
 
     async fn fence(&self, key: Option<&ObjectKey>) -> Result<()> {
@@ -159,6 +172,7 @@ impl<'a> Qualified<'a> {
                 return Ok(Candidate::Absent);
             }
             Err(error) => {
+                self.trouble();
                 unbound.push(format!(
                     "{} deferred: {error:#}",
                     self.at.store.object_name(key)
@@ -215,6 +229,7 @@ impl<'a> Qualified<'a> {
                     }
                     Ok(Candidate::Removed | Candidate::Absent) => result.removed += 1,
                     Err(error) => {
+                        self.trouble();
                         self.db
                             .park_delete(&row, DeleteWait::Proof, &format!("{error:#}"))?;
                     }
@@ -293,6 +308,7 @@ impl<'a> Qualified<'a> {
             Ok(true) => {}
             Ok(false) => return Ok(Candidate::Deferred),
             Err(error) => {
+                self.trouble();
                 self.db
                     .park_delete(row, DeleteWait::Proof, &format!("{error:#}"))?;
                 return Ok(Candidate::Deferred);
@@ -306,6 +322,7 @@ impl<'a> Qualified<'a> {
         #[cfg(test)]
         super::super::fault::check(super::super::fault::Point::Sent(kind_of(&row.key)))?;
         if let Err(error) = sent {
+            self.trouble();
             self.db
                 .park_delete(row, DeleteWait::Uncertain, &format!("{error:#}"))?;
             return Ok(Candidate::Deferred);
@@ -320,6 +337,7 @@ impl<'a> Qualified<'a> {
         }
         .await;
         if let Err(error) = absence {
+            self.trouble();
             self.db
                 .park_delete(row, DeleteWait::Uncertain, &format!("{error:#}"))?;
             return Ok(Candidate::Deferred);

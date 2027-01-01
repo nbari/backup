@@ -1,7 +1,9 @@
 //! Prepare checked survivors, publish their baseline and commit retention.
 
 use crate::{
-    db::sqlite::{OrphanSummary, PackChecks, PackToCheck, RepackLimits, RetentionMark},
+    db::sqlite::{
+        OrphanSummary, PackChecks, PackListing, PackToCheck, RepackLimits, RetentionMark,
+    },
     engine::{
         pack::repack::{Repack, Repacked, prune::gather},
         prune::{Context as PruneContext, Outlet},
@@ -15,22 +17,30 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 mod tests;
 
+/// What this prune knows of the packs at the destinations.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Evidence<'a> {
+    pub checks: Option<&'a PackChecks>,
+    pub listing: Option<&'a PackListing>,
+}
+
 pub(super) async fn retire(
     build_mark: impl FnOnce() -> Result<RetentionMark>,
     limits: &RepackLimits,
     publisher: &PruneContext<'_>,
     outlets: &[Outlet<'_>],
-    checks: Option<&PackChecks>,
+    evidence: Evidence<'_>,
     before_write: impl Fn(PackHash) -> Result<()>,
     orphans: &mut OrphanSummary,
 ) -> Result<u64> {
+    let checks = evidence.checks;
     let mut mark = build_mark()?;
     mark.select_repack(limits)?;
     if let Some(checks) = checks {
         checks.use_for_retention(&mark)?;
     }
     for outlet in outlets {
-        check_copies(&mark, outlet, checks.is_some())
+        check_copies(&mark, outlet, evidence)
             .await
             .with_context(|| {
                 format!(
@@ -45,7 +55,7 @@ pub(super) async fn retire(
         publisher,
         outlets,
         before_write,
-        checks,
+        evidence,
     };
     for outlet in outlets {
         Box::pin(replacing.at(&mut mark, outlet)).await?;
@@ -55,7 +65,7 @@ pub(super) async fn retire(
     super::fault::check(super::fault::Point::BeforeMark)?;
     if checks.is_some() {
         for outlet in outlets {
-            recheck_inventory(&mark, outlet).await?;
+            recheck_inventory(&mark, outlet, evidence.listing).await?;
         }
     }
     let expired = mark.expired()?;
@@ -92,21 +102,25 @@ pub(super) async fn settle(
     Ok(troubles)
 }
 
-pub(super) async fn inventory(inventory: rusqlite::Connection, outlet: &Outlet<'_>) -> Result<()> {
+/// List the packs at `outlet` into `inventory`, and into `listing` for the
+/// proof before the first delete there.
+pub(super) async fn inventory(
+    inventory: rusqlite::Connection,
+    outlet: &Outlet<'_>,
+    listing: Option<&PackListing>,
+) -> Result<()> {
     let inventory = Arc::new(Mutex::new(inventory));
     let writer = inventory.clone();
-    outlet
-        .store
-        .inventory(ObjectFamily::Packs, move |entry| {
-            let ObjectKey::Pack(hash, _) = entry.key else {
-                anyhow::bail!("Unexpected object in pack inventory");
-            };
-            let conn = writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Pack inventory stopped"))?;
-            RetentionMark::inventory_size(&conn, hash, entry.size)
-        })
-        .await?;
+    let visit = move |hash, size| {
+        let conn = writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Pack inventory stopped"))?;
+        RetentionMark::inventory_size(&conn, hash, size)
+    };
+    match listing {
+        Some(listing) => list_into(listing, outlet, visit).await?,
+        None => visit_packs(outlet, visit).await?,
+    }
     inventory
         .lock()
         .map_err(|_| anyhow::anyhow!("Pack inventory stopped"))?
@@ -114,10 +128,50 @@ pub(super) async fn inventory(inventory: rusqlite::Connection, outlet: &Outlet<'
     Ok(())
 }
 
-async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, whole: bool) -> Result<()> {
-    inventory(mark.inventory()?, outlet).await?;
+/// List the packs at `outlet` for the proof before the first delete alone.
+pub(super) async fn list(listing: &PackListing, outlet: &Outlet<'_>) -> Result<()> {
+    list_into(listing, outlet, |_, _| Ok(())).await
+}
+
+async fn list_into(
+    listing: &PackListing,
+    outlet: &Outlet<'_>,
+    mut visit: impl FnMut(PackHash, u64) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let (id, noted) = (outlet.dest_id, listing.clone());
+    listing.begin(id)?;
+    let listed = visit_packs(outlet, move |hash, size| {
+        visit(hash, size)?;
+        noted.note(id, hash, size)
+    })
+    .await;
+    let ended = listing.end(id, listed.is_ok());
+    listed.and(ended)
+}
+
+async fn visit_packs(
+    outlet: &Outlet<'_>,
+    mut visit: impl FnMut(PackHash, u64) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    outlet
+        .store
+        .inventory(ObjectFamily::Packs, move |entry| {
+            let ObjectKey::Pack(hash, _) = entry.key else {
+                anyhow::bail!("Unexpected object in pack inventory");
+            };
+            visit(hash, entry.size)
+        })
+        .await
+}
+
+async fn check_copies(
+    mark: &RetentionMark,
+    outlet: &Outlet<'_>,
+    evidence: Evidence<'_>,
+) -> Result<()> {
+    inventory(mark.inventory()?, outlet, evidence.listing).await?;
     mark.identify_orphan_objects(outlet.dest_id)?;
-    if whole {
+    if evidence.checks.is_some() {
         return mark.require_listed_checks(outlet.dest_id);
     }
     let mut after = i64::MIN;
@@ -142,9 +196,13 @@ async fn check_copies(mark: &RetentionMark, outlet: &Outlet<'_>, whole: bool) ->
     }
 }
 
-async fn recheck_inventory(mark: &RetentionMark, outlet: &Outlet<'_>) -> Result<()> {
+async fn recheck_inventory(
+    mark: &RetentionMark,
+    outlet: &Outlet<'_>,
+    listing: Option<&PackListing>,
+) -> Result<()> {
     async {
-        inventory(mark.inventory()?, outlet).await?;
+        inventory(mark.inventory()?, outlet, listing).await?;
         mark.require_listed_checks(outlet.dest_id)
     }
     .await
@@ -160,13 +218,13 @@ struct Replacing<'a, F> {
     publisher: &'a PruneContext<'a>,
     outlets: &'a [Outlet<'a>],
     before_write: F,
-    checks: Option<&'a PackChecks>,
+    evidence: Evidence<'a>,
 }
 
 impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
     async fn at(&self, mark: &mut RetentionMark, outlet: &Outlet<'_>) -> Result<()> {
         let label = crate::utils::format::escaped_text(outlet.name);
-        mark.prepare_needed(outlet.dest_id, &label, self.checks.is_some())?;
+        mark.prepare_needed(outlet.dest_id, &label, self.evidence.checks.is_some())?;
         if !mark.needs_repack()? {
             return Ok(());
         }
@@ -174,7 +232,7 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
         let mut builder = None;
         let mut after = i64::MIN;
         while mark.needs_repack()? {
-            let page = mark.local_sources(outlet.dest_id, after, self.checks.is_some())?;
+            let page = mark.local_sources(outlet.dest_id, after, self.evidence.checks.is_some())?;
             if page.is_empty() {
                 break;
             }
@@ -203,7 +261,7 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
         outlet: &Outlet<'_>,
         builder: &mut Option<Repack>,
     ) -> Result<()> {
-        mark.prepare_alternatives(outlet.dest_id, self.checks.is_some())?;
+        mark.prepare_alternatives(outlet.dest_id, self.evidence.checks.is_some())?;
         let mut after = (i64::MIN, i64::MIN);
         while mark.needs_repack()? {
             let page = mark.alternatives(after)?;
@@ -289,8 +347,12 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
         }
         mark.after_repack_writes()?;
         mark.checked_copies(outlet.dest_id, [written])?;
-        if let Some(checks) = self.checks {
-            checks.record(outlet.dest_id, written, spool.digest().len, true)?;
+        let len = spool.digest().len;
+        if let Some(checks) = self.evidence.checks {
+            checks.record(outlet.dest_id, written, len, true)?;
+        }
+        if let Some(listing) = self.evidence.listing {
+            listing.note(outlet.dest_id, written, len)?;
         }
         Ok(())
     }

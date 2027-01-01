@@ -76,6 +76,14 @@ pub(super) fn source(
     tx.execute("INSERT INTO CatalogObjects(dest_id,kind,hash,len,first_gen,last_gen) VALUES(?1,'manifest',?2,?3,?4,?4)",
         params![dest,manifest.hash().as_bytes(),i64::try_from(manifest.length())?,gen_num])?;
     record_catalog_pieces(&tx, dest, gen_num, pieces.iter().copied().map(Ok))?;
+    // The image names a person being removed, not the epoch that did it: that
+    // is at most the one of this publication. The row stays, without a slot or
+    // a wrap, until every attached destination has acknowledged this epoch.
+    tx.execute(
+        "INSERT INTO Format1Removals(recipient_id,epoch)
+         SELECT recipient_id,?1 FROM Recipients WHERE state='removing'",
+        [binding.epoch.get()],
+    )?;
     discard_retiring_copies(&tx)?;
     tx.commit()?;
     Ok(rebound)

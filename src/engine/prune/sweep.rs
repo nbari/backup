@@ -7,7 +7,7 @@ use crate::{
         destination::STAGING_IDLE,
         prune::{Context as PruneContext, Outlet},
     },
-    storage::{BlobStore, CatalogObjects, ObjectFamily, ObjectKey},
+    storage::{BlobStore, CatalogObjects, ObjectFamily, ObjectKey, Store},
     utils::hash::BlobDigest,
 };
 use anyhow::{Context, Result, anyhow};
@@ -104,6 +104,16 @@ impl Index {
                 "SELECT EXISTS(SELECT 1 FROM Inventory i WHERE i.family = ?1 AND i.hash = ?2
                AND i.old = 1 AND NOT EXISTS(SELECT 1 FROM Pins p
                  WHERE p.family = i.family AND p.hash = i.hash))",
+                params![family, digest.hash.as_slice()],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    fn listed(&self, family: i64, digest: BlobDigest) -> Result<bool> {
+        self.with(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM Inventory WHERE family = ?1 AND hash = ?2)",
                 params![family, digest.hash.as_slice()],
                 |row| row.get(0),
             )?)
@@ -401,7 +411,7 @@ async fn sweep_family(
         report.deferred_delete += catalog.pending_sweep_deletes(outlet.ident, kind)?;
         return Ok(None);
     }
-    reprove_pending(&catalog, outlet.ident, index, family, kind)?;
+    reprove_pending(&catalog, outlet, index, family, kind).await?;
     let pending = catalog.pending_sweep_deletes(outlet.ident, kind)?;
     let mut pending_locks = 0;
     if pending > 0 {
@@ -447,9 +457,9 @@ async fn sweep_family(
     Ok(None)
 }
 
-fn reprove_pending(
+async fn reprove_pending(
     catalog: &SqliteCatalog,
-    ident: [u8; 16],
+    outlet: &Outlet<'_>,
     index: &Index,
     family: i64,
     kind: &str,
@@ -457,7 +467,7 @@ fn reprove_pending(
     let mut cursor = Some((kind.to_owned(), String::new(), 0));
     loop {
         let page = catalog.delete_intents_name_page(
-            ident,
+            outlet.ident,
             cursor
                 .as_ref()
                 .map(|(kind, name, id)| (kind.as_str(), name.as_str(), *id)),
@@ -483,6 +493,12 @@ fn reprove_pending(
             if index.removable(family, digest)? {
                 index.omit_candidate(family, digest)?;
             } else {
+                // The unlink of a stopped prune may not be on disk yet.
+                if let Store::Local(disk) = outlet.store
+                    && !index.listed(family, digest)?
+                {
+                    disk.sync_absent(&intent.key).await?;
+                }
                 catalog.deactivate_sweep_intent(
                     &intent,
                     "no current proof that this object is unpinned and old",

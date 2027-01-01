@@ -114,6 +114,8 @@ addition has no slot; write its missing wraps and activate atomically. A
 removal ends the session, drops the person's wraps and slot, and publishes the
 remaining grants. Reader removal rotates epoch; co-owner removal needs a new
 certified term. The person's row goes once every attached destination has
-acknowledged the new epoch. A detached one does not hold it: taken back, it
+acknowledged the new epoch. An image keeps the row as `removing` but not that
+epoch: recovery takes the epoch of the publication it recovered, which is never
+lower (`adoption::source`). A detached one does not hold it: taken back, it
 owes a fresh publication (`publication_fresh`). Never call this retroactive revocation. See [Packs](packs.md)
 and [Prune](prune.md) for pack confirmation and retained coverage.

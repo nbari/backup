@@ -25,6 +25,11 @@ destination. An unreadable key counts as outside the line; a lower term at or
 above the adopted term's first generation and another certificate at the same
 term are not orphan garbage. Giving up such evidence requires the exact object
 key, not a generation. Never infer approval from a failed read.
+A head the catalog knows neither by its place on the publication line, nor by
+name, nor by its bytes (`line::check_recorded`) is outside the line too. The
+scan of the admission finds it, before the first delete and before retention;
+`Proof::recorded_line` checks all old heads again before the head deletes that
+a stopped prune left in the journal go. Neither reads a head again.
 A head that concerns one destination (`line::StopsHere`) stops every delete
 there and is told with its key; the others go on with their old heads and
 catalog objects, no retention rule is applied, and prune exits 1. No pack is
@@ -129,7 +134,24 @@ A healthy sibling can replace confirmed missing or damaged data for a new
 mark. Earlier cleanup requires checked local coverage at every destination
 and must settle before the new retention rule can drop a version it needs.
 `--sizes-only` uses the inventory size fast path. Uncertain reads leave copy
-state intact.
+state intact. The whole-pack proof runs when history changes or packs are
+reclaimed; cleaning up old catalogs alone reads no pack.
+
+Each pass of `Prune::clean_once` begins with the listing proof, in both modes
+and before any head, manifest, piece or pack delete, new or resumed
+(`listed::prove`). A complete pack listing of this invocation, made under its
+lock, has to show a counted copy at its exact length for every live chunk of
+the kept versions at that destination. `PackListing` keeps the inventories the
+invocation makes anyway and the confirmed replacements; only a destination
+without one is listed for this. A listing that falls short is made once more
+before it counts against the destination. Then that destination gets no
+archival delete, every pack stays everywhere, and the affected versions and
+paths are told. After a tip fence, a copy whose name was not listed goes off
+record if the store confirms that the object is gone. Another length or an
+uncertain answer takes nothing off record, and a failed listing proves
+nothing. Chunks in `LostChunks` need no copy here; what may go in spite of
+them is for the head and pack proofs below. `already_clean` sends no delete
+and needs no listing proof.
 
 Prune reconciles pack writes and resumes pending publications, then settles
 earlier retirements and delete intents. With a positive rule it marks the
@@ -192,6 +214,11 @@ never follows a link or removes a directory.
 Disk deletion records the reason for each unconfirmed object on its journal
 row. A missing object parent confirms absence only after its nearest existing
 ancestor is synced and the path is checked again from the pinned namespace.
+An object of any family that is absent when its intent is settled gets the same
+sync first: the unlink of a stopped prune may not be on disk. So does an absent
+manifest or piece whose intent the sweep gives up (`LocalStore::sync_absent`,
+which removes nothing). A sync that fails keeps the intent. A pack whose
+intent is given up stays retiring, and is settled by a later delete.
 An edit preserves another marker's pending pack deletion when the removed
 destination holds a counted copy of that pack. Pending head or catalog object
 deletes do not fence an unrelated destination edit.
@@ -237,7 +264,13 @@ compaction and recovery.
 
 Pack cleanup follows barrier publication, head cleanup and the catalog sweep
 under the same lock. It takes the head report for the retained pair and fences
-the marker and tip. A retiring copy can go only when the kept versions remain
+the marker and tip. The fence around every delete also has to see each retained
+head on record (`prune_witnesses`), by generation and digest; a head that only
+a lock keeps does not stand in for one, and an incomplete pair has only the
+heads it has. All destinations are proved before the first pack delete. When
+a fence refuses or a delete fails at one of them, those after it defer their
+packs: their proof used its credit. A lock or a date that waits is no such
+failure. A retiring copy can go only when the kept versions remain
 held and sealed there, both retained heads there cover the retirement, and
 every other configured marker has valid credit at least that old. Cleanup
 uses the head cleanup proof for that exact pair, checks that the objects

@@ -177,6 +177,47 @@ async fn earlier_r2_locks_and_the_new_mark_both_use_the_history_gate() -> Result
     Ok(())
 }
 
+/// The journal alone has the refusal of a versioned delete. It withdraws the
+/// credit from the R2 bucket after it, and not from the disk before it.
+#[tokio::test]
+async fn a_refused_versioned_pack_delete_stops_the_destinations_after_it() -> Result<()> {
+    use super::super::super::r2;
+    let _guard = r2::BUCKET.lock().await;
+    r2::answers(|r, s| s.r2_rule(r, |_| false));
+    let fx = Fixture::with_hosts(&["mock", "cloud"])?;
+    fx.run().await?;
+    fs::write(&fx.file, b"second")?;
+    fx.run().await?;
+    fx.live(None).await?;
+    fs::write(&fx.file, b"third")?;
+    fx.run().await?;
+    serve(&fx, |r, _| {
+        (r.method == "DELETE" && r.key.contains("/packs/"))
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let admin = fx.admin()?;
+    let mut file = fs::OpenOptions::new().append(true).open(&admin)?;
+    writeln!(
+        file,
+        "  cloud:\n    endpoint: https://{}\n    region: auto\n    access_key: ADMIN\n    secret_key: private-secret",
+        crate::storage::s3::mock::ACCOUNT
+    )?;
+    let (result, summary) = fx.prune(Some(&admin), 1).await?;
+    let [disk, versioned, r2] = summary.destinations.as_slice() else {
+        anyhow::bail!("three summaries: {summary:?}");
+    };
+    assert!(
+        result.is_err()
+            && disk.packs == 1
+            && versioned.packs == 0
+            && r2.packs == 0
+            && r2.deferred_packs == 1
+            && r2.reasons.iter().any(|why| why.contains(&versioned.label)),
+        "{summary:?}"
+    );
+    Ok(())
+}
+
 pub(super) fn retiring_pack(
     db: &rusqlite::Connection,
     dest: &Destination,

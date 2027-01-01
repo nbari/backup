@@ -3,12 +3,14 @@
 use super::{
     Retention, Selection, content,
     guard::Window,
-    heads, packs,
+    heads, listed, packs,
     preflight::{self, qualified},
     repack, sweep,
 };
 use crate::{
-    db::sqlite::{OrphanSummary, PackChecks, PackRead, PlannedPrune, RepackLimits, SqliteCatalog},
+    db::sqlite::{
+        OrphanSummary, PackChecks, PackListing, PackRead, PlannedPrune, RepackLimits, SqliteCatalog,
+    },
     engine::{
         lock::CatalogLock,
         prune::{Context as PruneContext, Outlet, Published, Troubles},
@@ -374,6 +376,7 @@ async fn run_locked(
     }
     emit(Event::BeforePackChecks)?;
     let (_check_file, checks) = pack_checks(request, directory.path())?;
+    let listing = PackListing::new(&admitted.catalog, directory.path())?;
     prove_content(
         ContentPreflight {
             request,
@@ -382,6 +385,7 @@ async fn run_locked(
             directory: directory.path(),
             now,
             checks: checks.as_ref(),
+            listing: &listing,
         },
         &mut prepared_mark,
         &mut summary,
@@ -417,7 +421,7 @@ async fn run_locked(
         ..publisher
     };
     let outlets = admitted.outlets()?;
-    let mut prune = Prune::new(&publisher, &outlets, &catalog);
+    let mut prune = Prune::new(&publisher, &outlets, &catalog, &listing);
     summary.destinations = std::mem::take(&mut prune.summary.destinations);
     prune.summary = summary;
     prune.checks = checks.as_ref();
@@ -594,6 +598,7 @@ struct ContentPreflight<'a> {
     directory: &'a Path,
     now: Timestamp,
     checks: Option<&'a PackChecks>,
+    listing: &'a PackListing,
 }
 
 async fn prove_content(
@@ -609,6 +614,7 @@ async fn prove_content(
         directory,
         now,
         checks,
+        listing,
     } = work;
     let resuming = admitted.catalog.retiring_packs()?;
     let content = summary
@@ -643,7 +649,7 @@ async fn prove_content(
             let result = async {
                 if resuming
                     || proof
-                        .needs_pack_proof(&outlets, &mut summary.orphans)
+                        .needs_pack_proof(&outlets, listing, &mut summary.orphans)
                         .await?
                 {
                     heads::witness_losses(&admitted.catalog, publisher, &outlets, &proof.plan)
@@ -772,6 +778,7 @@ impl PreparedMark {
     async fn needs_pack_proof(
         &self,
         outlets: &[Outlet<'_>],
+        listing: &PackListing,
         orphans: &mut OrphanSummary,
     ) -> Result<bool> {
         if self.plan.changes_history()? {
@@ -781,7 +788,7 @@ impl PreparedMark {
             return Ok(false);
         }
         for at in outlets {
-            repack::inventory(self.plan.inventory(self.file.path())?, at)
+            repack::inventory(self.plan.inventory(self.file.path())?, at, Some(listing))
                 .await
                 .with_context(|| {
                     format!(
@@ -859,6 +866,7 @@ pub(super) struct Prune<'a> {
     catalog: &'a SqliteCatalog,
     pub(super) summary: Summary,
     checks: Option<&'a PackChecks>,
+    listing: &'a PackListing,
     refused: &'a [preflight::Refused],
 }
 
@@ -867,6 +875,7 @@ impl<'a> Prune<'a> {
         publisher: &'a PruneContext<'a>,
         outlets: &'a [Outlet<'a>],
         catalog: &'a SqliteCatalog,
+        listing: &'a PackListing,
     ) -> Self {
         Self {
             publisher,
@@ -878,6 +887,7 @@ impl<'a> Prune<'a> {
                 .collect(),
             catalog,
             checks: None,
+            listing,
             refused: &[],
             summary: Summary {
                 destinations: outlets.iter().map(DestinationSummary::at).collect(),
@@ -1030,14 +1040,18 @@ impl<'a> Prune<'a> {
         heads::witness_losses(self.catalog, self.publisher, self.outlets, &plan.plan).await?;
         checks.use_for_resume(&plan.plan)?;
         for at in self.outlets {
-            repack::inventory(plan.plan.inventory(plan.file.path())?, at)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Checking packs at {}",
-                        crate::utils::format::escaped_text(at.name)
-                    )
-                })?;
+            repack::inventory(
+                plan.plan.inventory(plan.file.path())?,
+                at,
+                Some(self.listing),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Checking packs at {}",
+                    crate::utils::format::escaped_text(at.name)
+                )
+            })?;
             plan.plan.retain_listed_checks(at.dest_id)?;
             content::missing(&plan.plan, Some(at), "")?;
         }
@@ -1145,7 +1159,7 @@ impl<'a> Prune<'a> {
             && !prepared.verified
         {
             if !prepared
-                .needs_pack_proof(self.outlets, &mut self.summary.orphans)
+                .needs_pack_proof(self.outlets, self.listing, &mut self.summary.orphans)
                 .await?
             {
                 return Ok(());
@@ -1181,7 +1195,10 @@ impl<'a> Prune<'a> {
             &request.limits,
             self.publisher,
             self.outlets,
-            self.checks,
+            repack::Evidence {
+                checks: self.checks,
+                listing: Some(self.listing),
+            },
             |_| Ok(()),
             &mut self.summary.orphans,
         ))
@@ -1236,6 +1253,29 @@ impl<'a> Prune<'a> {
         Ok(())
     }
 
+    /// Nothing archival goes where a kept version lacks a listed copy. Those
+    /// destinations keep their objects, and no pack goes anywhere.
+    async fn check_listings(
+        &self,
+        history: Option<&preflight::history::Gate>,
+        failures: &mut Troubles,
+    ) -> Result<()> {
+        for at in self.outlets {
+            if failures.iter().any(|(id, _)| *id == at.dest_id) {
+                continue;
+            }
+            let proof = listed::prove(self.publisher, self.catalog, at, self.listing);
+            if let Err(error) = Box::pin(proof).await {
+                let reason = format!("{error:#}");
+                if history.is_some_and(|gate| gate.binding(at.dest_id).is_some()) {
+                    super::delete::withhold(self.catalog, at, "head", &reason)?;
+                }
+                failures.push((at.dest_id, reason));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn clean_once(
         &mut self,
         stopped: &Troubles,
@@ -1251,6 +1291,7 @@ impl<'a> Prune<'a> {
         if let Some(gate) = history {
             self.check_heads(gate, &mut failures).await?;
         }
+        self.check_listings(history, &mut failures).await?;
         let heads =
             heads::remove_with_history(self.publisher, self.outlets, &failures, history).await;
         aside.extend(heads.iter().filter(|h| h.stops_here).map(|h| h.dest_id));
@@ -1352,6 +1393,22 @@ impl<'a> Prune<'a> {
             .map(|name| format!("pack deletion waits for proof at {name}"))
     }
 
+    /// Park the pack deletes on record at a versioned destination, if `reason`
+    /// keeps them.
+    fn withhold_packs(
+        catalog: &SqliteCatalog,
+        at: &Outlet<'_>,
+        history: Option<&preflight::history::Gate>,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        match reason {
+            Some(reason) if history.is_some_and(|gate| gate.binding(at.dest_id).is_some()) => {
+                super::delete::withhold(catalog, at, "pack", reason)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The only way to a pack delete: a new prune, a restart and the intents
     /// of a stopped one all pass here. `blocked` keeps every pack.
     async fn clean_packs(
@@ -1413,27 +1470,32 @@ impl<'a> Prune<'a> {
             retry |= report.publication_asked_for.is_some();
             prepared.push((plan, report));
         }
-        if let Some(gate) = history {
-            for at in self.outlets {
-                if gate.binding(at.dest_id).is_some()
-                    && let Some(reason) = &blocked
-                {
-                    super::delete::withhold(self.catalog, at, "pack", reason)?;
-                }
-            }
+        for at in self.outlets {
+            Self::withhold_packs(self.catalog, at, history, blocked.as_deref())?;
         }
-        for ((plan, mut report), summary) in
-            prepared.into_iter().zip(&mut self.summary.destinations)
+        // The credit of every destination was counted before the first send.
+        // A failure at one withdraws it from those that were not sent to yet.
+        let mut withdrawn: Option<String> = None;
+        for ((at, (plan, mut report)), summary) in self
+            .outlets
+            .iter()
+            .zip(prepared)
+            .zip(&mut self.summary.destinations)
         {
+            Self::withhold_packs(self.catalog, at, history, withdrawn.as_deref())?;
             if let Some(plan) = plan {
-                let result = if let Some(reason) = blocked.as_deref() {
+                let result = if let Some(reason) = blocked.as_deref().or(withdrawn.as_deref()) {
                     plan.defer(reason, &mut report)
                 } else {
                     plan.dispatch(&mut report, history).await
                 };
                 if let Err(error) = result {
+                    report.failed = true;
                     report.deferred_reason = Some(format!("pack cleanup: {error:#}"));
                 }
+            }
+            if report.failed {
+                withdrawn.get_or_insert_with(|| waits(at));
             }
             summary.packs += report.deleted;
             summary.settled += report.settled;

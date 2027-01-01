@@ -130,6 +130,28 @@ fn issue_lines(issues: &Sample) -> String {
     lines.join("\n")
 }
 
+fn affected(paths: &[(i64, std::path::PathBuf)]) -> Vec<String> {
+    let mut lines: Vec<_> = paths
+        .iter()
+        .take(Sample::<String>::KEPT)
+        .map(|(version, path)| format!("  Version {version}: {}", escaped_path(path)))
+        .collect();
+    if paths.len() > Sample::<String>::KEPT {
+        lines.push("  (more affected paths)".into());
+    }
+    lines
+}
+
+/// Why nothing may be deleted at `at`: what its listing of the packs lacks.
+pub(super) fn unlisted(plan: &PlannedPrune, at: &Outlet<'_>) -> Result<String> {
+    let mut lines = vec![format!(
+        "Kept versions lack a counted pack at its exact size at {}. Nothing is deleted there. Run verify --repair.",
+        escaped_text(at.name)
+    )];
+    lines.extend(affected(&plan.missing_content(Some(at.dest_id))?));
+    Ok(lines.join("\n"))
+}
+
 pub(super) fn missing(
     plan: &PlannedPrune,
     outlet: Option<&Outlet<'_>>,
@@ -146,15 +168,7 @@ pub(super) fn missing(
         ),
         None => "Kept versions lack checked pack coverage. Run verify --deep --repair.".into(),
     }];
-    lines.extend(
-        paths
-            .iter()
-            .take(Sample::<String>::KEPT)
-            .map(|(version, path)| format!("  Version {version}: {}", escaped_path(path))),
-    );
-    if paths.len() > Sample::<String>::KEPT {
-        lines.push("  (more affected paths)".into());
-    }
+    lines.extend(affected(&paths));
     if !issues.is_empty() {
         lines.push(issues.into());
     }

@@ -59,7 +59,8 @@ proves that counted copies cover the kept data.
 Prune checks every head directory for heads outside the adopted line. An
 unreadable or unaccounted-for head blocks deletion at that destination: a
 generation number alone does not identify a head across writer terms. Prune
-gives its object name and the reason, applies no retention rule, and exits
+finds it before the first delete there and before it applies a retention
+rule. It gives its object name and the reason, applies no rule, and exits
 `1`. At the other destinations it still removes old catalogs, but no pack is
 deleted anywhere until every destination can be judged again. A head of a
 newer writer stops the prune at every destination.
@@ -69,6 +70,21 @@ current catalog **and both acknowledged retained heads** at this destination.
 It does not authorize deleting any pack that may contain the chunk. A failed
 read or a disk that is away is never an accepted loss.
 
+Before the first delete at a destination, of a catalog object or of a pack,
+prune needs a listing from this invocation that shows a counted pack, at its
+exact size, for everything the kept versions need there. This holds for new
+deletes and for those an earlier prune left, with and without `--sizes-only`.
+It takes one listing per destination and reads no pack; a listing that prune
+already made is used again. If a pack is missing or has another size, prune
+deletes nothing at that destination and no pack anywhere, and shows the
+affected versions and paths. A copy goes off record only when the destination
+confirms that it is gone. If the listing fails, everything stays as it is, on
+record too. A prune that has nothing to delete needs no such listing.
+
+Full pack reads are separate. Prune makes them when the history changes or
+packs are reclaimed, unless you use `--sizes-only`. Removing old catalogs
+alone needs only the listing.
+
 Prune publishes catalogs that cover the kept versions and their surviving
 copies. At each destination it checks both retained catalogs before removing
 older authenticated heads. It then removes old manifests and pieces that no
@@ -76,7 +92,10 @@ retained or pending catalog needs once it can account for all remaining
 heads. Before deleting a retiring pack, it reads back and checks the
 surviving data needed from that pack at the same destination. Both retained
 catalogs there must describe surviving copies the backup counts as held.
-Prune keeps a pack when it cannot prove the survivors. A stopped first run
+Prune keeps a pack when it cannot prove the survivors. Right before it deletes
+packs, both retained catalogs must still be there. If the pack deletes at one
+destination fail or are refused, the destinations after it keep their packs
+until the next prune; what is already deleted is still reported. A stopped first run
 with no completed version or catalog head can leave packs with nothing to
 preserve. Prune checks that there is no history or head before
 reclaiming them. It syncs a record of every deletion intent before sending
@@ -184,7 +203,8 @@ are absent. The preview takes no writer lock and opens no destination.
   An unreadable pack stops the check before canaries and reports the
   destination and cause. Restore read access and retry prune.
 - `--sizes-only` accepts a matching inventory size for the retention proof.
-  It reports the skipped full content check in text and JSON. Suspect sizes,
+  It reports the skipped full content check in text and JSON. The listing
+  before the first delete at each destination stays required. Suspect sizes,
   repacking, and the separate survivor proof before deletion can still read
   pack bytes.
 - `--wait` waits for the backup's writer lock. By default prune exits when

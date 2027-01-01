@@ -344,6 +344,21 @@ impl Proof {
             .execute(params![kind, object.hash, i64::try_from(object.len)?])?;
         Ok(())
     }
+    /// Every head that may go is on the recorded line, or none goes: also
+    /// before the deletes that a stopped prune left on record.
+    fn recorded_line(&self, catalog: &SqliteCatalog, at: &Outlet<'_>, older: u64) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let page = self.page(after, older)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for h in page {
+                after = h.name.generation.get();
+                line::check_recorded(catalog, at.dest_id, &h)?;
+            }
+        }
+    }
     /// R2 tells of a bucket lock only when it refuses the delete, so any older
     /// head may be one that stays (format §8). Read the catalog objects of all
     /// of them by their hash before the first delete is sent. What the pair
@@ -732,6 +747,7 @@ async fn clean_at(
         report.publication_requested = true;
         anyhow::bail!("A head in the witness gap needs another acknowledgment");
     }
+    proof.recorded_line(&catalog, at, older)?;
     if matches!(at.store, Store::S3(s3) if s3.prunes_r2()) {
         // Also before the deletes that a stopped prune left on record.
         Box::pin(proof.check_older(&catalog, at, older)).await?;
@@ -866,13 +882,6 @@ async fn send_old(
             )? {
                 continue;
             }
-            ensure!(
-                h.ancestor
-                    || catalog.prune_known_name(at.dest_id, h.name)?
-                    || catalog.recorded_prune_head(at.dest_id, h.name.generation.get())?
-                        == Some(h.digest),
-                line::StopsHere::new("Unrecorded head", &h.name.to_string())
-            );
             let key = ObjectKey::Format1Head(h.name.into());
             let wire = at
                 .store

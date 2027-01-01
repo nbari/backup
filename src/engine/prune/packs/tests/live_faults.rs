@@ -31,6 +31,15 @@ impl Backup {
     }
 
     async fn prune(&self, admin: Option<&Path>, last: u64) -> (Result<()>, Option<Summary>) {
+        self.prune_in(admin, last, false).await
+    }
+
+    async fn prune_in(
+        &self,
+        admin: Option<&Path>,
+        last: u64,
+        deep: bool,
+    ) -> (Result<()>, Option<Summary>) {
         let mut summary = None;
         let lock = match CatalogLock::try_acquire(&self.cfg, "t") {
             Ok(lock) => lock,
@@ -41,7 +50,7 @@ impl Backup {
                 config: &self.cfg,
                 name: "t",
                 admin,
-                deep: false,
+                deep,
                 allow_large: None,
                 limits: LIMITS,
                 policy: &Retention {
@@ -254,9 +263,9 @@ async fn status_tells_what_a_stopped_prune_left_to_do() -> Result<()> {
     let original = backup.history_with_mixed_pack().await?;
     let admin = backup.admin()?;
     let deny = deny_pack_delete(&backup, original)?;
-    backup
-        .stopped(Some(&admin), 2, Point::BeforeBarrierClear)
-        .await?;
+    // The disk is first and does not fail: after a failure there, nothing
+    // would be sent to the bucket.
+    assert!(backup.prune(Some(&admin), 2).await.0.is_err());
     deny.store(false, Relaxed);
 
     let report =
@@ -1208,7 +1217,11 @@ pub(super) async fn assert_revived_chunk(offline: bool) -> Result<()> {
                 .context("disk")?
                 .reasons
                 .iter()
-                .any(|reason| reason.contains("live chunks without a counted survivor")),
+                .any(
+                    |reason| reason.contains("lack a counted pack at its exact size")
+                        && reason.contains("Version 4:")
+                        && reason.contains("revived")
+                ),
             "{:?} {summary:?}",
             result.err()
         );
@@ -1525,7 +1538,7 @@ async fn live_prune_lost_disk_edit_archives_intents_without_replaying_them() -> 
             .context("disk")?
             .reasons
             .iter()
-            .any(|reason| reason.contains("live chunks without a counted survivor"))
+            .any(|reason| reason.contains("lack a counted pack at its exact size"))
     );
     assert!(backup.path(original)?.is_file());
     Box::pin(crate::engine::verify::verify(
@@ -2107,8 +2120,10 @@ async fn prune_head_report_keeps_the_blocked_reason_if_retained_evidence_fails()
     Ok(())
 }
 
+mod listed;
 mod orphans;
 mod refused;
+mod stops;
 
 #[tokio::test]
 async fn live_prune_rechecks_all_kept_content_before_resuming_pack_deletes() -> Result<()> {

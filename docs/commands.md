@@ -365,6 +365,11 @@ always stays. Without a rule no version is removed: prune only finishes earlier
 work. Before removing versions or packs, prune checks the full contents needed
 by the kept versions and reports the planned pack reads per destination.
 A checked copy must still appear at its exact size in a fresh inventory.
+Before the first delete at a destination, also of an old catalog and also with
+`--sizes-only`, a listing from this invocation must show a counted pack at its
+exact size for everything the kept versions need there. Otherwise nothing is
+deleted at that destination and no pack anywhere, and prune shows the affected
+versions and paths.
 An unreadable pack stops prune before canaries. Confirmed missing or damaged
 copies with healthy alternatives produce a stderr warning even with `-q` and
 appear in the JSON content report.
@@ -391,7 +396,7 @@ A later failure during cleanup can leave work to resume.
 | `--yes` | off | Approves live prune without a terminal prompt. It answers no question for the recovery words, which prune needs after a change of the writer term until the destination has two publications of the new term. Retention warnings still require their matching `--allow-large N`. Conflicts with `--dry-run` and `--abandon-delete`. |
 | `--dry-run` | off | Shows what would go, estimated pack reads by destination, and any retention warning. Opens no destination and exits 0 for a warning. |
 | `--deep` | on | Checks kept pack copies in full before changing retention or reclaiming packs. |
-| `--sizes-only` | off | Accepts matching sizes for retention and reports that full content verification was skipped. Repacking and delete proof can still read data. |
+| `--sizes-only` | off | Accepts matching sizes for retention and reports that full content verification was skipped. The listing before the first delete at each destination stays required. Repacking and delete proof can still read data. |
 | `--allow-large N` | none | Approves a retention warning for exactly N removals. Prune warns if at least five and more than half would go, the clock predates the newest completion, or the newest completion is outside a lone `--keep-within` rule. |
 | `--min-dead-percent PERCENT` | `50` | A pack that also holds data still needed is replaced when more than this share of its stored chunk bytes is unused. |
 | `--max-repack BYTES` | `0` | Also repacks such packs at or below that share, until the packs read for it add up to this many bytes. Each copy counts in full. |

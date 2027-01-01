@@ -177,7 +177,7 @@ impl Backup {
             },
             &pass.publisher(),
             &pass.outlets()?,
-            None,
+            repack::Evidence::default(),
             |_| Ok(()),
             &mut OrphanSummary::default(),
         )

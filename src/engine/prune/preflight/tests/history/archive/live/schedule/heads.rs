@@ -201,8 +201,11 @@ async fn a_disk_dispatch_interrupted_beside_timed_packs_requires_another_pass() 
         .scope(Box::new(stop), command(&fx, 0, &["--keep-last", "2"]))
         .await?;
     ensure!(
+        // The bucket after the disk counted on its credit: nothing is sent or
+        // dated there in this pass.
         code == 1
-            && site(&first)["timed"] == 1
+            && site(&first)["timed"] == 0
+            && site(&first)["deferred_packs"] == 1
             && destination(&first)["reasons"]
                 .to_string()
                 .contains("disk dispatch stopped"),

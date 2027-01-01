@@ -316,6 +316,19 @@ pub(super) async fn scan(
     }
 }
 
+/// Whether the catalog knows this head: by its place on the publication line,
+/// by its name or by its bytes.
+pub(super) fn check_recorded(catalog: &SqliteCatalog, dest: i64, head: &Head) -> Result<()> {
+    let generation = head.name.generation.get();
+    ensure!(
+        head.ancestor
+            || catalog.prune_known_name(dest, head.name)?
+            || catalog.recorded_prune_head(dest, generation)? == Some(head.digest),
+        StopsHere::new("Unrecorded head", &head.name.to_string())
+    );
+    Ok(())
+}
+
 pub(super) async fn admitted(
     dest: &Destination,
     store: &Store,
@@ -384,6 +397,7 @@ async fn check_tip(
         .transpose()?
         .unwrap_or_default();
     let heads_done = destructive.is_some_and(|(_, done)| done);
+    let mut seen = std::collections::BTreeSet::new();
     // The reader checks its scan bounds first. Then prune also inspects every
     // other candidate, including old terms a newest-head search can skip.
     let selected = match Box::pin(site.newest(Authority::Writer(key), Operation::Strict)).await {
@@ -413,6 +427,7 @@ async fn check_tip(
             if let Some((db, _)) = destructive
                 && retained
             {
+                seen.insert(head.name.generation.get());
                 // §8: an uncovered retained head stops every deletion here.
                 db.check_prune_manifest(dest.id, head.name, head.manifest)?;
             }
@@ -439,6 +454,13 @@ async fn check_tip(
             if tip.is_none_or(|old| order(&old) < order(&head)) {
                 tip = Some(head);
             }
+            // Before the first delete, and before a retention rule. A tip that
+            // is not the recorded one is refused below.
+            if let Some(db) = catalog
+                && dest.heads.floor.is_some_and(|(floor, _)| head.name.generation.get() < floor)
+            {
+                check_recorded(db, dest.id, &head)?;
+            }
         }
         Ok(())
     }))
@@ -453,14 +475,34 @@ async fn check_tip(
     };
     let found = tip.map(|h| (h.name.generation.get(), h.digest));
     if found == dest.heads.floor || sent {
+        // A head that a lock keeps does not stand in for a retained one. A
+        // pair that is not complete yet has only the heads on record.
+        for (generation, _) in &pair {
+            ensure!(
+                seen.contains(generation),
+                StopsHere(format!(
+                    "Retained head of generation {generation} is missing"
+                ))
+            );
+        }
         return Ok(pinned);
     }
+    let db = destructive.map(|(db, _)| db).or(catalog);
+    Err(Box::pin(other_tip(db, dest, &site, found)).await?)
+}
+
+/// Why the tip is refused, as a run and a check tell it.
+async fn other_tip(
+    catalog: Option<&SqliteCatalog>,
+    dest: &Destination,
+    site: &format1::Destination,
+    found: Option<(u64, [u8; 32])>,
+) -> Result<anyhow::Error> {
     let refused = format!(
         "{}: the tip does not match the recorded floor",
         dest.display_label()
     );
-    // The reason as a run and a check tell it.
-    if let Some(db) = destructive.map(|(db, _)| db).or(catalog)
+    if let Some(db) = catalog
         && let Some((generation, hash)) = dest.heads.floor
         && found.is_none_or(|(tip, _)| tip < generation)
     {
@@ -472,15 +514,15 @@ async fn check_tip(
         let reason = Box::pin(site.below_floor(name, hash))
             .await
             .context(refused.clone())?;
-        return Err(anyhow::Error::new(reason).context(refused));
+        return Ok(anyhow::Error::new(reason).context(refused));
     }
     if found
         .zip(dest.heads.floor)
         .is_some_and(|(at, floor)| at.0 == floor.0)
     {
-        return Err(anyhow::Error::new(format1::FenceError::Changed).context(refused));
+        return Ok(anyhow::Error::new(format1::FenceError::Changed).context(refused));
     }
-    anyhow::bail!(refused)
+    Ok(anyhow::anyhow!(refused))
 }
 
 #[test]

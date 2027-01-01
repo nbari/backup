@@ -24,6 +24,7 @@ use rusqlite::{Connection, params};
 use std::{fs, path::PathBuf, sync::Arc};
 
 mod after_recovery;
+mod removed_then_recovered;
 mod writer_file;
 
 /// The phrases of the recipients the tests add.
@@ -55,6 +56,11 @@ pub(crate) fn given(phrase: &str) -> AskPhrase {
 impl Fixture {
     /// A backup `t` of a source with two files at two disks, run once.
     pub(crate) async fn new() -> Result<Self> {
+        Self::with_disks(2).await
+    }
+
+    /// The same at `disks` disks.
+    async fn with_disks(disks: usize) -> Result<Self> {
         let tmp = TempRoot::new()?;
         let (cfg, src) = (tmp.path().join("cfg"), tmp.path().join("src"));
         crate::engine::create::make_config_dir(&cfg)?;
@@ -62,7 +68,7 @@ impl Fixture {
         fs::write(src.join("a.txt"), b"the first file")?;
         let long: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
         fs::write(src.join("dir").join("b.bin"), long)?;
-        let dests: Vec<PathBuf> = (0..2)
+        let dests: Vec<PathBuf> = (0..disks)
             .map(|i| tmp.path().join(format!("dest{i}")))
             .collect();
         let created = create(CreateBackupRequest {

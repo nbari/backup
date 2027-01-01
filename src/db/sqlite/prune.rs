@@ -9,8 +9,10 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction, params};
 
 mod content;
+mod listing;
 mod retention;
 pub(crate) use content::{PackChecks, PackRead};
+pub(crate) use listing::PackListing;
 mod retire_packs;
 mod waiting;
 pub(crate) use retention::{OrphanSummary, RepackLimits, RetentionMark};

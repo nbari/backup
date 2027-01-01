@@ -198,7 +198,8 @@ async fn pass(
         key: &sites.key,
         scratch: &Scratch::ready(directory.path())?,
     };
-    let mut prune = Prune::new(&publisher, &outlets, &catalog);
+    let listing = crate::db::sqlite::PackListing::new(&catalog, directory.path())?;
+    let mut prune = Prune::new(&publisher, &outlets, &catalog, &listing);
     match action {
         ActionAt::Clean => {
             prune

@@ -27,6 +27,8 @@ pub(crate) struct PackDeleteReport {
     pub kept_reason: Option<String>,
     pub deferred: u64,
     pub deferred_reason: Option<String>,
+    /// A fence refused, or a delete or its journal failed, after the proof.
+    pub failed: bool,
     pub unbound: delete::Unbound,
     pub intents_given_up: u64,
     pub publication_asked_for: Option<u64>,
@@ -74,7 +76,7 @@ pub(super) async fn prepare_at<'a>(
             "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
                                  PRAGMA cache_size = -2048; BEGIN",
         )?;
-        super::repack::inventory(inventory, outlet).await?;
+        super::repack::inventory(inventory, outlet, None).await?;
         work.exclude_failed_reads(checks, dest.id)?;
     }
     let cleanup = Cleanup {
@@ -398,12 +400,14 @@ impl Cleanup<'_> {
             report.deferred = eligible.saturating_sub(report.deleted);
             report.deleted = report.deleted.saturating_sub(report.settled);
             report.deleted_bytes = report.deleted_bytes.saturating_sub(report.absent_bytes);
+            report.failed = result.is_err() || site.troubled();
             result?;
             return self
                 .catalog
                 .clear_pack_barrier(self.dest.id, self.outlet.ident);
         }
         if let Err(error) = self.journal(barrier, report).await {
+            report.failed = true;
             report.deferred = eligible;
             report.deferred_reason = Some(format!("pack delete journaling stopped: {error:#}"));
             return Ok(());
@@ -418,13 +422,12 @@ impl Cleanup<'_> {
         let pending = self.catalog.pending_pack_deletes(self.outlet.ident)?;
         (report.deleted, report.deleted_bytes) = self.work.deleted(self.dest.id)?;
         report.deferred = pending;
-        #[cfg(test)]
-        let sent_ok = sent.is_ok();
+        report.failed = sent.is_err();
         report.deferred_reason = sent
             .err()
             .map(|error| format!("pack deletion stopped: {error:#}"));
         #[cfg(test)]
-        if sent_ok {
+        if !report.failed {
             super::fault::check(super::fault::Point::BeforeBarrierClear)?;
         }
         self.catalog
