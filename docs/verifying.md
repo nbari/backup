@@ -134,17 +134,18 @@ to the next admission's sweep or the bucket's lifecycle rules). It can leave two
 there off record:
 
 - **A pack it replaced** after `--deep` found it damaged. The copy is taken
-  off record and the object stays. While no destination counts another copy
-  of that pack, the catalog keeps its map as an orphan. A prune with a
+  off record and the object stays. The catalog remembers the pack even
+  while another destination still counts a copy. Once the last counted
+  copy and any pending writes are gone, a prune with a
   retention rule (`backup prune mybackup --keep-last N`, any rule) removes
   such an object only when its inventory of the destination is complete and
   lists the object at the length on record (a pack that was cut short or
   grew is not listed so, and stays), and only after the proof it makes
   before it deletes any pack: that the kept versions are still covered
-  without it. While another destination
-  still counts a copy, the map is no orphan and nothing removes the damaged
-  object; once that copy is retired too, the map goes and no command knows
-  the object any more: it stays until it is removed by hand. The search of
+  without it. If the pack is gone everywhere, prune can drop its map
+  after every configured destination lists its packs and confirms the
+  name is absent. A disk that is away or a read that fails leaves the
+  map for a later prune. The search of
   `verify --repair` for packs off record only takes chunks from them; it
   removes nothing.
 - **The temporary file of a repair (or run) that was killed** while writing

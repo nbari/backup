@@ -1,6 +1,153 @@
 use super::*;
 use crate::db::sqlite::PruneRecord;
 
+async fn two_disks() -> Result<(Backup, PackHash)> {
+    let backup = Backup::new(&[false, false])?;
+    fs::write(backup.src.join("old"), DEAD)?;
+    backup.run().await?;
+    backup.run().await?;
+    let hash = backup.db()?.query_one(
+        "SELECT hash FROM Packs JOIN PackCopies USING(pack_id)
+         GROUP BY pack_id HAVING count(*) = 2",
+        [],
+        |r| Ok(PackHash::from_bytes(r.get(0)?)),
+    )?;
+    Ok((backup, hash))
+}
+
+async fn expire(backup: &Backup) -> Result<()> {
+    fs::remove_file(backup.src.join("old"))?;
+    backup.run().await?;
+    Ok(())
+}
+
+async fn assert_clean(backup: &Backup) -> Result<()> {
+    let conn = backup.db()?;
+    for table in [
+        "Packs",
+        "PackCopies",
+        "PackEntries",
+        "Encodings",
+        "Keys",
+        "Sessions",
+        "SessionWraps",
+    ] {
+        let n: i64 = conn.query_one(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+        assert_eq!(n, 0, "{table}");
+    }
+    HOOK.scope(
+        Box::new(|point| {
+            anyhow::ensure!(
+                point != Point::BeforeCleanup,
+                "expected an already clean prune"
+            );
+            Ok(())
+        }),
+        backup.prune(None, 1),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn expired_orphan_after_removing_a_disk() -> Result<()> {
+    let (backup, hash) = two_disks().await?;
+    edit_disk(&backup, true)?;
+    assert_eq!(orphan_state(&backup, hash)?, (true, 1));
+    expire(&backup).await?;
+    backup.prune(None, 1).await.0?;
+    assert!(backup.path(hash)?.is_file());
+    assert_clean(&backup).await
+}
+
+async fn refilled() -> Result<(Backup, PackHash)> {
+    let (backup, hash) = two_disks().await?;
+    fs::remove_file(backup.path(hash)?)?;
+    let catalog = backup.catalog()?;
+    let first = dest(&catalog)?.id;
+    catalog.record_pack_lost(hash, first)?;
+    backup.repair().await?;
+    assert!(matches!(catalog.packs_page(first, 0, 2)?.as_slice(), [fresh] if fresh.hash != hash));
+    assert_eq!(orphan_state(&backup, hash)?, (true, 1));
+    expire(&backup).await?;
+    Ok((backup, hash))
+}
+
+#[tokio::test]
+async fn expired_orphan_after_refilling_a_lost_copy() -> Result<()> {
+    let (backup, _) = refilled().await?;
+    backup.prune(None, 1).await.0?;
+    assert_clean(&backup).await
+}
+
+#[tokio::test]
+async fn expired_orphan_retries_an_uncertain_check_after_settlement() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    fs::write(backup.src.join("old"), DEAD)?;
+    backup.run().await?;
+    let hash = backup.db()?.query_one("SELECT hash FROM Packs", [], |r| {
+        Ok(PackHash::from_bytes(r.get(0)?))
+    })?;
+    edit_disk(&backup, true)?;
+    let admin = backup.admin()?;
+    let prefix = backup.remote_object(1, "packs/")?;
+    let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let calls = counts.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        let [lists, canaries] = &*calls;
+        if req.query.get("prefix") == Some(&prefix) {
+            lists.fetch_add(1, Relaxed);
+        }
+        if req.query.contains_key("delete") {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains(&prefix) && body.contains(".canary") {
+                canaries.fetch_add(1, Relaxed);
+            }
+        }
+        None
+    });
+    let requests = || counts.each_ref().map(|n| n.swap(0, Relaxed));
+    backup.prune_in(Some(&admin), 1, true).await.0?;
+    assert_eq!(requests(), [0, 0], "a counted pack is not work");
+    expire(&backup).await?;
+    let name = backup.remote_pack(1, hash)?;
+    let denied = Arc::new(AtomicBool::new(true));
+    let deny = denied.clone();
+    mock::shared().0.add_hook(move |req, state| {
+        (deny.load(Relaxed)
+            && req.method == "HEAD"
+            && req.key == name
+            && !state.objects.contains_key(&name))
+        .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    backup.prune(Some(&admin), 1).await.0?;
+    assert_eq!(orphan_state(&backup, hash)?, (true, 1));
+    assert_eq!(preview_orphans(&backup)?, 1);
+    requests();
+    backup.prune_in(Some(&admin), 1, true).await.0?;
+    assert_eq!(requests(), [2, 1], "preflight and retention each list");
+    assert_eq!(orphan_state(&backup, hash)?, (true, 1));
+    denied.store(false, Relaxed);
+    backup.prune(Some(&admin), 1).await.0?;
+    assert_eq!(requests(), [1, 1], "sizes only lists once");
+    reclaimed(&backup.catalog()?, hash)?;
+    backup.prune_in(Some(&admin), 1, true).await.0?;
+    assert_eq!(requests(), [0, 0], "the next prune is already clean");
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_orphan_waits_for_the_missing_disk() -> Result<()> {
+    let (backup, hash) = refilled().await?;
+    let away = backup.root.path().join("away");
+    fs::rename(backup.disk()?, &away)?;
+    assert!(backup.prune(None, 1).await.0.is_err());
+    assert_eq!(orphan_state(&backup, hash)?, (true, 1));
+    fs::rename(away, backup.disk()?)?;
+    backup.prune(None, 1).await.0?;
+    assert_clean(&backup).await
+}
+
 async fn recovered() -> Result<(Backup, PackHash, PathBuf)> {
     let backup = Backup::new(&[true])?;
     let pack = backup.history_with_mixed_pack().await?;
@@ -197,10 +344,36 @@ async fn live_prune_requires_a_complete_exact_inventory_for_orphans() -> Result<
     assert!(pack_exists(&backup, true, original)?);
 
     mock::shared().0.state().objects.remove(&name);
-    Box::pin(backup.prune(Some(&admin), 2)).await.0?;
+    let deny = Arc::new(AtomicBool::new(true));
+    let refused = deny.clone();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let checked = probes.clone();
+    mock::shared().0.add_hook(move |req, _| {
+        if req.method == "HEAD" && req.key == name {
+            checked.fetch_add(1, Relaxed);
+            if refused.load(Relaxed) {
+                return Some(Reply::error(403, "AccessDenied").into());
+            }
+        }
+        None
+    });
+    let (result, summary) = Box::pin(backup.prune(Some(&admin), 2)).await;
+    result?;
+    assert_eq!(summary.context("summary")?.orphans.unidentified, 1);
     assert_eq!(orphan_state(&backup, original)?, (true, 0));
-    Box::pin(backup.repair()).await?;
-    reclaimed(&backup.catalog()?, original)
+    // A denied HEAD gets a second HEAD to check the clock.
+    assert_eq!(probes.swap(0, Relaxed), 2);
+    deny.store(false, Relaxed);
+    let (result, summary) = Box::pin(backup.prune(Some(&admin), 2)).await;
+    result?;
+    assert_eq!(summary.context("summary")?.orphans.unidentified, 0);
+    reclaimed(&backup.catalog()?, original)?;
+    assert_eq!(probes.load(Relaxed), 1);
+    lists.store(0, Relaxed);
+    let creates = watch_creates(&backup)?;
+    Box::pin(backup.prune(Some(&admin), 2)).await.0?;
+    assert_eq!((lists.load(Relaxed), creates.load(Relaxed)), (0, 0));
+    Ok(())
 }
 
 fn watch_creates(backup: &Backup) -> Result<Arc<AtomicUsize>> {

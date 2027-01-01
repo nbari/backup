@@ -82,6 +82,20 @@ async fn installed_catalog_reports_accepted_losses_even_with_a_known_copy() -> R
     );
     db.execute("UPDATE DestinationAttempts SET publication_fresh=1", [])?;
     drop(db);
+    publish_losses(&fx, false).await?;
+    let cfg = fx.other_host("losses")?;
+    let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+    assert_eq!(recovered.accepted_losses, 1);
+    let db = rusqlite::Connection::open(recovered.db_path)?;
+    assert_eq!(
+        db.query_one("SELECT accepted_at FROM LostChunks", [], |r| r
+            .get::<_, i64>(0))?,
+        7
+    );
+    Ok(())
+}
+
+async fn publish_losses(fx: &Fixture, compact: bool) -> Result<()> {
     // Publish the recorded state directly: another scan or a loss probe can
     // confirm the existing pack and legitimately clear this loss first.
     let catalog = SqliteCatalog::open(&fx.cfg.join("t.db"))?;
@@ -99,20 +113,103 @@ async fn installed_catalog_reports_accepted_losses_even_with_a_known_copy() -> R
         images: image_directory(catalog.db_path()),
         metadata: &metadata,
         now: created_at,
-        compact: false,
+        compact,
     };
-    publication.run().await?.ensure_not_refused()?;
-    drop(publication);
-    drop(catalog);
-    let cfg = fx.other_host("losses")?;
+    publication.run().await?.ensure_not_refused()
+}
+
+#[tokio::test]
+async fn recovery_preserves_an_accepted_chunk_that_has_no_place() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
+    // Model a catalog that had already lost the map before acceptance.
+    let chunk: i64 = db.query_one(
+        "INSERT INTO Chunks(hash,size) VALUES(randomblob(32),14) RETURNING chunk_id",
+        [],
+        |r| r.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO Contents(form,chunk_id,size,chunks,profile) VALUES(1,?,14,1,1)",
+        [chunk],
+    )?;
+    assert_eq!(
+        db.execute(
+            "UPDATE Entries SET content_id=? WHERE name=CAST('a.txt' AS BLOB)",
+            [db.last_insert_rowid()],
+        )?,
+        1
+    );
+    db.execute("INSERT INTO LostChunks VALUES(?,9000000000)", [chunk])?;
+    db.execute_batch(
+        "DELETE FROM HeldVersions;
+         UPDATE DestinationAttempts SET publication_fresh=1;",
+    )?;
+    drop(db);
+    publish_losses(&fx, true).await?;
+    let cfg = fx.other_host("no-place")?;
     let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
     assert_eq!(recovered.accepted_losses, 1);
     let db = rusqlite::Connection::open(recovered.db_path)?;
     assert_eq!(
-        db.query_one("SELECT accepted_at FROM LostChunks", [], |r| r
-            .get::<_, i64>(0))?,
-        7
+        db.query_one(
+            "SELECT chunk_id,accepted_at FROM LostChunks LEFT JOIN Encodings USING(chunk_id)
+             WHERE enc_id IS NULL",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )?,
+        (chunk, 9_000_000_000)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_returned_pack_opens_after_compaction_and_recovery_without_a_holding() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let path = fx.cfg.join("t.db");
+    let catalog = SqliteCatalog::open(&path)?;
+    let db = rusqlite::Connection::open(&path)?;
+    let (id, hash, dest) = db.query_one(
+        "SELECT pack_id,hash,dest_id FROM Packs JOIN PackCopies USING(pack_id) LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get::<_, [u8; 32]>(1)?, r.get(2)?)),
+    )?;
+    let hash = crate::storage::PackHash::from_bytes(hash);
+    let pack = crate::engine::testing::pack_path(fx.dest(0)?, hash)?;
+    let away = fx.tmp.path().join("away");
+    fs::rename(&pack, &away)?;
+    catalog.record_pack_lost(hash, dest)?;
+    db.execute(
+        "INSERT INTO LostChunks SELECT min(chunk_id),-9000000000 FROM PackEntries
+         JOIN Encodings USING(enc_id) WHERE pack_id=?",
+        [id],
+    )?;
+    catalog.reclaim_orphan_pack(id)?;
+    drop(db);
+    drop(catalog);
+    publish_losses(&fx, true).await?;
+    let cfg = fx.other_host("returned")?;
+    let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+    assert_eq!(recovered.accepted_losses, 1);
+    let db = rusqlite::Connection::open(recovered.db_path)?;
+    assert_eq!(
+        db.query_one(
+            "SELECT accepted_at, (SELECT count(*) FROM HeldVersions),
+                    (SELECT count(*) FROM PackCopies WHERE pack_id=?)
+             FROM LostChunks",
+            [id],
+            |r| Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?
+            ))
+        )?,
+        (-9_000_000_000, 0, 0)
+    );
+    drop(db);
+    fs::rename(away, pack)?;
+    let out = fx.tmp.path().join("out");
+    fx.restore_version(&cfg, &out, Some(1)).await?;
+    assert_eq!(tree(&out.join(fx.src.strip_prefix("/")?))?, tree(&fx.src)?);
     Ok(())
 }
 

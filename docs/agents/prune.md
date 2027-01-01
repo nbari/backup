@@ -171,8 +171,12 @@ values. A rebuilt catalog marks every pack without a copy on record as an
 orphan; that only nominates it for the steps below. With a rule, prune also retires known orphan
 objects listed at their recorded length, excluding packs pinned by a write
 or active delete intent or by a live chunk without counted coverage.
-The same transaction clears the orphan flag for those retirements. Repair
-handles orphan maps whose objects were absent or could not be identified.
+The same transaction clears the orphan flag for those retirements. After
+settlement, prune looks again for maps without copies. It refreshes listings
+where it deleted packs. Only a complete listing from every configured
+destination and a separate check of the exact name at each can show the
+pack is absent everywhere. A name listed at another length still counts
+as present. A settled receipt for a deleted copy does not block a retry.
 Each destination keeps enough counted data to restore the kept versions.
 Prune publishes retirement barriers, removes
 older heads, sweeps unreachable catalog objects, and proves retiring packs
@@ -307,8 +311,12 @@ holdings when it restores coverage. Uncertain reads leave the evidence and
 bytes in place. A stopped pack intent needs the same proof again, and one
 that fails the gate is given up with its reason. Pack dispatch sends the
 proved intents by name. A settled copy is deleted on record. Once its last
-copy and write intent are gone, a pack can be reclaimed when each live
-chunk in it has another map or an accepted loss. Reclamation also drops
+copy and write intent are gone, a settled pack can be reclaimed when each
+live chunk in it has a counted copy and no other disk still needs a check.
+Otherwise its map stays as an orphan, not a retirement or a holding, even
+for an accepted loss. The catalog keeps the whole map for contiguous pack
+coverage. This takes space and can cost another lookup at each destination,
+but does not keep the deletion barrier up. Reclamation also drops
 encodings and wraps nothing else uses. The barrier clears after the last
 retiring copy and pending pack intent are settled. Prune alone dispatches
 archival deletes.

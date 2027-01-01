@@ -19,6 +19,8 @@ const SCHEMA: &str = "
         dest_id INTEGER, hash BLOB, len INTEGER NOT NULL, PRIMARY KEY (dest_id, hash)
     ) WITHOUT ROWID;
     CREATE TABLE Complete (dest_id INTEGER PRIMARY KEY);
+    CREATE TABLE OrphanDeletePins (hash BLOB PRIMARY KEY) WITHOUT ROWID;
+    CREATE TABLE Orphans (pack_id INTEGER PRIMARY KEY);
     CREATE TABLE Short (chunk_id INTEGER PRIMARY KEY);
     CREATE TABLE Absent (pack_id INTEGER PRIMARY KEY, hash BLOB NOT NULL, len INTEGER NOT NULL);";
 
@@ -51,6 +53,12 @@ const ABSENT: &str = "INSERT OR IGNORE INTO Absent
 
 const ABSENT_PAGE: &str =
     "SELECT pack_id, hash, len FROM Absent WHERE pack_id > ?1 ORDER BY pack_id LIMIT 128";
+
+const UNLISTED: &str = "INSERT INTO Absent
+    SELECT o.pack_id, p.hash, p.len FROM Orphans AS o CROSS JOIN catalog.Packs AS p USING(pack_id)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM Complete AS d CROSS JOIN Listed AS i USING(dest_id) WHERE i.hash = p.hash
+    )";
 
 /// The pack listings of one prune, made under its lock. The clones share them.
 #[derive(Clone)]
@@ -127,6 +135,46 @@ impl PackListing {
         )?)
     }
 
+    /// Settlement can leave a pack without its last recorded copy. Use the
+    /// same candidates as the retention mark, but with the surviving rows.
+    pub(crate) fn orphan_candidates(&self) -> Result<bool> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        tx.execute_batch("DELETE FROM Orphans; DELETE FROM OrphanDeletePins;")?;
+        super::retention::orphans::candidates(&tx)?;
+        let any = tx.query_one("SELECT EXISTS (SELECT 1 FROM Orphans)", [], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(any)
+    }
+
+    /// Fill the absent pages only after every destination finished listing.
+    /// A name at the wrong length is still a name.
+    pub(crate) fn unlisted_orphans(&self) -> Result<()> {
+        let db = self.db()?;
+        db.execute("DELETE FROM Absent", [])?;
+        anyhow::ensure!(
+            db.query_one(
+                "SELECT NOT EXISTS (
+                SELECT 1 FROM catalog.Destinations WHERE kind = 'detached'
+                OR dest_id NOT IN (SELECT dest_id FROM Complete)
+            )",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "Incomplete pack inventory"
+        );
+        db.execute(UNLISTED, [])?;
+        Ok(())
+    }
+
+    pub(crate) fn remaining_orphans(&self) -> Result<u64> {
+        Ok(u64::try_from(self.db()?.query_one(
+            "SELECT count(*) FROM Orphans CROSS JOIN catalog.Packs USING(pack_id)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?)?)
+    }
+
     /// Whether the kept versions have any chunk that a destination has to list.
     pub(crate) fn needed(&self) -> Result<bool> {
         Ok(self.db()?.query_row(NEEDS, [], |r| r.get(0))?)
@@ -144,7 +192,7 @@ impl PackListing {
         Ok(false)
     }
 
-    /// The counted packs that the last [`Self::covers`] missed by their name.
+    /// The names missing from the last coverage or orphan check.
     pub(crate) fn absent(&self, after: i64) -> Result<Vec<PackToCheck>> {
         let db = self.db()?;
         let mut stmt = db.prepare_cached(ABSENT_PAGE)?;
@@ -195,7 +243,7 @@ fn the_listing_proof_uses_indexes_and_a_failed_listing_is_not_complete() -> Resu
     let lookup = SHORT.replace("catalog.LiveChunks", "catalog.Chunks");
     crate::db::sqlite::assert_indexed_queries(
         &*listing.db()?,
-        [lookup.as_str(), ABSENT, ABSENT_PAGE].map(|sql| (sql, sql)),
+        [lookup.as_str(), ABSENT, ABSENT_PAGE, UNLISTED].map(|sql| (sql, sql)),
     )?;
     let hash = PackHash::from_bytes([1; 32]);
     for complete in [true, false] {

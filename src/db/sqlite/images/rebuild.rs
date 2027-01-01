@@ -47,12 +47,16 @@ pub(crate) fn rebuild(path: &Path, pair: &ImagePair, generation: Generation) -> 
     );
     // Refuses a link before anything is written through it.
     drop(open_staged(path)?);
+    let checked = pair.checked_rows();
+    ensure!(
+        !super::verify::missing_location(checked)?,
+        "Cannot recover the catalog: a live chunk has no location or accepted loss"
+    );
     create_metadata_schema(path)?;
     let mut target = open_staged(path)?;
     target.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON")?;
     let tx = target.transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-    let checked = pair.checked_rows();
     reader_sets(checked)?;
 
     // Save only DDL from the new, locally-created schema. Indexes backing

@@ -15,16 +15,23 @@ pub(super) const SCHEMA: &str = "
 
 const HAS_ORPHANS: &str = "SELECT EXISTS (SELECT 1 FROM Packs WHERE orphaned = 1)";
 
-const PIN_DELETES: &str = "INSERT OR IGNORE INTO mark.OrphanDeletePins
-    SELECT hash FROM DeleteIntents WHERE active = 1 AND kind = 'pack'";
+// A settled receipt for a deleted copy must not prevent a later prune from
+// looking for the same pack elsewhere. Keep every outstanding delete pinned.
+const PIN_DELETES: &str = "INSERT OR IGNORE INTO OrphanDeletePins
+    SELECT i.hash FROM DeleteIntents AS i WHERE i.active = 1 AND i.kind = 'pack'
+      AND (i.state != 'settled' OR NOT EXISTS (
+          SELECT 1 FROM Packs AS p CROSS JOIN Destinations AS d
+          CROSS JOIN PackCopies AS pc USING (pack_id, dest_id)
+          WHERE p.hash = i.hash AND d.ident = i.ident AND pc.state = 'deleted'
+      ))";
 
-const CANDIDATES: &str = "INSERT INTO mark.Orphans
+const CANDIDATES: &str = "INSERT INTO Orphans
     SELECT p.pack_id FROM Packs AS p WHERE p.orphaned = 1
       AND NOT EXISTS (SELECT 1 FROM PackCopies AS pc
           WHERE pc.pack_id = p.pack_id AND pc.state != 'deleted')
       AND NOT EXISTS (SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING(enc_id) CROSS JOIN LostChunks AS l USING(chunk_id) WHERE pe.pack_id=p.pack_id)
       AND NOT EXISTS (SELECT 1 FROM WriteIntents AS w WHERE w.pack_id = p.pack_id)
-      AND NOT EXISTS (SELECT 1 FROM mark.OrphanDeletePins AS pin WHERE pin.hash = p.hash)";
+      AND NOT EXISTS (SELECT 1 FROM OrphanDeletePins AS pin WHERE pin.hash = p.hash)";
 
 pub(in crate::db::sqlite::prune) const CANDIDATE_COUNT: &str = "SELECT count(*) FROM mark.Orphans";
 
@@ -82,7 +89,7 @@ pub(crate) struct OrphanSummary {
     pub(crate) unidentified: u64,
 }
 
-pub(super) fn candidates(tx: &Transaction<'_>) -> Result<()> {
+pub(in crate::db::sqlite::prune) fn candidates(tx: &Transaction<'_>) -> Result<()> {
     if tx.query_row(HAS_ORPHANS, [], |row| row.get::<_, bool>(0))? {
         tx.execute(PIN_DELETES, [])?;
         tx.execute(CANDIDATES, [])?;

@@ -16,7 +16,7 @@ use crate::{
         prune::{Context as PruneContext, Outlet, Published, Troubles, TurnedAway},
         write::Recorder,
     },
-    storage::spool::Scratch,
+    storage::{BlobStore, ObjectKey, spool::Scratch},
 };
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
@@ -1531,7 +1531,56 @@ impl<'a> Prune<'a> {
             summary.reasons.extend(report.kept_reason);
             summary.reasons.extend(report.deferred_reason);
         }
+        if blocked.is_none() && withdrawn.is_none() && !retry && self.orphans_may_go() {
+            Box::pin(self.release_orphans()).await?;
+        }
         Ok(retry)
+    }
+
+    /// Whether this prune finished its work, and had some that can leave a map
+    /// without a copy or found one that was left before.
+    fn orphans_may_go(&self) -> bool {
+        let summary = &self.summary;
+        !summary.pending()
+            && (summary.versions > 0
+                || summary.orphans.unidentified > 0
+                || summary.destinations.iter().any(|d| d.packs + d.settled > 0))
+    }
+
+    async fn release_orphans(&mut self) -> Result<()> {
+        if !self.listing.orphan_candidates()? {
+            return Ok(());
+        }
+        // A listing from before a delete can still include the old name.
+        for (at, report) in self.outlets.iter().zip(&self.summary.destinations) {
+            if report.packs > 0 || !self.listing.complete(at.dest_id)? {
+                repack::list(self.listing, at).await?;
+            }
+        }
+        self.listing.unlisted_orphans()?;
+        let mut after = 0;
+        loop {
+            let page = self.listing.absent(after)?;
+            if page.is_empty() {
+                break;
+            }
+            let mut absent = Vec::new();
+            'pack: for pack in page {
+                after = pack.id;
+                let key = ObjectKey::Pack(pack.hash, pack.len);
+                for at in self.outlets {
+                    if !matches!(at.store.head(&key).await, Ok(None)) {
+                        continue 'pack;
+                    }
+                }
+                absent.push(pack.id);
+            }
+            if !absent.is_empty() {
+                self.catalog.reclaim_orphan_packs(&absent)?;
+            }
+        }
+        self.summary.orphans.unidentified = self.listing.remaining_orphans()?;
+        Ok(())
     }
 
     async fn sweep_at(

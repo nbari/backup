@@ -95,6 +95,16 @@ pub(super) fn previous_floors(
     Ok(())
 }
 
+pub(super) fn missing_location(read: &Connection) -> rusqlite::Result<bool> {
+    read.query_one(
+        "SELECT EXISTS (SELECT 1 FROM LiveChunks l
+            WHERE NOT EXISTS (SELECT 1 FROM LivePackEntries p WHERE p.chunk_id=l.chunk_id)
+              AND NOT EXISTS (SELECT 1 FROM c.LostChunks a WHERE a.chunk_id=l.chunk_id))",
+        [],
+        |r| r.get(0),
+    )
+}
+
 pub(super) fn pair(
     working: &Connection,
     files: &Files,
@@ -106,14 +116,7 @@ pub(super) fn pair(
     let read = pair.checked_rows();
     projection::reader_sets(read)
         .map_err(|error| check_failure(&error, "collect image reachability"))?;
-    let missing: bool = read
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM LiveChunks l
-            WHERE NOT EXISTS (SELECT 1 FROM LivePackEntries p WHERE p.chunk_id=l.chunk_id)
-              AND NOT EXISTS (SELECT 1 FROM c.LostChunks a WHERE a.chunk_id=l.chunk_id))",
-            [],
-            |r| r.get(0),
-        )
+    let missing = missing_location(read)
         .map_err(|error| sqlite_failure(&error, "check chunk locations", ""))?;
     ensure!(
         !missing,

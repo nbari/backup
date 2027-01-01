@@ -19,6 +19,88 @@ fn rebuilt(fixture: &Fixture) -> Result<SqliteCatalog> {
     SqliteCatalog::open(&path)
 }
 
+fn lost_file() -> Result<Fixture> {
+    let f = Fixture::new()?;
+    f.entry(1, b"lost", f.version()?, 0)?;
+    f.db.execute_batch(
+        "INSERT INTO Chunks(hash,size) VALUES(randomblob(32),8);
+         INSERT INTO Contents(form,chunk_id,size,chunks,profile) VALUES(1,1,8,1,1);
+         UPDATE Entries SET content_id=2,size=8;
+         INSERT INTO LostChunks VALUES(1,-9000000000);",
+    )?;
+    Ok(f)
+}
+
+#[test]
+fn rebuild_refuses_a_live_chunk_without_a_map_or_accepted_loss() -> Result<()> {
+    let f = lost_file()?;
+    let mut images = f.build(1, true)?;
+    Connection::open(&images.content.path)?.execute("DELETE FROM LostChunks", [])?;
+    images.content.digest = mark::fingerprint(&images.content.path)?.digest;
+    let pair = admitted(f.dir.path(), &images)?;
+    let file = tempfile::NamedTempFile::new_in(f.dir.path())?;
+    let error = rebuild(file.path(), &pair, Generation::new(4)?)
+        .err()
+        .context("rebuilt an unacknowledged gap")?;
+    assert!(
+        error.to_string().contains("no location or accepted loss"),
+        "{error:#}"
+    );
+    assert_eq!(file.as_file().metadata()?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn compact_and_rebuild_keep_every_lost_place_or_none() -> Result<()> {
+    for places in [0, 2] {
+        let f = lost_file()?;
+        for _ in 0..places {
+            pack(&f.db, &[(encoding(&f.db, 1, 8)?, 24)])?;
+        }
+        let locations = |db: &Connection| -> Result<Vec<Vec<rusqlite::types::Value>>> {
+            let mut query = db.prepare(
+                "SELECT p.pack_id,p.hash,p.len,p.body_len,m.offset,e.*,k.ident,s.*,w.recipient_id,w.enc,w.wrapped
+                 FROM Packs p JOIN PackEntries m USING(pack_id) JOIN Encodings e USING(enc_id)
+                 JOIN Keys k USING(key_id) JOIN Sessions s USING(session_id)
+                 JOIN SessionWraps w USING(session_id) ORDER BY p.pack_id",
+            )?;
+            let columns = query.column_count();
+            Ok(query
+                .query_map([], |r| (0..columns).map(|i| r.get(i)).collect())?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let first = f.build(1, false)?;
+        let expected = locations(&Connection::open(&first.content.path)?)?;
+        assert_eq!(expected.len(), places);
+        let again = rebuilt(&f)?;
+        assert_eq!(
+            locations(&Connection::open(&first.content.path)?)?,
+            expected
+        );
+        let db = again.pool.get()?;
+        assert_eq!(locations(&db)?, expected);
+        let orphans = again.orphan_packs_page(0)?;
+        assert_eq!(orphans.len(), places);
+        assert_eq!(again.loss_candidates(0)?.len(), places);
+        for orphan in orphans {
+            again.reclaim_orphan_pack(orphan.id)?;
+        }
+        assert_eq!(again.loss_candidates(0)?.len(), places);
+        assert_eq!(locations(&db)?, expected);
+        assert_eq!(
+            db.query_one("SELECT accepted_at FROM LostChunks", [], |r| r
+                .get::<_, i64>(0))?,
+            -9_000_000_000
+        );
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM PackCopies", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    Ok(())
+}
+
 impl Fixture {
     fn found(&self, name: &str, directory: bool, version: i64) -> Result<i64> {
         let id = if directory {

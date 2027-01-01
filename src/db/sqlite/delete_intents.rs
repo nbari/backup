@@ -709,8 +709,8 @@ fn settle_in(tx: &Transaction<'_>, dest: i64, intent: &DeleteIntent) -> Result<(
             .optional()?;
         if let Some(pack_id) = pack_id {
             tx.execute("UPDATE PackCopies SET state = 'deleted' WHERE dest_id = ?1 AND pack_id = ?2 AND state = 'retiring'", params![dest, pack_id])?;
-            // The deleted copy pins nothing: once no other copy and no write
-            // is left, the map goes with its unused encodings and wraps.
+            // The deleted copy pins nothing. A live chunk without a counted
+            // copy can still need this map and its keys.
             super::packs::drop_settled_pack(tx, pack_id)?;
         }
     } else if kind == "head" {

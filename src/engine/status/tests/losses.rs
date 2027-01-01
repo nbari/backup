@@ -78,7 +78,13 @@ async fn no_losses_still_writes_an_empty_array() -> Result<()> {
 async fn second_hard_link_keeps_its_byte_name() -> Result<()> {
     let backup = files(&["a"])?;
     let first = backup.src.join("a");
-    let other = backup.src.join(OsString::from_vec(b"b\n\xff".to_vec()));
+    // Only Linux file systems surely take a name that is not UTF-8.
+    let name: &[u8] = if cfg!(target_os = "linux") {
+        b"b\n\xff"
+    } else {
+        b"b\nc"
+    };
+    let other = backup.src.join(OsString::from_vec(name.to_vec()));
     fs::hard_link(&first, &other)?;
     backup.run().await?;
     check(&backup, &[(1, first), (1, other)], false)

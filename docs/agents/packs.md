@@ -123,10 +123,18 @@ A conflicting object stays in place and on record, and the same
 encodings are proposed again under a fresh pack name. `verify --repair` searches for pack objects with neither a counted copy nor
 a write intent, such as packs left on a destination that was removed and
 added again. Prune inventories objects for known orphan maps when it applies
-a retention rule. Repair preserves the last map and its key for a live chunk
-unless its loss was accepted. That map counts as a location for publication
-and can supply the chunk when the original destination returns. Once another
-map exists or the chunk's last version is pruned, repair can reclaim the orphan.
+a retention rule. While a live chunk has no counted copy, keep every known
+pack map, key and wrap for it, even after accepting the loss. A map gives
+publication a location and lets repair try a returned disk. It gives no
+holding. Once a copy counts or the last version using the chunk expires,
+repair or prune can reclaim an absent orphan if nothing else needs the pack.
+An attempted write that proved absent everywhere it was tried, with no
+earlier copy or unchecked destination, is not a known place. Drop its map
+unless a live chunk would have neither a location nor an accepted loss.
+Losing a copy can leave a damaged object on one disk while another disk
+still holds the same pack. Remember to check for it even if the other disk
+later deletes its copy. Only packs with no remaining copy or write attempt
+enter the orphan check. A retiring copy also keeps its map.
 Verification pages through pack copies and owed chunks. The size check reads
 a mismatched object before treating the length as damage.
 `--deep` hashes the whole pack. A sink error or an uncertain read preserves

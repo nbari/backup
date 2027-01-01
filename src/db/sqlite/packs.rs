@@ -544,7 +544,9 @@ impl SqliteCatalog {
             tx.prepare_cached("DELETE FROM PackReads WHERE pack_id = ?1 AND dest_id = ?2")?
                 .execute(params![pack_id, dest_id])?;
             lose_pack_holding(&tx, pack_id, dest_id)?;
-            retain_lost_map(&tx, pack_id)?;
+            // A damaged object can still be there. Settling another disk's
+            // retirement later proves nothing about this one.
+            remember_pack(&tx, pack_id)?;
             tx.execute("UPDATE Generations SET losses = losses + 1", [])?;
             note_copies_changed(&tx)?;
         }
@@ -552,11 +554,17 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    /// Reclaim a pack after repair has checked every destination for its bytes.
     pub(crate) fn reclaim_orphan_pack(&self, pack_id: i64) -> Result<()> {
+        self.reclaim_orphan_packs(&[pack_id])
+    }
+
+    /// Each name was checked at every configured destination under the lock.
+    pub(crate) fn reclaim_orphan_packs(&self, packs: &[i64]) -> Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        reclaim_pack(&tx, pack_id, false, true)?;
+        for &pack_id in packs {
+            reclaim_pack(&tx, pack_id, Reclaim::AbsentOrphan)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -673,10 +681,15 @@ impl SqliteCatalog {
         match found {
             IntentFound::Absent => {
                 delete_intent(&tx, pack_id, intent.dest_id)?;
-                if retain_map {
-                    retain_lost_map(&tx, pack_id)?;
+                let had_copy: bool = tx
+                    .prepare_cached("SELECT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1)")?
+                    .query_one([pack_id], |r| r.get(0))?;
+                if !had_copy {
+                    reclaim_pack(&tx, pack_id, Reclaim::AbsentProposal)?;
+                } else if retain_map {
+                    remember_if_unheld(&tx, pack_id)?;
                 } else {
-                    drop_orphan_pack(&tx, pack_id)?;
+                    reclaim_pack(&tx, pack_id, Reclaim::AbsentWrite)?;
                 }
             }
             IntentFound::Foreign => {
@@ -957,7 +970,13 @@ fn delete_intent(conn: &Connection, pack_id: i64, dest_id: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
+fn remember_pack(conn: &Connection, pack_id: i64) -> Result<()> {
+    conn.prepare_cached("UPDATE Packs SET orphaned = 1 WHERE pack_id = ?1 AND orphaned = 0")?
+        .execute([pack_id])?;
+    Ok(())
+}
+
+fn remember_if_unheld(conn: &Connection, pack_id: i64) -> Result<()> {
     conn.prepare_cached(
         "UPDATE Packs SET orphaned = 1 WHERE pack_id = ?1 AND orphaned = 0
          AND NOT EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')",
@@ -966,14 +985,17 @@ pub(super) fn retain_lost_map(conn: &Connection, pack_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Copies, intents, and the need to check for surviving copies keep the map.
-/// A copy deleted on purpose does not, and its row goes with the map.
-pub(super) fn drop_orphan_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
-    reclaim_pack(tx, pack_id, false, false)
+#[derive(Clone, Copy)]
+enum Reclaim {
+    AbsentProposal,
+    AbsentWrite,
+    AbsentOrphan,
+    Settled,
+    DestinationRemoved,
 }
 
 pub(super) fn drop_settled_pack(tx: &Transaction<'_>, pack_id: i64) -> Result<()> {
-    reclaim_pack(tx, pack_id, true, false)
+    reclaim_pack(tx, pack_id, Reclaim::Settled)
 }
 
 pub(super) const DELETE_UNUSED_CHUNK: &str = "DELETE FROM Chunks WHERE chunk_id = ?1
@@ -981,46 +1003,53 @@ pub(super) const DELETE_UNUSED_CHUNK: &str = "DELETE FROM Chunks WHERE chunk_id 
     AND NOT EXISTS (SELECT 1 FROM Contents WHERE form = 1 AND chunk_id = ?1)
     AND NOT EXISTS (SELECT 1 FROM Encodings WHERE chunk_id = ?1)";
 
-fn reclaim_pack(
-    tx: &Transaction<'_>,
-    pack_id: i64,
-    settled: bool,
-    checked_orphan: bool,
-) -> Result<()> {
-    let needed: bool = tx
+fn reclaim_pack(tx: &Transaction<'_>, pack_id: i64, reason: Reclaim) -> Result<()> {
+    let pinned: bool = tx
         .prepare_cached(
             "SELECT NOT EXISTS (SELECT 1 FROM Packs WHERE pack_id = ?1 AND orphaned = ?2)
              OR EXISTS (SELECT 1 FROM PackCopies WHERE pack_id = ?1 AND state != 'deleted')
              OR EXISTS (SELECT 1 FROM WriteIntents WHERE pack_id = ?1)",
         )?
-        .query_row(params![pack_id, checked_orphan], |row| row.get(0))?;
-    if needed {
+        .query_one(
+            params![pack_id, matches!(reason, Reclaim::AbsentOrphan)],
+            |row| row.get(0),
+        )?;
+    // A removed destination may have taken the write. Remember that even
+    // if another copy or attempt still pins the map today.
+    let unchecked = matches!(reason, Reclaim::DestinationRemoved);
+    if pinned && !unchecked {
         return Ok(());
     }
-    // Keep the last map of a live chunk even when its bytes are unavailable.
-    // Start at this pack so each check only visits its own encodings and references.
-    let last_location: bool = tx
+    // An absent proposal with no copy history was never a known place.
+    // Even then, leave a location for every live chunk without an accepted loss.
+    let proposal = matches!(reason, Reclaim::AbsentProposal);
+    let keep_map: bool = tx
         .prepare_cached(concat!(
             "SELECT EXISTS (
                 SELECT 1 FROM PackEntries AS pe CROSS JOIN Encodings AS e USING (enc_id)
                 WHERE pe.pack_id = ?1
-                AND (?2 OR NOT EXISTS (SELECT 1 FROM LostChunks WHERE chunk_id = e.chunk_id))
-                AND NOT EXISTS (
+                AND (?2 OR CASE WHEN ?3 THEN
+                    NOT EXISTS (SELECT 1 FROM LostChunks WHERE chunk_id = e.chunk_id)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM Encodings AS alternate
+                        CROSS JOIN PackEntries AS mapped USING (enc_id)
+                        WHERE alternate.chunk_id = e.chunk_id AND mapped.pack_id != ?1
+                    )
+                ELSE NOT EXISTS (
                     SELECT 1 FROM Encodings AS alternate
                     CROSS JOIN PackEntries AS mapped USING (enc_id)
-                    CROSS JOIN Packs AS p USING (pack_id)
-                    WHERE alternate.chunk_id = e.chunk_id AND p.pack_id != ?1
-                    AND (NOT ?2 OR p.orphaned = 1 OR EXISTS (
-                        SELECT 1 FROM PackCopies AS pc WHERE pc.pack_id = p.pack_id
-                        AND pc.state IN ('uploaded', 'verified')
-                    ))
-                ) AND ",
+                    CROSS JOIN PackCopies AS pc USING (pack_id)
+                    WHERE alternate.chunk_id = e.chunk_id
+                      AND pc.state IN ('uploaded', 'verified')
+                ) END) AND ",
             super::contents::chunk_reached!("", "e.chunk_id", super::contents::live_entry!("")),
             ")"
         ))?
-        .query_one(params![pack_id, checked_orphan], |row| row.get(0))?;
-    if last_location {
-        retain_lost_map(tx, pack_id)?;
+        .query_one(params![pack_id, unchecked, proposal], |row| row.get(0))?;
+    if keep_map {
+        return remember_pack(tx, pack_id);
+    }
+    if pinned {
         return Ok(());
     }
     super::check::pack_and_content_counters(tx)?;
@@ -1048,7 +1077,7 @@ fn reclaim_pack(
             .optional()?
         {
             keys.insert(key_id);
-            if settled {
+            if matches!(reason, Reclaim::Settled) {
                 delete_chunk.execute([chunk_id])?;
             }
         }
@@ -1086,8 +1115,7 @@ pub(super) fn drop_unused_key(tx: &Transaction<'_>, key_id: i64) -> Result<()> {
 }
 
 /// Give up a destination's records. A pack whose last counted copy goes
-/// keeps its map for a repair to look for it elsewhere; one only intended
-/// there is reclaimed.
+/// keeps its map for repair. An intended write may also have landed.
 pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<()> {
     let mut next = tx.prepare_cached(
         "SELECT pack_id FROM PackCopies WHERE dest_id = ?1 AND pack_id > ?2
@@ -1110,10 +1138,10 @@ pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<(
             // one counted, while another destination still holds the pack
             // without a record: the map stays until a repair has looked.
             if copy.execute(params![dest_id, pack_id])? != 0 {
-                retain_lost_map(tx, pack_id)?;
+                remember_if_unheld(tx, pack_id)?;
             }
             delete_intent(tx, pack_id, dest_id)?;
-            drop_orphan_pack(tx, pack_id)?;
+            reclaim_pack(tx, pack_id, Reclaim::DestinationRemoved)?;
         }
         after = last;
     }

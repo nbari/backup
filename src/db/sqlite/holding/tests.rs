@@ -423,14 +423,17 @@ fn pack_loss_atomically_revokes_or_delays_seals() -> Result<()> {
     for pack in orphans {
         catalog.reclaim_orphan_pack(pack.id)?;
     }
-    // The first pack is the last place known for a chunk that a kept version
-    // needs, so its map stays as an orphan. The second holds nothing that the
-    // first does not map as well.
+    // Neither orphan supplies the shared chunk. Both places must stay.
     let kept: Vec<(Vec<u8>, bool)> = conn
-        .prepare("SELECT hash, orphaned FROM Packs")?
+        .prepare("SELECT hash, orphaned FROM Packs ORDER BY pack_id")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    assert_eq!(kept, [(pack_hash(1).as_bytes().to_vec(), true)]);
+    assert_eq!(
+        kept,
+        [1, 2].map(|id| (pack_hash(id).as_bytes().to_vec(), true))
+    );
+    assert!(!sealed(&conn, late, 1)?);
+    assert!(!sealed(&conn, early, 2)?);
     Ok(())
 }
 

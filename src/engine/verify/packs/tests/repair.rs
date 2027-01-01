@@ -262,7 +262,28 @@ async fn a_write_stopped_after_its_put_is_taken_by_the_next_command() -> Result<
 }
 
 #[tokio::test]
-async fn a_write_stopped_before_its_put_is_given_up() -> Result<()> {
+async fn five_absent_writes_leave_only_the_original_map() -> Result<()> {
+    let backup = Backup::new()?;
+    backup.run().await?;
+    let old = backup.encodings()?;
+    let original = backup.lose_local_copies().await?;
+    let ids = backup.ids()?;
+    let catalog = backup.catalog()?;
+    for &id in &ids {
+        catalog.record_pack_lost(original, id)?;
+    }
+    for _ in 0..5 {
+        let (_, intents) = backup.propose(&ids)?;
+        for intent in intents {
+            catalog.resolve_pack_intent(&intent, crate::db::sqlite::IntentFound::Absent)?;
+        }
+    }
+    assert_eq!(backup.encodings()?, old);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_write_loses_its_intent_and_only_its_own_map() -> Result<()> {
     let backup = Backup::new()?;
     let version = backup.run().await?.version;
     let old = backup.encodings()?;
@@ -273,12 +294,22 @@ async fn a_write_stopped_before_its_put_is_given_up() -> Result<()> {
     let ids = backup.ids()?;
     let (_, intents) = backup.propose(&ids)?;
     let abandoned = intents.first().context("missing intent")?.hash;
+    let both = backup.encodings()?;
+    let [first, second] = both.as_slice() else {
+        anyhow::bail!("expected the original and the proposed encoding");
+    };
+    assert_eq!(old.as_slice(), [*first]);
+    assert_eq!(second.0, abandoned);
+    assert_ne!(first.1, second.1);
     fs::remove_file(backup.source.join("a"))?;
 
     let report = backup.repair(Depth::Bytes).await?;
     assert_eq!(report.missing, 2);
     assert_eq!(backup.catalog()?.write_intents(&ids)?, []);
     assert_eq!(backup.encodings()?, old);
+    for &dest in &ids {
+        assert_eq!(backup.copies(dest)?, [] as [PackHash; 0]);
+    }
     assert_eq!(backup.seals(version)?, vec![(false, false); 2]);
     fs::write(&old_path, old_bytes)?;
     backup.assert_restore(version, CONTENT).await?;
@@ -291,7 +322,7 @@ async fn a_write_stopped_before_its_put_is_given_up() -> Result<()> {
         backup
             .encodings()?
             .iter()
-            .all(|(hash, _)| *hash != abandoned)
+            .all(|(hash, _)| *hash != abandoned && hash != original)
     );
     assert_eq!(backup.seals(version)?, vec![(true, true); 2]);
     backup.assert_clean().await
@@ -602,6 +633,18 @@ async fn a_reseal_whose_writes_all_fail_leaves_no_copy_or_holding() -> Result<()
     assert_eq!(backup.copies(dest)?, []);
     assert_eq!(backup.catalog()?.missing_chunks_page(dest, 0, 2)?.len(), 1);
     assert_eq!(backup.seals(version)?, vec![(false, false)]);
+    let first = backup.encodings()?.len();
+    for _ in 1..5 {
+        let retry = backup.repair(Depth::Bytes).await?;
+        assert!(
+            retry
+                .troubles
+                .iter()
+                .any(|why| why.contains("cannot store pack"))
+        );
+    }
+    assert_eq!(writes.load(Ordering::Relaxed), 5);
+    assert_eq!(backup.encodings()?.len(), first);
     Ok(())
 }
 

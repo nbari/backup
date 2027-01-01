@@ -316,7 +316,7 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
             if summary.orphans.unidentified > 0 {
                 writeln!(
                     output,
-                    "Kept {} orphaned pack map(s) because no destination listed the object at its recorded length.",
+                    "Kept {} orphaned pack map(s). Repeat prune with a retention rule and all destinations available. The map can go when every live chunk has a counted copy and the pack is confirmed absent everywhere. Run verify --repair to check damaged packs.",
                     summary.orphans.unidentified
                 )?;
             }

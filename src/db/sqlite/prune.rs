@@ -740,7 +740,7 @@ const POLICY_PACKS: &str = "SELECT p.hash, p.len, coalesce(m.dead, p.len),
 const SETTLEMENT_PACKS: &str = "SELECT p.hash, p.len, 0,
     CASE WHEN pc.state = 'retiring' THEN 'retirement pending' ELSE 'known orphan map pinned' END
     FROM PackCopies AS pc CROSS JOIN Packs AS p USING (pack_id)
-    WHERE pc.dest_id = ?1 AND (pc.state = 'retiring' OR p.orphaned = 1)";
+    WHERE pc.dest_id = ?1 AND (pc.state = 'retiring' OR (pc.state = 'deleted' AND p.orphaned = 1))";
 const PACK_WRITES: &str = "SELECT p.hash, p.len, 0,
     CASE WHEN w.state = 'intended' THEN 'pack write pending' ELSE 'pack key pinned by a conflict' END
     FROM WriteIntents AS w CROSS JOIN Packs AS p USING (pack_id) WHERE w.dest_id = ?1";

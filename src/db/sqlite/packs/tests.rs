@@ -98,22 +98,203 @@ fn replacing_a_lost_copy_does_not_inherit_its_full_read_date() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn settling_the_last_pack_keeps_its_map_until_the_chunk_is_supplied() -> Result<()> {
-    let (_dir, catalog, a, b) = setup()?;
+fn live_pack(catalog: &SqliteCatalog, a: i64) -> Result<()> {
     let first = Proposal::new(1, 1);
     catalog.propose_test_pack(&first.map()?, &[a])?;
-    catalog.record_pack_copy(first.hash, a, intent(&catalog, a)?.attempt)?;
-    let mut conn = catalog.pool.get()?;
-    conn.execute_batch(
+    catalog.record_pack_copy(first.hash, a, intent(catalog, a)?.attempt)?;
+    live_reference(catalog)
+}
+
+fn live_reference(catalog: &SqliteCatalog) -> Result<()> {
+    catalog.pool.get()?.execute_batch(
         "INSERT INTO Contents (form, chunk_id, size, chunks, profile) VALUES (1, 1, 4, 1, 1);
          INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
             VALUES (2, 2, 2, 2, 'linux');
          INSERT INTO Paths VALUES (1, x'2f');
          INSERT INTO Entries (path_id, name, kind, content_id, first_version, size,
                               mode, uid, gid, mtime_sec, mtime_nsec, state)
-            VALUES (1, x'66', 'file', 1, 1, 4, 420, 1, 1, 0, 0, 0);
-         UPDATE PackCopies SET state = 'deleted', retired_gen = recorded_gen;",
+            VALUES (1, x'66', 'file', 1, 1, 4, 420, 1, 1, 0, 0, 0);",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn an_absent_proposal_keeps_the_only_location_unless_loss_was_accepted() -> Result<()> {
+    for accepted in [false, true] {
+        let (_dir, catalog, a, _) = setup()?;
+        catalog.propose_test_pack(&Proposal::new(1, 1).map()?, &[a])?;
+        live_reference(&catalog)?;
+        if accepted {
+            catalog
+                .pool
+                .get()?
+                .execute("INSERT INTO LostChunks VALUES(1,-42)", [])?;
+        }
+        catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Absent)?;
+        catalog.check_publication_locations()?;
+        let n = i64::from(!accepted);
+        assert_eq!(counts(&catalog)?, [n, n, n, n, n, 1, 0, 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn accepted_loss_keeps_the_last_absent_write_and_its_wrap() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    live_pack(&catalog, a)?;
+    let pack = Proposal::new(1, 1);
+    catalog.intend_pack_write(pack.hash, b)?;
+    let conn = catalog.pool.get()?;
+    conn.execute_batch(
+        "UPDATE PackCopies SET state='deleted', retired_gen=recorded_gen;
+         INSERT INTO LostChunks VALUES(1,-42);",
+    )?;
+    catalog.resolve_pack_intent(&intent(&catalog, b)?, IntentFound::Absent)?;
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
+    assert_eq!(
+        conn.query_one("SELECT count(*) FROM SessionWraps", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    let (owed, reader) =
+        catalog.chunk_supply(ChunkHash::from_bytes([1; 32]), (0, 0), &[a, b], &[a, b])?;
+    assert_eq!(owed, [a, b]);
+    assert!(reader.is_none());
+    Ok(())
+}
+
+#[test]
+fn expiring_the_last_reference_releases_the_loss_and_absent_places() -> Result<()> {
+    let (dir, catalog, a, b) = setup()?;
+    live_pack(&catalog, a)?;
+    let other = Proposal::new(2, 2);
+    catalog.propose_test_pack(&other.map()?, &[b])?;
+    catalog.record_pack_copy(other.hash, b, intent(&catalog, b)?.attempt)?;
+    catalog.record_pack_lost(Proposal::new(1, 1).hash, a)?;
+    catalog.record_pack_lost(other.hash, b)?;
+    let conn = catalog.pool.get()?;
+    conn.execute_batch(
+        "INSERT INTO LostChunks VALUES(1,-42);
+         INSERT INTO Ends VALUES(1,1);
+         INSERT INTO Versions (scanned_at,completed_at,created_gen,needs_gen,system)
+            VALUES(3,3,3,3,'linux');",
+    )?;
+    for dest in [a, b] {
+        crate::db::sqlite::tests::credit(&catalog, dest, 3)?;
+    }
+    let prune = || -> Result<()> {
+        let scratch = tempfile::NamedTempFile::new_in(dir.path())?;
+        catalog
+            .mark_retention(scratch.path(), |_, _, latest| Ok(latest))?
+            .check_witnesses(|_, _, _| anyhow::bail!("orphan offered as a survivor"))?
+            .commit()
+    };
+    prune()?;
+    assert_eq!(
+        conn.query_one("SELECT count(*) FROM LostChunks", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(reclaim_orphans(&catalog)?, 2);
+    assert_eq!(counts(&catalog)?, [0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(
+        conn.query_one("SELECT count(*) FROM SessionWraps", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    // Repair leaves chunk numbers alone. The next sweep drops the unused one.
+    prune()?;
+    assert_eq!(counts(&catalog)?, [0; 8]);
+    Ok(())
+}
+
+#[test]
+fn removing_a_destination_is_not_proof_its_live_write_was_absent() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    live_pack(&catalog, b)?;
+    catalog.propose_test_pack(&Proposal::new(2, 2).map()?, &[a, b])?;
+    catalog.set_destinations(&["/mnt/b".into()], &Idents::new())?;
+    catalog.resolve_pack_intent(&intent(&catalog, b)?, IntentFound::Absent)?;
+    assert_eq!(counts(&catalog)?, [2, 2, 2, 2, 2, 1, 1, 0]);
+    assert_eq!(reclaim_orphans(&catalog)?, 1);
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
+    Ok(())
+}
+
+#[test]
+fn a_loss_elsewhere_does_not_put_a_counted_copy_in_the_cleanup_preview() -> Result<()> {
+    let (dir, catalog, a, b) = setup()?;
+    live_pack(&catalog, a)?;
+    let hash = Proposal::new(1, 1).hash;
+    let attempt = catalog.intend_pack_write(hash, b)?;
+    catalog.record_pack_copy(hash, b, attempt)?;
+    catalog.record_pack_lost(hash, a)?;
+
+    let mut work = Vec::new();
+    catalog.preview_prune(
+        dir.path(),
+        None,
+        &[],
+        |_, _, _| Ok(true),
+        |record| {
+            if let crate::db::sqlite::PruneRecord::Pack { hash, .. } = record {
+                work.push(hash);
+            }
+            Ok(())
+        },
+    )?;
+    assert!(work.is_empty(), "{work:?}");
+    Ok(())
+}
+
+#[test]
+fn settling_one_disk_does_not_prove_a_damaged_pack_absent_elsewhere() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    live_pack(&catalog, a)?;
+    let original = Proposal::new(1, 1);
+    let attempt = catalog.intend_pack_write(original.hash, b)?;
+    catalog.record_pack_copy(original.hash, b, attempt)?;
+    let replacement = Proposal::new(2, 2);
+    catalog.propose_test_pack(&replacement.map()?, &[a, b])?;
+    for dest in [a, b] {
+        catalog.record_pack_copy(replacement.hash, dest, intent(&catalog, dest)?.attempt)?;
+    }
+
+    let mut db = catalog.pool.get()?;
+    db.execute(
+        "UPDATE PackCopies SET state='retiring', retired_gen=recorded_gen
+         WHERE pack_id=1 AND dest_id=?",
+        [b],
+    )?;
+    // A damaged object can still contain readable encodings.
+    catalog.record_pack_lost(original.hash, a)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE PackCopies SET state='deleted' WHERE state='retiring'",
+        [],
+    )?;
+    drop_settled_pack(&tx, 1)?;
+    tx.commit()?;
+
+    let orphans = catalog.orphan_packs_page(0)?;
+    assert_eq!(
+        orphans.iter().map(|p| p.hash).collect::<Vec<_>>(),
+        [original.hash]
+    );
+    assert_eq!(counts(&catalog)?, [2, 2, 2, 2, 2, 1, 3, 0]);
+    catalog.reclaim_orphan_pack(1)?;
+    assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 2, 0]);
+    Ok(())
+}
+
+#[test]
+fn settling_the_last_pack_keeps_its_map_until_the_chunk_is_supplied() -> Result<()> {
+    let (_dir, catalog, a, b) = setup()?;
+    live_pack(&catalog, a)?;
+    let mut conn = catalog.pool.get()?;
+    conn.execute(
+        "UPDATE PackCopies SET state = 'deleted', retired_gen = recorded_gen",
+        [],
     )?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     drop_settled_pack(&tx, 1)?;

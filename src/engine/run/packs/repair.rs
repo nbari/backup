@@ -370,10 +370,8 @@ impl PackRun {
     }
 
     /// Reclaim after checked backfill and source reseals have supplied any
-    /// replacement maps. The absence checks belong to this repair only.
+    /// replacement copies. The absence checks belong to this repair only.
     async fn reclaim_absent_orphans(&self) -> Result<()> {
-        // When an original pack and a later abandoned write are both absent,
-        // discard the later attempt first and preserve the original map.
         let mut through = i64::MAX;
         loop {
             let page = self
