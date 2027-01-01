@@ -17,7 +17,7 @@ Please do not open a public issue for a security problem.
 
 Report it privately in one of these ways:
 
-- On GitHub: [report a vulnerability](https://github.com/nbari/backup/security/advisories/new).
+- On GitHub: [report a vulnerability](https://github.com/backup-sh/backup/security/advisories/new).
 - By email: [nbari@tequila.io](mailto:nbari@tequila.io).
 
 Include, when possible:

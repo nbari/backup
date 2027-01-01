@@ -3,7 +3,7 @@
 `backup status NAME [--json] [--max-age DURATION]` answers, for someone who runs
 backups from cron: is the latest backup safely at every destination, and if
 not, what is missing where.
-[Issue #40](https://github.com/nbari/backup/issues/40)
+[Issue #40](https://github.com/backup-sh/backup/issues/40)
 
 ## What it reads
 

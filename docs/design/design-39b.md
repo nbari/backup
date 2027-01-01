@@ -1,7 +1,7 @@
 # Finish #39: Object Lock retention and prune
 
 Baseline: `sandbox` at `7dd2a33` and the December 19, 2026 update on
-[#39](https://github.com/nbari/backup/issues/39). Create-only writes, the
+[#39](https://github.com/backup-sh/backup/issues/39). Create-only writes, the
 no-delete routine policy, protection probes and the incident guide are already
 in place. Keep the current object names, head format, marker, publication
 order and fences. There is no mutable head pointer.

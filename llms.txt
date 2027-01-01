@@ -16,7 +16,7 @@ Rules to keep when helping someone use it:
 
 Steps for a first backup:
 
-1. Install: a package from https://github.com/nbari/backup/releases/latest, or `cargo install backup --locked`
+1. Install: a package from https://github.com/backup-sh/backup/releases/latest, or `cargo install backup --locked`
 2. Create: `backup new NAME -d DIRECTORY -t DESTINATION` (`-d` and `-t` can be repeated; a destination is `s3://HOST/BUCKET[/PREFIX]` or a path, with HOST from `~/.config/s3m/config.yml`, or `$S3M_HOME/config.yml`)
 3. Back up: `backup run NAME`
 4. Check: `backup verify NAME --deep`
@@ -35,24 +35,24 @@ Exit statuses: 0 success, 1 failure, 2 command line not understood, 3 a `run --s
 
 ## Documentation
 
-- [Command reference](https://raw.githubusercontent.com/nbari/backup/main/docs/commands.md): every command, option, default and exit status
-- [Getting started](https://raw.githubusercontent.com/nbari/backup/main/docs/getting-started.md): a rehearsal to copy and paste
-- [Backing up](https://raw.githubusercontent.com/nbari/backup/main/docs/backing-up.md): runs, sources, ignore rules, databases, locking
-- [What is saved](https://raw.githubusercontent.com/nbari/backup/main/docs/what-is-saved.md): attributes and kinds of files that are kept
-- [Browsing and restoring](https://raw.githubusercontent.com/nbari/backup/main/docs/restoring.md): view, restore, what is replaced, owners and modes
-- [Recovering a backup](https://raw.githubusercontent.com/nbari/backup/main/docs/recovery.md): when the catalog or the machine is lost
-- [Checking and repairing copies](https://raw.githubusercontent.com/nbari/backup/main/docs/verifying.md): verify, --deep and --repair
-- [Pruning a backup](https://raw.githubusercontent.com/nbari/backup/main/docs/pruning.md): retention rules, space, deletion rights at S3
-- [S3 destinations](https://raw.githubusercontent.com/nbari/backup/main/docs/s3.md): hosts, targets and providers
-- [A protected S3 bucket](https://raw.githubusercontent.com/nbari/backup/main/docs/protected-bucket.md): key policies, Object Lock and what to do after an attack
-- [Rotating disks](https://raw.githubusercontent.com/nbari/backup/main/docs/rotating-disks.md): disks that are not always attached
-- [Recipients](https://raw.githubusercontent.com/nbari/backup/main/docs/recipients.md): let another person or phrase recover the backup
-- [Where a backup stands](https://raw.githubusercontent.com/nbari/backup/main/docs/monitoring.md): status, its JSON and monitoring
-- [Schedules](https://raw.githubusercontent.com/nbari/backup/main/docs/schedules.md): systemd, launchd and FreeBSD examples
-- [Exporting the history](https://raw.githubusercontent.com/nbari/backup/main/docs/exporting.md): the list of files as SQLite, and queries for it
-- [Interrupted catalog writes](https://raw.githubusercontent.com/nbari/backup/main/docs/recovery.md#interrupted-catalog-writes): catalog journal rollback
-- [Security model](https://raw.githubusercontent.com/nbari/backup/main/docs/security.md): what each key can open
+- [Command reference](https://raw.githubusercontent.com/backup-sh/backup/main/docs/commands.md): every command, option, default and exit status
+- [Getting started](https://raw.githubusercontent.com/backup-sh/backup/main/docs/getting-started.md): a rehearsal to copy and paste
+- [Backing up](https://raw.githubusercontent.com/backup-sh/backup/main/docs/backing-up.md): runs, sources, ignore rules, databases, locking
+- [What is saved](https://raw.githubusercontent.com/backup-sh/backup/main/docs/what-is-saved.md): attributes and kinds of files that are kept
+- [Browsing and restoring](https://raw.githubusercontent.com/backup-sh/backup/main/docs/restoring.md): view, restore, what is replaced, owners and modes
+- [Recovering a backup](https://raw.githubusercontent.com/backup-sh/backup/main/docs/recovery.md): when the catalog or the machine is lost
+- [Checking and repairing copies](https://raw.githubusercontent.com/backup-sh/backup/main/docs/verifying.md): verify, --deep and --repair
+- [Pruning a backup](https://raw.githubusercontent.com/backup-sh/backup/main/docs/pruning.md): retention rules, space, deletion rights at S3
+- [S3 destinations](https://raw.githubusercontent.com/backup-sh/backup/main/docs/s3.md): hosts, targets and providers
+- [A protected S3 bucket](https://raw.githubusercontent.com/backup-sh/backup/main/docs/protected-bucket.md): key policies, Object Lock and what to do after an attack
+- [Rotating disks](https://raw.githubusercontent.com/backup-sh/backup/main/docs/rotating-disks.md): disks that are not always attached
+- [Recipients](https://raw.githubusercontent.com/backup-sh/backup/main/docs/recipients.md): let another person or phrase recover the backup
+- [Where a backup stands](https://raw.githubusercontent.com/backup-sh/backup/main/docs/monitoring.md): status, its JSON and monitoring
+- [Schedules](https://raw.githubusercontent.com/backup-sh/backup/main/docs/schedules.md): systemd, launchd and FreeBSD examples
+- [Exporting the history](https://raw.githubusercontent.com/backup-sh/backup/main/docs/exporting.md): the list of files as SQLite, and queries for it
+- [Interrupted catalog writes](https://raw.githubusercontent.com/backup-sh/backup/main/docs/recovery.md#interrupted-catalog-writes): catalog journal rollback
+- [Security model](https://raw.githubusercontent.com/backup-sh/backup/main/docs/security.md): what each key can open
 
 ## Optional
 
-- [Development](https://raw.githubusercontent.com/nbari/backup/main/docs/development.md): build, test and release
+- [Development](https://raw.githubusercontent.com/backup-sh/backup/main/docs/development.md): build, test and release

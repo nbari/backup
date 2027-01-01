@@ -1,9 +1,9 @@
 # backup
 
-[![Test & Build](https://github.com/nbari/backup/actions/workflows/build.yml/badge.svg)](https://github.com/nbari/backup/actions/workflows/build.yml)
-[![codecov](https://codecov.io/gh/nbari/backup/branch/sandbox/graph/badge.svg?token=RGPKB4U8MQ)](https://codecov.io/gh/nbari/backup)
+[![Test & Build](https://github.com/backup-sh/backup/actions/workflows/build.yml/badge.svg)](https://github.com/backup-sh/backup/actions/workflows/build.yml)
+[![codecov](https://codecov.io/gh/backup-sh/backup/branch/sandbox/graph/badge.svg?token=RGPKB4U8MQ)](https://codecov.io/gh/backup-sh/backup)
 [![Crates.io](https://img.shields.io/crates/v/backup.svg)](https://crates.io/crates/backup)
-[![Latest Release](https://img.shields.io/github/v/release/nbari/backup)](https://github.com/nbari/backup/releases)
+[![Latest Release](https://img.shields.io/github/v/release/backup-sh/backup)](https://github.com/backup-sh/backup/releases)
 [![License](https://img.shields.io/crates/l/backup.svg)](LICENSE)
 
 Encrypted, deduplicated backups of your files to an S3 bucket, a disk, or both.
@@ -20,7 +20,7 @@ Runs on Linux, macOS and FreeBSD. This is young software and no independent revi
 
 ## Install
 
-Download a release for Linux or macOS from [GitHub Releases](https://github.com/nbari/backup/releases/latest) ([verify](RELEASING.md#verify-a-download)), or install with Rust:
+Download a release for Linux or macOS from [GitHub Releases](https://github.com/backup-sh/backup/releases/latest) ([verify](RELEASING.md#verify-a-download)), or install with Rust:
 
 ```sh
 cargo install backup --locked
@@ -75,6 +75,6 @@ Full guides and reference live at [backup.sh/docs](https://backup.sh/docs/):
 ---
 
 - **Build:** build and test from source via [docs/development.md](docs/development.md).
-- **Contribute:** open an issue or pull request on [GitHub](https://github.com/nbari/backup).
-- **Security:** report a security problem privately via [GitHub security advisories](https://github.com/nbari/backup/security/advisories/new).
+- **Contribute:** open an issue or pull request on [GitHub](https://github.com/backup-sh/backup).
+- **Security:** report a security problem privately via [GitHub security advisories](https://github.com/backup-sh/backup/security/advisories/new).
 - **License:** [BSD-3-Clause](LICENSE).

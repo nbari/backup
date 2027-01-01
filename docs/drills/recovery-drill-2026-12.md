@@ -97,7 +97,7 @@ transferred.
 
 ## Problems found
 
-One in `backup`, [#75](https://github.com/nbari/backup/issues/75), present up
+One in `backup`, [#75](https://github.com/backup-sh/backup/issues/75), present up
 to 0.5.2 and fixed on the development branch after it: no read-only command
 listed the mount points a backup recorded. If the new machine was laid out in
 another way, the first run after a recovery could scan nothing, keep the old
