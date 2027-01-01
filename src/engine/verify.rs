@@ -764,8 +764,10 @@ async fn check_destinations(
     tell_changes(catalog, &began, report)
 }
 
-/// The destinations, there or away, whose newest catalog still opens for a
-/// recipient that was removed: a publication is owed there.
+/// The destinations, there or away, whose newest catalog is from before a
+/// recipient was removed: a publication is owed there. Whether it opens for
+/// them is not known. Somebody added and removed while a disk was away never
+/// had access there.
 fn tell_removals(catalog: &SqliteCatalog, report: &mut VerifyReport) -> Result<()> {
     let owed = catalog.before_removal()?;
     for dest in catalog.destinations()? {
@@ -776,8 +778,8 @@ fn tell_removals(catalog: &SqliteCatalog, report: &mut VerifyReport) -> Result<(
             site.catalog.gap.get_or_insert("before_removal");
         }
         report.troubles.push(format!(
-            "{}: the newest catalog there is from before a recipient was removed, and still \
-             opens for them: run the backup, or `backup verify --repair`, with it in reach",
+            "{}: the newest catalog there is from before a recipient was removed, and may \
+             still open for them: run the backup, or `backup verify --repair`, with it in reach",
             dest.display_label()
         ));
     }

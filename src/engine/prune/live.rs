@@ -13,7 +13,7 @@ use crate::{
     },
     engine::{
         lock::CatalogLock,
-        prune::{Context as PruneContext, Outlet, Published, Troubles},
+        prune::{Context as PruneContext, Outlet, Published, Troubles, TurnedAway},
         write::Recorder,
     },
     storage::spool::Scratch,
@@ -225,7 +225,7 @@ pub(crate) async fn abandon(
     crate::db::sqlite::pack_reads::ingest(catalog.db_path());
     let publisher = PruneContext {
         prior: None,
-        refused: &[],
+        turned_away: TurnedAway::default(),
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: request.config,
         name: request.name,
@@ -346,7 +346,7 @@ async fn run_locked(
     let key = admitted.key.clone();
     let publisher = PruneContext {
         prior: Some(&prior),
-        refused: &[],
+        turned_away: TurnedAway::default(),
         recorder: &Recorder::new(admitted.catalog.clone(), lock.clone()),
         config_dir: request.config,
         name: request.name,
@@ -417,7 +417,7 @@ async fn run_locked(
     let publisher = PruneContext {
         recorder: &recorder,
         key: &admitted.key,
-        refused: &admitted.refused,
+        turned_away: TurnedAway::at_the_start(&admitted.refused),
         ..publisher
     };
     let outlets = admitted.outlets()?;
@@ -490,7 +490,7 @@ async fn probe_returned(
             catalog.hold_complete_versions(&ids)?;
             let publication = PruneContext {
                 recorder: &Recorder::new(catalog.clone(), publisher.recorder.lock.clone()),
-                refused: &admitted.refused,
+                turned_away: TurnedAway::at_the_start(&admitted.refused),
                 ..*publisher
             }
             .publish(false)
@@ -1009,9 +1009,12 @@ impl<'a> Prune<'a> {
             if let Err(error) = Box::pin(self.retire(request, now, prepared_mark, emit)).await {
                 self.summary.retention_pending = Some(format!("{error:#}"));
                 // The others still clean up what earlier work left, unless
-                // this invocation has done so already.
+                // this invocation has done so already. What stops everything at
+                // one destination is found there again by the cleanup.
+                let stops_here = error.is::<super::line::StopsHere>();
                 match error.downcast::<repack::BaselineRefused>() {
                     Ok(refused) if !old_work => stopped.extend(refused.0),
+                    Err(_) if stops_here && !old_work => {}
                     _ => return Ok(()),
                 }
             } else {
@@ -1215,18 +1218,16 @@ impl<'a> Prune<'a> {
         stopped: &Troubles,
         history: Option<&preflight::history::Gate>,
     ) -> Result<()> {
+        #[cfg(test)]
+        super::fault::check(super::fault::Point::BeforeCleanup)?;
         // Settling a previous mark may itself publish a newer pair. A new
         // mark needs two acknowledgments of its own, never the old proof.
         let mut remaining_publications = 2;
+        // Before the first publication, which contacts every other one.
+        self.publisher.turned_away.add_all(stopped);
         for _ in 0..=2 {
-            let selected: Vec<_> = self
-                .outlets
-                .iter()
-                .copied()
-                .filter(|at| !stopped.iter().any(|(id, _)| *id == at.dest_id))
-                .collect();
             let published =
-                publish_barriers(self.publisher, &selected, &mut remaining_publications).await?;
+                publish_barriers(self.publisher, self.outlets, &mut remaining_publications).await?;
             let retry = self
                 .clean_once(stopped, &published.troubles, history)
                 .await?;
@@ -1300,10 +1301,12 @@ impl<'a> Prune<'a> {
         history: Option<&preflight::history::Gate>,
     ) -> Result<bool> {
         let headless = self.catalog.never_published()?;
-        let mut failures: Vec<_> = stopped.iter().chain(publications).cloned().collect();
         // These destinations keep their own objects, and no pack goes anywhere
-        // while there is one (`clean_packs`).
-        let mut aside: BTreeSet<i64> = failures.iter().map(|(id, _)| *id).collect();
+        // while there is one (`clean_packs`). That stays so in every later
+        // pass, and no publication of this prune contacts them any more.
+        self.publisher.turned_away.add_all(stopped);
+        self.publisher.turned_away.add_all(publications);
+        let mut failures = self.publisher.turned_away.all();
         let base = self.publisher.scratch.directory();
         if let Some(gate) = history {
             self.check_heads(gate, &mut failures).await?;
@@ -1311,7 +1314,6 @@ impl<'a> Prune<'a> {
         self.check_listings(history, &mut failures).await?;
         let heads =
             heads::remove_with_history(self.publisher, self.outlets, &failures, history).await;
-        aside.extend(heads.iter().filter(|h| h.stops_here).map(|h| h.dest_id));
         #[cfg(test)]
         super::fault::check(super::fault::Point::BeforeSweep)?;
         let mut blocked = None;
@@ -1381,7 +1383,7 @@ impl<'a> Prune<'a> {
         }
         let withheld = waiting && blocked.is_none();
         if !withheld {
-            let blocked = blocked.or_else(|| self.set_aside(&aside));
+            let blocked = blocked.or_else(|| self.set_aside());
             retry |= self.clean_packs(&heads, blocked, headless, history).await?;
         }
         if let Some(gate) = history {
@@ -1398,13 +1400,14 @@ impl<'a> Prune<'a> {
     /// Why no pack may go anywhere: a destination that was refused at the
     /// start of this prune, or set aside since. The credit on record from
     /// before says nothing of what is there now. It stays on record, unused.
-    fn set_aside(&self, aside: &BTreeSet<i64>) -> Option<String> {
+    fn set_aside(&self) -> Option<String> {
         let refused = self.refused.iter().map(|at| at.label.as_str()).next();
+        let aside = self.publisher.turned_away.all();
         refused
             .or_else(|| {
                 self.outlets
                     .iter()
-                    .find(|at| aside.contains(&at.dest_id))
+                    .find(|at| aside.iter().any(|(id, _)| *id == at.dest_id))
                     .map(|at| at.name)
             })
             .map(|name| format!("pack deletion waits for proof at {name}"))
@@ -1505,7 +1508,8 @@ impl<'a> Prune<'a> {
                 let result = if let Some(reason) = blocked.as_deref().or(withdrawn.as_deref()) {
                     plan.defer(reason, &mut report)
                 } else {
-                    plan.dispatch(&mut report, history).await
+                    let sent = plan.dispatch(&mut report, history).await;
+                    self.publisher.heed(at.dest_id, sent)
                 };
                 if let Err(error) = result {
                     report.failed = true;
@@ -1537,7 +1541,8 @@ impl<'a> Prune<'a> {
         history: Option<&preflight::history::Gate>,
     ) -> bool {
         let mut report = sweep::CatalogSweepReport::default();
-        if let Err(error) = sweep::sweep_at(publisher, at, head, &mut report, history).await {
+        let swept = sweep::sweep_at(publisher, at, head, &mut report, history).await;
+        if let Err(error) = publisher.heed(at.dest_id, swept) {
             report.reason = Some(format!("{error:#}"));
         }
         summary.catalog += report.removed;
@@ -1566,8 +1571,9 @@ pub(super) async fn publish_barriers(
     let mut total = Published::default();
     while *budget > 0 {
         let mut selected = Vec::new();
+        let aside = publisher.turned_away.all();
         for at in outlets {
-            if total.troubles.iter().any(|(id, _)| *id == at.dest_id) {
+            if (total.troubles.iter().chain(&aside)).any(|(id, _)| *id == at.dest_id) {
                 continue;
             }
             match barrier_at(publisher, at).await {

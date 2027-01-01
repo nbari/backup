@@ -38,8 +38,10 @@ the catalog itself, and may need no words.
 
 After a recovery from another destination, an R2 bucket can hold an old catalog
 whose contents the recovered record does not list. Prune then needs the words
-once more, also after two publications: run it once at a terminal. Until then no
-old catalog goes there, and no pack anywhere.
+for it, also after two publications. Once the lock of that catalog has ended,
+one prune at a terminal is enough: it removes the catalog. While a lock keeps
+it, every prune that has to prove it needs the words again. Without them no old
+catalog goes there, and no pack anywhere.
 
 Live JSON includes `selection` once it has a preview, with
 `removed_versions`, `oldest_kept_version`, `estimated_pack_bytes_freed_sum`

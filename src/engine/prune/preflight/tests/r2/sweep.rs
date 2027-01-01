@@ -73,7 +73,7 @@ async fn a_pending_head_delete_needs_a_current_lock_refusal() -> Result<()> {
     let catalog = SqliteCatalog::open(&fx.config.join("t.db"))?;
     let publisher = PruneContext {
         prior: None,
-        refused: &[],
+        turned_away: crate::engine::prune::TurnedAway::default(),
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: &fx.config,
         name: "t",

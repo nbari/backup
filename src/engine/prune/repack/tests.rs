@@ -168,7 +168,7 @@ impl Backup {
         }
         let publisher = PruneContext {
             prior: None,
-            refused: &[],
+            turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
@@ -249,7 +249,7 @@ impl Backup {
             .collect::<Result<_>>()?;
         let publisher = PruneContext {
             prior: None,
-            refused: &[],
+            turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
@@ -293,7 +293,7 @@ impl Backup {
         };
         let publisher = PruneContext {
             prior: None,
-            refused: &[],
+            turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
@@ -337,7 +337,7 @@ impl Backup {
         };
         let publisher = PruneContext {
             prior: None,
-            refused: &[],
+            turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",

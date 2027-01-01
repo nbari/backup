@@ -335,12 +335,28 @@ pub(super) struct Metadata {
     invalid: bool,
     omitted: bool,
     unread: bool,
+    unloaded: bool,
     pub(super) indirect_unread: Vec<UnreadValue>,
     inline_unapplied: Vec<UnreadValue>,
     protected_unavailable: Problems,
 }
 
 impl Metadata {
+    /// What stands for the metadata of an entry where it could not be loaded.
+    /// It may have had an access ACL, so every rule for a lost one applies.
+    /// Nothing is settled from it.
+    pub(super) fn unloaded() -> Self {
+        Self {
+            invalid: true,
+            unloaded: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_unloaded(&self) -> bool {
+        self.unloaded
+    }
+
     pub(super) fn unapplied(&self, problems: Problems) -> Vec<UnreadValue> {
         let mut values: Vec<_> = self
             .set
@@ -432,6 +448,7 @@ impl Metadata {
             invalid: set.is_none(),
             omitted: unsupported,
             unread,
+            unloaded: false,
             indirect_unread,
             inline_unapplied,
             protected_unavailable,
@@ -521,12 +538,22 @@ impl Metadata {
             && self.indirect_unread.is_empty()
     }
 
+    /// Whether the record had, or may have had, an ACL in `slot`. An entry that
+    /// nobody looked at, and one seen without an ACL, did not.
+    fn had(&self, slot: Slot) -> bool {
+        let state = match slot {
+            Slot::Access => self.record.access,
+            Slot::Default => self.record.default,
+        };
+        self.unloaded || !matches!(i64::from(state), 0 | attributes::ABSENT)
+    }
+
     fn lost(&self, slot: Slot) -> bool {
         let state = match slot {
             Slot::Access => self.record.access,
             Slot::Default => self.record.default,
         };
-        !matches!(i64::from(state), 0 | attributes::ABSENT)
+        self.had(slot)
             && (i64::from(state) != attributes::RECORDED
                 || self.record.carried
                 || self.invalid
@@ -556,8 +583,8 @@ impl Metadata {
     }
 
     /// The mode a directory is held to as long as it does not have the ACL
-    /// that the record had, or may have had: also one that was lost since. An
-    /// entry that nobody looked at, and one seen without an ACL, keep `mode`.
+    /// that the record had, or may have had: also one that was lost since, and
+    /// one whose record could not be loaded. Any other entry keeps `mode`.
     /// What another ACL that it has may give, [`Self::wider_access_acl`] says.
     pub fn mode_without_acl(
         &self,
@@ -566,7 +593,7 @@ impl Metadata {
         stat: &rustix::fs::Stat,
         mode: u32,
     ) -> u32 {
-        let had = !matches!(i64::from(self.record.access), 0 | attributes::ABSENT);
+        let had = self.had(Slot::Access);
         if self.denying && !self.matches_whole(fd, wanted, stat)
             || had && !restore::acl_present(fd, Slot::Access)
         {

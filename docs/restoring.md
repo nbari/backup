@@ -280,8 +280,9 @@ above the selection does not).
   everyone else, using the mask where it applies. It honors recorded denials
   and the rights of the recorded owner and owning group. With no live ACL,
   or a never-read record, only the mode is checked. Where the recorded ACL is
-  lost, unreadable, unknown or of another system, a directory that is open to
-  anyone but its owner gives more than on record.
+  lost, unreadable, unknown or of another system, or the recorded attributes of
+  the directory cannot be read at all, a directory that is open to anyone but
+  its owner gives more than on record.
   An ACL refusal names the ACL. `--wider-modes` still applies above the selection.
   An existing NFSv4 or macOS list is kept when its bytes, owner and group
   match. On macOS, restore still checks the mode. It can narrow a selected

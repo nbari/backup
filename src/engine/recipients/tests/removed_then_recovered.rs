@@ -189,8 +189,8 @@ async fn owed_at(fx: &Fixture) -> Result<(Vec<bool>, Vec<bool>)> {
     Ok((all.clone().map(owed).collect(), all.map(told).collect()))
 }
 
-/// A newest head of the older epoch still opens for the removed person. That
-/// is owed, though no version and no copy is: `status` and a check tell it,
+/// A newest head of the older epoch may still open for the removed person, as
+/// it does here. That is owed, though no version and no copy is: `status` and a check tell it,
 /// and a repair publishes.
 #[tokio::test]
 async fn a_head_of_the_epoch_before_a_removal_is_owed_a_publication() -> Result<()> {

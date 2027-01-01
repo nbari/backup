@@ -1102,6 +1102,7 @@ impl Output {
         self.prepare_directory(names, attributes, above, Some(&Metadata::default()))
     }
 
+    /// `metadata`: `None` where it could not be loaded.
     pub(super) fn prepare_directory(
         &self,
         names: &[OsString],
@@ -1109,12 +1110,15 @@ impl Output {
         above: Option<&OsStr>,
         metadata: Option<&Metadata>,
     ) -> Result<(Inode, Found)> {
+        // The only place that looks at `None`: it never means "no ACL".
+        let unloaded = Metadata::unloaded();
+        let metadata = metadata.unwrap_or(&unloaded);
         let selected = above.is_none();
         let (directory, _) = self.open_parents(names)?;
         let stat = fstat(&directory)?;
         let inode = inode_of(&stat);
         if self.files().made.contains(&inode) {
-            if metadata.is_none_or(Metadata::uses_whole) {
+            if metadata.is_unloaded() || metadata.uses_whole() {
                 private_directory(&directory, &stat)?;
             }
             return Ok((inode, Found::Made));
@@ -1127,15 +1131,10 @@ impl Output {
             had_owner_and_time: as_restored(&stat, attributes, root, false),
             compared_before_close: None,
         };
-        let mut recorded = mode_for(attributes, stat.st_uid, stat.st_gid);
-        if selected && metadata.is_none() {
-            recorded &= 0o700;
-        }
         // Without the ACL that kept somebody out, the mode on record is too
         // much, both to be filled with and to be used as it is.
-        if let Some(metadata) = metadata {
-            recorded = metadata.mode_without_acl(directory.as_fd(), attributes, &stat, recorded);
-        }
+        let recorded = mode_for(attributes, stat.st_uid, stat.st_gid);
+        let recorded = metadata.mode_without_acl(directory.as_fd(), attributes, &stat, recorded);
         let blocked = flags::blocks_children(directory.as_fd());
         if blocked && self.overwrite && selected {
             return Err(anyhow!(flags::BLOCKED));
@@ -1147,7 +1146,7 @@ impl Output {
             if taken && self.overwrite {
                 let file = File::from(directory.try_clone()?);
                 before.compared_before_close =
-                    metadata.map(|metadata| metadata.compare(&file, attributes, &stat, true).1);
+                    Some(metadata.compare(&file, attributes, &stat, true).1);
                 let private = Attributes {
                     mode: 0o700,
                     ..*attributes
@@ -1159,18 +1158,13 @@ impl Output {
                     kind,
                     value: &value,
                 };
-                let same = metadata
-                    .is_some_and(|metadata| metadata.recorded_whole(acl, attributes, &stat));
+                let same = metadata.recorded_whole(acl, attributes, &stat);
                 let wider = gives_more(now, recorded);
                 if !same && !acl.deny_only() {
                     return Err(directory_too_wide(now, recorded, true, selected));
                 }
                 if !taken {
-                    if wider
-                        && (selected
-                            || !self.wider_modes
-                            || metadata.is_some_and(Metadata::uses_whole))
-                    {
+                    if wider && (selected || !self.wider_modes || metadata.uses_whole()) {
                         return Err(directory_too_wide(now, recorded, false, selected));
                     }
                     return self.keep_directory(&directory, &stat, above, wider);
@@ -1191,19 +1185,14 @@ impl Output {
                 return self.keep_directory(&directory, &stat, above, false);
             }
         } else if !taken {
-            let wider_acl = metadata.is_some_and(|metadata| {
-                metadata.wider_access_acl(directory.as_fd(), None, attributes, &stat)
-            });
+            let wider_acl = metadata.wider_access_acl(directory.as_fd(), None, attributes, &stat);
             let wider = gives_more(now, recorded) || wider_acl;
-            if wider
-                && (selected || !self.wider_modes || metadata.is_some_and(Metadata::uses_whole))
-            {
+            if wider && (selected || !self.wider_modes || metadata.uses_whole()) {
                 return Err(directory_too_wide(now, recorded, wider_acl, selected));
             }
             return self.keep_directory(&directory, &stat, above, wider);
         } else {
-            before.had_access =
-                metadata.is_some_and(|metadata| metadata.has_access(directory.as_fd()));
+            before.had_access = metadata.has_access(directory.as_fd());
         }
 
         self.prepare_taken_directory(&directory, &stat, now, recorded, attributes, metadata)?;
@@ -1241,7 +1230,7 @@ impl Output {
         now: u32,
         recorded: u32,
         attributes: &Attributes,
-        metadata: Option<&Metadata>,
+        metadata: &Metadata,
     ) -> Result<()> {
         // Taken, it takes its attributes at the end. Until then it
         // gives nobody but its owner more than the mode on record, with the
@@ -1254,15 +1243,13 @@ impl Output {
         let mut mode = directory_filling_mode(now, recorded, root);
         mode = metadata::closed_with_its_mask(directory.as_fd(), now, mode);
         // Nor an ACL that gives somebody more, until it is settled.
-        if metadata.is_none_or(|metadata| {
-            metadata.wider_access_acl(directory.as_fd(), Some(mode), attributes, stat)
-        }) {
-            mode &= if metadata.is_none() { 0o700 } else { 0o1700 };
+        let unloaded = metadata.is_unloaded();
+        if unloaded {
+            mode &= 0o700;
+        } else if metadata.wider_access_acl(directory.as_fd(), Some(mode), attributes, stat) {
+            mode &= 0o1700;
         }
-        if gives_more(now, mode)
-            || (!root && now & 0o700 != 0o700)
-            || (metadata.is_none() && now != mode)
-        {
+        if gives_more(now, mode) || (!root && now & 0o700 != 0o700) || (unloaded && now != mode) {
             rustix::fs::fchmod(directory, as_mode(mode))
                 // FreeBSD keeps no set-group-id bit for a group the owner has left.
                 .or_else(|err| match mode & 0o1777 {
@@ -1273,9 +1260,7 @@ impl Output {
             let taken = permissions_of(&fstat(directory)?);
             // With `wider_modes`, a volume that keeps no modes is taken as it
             // is: the settle tells the directory as wider.
-            if gives_more(taken, mode)
-                && (!self.wider_modes || metadata.is_none_or(Metadata::uses_whole))
-            {
+            if gives_more(taken, mode) && (!self.wider_modes || unloaded || metadata.uses_whole()) {
                 return Err(anyhow!(
                     "it keeps a wider mode ({taken:04o}) than it was given ({mode:04o}), so \
                      nothing is restored into it"

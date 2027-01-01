@@ -163,7 +163,7 @@ async fn pass(
             &fx.namespace,
             (dest.target == fx.target).then_some(&admin),
         )?;
-        let store = crate::engine::prune::line::fence(&dest, &store, &key).await?;
+        let store = crate::engine::prune::line::fence(&catalog, &dest, &store, &key).await?;
         let tip = dest.heads.floor.map(|p| p.0);
         entries.push((dest.clone(), dest.label(), store, tip));
     }
@@ -191,7 +191,7 @@ async fn pass(
     );
     let publisher = PruneContext {
         prior: None,
-        refused: &[],
+        turned_away: crate::engine::prune::TurnedAway::default(),
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: &fx.config,
         name: "t",

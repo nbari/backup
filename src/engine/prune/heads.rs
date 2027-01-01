@@ -630,7 +630,7 @@ pub(super) async fn witness_losses(
         let dest = fence_at(db, ctx, at).await?;
         let site = Box::pin(line::admitted(&dest, at.store, ctx.key)).await?;
         let proof = Proof::new(ctx, at, pair)?;
-        line::scan(Some(db), at.store, site.marker(), ctx.key, |_, h| {
+        let scanned = line::scan(db, &dest, at.store, site.marker(), ctx.key, |_, h| {
             if let Some(h) = h
                 && proof.pair.contains(&(h.name.generation.get(), h.digest))
             {
@@ -638,7 +638,8 @@ pub(super) async fn witness_losses(
             }
             Ok(())
         })
-        .await?;
+        .await;
+        ctx.heed(at.dest_id, scanned)?;
         for &(generation, _) in &proof.pair {
             let h = proof
                 .page(generation - 1, generation + 1)?
@@ -676,7 +677,7 @@ pub(super) async fn verify_latest(
         "Baseline is not the destination tip"
     );
     let mut found = None;
-    line::scan(Some(db), at.store, site.marker(), ctx.key, |_, head| {
+    let scanned = line::scan(db, &dest, at.store, site.marker(), ctx.key, |_, head| {
         if let Some(h) = head
             && (h.name.generation.get(), h.digest) == floor
         {
@@ -684,7 +685,8 @@ pub(super) async fn verify_latest(
         }
         Ok(())
     })
-    .await?;
+    .await;
+    ctx.heed(at.dest_id, scanned)?;
     let h = found.context("Acknowledged baseline is absent")?;
     let proof = Proof::new(ctx, at, pair)?;
     proof.covered(db, at, h)?;
@@ -700,7 +702,8 @@ pub(super) async fn fence_at(
         .into_iter()
         .find(|d| d.id == at.dest_id && d.ident == Some(at.ident))
         .context("Prune destination is no longer enrolled")?;
-    line::fence(&dest, at.store, ctx.key).await?;
+    let fenced = line::fence(catalog, &dest, at.store, ctx.key).await;
+    ctx.heed(at.dest_id, fenced)?;
     Ok(dest)
 }
 #[cfg(test)]
@@ -729,9 +732,12 @@ pub(super) async fn remove_with_history(
                 report.kept_witnesses = u64::try_from(pair.len()).unwrap_or(0);
             }
             report.reason = Some(reason.clone());
-        } else if let Err(e) = Box::pin(clean_at(ctx, at, &mut report, history)).await {
-            report.stops_here = e.is::<line::StopsHere>();
-            report.reason = Some(format!("{e:#}"));
+        } else {
+            let cleaned = Box::pin(clean_at(ctx, at, &mut report, history)).await;
+            if let Err(e) = ctx.heed(at.dest_id, cleaned) {
+                report.stops_here = e.is::<line::StopsHere>();
+                report.reason = Some(format!("{e:#}"));
+            }
         }
         reports.push(report);
     }
@@ -750,7 +756,8 @@ async fn clean_at(
     let site = Box::pin(line::admitted(&dest, at.store, ctx.key)).await?;
     let proof = Proof::new(ctx, at, pair)?;
     line::scan(
-        Some(&catalog),
+        &catalog,
+        &dest,
         at.store,
         site.marker(),
         ctx.key,
@@ -1134,7 +1141,7 @@ mod tests {
         let scratch = Scratch::new(&cfg);
         let publisher = PruneContext {
             prior: None,
-            refused: &[],
+            turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
             config_dir: &cfg,
             name: "t",

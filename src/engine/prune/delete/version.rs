@@ -78,14 +78,15 @@ impl<'a> Qualified<'a> {
     }
 
     async fn fence(&self, key: Option<&ObjectKey>) -> Result<()> {
-        dispatch_fence(
+        let fenced = dispatch_fence(
             self.db,
             &self.dest,
             self.at.store,
             self.publisher.key,
             key.is_some_and(|k| !matches!(k, ObjectKey::Format1Head(_))),
         )
-        .await?;
+        .await;
+        self.publisher.heed(self.dest.id, fenced)?;
         ensure!(
             self.store
                 .versioned_binding(self.dest.retention)

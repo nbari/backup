@@ -56,8 +56,9 @@ The edit publishes immediately and reports each destination. If the recipient
 is listed as being removed, repeat the same edit when the missing destination
 is connected; this publishes again without rotating the term or epoch twice.
 Until then `backup status` shows a publication owed there, and `backup verify`
-says that its newest catalog still opens for that person and exits 1. A run or
-`backup verify --repair` with the destination in reach publishes it as well.
+says that its newest catalog is from before the removal and may still open for
+that person, and exits 1. A run or `backup verify --repair` with the
+destination in reach publishes it as well.
 A detached destination does not keep the recipient on the list. It gets the
 current catalog when it is taken back.
 A refused destination makes the edit fail even if another accepted the change.

@@ -3302,7 +3302,7 @@ const OWED_GENERATION: &str = "SELECT max(
  WHERE EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL)";
 
 /// Whether the newest head of the destination `d` is of an epoch before the
-/// removal of a recipient: it still opens for that person. The removal stays
+/// removal of a recipient: it may still open for that person. The removal stays
 /// on record until every attached destination has a newer head.
 const BEFORE_REMOVAL: &str = "(d.kind != 'detached' AND d.floor_gen > 0
      AND EXISTS (SELECT 1 FROM Format1Removals AS r WHERE coalesce((

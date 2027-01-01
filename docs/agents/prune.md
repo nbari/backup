@@ -201,7 +201,9 @@ another destination from cleaning up its catalog, and neither does a refused
 publication: of a barrier, of the baseline of a new mark (the mark is not
 committed then) or of copies found again. A refused destination counts as no
 survivor, and is not probed for packs of accepted losses: one that is back there
-gets no credit from this prune (`probe_losses`). A failed proof of credit
+gets no credit from this prune (`probe_losses`). One that is set aside later,
+during the cleanup, is treated the same from then on: `Context::turned_away` has
+both, and every publication of the invocation leaves them out. A failed proof of credit
 or surviving data keeps the pack deletes that depend on it pending.
 
 ## Delete Intents and Head Cleanup
@@ -245,10 +247,16 @@ old heads there. A recovery from another destination brings no manifest record
 of the head it was taken from. Where no manifest is on record for the generation
 of an old head on the line, `Proof::closure` reads the manifest by the digest in
 that head and takes the closure from it, into the scratch of the proof alone. For
-an earlier term that needs the recovery words. Disk, plain S3 and versioned
-buckets need no closure of an old head that goes, so they have no such step.
-The fence of every dispatch also refuses a head below the floor that is not on
-the recorded line (`line::check_recorded`), in every family.
+an earlier term that needs the recovery words. Nothing of it is kept: while a
+lock keeps that head, every prune that has to prove it asks for them again. After
+the lock has ended, one prune with the words removes the head. Disk, plain S3 and
+versioned buckets need no closure of an old head that goes, so they have no such
+step.
+`line::scan` takes the catalog and the destination, and refuses a head below the
+floor that is not on the recorded line (`line::check_recorded`). So every scan
+does: of the admission, of every fence and dispatch in every family, of a
+reproof, and of the head and catalog cleanup. The fence of every destination
+runs once more right before the retention transaction commits.
 An authenticated head between the witnesses raises the publication barrier
 and gets another acknowledgment before deletion. Invalid heads stay in place.
 

@@ -158,7 +158,7 @@ pub(super) fn judge(
 }
 
 async fn read(
-    catalog: Option<&SqliteCatalog>,
+    catalog: &SqliteCatalog,
     store: &Store,
     path: &str,
     marker: &Marker,
@@ -170,7 +170,7 @@ async fn read(
         .await
     {
         Ok((bytes, tag)) => {
-            if let Some(head) = judge(catalog, &bytes, path, marker, writer)? {
+            if let Some(head) = judge(Some(catalog), &bytes, path, marker, writer)? {
                 return Ok(Some(head));
             }
             ensure!(
@@ -236,8 +236,11 @@ pub(super) async fn reprove_head(
             .recorded_prune_head(dest.id, name.generation.get())?
             .is_none()
     {
+        #[cfg(test)]
+        super::fault::check(super::fault::Point::BeforeHeadReproof)?;
         Box::pin(scan(
-            Some(catalog),
+            catalog,
+            dest,
             store,
             site.marker(),
             writer,
@@ -254,15 +257,32 @@ pub(super) async fn reprove_head(
     }
     Ok(())
 }
-/// Read and judge every name under `heads/`. What stops this destination alone
-/// is told only at the end, so that it cannot hide a disputed writer.
+
+/// Read and judge every name under `heads/`: the only way a prune looks at the
+/// heads of a destination. Whatever the caller looks for, a head below the
+/// floor that is not on the recorded line is refused here. What stops this
+/// destination alone is told only at the end, so that it cannot hide a
+/// disputed writer.
 pub(super) async fn scan(
-    catalog: Option<&SqliteCatalog>,
+    catalog: &SqliteCatalog,
+    dest: &Destination,
     store: &Store,
     marker: &Marker,
     writer: &WriterCredential,
     mut visit: impl FnMut(&str, Option<Head>) -> Result<()>,
 ) -> Result<()> {
+    #[cfg(test)]
+    super::fault::check(super::fault::Point::BeforeHeadScan)?;
+    let floor = dest.heads.floor.map_or(0, |(generation, _)| generation);
+    let mut look = |path: &str, head: Option<Head>| {
+        visit(path, head)?;
+        match head {
+            Some(head) if head.name.generation.get() < floor => {
+                check_recorded(catalog, dest.id, &head)
+            }
+            _ => Ok(()),
+        }
+    };
     let mut stops = Stops::default();
     let mut before = None;
     loop {
@@ -276,7 +296,7 @@ pub(super) async fn scan(
             if !directory.directory {
                 let found = Box::pin(read(catalog, store, path, marker, writer)).await;
                 stops.unread += usize::from(found.is_err());
-                stops.keep(found.and_then(|head| visit(path, head)))?;
+                stops.keep(found.and_then(|head| look(path, head)))?;
                 if stops.unread == UNREAD {
                     return stops.end();
                 }
@@ -298,7 +318,7 @@ pub(super) async fn scan(
                     }
                     let found = Box::pin(read(catalog, store, &entry.path, marker, writer)).await;
                     stops.unread += usize::from(found.is_err());
-                    stops.keep(found.and_then(|head| visit(&entry.path, head)))?;
+                    stops.keep(found.and_then(|head| look(&entry.path, head)))?;
                     if stops.unread == UNREAD {
                         return stops.end();
                     }
@@ -349,54 +369,64 @@ pub(super) async fn admitted(
     Ok(site)
 }
 
+/// What the tip is checked for.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Check {
+    /// The admission: a publication that was sent and not confirmed may be
+    /// the tip.
+    Admission,
+    /// A later look: the tip is the recorded floor.
+    Fence,
+    /// Around deletes: both retained heads are there as well. With
+    /// `heads_done` there is no other head, but for those that a lock keeps.
+    Delete { heads_done: bool },
+}
+
 pub(super) async fn fence(
+    catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
     key: &WriterCredential,
 ) -> Result<Store> {
-    Box::pin(check_tip(dest, store, key, None, None)).await
+    Box::pin(check_tip(catalog, dest, store, key, Check::Fence)).await
 }
 
 pub(super) async fn preflight(
-    catalog: &crate::db::sqlite::SqliteCatalog,
+    catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
     key: &WriterCredential,
 ) -> Result<Store> {
-    Box::pin(check_tip(dest, store, key, Some(catalog), None)).await
+    Box::pin(check_tip(catalog, dest, store, key, Check::Admission)).await
 }
+
 pub(super) async fn dispatch(
-    catalog: &crate::db::sqlite::SqliteCatalog,
+    catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
     key: &WriterCredential,
     heads_done: bool,
 ) -> Result<Store> {
-    Box::pin(check_tip(
-        dest,
-        store,
-        key,
-        None,
-        Some((catalog, heads_done)),
-    ))
-    .await
+    let check = Check::Delete { heads_done };
+    Box::pin(check_tip(catalog, dest, store, key, check)).await
 }
+
 async fn check_tip(
+    catalog: &SqliteCatalog,
     dest: &Destination,
     store: &Store,
     key: &WriterCredential,
-    catalog: Option<&crate::db::sqlite::SqliteCatalog>,
-    destructive: Option<(&crate::db::sqlite::SqliteCatalog, bool)>,
+    check: Check,
 ) -> Result<Store> {
     let pinned = store.pinned().await?;
     let site = Box::pin(admitted(dest, &pinned, key)).await?;
     let mut tip: Option<Head> = None;
     let mut saw_floor = dest.heads.floor.is_none();
-    let pair = destructive
-        .map(|(db, _)| db.prune_witnesses(dest.id))
-        .transpose()?
-        .unwrap_or_default();
-    let heads_done = destructive.is_some_and(|(_, done)| done);
+    let pair = match check {
+        Check::Delete { .. } => catalog.prune_witnesses(dest.id)?,
+        Check::Admission | Check::Fence => Vec::new(),
+    };
+    let heads_done = check == Check::Delete { heads_done: true };
     let mut seen = std::collections::BTreeSet::new();
     // The reader checks its scan bounds first. Then prune also inspects every
     // other candidate, including old terms a newest-head search can skip.
@@ -408,7 +438,8 @@ async fn check_tip(
         Err(error) => {
             // The search refuses without telling a head that stops only this
             // destination from what concerns the writer. The full scan can.
-            let scanned = Box::pin(scan(None, &pinned, site.marker(), key, |_, _| Ok(()))).await;
+            let all = scan(catalog, dest, &pinned, site.marker(), key, |_, _| Ok(()));
+            let scanned = Box::pin(all).await;
             return Err(match scanned {
                 Err(found) if found.is::<StopsHere>() || found.is::<Disputed>() => found,
                 _ => error,
@@ -421,15 +452,13 @@ async fn check_tip(
     #[cfg(test)]
     super::fault::check(super::fault::Point::BeforeHeadNames)?;
     let mut terms = std::collections::BTreeMap::new();
-    Box::pin(scan(destructive.map(|(db,_)|db).or(catalog),&pinned, site.marker(), key, |_, found| {
+    Box::pin(scan(catalog, dest, &pinned, site.marker(), key, |_, found| {
         if let Some(head) = found {
             let retained = pair.contains(&(head.name.generation.get(), head.digest));
-            if let Some((db, _)) = destructive
-                && retained
-            {
+            if retained {
                 seen.insert(head.name.generation.get());
                 // §8: an uncovered retained head stops every deletion here.
-                db.check_prune_manifest(dest.id, head.name, head.manifest)?;
+                catalog.check_prune_manifest(dest.id, head.name, head.manifest)?;
             }
             ensure!(
                 terms
@@ -447,14 +476,6 @@ async fn check_tip(
             if tip.is_none_or(|old| order(&old) < order(&head)) {
                 tip = Some(head);
             }
-            // Before the first delete, before a retention rule, and at the
-            // fence of every delete. A tip that is not the recorded one is
-            // refused below.
-            if let Some(db) = destructive.map(|(db, _)| db).or(catalog)
-                && dest.heads.floor.is_some_and(|(floor, _)| head.name.generation.get() < floor)
-            {
-                check_recorded(db, dest.id, &head)?;
-            }
             ensure!(
                 !heads_done
                     || retained
@@ -470,8 +491,10 @@ async fn check_tip(
         tip.map(|h| h.digest) == highest,
         "Head changed after selecting the highest head"
     );
-    let sent = match (tip, catalog) {
-        (Some(h), Some(db)) if saw_floor => db.prune_sent_tip(dest.id, h.name, h.digest)?,
+    let sent = match tip {
+        Some(h) if saw_floor && check == Check::Admission => {
+            catalog.prune_sent_tip(dest.id, h.name, h.digest)?
+        }
         _ => false,
     };
     let found = tip.map(|h| (h.name.generation.get(), h.digest));
@@ -488,13 +511,12 @@ async fn check_tip(
         }
         return Ok(pinned);
     }
-    let db = destructive.map(|(db, _)| db).or(catalog);
-    Err(Box::pin(other_tip(db, dest, &site, found)).await?)
+    Err(Box::pin(other_tip(catalog, dest, &site, found)).await?)
 }
 
 /// Why the tip is refused, as a run and a check tell it.
 async fn other_tip(
-    catalog: Option<&SqliteCatalog>,
+    catalog: &SqliteCatalog,
     dest: &Destination,
     site: &format1::Destination,
     found: Option<(u64, [u8; 32])>,
@@ -503,11 +525,10 @@ async fn other_tip(
         "{}: the tip does not match the recorded floor",
         dest.display_label()
     );
-    if let Some(db) = catalog
-        && let Some((generation, hash)) = dest.heads.floor
+    if let Some((generation, hash)) = dest.heads.floor
         && found.is_none_or(|(tip, _)| tip < generation)
     {
-        let floors = db.published_floors()?;
+        let floors = catalog.published_floors()?;
         let name = floors
             .into_iter()
             .find(|floor| floor.dest_id == dest.id && floor.generation.get() == generation)

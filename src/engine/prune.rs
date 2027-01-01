@@ -31,8 +31,37 @@ pub(crate) struct Context<'a> {
     pub key: &'a crate::format1::text::WriterCredential,
     pub scratch: &'a crate::storage::spool::Scratch,
     prior: Option<&'a dyn Prior>,
-    /// Refused by this prune already: a publication does not contact them.
-    refused: &'a [preflight::Refused],
+    turned_away: TurnedAway,
+}
+
+/// The destinations that this prune refused at its start or set aside since,
+/// with the reason. For the rest of the prune a publication does not contact
+/// them, and a lost pack that is back there gets no credit.
+#[derive(Default)]
+struct TurnedAway(std::cell::RefCell<Troubles>);
+
+impl TurnedAway {
+    fn at_the_start(refused: &[preflight::Refused]) -> Self {
+        let refused = refused.iter().map(|at| (at.id, at.reason.clone()));
+        Self(std::cell::RefCell::new(refused.collect()))
+    }
+
+    fn add(&self, id: i64, reason: &str) {
+        let mut all = self.0.borrow_mut();
+        if all.iter().all(|(at, _)| *at != id) {
+            all.push((id, reason.to_owned()));
+        }
+    }
+
+    fn add_all(&self, troubles: &Troubles) {
+        for (id, reason) in troubles {
+            self.add(*id, reason);
+        }
+    }
+
+    fn all(&self) -> Troubles {
+        self.0.borrow().clone()
+    }
 }
 
 /// Why a prune that cannot ask for the words stops after a change of term.
@@ -105,16 +134,27 @@ struct Published {
     troubles: Troubles,
 }
 impl Context<'_> {
+    /// Turn the destination away where `found` is what stops every deletion
+    /// there ([`line::StopsHere`]).
+    fn heed<T>(&self, id: i64, found: Result<T>) -> Result<T> {
+        if let Err(error) = &found
+            && error.is::<line::StopsHere>()
+        {
+            self.turned_away.add(id, &format!("{error:#}"));
+        }
+        found
+    }
+
     /// What a destination refused is its own trouble: the caller keeps the
     /// deletes there and goes on elsewhere. The destinations this prune
-    /// refused before are neither written to nor told again.
+    /// turned away before are neither written to nor told again.
     async fn publish(&self, compact: bool) -> Result<Published> {
         use super::format1::{self, PublicationStatus};
         let catalog = self.recorder.call(|db| Ok(db.clone())).await?;
-        let turned_away = self
-            .refused
+        let before = self.turned_away.all();
+        let turned_away = before
             .iter()
-            .map(|at| (at.id, PublicationStatus::Refused(at.reason.clone())))
+            .map(|(id, reason)| (*id, PublicationStatus::Refused(reason.clone())))
             .collect();
         let report = Box::pin(format1::publish_beside(
             &catalog,
@@ -128,7 +168,7 @@ impl Context<'_> {
         }
         let mut outcome = Published::default();
         for (id, status) in report.destinations {
-            if self.refused.iter().any(|at| at.id == id) {
+            if before.iter().any(|(at, _)| *at == id) {
                 continue;
             }
             match status {

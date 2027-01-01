@@ -229,7 +229,7 @@ impl<'a> Pass<'a> {
     fn publisher(&self) -> PruneContext<'_> {
         PruneContext {
             prior: None,
-            refused: &[],
+            turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &self.recorder,
             config_dir: &self.backup.cfg,
             name: "t",

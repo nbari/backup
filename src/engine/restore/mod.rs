@@ -2804,6 +2804,81 @@ mod tests {
         Ok(())
     }
 
+    /// A directory above the selection whose attributes cannot be read may have
+    /// had an ACL that kept somebody out: it is used only as its owner's alone.
+    #[tokio::test]
+    async fn unread_attributes_refuse_a_wider_directory_above_the_selection() -> Result<()> {
+        use crate::engine::run::pack_testing::{HOOKS, Hooks};
+        use crate::utils::attributes::{ABSENT, SYSTEM, encoding::test_snapshot};
+
+        let fx = backup(1)?;
+        for dir in ["a", "plain"] {
+            fs::create_dir(fx.src.join(dir))?;
+            fs::set_permissions(fx.src.join(dir), fs::Permissions::from_mode(0o755))?;
+            fx.put(&format!("{dir}/child"), b"below")?;
+        }
+        let name: &[u8] = if SYSTEM == 3 { b"note" } else { b"user.note" };
+        let mut snapshot = test_snapshot(name, &vec![0x46; 65_537]);
+        snapshot.default = ABSENT;
+        HOOKS
+            .scope(
+                Hooks {
+                    attribute_capture: Some(Arc::new(move |path| {
+                        (path.file_name() == Some(OsStr::new("a"))).then(|| snapshot.clone())
+                    })),
+                    ..Hooks::default()
+                },
+                fx.run(),
+            )
+            .await?;
+
+        for (dir, found, wider_modes, restored) in [
+            ("a", Some(0o755), false, false),
+            ("a", Some(0o755), true, true),
+            ("a", Some(0o700), false, true),
+            ("a", None, false, true),
+            ("plain", Some(0o755), false, true),
+        ] {
+            let case = format!("{dir}-{}-{wider_modes}", found.unwrap_or(0));
+            let out = fx.out(&format!("above-{case}"));
+            let at = fx.restored(&out, dir);
+            if let Some(found) = found {
+                fs::create_dir_all(&at)?;
+                fs::set_permissions(&at, fs::Permissions::from_mode(found))?;
+            }
+            let target = fx.src.join(dir).join("child");
+            let options = RestoreOptions {
+                temp_dir: None,
+                into: out.clone(),
+                overwrite: false,
+                wider_modes,
+            };
+            let selection = || select(&fx.cfg, "t", Some(target.as_os_str()), None);
+            let report = stream::FAIL_FIRST_ATTRIBUTE_SCRATCH_CREATE
+                .scope(
+                    std::cell::Cell::new(false),
+                    restore(selection()?.context("version")?, fx.words()?, &options),
+                )
+                .await?;
+            assert_eq!(at.join("child").exists(), restored, "{case}: {report:#?}");
+            assert_eq!(
+                at.metadata()?.permissions().mode() & 0o777,
+                found.unwrap_or(0o700),
+                "{case}"
+            );
+            let told = |path: &Path| report.failed.iter().any(|(failed, _)| failed == path);
+            assert_eq!(told(&fx.src.join(dir)), dir == "a", "{case}: {report:#?}");
+            assert_eq!(told(&target), !restored, "{case}: {report:#?}");
+            assert_eq!(!report.wider.is_empty(), wider_modes, "{case}: {report:#?}");
+
+            // Once they can be read, they say that there was no ACL.
+            let report = restore(selection()?.context("version")?, fx.words()?, &options).await?;
+            assert!(report.failed.is_empty(), "{case}: {report:#?}");
+            assert_eq!(fs::read(at.join("child"))?, b"below", "{case}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn foreign_large_attributes_are_reported_without_opening_a_pack() -> Result<()> {
         let fx = backup(1)?;

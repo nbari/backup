@@ -341,14 +341,14 @@ impl Cleanup<'_> {
     }
 
     async fn fence(&self) -> Result<()> {
-        delete::fence(
+        let fenced = delete::fence(
             self.catalog,
             &self.dest,
             self.outlet.store,
             self.publisher.key,
         )
-        .await?;
-        Ok(())
+        .await;
+        self.publisher.heed(self.dest.id, fenced).map(drop)
     }
 
     fn recheck_pending(&self, barrier: i64, refusal: Option<&str>) -> Result<u64> {

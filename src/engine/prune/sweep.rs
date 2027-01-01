@@ -250,7 +250,8 @@ pub(super) async fn already_clean(
     let mut count = 0;
     let mut unknown = false;
     super::line::scan(
-        Some(&db),
+        &db,
+        &dest,
         outlet.store,
         site.marker(),
         publisher.key,
@@ -296,20 +297,27 @@ async fn unknown_heads(ctx: &PruneContext<'_>, at: &Outlet<'_>, index: &Index) -
     let dest = super::heads::fence_at(&db, ctx, at).await?;
     let site = super::line::admitted(&dest, at.store, ctx.key).await?;
     let mut unknown = 0;
-    super::line::scan(Some(&db), at.store, site.marker(), ctx.key, |name, head| {
-        if head.is_none()
-            || !index.with(|db| {
-                Ok(db.query_one(
-                    "SELECT EXISTS(SELECT 1 FROM AllowedHeads WHERE name=?)",
-                    [name],
-                    |r| r.get::<_, bool>(0),
-                )?)
-            })?
-        {
-            unknown += 1;
-        }
-        Ok(())
-    })
+    super::line::scan(
+        &db,
+        &dest,
+        at.store,
+        site.marker(),
+        ctx.key,
+        |name, head| {
+            if head.is_none()
+                || !index.with(|db| {
+                    Ok(db.query_one(
+                        "SELECT EXISTS(SELECT 1 FROM AllowedHeads WHERE name=?)",
+                        [name],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })?
+            {
+                unknown += 1;
+            }
+            Ok(())
+        },
+    )
     .await?;
     Ok(unknown)
 }
@@ -707,7 +715,7 @@ mod tests {
         let scratch = Scratch::new(&cfg);
         let publisher = PruneContext {
             prior: None,
-            refused: &[],
+            turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
             config_dir: &cfg,
             name: "t",

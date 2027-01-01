@@ -189,6 +189,10 @@ only the owner's bits, for an entry that is new, filled or overwritten alike. If
 it gives anybody more than the record, it is kept but closed to all but the
 owner, from preparation on. Who is in which group is not known, so a named user
 or group counts as a member of all that could matter.
+Directory metadata that could not be loaded at all (`Metadata::unloaded`) may
+have had an access ACL, whatever the record says, and gets the same rule, also
+for a directory above the selection. `prepare_directory` is the one place that
+resolves it. A record without extended metadata is loaded and keeps its mode.
 Private or unknown access gets no set-id bits. An ACL changed only in the
 owner entry or mask takes the recorded mode again. Preparation checks the
 directory's mode. A stopped restore can leave a directory owner-only or owner-writable

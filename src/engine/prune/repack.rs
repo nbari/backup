@@ -68,6 +68,12 @@ pub(super) async fn retire(
             recheck_inventory(&mark, outlet, evidence.listing).await?;
         }
     }
+    // Once more right before the commit: no version expires while a head that
+    // is not on record may need what it has.
+    let catalog = publisher.recorder.lock.read_catalog()?;
+    for outlet in outlets {
+        super::heads::fence_at(&catalog, publisher, outlet).await?;
+    }
     let expired = mark.expired()?;
     mark.commit()?;
     Ok(expired)
