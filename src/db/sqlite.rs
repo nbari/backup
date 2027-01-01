@@ -4860,12 +4860,11 @@ impl CacheRow {
     }
 }
 
-/// The active entries of one directory, with what is cached of each, in name
-/// order: one query for a whole directory.
-fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT Entries.path_id, Entries.entry_id, Entries.name, Entries.kind,
-                ContentIdentities.identity, Entries.target, Entries.rdev_major, Entries.rdev_minor,
+// Look the identity up for each entry. An outer join to the view makes SQLite
+// build it for all contents again in every directory.
+const ACTIVE_ENTRIES: &str = "SELECT Entries.path_id, Entries.entry_id, Entries.name, Entries.kind,
+                (SELECT identity FROM ContentIdentities WHERE content_id = Entries.content_id),
+                Entries.target, Entries.rdev_major, Entries.rdev_minor,
                 Entries.mode, Entries.uid, Entries.gid, Entries.mtime_sec,
                 Entries.mtime_nsec, Entries.state, Entries.link_group, StatCache.entry_id,
                 StatCache.size, StatCache.mtime_ns, StatCache.ctime_ns, StatCache.ino,
@@ -4876,11 +4875,14 @@ fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
                 Entries.attrs_state, Entries.acl_state
          FROM Paths
          JOIN Entries ON Entries.path_id = Paths.path_id
-         LEFT JOIN ContentIdentities ON ContentIdentities.content_id = Entries.content_id
          LEFT JOIN StatCache ON StatCache.entry_id = Entries.entry_id
          WHERE Paths.path = ?1 AND Entries.is_active = 1
-         ORDER BY Entries.name",
-    )?;
+         ORDER BY Entries.name";
+
+/// The active entries of one directory, with what is cached of each, in name
+/// order: one query for a whole directory.
+fn active_entries(conn: &Connection, directory: &[u8]) -> Result<Vec<Active>> {
+    let mut stmt = conn.prepare_cached(ACTIVE_ENTRIES)?;
     let rows = stmt.query_map(params![directory], |row| {
         let major: Option<u32> = row.get(6)?;
         let minor: Option<u32> = row.get(7)?;
@@ -7188,6 +7190,13 @@ mod tests {
         ] {
             let plan = plan(&sql)?;
             assert!(plan.contains("idx_entries_one_active"), "{plan}");
+        }
+        // Asked once for each directory of a scan: it may look at the
+        // entries of that one only, never at every content on record.
+        let plan = plan(ACTIVE_ENTRIES)?;
+        assert!(plan.contains("idx_entries_one_active"), "{plan}");
+        for whole in ["SCAN", "MATERIALIZE", "AUTOMATIC"] {
+            assert!(!plan.contains(whole), "{plan}");
         }
         Ok(())
     }

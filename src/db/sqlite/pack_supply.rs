@@ -263,12 +263,18 @@ impl SqliteCatalog {
                      SELECT 1 FROM Entries AS e
                      WHERE e.content_id = f.content_id AND e.is_active = 1
                  ) THEN EXISTS (
-                     SELECT 1 FROM unheld AS d CROSS JOIN ContentMap AS c
+                     SELECT 1 FROM unheld AS d CROSS JOIN ContentChunks AS c
                      WHERE c.content_id = f.content_id AND {missing}
+                 ) OR EXISTS (
+                     SELECT 1 FROM unheld AS d CROSS JOIN Contents AS c
+                     WHERE c.content_id = f.content_id AND c.form = 1 AND {missing}
                  )
                  ELSE EXISTS (
-                     SELECT 1 FROM ContentMap AS c CROSS JOIN at AS d
+                     SELECT 1 FROM ContentChunks AS c CROSS JOIN at AS d
                      WHERE c.content_id = f.content_id AND {missing}
+                 ) OR EXISTS (
+                     SELECT 1 FROM Contents AS c CROSS JOIN at AS d
+                     WHERE c.content_id = f.content_id AND c.form = 1 AND {missing}
                  )
              END",
             missing = missing!("c.chunk_id", "d.dest_id"),
@@ -719,7 +725,9 @@ impl SqliteCatalog {
             "CASE WHEN ?3 THEN 1 ELSE ",
             missing!("e.chunk_id", "?2"),
             " AND (c.hash = ?5 OR CASE WHEN ?4 THEN EXISTS (
-                 SELECT 1 FROM ContentMap AS cc WHERE cc.chunk_id = e.chunk_id
+                 SELECT 1 FROM ContentChunks AS cc WHERE cc.chunk_id = e.chunk_id
+             ) OR EXISTS (
+                 SELECT 1 FROM Contents AS cc WHERE cc.chunk_id = e.chunk_id AND cc.form = 1
              ) ELSE ",
             chunk_reached!("", "e.chunk_id", live_entry!("")),
             " END) END"

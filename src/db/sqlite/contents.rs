@@ -542,8 +542,13 @@ impl SqliteCatalog {
                     SELECT CASE WHEN accepted = 0 THEN 0 WHEN accepted = chunks THEN 2 ELSE 1 END
                     FROM (
                         SELECT f.chunks, (
-                            SELECT count(*) FROM ContentMap CROSS JOIN LostChunks USING (chunk_id)
-                            WHERE content_id = f.content_id
+                            SELECT count(*) FROM ContentChunks AS m
+                            CROSS JOIN LostChunks USING (chunk_id)
+                            WHERE m.content_id = f.content_id
+                        ) + (
+                            f.form = 1 AND EXISTS (
+                                SELECT 1 FROM LostChunks WHERE chunk_id = f.chunk_id
+                            )
                         ) AS accepted
                         FROM Contents AS f WHERE f.content_id = ",
                 content_number!("?1"),

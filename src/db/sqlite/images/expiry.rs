@@ -146,8 +146,9 @@ pub(super) fn oldest(
 
 pub(super) fn retain(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "DELETE FROM main.ImageExpiry WHERE (table_name,first_id,second_id) NOT IN (
-           SELECT table_name,first_id,second_id FROM temp.CheckedExpiry
+        "DELETE FROM main.ImageExpiry AS old WHERE NOT EXISTS (
+           SELECT 1 FROM temp.CheckedExpiry AS kept WHERE kept.table_name=old.table_name
+             AND kept.first_id=old.first_id AND kept.second_id=old.second_id
          );
          INSERT INTO main.ImageExpiry SELECT * FROM temp.CheckedExpiry WHERE true
          ON CONFLICT(table_name,first_id,second_id) DO UPDATE SET expired_at=excluded.expired_at

@@ -498,16 +498,24 @@ impl Proof {
         // A partial version cannot have a complete-version receipt. Its missing
         // chunks enter Gaps below, where both acknowledgments and the current
         // catalog must agree. The query still requires seals for other versions.
+        // In version order, an affected entry covers an unsealed version when
+        // the furthest end among the entries that began by then reaches it.
         let missing_seal=format!("WITH gaps AS MATERIALIZED ({gaps}), affected AS MATERIALIZED (
-            SELECT c.content_id FROM c.Contents c CROSS JOIN gaps g USING(chunk_id) WHERE c.form=1
-            UNION SELECT m.content_id FROM LiveContentChunks m CROSS JOIN gaps g USING(chunk_id)
-        ), intervals AS MATERIALIZED (
-            SELECT l.first_kept,l.last FROM LiveEntries l CROSS JOIN n.Entries e USING(entry_id)
-            WHERE e.content_id IN affected OR EXISTS(SELECT 1 FROM c.AttributeContents a
-                WHERE a.set_id=e.attrs_id AND a.content_id IN affected)
-        ) SELECT EXISTS(SELECT 1 FROM Completed v WHERE NOT EXISTS(SELECT 1 FROM c.HeldVersions hv
-              WHERE hv.version_id=v.version_id AND hv.dest_id=?1 AND hv.seal_gen<=?2)
-              AND NOT EXISTS(SELECT 1 FROM intervals i WHERE v.version_id BETWEEN i.first_kept AND i.last))");
+            SELECT content_id FROM c.Contents WHERE form=1 AND chunk_id IN (SELECT chunk_id FROM gaps)
+            UNION SELECT content_id FROM LiveContentChunks WHERE chunk_id IN (SELECT chunk_id FROM gaps)
+        ), sets AS MATERIALIZED (
+            SELECT DISTINCT set_id FROM c.AttributeContents WHERE content_id IN affected
+        ), places AS (
+            SELECT l.first_kept AS at,0 AS unsealed,l.last
+            FROM LiveEntries l CROSS JOIN n.Entries e USING(entry_id)
+            WHERE e.content_id IN affected OR e.attrs_id IN sets
+            UNION ALL
+            SELECT v.version_id,1,NULL FROM Completed v WHERE NOT EXISTS(
+                SELECT 1 FROM c.HeldVersions hv
+                WHERE hv.version_id=v.version_id AND hv.dest_id=?1 AND hv.seal_gen<=?2)
+        ) SELECT EXISTS(SELECT 1 FROM (
+            SELECT at,unsealed,max(last) OVER (ORDER BY at,unsealed ROWS UNBOUNDED PRECEDING) AS reach
+            FROM places) WHERE unsealed AND (reach IS NULL OR reach<at))");
         let generation = i64::try_from(h.name.generation.get())?;
         ensure!(
             !image.query_one(&missing_seal, params![dest, generation], |r| r
@@ -515,10 +523,11 @@ impl Proof {
             Uncovered(format!("A retained version lacks a seal at {name}"))
         );
         let mut packs = image.prepare(
-            "SELECT p.hash FROM c.PackCopies pc CROSS JOIN c.Packs p USING(pack_id)
-            WHERE pc.dest_id=?1 AND EXISTS(SELECT 1 FROM LivePackEntries l WHERE l.pack_id=p.pack_id
-            AND (pc.state IN ('uploaded','verified') OR (pc.state='retiring' AND
-            EXISTS(SELECT 1 FROM c.LostChunks a WHERE a.chunk_id=l.chunk_id))))",
+            // The live locations are ordered by chunk: read them once.
+            "SELECT DISTINCT p.hash FROM LivePackEntries l CROSS JOIN c.PackCopies pc USING(pack_id)
+            CROSS JOIN c.Packs p USING(pack_id)
+            WHERE pc.dest_id=?1 AND (pc.state IN ('uploaded','verified') OR (pc.state='retiring' AND
+            EXISTS(SELECT 1 FROM c.LostChunks a WHERE a.chunk_id=l.chunk_id)))",
         )?;
         let mut add = db.prepare_cached("INSERT OR IGNORE INTO Packs VALUES(?)")?;
         for hash in packs.query_map([dest], |r| r.get::<_, [u8; 32]>(0))? {

@@ -169,7 +169,7 @@ async fn unpublished_completion_needs_a_run() -> Result<()> {
     fx.history().await?;
     flip(&head(&fx, 1)?)?;
     rusqlite::Connection::open(fx.catalog()?.db_path())?.execute(
-        "INSERT INTO Versions(scanned_at,completed_at,system,created_gen,needs_gen) VALUES(unixepoch(),unixepoch(),'linux',4,4)",[])?;
+        "INSERT INTO Versions(scanned_at,completed_at,system,created_gen,needs_gen) VALUES(unixepoch(),unixepoch(),?1,4,4)",[std::env::consts::OS])?;
     let err = decide(&fx, disk(&fx)?, || anyhow::bail!("unexpected consent"))
         .await
         .err()

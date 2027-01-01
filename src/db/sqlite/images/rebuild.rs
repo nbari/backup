@@ -59,19 +59,7 @@ pub(crate) fn rebuild(path: &Path, pair: &ImagePair, generation: Generation) -> 
     tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
     reader_sets(checked)?;
 
-    // Save only DDL from the new, locally-created schema. Indexes backing
-    // inline constraints (sql IS NULL) remain in force.
-    let indexes = {
-        let mut s = tx.prepare(
-            "SELECT name,sql FROM main.sqlite_schema WHERE type='index'
-                                AND sql IS NOT NULL ORDER BY name",
-        )?;
-        s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (name, _) in &indexes {
-        tx.execute_batch(&format!("DROP INDEX \"{name}\""))?;
-    }
+    let indexes = drop_indexes(&tx)?;
     for (kind, alias) in KINDS.into_iter().zip(["n", "c"]) {
         for table in tables(kind) {
             if table.name != "Meta" {
@@ -100,6 +88,37 @@ pub(crate) fn rebuild(path: &Path, pair: &ImagePair, generation: Generation) -> 
     tx.commit()?;
     target.close().map_err(|(_, err)| err)?;
     Ok(())
+}
+
+/// The indexes that stay while the rows are copied. These tables come before
+/// the one they refer to, so `SQLite` looks for waiting rows in them at every
+/// row of that one: without an index it reads the whole table each time.
+const KEPT_INDEXES: [&str; 6] = [
+    "idx_attributecontents_content",
+    "idx_contentchunks_chunk",
+    "idx_contents_chunk",
+    "idx_entries_attrs",
+    "idx_entries_content",
+    "idx_entries_link_group_history",
+];
+
+/// Drop the indexes that the copy does not need, and return how to make them.
+fn drop_indexes(db: &Connection) -> Result<Vec<(String, String)>> {
+    // Save only DDL from the new, locally-created schema. Indexes backing
+    // inline constraints (sql IS NULL) remain in force.
+    let (_, indexes): (Vec<_>, Vec<_>) = db
+        .prepare(
+            "SELECT name,sql FROM main.sqlite_schema WHERE type='index'
+                                AND sql IS NOT NULL ORDER BY name",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .partition(|(name, _)| KEPT_INDEXES.contains(&name.as_str()));
+    for (name, _) in &indexes {
+        db.execute_batch(&format!("DROP INDEX \"{name}\""))?;
+    }
+    Ok(indexes)
 }
 
 fn copy(
@@ -281,6 +300,62 @@ mod tests {
                 [2, 2, 1, 0],
             ]
         );
+        Ok(())
+    }
+
+    /// Every table that is copied before the one it refers to keeps an index
+    /// on the reference, or is found by its own key.
+    #[test]
+    fn references_copied_early_keep_their_index() -> Result<()> {
+        let dir = crate::engine::testing::TempRoot::new()?;
+        let path = dir.path().join("catalog");
+        create_metadata_schema(&path)?;
+        let db = open_staged(&path)?;
+        drop_indexes(&db)?;
+        let order: Vec<_> = KINDS
+            .into_iter()
+            .flat_map(tables)
+            .map(|table| match table.name {
+                "Publications" => "Format1Publications",
+                name => name,
+            })
+            .collect();
+        let mut needed = std::collections::BTreeSet::new();
+        for (at, child) in order.iter().enumerate() {
+            let references = db
+                .prepare("SELECT \"table\", \"from\" FROM pragma_foreign_key_list(?1)")?
+                .query_map([child], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (parent, column) in references {
+                if order.iter().position(|name| *name == parent) <= Some(at) {
+                    continue;
+                }
+                let key: bool = db.query_row(
+                    "SELECT pk = 1 FROM pragma_table_info(?1) WHERE name = ?2",
+                    [*child, &column],
+                    |r| r.get(0),
+                )?;
+                if key {
+                    continue;
+                }
+                let kept: Vec<String> = db
+                    .prepare(
+                        "SELECT l.name FROM pragma_index_list(?1) AS l
+                         JOIN pragma_index_info(l.name) AS i
+                         JOIN sqlite_schema AS s ON s.name = l.name
+                         WHERE i.seqno = 0 AND i.name = ?2
+                           AND (l.partial = 0
+                                OR s.sql LIKE '% WHERE ' || ?2 || ' IS NOT NULL')",
+                    )?
+                    .query_map([*child, &column], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert!(!kept.is_empty(), "{child}.{column} refers to {parent}");
+                needed.extend(kept);
+            }
+        }
+        assert!(needed.iter().eq(KEPT_INDEXES.iter()), "{needed:?}");
         Ok(())
     }
 
