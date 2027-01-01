@@ -47,9 +47,10 @@ pub fn command() -> Command {
         .arg(
             Arg::new("version")
                 .long("version")
-                .help("Snapshot version to restore from (defaults to the latest)")
+                .help("Version number to restore from (defaults to the latest)")
                 .value_parser(value_parser!(i64)),
         )
+        .arg(super::version_label())
         .arg(
             Arg::new("into")
                 .short('C')

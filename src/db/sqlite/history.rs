@@ -114,6 +114,72 @@ pub(crate) fn label(text: &str) -> Result<Option<&str>> {
     Ok((!text.is_empty()).then_some(text))
 }
 
+#[derive(Debug)]
+pub enum VersionRequest {
+    Latest,
+    Number(i64),
+    Label(String),
+}
+
+impl From<Option<i64>> for VersionRequest {
+    fn from(number: Option<i64>) -> Self {
+        number.map_or(Self::Latest, Self::Number)
+    }
+}
+
+pub(crate) const LABEL_LIMIT: usize = 20;
+
+pub(crate) fn unknown_label(wanted: &str, labels: impl Iterator<Item = String>) -> anyhow::Error {
+    use crate::utils::format::escaped_text;
+    let known = labels
+        .take(LABEL_LIMIT)
+        .map(|label| format!("\"{}\"", escaped_text(&label)))
+        .collect::<Vec<_>>();
+    let list = if known.is_empty() {
+        "none".to_owned()
+    } else {
+        known.join(", ")
+    };
+    anyhow::anyhow!(
+        "Unknown version label \"{}\". Known labels (newest first, up to {LABEL_LIMIT}): {list}",
+        escaped_text(wanted)
+    )
+}
+
+impl VersionRequest {
+    pub(super) fn resolve(&self, db: &Connection, name: &str) -> Result<Option<i64>> {
+        let text = match self {
+            Self::Label(text) => text,
+            Self::Number(id) => return super::completed_version_in(db, name, *id).map(Some),
+            Self::Latest => {
+                return Ok(db.query_one(
+                    "SELECT max(version_id) FROM Versions WHERE completed_at IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?);
+            }
+        };
+        let found = db
+            .query_one(
+                "SELECT version_id FROM Versions WHERE completed_at IS NOT NULL AND label=?",
+                [text],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        let labels = db
+            .prepare(
+                "SELECT label FROM Versions WHERE completed_at IS NOT NULL AND label IS NOT NULL
+             ORDER BY version_id DESC LIMIT ?",
+            )?
+            .query_map([i64::try_from(LABEL_LIMIT)?], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Err(unknown_label(text, labels.into_iter()))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum VersionEdit {
     Label(i64, String),
@@ -152,6 +218,14 @@ pub(super) fn edit_versions(conn: &Connection, edits: &[VersionEdit]) -> Result<
 }
 
 impl SqliteCatalog {
+    pub(crate) fn selected_version(
+        &self,
+        name: &str,
+        version: &VersionRequest,
+    ) -> Result<Option<i64>> {
+        version.resolve(&*self.pool.get()?, name)
+    }
+
     pub(crate) fn check_new_label(&self, label: Option<&str>) -> Result<()> {
         if let Some(label) = label.map(self::label).transpose()?.flatten() {
             let taken: bool = self.pool.get()?.query_one(

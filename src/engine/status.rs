@@ -46,6 +46,7 @@ pub struct Report {
     pub age: Option<i64>,
     /// Why the backup is not ok: none when it is.
     pub reasons: Vec<String>,
+    read_ages: BTreeMap<i64, ReadAge>,
     pub(crate) capacity: BTreeMap<i64, Capacity>,
     pub(crate) size_limit_warnings: Vec<String>,
 }
@@ -151,7 +152,52 @@ pub(crate) fn status_with_losses(
     Ok(report)
 }
 
+#[derive(Debug, Serialize)]
+struct ReadAge {
+    seconds: Option<u64>,
+    limit_seconds: u64,
+    ok: bool,
+}
+
+impl ReadAge {
+    fn text(&self) -> String {
+        let age = match self.seconds {
+            Some(age) => format_duration(Duration::from_secs(age)),
+            None if self.ok => return "no packs".to_owned(),
+            None => "unknown storage date".to_owned(),
+        };
+        let limit = format_duration(Duration::from_secs(self.limit_seconds));
+        let verdict = if self.ok { "ok" } else { "not ok" };
+        format!("{age} (limit {limit}, {verdict})")
+    }
+}
+
 impl Report {
+    pub(crate) fn check_read_age(&mut self, now: i64, limit: Duration) {
+        let limit_seconds = limit.as_secs();
+        for site in &self.catalog.destinations {
+            let seconds = site
+                .oldest_read_or_upload
+                .map(|date| now.abs_diff(date.min(now)));
+            let ok = match seconds {
+                Some(age) => age <= limit_seconds,
+                None => site.packs.count == 0,
+            };
+            let age = ReadAge {
+                seconds,
+                limit_seconds,
+                ok,
+            };
+            if !ok {
+                self.reasons.push(format!(
+                    "Pack read age at {}: {}. Run `backup verify {} --deep` and import the dates with the next run.",
+                    named(site), age.text(), self.name
+                ));
+            }
+            self.read_ages.insert(site.dest_id, age);
+        }
+    }
+
     #[must_use]
     pub fn new(
         name: &str,
@@ -169,6 +215,7 @@ impl Report {
             catalog,
             age,
             reasons,
+            read_ages: BTreeMap::new(),
             capacity: BTreeMap::new(),
             size_limit_warnings: Vec::new(),
         }
@@ -234,6 +281,7 @@ impl Report {
                         destination,
                         has_latest,
                         self.capacity.get(&destination.dest_id),
+                        self.read_ages.get(&destination.dest_id),
                     )
                 })
                 .collect(),
@@ -346,6 +394,9 @@ impl Report {
             "  Never read in full",
             &destination.packs_never_read.to_string(),
         )?;
+        if let Some(age) = self.read_ages.get(&destination.dest_id) {
+            field(out, "  Pack read age", &age.text())?;
+        }
         if let Some(capacity) = self.capacity.get(&destination.dest_id) {
             field(out, "  Space", &capacity.text(destination.kind))?;
             if destination.kind == DestinationKind::S3 {
@@ -821,6 +872,8 @@ struct JsonDestination<'a> {
     conflicts: JsonTally,
     oldest_full_read_unix: Option<i64>,
     packs_never_read: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_age: Option<&'a ReadAge>,
     /// The retention recorded for an S3 destination; null for another
     /// kind and for an S3 destination that inherits the bucket default.
     s3_retention: Option<JsonRetention>,
@@ -879,6 +932,7 @@ impl<'a> JsonDestination<'a> {
         destination: &'a DestinationStatus,
         has_latest: bool,
         capacity: Option<&'a Capacity>,
+        read_age: Option<&'a ReadAge>,
     ) -> Self {
         let (owed_chunks, owed_bytes, held_chunks, held_bytes) = match destination.coverage {
             Some(coverage) => (
@@ -911,6 +965,7 @@ impl<'a> JsonDestination<'a> {
             conflicts: destination.conflicts.into(),
             oldest_full_read_unix: destination.oldest_full_read,
             packs_never_read: destination.packs_never_read,
+            read_age,
             s3_retention: destination.retention.map(|retention| JsonRetention {
                 mode: retention.mode_tag(),
                 days: retention.days(),

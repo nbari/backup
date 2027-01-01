@@ -50,9 +50,16 @@ shortfall on the entry.
 - FreeBSD UFS `posix1e.*` and `nfs4.acl` are saved through the ACLs they hold.
 
 Scans also skip system-managed macOS names such as `com.apple.provenance`.
-Symbolic links are saved with their target, owner, mode and modification
-time. BSD systems also supply link flags. Extended attributes and ACLs of
-links and special files are left out.
+On Linux, macOS and FreeBSD, a symbolic link is saved without following it.
+The backup keeps the target bytes, owner, mode and modification time of the
+link itself. None of these systems saves extended attributes or access lists
+(ACLs) on links or special files.
+
+- Linux: link flags are neither saved nor restored.
+- macOS: the scan saves link flags. Restore tries to set supported flags on
+  new links on macOS.
+- FreeBSD: the scan saves link flags. Restore tries to set supported flags on
+  new links on FreeBSD.
 
 Scans save native file flags on FreeBSD and macOS. On Linux they read the
 flags of open files and directories and keep append-only, immutable, nodump,

@@ -48,7 +48,7 @@ mod status;
 pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use delete_intents::{DeleteIntent, DeleteMode, DeleteWait};
-pub use history::{UnreadKind, VersionDetails};
+pub use history::{UnreadKind, VersionDetails, VersionRequest};
 #[cfg(test)]
 pub(crate) use pack_supply::FULL_SEARCH;
 pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, SearchEntry, Supply};
@@ -2571,7 +2571,7 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Contents (
             as_of INTEGER,
             label TEXT CHECK (length(CAST(label AS BLOB)) BETWEEN 1 AND 200),
             pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
-            system TEXT NOT NULL DEFAULT 'linux' CHECK (system IN ('linux', 'freebsd', 'macos')),
+            system TEXT NOT NULL CHECK (system IN ('linux', 'freebsd', 'macos')),
             files_read INTEGER NOT NULL DEFAULT 0 CHECK (files_read >= 0),
             files_carried INTEGER NOT NULL DEFAULT 0 CHECK (files_carried >= 0),
             files_unread INTEGER NOT NULL DEFAULT 0 CHECK (files_unread >= 0),

@@ -15,6 +15,14 @@ pub mod cmd_view;
 use crate::cli::actions::Action;
 use anyhow::{Context, Result, anyhow};
 
+fn version(matches: &clap::ArgMatches) -> crate::db::sqlite::history::VersionRequest {
+    use crate::db::sqlite::history::VersionRequest;
+    match matches.get_one::<String>("version-label") {
+        Some(label) => VersionRequest::Label(label.clone()),
+        None => matches.get_one::<i64>("version").copied().into(),
+    }
+}
+
 /// Helper function to get subcommand matches
 pub fn get_subcommand_matches<'a>(
     matches: &'a clap::ArgMatches,

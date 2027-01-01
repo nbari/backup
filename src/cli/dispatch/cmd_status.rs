@@ -19,6 +19,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
         losses: matches.get_flag("losses"),
         s3_limits: s3_limits(matches)?,
         max_age: max_age(matches),
+        max_read_age: matches.get_one("max-read-age").copied(),
         allow_behind: allow_behind(matches),
     })
 }

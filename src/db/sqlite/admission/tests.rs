@@ -340,6 +340,7 @@ fn status_refuses_an_older_catalog_and_reports_a_busy_gate() -> Result<()> {
             name: "t".to_owned(),
             json: true,
             max_age: None,
+            max_read_age: None,
             allow_behind: None,
         };
         let mut out = Vec::new();

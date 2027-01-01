@@ -35,11 +35,11 @@ async fn interrupted_loss_publication_recovers_each_head_as_written() -> Result<
         ))
         .await
     };
-    assert!(
-        accept(false)
-            .await
-            .is_err_and(|err| err.to_string() == "Nothing accepted.")
-    );
+    let declined = accept(false)
+        .await
+        .err()
+        .context("accepted without consent")?;
+    assert_eq!(declined.to_string(), "Nothing accepted.", "{declined:#}");
     let result = Box::pin(crate::engine::format1::with_stop("manifest", accept(true))).await;
     let err = result.err().context("send was not stopped")?;
     assert!(
@@ -86,6 +86,9 @@ async fn a_browse_credential_lists_files_without_the_content_pieces() -> Result<
         },
     };
     let fx = fixture_of(1).await?;
+    rusqlite::Connection::open(fx.cfg.join("t.db"))?
+        .execute("UPDATE Versions SET label='2' WHERE version_id=1", [])?;
+    run_in(&fx.cfg).await?;
     let key = KeyFile::load(&wkey::writer_path(&fx.cfg, "t"))?
         .into_current()
         .browse_credential(Epoch::new(1)?)?;
@@ -127,7 +130,16 @@ async fn a_browse_credential_lists_files_without_the_content_pieces() -> Result<
             Some(&scratch),
             key,
             async |trusted| CONFIRMED(trusted),
-            |names| crate::engine::view::browse_snapshot(names, None, None, None),
+            |names| {
+                use crate::{db::sqlite::history::VersionRequest, engine::view::browse_snapshot};
+                assert_eq!(browse_snapshot(names, None, None, None)?.version, 2);
+                let missing =
+                    browse_snapshot(names, VersionRequest::Label("missing".into()), None, None)
+                        .err()
+                        .context("unknown label was accepted")?;
+                assert!(missing.to_string().contains("\"2\""), "{missing}");
+                browse_snapshot(names, VersionRequest::Label("2".into()), None, None)
+            },
         )
         .await?;
     assert_eq!(listing.version, 1);
@@ -376,6 +388,38 @@ async fn recovery_replaces_displaced_images_only_on_install() -> Result<()> {
     fx.recover(&cfg, from, None, &fx.phrase).await?;
     assert_eq!(fs::read_dir(&dir)?.count(), 1);
     assert_eq!(fs::read(dir.join("unrelated"))?, b"left before recovery");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_away_for_a_run_is_not_rolled_back_after_recovery() -> Result<()> {
+    let fx = fixture().await?;
+    let away = fx.tmp.path().join("away");
+    fs::rename(fx.dest(1)?, &away)?;
+    fs::write(fx.src.join("a.txt"), b"only on the first disk")?;
+    run_in(&fx.cfg).await?;
+    let cfg = fx.other_host("recovered")?;
+    let recovered = fx.recover(&cfg, fx.dest(0)?, None, &fx.phrase).await?;
+    assert_eq!(recovered.generation, 2);
+    fs::rename(away, fx.dest(1)?)?;
+    let status =
+        crate::engine::status::status(&cfg, "t", jiff::Timestamp::now().as_second(), None, None)?;
+    let sibling = status.catalog.destinations.get(1).context("second disk")?;
+    assert_eq!(sibling.publication.floor_gen, Some(1));
+    assert!(!sibling.sealed_latest);
+    let report = crate::engine::verify::verify(&cfg, "t", None).await?;
+    assert!(
+        matches!(
+            report.heads.get(1).map(|head| &head.state),
+            Some(crate::engine::verify::HeadState::Current {
+                generation: 1,
+                ahead: false,
+                ..
+            })
+        ),
+        "{:?}",
+        report.heads
+    );
     Ok(())
 }
 

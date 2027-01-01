@@ -11,6 +11,7 @@ backup status mybackup
 backup status mybackup --max-age 36h
 backup status mybackup --max-age 36h --json
 backup status mybackup --max-age 36h --allow-behind 8d
+backup status mybackup --max-read-age 4w
 ```
 
 The backup is **ok** when there is a completed version, at least one
@@ -32,6 +33,16 @@ version is not sealed there; every other reason of that destination (a
 fresh publication required, a store refused by its
 record) stays. The JSON object is the same; only `ok` and the reasons
 differ.
+
+`--max-read-age 4w` checks each destination separately, even with
+`--allow-behind`. Every counted pack copy must have a full read on record
+within the last four weeks. Packs that only wait for their delete are left
+out: no kept version needs them and no check reads them. For a copy never read in full, the
+four weeks start when it was stored. If that date is missing, as it can be
+after recovery, the check fails. A destination with no packs passes this
+check. Run `backup verify mybackup --deep` to read the packs. The next
+writer imports the dates; `status` itself does not read the packs or import
+dates. An overdue or unknown age gives exit status 1.
 
 `status` is stricter than `view` in these cases:
 
@@ -314,7 +325,8 @@ meaning while `schema` is 3. Unknown or inapplicable values are generally
 | `held_chunks`, `held_bytes` | Chunks of the latest version it has: counted only at an enrolled destination that does not hold the version, `null` otherwise. |
 | `packs` | Counted pack copies there (`count`, stored `bytes`). |
 | `unconfirmed_writes`, `conflicts` | Pack writes on record and not confirmed, and those that found another object at the pack's name. |
-| `oldest_full_read_unix`, `packs_never_read` | Oldest recorded full read among counted or retiring pack copies (Unix seconds or null), and number without a full read on record. |
+| `oldest_full_read_unix`, `packs_never_read` | Oldest recorded full read among counted pack copies (Unix seconds or null), and number without a full read on record. |
+| `read_age` | Only with `--max-read-age`: `seconds` is the greatest age since a full read, counting never-read copies from storage. `limit_seconds` is the limit and `ok` says whether this destination passes. With no packs, `seconds` is null and the check passes. If a never-read copy has no storage date (for example after recovery), `seconds` is null and the check fails. |
 | `s3_retention` | The retention recorded for an S3 destination, `{ "mode": "COMPLIANCE" or "GOVERNANCE", "days": N }`, read from the catalog and not from the bucket; `null` at a disk and at an S3 destination that inherits the bucket default (unset is not unlocked). The text output tells it as `Retention:`. |
 | `destinations[].capacity` | Capacity and recent growth, or `null` for a detached destination. See below. |
 | `catalog.credited_generation`, `floor_generation`, `pending_generation` | The published catalog it has the credit of, the newest head known there, and a publication sent and not acknowledged. |

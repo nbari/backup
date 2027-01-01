@@ -12,7 +12,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .ok_or_else(|| anyhow::anyhow!("Name required"))?,
         target: matches.get_one("target").cloned(),
         literal: matches.get_flag("literal"),
-        version: matches.get_one("version").copied(),
+        version: super::version(matches),
         into: matches.get_one("into").cloned(),
         overwrite: matches.get_flag("overwrite"),
         wider_modes: matches.get_flag("wider-modes"),

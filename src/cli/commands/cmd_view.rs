@@ -45,9 +45,10 @@ pub fn command() -> Command {
         .arg(
             Arg::new("version")
                 .long("version")
-                .help("Snapshot version to view (defaults to the latest)")
+                .help("Version number to view (defaults to the latest)")
                 .value_parser(value_parser!(i64)),
         )
+        .arg(super::version_label())
         .arg(Arg::new("temp-dir").long("temp-dir").value_name("DIR")
             .help("Where the fetched catalog is staged. Defaults to system temp. Choose a directory outside the configuration directory and selected disk destination")
             .value_parser(value_parser!(PathBuf)).requires("from"))

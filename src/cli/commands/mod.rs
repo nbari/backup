@@ -20,6 +20,14 @@ use clap::{
 };
 use std::{env, path::PathBuf};
 
+fn version_label() -> Arg {
+    Arg::new("version-label")
+        .long("version-label")
+        .value_name("TEXT")
+        .help("Select a version by exact label, even if the label is all digits")
+        .conflicts_with("version")
+}
+
 pub fn new(config_path: PathBuf) -> Command {
     let styles = Styles::styled()
         .header(AnsiColor::Yellow.on_default() | Effects::BOLD)
@@ -72,6 +80,76 @@ mod tests {
     use super::*;
     use anyhow::{Context, Result};
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn version_labels_select_only_completed_versions() -> Result<()> {
+        use crate::cli::{actions, dispatch, globals::GlobalArgs};
+        let dir = crate::engine::testing::temp_config()?;
+        let cfg = dir.path();
+        let path = cfg.join("t.db");
+        crate::db::sqlite::SqliteCatalog::initialize(&path)?;
+        let db = rusqlite::Connection::open(path)?;
+        crate::db::sqlite::save_backup_id_in(
+            &db,
+            &crate::format1::sign::BackupId::parse(&[7; 32])?,
+        )?;
+        for id in 1..=21 {
+            db.execute(
+                "INSERT INTO Versions (version_id,system,scanned_at,completed_at,created_gen,needs_gen,label)
+                 VALUES (?1,'linux',1,1,1,1,printf('kept-%02d',?1))", [id])?;
+        }
+        db.execute_batch("UPDATE Versions SET label='1' WHERE version_id=21;
+            INSERT INTO Versions(system,created_gen,needs_gen,label) VALUES('linux',1,1,'unfinished');")?;
+        let globals = GlobalArgs::new(cfg, true);
+        for command in ["view", "restore"] {
+            let mut args = vec!["backup", command, "t"];
+            if command == "restore" {
+                args.extend(["--into", "unused"]);
+            }
+            args.extend(["--version-label", "1"]);
+            let matches = new(cfg.into()).try_get_matches_from(&args)?;
+            let selected = match dispatch::handler(&matches)? {
+                actions::Action::View { version, .. } => {
+                    crate::engine::view::load_snapshot(cfg, "t", version, None)?
+                        .context("no snapshot")?
+                        .version
+                }
+                actions::Action::Restore { version, .. } => crate::engine::restore::select_as(
+                    cfg,
+                    "t",
+                    None,
+                    version,
+                    crate::engine::view::Reading::AsListed,
+                )?
+                .context("no selection")?
+                .version(),
+                _ => anyhow::bail!("unexpected action"),
+            };
+            assert_eq!(selected, 21);
+            args.pop();
+            args.push("missing");
+            let matches = new(cfg.into()).try_get_matches_from(&args)?;
+            let action = dispatch::handler(&matches)?;
+            let result = if command == "restore" {
+                actions::restore::handle(action, &globals).await
+            } else {
+                actions::view::handle(action, &globals).await
+            };
+            let error = result.err().context("accepted missing label")?.to_string();
+            assert!(
+                error.contains("missing") && error.contains("kept-20"),
+                "{error}"
+            );
+            assert_eq!(error.matches("kept-").count(), 19, "{error}");
+            assert!(
+                !error.contains("unfinished") && !error.contains("kept-01"),
+                "{error}"
+            );
+            args.extend(["--version", "1"]);
+            assert!(new(cfg.into()).try_get_matches_from(args).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_new() -> Result<()> {

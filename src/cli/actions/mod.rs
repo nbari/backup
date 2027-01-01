@@ -133,6 +133,7 @@ pub enum Action {
         json: bool,
         /// A latest version older than this is not ok.
         max_age: Option<std::time::Duration>,
+        max_read_age: Option<std::time::Duration>,
         /// A destination may lag the latest version while the newest version
         /// it seals is no older than this.
         allow_behind: Option<std::time::Duration>,
@@ -184,7 +185,7 @@ pub enum Action {
         temp_dir: Option<PathBuf>,
         name: String,
         depth: usize,
-        version: Option<i64>,
+        version: crate::db::sqlite::history::VersionRequest,
         target: Option<OsString>,
         /// The path of `target` as its bytes alone.
         literal: bool,
@@ -226,7 +227,7 @@ pub enum Action {
         target: Option<OsString>,
         /// The path of `target` as its bytes alone.
         literal: bool,
-        version: Option<i64>,
+        version: crate::db::sqlite::history::VersionRequest,
         into: Option<PathBuf>,
         overwrite: bool,
         /// Restore onto a volume that gives entries more access than asked.

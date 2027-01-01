@@ -6,6 +6,7 @@
 //! are navigated by path. Tree construction is pure and unit-tested here; the
 //! CLI action only prints.
 
+use crate::db::sqlite::history::{LABEL_LIMIT, VersionRequest, unknown_label};
 use crate::{
     db::sqlite::{DestinationSeal, SqliteCatalog, ViewEntry},
     utils::format::{escaped_path, unescaped_path},
@@ -163,7 +164,7 @@ pub fn path_named(
 pub fn load_snapshot(
     config_dir: &Path,
     name: &str,
-    version: Option<i64>,
+    version: impl Into<VersionRequest>,
     root: Option<(&Path, Reading)>,
 ) -> Result<Option<Snapshot>> {
     let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
@@ -206,17 +207,40 @@ pub(crate) fn snapshot_in(
 /// contains neither destination holdings nor any path to a usable pack key.
 pub(crate) fn browse_snapshot(
     names: &crate::format1::image::NamesImage,
-    wanted: Option<i64>,
+    wanted: impl Into<VersionRequest>,
     scope: Option<(&Path, Reading)>,
     file_id: Option<i64>,
 ) -> Result<Snapshot> {
     use anyhow::Context as _;
+    let wanted = wanted.into();
     let mut selected = None;
+    let mut known = std::collections::VecDeque::new();
     for version in names.versions()?.rows() {
         let version = version?;
-        if version.completed_at.is_some() && wanted.is_none_or(|id| id == version.id) {
-            selected = Some(version);
+        if version.completed_at.is_none() {
+            continue;
         }
+        match &wanted {
+            VersionRequest::Latest => selected = Some(version),
+            VersionRequest::Number(id) if *id != version.id => {}
+            VersionRequest::Label(text) if version.label.as_ref() != Some(text) => {
+                if let Some(label) = version.label {
+                    if known.len() == LABEL_LIMIT {
+                        known.pop_back();
+                    }
+                    known.push_front(label);
+                }
+            }
+            VersionRequest::Number(_) | VersionRequest::Label(_) => {
+                selected = Some(version);
+                break;
+            }
+        }
+    }
+    if selected.is_none()
+        && let VersionRequest::Label(text) = wanted
+    {
+        return Err(unknown_label(&text, known.into_iter()));
     }
     let v = selected.context("The names image has no such completed version")?;
     let mut entries = Vec::new();
@@ -315,7 +339,7 @@ pub fn resolve_file(
 pub(crate) fn resolve_entry(
     config_dir: &Path,
     name: &str,
-    version: Option<i64>,
+    version: impl Into<VersionRequest>,
     id: i64,
 ) -> Result<Option<(i64, Option<ViewEntry>)>> {
     let Some((catalog, version)) = open_at_version(config_dir, name, version)? else {
@@ -383,7 +407,7 @@ pub fn render_lines(root: &TreeNode, depth: usize) -> Vec<String> {
 pub(crate) fn open_at_version(
     config_dir: &Path,
     name: &str,
-    version: Option<i64>,
+    version: impl Into<VersionRequest>,
 ) -> Result<Option<(SqliteCatalog, i64)>> {
     let db_file = config_dir.join(format!("{name}.db"));
 
@@ -396,19 +420,9 @@ pub(crate) fn open_at_version(
     // Looking at a version changes nothing.
     let catalog = SqliteCatalog::open_to_read(&db_file)?;
 
-    Ok(version_in(&catalog, name, version)?.map(|version| (catalog, version)))
-}
-
-pub(crate) fn version_in(
-    catalog: &SqliteCatalog,
-    name: &str,
-    version: Option<i64>,
-) -> Result<Option<i64>> {
-    // An unfinished version has no files of its own.
-    match version {
-        Some(version) => Ok(Some(catalog.completed_version(name, version)?)),
-        None => catalog.latest_version(),
-    }
+    Ok(catalog
+        .selected_version(name, &version.into())?
+        .map(|version| (catalog, version)))
 }
 
 impl TreeNode {

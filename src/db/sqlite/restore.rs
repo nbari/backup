@@ -2,7 +2,7 @@
 
 use super::{
     OTHER_COLUMNS, RESTORE_COLUMNS, RestoreAttributes, RestoreSnapshot, Special, SqliteCatalog,
-    completed_version_in, joined_path, other_entries, other_entry, path_bytes,
+    history::VersionRequest, joined_path, other_entries, other_entry, path_bytes,
     restore_entries_with, restore_entry, subtree_bounds,
 };
 use crate::{
@@ -52,19 +52,12 @@ impl SqliteCatalog {
     pub(crate) fn restore_snapshot(
         &self,
         name: &str,
-        requested: Option<i64>,
+        requested: impl Into<VersionRequest>,
         target: Option<(&ViewTarget, Reading)>,
     ) -> Result<Option<RestoreSnapshot>> {
         let conn = self.pool.get()?;
         let tx = conn.unchecked_transaction()?;
-        let version = match requested {
-            Some(id) => Some(completed_version_in(&tx, name, id)?),
-            None => tx.query_row(
-                "SELECT MAX(version_id) FROM Versions WHERE completed_at IS NOT NULL",
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            )?,
-        };
+        let version = requested.into().resolve(&tx, name)?;
         let mut selected = version
             .map(|version| {
                 let name_of_system: String = tx.query_row(

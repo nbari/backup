@@ -8,10 +8,10 @@ use crate::{
         },
         globals::GlobalArgs,
     },
-    db::sqlite::{DestinationSeal, ViewEntry},
+    db::sqlite::{DestinationSeal, ViewEntry, history::VersionRequest},
     engine::view::{
         Reading, Snapshot, ViewTarget, build_tree, load_snapshot, parse_target, render_lines,
-        resolve_entry, snapshot_in, version_in, version_seals,
+        resolve_entry, snapshot_in, version_seals,
     },
     utils::format::escaped_path,
 };
@@ -130,9 +130,11 @@ fn print_published(
     name: &str,
     depth: usize,
     target: Option<&ViewTarget>,
-    (version, reading): (Option<i64>, Reading),
+    (version, reading): (VersionRequest, Reading),
 ) -> Result<()> {
-    let version = version_in(&backup.catalog, name, version)?
+    let version = backup
+        .catalog
+        .selected_version(name, &version)?
         .context("The published catalog has no completed version")?;
     if let Some(warning) = backup.version_notice(version)? {
         let _ = writeln!(io::stderr(), "{warning}");
@@ -158,7 +160,7 @@ fn list_tree(
     out: &mut Output,
     globals: &GlobalArgs,
     name: &str,
-    version: Option<i64>,
+    version: VersionRequest,
     depth: usize,
     root: Option<(&Path, Reading)>,
 ) -> Result<()> {
@@ -259,7 +261,7 @@ fn show_file(
     out: &mut Output,
     globals: &GlobalArgs,
     name: &str,
-    version: Option<i64>,
+    version: VersionRequest,
     id: i64,
 ) -> Result<()> {
     let Some((resolved_version, entry)) = resolve_entry(&globals.home, name, version, id)? else {

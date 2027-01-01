@@ -593,8 +593,9 @@ fn witnessed(seen: &Witnessed, generation: u64) -> String {
             format!("generation {generation} in conflicting or newer writer term {term}")
         }
         Witnessed::RolledBack { found, floor } => format!(
-            "ROLLED BACK: it holds {}, below generation {floor} this catalog knows of there \
-             (the next run refuses it)",
+            "UNKNOWN: it holds {}, below generation {floor} on record there. \
+             The recorded head may be missing or replaced. Check the destination and its head \
+             history before writing. The next run refuses it.",
             found.map_or_else(|| "no head".to_string(), |found| format!("head {found}"))
         ),
         Witnessed::Replaced(replaced) => format!(
@@ -1010,7 +1011,7 @@ mod tests {
         assert!(
             lines
                 .first()
-                .is_some_and(|line| line.starts_with("Warning: /mnt/b: ROLLED BACK")),
+                .is_some_and(|line| line.starts_with("Warning: /mnt/b: UNKNOWN:")),
             "{warned}"
         );
         assert!(
@@ -1050,8 +1051,9 @@ mod tests {
         let warned = String::from_utf8(err)?;
         assert_eq!(
             warned,
-            "Warning: /mnt/c: ROLLED BACK: it holds no head, below generation 1 this catalog \
-             knows of there (the next run refuses it)\n",
+            "Warning: /mnt/c: UNKNOWN: it holds no head, below generation 1 on record there. \
+             The recorded head may be missing or replaced. Check the destination and its head \
+             history before writing. The next run refuses it.\n",
         );
 
         let mut err = Vec::new();
@@ -1237,7 +1239,7 @@ mod tests {
                 },
                 42
             )
-            .starts_with("ROLLED BACK: it holds head 38, below generation 41")
+            .starts_with("UNKNOWN: it holds head 38, below generation 41")
         );
     }
 }

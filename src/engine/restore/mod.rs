@@ -194,7 +194,7 @@ pub fn select_as(
     config_dir: &Path,
     name: &str,
     target: Option<&OsStr>,
-    version: Option<i64>,
+    version: impl Into<crate::db::sqlite::history::VersionRequest>,
     reading: Reading,
 ) -> Result<Option<Selection>> {
     let db_file = config_dir.join(format!("{name}.db"));
@@ -212,7 +212,7 @@ pub(crate) fn select_in(
     config_dir: &Path,
     name: &str,
     target: Option<&OsStr>,
-    version: Option<i64>,
+    version: impl Into<crate::db::sqlite::history::VersionRequest>,
     reading: Reading,
 ) -> Result<Option<Selection>> {
     let target = target.map(parse_target).transpose()?;

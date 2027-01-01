@@ -378,7 +378,7 @@ CREATE TABLE Versions (
             as_of INTEGER,
             label TEXT CHECK (length(CAST(label AS BLOB)) BETWEEN 1 AND 200),
             pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
-            system TEXT NOT NULL DEFAULT 'linux' CHECK (system IN ('linux', 'freebsd', 'macos')),
+            system TEXT NOT NULL CHECK (system IN ('linux', 'freebsd', 'macos')),
             files_read INTEGER NOT NULL DEFAULT 0 CHECK (files_read >= 0),
             files_carried INTEGER NOT NULL DEFAULT 0 CHECK (files_carried >= 0),
             files_unread INTEGER NOT NULL DEFAULT 0 CHECK (files_unread >= 0),

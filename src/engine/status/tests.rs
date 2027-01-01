@@ -310,6 +310,7 @@ async fn a_destination_left_behind_is_named_with_what_it_lacks() -> Result<()> {
             name: "t".into(),
             json: true,
             max_age: None,
+            max_read_age: None,
             allow_behind: None,
         },
         &globals,
@@ -387,6 +388,83 @@ async fn a_pending_publication_is_told() -> Result<()> {
             destination.label()
         )]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn max_read_age_checks_each_copy_from_storage_until_read() -> Result<()> {
+    let backup = Backup::new(2)?;
+    fs::write(backup.src.join("a"), b"aging")?;
+    backup.run().await?;
+    let db = Connection::open(backup.cfg.join("t.db"))?;
+    let now = backup.completed_at()?;
+    db.execute("UPDATE PackCopies SET uploaded_at=?1", [now - 61])?;
+    db.execute(
+        "INSERT OR REPLACE INTO PackReads SELECT dest_id,pack_id,?1 FROM PackCopies
+                WHERE dest_id=(SELECT min(dest_id) FROM PackCopies)",
+        [now - 60],
+    )?;
+    let check = |json: bool, time| -> Result<(bool, String)> {
+        let mut args = vec!["backup", "status", "t", "--max-read-age", "1m"];
+        if json {
+            args.push("--json");
+        }
+        let matches = crate::cli::commands::new(backup.cfg.clone()).try_get_matches_from(args)?;
+        let action = crate::cli::dispatch::handler(&matches)?;
+        let mut out = Vec::new();
+        let result = crate::cli::actions::status::handle_to(
+            action,
+            &GlobalArgs::new(&backup.cfg, false),
+            time,
+            &mut out,
+        );
+        if let Err(error) = &result {
+            assert_eq!(exit::status(error), exit::FAILURE);
+        }
+        Ok((result.is_ok(), String::from_utf8(out)?))
+    };
+    assert!(backup.status(now, None)?.ok());
+    let (ok, body) = check(true, now)?;
+    assert!(!ok);
+    let report: Value = serde_json::from_str(&body)?;
+    assert_eq!(
+        report.pointer("/destinations/0/read_age/ok"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        report.pointer("/destinations/1/read_age/seconds"),
+        Some(&json!(61))
+    );
+    assert_eq!(
+        report.pointer("/destinations/1/read_age/ok"),
+        Some(&json!(false))
+    );
+    assert_eq!(report.get("ok"), Some(&json!(false)));
+    let (ok, text) = check(false, now)?;
+    assert!(
+        !ok && text.contains("disk-1") && text.contains("1m 1s"),
+        "{text}"
+    );
+    db.execute("UPDATE PackCopies SET uploaded_at=NULL", [])?;
+    assert!(check(false, now)?.1.contains("unknown storage date"));
+    db.execute(
+        "INSERT OR REPLACE INTO PackReads SELECT dest_id,pack_id,?1 FROM PackCopies",
+        [now],
+    )?;
+    assert!(check(true, now + 60)?.0);
+    assert!(!check(false, now + 61)?.0);
+    // A full check reads only counted packs: one that waits for its delete,
+    // under a lock for weeks, must not keep an alarm that no check can end.
+    db.execute("DELETE FROM PackReads", [])?;
+    db.execute("UPDATE PackCopies SET uploaded_at=NULL", [])?;
+    for state in ["retiring", "deleted"] {
+        db.execute(
+            "UPDATE PackCopies SET state=?1, retired_gen=recorded_gen",
+            [state],
+        )?;
+        let (_, text) = check(false, now)?;
+        assert!(!text.contains("unknown storage date"), "{state}: {text}");
+    }
     Ok(())
 }
 
@@ -897,7 +975,7 @@ fn expected_destination_details(object: &mut serde_json::Map<String, Value>) -> 
         .and_then(Value::as_array_mut)
         .context("destinations")?;
     assert_eq!(destinations.len(), 3);
-    for (dest, packs_never_read) in destinations.iter_mut().zip([3, 1, 0]) {
+    for (dest, packs_never_read) in destinations.iter_mut().zip([2, 1, 0]) {
         let dest = dest.as_object_mut().context("destination")?;
         let capacity = if dest.get("kind") == Some(&json!("s3")) {
             crate::engine::capacity::Capacity::s3(Some(0), None, None)
@@ -967,6 +1045,7 @@ fn quiet_leaves_the_text_out_and_keeps_the_verdict() -> Result<()> {
                 name: "t".into(),
                 json,
                 max_age: None,
+                max_read_age: None,
                 allow_behind: None,
             },
             &quiet,
@@ -1040,6 +1119,7 @@ fn text_escapes_control_characters() -> Result<()> {
             name: "t".into(),
             json: false,
             max_age: None,
+            max_read_age: None,
             allow_behind: None,
         },
         &GlobalArgs::new(root.path(), true),

@@ -34,6 +34,21 @@ fn content(catalog: &SqliteCatalog, text: &str) -> Result<ContentId> {
 }
 
 #[test]
+fn a_version_requires_its_system() -> Result<()> {
+    let (_dir, catalog) = catalog()?;
+    let db = Connection::open(catalog.db_path())?;
+    let error = db
+        .execute(
+            "INSERT INTO Versions(created_gen,needs_gen) VALUES(1,1)",
+            [],
+        )
+        .err()
+        .context("missing system was accepted")?;
+    assert!(error.to_string().contains("Versions.system"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn the_checker_refuses_a_missing_destination_attempt() -> Result<()> {
     let (_dir, catalog) = catalog()?;
     let db = Connection::open(catalog.db_path())?;

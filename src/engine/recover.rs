@@ -674,8 +674,8 @@ pub enum Witnessed {
     Newer(u64),
     /// A different, equally ranked certificate, or a newer term.
     OtherTerm { term: u32, generation: u64 },
-    /// Below what the catalog knows of it (`found`: none, no head): it was
-    /// rolled back, and the next run refuses it.
+    /// Below its own floor (`found`: none, no head). The witness comparison
+    /// cannot tell a missing head from a replacement. The next run refuses it.
     RolledBack { found: Option<u64>, floor: u64 },
     /// Another head at the generation the catalog knows of it.
     Replaced(u64),

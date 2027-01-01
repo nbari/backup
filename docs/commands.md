@@ -190,7 +190,8 @@ listing (`7` or `'#7'`, in quotes).
 
 | Option | Default | What it does |
 |---|---|---|
-| `--version VERSION` | the latest | The version to look at. |
+| `--version VERSION` | the latest | The version number to look at. |
+| `--version-label TEXT` | | Select by exact label instead of `--version`. Even `12` is a label here. An unknown label lists up to 20 known labels, newest first. |
 | `-d`, `--depth LEVELS` | `2` | How many levels to show. `0` shows the whole tree. |
 | `--literal` | off | Takes the path byte for byte. Without it, a path works both as it is and as a listing writes it (`\xNN`, `\\`), and one that could be either is refused. |
 | `--from DESTINATION` | local catalog | Fetch and check a published catalog as in `recover`, then use it from private scratch. |
@@ -205,7 +206,9 @@ listing (`7` or `'#7'`, in quotes).
 Status reports each destination's oldest recorded full pack read and the
 count of packs without one. With `--json`, these are `oldest_full_read_unix`
 and `packs_never_read`. A read-only verify records its dates for the next
-writer to import.
+writer to import. With `--max-read-age`, each destination also has a
+`read_age` object with `seconds`, `limit_seconds` and `ok`. The age is null
+for no packs (ok) or an unknown storage date on an unread copy (not ok).
 
 Reports from the catalog whether every destination seals the latest version
 and whether any conditions prevent an ok result. A torn file in the latest
@@ -225,6 +228,7 @@ backup status mybackup --max-age 36h
 |---|---|---|
 | `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Requires a configured S3 destination number. Repeatable once per destination. Applies to this invocation. |
 | `--max-age DURATION` | no limit | Not ok when the latest version completed longer ago. |
+| `--max-read-age DURATION` | no limit | Check each destination. Exit 1 if any pack copy was last read in full longer ago, or was never read in full and was stored longer ago or has no storage date. Use `s`, `m`, `h`, `d` or `w`, as for `--max-age`. |
 | `--allow-behind DURATION` | none | A destination may lack the latest version while the newest one it seals is no older than this and another destination seals the latest. Other trouble still counts. For rotated disks. |
 | `--losses` | off | List every kept version and path with a given-up chunk in its contents or attributes. Each hard-link name counts separately. Marks paths in later versions as affected after the acceptance. Adds `losses` and `loss_count` to JSON, with `after_acceptance: true` on those paths. Does not change the exit status. |
 | `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read; with `--losses`, an error in the middle of the list can leave an incomplete object. |
@@ -307,7 +311,8 @@ stops the stream has an accepted loss.
 | `--at-least GENERATION` | none | Refuse older catalogs. A catalog that reaches this generation needs no typed confirmation. Requires `--from`. |
 | `--exactly CODE` | none | Use only the catalog named by a code from `run` or `verify`, with no typed confirmation. Requires `--from`. Conflicts with `--generation` and `--at-least`. |
 | `--reference REFERENCE` | founding phrase | Use an added recipient's reference and phrase. Requires `--from`. |
-| `--version VERSION` | the latest | The version to restore from. |
+| `--version VERSION` | the latest | The version number to restore from. |
+| `--version-label TEXT` | | Restore by exact label instead of `--version`. Even `12` is a label here. An unknown label lists up to 20 known labels, newest first. |
 | `--overwrite` | off | Replaces files, links and pipes that exist, and gives directories that exist their recorded attributes. A directory is never replaced by a file. Without it nothing is replaced, but a directory that exists and is part of the restore can get its recorded attributes, or narrower permissions. |
 | `--wider-modes` | off | Goes on where others may get more access than on record: on a volume that keeps no permissions (FAT), or below a directory that already gives more. Such entries are reported. |
 | `--literal` | off | Takes the path byte for byte, as for `view`. |

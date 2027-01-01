@@ -19,6 +19,9 @@ pub fn command() -> Command {
              acknowledged), the latest version has no torn files, unreadable paths or missing source mounts, \
              it is not dated more than five minutes ahead of the clock, \
              and, with --max-age, it completed no longer ago than that.\n\n\
+             With --max-read-age, each pack copy must have been read in full within the \
+             limit. For a copy never read in full, the limit starts when it was stored. \
+             An unknown storage date then fails the check.\n\n\
              A rotated disk that is away does not seal the latest version: with \
              --allow-behind, a destination (enrolled and not detached, a disk or an S3 \
              one) that does not seal it is no reason while the newest version it seals \
@@ -64,6 +67,13 @@ pub fn command() -> Command {
                 .long("max-age")
                 .value_name("DURATION")
                 .help("Not ok when the latest version completed longer ago (s, m, h, d, or w)")
+                .value_parser(validators::duration),
+        )
+        .arg(
+            Arg::new("max-read-age")
+                .long("max-read-age")
+                .value_name("DURATION")
+                .help("Limit time since each pack's last full read, or storage if never read (s, m, h, d, or w)")
                 .value_parser(validators::duration),
         )
         .arg(super::validators::s3_limit())

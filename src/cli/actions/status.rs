@@ -36,6 +36,7 @@ pub(crate) fn handle_to(
         json,
         losses,
         max_age,
+        max_read_age,
         allow_behind,
         s3_limits,
     } = action
@@ -64,7 +65,7 @@ pub(crate) fn handle_to(
         count += 1;
         Ok(())
     };
-    let report = status::status_with_losses(
+    let mut report = status::status_with_losses(
         &globals.home,
         &name,
         now,
@@ -73,6 +74,9 @@ pub(crate) fn handle_to(
         &s3_limits,
         (losses && (json || !globals.quiet)).then_some(&mut write_loss),
     )?;
+    if let Some(limit) = max_read_age {
+        report.check_read_age(now, limit);
+    }
     for warning in &report.size_limit_warnings {
         let _ = writeln!(io::stderr(), "Warning: {warning}");
     }

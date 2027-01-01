@@ -97,6 +97,9 @@ pub struct DestinationStatus {
     pub conflicts: Tally,
     pub oldest_full_read: Option<i64>,
     pub packs_never_read: u64,
+    /// Earliest full read or, for an unread copy, its upload. None for an
+    /// empty destination or if even one unread copy lacks an upload date.
+    pub(crate) oldest_read_or_upload: Option<i64>,
     pub publication: Publication,
     pub deletes: Deletes,
     /// The explicit Object Lock retention recorded for an S3 destination;
@@ -153,15 +156,19 @@ fn read_destinations(
         let seal = seals.iter().find(|seal| seal.dest_id == dest_id);
         let holds_latest = seal.is_some_and(|seal| seal.held_at.is_some());
         let (packs, retiring) = tallies(conn, COPIES, dest_id)?;
-        let (oldest_full_read, never): (Option<i64>, i64) = conn
-            .prepare_cached(
-                "SELECT min(r.read_at), count(*) FILTER (WHERE r.read_at IS NULL)
+        let (oldest_full_read, never, oldest_read_or_upload): (Option<i64>, i64, Option<i64>) =
+            conn.prepare_cached(
+                "SELECT min(r.read_at), count(*) FILTER (WHERE r.read_at IS NULL),
+                    CASE WHEN count(*) = count(coalesce(r.read_at, pc.uploaded_at))
+                         THEN min(coalesce(r.read_at, pc.uploaded_at)) END
                  FROM PackCopies AS pc
                  LEFT JOIN PackReads AS r ON r.dest_id = pc.dest_id AND r.pack_id = pc.pack_id
                    AND r.read_at <= ?2
-                 WHERE pc.dest_id = ?1 AND pc.state != 'deleted'",
+                 WHERE pc.dest_id = ?1 AND pc.state IN ('uploaded', 'verified')",
             )?
-            .query_one(params![dest_id, now], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            .query_one(params![dest_id, now], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
         let (unconfirmed_writes, conflicts) = tallies(conn, WRITES, dest_id)?;
         let deletes = match &ident {
             Some(ident) => deletes(conn, ident, now)?,
@@ -188,6 +195,7 @@ fn read_destinations(
             unconfirmed_writes,
             conflicts,
             oldest_full_read,
+            oldest_read_or_upload,
             packs_never_read: u64::try_from(never)?,
             publication,
             deletes,

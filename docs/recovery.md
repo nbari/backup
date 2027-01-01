@@ -106,8 +106,12 @@ then take one of the catalogs: recover from that destination (`--from`), or
 take this one with `--generation`, which takes that side knowingly. One that
 cannot be reached, holds nothing of the backup, does not authenticate or gives
 no answer within 30 seconds is shown as not checked (a fresh host usually
-lacks the old disks). One below what the recovered catalog knows of it
-(rolled back), or with another head at that generation (replaced), does not
+lacks the old disks). A disk that was away can hold an older generation
+without falling below its own last recorded generation. If it falls below
+that record, the witness check cannot tell whether the recorded head is
+missing or replaced (`UNKNOWN`). Check the disk or bucket and its head
+history. A destination below its own record, or with another head at that
+generation (replaced), does not
 refuse the recovery, and is told on standard error, also with `-q`, before
 any refusal; the next run refuses it. One found so only in the look after
 the answer is told there too, whether the catalog is then installed or not
@@ -153,7 +157,7 @@ these cases.
   head that does not authenticate (and no newer one after it), or the
   catalog went on to a newer head more than three times during the recovery.
 
-A witness that became rolled back or replaced meanwhile is told, and does not
+A witness that fell below its own record or was replaced meanwhile is told, and does not
 refuse; one that cannot be checked any more is not checked, as before the
 question. These looks are observations at different times: there is no
 single view of the stores and the local install at once, and a head
