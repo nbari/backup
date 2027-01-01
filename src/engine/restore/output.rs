@@ -1722,6 +1722,8 @@ impl Output {
                 // One whose mode cannot be read is taken as wider.
                 let wider = fstat(directory).map_or(true, |now| {
                     let asked = mode_for(attributes, now.st_uid, now.st_gid);
+                    let asked =
+                        metadata.mode_without_acl(directory.as_fd(), attributes, &now, asked);
                     matches!(
                         given(&now, asked, (attributes.uid, attributes.gid)),
                         Given::Wider(_)

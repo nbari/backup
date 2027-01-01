@@ -181,8 +181,11 @@ new directories and overwritten ones, POSIX ACLs take priority when plain attrib
 and ACLs cannot both fit.
 
 Without `--overwrite`, the POSIX path fills missing directory attributes
-and ACLs and keeps existing ones. A kept, unknown or unconfirmed access ACL
-limits group and other bits to the intersection of found and recorded modes. If
+and ACLs and keeps existing ones. A kept or unconfirmed access ACL
+limits group and other bits to the intersection of found and recorded modes.
+Where the record had, or may have had, an access ACL that is not on the entry
+(carried, unknown, unreadable, of another system), `mode_without_acl` leaves
+only the owner's bits, for an entry that is new, filled or overwritten alike. If
 it gives anybody more than the record, it is kept but closed to all but the
 owner, from preparation on. Who is in which group is not known, so a named user
 or group counts as a member of all that could matter.
@@ -200,8 +203,8 @@ differences are notices. A readable access ACL is a further
 refusal only if it grants more effective access through the mask than a known
 recorded ACL or the recorded mode for known absence. Compare named users and
 groups, the owner, the owning group and others, honoring recorded named
-denials. Never-read, unknown and unsupported
-ACLs use only the mode check. A refusal due to ACL grants says so.
+denials. Never-read ACLs use only the mode check. A lost, unknown or
+unsupported one counts as owner-only there. A refusal due to ACL grants says so.
 An existing NFSv4 or macOS list with the recorded bytes, owner and group is
 kept without `--overwrite`. macOS checks the mode separately. A different
 whole list refuses admission. A macOS list of denials is treated as absent

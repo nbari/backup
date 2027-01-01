@@ -36,6 +36,11 @@ terminal. A prune that needs the words and cannot ask for them deletes no old
 catalogs there, says so and exits 1. One that removes versions publishes
 the catalog itself, and may need no words.
 
+After a recovery from another destination, an R2 bucket can hold an old catalog
+whose contents the recovered record does not list. Prune then needs the words
+once more, also after two publications: run it once at a terminal. Until then no
+old catalog goes there, and no pack anywhere.
+
 Live JSON includes `selection` once it has a preview, with
 `removed_versions`, `oldest_kept_version`, `estimated_pack_bytes_freed_sum`
 and `destinations`. Each destination gives `estimated_pack_bytes_freed`
@@ -75,7 +80,8 @@ prune needs a listing from this invocation that shows a counted pack, at its
 exact size, for everything the kept versions need there. This holds for new
 deletes and for those an earlier prune left, with and without `--sizes-only`.
 It takes one listing per destination and reads no pack; a listing that prune
-already made is used again. If a pack is missing or has another size, prune
+already made is used again, but not when prune repeats its cleanup after
+another publication. If a pack is missing or has another size, prune
 deletes nothing at that destination and no pack anywhere, and shows the
 affected versions and paths. A copy goes off record only when the destination
 confirms that it is gone. If the listing fails, everything stays as it is, on

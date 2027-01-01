@@ -119,7 +119,7 @@ async fn a_returned_disk_restores_loss_credit_only_for_an_intact_pack() -> Resul
     *damaged.last_mut().context("Empty pack")? ^= 1;
     fs::write(&path, damaged)?;
     let lock = Arc::new(CatalogLock::try_acquire(&fixture.base, "working")?);
-    let probe = || crate::engine::write::probe_losses(&fixture.catalog, lock.clone());
+    let probe = || crate::engine::write::probe_losses(&fixture.catalog, lock.clone(), &[]);
     assert!(!Box::pin(probe()).await?);
     assert!(fixture.catalog.any_prune_loss()?);
     fs::write(&path, bytes)?;

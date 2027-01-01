@@ -169,6 +169,72 @@ async fn a_reader_reads_the_publication_that_removed_another() -> Result<()> {
     Ok(())
 }
 
+/// Where `status` says a publication is owed, and where a check says that the
+/// catalog there is from before a removal.
+async fn owed_at(fx: &Fixture) -> Result<(Vec<bool>, Vec<bool>)> {
+    let status = crate::engine::status::status(&fx.cfg, "t", 1_800_000_000, None, None)?;
+    let doc: serde_json::Value = serde_json::from_str(&status.json()?)?;
+    let report = verify(&fx.cfg, "t", None).await?;
+    let told = |index: usize| {
+        let name = fx.dests.get(index).map(|dest| dest.display().to_string());
+        report.troubles.iter().any(|told| {
+            name.as_ref().is_some_and(|name| told.contains(name)) && told.contains("was removed")
+        })
+    };
+    let owed = |index: usize| {
+        doc.pointer(&format!("/destinations/{index}/catalog/publication_owed"))
+            == Some(&serde_json::Value::Bool(true))
+    };
+    let all = 0..fx.dests.len();
+    Ok((all.clone().map(owed).collect(), all.map(told).collect()))
+}
+
+/// A newest head of the older epoch still opens for the removed person. That
+/// is owed, though no version and no copy is: `status` and a check tell it,
+/// and a repair publishes.
+#[tokio::test]
+async fn a_head_of_the_epoch_before_a_removal_is_owed_a_publication() -> Result<()> {
+    for role in [Role::Reader, Role::CoOwner] {
+        for stopped in [false, true] {
+            let case = format!("{role:?}, stopped {stopped}");
+            let fx = Fixture::new().await?;
+            let reference = fx.catalog()?.backup_id()?.to_reference_text()?;
+            let string = match role {
+                Role::Reader => add_reader(&fx, PHRASE_C)?,
+                Role::CoOwner => fx.add(PHRASE_C, &fx.phrase)?.string,
+            };
+            fx.run().await?;
+            assert_eq!(owed_at(&fx).await?, (vec![false; 2], vec![false; 2]));
+            let owed = if stopped {
+                STOP_AT.set(Some(Stop::Removing));
+                refused(
+                    remove((&fx.cfg, "t"), &string, given(&fx.phrase)),
+                    "stopped at Removing",
+                )?;
+                vec![true, true]
+            } else {
+                let away = fx.tmp.path().join("away");
+                fs::rename(fx.dest(1)?, &away)?;
+                remove((&fx.cfg, "t"), &string, given(&fx.phrase))?;
+                fs::rename(&away, fx.dest(1)?)?;
+                vec![false, true]
+            };
+            assert!(has_slot_for(&fx.newest_head(1)?, PHRASE_C, &reference)?);
+            assert_eq!(owed_at(&fx).await?, (owed.clone(), owed), "{case}");
+
+            let lock = CatalogLock::try_acquire(&fx.cfg, "t")?;
+            verify(&fx.cfg, "t", Some(lock)).await?;
+            for index in 0..2 {
+                let head = fx.newest_head(index)?;
+                assert!(!has_slot_for(&head, PHRASE_C, &reference)?, "{case}");
+            }
+            assert_eq!(standing(&fx.cfg, PHRASE_C)?, None, "{case}");
+            assert_eq!(owed_at(&fx).await?, (vec![false; 2], vec![false; 2]));
+        }
+    }
+    Ok(())
+}
+
 /// A disk that was away during the removal still has only the older epoch:
 /// the removal stays open until that disk has a publication of the new one.
 #[tokio::test]

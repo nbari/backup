@@ -158,17 +158,91 @@ impl Proof {
         at: &Outlet<'_>,
         h: Head,
     ) -> Result<()> {
-        let name = h.name.to_string();
-        let mut add = db.prepare_cached("INSERT INTO Objects VALUES(?,?,?,?)")?;
         catalog.prune_objects(at.dest_id, h.name, h.manifest, |object| {
-            let (kind, d) = match object {
-                ObjectKey::CatalogManifest(d) => ("manifest", d),
-                ObjectKey::CatalogPiece(d) => ("piece", d),
-                _ => anyhow::bail!("Invalid catalog object"),
-            };
-            add.execute(params![name, kind, d.hash, i64::try_from(d.len)?])?;
-            Ok(())
+            Self::cover(db, h, &object)
         })
+    }
+    fn cover(db: &Connection, h: Head, object: &ObjectKey) -> Result<()> {
+        let (kind, d) = Self::catalog_object(object)?;
+        db.prepare_cached("INSERT INTO Objects VALUES(?,?,?,?)")?
+            .execute(params![
+                h.name.to_string(),
+                kind,
+                d.hash,
+                i64::try_from(d.len)?
+            ])?;
+        Ok(())
+    }
+    fn catalog_object(object: &ObjectKey) -> Result<(&'static str, BlobDigest)> {
+        match object {
+            ObjectKey::CatalogManifest(d) => Ok(("manifest", *d)),
+            ObjectKey::CatalogPiece(d) => Ok(("piece", *d)),
+            _ => anyhow::bail!("Invalid catalog object"),
+        }
+    }
+    /// What the catalog of an old head needs, from the record. A recovery
+    /// brings no record of the head it was taken from at another destination:
+    /// where there is none, and the head is proved to be on the line, its own
+    /// manifest tells it, read by the digest in the head.
+    async fn closure(
+        &self,
+        site: &crate::engine::format1::Destination,
+        ctx: &PruneContext<'_>,
+        catalog: &SqliteCatalog,
+        at: &Outlet<'_>,
+        h: Head,
+    ) -> Result<Vec<ObjectKey>> {
+        let mut objects = Vec::new();
+        let Err(unrecorded) = catalog.prune_objects(at.dest_id, h.name, h.manifest, |key| {
+            objects.push(key);
+            Ok(())
+        }) else {
+            return Ok(objects);
+        };
+        if !h.ancestor || catalog.prune_manifest_recorded(at.dest_id, h.name.generation.get())? {
+            return Err(unrecorded);
+        }
+        let selected = Self::select(site, h).await?;
+        let credential = Self::credential(ctx, h).with_context(|| {
+            format!(
+                "The manifest of {} is not on record here. Prune once at a terminal: the \
+                 recovery words open it",
+                h.name
+            )
+        })?;
+        let pieces = Box::pin(site.manifest_pieces(&selected, credential, ctx.scratch.directory()))
+            .await?
+            .with_context(|| format!("The manifest of {} is missing or damaged", h.name))?;
+        Ok(std::iter::once(ObjectKey::CatalogManifest(h.manifest))
+            .chain(pieces.into_iter().map(ObjectKey::CatalogPiece))
+            .collect())
+    }
+    /// The head as it is there now: the one that was judged.
+    async fn select(
+        site: &crate::engine::format1::Destination,
+        h: Head,
+    ) -> Result<crate::engine::format1::HeadSelection> {
+        let code = CatalogCode::new(h.name.generation, h.commitment.as_bytes())?;
+        let selected = site
+            .exactly(Authority::Public, &code, |_| {})
+            .await?
+            .head
+            .context("Retained head is missing")?;
+        ensure!(
+            selected.name() == h.name.to_string()
+                && blake3::hash(selected.bytes()).as_bytes() == &h.digest,
+            "Retained head changed"
+        );
+        Ok(selected)
+    }
+    /// What opens the catalog of `h`: a writer opens those of its own term.
+    fn credential<'a>(ctx: &'a PruneContext<'_>, h: Head) -> Result<ReadCredential<'a>> {
+        if h.name.directory.term == ctx.key.term() {
+            return Ok(ReadCredential::Writer(ctx.key));
+        }
+        ctx.prior
+            .context(super::EARLIER_TERM)?
+            .read(&ctx.recorder.lock.read_catalog()?, ctx.name)
     }
     fn object(row: &rusqlite::Row<'_>) -> Result<(ObjectKey, BlobDigest)> {
         let d = BlobDigest {
@@ -234,27 +308,10 @@ impl Proof {
         ctx: &PruneContext<'_>,
         h: Head,
     ) -> Result<crate::format1::image::ImagePair> {
-        let code = CatalogCode::new(h.name.generation, h.commitment.as_bytes())?;
-        let selected = site
-            .exactly(Authority::Public, &code, |_| {})
-            .await?
-            .head
-            .context("Retained head is missing")?;
-        ensure!(
-            selected.name() == h.name.to_string()
-                && blake3::hash(selected.bytes()).as_bytes() == &h.digest,
-            "Retained head changed"
-        );
-        let descriptor = if h.name.directory.term == ctx.key.term() {
-            ReadCredential::Writer(ctx.key)
-        } else {
-            ctx.prior
-                .context(super::EARLIER_TERM)?
-                .read(&ctx.recorder.lock.read_catalog()?, ctx.name)?
-        };
+        let selected = Self::select(site, h).await?;
         let opened = Box::pin(site.open_catalog_for_prune(
             &selected,
-            descriptor,
+            Self::credential(ctx, h)?,
             ctx.scratch.directory(),
             &self.directory,
         ))
@@ -366,6 +423,8 @@ impl Proof {
     /// objects the pair no longer needs are read here.
     async fn check_older(
         &self,
+        site: &crate::engine::format1::Destination,
+        ctx: &PruneContext<'_>,
         catalog: &SqliteCatalog,
         at: &Outlet<'_>,
         older: u64,
@@ -378,7 +437,11 @@ impl Proof {
             }
             for h in page {
                 after = h.name.generation.get();
-                self.check_closure(catalog, at, h).await.with_context(|| {
+                let proved = async {
+                    let objects = self.closure(site, ctx, catalog, at, h).await?;
+                    self.check_closure(at, objects).await
+                };
+                proved.await.with_context(|| {
                     format!(
                         "no old head is deleted here: a bucket lock may keep {}, \
                          whose catalog is not proved",
@@ -388,18 +451,9 @@ impl Proof {
             }
         }
     }
-    async fn check_closure(&self, catalog: &SqliteCatalog, at: &Outlet<'_>, h: Head) -> Result<()> {
-        let mut objects = Vec::new();
-        catalog.prune_objects(at.dest_id, h.name, h.manifest, |key| {
-            objects.push(key);
-            Ok(())
-        })?;
+    async fn check_closure(&self, at: &Outlet<'_>, objects: Vec<ObjectKey>) -> Result<()> {
         for key in objects {
-            let (kind, digest) = match &key {
-                ObjectKey::CatalogManifest(d) => ("manifest", *d),
-                ObjectKey::CatalogPiece(d) => ("piece", *d),
-                _ => anyhow::bail!("Invalid catalog object"),
-            };
+            let (kind, digest) = Self::catalog_object(&key)?;
             if self.db()?.query_one(
                 "SELECT EXISTS(SELECT 1 FROM Checked WHERE kind=? AND hash=? AND len=?)",
                 params![kind, digest.hash, i64::try_from(digest.len)?],
@@ -437,7 +491,9 @@ impl Proof {
                 after = h.name.generation.get();
                 let key = ObjectKey::Format1Head(h.name.into());
                 if matches!(at.store,Store::S3(s) if s.locked(&key)) {
-                    Self::cover_objects(&*self.db()?, catalog, at, h)?;
+                    for object in self.closure(site, ctx, catalog, at, h).await? {
+                        Self::cover(&*self.db()?, h, &object)?;
+                    }
                     self.keep(site, ctx, at, h, false).await?;
                 }
             }
@@ -750,7 +806,7 @@ async fn clean_at(
     proof.recorded_line(&catalog, at, older)?;
     if matches!(at.store, Store::S3(s3) if s3.prunes_r2()) {
         // Also before the deletes that a stopped prune left on record.
-        Box::pin(proof.check_older(&catalog, at, older)).await?;
+        Box::pin(proof.check_older(&site, ctx, &catalog, at, older)).await?;
     }
     Box::pin(send_old(
         ctx,

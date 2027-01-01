@@ -567,6 +567,154 @@ async fn an_acl_lost_to_another_system_does_not_open_its_mask_to_the_group() -> 
     Ok(())
 }
 
+/// The catalog of `fx`, and the one that a recovery builds from its
+/// destination.
+async fn with_its_recovery(fx: &Fixture) -> Result<[PathBuf; 2]> {
+    let recovered = fx.out("recovered");
+    crate::engine::create::make_config_dir(&recovered)?;
+    crate::engine::recover::Recovery::begin(&recovered, "t")?
+        .recover(
+            &escaped_path(fx.dests.first().context("destination")?),
+            None,
+            || Ok(zeroize::Zeroizing::new(fx.phrase.clone())),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+    Ok([fx.cfg.clone(), recovered])
+}
+
+/// The groups a directory can have before it is filled: the one on record,
+/// and another one of the restorer, if there is one.
+fn groups_found() -> Result<Vec<Option<rustix::fs::Gid>>> {
+    let own = rustix::process::getegid();
+    let other = rustix::process::getgroups()?
+        .into_iter()
+        .find(|group| *group != own);
+    Ok(std::iter::once(None).chain(other.map(Some)).collect())
+}
+
+/// A directory of the restorer that is there without the ACL: the mode it was
+/// found with says nothing of the group it is given now. An ACL that was lost
+/// leaves it to its owner, as one that cannot be given does. Where none was on
+/// record it takes the mode on record.
+#[tokio::test]
+async fn a_lost_acl_does_not_leave_the_mode_found_to_the_group() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let mut wrong = Vec::new();
+    for other_system in [false, true] {
+        let fx = backup(1)?;
+        let closed = fx.src.join("closed");
+        for name in ["acl-dir", "plain-dir"] {
+            fx.put(&format!("closed/{name}/file"), name.as_bytes())?;
+            fs::set_permissions(closed.join(name), fs::Permissions::from_mode(0o750))?;
+        }
+        set(
+            &File::open(closed.join("acl-dir"))?,
+            ACCESS,
+            &closed_to_its_group(7, 5),
+        )?;
+        fx.run().await?;
+        if other_system {
+            db(&fx)?.execute_batch(
+                "UPDATE Versions SET system='freebsd';
+                 UPDATE Entries SET attrs_system=3 WHERE attrs_system IS NOT NULL;",
+            )?;
+        }
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
+        let result = fx.run().await;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
+        result?;
+
+        for (from, cfg) in with_its_recovery(&fx).await?.iter().enumerate() {
+            for group in groups_found()? {
+                for overwrite in [false, true] {
+                    let regrouped = group.is_some();
+                    let case = format!("{other_system}-{from}-{regrouped}-{overwrite}");
+                    let out = fx.out(&format!("out-{case}"));
+                    for name in ["acl-dir", "plain-dir"] {
+                        let path = fx.restored(&out, &format!("closed/{name}"));
+                        fs::create_dir_all(&path)?;
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o750))?;
+                        rustix::fs::chown(&path, None, group)?;
+                    }
+                    let options = RestoreOptions {
+                        temp_dir: None,
+                        into: out.clone(),
+                        overwrite,
+                        wider_modes: false,
+                    };
+                    for pass in 0..2 {
+                        let selection = select(cfg, "t", None, Some(2))?.context("version")?;
+                        let report = restore(selection, fx.words()?, &options).await?;
+                        assert!(report.is_complete(), "{case}: {report:#?}");
+                        for (name, expected) in [("acl-dir", 0o700), ("plain-dir", 0o750)] {
+                            let found = mode(&fx.restored(&out, &format!("closed/{name}")))?;
+                            if found != expected {
+                                wrong.push(format!("{case}, pass {pass}: {name} {found:o}"));
+                            }
+                        }
+                        assert!(
+                            report
+                                .metadata_warnings
+                                .iter()
+                                .any(|told| told.contains("access ACL could not be given")),
+                            "{case}: {report:#?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Above what is selected a directory is used as it is, or not at all: with a
+/// lost ACL, not while its mode opens it to more than its owner.
+#[tokio::test]
+async fn a_lost_acl_refuses_a_wider_directory_above_the_selection() -> Result<()> {
+    for (state, lost) in [
+        ("access_acl=3, attrs_id=NULL", true),
+        (
+            "attrs_capture=0, access_acl=0, default_acl=0, attrs_id=NULL",
+            false,
+        ),
+        ("access_acl=1, attrs_id=NULL", false),
+    ] {
+        let fx = backup(1)?;
+        fx.put("d/file", b"below")?;
+        let source = fx.src.join("d");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o750))?;
+        set(&File::open(&source)?, ACCESS, &closed_to_its_group(7, 5))?;
+        fx.run().await?;
+        db(&fx)?.execute(
+            &format!("UPDATE Entries SET {state} WHERE kind='dir' AND name=x'64'"),
+            [],
+        )?;
+        let out = fx.out("out");
+        let path = fx.restored(&out, "d");
+        fs::create_dir_all(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750))?;
+        let target = source.join("file");
+        let report = fx
+            .restore(&out, Some(target.as_os_str()), None, false)
+            .await?;
+        assert_eq!(report.is_complete(), !lost, "{state}: {report:#?}");
+        assert_eq!(path.join("file").exists(), !lost, "{state}");
+        assert_eq!(mode(&path)?, 0o750, "{state}");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        let report = fx
+            .restore(&out, Some(target.as_os_str()), None, false)
+            .await?;
+        assert!(report.is_complete(), "{state}: {report:#?}");
+        assert_eq!(fs::read(path.join("file"))?, b"below");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn unknown_acl_or_invalid_set_does_not_hold_back_content() -> Result<()> {
     let fx = backup(1)?;

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 
 use super::{
-    Destination,
+    Destination, ReadCredential,
     admission::{WriterBlocked, WriterHeads},
     stage::{self, Staged},
 };
@@ -386,8 +386,8 @@ impl Publish<'_> {
                     OwnHead::OnLine => {
                         let base = writer.catalog().db_path().parent();
                         let base = base.context("Catalog has no directory")?;
-                        match Box::pin(destination.manifest_pieces(&head, credential, base)).await?
-                        {
+                        let reader = ReadCredential::Writer(credential);
+                        match Box::pin(destination.manifest_pieces(&head, reader, base)).await? {
                             Some(pieces) => {
                                 writer.adopt_head(
                                     id,

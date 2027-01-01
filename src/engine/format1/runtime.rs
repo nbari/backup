@@ -50,7 +50,13 @@ pub(crate) async fn publish_beside(
     compact: bool,
     turned_away: Vec<(i64, PublicationStatus)>,
 ) -> Result<PublicationReport> {
-    Box::pin(crate::engine::write::probe_losses(catalog, lock.clone())).await?;
+    let skipped: Vec<i64> = turned_away.iter().map(|(id, _)| *id).collect();
+    Box::pin(crate::engine::write::probe_losses(
+        catalog,
+        lock.clone(),
+        &skipped,
+    ))
+    .await?;
     Box::pin(execute(catalog, lock, compact, false, turned_away)).await
 }
 

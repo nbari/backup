@@ -224,7 +224,7 @@ Within one schema number, fields are only added.
 | `checked` | integer or null | Credited publication objects whose check reached a definite result. Null when there was no credited publication to check or that check did not run. |
 | `issues` | object or null | Publication and marker path samples. Null when no objects were examined. |
 | `republished` | boolean or null | Whether a repair confirmed a new publication after finding a credited publication lost. Null when this was not assessed, including during read-only checks. |
-| `gap` | string or null | `lost`, `unsealed`, `unpublished_since_recovery`, `unreached`, `unsettled` or `retention_pending` when the command found a publication gap. Null otherwise. |
+| `gap` | string or null | `lost`, `unsealed`, `unpublished_since_recovery`, `unreached`, `unsettled`, `retention_pending` or `before_removal` (the newest catalog there is from before a recipient was removed) when the command found a publication gap. Null otherwise. |
 
 Each `issues` object contains `missing`, `damaged` and `unreadable` path
 samples. Paths in `issues.*.paths` name absolute filesystem paths for disk

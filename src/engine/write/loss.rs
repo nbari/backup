@@ -9,8 +9,14 @@ use crate::{
 };
 
 /// Check returned and newly added destinations before using an accepted
-/// loss. A failed probe never removes a location or a delete intent.
-pub(crate) async fn probe_losses(catalog: &SqliteCatalog, lock: Arc<CatalogLock>) -> Result<bool> {
+/// loss. A failed probe never removes a location or a delete intent. The
+/// destinations `turned_away` were refused by this command before: a pack
+/// that is back there gets no credit from it, and nothing is read there.
+pub(crate) async fn probe_losses(
+    catalog: &SqliteCatalog,
+    lock: Arc<CatalogLock>,
+    turned_away: &[i64],
+) -> Result<bool> {
     if !catalog.any_prune_loss()? {
         return Ok(false);
     }
@@ -23,7 +29,10 @@ pub(crate) async fn probe_losses(catalog: &SqliteCatalog, lock: Arc<CatalogLock>
     );
     let mut changed = false;
     for dest in catalog.destinations()? {
-        if dest.kind == DestinationKind::Detached || dest.ident.is_none() {
+        if dest.kind == DestinationKind::Detached
+            || dest.ident.is_none()
+            || turned_away.contains(&dest.id)
+        {
             continue;
         }
         let admitted = match Box::pin(format1::admit(catalog, lock.clone(), &dest)).await {

@@ -123,9 +123,9 @@ fn existing_directories_fill_only_missing_metadata_unless_overwritten() -> Resul
         (2, None, Some(&recorded), 0o700, 0o740),
         (2, Some(&recorded), Some(&recorded), 0o740, 0o740),
         (2, Some(&different), Some(&closed), 0o741, 0o700),
-        (3, Some(&different), Some(&different), 0o741, 0o740),
+        (3, Some(&different), Some(&closed), 0o741, 0o700),
         (3, None, None, 0o700, 0o700),
-        (3, None, None, 0o755, 0o740),
+        (3, None, None, 0o755, 0o700),
     ];
     for overwrite in [false, true] {
         for (state, local, kept, initial, kept_mode) in cases {
@@ -387,7 +387,7 @@ fn directory_admission_checks_effective_acl_grants_only_when_known() -> Result<(
             (2, &owning_group, true),
             (2, &named_user, true),
             (2, &masked, false),
-            (3, &other_group, false),
+            (3, &other_group, true),
         ] {
             let dir = tempfile::tempdir()?;
             fs::create_dir(dir.path().join("d"))?;
@@ -410,7 +410,7 @@ fn directory_admission_checks_effective_acl_grants_only_when_known() -> Result<(
                 refuses,
                 "{state} {overwrite} {acl:?}: {opened:?}"
             );
-            if refuses {
+            if refuses && state != 3 {
                 assert!(format!("{opened:?}").contains("access ACL"));
             }
             wanted.mode = 0o700;

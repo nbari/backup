@@ -143,7 +143,12 @@ and before any head, manifest, piece or pack delete, new or resumed
 lock, has to show a counted copy at its exact length for every live chunk of
 the kept versions at that destination. `PackListing` keeps the inventories the
 invocation makes anyway and the confirmed replacements; only a destination
-without one is listed for this. A listing that falls short is made once more
+without one is listed for this. A listing serves the pass it was made in or
+before: `PackListing::expire` ends all of them after each pass, and the
+inventory of the pack cleanup replaces the earlier one, so a repeated pass
+never relies on a listing older than what was seen since. That leaves one
+listing per destination where nothing failed or was repeated (full reads make
+their own inventories as well). A listing that falls short is made once more
 before it counts against the destination. Then that destination gets no
 archival delete, every pack stays everywhere, and the affected versions and
 paths are told. After a tip fence, a copy whose name was not listed goes off
@@ -195,7 +200,8 @@ even without a policy. A failure at one destination does not stop
 another destination from cleaning up its catalog, and neither does a refused
 publication: of a barrier, of the baseline of a new mark (the mark is not
 committed then) or of copies found again. A refused destination counts as no
-survivor. A failed proof of credit
+survivor, and is not probed for packs of accepted losses: one that is back there
+gets no credit from this prune (`probe_losses`). A failed proof of credit
 or surviving data keeps the pack deletes that depend on it pending.
 
 ## Delete Intents and Head Cleanup
@@ -235,7 +241,14 @@ stay: before the first head delete, also of a stopped prune, the recorded
 catalog objects of **every** older head are read and compared by hash
 (`Proof::check_older`; what the retained pair shares is not read again, and no
 key is needed). One that is missing, damaged, unread or not covered keeps all
-old heads there.
+old heads there. A recovery from another destination brings no manifest record
+of the head it was taken from. Where no manifest is on record for the generation
+of an old head on the line, `Proof::closure` reads the manifest by the digest in
+that head and takes the closure from it, into the scratch of the proof alone. For
+an earlier term that needs the recovery words. Disk, plain S3 and versioned
+buckets need no closure of an old head that goes, so they have no such step.
+The fence of every dispatch also refuses a head below the floor that is not on
+the recorded line (`line::check_recorded`), in every family.
 An authenticated head between the witnesses raises the publication barrier
 and gets another acknowledgment before deletion. Invalid heads stay in place.
 

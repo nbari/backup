@@ -131,6 +131,24 @@ async fn retired() -> Result<Fixture> {
     Ok(fx)
 }
 
+/// Old heads whose manifests are not on record here, after a founder took the
+/// catalog back from the disk: each goes by its version, without a closure.
+#[tokio::test]
+async fn old_heads_from_before_a_recovery_go_at_a_versioned_bucket() -> Result<()> {
+    let fx = r2::sweep::recovered_from_the_disk("mock").await?;
+    let bad = serve(&fx, |_, _| None);
+    let prefix = format!("{}/{}/heads/", fx.prefix, fx.namespace);
+    assert_eq!(objects(&shared().0, &prefix).len(), 5);
+    let mut told = String::new();
+    for round in 0..3 {
+        told = format!("{:?}", clean(&fx, round).await?);
+    }
+    assert_eq!(objects(&shared().0, &prefix).len(), 2, "{told}");
+    assert!(pending(&fx)?.is_empty(), "{told}");
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
 fn dated(seconds: u64) -> Reply {
     let until = jiff::Timestamp::try_from(clock(seconds)()).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     Reply::new(200).body(format!(

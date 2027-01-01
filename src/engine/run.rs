@@ -855,9 +855,13 @@ async fn scan_and_store(
             PublicationStatus::Acknowledged { .. } => (),
         }
     }
-    Box::pin(crate::engine::write::probe_losses(catalog, lock.clone()))
-        .await
-        .map_err(unrecorded)?;
+    Box::pin(crate::engine::write::probe_losses(
+        catalog,
+        lock.clone(),
+        &[],
+    ))
+    .await
+    .map_err(unrecorded)?;
     catalog.prepare_chunk_reuse().map_err(unrecorded)?;
     let skipped_files_log = skipped_files_log.context("Missing live skipped-files log path")?;
     start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go)

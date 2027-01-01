@@ -150,6 +150,13 @@ async fn a_failed_dispatch_stops_the_disks_after_it() -> Result<()> {
 /// head came from elsewhere.
 fn forget(backup: &Backup, generation: i64) -> Result<()> {
     let db = backup.db()?;
+    // The record goes on from the one before it, and can be published.
+    db.execute(
+        "UPDATE Format1Publications SET parent=
+             (SELECT parent FROM Format1Publications WHERE gen=?1)
+         WHERE parent=(SELECT image_commitment FROM Format1Publications WHERE gen=?1)",
+        [generation],
+    )?;
     db.execute(
         "DELETE FROM Format1PublicationHeads WHERE gen=?1",
         [generation],
@@ -210,6 +217,92 @@ async fn an_unrecorded_old_head_stops_before_the_first_delete_and_the_rule() -> 
     Ok(())
 }
 
+/// The archival objects below `namespace`.
+fn archival(namespace: &Path) -> Result<std::collections::BTreeSet<PathBuf>> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut waiting: Vec<_> = ["heads", "packs", "catalog-manifests", "catalog-pieces"]
+        .iter()
+        .map(|family| namespace.join(family))
+        .collect();
+    while let Some(directory) = waiting.pop() {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                waiting.push(path);
+            } else {
+                found.insert(path);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The unrecorded head is away at the start and comes back at any one of the
+/// scans, also at the fence right before a delete. Nothing goes after that, in
+/// no family: the head, the manifest, the pieces and the packs all wait.
+#[tokio::test]
+async fn an_unrecorded_head_that_returns_stops_every_later_delete() -> Result<()> {
+    let mut families = std::collections::BTreeSet::new();
+    for scan in 0.. {
+        let backup = with_an_unrecorded_head(1).await?;
+        let catalog = backup.catalog()?;
+        let namespace = namespace_dir(backup.disk()?)?;
+        let odd = testing::name(&catalog, 2)?.to_string();
+        let path = namespace.join(&odd);
+        let bytes = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        // The sweep leaves a young object alone.
+        for object in archival(&namespace)? {
+            fs::File::open(object)?.set_modified(
+                std::time::SystemTime::now()
+                    - crate::engine::destination::STAGING_IDLE
+                    - std::time::Duration::from_secs(60),
+            )?;
+        }
+        let start = archival(&namespace)?;
+        let there = Arc::new(std::sync::Mutex::new(None));
+        let (hits, kept, base) = (AtomicUsize::new(0), there.clone(), namespace.clone());
+        let (result, summary) = HOOK
+            .scope(
+                Box::new(move |at| {
+                    if at == Point::BeforeHeadNames && hits.fetch_add(1, Relaxed) == scan {
+                        fs::write(&path, &bytes)?;
+                        *kept.lock().map_err(|_| anyhow::anyhow!("poisoned"))? =
+                            Some(archival(&base)?);
+                    }
+                    Ok(())
+                }),
+                backup.prune(None, 2),
+            )
+            .await;
+        let told = format!("scan {scan}: {result:?} {summary:?}");
+        let there = there
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .take();
+        let after = archival(&namespace)?;
+        let Some(there) = there else {
+            result?;
+            break;
+        };
+        for gone in start.difference(&there) {
+            let family = gone.strip_prefix(&namespace)?.iter().next();
+            families.insert(family.context("family")?.to_owned());
+        }
+        let lost: Vec<_> = there.difference(&after).collect();
+        assert!(lost.is_empty(), "{lost:?} {told}");
+        assert!(result.is_err(), "{told}");
+        // The sweep has a check of its own, which gives no name.
+        assert!(
+            told.contains(&odd) || told.contains("A head outside the checked closures remains"),
+            "{told}"
+        );
+    }
+    // Each of them was deleted by then in some of the rounds.
+    assert_eq!(families.len(), 4, "{families:?}");
+    Ok(())
+}
+
 /// Such a head at one disk leaves the other one its old catalogs to clean.
 #[tokio::test]
 async fn an_unrecorded_old_head_stops_only_its_own_disk() -> Result<()> {
@@ -222,6 +315,62 @@ async fn an_unrecorded_old_head_stops_only_its_own_disk() -> Result<()> {
     assert!(result.is_err() && told.contains(&odd), "{told}");
     assert_eq!(head_files(&backup, 0)?, before, "{told}");
     assert_eq!(head_files(&backup, 1)?.len(), 2, "{told}");
+    Ok(())
+}
+
+/// A pack whose loss was accepted comes back only at the disk that the prune
+/// refused for such a head. It is not read there, and gets no credit: the loss
+/// stays accepted until a command that takes that disk in.
+#[tokio::test]
+async fn a_refused_disk_gives_no_lost_pack_back() -> Result<()> {
+    let backup = Backup::new(&[false, false])?;
+    backup.history_with_mixed_pack().await?;
+    fs::write(backup.src.join("changed"), b"four")?;
+    backup.run().await?;
+    let pack = counted_survivor_at(&backup, PackHash::from_bytes([0; 32]), 0, b"four")?;
+    let bytes = fs::read(pack_path(disk_at(&backup, 0)?, pack)?)?;
+    for index in [0, 1] {
+        fs::remove_file(pack_path(disk_at(&backup, index)?, pack)?)?;
+        backup
+            .catalog()?
+            .record_pack_lost(pack, id_at(&backup, index)?)?;
+    }
+    backup.db()?.execute(
+        "INSERT INTO LostChunks (chunk_id, accepted_at)
+         SELECT chunk_id, 1 FROM PackEntries JOIN Encodings USING (enc_id)
+         JOIN Packs USING (pack_id) WHERE hash=?1",
+        [pack.as_bytes().as_slice()],
+    )?;
+    // Both retained catalogs of each disk have the loss on record.
+    for bytes in [b"fifth".as_slice(), b"sixth!"] {
+        fs::write(backup.src.join("changed"), bytes)?;
+        backup.run().await?;
+    }
+    assert!(backup.catalog()?.any_prune_loss()?);
+    forget(&backup, 2)?;
+    let odd = testing::name(&backup.catalog()?, 2)?.to_string();
+    fs::remove_file(namespace_dir(disk_at(&backup, 1)?)?.join(&odd))?;
+    fs::write(pack_path(disk_at(&backup, 0)?, pack)?, &bytes)?;
+
+    let credited = || {
+        Ok::<i64, anyhow::Error>(backup.db()?.query_row(
+            "SELECT count(*) FROM PackCopies JOIN Packs USING (pack_id)
+             WHERE hash=?1 AND state IN ('uploaded','verified')",
+            [pack.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?)
+    };
+    let (result, summary) = backup.prune(None, 0).await;
+    let told = format!("{result:?} {summary:?}");
+    assert!(result.is_err() && told.contains(&odd), "{told}");
+    assert_eq!(credited()?, 0, "{told}");
+    assert!(backup.catalog()?.any_prune_loss()?, "{told}");
+    assert_eq!(head_files(&backup, 1)?.len(), 2, "{told}");
+
+    // A run takes the disk in, as it did before.
+    backup.run().await?;
+    assert_eq!(credited()?, 1);
+    assert!(!backup.catalog()?.any_prune_loss()?);
     Ok(())
 }
 

@@ -235,18 +235,28 @@ async fn an_uncovered_locked_head_stops_even_released_pack_deletes() -> Result<(
         .find(|at| at.target == fx.target)
         .context("R2")?;
     let ident = dest.ident.context("R2 marker")?;
+    let store = open_store(&dest, &fx.namespace, None)?;
+    let mut manifests = Vec::new();
     for intent in catalog.delete_intents_name_page(ident, None, 1000)? {
         if let ObjectKey::Format1Head(path) = intent.key {
             let name = crate::format1::object_name::HeadName::parse(path.as_str())?;
-            rusqlite::Connection::open(catalog.db_path())?.execute(
-                "DELETE FROM CatalogObjects WHERE dest_id=? AND kind='manifest' AND first_gen=?",
-                rusqlite::params![dest.id, i64::try_from(name.generation.get())?],
-            )?;
+            let (hash, len): ([u8; 32], i64) = rusqlite::Connection::open(catalog.db_path())?
+                .query_one(
+                    "DELETE FROM CatalogObjects WHERE dest_id=? AND kind='manifest'
+                     AND first_gen=? RETURNING hash,len",
+                    rusqlite::params![dest.id, i64::try_from(name.generation.get())?],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+            let len = u64::try_from(len)?;
+            let name = store.object_name(&ObjectKey::CatalogManifest(BlobDigest { len, hash }));
+            let bytes = cloud().state().objects.remove(&name);
+            manifests.push((name, bytes.context("manifest")?));
         }
     }
+    assert_ne!(manifests.len(), 0);
     drop(catalog);
 
-    // Unlock the packs but withhold the old heads' coverage.
+    // Unlock the packs but withhold the old heads' coverage, on record and there.
     answers(|request, state| state.r2_rule(request, |key| key.contains("/heads/")));
     let (result, summary) = fx.prune(None, 0).await?;
     let remote = summary
@@ -262,11 +272,12 @@ async fn an_uncovered_locked_head_stops_even_released_pack_deletes() -> Result<(
         remote
             .reasons
             .iter()
-            .any(|why| why.contains("CatalogObjects")),
+            .any(|why| why.contains("missing or damaged")),
         "{summary:?}"
     );
     assert_eq!(remaining(), 2, "{summary:?}");
     assert_eq!((remote.catalog, remote.packs), (0, 0));
+    cloud().state().objects.extend(manifests);
     // The kept version is still whole.
     deep_verify_and_restore(&fx, "after-unreadable").await
 }

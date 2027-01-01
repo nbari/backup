@@ -1332,7 +1332,8 @@ impl SqliteCatalog {
     /// a completed version this catalog has, and whose credit is below what a
     /// catalog published now would give them (a version they have no catalog
     /// of, or a copy recorded written or lost since). A retention barrier
-    /// also owes a publication until credit reaches it.
+    /// also owes a publication until credit reaches it, and the removal of a
+    /// recipient until the newest head there is of its epoch.
     ///
     /// # Errors
     /// Returns an error if the catalog cannot be read.
@@ -1340,6 +1341,17 @@ impl SqliteCatalog {
         let conn = self.pool.get()?;
         let ids = owed_publication_in(&conn)?;
         Ok(ids.into_iter().filter(|id| dest_ids.contains(id)).collect())
+    }
+
+    /// The attached destinations whose newest head is of an epoch before the
+    /// removal of a recipient ([`BEFORE_REMOVAL`]).
+    pub(crate) fn before_removal(&self) -> Result<Vec<i64>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT d.dest_id FROM Destinations AS d WHERE {BEFORE_REMOVAL} ORDER BY d.dest_id"
+        ))?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Return the targets of the configured backup destinations.
@@ -3289,11 +3301,20 @@ const OWED_GENERATION: &str = "SELECT max(
  FROM Generations
  WHERE EXISTS (SELECT 1 FROM Versions WHERE completed_at IS NOT NULL)";
 
-/// The destinations owed a catalog by [`OWED_GENERATION`] bound as `?1`.
+/// Whether the newest head of the destination `d` is of an epoch before the
+/// removal of a recipient: it still opens for that person. The removal stays
+/// on record until every attached destination has a newer head.
+const BEFORE_REMOVAL: &str = "(d.kind != 'detached' AND d.floor_gen > 0
+     AND EXISTS (SELECT 1 FROM Format1Removals AS r WHERE coalesce((
+         SELECT p.epoch FROM Format1Publications AS p WHERE p.gen = d.floor_gen), 0) < r.epoch))";
+
+/// The destinations owed a catalog by [`OWED_GENERATION`] bound as `?1`, by a
+/// retention barrier or by the removal of a recipient.
 fn owed_destinations() -> String {
     format!(
         "SELECT d.dest_id FROM DestinationState AS d
          WHERE {BARRIER_PENDING}
+            OR {BEFORE_REMOVAL}
             OR (?1 IS NOT NULL AND (d.acked_gen < ?1 OR d.publication_fresh = 1))
          ORDER BY d.dest_id"
     )

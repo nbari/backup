@@ -476,13 +476,16 @@ async fn probe_returned(
 ) -> Result<()> {
     if admitted.catalog.any_prune_loss()? {
         let catalog = SqliteCatalog::open(admitted.catalog.db_path())?;
-        if crate::engine::write::probe_losses(&catalog, publisher.recorder.lock.clone()).await? {
+        let refused: Vec<i64> = admitted.refused.iter().map(|at| at.id).collect();
+        let lock = publisher.recorder.lock.clone();
+        if crate::engine::write::probe_losses(&catalog, lock, &refused).await? {
             // A rediscovered copy can complete a version again: seal it
             // before the publication that credits it.
             let ids = catalog
                 .destinations()?
                 .iter()
                 .map(|d| d.id)
+                .filter(|id| !refused.contains(id))
                 .collect::<Vec<_>>();
             catalog.hold_complete_versions(&ids)?;
             let publication = PruneContext {
@@ -1276,7 +1279,21 @@ impl<'a> Prune<'a> {
         Ok(())
     }
 
+    /// One pass of the cleanup. A listing serves the pass it was made in or
+    /// before. What was seen in between may be newer, so the next pass lists
+    /// the packs again.
     pub(super) async fn clean_once(
+        &mut self,
+        stopped: &Troubles,
+        publications: &Troubles,
+        history: Option<&preflight::history::Gate>,
+    ) -> Result<bool> {
+        let done = Box::pin(self.pass(stopped, publications, history)).await;
+        self.listing.expire()?;
+        done
+    }
+
+    async fn pass(
         &mut self,
         stopped: &Troubles,
         publications: &Troubles,
@@ -1434,6 +1451,7 @@ impl<'a> Prune<'a> {
                     blocked: initial_block.as_deref(),
                     headless,
                     checks: self.checks,
+                    listing: Some(self.listing),
                 },
                 &mut report,
             )

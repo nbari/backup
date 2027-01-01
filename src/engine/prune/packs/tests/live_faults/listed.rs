@@ -330,6 +330,59 @@ async fn a_failed_listing_keeps_everything_and_takes_nothing_off_record() -> Res
     Ok(())
 }
 
+/// A founder recovered from the first disk, and ran once at both. The second
+/// one has an old head outside the retained pair, which is half yet: its
+/// cleanup asks for another publication, and runs again after it. A counted
+/// pack is lost between the two. The listing of the first time is not taken
+/// for the second.
+#[tokio::test]
+async fn a_repeated_cleanup_lists_the_packs_again() -> Result<()> {
+    for deep in [false, true] {
+        for point in [Point::BeforeSweep, Point::AfterHeads] {
+            let case = format!("deep {deep}, {point:?}");
+            let mut backup = Backup::new(&[false, false])?;
+            fs::write(backup.src.join("kept"), KEPT)?;
+            fs::write(backup.src.join("changed"), b"three")?;
+            backup.run().await?;
+            backup.cfg = Box::pin(backup.recover_at(0, None)).await?;
+            fs::write(backup.src.join("other"), b"more")?;
+            backup.run().await?;
+            let before = head_files(&backup, 1)?;
+            let pack = newest_pack(&backup, 1)?;
+            let path = pack_path(Path::new(backup.targets.get(1).context("disk")?), pack)?;
+            let bytes = fs::read(&path)?;
+            let (hits, gone) = (Arc::new(AtomicUsize::new(0)), path.clone());
+            let count = hits.clone();
+            let (result, summary) = HOOK
+                .scope(
+                    Box::new(move |at| {
+                        if at == point && count.fetch_add(1, Relaxed) == 0 {
+                            fs::remove_file(&gone)?;
+                        }
+                        Ok(())
+                    }),
+                    backup.prune_in(None, 0, deep),
+                )
+                .await;
+            let told = format!("{result:?} {summary:?}");
+            assert!(hits.load(Relaxed) > 1, "{case}: not repeated: {told}");
+            let after = head_files(&backup, 1)?;
+            assert!(
+                before.iter().all(|name| after.contains(name)),
+                "{case}: {before:?} {after:?} {told}"
+            );
+            assert!(result.is_err(), "{case}: {told}");
+            assert!(!counted(&backup, 1, pack)?, "{case}: {told}");
+
+            fs::write(&path, bytes)?;
+            backup.repair().await?;
+            backup.prune_in(None, 0, deep).await.0?;
+            assert_eq!(head_files(&backup, 1)?.len(), 2, "{case}");
+        }
+    }
+    Ok(())
+}
+
 /// The proof adds no listing where this invocation made one, and one
 /// otherwise. It never reads a pack.
 #[tokio::test]

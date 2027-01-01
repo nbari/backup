@@ -555,7 +555,9 @@ impl Metadata {
             .flatten()
     }
 
-    /// The mode a directory is held to as long as it does not have its ACL.
+    /// The mode a directory is held to as long as it does not have the ACL
+    /// that the record had, or may have had: also one that was lost since. An
+    /// entry that nobody looked at, and one seen without an ACL, keep `mode`.
     /// What another ACL that it has may give, [`Self::wider_access_acl`] says.
     pub fn mode_without_acl(
         &self,
@@ -564,12 +566,14 @@ impl Metadata {
         stat: &rustix::fs::Stat,
         mode: u32,
     ) -> u32 {
+        let had = !matches!(i64::from(self.record.access), 0 | attributes::ABSENT);
         if self.denying && !self.matches_whole(fd, wanted, stat)
-            || self.captured_access() && !restore::acl_present(fd, Slot::Access)
+            || had && !restore::acl_present(fd, Slot::Access)
         {
             mode & self.fallback_mode(wanted, stat)
-        } else if self.captured_access() && self.record.system != attributes::SYSTEM {
-            // Two ACLs of different systems cannot be compared.
+        } else if had && self.lost(Slot::Access) {
+            // The ACL that is there cannot be compared with a lost one, nor
+            // with one of another system.
             mode & private_mode(wanted)
         } else {
             mode

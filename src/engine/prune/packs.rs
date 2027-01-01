@@ -2,7 +2,9 @@
 
 use super::{delete, heads::HeadCleanupReport};
 use crate::{
-    db::sqlite::{DeleteIntent, Destination, PackChecks, PackRetirements, SqliteCatalog},
+    db::sqlite::{
+        DeleteIntent, Destination, PackChecks, PackListing, PackRetirements, SqliteCatalog,
+    },
     engine::{
         pack::repack::prune::prove_survivor,
         prune::{Context as PruneContext, Outlet},
@@ -47,6 +49,8 @@ pub(super) struct Preconditions<'a> {
     pub blocked: Option<&'a str>,
     pub headless: bool,
     pub checks: Option<&'a PackChecks>,
+    /// Where the listing made here replaces the earlier one.
+    pub listing: Option<&'a PackListing>,
 }
 
 pub(super) async fn prepare_at<'a>(
@@ -76,7 +80,7 @@ pub(super) async fn prepare_at<'a>(
             "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
                                  PRAGMA cache_size = -2048; BEGIN",
         )?;
-        super::repack::inventory(inventory, outlet, None).await?;
+        super::repack::inventory(inventory, outlet, gate.listing).await?;
         work.exclude_failed_reads(checks, dest.id)?;
     }
     let cleanup = Cleanup {

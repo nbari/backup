@@ -113,6 +113,12 @@ impl PackListing {
         Ok(())
     }
 
+    /// Let no listing made so far prove anything again.
+    pub(crate) fn expire(&self) -> Result<()> {
+        self.db()?.execute("DELETE FROM Complete", [])?;
+        Ok(())
+    }
+
     pub(crate) fn complete(&self, dest: i64) -> Result<bool> {
         Ok(self.db()?.query_row(
             "SELECT EXISTS (SELECT 1 FROM Complete WHERE dest_id = ?1)",
@@ -198,6 +204,8 @@ fn the_listing_proof_uses_indexes_and_a_failed_listing_is_not_complete() -> Resu
         listing.end(1, complete)?;
         assert_eq!(listing.complete(1)?, complete);
         assert!(!listing.complete(2)?);
+        listing.expire()?;
+        assert!(!listing.complete(1)?);
     }
     Ok(())
 }

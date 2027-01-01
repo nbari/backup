@@ -6,7 +6,7 @@ mod dispatch;
 mod locks;
 mod places;
 mod policy;
-mod sweep;
+pub(super) mod sweep;
 
 async fn history(hosts: &[&str]) -> Result<Fixture> {
     answers(|_, _| None);

@@ -760,7 +760,28 @@ async fn check_destinations(
     // Compare the published catalogs and the latest version after the pack
     // checks.
     published::published_last(catalog, stores, checks, report).await?;
+    tell_removals(catalog, report)?;
     tell_changes(catalog, &began, report)
+}
+
+/// The destinations, there or away, whose newest catalog still opens for a
+/// recipient that was removed: a publication is owed there.
+fn tell_removals(catalog: &SqliteCatalog, report: &mut VerifyReport) -> Result<()> {
+    let owed = catalog.before_removal()?;
+    for dest in catalog.destinations()? {
+        if !owed.contains(&dest.id) {
+            continue;
+        }
+        if let Some(site) = report.site(dest.id) {
+            site.catalog.gap.get_or_insert("before_removal");
+        }
+        report.troubles.push(format!(
+            "{}: the newest catalog there is from before a recipient was removed, and still \
+             opens for them: run the backup, or `backup verify --repair`, with it in reach",
+            dest.display_label()
+        ));
+    }
+    Ok(())
 }
 
 /// What a check tells of the catalog changing under it. What it found of the

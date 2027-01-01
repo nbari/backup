@@ -258,7 +258,13 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
             true,
             HELD_PATH,
         ),
-        ("owed destinations", owed_destinations(), true, HELD_PATH),
+        (
+            "owed destinations",
+            owed_destinations(),
+            true,
+            // `r`: one row per person who is being removed.
+            &["d", "Destinations", "Versions", "Generations", "r"],
+        ),
         ("destinations", destinations_sql(), true, HELD_PATH),
         ("latest sealed", LATEST_SEALED.to_owned(), true, HELD_PATH),
         (

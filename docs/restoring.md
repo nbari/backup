@@ -258,9 +258,11 @@ above the selection does not).
   your own (when root restores: the recorded owner's or root's) is settled
   after its contents. Without `--overwrite`, add missing recorded attributes
   and ACLs, keep existing ones, and tell differences. Its mode is settled as
-  before, except that a kept, unknown or refused access ACL limits group and
-  other permissions to what both the mode found and the record allow. Private
-  or unknown access gets no set-id bits. An ACL differing only in the owner
+  before, except that a kept or refused access ACL limits group and
+  other permissions to what both the mode found and the record allow. Where
+  the record had, or may have had, an access ACL that cannot be given (lost,
+  unreadable, unknown, or of another system), the directory is left to its
+  owner alone. Private or unknown access gets no set-id bits. An ACL differing only in the owner
   entry or mask is the recorded ACL; it takes the recorded mode again.
   A stopped restore can leave the directory open only to its owner, or make a
   read-only directory writable by its owner. Run the restore again to settle it.
@@ -277,7 +279,9 @@ above the selection does not).
   effective rights of each named user, named group, owning group, and
   everyone else, using the mask where it applies. It honors recorded denials
   and the rights of the recorded owner and owning group. With no live ACL,
-  or an unknown, unreadable or never-read record, only the mode is checked.
+  or a never-read record, only the mode is checked. Where the recorded ACL is
+  lost, unreadable, unknown or of another system, a directory that is open to
+  anyone but its owner gives more than on record.
   An ACL refusal names the ACL. `--wider-modes` still applies above the selection.
   An existing NFSv4 or macOS list is kept when its bytes, owner and group
   match. On macOS, restore still checks the mode. It can narrow a selected

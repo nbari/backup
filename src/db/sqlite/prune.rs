@@ -455,6 +455,17 @@ impl SqliteCatalog {
         anyhow::ensure!(self.pool.get()?.query_one("SELECT EXISTS(SELECT 1 FROM CatalogObjects WHERE dest_id=?1 AND kind='manifest' AND hash=?2 AND len=?3 AND first_gen=?4 AND last_gen=?4)",params![dest,manifest.hash,i64::try_from(manifest.len)?,i64::try_from(name.generation.get())?],|r|r.get::<_,bool>(0))?,"CatalogObjects does not cover {name}");
         Ok(())
     }
+    /// Whether a manifest is on record for `generation` at `dest`, whatever it
+    /// is: one that does not match a head is not the same as none.
+    pub(crate) fn prune_manifest_recorded(&self, dest: i64, generation: u64) -> Result<bool> {
+        Ok(self.pool.get()?.query_one(
+            "SELECT EXISTS(SELECT 1 FROM CatalogObjects WHERE dest_id=?1 AND kind='manifest'
+             AND first_gen<=?2 AND last_gen>=?2)",
+            params![dest, i64::try_from(generation)?],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn prune_objects(
         &self,
         dest: i64,

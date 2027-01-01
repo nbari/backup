@@ -378,6 +378,7 @@ fn json_destination<'a>(
         Some("unsealed") => Some("Latest version is not sealed at the destination"),
         Some("unpublished_since_recovery") => Some("Not published since the catalog was recovered"),
         Some("retention_pending") => Some("Retention publication is pending"),
+        Some("before_removal") => Some("Catalog is from before a recipient was removed"),
         _ => None,
     };
     let reason = site
@@ -453,7 +454,9 @@ fn destination_state(
     } else if site.owed_chunks.is_some_and(|owed| owed > 0)
         || matches!(
             catalog.gap,
-            Some("unsealed" | "unpublished_since_recovery" | "retention_pending")
+            Some(
+                "unsealed" | "unpublished_since_recovery" | "retention_pending" | "before_removal"
+            )
         )
         || (finished
             && site.owed_chunks.is_some()

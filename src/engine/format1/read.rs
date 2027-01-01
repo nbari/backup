@@ -201,15 +201,17 @@ impl Destination {
         })
     }
 
-    /// The pieces the catalog of `head` needs, by its manifest, as the writer
-    /// opens it. None when the manifest is proven gone or damaged.
+    /// The pieces the catalog of `head` needs, by its manifest, as a writer or
+    /// the holder of the recovery words opens it. None when the manifest is
+    /// proven gone or damaged.
     ///
     /// # Errors
-    /// Refuses a manifest that could not be read or does not open.
-    pub(super) async fn manifest_pieces(
+    /// Refuses a manifest that could not be read or does not open, and a
+    /// credential that cannot open the map of the content.
+    pub(in crate::engine) async fn manifest_pieces(
         &self,
         head: &HeadSelection,
-        writer: &WriterCredential,
+        credential: ReadCredential<'_>,
         scratch: &Path,
     ) -> Result<Option<Vec<BlobDigest>>> {
         let dir = tempfile::Builder::new()
@@ -230,9 +232,9 @@ impl Destination {
             BlobCopy::Unread(error) => return Err(error.context(format!("Cannot read {key}"))),
         };
         let manifest = Manifest::from_spooled(&wire, &selected)?;
-        let (names, content, _) =
-            self.maps_for(&manifest, ReadCredential::Writer(writer), dir.path())?;
-        piece_digests(&names, content.as_ref()).map(Some)
+        let (names, content, _) = self.maps_for(&manifest, credential, dir.path())?;
+        let content = content.context("The content map of the catalog stays closed")?;
+        piece_digests(&names, Some(&content)).map(Some)
     }
 
     fn maps_for(

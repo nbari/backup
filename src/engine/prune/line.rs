@@ -432,13 +432,6 @@ async fn check_tip(
                 db.check_prune_manifest(dest.id, head.name, head.manifest)?;
             }
             ensure!(
-                !heads_done
-                    || retained
-                    || matches!(&pinned, Store::S3(s) if s.locked(&ObjectKey::Format1Head(head.name.into()))),
-                "Unexpected retained head: {}",
-                head.name
-            );
-            ensure!(
                 terms
                     .insert(head.name.directory.term, head.certificate)
                     .is_none_or(|old| old == head.certificate),
@@ -454,13 +447,21 @@ async fn check_tip(
             if tip.is_none_or(|old| order(&old) < order(&head)) {
                 tip = Some(head);
             }
-            // Before the first delete, and before a retention rule. A tip that
-            // is not the recorded one is refused below.
-            if let Some(db) = catalog
+            // Before the first delete, before a retention rule, and at the
+            // fence of every delete. A tip that is not the recorded one is
+            // refused below.
+            if let Some(db) = destructive.map(|(db, _)| db).or(catalog)
                 && dest.heads.floor.is_some_and(|(floor, _)| head.name.generation.get() < floor)
             {
                 check_recorded(db, dest.id, &head)?;
             }
+            ensure!(
+                !heads_done
+                    || retained
+                    || matches!(&pinned, Store::S3(s) if s.locked(&ObjectKey::Format1Head(head.name.into()))),
+                "Unexpected retained head: {}",
+                head.name
+            );
         }
         Ok(())
     }))
