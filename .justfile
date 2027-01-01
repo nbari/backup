@@ -40,7 +40,8 @@ fmt:
 
 # Run the tests with coverage
 coverage:
-  cargo llvm-cov --all-features --workspace
+  CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=line-tables-only CARGO_PROFILE_TEST_OVERFLOW_CHECKS=false \
+    cargo llvm-cov --locked --all-features --workspace
 
 # Print the current version
 version:

@@ -37,7 +37,7 @@ while (( attempt > 0 )); do
     fi
     # Only a completed attempt made up of coverage jobs can inherit an older gate.
     if [[ "$verdict" == missing && "$status" == completed ]] &&
-        jq -e 'length > 0 and all(.[]; .name == "coverage / Coverage" and .status == "completed")' <<<"$jobs" >/dev/null; then
+        jq -e 'length > 0 and all(.[]; (.name | test("^coverage / Coverage( tests \\([0-9a-z]+\\))?$")) and .status == "completed")' <<<"$jobs" >/dev/null; then
         attempt=$((attempt - 1))
         continue
     fi

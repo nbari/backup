@@ -17,7 +17,8 @@ jobs:
 
   coverage:
     uses: ./.github/workflows/coverage.yml
-    secrets: inherit
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   build:
     name: Build (${{ matrix.build }})
