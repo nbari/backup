@@ -7,7 +7,7 @@ use crate::{
     db::sqlite::format1::RecipientState,
     engine::{
         edit::{EditBackupRequest, EditBackupResult, edit},
-        recipients::{self, Added, Listed, NOT_REVOCATION, Removed},
+        recipients::{self, Added, AskPhrase, Listed, NOT_REVOCATION, Removed},
     },
     format1::kem::RecipientKey,
     utils::format::escaped_path,
@@ -110,10 +110,6 @@ pub fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
 /// Add a recipient, asking for the phrase of an active recipient at the
 /// terminal, and showing the keys wrapped (unless `quiet`).
 fn add(config_dir: &Path, name: &str, string: &str, quiet: bool) -> Result<Added> {
-    // Before the words are asked for, while the grant can still be stopped.
-    if !quiet && let Ok(key) = RecipientKey::from_recipient_text(string) {
-        let _ = writeln!(std::io::stderr(), "{}", fingerprint_line(&key));
-    }
     let label = name.to_string();
     let ask = Box::new(move || {
         rpassword::prompt_password(format!(
@@ -128,6 +124,22 @@ fn add(config_dir: &Path, name: &str, string: &str, quiet: bool) -> Result<Added
             )
         })
     });
+    let err = &mut std::io::stderr();
+    add_asking((config_dir, name), string, quiet, err, ask)
+}
+
+/// Tell the fingerprint on `err` before the words are asked for, while the
+/// grant can still be stopped.
+fn add_asking(
+    backup: (&Path, &str),
+    string: &str,
+    quiet: bool,
+    err: &mut impl Write,
+    ask: AskPhrase,
+) -> Result<Added> {
+    if !quiet && let Ok(key) = RecipientKey::from_recipient_text(string) {
+        let _ = writeln!(err, "{}", fingerprint_line(&key));
+    }
     let bar = OnceCell::new();
     let progress = |wrapped: u64| {
         if !quiet {
@@ -138,7 +150,7 @@ fn add(config_dir: &Path, name: &str, string: &str, quiet: bool) -> Result<Added
             ));
         }
     };
-    let added = recipients::add((config_dir, name), string, ask, &progress);
+    let added = recipients::add(backup, string, ask, &progress);
     if let Some(bar) = bar.into_inner() {
         bar.finish_and_clear();
     }
@@ -286,6 +298,70 @@ mod tests {
         assert_eq!(fs::read(writer)?, b"damaged writer\n");
         let status = result.as_ref().err().map_or(0, exit::status);
         assert_eq!(status, 0, "{result:?}");
+        Ok(())
+    }
+
+    /// What was written so far, readable while it is written to.
+    #[derive(Clone, Default)]
+    struct Shown(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Shown {
+        fn text(&self) -> Result<String> {
+            Ok(String::from_utf8(self.0.borrow().clone())?)
+        }
+    }
+
+    impl Write for Shown {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The fingerprint of the line is shown before the words are asked for,
+    /// as `backup recipient` shows it to the person; not with `-q`.
+    #[test]
+    fn an_added_recipient_is_shown_by_fingerprint_before_the_words() -> Result<()> {
+        use crate::format1::{tree::Root, words::Words};
+
+        let root = TempRoot::new()?;
+        let config = root.path().join("cfg");
+        crate::engine::create::make_config_dir(&config)?;
+        created(CreateBackupRequest {
+            retention: Vec::new(),
+            name: "demo".into(),
+            config_dir: config.clone(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            destinations: Vec::new(),
+        })?;
+        let key = Root::from_words(Words::generate()?)?.recipient_key()?;
+        let line = key.to_recipient_text()?;
+        for quiet in [false, true] {
+            let mut shown = Shown::default();
+            let at_question = shown.clone();
+            let ask = Box::new(move || Err(anyhow!("asked after [{}]", at_question.text()?)));
+            let stopped = add_asking((&config, "demo"), &line, quiet, &mut shown, ask)
+                .err()
+                .ok_or_else(|| anyhow!("added without the words"))?;
+            let expected = if quiet {
+                String::new()
+            } else {
+                format!(
+                    "Recipient fingerprint: {}. It must be the one the person reads out to you.\n",
+                    key.fingerprint()
+                )
+            };
+            let told = format!("{stopped:#}");
+            assert!(
+                told.contains(&format!("asked after [{expected}]")),
+                "{told}"
+            );
+            assert_eq!(shown.text()?, expected);
+        }
         Ok(())
     }
 

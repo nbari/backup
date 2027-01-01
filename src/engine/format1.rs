@@ -8,7 +8,7 @@ mod publication;
 pub(super) mod stage;
 #[cfg(test)]
 pub(crate) use publication::with_stop;
-pub(crate) use publication::{FenceError, admit};
+pub(crate) use publication::{FenceError, GONE_OR_REPLACED, admit};
 pub use publication::{PublicationReport, PublicationStatus, Publish};
 mod runtime;
 pub(crate) use runtime::{image_directory, publish, publish_beside, resume};

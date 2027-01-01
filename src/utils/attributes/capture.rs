@@ -1,8 +1,8 @@
 //! The stability bracket and the byte/name budgets of one look.
 
 use super::{
-    ABSENT, ACL_KIND, CAPABILITY, COMPLETE, INCOMPLETE, LIMIT, OTHER, RECORDED, REFUSED, Snapshot,
-    State, UNKNOWN, UNSTABLE, acl_items,
+    ABSENT, ACL_KIND, CAPABILITY, COMPLETE, INCOMPLETE, LIMIT, RECORDED, REFUSED, Snapshot, State,
+    UNKNOWN, UNSTABLE, acl_items,
     encoding::{
         self, INDIRECT_BYTES, INLINE, ITEM_HEADER, MACOS_ACL, MAX_ENCODED, NFS4_ACL, POSIX_ACCESS,
         POSIX_DEFAULT, PROTECTED, VALUE, XATTR, item_length,
@@ -14,6 +14,8 @@ use super::{
 use crate::utils::{hash::BlobDigest, stat::Observed};
 use std::{collections::BTreeMap, io, io::Read, os::fd::BorrowedFd, sync::Arc};
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod matrix;
 #[cfg(all(test, any(target_os = "macos", target_os = "freebsd")))]
 mod native_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -165,7 +167,7 @@ fn assemble(
                 (RECORDED, State::Present)
             } else if !confirmed {
                 plain.missing |= UNSTABLE;
-                (UNKNOWN, State::Omitted)
+                (UNKNOWN, State::Unreadable)
             } else {
                 plain.missing |= REFUSED;
                 (UNKNOWN, State::Unreadable)
@@ -173,12 +175,7 @@ fn assemble(
         }
         Acl::Unknown(bit) => {
             plain.missing |= bit;
-            let state = if bit & (REFUSED | UNSTABLE) != 0 {
-                State::Unreadable
-            } else {
-                State::Omitted
-            };
-            (UNKNOWN, state)
+            (UNKNOWN, State::Unreadable)
         }
     };
     let (access, access_state) = state(
@@ -196,15 +193,14 @@ fn assemble(
     } else {
         (0, State::Absent)
     };
-    let acl_state = [
-        State::Present,
-        State::Unreadable,
-        State::Omitted,
-        State::Unsupported,
-    ]
-    .into_iter()
-    .find(|state| *state == access_state || *state == default_state)
-    .unwrap_or(State::Absent);
+    // A loss comes first: beside an ACL that was read, the archive has no other
+    // place that tells an unknown one from one that is not there. It is the
+    // same state whatever the reason, and never `Omitted`: an entry that
+    // nobody looked at has that, and a restore gives it the recorded mode.
+    let acl_state = [State::Unreadable, State::Present, State::Unsupported]
+        .into_iter()
+        .find(|state| *state == access_state || *state == default_state)
+        .unwrap_or(State::Absent);
     let mut attrs_missing = attrs_missing;
     let attrs_state = finish_plain(&mut plain, &mut attrs_missing);
     plain.missing |= attrs_missing;
@@ -266,11 +262,13 @@ fn finish_plain(plain: &mut Plain, attrs_missing: &mut u8) -> State {
         }
         *attrs_missing |= LIMIT;
     }
-    if !plain.indirect.is_empty() || !plain.kept.is_empty() {
-        State::Present
-    } else if *attrs_missing & (REFUSED | UNSTABLE) != 0 {
+    // A loss comes first here too, beside the values that were kept. A name that
+    // is ignored by rule is none, and a lost ACL is told by its own state.
+    if *attrs_missing & !ACL_KIND != 0 {
         State::Unreadable
-    } else if plain.ignored || *attrs_missing & (LIMIT | CAPABILITY | OTHER) != 0 {
+    } else if !plain.indirect.is_empty() || !plain.kept.is_empty() {
+        State::Present
+    } else if plain.ignored {
         State::Omitted
     } else if plain.unsupported {
         State::Unsupported

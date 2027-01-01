@@ -536,7 +536,8 @@ impl Destination {
 
     /// Why no good head at or above the recorded one is here, told from the
     /// exact object of the recorded head: other bytes there are a replaced
-    /// head, its confirmed absence a destination rolled back.
+    /// head, its confirmed absence a destination rolled back. Without its name
+    /// there is no object to look at, and neither is told.
     ///
     /// # Errors
     /// An answer that proves neither is an error, never an absence.
@@ -547,7 +548,7 @@ impl Destination {
     ) -> Result<super::FenceError> {
         // A recovery can know a floor without the name of its head.
         let Some(name) = name else {
-            return Ok(super::FenceError::Behind);
+            return Ok(super::FenceError::Unnamed);
         };
         let digest = BlobDigest {
             hash,

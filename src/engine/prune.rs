@@ -30,6 +30,8 @@ pub(crate) struct Context<'a> {
     pub key: &'a crate::format1::text::WriterCredential,
     pub scratch: &'a crate::storage::spool::Scratch,
     prior: Option<&'a dyn Prior>,
+    /// Refused by this prune already: a publication does not contact them.
+    refused: &'a [preflight::Refused],
 }
 
 /// Why a prune that cannot ask for the words stops after a change of term.
@@ -103,14 +105,21 @@ struct Published {
 }
 impl Context<'_> {
     /// What a destination refused is its own trouble: the caller keeps the
-    /// deletes there and goes on elsewhere.
+    /// deletes there and goes on elsewhere. The destinations this prune
+    /// refused before are neither written to nor told again.
     async fn publish(&self, compact: bool) -> Result<Published> {
         use super::format1::{self, PublicationStatus};
         let catalog = self.recorder.call(|db| Ok(db.clone())).await?;
-        let report = Box::pin(format1::publish(
+        let turned_away = self
+            .refused
+            .iter()
+            .map(|at| (at.id, PublicationStatus::Refused(at.reason.clone())))
+            .collect();
+        let report = Box::pin(format1::publish_beside(
             &catalog,
             self.recorder.lock.clone(),
             compact,
+            turned_away,
         ))
         .await?;
         for (id, notice) in report.notices {
@@ -118,6 +127,9 @@ impl Context<'_> {
         }
         let mut outcome = Published::default();
         for (id, status) in report.destinations {
+            if self.refused.iter().any(|at| at.id == id) {
+                continue;
+            }
             match status {
                 PublicationStatus::Acknowledged { .. } => outcome.reached.push(id),
                 PublicationStatus::Pending(reason) | PublicationStatus::Refused(reason) => {

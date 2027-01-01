@@ -116,11 +116,7 @@ impl Metadata {
             };
         }
         self.access = UNKNOWN;
-        self.acl_state = if self.default == RECORDED {
-            State::Present
-        } else {
-            State::Unreadable
-        } as u8;
+        self.acl_state = State::Unreadable as u8;
         self.state = INCOMPLETE;
         self.missing |= UNSTABLE;
         self.system.get_or_insert(SYSTEM);
@@ -165,6 +161,36 @@ impl Metadata {
             || self.acl_state >= State::Unsupported as u8
             || self.missing != 0
     }
+}
+
+/// Record a look at `entry` as a scan does.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn record_look(
+    conn: &Connection,
+    entry: i64,
+    look: &crate::utils::attributes::Snapshot,
+) -> Result<Metadata> {
+    let id = look
+        .data
+        .as_deref()
+        .map(|data| {
+            let (data, bindings) =
+                prepare_set(data, |_| anyhow::bail!("Unexpected indirect value"))?;
+            intern(conn, &data, &bindings)
+        })
+        .transpose()?;
+    let attrs = Metadata {
+        id,
+        state: look.state,
+        access: look.access,
+        default: look.default,
+        missing: look.missing,
+        system: Some(look.system),
+        attrs_state: look.attrs_state as u8,
+        acl_state: look.acl_state as u8,
+    };
+    attrs.write(conn, entry, &mut Sets::default())?;
+    Ok(attrs)
 }
 
 /// Cache only catalog identities and ACL modes, never the set payloads.
@@ -461,7 +487,10 @@ pub(super) fn check(conn: &Connection) -> Result<()> {
              OR ((attrs_missing & ?3) != 0 AND attrs_system != 1)
              OR (attrs_system = 2 AND default_acl = 2)
              OR (attrs_id IS NULL AND (attrs_state = 1 OR acl_state = 1))
-             OR (acl_state != 1 AND (access_acl = 2 OR default_acl = 2))
+             -- The states are all that the archive has of a loss.
+             OR (acl_state != 3 AND (access_acl = 3 OR default_acl = 3))
+             OR (attrs_missing != 0 AND attrs_state != 3 AND acl_state != 3)
+             OR (acl_state NOT IN (1, 3) AND (access_acl = 2 OR default_acl = 2))
              OR (attrs_id IS NOT NULL AND (attrs_capture NOT IN (1, 2)
                  OR (EXISTS (SELECT 1 FROM LiveEntries WHERE entry_id = e.entry_id)
                      AND NOT EXISTS (SELECT 1 FROM AttributeSets WHERE set_id = e.attrs_id)))))",
@@ -706,6 +735,60 @@ mod tests {
             params![blake3::hash(malformed).as_bytes(), malformed],
         )?;
         assert!(check(&db).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_default_acl_does_not_hide_that_the_access_acl_is_unknown() -> Result<()> {
+        let temp = crate::engine::testing::TempRoot::new()?;
+        let catalog = SqliteCatalog::initialize(&temp.path().join("t.db"))?;
+        let db = catalog.pool.get()?;
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for tag in [1_u16, 4, 32] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(0_u16.to_le_bytes());
+            acl.extend(u32::MAX.to_le_bytes());
+        }
+        let data = catalog::write(&[catalog::Item {
+            kind: encoding::POSIX_DEFAULT,
+            name: b"",
+            size: acl.len() as u64,
+            value: Some(&acl),
+        }])?;
+        let id = intern(&db, &data, &[])?;
+        db.execute_batch(
+            "INSERT INTO Paths (path_id,path) VALUES (1,x'2f');
+             INSERT INTO Versions (scanned_at, completed_at, created_gen, needs_gen, system)
+             VALUES (1, 1, 1, 1, 'linux');
+             INSERT INTO Entries (path_id,name,kind,first_version,mode,uid,gid,mtime_sec,mtime_nsec)
+             VALUES (1,x'61','dir',1,0,1,1,0,0);",
+        )?;
+        let attrs = Metadata {
+            id: Some(id),
+            state: COMPLETE,
+            access: ABSENT,
+            default: RECORDED,
+            missing: 0,
+            system: Some(1),
+            attrs_state: State::Absent as u8,
+            acl_state: State::Present as u8,
+        };
+        attrs.write(&db, 1, &mut Sets::default())?;
+        check(&db)?;
+        attrs
+            .access_unconfirmed(&db, true)?
+            .write(&db, 1, &mut Sets::default())?;
+        assert_eq!(
+            db.query_one(
+                "SELECT attrs_id, acl_state, access_acl, default_acl FROM Entries",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?]),
+            )?,
+            [id, State::Unreadable as i64, UNKNOWN, RECORDED]
+        );
+        check(&db)?;
+        db.execute("UPDATE Entries SET acl_state = 1", [])?;
+        assert!(check(&db).is_err(), "a lost ACL recorded as saved");
         Ok(())
     }
 

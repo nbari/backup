@@ -168,6 +168,7 @@ impl Backup {
         }
         let publisher = PruneContext {
             prior: None,
+            refused: &[],
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
@@ -245,6 +246,7 @@ impl Backup {
             .collect::<Result<_>>()?;
         let publisher = PruneContext {
             prior: None,
+            refused: &[],
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
@@ -288,6 +290,7 @@ impl Backup {
         };
         let publisher = PruneContext {
             prior: None,
+            refused: &[],
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",
@@ -331,6 +334,7 @@ impl Backup {
         };
         let publisher = PruneContext {
             prior: None,
+            refused: &[],
             recorder: &recorder,
             config_dir: &self.cfg,
             name: "t",

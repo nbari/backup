@@ -51,7 +51,10 @@ pub(crate) fn restore_missing_writer(
                 .into_writer()?;
             KeyFile::new(recovered, None)?.save(&path)?;
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            let shown = crate::utils::format::escaped_path(&path);
+            return Err(e).with_context(|| format!("The writer file {shown} cannot be read"));
+        }
         Ok(_) => (),
     }
     Ok(())
@@ -91,7 +94,8 @@ fn missing_writer(path: &Path) -> String {
 }
 
 /// Load the installed writer file. A refusal names the file, and tells one
-/// that is missing from one with another mode or content.
+/// that is missing from one with another mode or content, and from one the
+/// system does not let be read, with the reason of the system.
 pub(crate) fn load_writer(path: &Path) -> anyhow::Result<crate::format1::text::KeyFile> {
     use std::os::unix::fs::PermissionsExt as _;
     crate::format1::text::KeyFile::load(path).map_err(|error| {
@@ -106,9 +110,12 @@ pub(crate) fn load_writer(path: &Path) -> anyhow::Result<crate::format1::text::K
                  it, then set the mode again",
                 meta.permissions().mode() & 0o7777
             ),
+            _ if matches!(error, crate::format1::Error::KeyFileRead(_)) => {
+                format!("The writer file {shown} cannot be read")
+            }
             _ => format!(
-                "The writer file {shown} is damaged or cannot be read: move it away, and the next \
-                 run at a terminal makes it again from the recovery words"
+                "The writer file {shown} is damaged: move it away, and the next run at a \
+                 terminal makes it again from the recovery words"
             ),
         };
         anyhow::Error::from(error).context(why)
@@ -189,6 +196,44 @@ mod tests {
         );
         assert!(!asked);
         assert_eq!(fs::read(path)?, b"incomplete writer");
+        Ok(())
+    }
+
+    /// What the system refuses to read is not damaged, and nothing tells to
+    /// move it away: the reason of the system is told instead.
+    #[test]
+    fn an_unreadable_writer_is_not_a_damaged_one() -> Result<()> {
+        let told = |path: &Path| -> Result<String> {
+            let error = load_writer(path).err().context("read it")?;
+            Ok(format!("{error:#}"))
+        };
+        let (dir, catalog, _lock) = backup()?;
+        let no_directory = dir.path().join("file");
+        fs::write(&no_directory, b"")?;
+        let mut cases = vec![(no_directory.join("t.writer"), libc::ENOTDIR)];
+        // A private regular file of this process that gives an I/O error.
+        if cfg!(target_os = "linux") {
+            cases.push((PathBuf::from("/proc/self/mem"), libc::EIO));
+        }
+        for (path, code) in cases {
+            let reason = std::io::Error::from_raw_os_error(code).to_string();
+            let said = told(&path)?;
+            assert!(
+                said.contains("cannot be read") && said.contains(&reason),
+                "{said}"
+            );
+            assert!(
+                !said.contains("damaged") && !said.contains("move it away"),
+                "{said}"
+            );
+        }
+        let path = catalog.format1_key_path();
+        fs::write(&path, b"incomplete writer")?;
+        let said = told(&path)?;
+        assert!(
+            said.contains("is damaged: move it away") && !said.contains("cannot be read"),
+            "{said}"
+        );
         Ok(())
     }
 

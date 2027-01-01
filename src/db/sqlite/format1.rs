@@ -46,6 +46,10 @@ pub(super) struct State {
 
 const FINISH_TERM: &str =
     "Repeat the removal of the co-owner to finish the term change before writing.";
+const LOST_IN_TERM_CHANGE: &str = "The removal of a co-owner was stopped before it was finished, \
+     and the writer file it needs is missing: repeating it cannot finish it. The founder recovers \
+     the backup from a destination with the founding words: `backup recover`, with `--config` \
+     pointing to a new, empty directory. Keep this catalog, but do not write with it any more.";
 const OUTRANKED: &str = "Ask the founder to recover the backup before writing.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]

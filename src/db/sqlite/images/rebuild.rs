@@ -16,14 +16,25 @@ use crate::format1::{image::ImagePair, tree::Generation};
 /// Open the staged database at `path`, never through a link in its place.
 ///
 /// `SQLite` refuses a link anywhere in the path, and the directory for
-/// temporary files can lie behind one: on macOS it always does.
+/// temporary files can lie behind one: on macOS it always does. Only that base
+/// is resolved. The private directory in it was made by this command, so a
+/// link in its place is refused as one in the place of the file is.
 pub(crate) fn open_staged(path: &Path) -> Result<Connection> {
-    let (parent, name) = path
+    let (private, name) = path
         .parent()
         .zip(path.file_name())
         .context("The staging file has no directory")?;
+    let (base, directory) = private
+        .parent()
+        .zip(private.file_name())
+        .context("The staging directory has no name")?;
+    let base = if base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base
+    };
     Ok(Connection::open_with_flags(
-        parent.canonicalize()?.join(name),
+        base.canonicalize()?.join(directory).join(name),
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?)
 }
@@ -34,6 +45,8 @@ pub(crate) fn rebuild(path: &Path, pair: &ImagePair, generation: Generation) -> 
         path.symlink_metadata()?.is_file() && path.metadata()?.len() == 0,
         "Recovery requires an empty staging file"
     );
+    // Refuses a link before anything is written through it.
+    drop(open_staged(path)?);
     create_metadata_schema(path)?;
     let mut target = open_staged(path)?;
     target.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON")?;
@@ -67,9 +80,14 @@ pub(crate) fn rebuild(path: &Path, pair: &ImagePair, generation: Generation) -> 
     metadata(checked, &tx)?;
     // Ends precede Entries in the archive; the working insert trigger has
     // not seen these entries. Close them before creating the active index.
+    // A pack without a copy on record is an orphan, as where its last copy was
+    // lost. That only lets repair look for its object and prune ask for the
+    // proof of its survivors.
     tx.execute_batch(
         "UPDATE Entries SET is_active=0 WHERE entry_id IN (SELECT entry_id FROM Ends);
-        INSERT INTO SessionIdents SELECT ident FROM Sessions;",
+        INSERT INTO SessionIdents SELECT ident FROM Sessions;
+        UPDATE Packs SET orphaned=1 WHERE NOT EXISTS (
+            SELECT 1 FROM PackCopies c WHERE c.pack_id=Packs.pack_id AND c.state!='deleted');",
     )?;
     for (_, sql) in indexes {
         tx.execute_batch(&sql)?;
@@ -101,9 +119,19 @@ fn copy(
     };
     let mut source = read.prepare(&table.archive(alias, true))?;
     let mut rows = source.query([])?;
-    let mut insert = write.prepare(&format!(
-        "INSERT INTO {name} ({columns}{extra}) VALUES ({marks}{values})"
-    ))?;
+    let mut insert = if name == "UnreadRoots" {
+        // The kind is part of the code in an image (`limits::prepare`). One
+        // that vanished was not there, which is error 2 on every system.
+        write.prepare(
+            "INSERT INTO UnreadRoots (version_id,path,subtree,reason_code,detail,unread_kind)
+             VALUES (?1,?2,?3,CASE WHEN ?4=-2 THEN 2 WHEN ?4<-2 THEN -3-?4 ELSE ?4 END,?5,
+                     CASE WHEN ?4=-2 THEN 1 WHEN ?4<-2 THEN 2 ELSE 0 END)",
+        )?
+    } else {
+        write.prepare(&format!(
+            "INSERT INTO {name} ({columns}{extra}) VALUES ({marks}{values})"
+        ))?
+    };
     while let Some(row) = rows.next()? {
         for index in 0..cols.len() {
             insert.raw_bind_parameter(index + 1, row.get_ref(index)?)?;
@@ -165,7 +193,10 @@ fn attributes(read: &Connection, write: &Connection) -> Result<()> {
     // Restore's working metadata has separate ACL-presence fields, whereas
     // an archive records both ACLs in one state and identifies them by type.
     // State 2, a volume that has none, is a known absence as in the catalog
-    // that captured it: only 3 (unreadable) and 4 (omitted) lost something.
+    // that captured it. Only 3 lost something, whatever is in the set beside
+    // it. State 4 of both is an entry that nobody looked at; 4 of the
+    // attributes alone has ignored names. A look never leaves the ACLs in 4,
+    // so there it is taken as unknown.
     write.execute_batch(
         "CREATE TEMP TABLE RecoveredAcl(set_id INTEGER PRIMARY KEY,access INTEGER,def INTEGER)",
     )?;
@@ -190,8 +221,8 @@ fn attributes(read: &Connection, write: &Connection) -> Result<()> {
         attrs_system=(SELECT CASE system WHEN 'linux' THEN 1 WHEN 'macos' THEN 2 ELSE 3 END
                       FROM Versions WHERE completed_at IS NOT NULL AND version_id>=Entries.first_version
                       ORDER BY version_id LIMIT 1),
-        attrs_capture=CASE WHEN attrs_state>=3 OR acl_state>=3 THEN 2 ELSE 1 END,
-        attrs_missing=CASE WHEN attrs_state>=3 OR acl_state>=3 THEN 2 ELSE 0 END,
+        attrs_capture=CASE WHEN attrs_state=3 OR acl_state>=3 THEN 2 ELSE 1 END,
+        attrs_missing=CASE WHEN attrs_state=3 OR acl_state>=3 THEN 2 ELSE 0 END,
         access_acl=CASE WHEN (SELECT access FROM RecoveredAcl WHERE set_id=attrs_id) THEN 2
                         WHEN acl_state>=3 THEN 3 ELSE 1 END,
         default_acl=CASE WHEN kind!='dir' THEN 0 WHEN (SELECT def FROM RecoveredAcl WHERE set_id=attrs_id) THEN 2
@@ -247,25 +278,129 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rebuild_keeps_coverage_not_expired_history_and_restores_numbers() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn fixture(dir: &Path, name: &str) -> Result<std::path::PathBuf> {
         let cases: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/format1/sqlite.json"
         ))?;
-        let fixture = |name: &str| -> Result<_> {
-            let bytes = cases
-                .get("done")
-                .and_then(|c| c.get(format!("sqlite.{name}")))
-                .and_then(|c| c.get("out"))
-                .and_then(serde_json::Value::as_str)
-                .context("Missing image fixture")?;
-            let path = dir.path().join(name);
-            std::fs::write(&path, hex::decode(bytes)?)?;
-            Ok(path)
-        };
-        let names = fixture("names")?;
-        let content = fixture("content")?;
+        let bytes = cases
+            .get("done")
+            .and_then(|c| c.get(format!("sqlite.{name}")))
+            .and_then(|c| c.get("out"))
+            .and_then(serde_json::Value::as_str)
+            .context("Missing image fixture")?;
+        let path = dir.join(name);
+        std::fs::write(&path, hex::decode(bytes)?)?;
+        Ok(path)
+    }
+
+    fn image(path: &Path) -> Result<ImageFile<'_>> {
+        Ok(ImageFile {
+            path,
+            digest: *blake3::hash(&std::fs::read(path)?).as_bytes(),
+        })
+    }
+
+    /// Beside a default ACL that was read, an access ACL that was not is told
+    /// from one that the directory does not have.
+    #[test]
+    fn a_lost_acl_of_a_directory_is_not_rebuilt_as_absent() -> Result<()> {
+        use crate::utils::attributes::encoding::{POSIX_ACCESS, POSIX_DEFAULT, catalog};
+        let dir = crate::engine::testing::TempRoot::new()?;
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, perm) in [(1_u16, 7_u16), (4, 5), (32, 0)] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(u32::MAX.to_le_bytes());
+        }
+        for (kind, state, expected) in [
+            (POSIX_DEFAULT, 1, [1, 0, 1, 2]),
+            (POSIX_DEFAULT, 3, [2, 2, 3, 2]),
+            (POSIX_ACCESS, 1, [1, 0, 2, 1]),
+            (POSIX_ACCESS, 3, [2, 2, 2, 3]),
+        ] {
+            let names = fixture(dir.path(), "names")?;
+            let content = fixture(dir.path(), "content")?;
+            let data = catalog::write(&[catalog::Item {
+                kind,
+                name: b"",
+                size: acl.len() as u64,
+                value: Some(&acl),
+            }])?;
+            let c = Connection::open(&content)?;
+            c.execute(
+                "INSERT INTO AttributeSets VALUES(900,?,?)",
+                params![blake3::hash(&data).as_bytes(), data],
+            )?;
+            c.execute_batch("UPDATE Meta SET value=900 WHERE name='highwater/AttributeSets'")?;
+            drop(c);
+            let n = Connection::open(&names)?;
+            let pinned = n.query_one("SELECT value FROM Meta WHERE name='backup_id'", [], |r| {
+                r.get::<_, [u8; 32]>(0)
+            })?;
+            n.execute(
+                "INSERT INTO Entries(entry_id,path_id,name,kind,first_version,mode,uid,gid,
+                     mtime_sec,mtime_nsec,state,attrs_id,attrs_state,acl_state,flags_state)
+                 SELECT 900,(SELECT min(path_id) FROM Paths),x'616363657373','dir',
+                     max(version_id),488,1,1,0,0,0,900,0,?,4
+                 FROM Versions WHERE completed_at IS NOT NULL",
+                [state],
+            )?;
+            n.execute_batch("UPDATE Meta SET value=900 WHERE name='highwater/Entries'")?;
+            drop(n);
+            let pair = check_writer_images(image(&names)?, image(&content)?, dir.path(), pinned)
+                .with_context(|| format!("ACL {kind} in state {state}"))?;
+            let file = tempfile::NamedTempFile::new_in(dir.path())?;
+            rebuild(file.path(), &pair, Generation::new(4)?)?;
+            let found = Connection::open(file.path())?.query_one(
+                "SELECT attrs_capture,attrs_missing,access_acl,default_acl
+                 FROM Entries WHERE entry_id=900",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?]),
+            )?;
+            assert_eq!(found, expected, "ACL {kind} in state {state}");
+        }
+        Ok(())
+    }
+
+    /// The base of the private directory can lie behind a link. The directory
+    /// itself never is one: what a link in its place leads to stays as it is.
+    #[test]
+    fn a_link_in_place_of_the_scratch_directory_is_not_followed() -> Result<()> {
+        let dir = crate::engine::testing::TempRoot::new()?;
+        let names = fixture(dir.path(), "names")?;
+        let content = fixture(dir.path(), "content")?;
+        let pinned = Connection::open(&names)?.query_one(
+            "SELECT value FROM Meta WHERE name='backup_id'",
+            [],
+            |r| r.get::<_, [u8; 32]>(0),
+        )?;
+        let pair = check_writer_images(image(&names)?, image(&content)?, dir.path(), pinned)?;
+        let (base, behind) = (dir.path().join("base"), dir.path().join("behind"));
+        for made in [&base, &base.join("scratch"), &base.join("other")] {
+            std::fs::create_dir(made)?;
+        }
+        std::os::unix::fs::symlink(&base, &behind)?;
+        std::os::unix::fs::symlink(base.join("other"), base.join("swapped"))?;
+        for made in ["scratch", "other"] {
+            std::fs::write(base.join(made).join("image"), b"")?;
+        }
+
+        let swapped = base.join("swapped").join("image");
+        assert!(open_staged(&swapped).is_err());
+        assert!(rebuild(&swapped, &pair, Generation::new(4)?).is_err());
+        assert_eq!(std::fs::read(base.join("other").join("image"))?, b"");
+
+        let plain = behind.join("scratch").join("image");
+        rebuild(&plain, &pair, Generation::new(4)?)?;
+        open_staged(&plain)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_keeps_coverage_not_expired_history_and_restores_numbers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let names = fixture(dir.path(), "names")?;
+        let content = fixture(dir.path(), "content")?;
         let n = Connection::open(&names)?;
         let pinned = n.query_one("SELECT value FROM Meta WHERE name='backup_id'", [], |r| {
             r.get::<_, [u8; 32]>(0)
@@ -284,12 +419,6 @@ mod tests {
             "UPDATE Meta SET value=99 WHERE name='highwater/Sources'",
             [],
         )?;
-        let image = |path| -> Result<_> {
-            Ok(ImageFile {
-                path,
-                digest: *blake3::hash(&std::fs::read(path)?).as_bytes(),
-            })
-        };
         let pair = check_writer_images(image(&names)?, image(&content)?, dir.path(), pinned)?;
         let file = tempfile::NamedTempFile::new_in(dir.path())?;
         rebuild(file.path(), &pair, Generation::new(4)?)?;

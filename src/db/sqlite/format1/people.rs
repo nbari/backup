@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
-use super::{FINISH_TERM, Format1Writer, MAX_RECIPIENTS, OUTRANKED, State, TermChange};
+use super::{
+    FINISH_TERM, Format1Writer, LOST_IN_TERM_CHANGE, MAX_RECIPIENTS, OUTRANKED, State, TermChange,
+};
 use crate::format1::{
     hpke::{Role, SessionWrap, Slot},
     kem::RecipientKey,
@@ -40,8 +42,15 @@ pub(crate) struct Person {
 }
 
 impl super::super::SqliteCatalog {
+    /// Whether the words can make the missing writer file again.
+    ///
+    /// # Errors
+    /// Refuses an outranked writer, and a stopped change of the term: only the
+    /// file could finish that.
     pub(crate) fn can_replace_writer(&self) -> Result<()> {
-        State::require(&*self.pool.get()?)?.require_ready()?;
+        let state = State::require(&*self.pool.get()?)?;
+        ensure!(state.change.is_none(), "{LOST_IN_TERM_CHANGE}");
+        state.require_ready()?;
         Ok(())
     }
 

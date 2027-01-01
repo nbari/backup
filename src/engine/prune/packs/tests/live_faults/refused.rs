@@ -105,6 +105,47 @@ async fn a_recorded_pack_delete_waits_while_another_destination_is_refused() -> 
     goes_after_the_repair(&backup, original).await
 }
 
+/// A destination that was good at the start and cannot be judged any more once
+/// a barrier is acknowledged.
+#[tokio::test]
+async fn a_destination_set_aside_during_a_prune_keeps_every_pack() -> Result<()> {
+    let backup = Backup::new(&[false, false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    backup.stopped(None, 2, Point::AfterMark).await?;
+    let odd = namespace_dir(target(&backup, 1)?)?
+        .join("heads")
+        .join("unreadable");
+    let (made, sent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (appeared, count, name) = (made.clone(), sent.clone(), odd.clone());
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |at| {
+                match at {
+                    Point::BarrierAcknowledged if appeared.fetch_add(1, Relaxed) == 0 => {
+                        fs::create_dir(&name)?;
+                    }
+                    Point::BeforePackRequest | Point::AfterPackRequest => {
+                        count.fetch_add(1, Relaxed);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }),
+            backup.prune(None, 0),
+        )
+        .await;
+    let told = format!("{result:?} {summary:?}");
+    assert!(made.load(Relaxed) > 0, "{told}");
+    assert_eq!(exit::status(&result.err().context("prune passed")?), 1);
+    assert!(told.contains("Cannot judge head directory"), "{told}");
+    assert_eq!(sent.load(Relaxed), 0, "a pack delete was sent: {told}");
+    for index in [0, 1] {
+        assert!(pack_path(target(&backup, index)?, original)?.is_file());
+    }
+    fs::remove_dir(&odd)?;
+    goes_after_the_repair(&backup, original).await
+}
+
 /// A head of term 2 at the first disk, certified by the words.
 fn later_head(backup: &Backup) -> Result<PathBuf> {
     let catalog = backup.catalog()?;
@@ -153,6 +194,8 @@ enum Newest {
     Missing,
     /// It is not listed, and a read of its name is denied.
     Uncertain,
+    /// It is gone, and the catalog has its floor but not its name.
+    Unnamed,
 }
 
 /// Do that to the newest head at the first destination.
@@ -162,8 +205,16 @@ fn spoil(backup: &Backup, remote: bool, how: Newest) -> Result<()> {
         let name = testing::name(&backup.catalog()?, high)?.to_string();
         let path = namespace_dir(backup.disk()?)?.join(name);
         fs::remove_file(&path)?;
-        if matches!(how, Newest::Overwritten) {
-            fs::write(&path, b"junk")?;
+        match how {
+            Newest::Overwritten => fs::write(&path, b"junk")?,
+            Newest::Unnamed => {
+                let unnamed = backup.db()?.execute(
+                    "UPDATE Format1Publications SET term_salt=NULL WHERE gen=?1",
+                    [i64::try_from(high)?],
+                )?;
+                anyhow::ensure!(unnamed == 1, "no publication of the floor");
+            }
+            Newest::Missing | Newest::Uncertain => {}
         }
         return Ok(());
     }
@@ -174,7 +225,7 @@ fn spoil(backup: &Backup, remote: bool, how: Newest) -> Result<()> {
         Newest::Overwritten => {
             mock.state().objects.insert(name, b"junk".to_vec());
         }
-        Newest::Missing => {}
+        Newest::Missing | Newest::Unnamed => {}
         Newest::Uncertain => mock.add_hook(move |req, _| {
             (req.key == name && matches!(req.method.as_str(), "GET" | "HEAD"))
                 .then(|| Reply::error(403, "AccessDenied").into())
@@ -203,19 +254,22 @@ async fn repair_told(backup: &Backup) -> Result<String> {
     Ok(format!("{error:#} {:?}", report.troubles))
 }
 
-/// A newest head with other bytes, one that is gone and one nobody can tell
-/// of are three reasons, the same in a run, a repair and a prune. All refuse.
+/// A newest head with other bytes, one that is gone, one nobody can tell of
+/// and one without a name on record are four reasons, the same in a run, a
+/// repair and a prune. All refuse.
 #[tokio::test]
 async fn run_repair_and_prune_tell_a_replaced_head_from_a_rolled_back_one() -> Result<()> {
     const REPLACED: &str = "head differs from its recorded floor";
     const BEHIND: &str = "is behind its recorded floor";
     const UNCERTAIN: &str = "Cannot tell whether the head on record is gone or replaced";
+    const UNNAMED: &str = "whether it is gone or replaced is unknown";
     for (remote, how, reason, shown) in [
         (false, Newest::Overwritten, REPLACED, "REPLACED: head"),
         (false, Newest::Missing, BEHIND, "ROLLED BACK"),
         (true, Newest::Overwritten, REPLACED, "REPLACED: head"),
         (true, Newest::Missing, BEHIND, "ROLLED BACK"),
         (true, Newest::Uncertain, UNCERTAIN, UNCERTAIN),
+        (false, Newest::Unnamed, UNNAMED, "UNKNOWN: its newest head"),
     ] {
         let backup = Backup::new(&[remote, false])?;
         let original = backup.history_with_mixed_pack().await?;
@@ -237,7 +291,7 @@ async fn run_repair_and_prune_tell_a_replaced_head_from_a_rolled_back_one() -> R
             ("prune", format!("{prune:#}")),
         ] {
             assert!(told.contains(reason), "{remote} {how:?}, {who}: {told}");
-            for other in [REPLACED, BEHIND, UNCERTAIN] {
+            for other in [REPLACED, BEHIND, UNCERTAIN, UNNAMED] {
                 assert!(
                     other == reason || !told.contains(other),
                     "{remote} {how:?}, {who}: {told}"

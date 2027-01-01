@@ -85,6 +85,8 @@ pub enum Error {
     Suite,
     Binding,
     KeyFile,
+    /// The system refused to open or read the key file, with its error number.
+    KeyFileRead(i32),
     SelfCheck,
     Wire(&'static str),
 }
@@ -111,6 +113,9 @@ impl fmt::Display for Error {
             Self::Suite => "unsupported format or suite",
             Self::Binding => "credential binding does not match",
             Self::KeyFile => "invalid key file",
+            Self::KeyFileRead(code) => {
+                return write!(out, "{}", std::io::Error::from_raw_os_error(*code));
+            }
             Self::SelfCheck => "format 1 cryptographic self-check failed on this computer or build",
         })
     }

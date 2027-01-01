@@ -27,7 +27,9 @@ use crate::{
     db::sqlite::{Destination, PublishedFloor, SqliteCatalog, format1::publications::OwnHead},
     engine::{
         destination::{FENCE_ADVICE, MissingMarker},
-        format1::{Destination as Admitted, FenceError, HeadSelection as Selected},
+        format1::{
+            Destination as Admitted, FenceError, GONE_OR_REPLACED, HeadSelection as Selected,
+        },
     },
     format1::{head::Authority, object_name::HeadName, text::WriterCredential},
 };
@@ -361,6 +363,11 @@ async fn look(
                 let state = Refused::Replaced(on_record).state(&shown, on_record);
                 return Ok((state, warning));
             }
+            Ok(FenceError::Unnamed) => {
+                let newest = found.map(|found| found.generation);
+                let state = Refused::Unnamed(newest).state(&shown, floor.generation.get());
+                return Ok((state, warning));
+            }
             Ok(_) => {}
             Err(err) => return Ok(unread(err)),
         }
@@ -440,6 +447,8 @@ fn judge(
 /// the fence of admission refuses there.
 enum Refused {
     RolledBack(Option<u64>),
+    /// Below the floor, and the head on record has no name to look for.
+    Unnamed(Option<u64>),
     Replaced(u64),
     Newer(u64),
 }
@@ -458,6 +467,15 @@ impl Refused {
                      {on_record} on record there"
                 ),
                 "Destination catalog was rolled back",
+            ),
+            Self::Unnamed(found) => (
+                format!(
+                    "UNKNOWN: its newest head is {}, below generation {on_record} on record \
+                     there: whether that one is gone or replaced cannot be told, as this \
+                     catalog does not have its name",
+                    found.map_or_else(|| "none".to_string(), |found| format!("generation {found}"))
+                ),
+                GONE_OR_REPLACED,
             ),
             Self::Replaced(generation) => (
                 format!("REPLACED: head {generation} there is not the one on record"),

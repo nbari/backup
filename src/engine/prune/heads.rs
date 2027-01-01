@@ -1069,6 +1069,7 @@ mod tests {
         let scratch = Scratch::new(&cfg);
         let publisher = PruneContext {
             prior: None,
+            refused: &[],
             recorder: &recorder,
             config_dir: &cfg,
             name: "t",

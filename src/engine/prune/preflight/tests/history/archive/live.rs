@@ -117,6 +117,69 @@ async fn copies_found_again_are_published_without_a_key_only_delete() -> Result<
     Ok(())
 }
 
+/// A bucket refused at the start of a prune is left out of what the prune
+/// publishes too: whether it keeps versions was not looked at, and nothing is
+/// written or deleted there. The disk is published.
+#[tokio::test]
+async fn a_refused_bucket_is_left_out_of_the_publication() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let prefix = fx.prefix.clone();
+    let older = shared()
+        .0
+        .state()
+        .objects
+        .keys()
+        .filter(|key| key.starts_with(&prefix) && key.contains("/heads/"))
+        .min()
+        .context("older head")?
+        .clone();
+    let bad = serve(&fx, move |r, _| {
+        (r.method == "GET" && r.key == older).then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let unnamed = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (deletes, puts) = (unnamed.clone(), writes.clone());
+    shared().0.add_hook(move |r, _| {
+        let q = &r.query;
+        let one = r.method == "DELETE"
+            && r.key.starts_with(&prefix)
+            && !q.contains_key("uploadId")
+            && !q.contains_key("versionId");
+        let many =
+            q.contains_key("delete") && String::from_utf8_lossy(&r.body).contains(prefix.as_str());
+        deletes.fetch_add(usize::from(one || many), Ordering::Relaxed);
+        let put = r.method == "PUT" && r.key.starts_with(&prefix);
+        puts.fetch_add(usize::from(put), Ordering::Relaxed);
+        None
+    });
+    rusqlite::Connection::open(fx.catalog()?.db_path())?.execute(
+        "INSERT INTO LostChunks (chunk_id, accepted_at)
+         SELECT chunk_id, 1 FROM PackEntries JOIN Encodings USING (enc_id) LIMIT 1",
+        [],
+    )?;
+    let there = objects(&shared().0, &fx.prefix);
+    let floor = |index: usize| -> Result<_> {
+        let at = fx.catalog()?.destinations()?.into_iter().nth(index);
+        Ok(at.context("destination")?.heads.floor)
+    };
+    let (disk, bucket) = (floor(0)?, floor(1)?);
+    let (status, doc) = command(&fx, 1, &["--keep-last", "1"]).await?;
+    assert_eq!(status, 1, "{doc}");
+    assert!(!fx.catalog()?.any_prune_loss()?, "nothing was found again");
+    assert_eq!(unnamed.load(Ordering::Relaxed), 0, "{doc}");
+    assert_eq!(writes.load(Ordering::Relaxed), 0, "{doc}");
+    assert_eq!(bad.load(Ordering::Relaxed), 0, "{doc}");
+    assert!(objects(&shared().0, &fx.prefix) == there, "{doc}");
+    assert!(floor(0)? > disk, "the disk was not published: {doc}");
+    assert_eq!(floor(1)?, bucket);
+    assert!(
+        site(&doc)["reasons"].to_string().contains("Cannot read"),
+        "{doc}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn legal_holds_fail_alone_and_alongside_dated_waits_until_released() -> Result<()> {
     let fx = retired().await?;

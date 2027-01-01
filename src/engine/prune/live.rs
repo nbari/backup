@@ -223,6 +223,7 @@ pub(crate) async fn abandon(
     crate::db::sqlite::pack_reads::ingest(catalog.db_path());
     let publisher = PruneContext {
         prior: None,
+        refused: &[],
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: request.config,
         name: request.name,
@@ -343,6 +344,7 @@ async fn run_locked(
     let key = admitted.key.clone();
     let publisher = PruneContext {
         prior: Some(&prior),
+        refused: &[],
         recorder: &Recorder::new(admitted.catalog.clone(), lock.clone()),
         config_dir: request.config,
         name: request.name,
@@ -371,11 +373,7 @@ async fn run_locked(
         return report_clean(&admitted, &mut summary, clean, &mut emit);
     }
     emit(Event::BeforePackChecks)?;
-    let check_file = tempfile::NamedTempFile::new_in(directory.path())?;
-    let checks = request
-        .deep
-        .then(|| PackChecks::open(check_file.path()))
-        .transpose()?;
+    let (_check_file, checks) = pack_checks(request, directory.path())?;
     prove_content(
         ContentPreflight {
             request,
@@ -415,6 +413,7 @@ async fn run_locked(
     let publisher = PruneContext {
         recorder: &recorder,
         key: &admitted.key,
+        refused: &admitted.refused,
         ..publisher
     };
     let outlets = admitted.outlets()?;
@@ -427,6 +426,20 @@ async fn run_locked(
     let done =
         Box::pin(prune.execute(request, now, &mut emit, prepared_mark, history.as_ref())).await;
     prune.finish(history.as_ref(), done, &mut emit)
+}
+
+/// The work database of the pack checks, for a deep prune, in a file that is
+/// there as long as it is held.
+fn pack_checks(
+    request: &Request<'_>,
+    directory: &Path,
+) -> Result<(tempfile::NamedTempFile, Option<PackChecks>)> {
+    let file = tempfile::NamedTempFile::new_in(directory)?;
+    let checks = request
+        .deep
+        .then(|| PackChecks::open(file.path()))
+        .transpose()?;
+    Ok((file, checks))
 }
 
 /// A canary is created under the same condition as a probe: the publications
@@ -470,6 +483,7 @@ async fn probe_returned(
             catalog.hold_complete_versions(&ids)?;
             let publication = PruneContext {
                 recorder: &Recorder::new(catalog.clone(), publisher.recorder.lock.clone()),
+                refused: &admitted.refused,
                 ..*publisher
             }
             .publish(false)

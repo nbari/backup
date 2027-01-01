@@ -458,6 +458,16 @@ impl PublicationRead {
         if let Some(p) = progress {
             p.show(Phase::Idle);
         }
+        // Nobody is asked about, or told what follows from, what is refused.
+        if self.install
+            && let Some(Member::CoOwner(writer)) = &staged.member
+        {
+            let selected = found.head.selected(found.dest.marker())?;
+            let selected = selected.admitted().binding().epoch;
+            if let Err(e) = adoption::co_owner_goes_on(writer, selected, (term, epoch)) {
+                return Err(given_up(stage, e));
+            }
+        }
         let ask = self.selection.at_least.is_none() && self.selection.exactly.is_none();
         let (people, descriptions) = if self.install {
             adoption::people(&path, self.keep)?

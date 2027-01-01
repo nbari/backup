@@ -47,8 +47,9 @@ reason stands. Whether something is mounted is `utils::stat::mounted_on`: the mo
 root flag on Linux (no flag is an error, never "nothing mounted"), the mount's name
 and then the device against the directory above on macOS and FreeBSD. The fence is one rule, `destination::judge`, from the head's
 digest, the floor and `head_evidence` alone (an image commitment once the
-head is authenticated): no head or one below the floor is rolled back,
-another at the floor replaced, above it only a head this catalog made or of
+head is authenticated): no head or one below the floor is rolled back
+(gone or replaced, and told as unknown, when the floor has no head name on
+record: `FenceError::Unnamed`), another at the floor replaced, above it only a head this catalog made or of
 the catalog it was recovered from. A head above the floor that this catalog
 did not publish (`destination::newer_head`: another catalog, or whoever
 holds the backup's keys, published there) refuses that destination like any

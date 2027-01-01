@@ -5,6 +5,9 @@ use crate::format1::image::RESOLVED_PATH;
 
 pub(super) const PATH_BYTES: usize = 65_536;
 
+/// The image has one number for why a path was not read, the kind of the
+/// working catalog in it: -2 is a path that vanished, and `-3 - errno` a volume
+/// that was mounted before and was missing. The rebuild takes them apart.
 pub(super) fn prepare(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TEMP TABLE OmittedEntries(entry_id INTEGER PRIMARY KEY);
@@ -14,7 +17,10 @@ pub(super) fn prepare(db: &Connection) -> Result<()> {
            PRIMARY KEY(version_id,path)
          ) WITHOUT ROWID;
          CREATE TEMP VIEW ArchiveUnread AS
-           SELECT version_id,path,subtree,reason_code,detail FROM main.UnreadRoots WHERE length(path)<=65536
+           SELECT version_id,path,subtree,
+             CASE WHEN reason_code<0 THEN reason_code WHEN unread_kind=1 THEN -2
+                  WHEN unread_kind=2 THEN -3-reason_code ELSE reason_code END AS reason_code,
+             detail FROM main.UnreadRoots WHERE length(path)<=65536
            UNION ALL
            SELECT l.version_id,l.path,l.subtree,l.reason_code,NULL FROM LimitUnread l
            WHERE NOT EXISTS (SELECT 1 FROM main.UnreadRoots u
@@ -22,7 +28,7 @@ pub(super) fn prepare(db: &Connection) -> Result<()> {
          INSERT INTO OmittedEntries
          SELECT e.entry_id FROM main.Entries e CROSS JOIN main.Paths p USING(path_id)
          WHERE length(p.path)+length(e.name)+(length(p.path)>1 AND e.name<>x'')>65536
-            OR length(e.target)>65536;"
+            OR length(e.target)>65536;",
     )?;
     let mut entries = db.prepare(&format!(
         "SELECT e.first_version,d.last_version,{RESOLVED_PATH}

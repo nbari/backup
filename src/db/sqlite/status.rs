@@ -634,8 +634,10 @@ fn latest_sealed_in(conn: &Connection, dest_id: i64) -> Result<Option<LatestVers
         .optional()?)
 }
 
-pub(super) const VERSION_COUNTS: &str =
-    "SELECT count(completed_at), (SELECT count(*) FROM PrunedVersions) FROM Versions";
+/// A number that was given and has no row is a version that prune removed,
+/// also in a recovered catalog, where `PrunedVersions` is empty.
+pub(super) const VERSION_COUNTS: &str = "SELECT count(completed_at),
+    coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'Versions'), 0) - count(*) FROM Versions";
 
 pub(super) const LATEST: &str = "SELECT version_id, completed_at FROM Versions
     WHERE completed_at IS NOT NULL ORDER BY version_id DESC LIMIT 1";

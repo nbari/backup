@@ -191,6 +191,7 @@ async fn pass(
     );
     let publisher = PruneContext {
         prior: None,
+        refused: &[],
         recorder: &Recorder::new(catalog.clone(), lock),
         config_dir: &fx.config,
         name: "t",

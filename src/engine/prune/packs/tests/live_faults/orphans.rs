@@ -70,6 +70,39 @@ async fn live_prune_leaves_a_mixed_orphan_until_repair_supplies_survivors() -> R
     Box::pin(backup.assert_kept(&backup.cfg)).await
 }
 
+/// The last counted copy was lost before the catalog was published, and the
+/// object is there again: the recovered catalog still knows the pack as one
+/// without a copy, and prune cleans it, with its proof.
+#[tokio::test]
+async fn a_pack_lost_before_a_recovery_is_cleaned_after_it() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let admin = backup.admin()?;
+    Box::pin(backup.stopped(Some(&admin), 2, Point::AfterHeads)).await?;
+    let catalog = backup.catalog()?;
+    backup.db()?.execute(
+        "UPDATE PackCopies SET state = 'verified', retired_gen = NULL
+         WHERE pack_id = (SELECT pack_id FROM Packs WHERE hash = ?1)",
+        [original.as_bytes().as_slice()],
+    )?;
+    catalog.record_pack_lost(original, dest(&catalog)?.id)?;
+    assert_eq!(orphan_state(&backup, original)?, (true, 0));
+    Box::pin(backup.run()).await?;
+
+    let cfg = Box::pin(backup.recover_at(0, None)).await?;
+    let backup = Backup { cfg, ..backup };
+    assert_eq!(orphan_state(&backup, original)?, (true, 0));
+    Box::pin(backup.prune(Some(&admin), 0)).await.0?;
+    assert!(pack_exists(&backup, true, original)?);
+
+    Box::pin(backup.prune(Some(&admin), 2)).await.0?;
+    assert!(!pack_exists(&backup, true, original)?);
+    reclaimed(&backup.catalog()?, original)?;
+    backup
+        .assert_version(&backup.cfg, 3, &[("kept", KEPT)])
+        .await
+}
+
 #[tokio::test]
 async fn live_prune_leaves_orphans_pinned_by_pack_intents() -> Result<()> {
     let (backup, original, admin) = Box::pin(recovered()).await?;

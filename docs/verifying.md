@@ -73,6 +73,7 @@ Catalog heads:
 | `as on record` | The newest head this catalog took or published there. |
 | `of this catalog, newer than the head on record` | A publication of this catalog not yet confirmed there, or of the catalog it was recovered from. |
 | `ROLLED BACK` | No head, or one below the generation on record, and the head on record is gone: the destination was rolled back, or an older copy was put in its place. |
+| `UNKNOWN` | No head, or one below the generation on record, and this catalog does not have the name of the head on record (it can know one only by its number after a recovery): it is gone or replaced, and which of the two cannot be told. |
 | `REPLACED` | Another head at the generation on record, or other bytes in its place. |
 | `NEWER` | A head of this backup that this catalog did not publish: another catalog published there (this one is stale), or someone who holds the backup's keys wrote it (see [the heads a run checks](backing-up.md#the-heads-a-run-checks)). |
 | `NOT THIS DESTINATION` | Its marker is missing or another one's (two disks swapped, another disk mounted there), judged as a run does: its newest head is not compared (the check of its credited catalog and pack copies is made as for any destination). Settle the marker first: mount the right disk, or move the destination with `edit`; `verify --repair` refuses it until then. |

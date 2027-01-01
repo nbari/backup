@@ -833,12 +833,16 @@ impl KeyFile {
         use std::io::Read as _;
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
+        let refused = |err: std::io::Error| {
+            err.raw_os_error()
+                .map_or(Error::KeyFile, Error::KeyFileRead)
+        };
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
-            .map_err(|_| Error::KeyFile)?;
-        let metadata = file.metadata().map_err(|_| Error::KeyFile)?;
+            .map_err(refused)?;
+        let metadata = file.metadata().map_err(refused)?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o600 {
             return Err(Error::KeyFile);
         }
@@ -849,7 +853,7 @@ impl KeyFile {
         let mut trailing = false;
         let mut ended_with_lf = false;
         loop {
-            let count = file.read(buffer.as_mut()).map_err(|_| Error::KeyFile)?;
+            let count = file.read(buffer.as_mut()).map_err(refused)?;
             if count == 0 {
                 break;
             }

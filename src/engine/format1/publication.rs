@@ -40,11 +40,16 @@ use crate::{
 
 const COLLISION_ATTEMPTS: usize = 4;
 
+/// The short reason of [`FenceError::Unnamed`] in a run and a check.
+pub(crate) const GONE_OR_REPLACED: &str = "Destination catalog head is gone or was replaced";
+
 #[derive(Debug)]
 pub(crate) enum FenceError {
     Marker,
     Behind,
     Changed,
+    /// Below a floor whose head has no name on record: gone or replaced.
+    Unnamed,
     Unknown(u64),
 }
 
@@ -54,6 +59,10 @@ impl std::fmt::Display for FenceError {
             Self::Marker => out.write_str("Destination marker changed"),
             Self::Behind => out.write_str("Destination is behind its recorded floor"),
             Self::Changed => out.write_str("Destination head differs from its recorded floor"),
+            Self::Unnamed => out.write_str(
+                "Destination shows no head at or above its recorded floor, and this catalog has \
+                 no name for the head on record: whether it is gone or replaced is unknown",
+            ),
             Self::Unknown(n) => write!(
                 out,
                 "Destination has a newer head {n} this catalog did not publish"
@@ -406,7 +415,7 @@ impl Publish<'_> {
         } else {
             let generation = Generation::new(floor.generation)?;
             let Some(name) = prior_floor.or(writer.floor_name(generation)?) else {
-                return Err(FenceError::Behind).context(destination::FENCE_ADVICE);
+                return Err(FenceError::Unnamed).context(destination::FENCE_ADVICE);
             };
             if name.directory.term >= credential.term() {
                 return Err(Self::below_floor(destination, writer, id).await?)

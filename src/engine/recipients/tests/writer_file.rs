@@ -125,6 +125,47 @@ async fn a_removal_restores_a_missing_writer_and_asks_once() -> Result<()> {
     fx.run().await
 }
 
+/// The removal of a co-owner stopped before the writer of its new term was
+/// saved, and the file is lost as well: repeating it cannot help, and every
+/// command that needs the file names what does.
+#[tokio::test]
+async fn a_lost_writer_in_a_stopped_removal_names_the_recovery_of_the_founder() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let added = fx.add(PHRASE_B, &fx.phrase)?;
+    fx.run().await?;
+    fx.raw()?.execute(
+        "UPDATE Format1State SET changing_recipient=?1,changing_certificate=?2 WHERE one=1",
+        params![fx.recipient_id(PHRASE_B)?, [7_u8; 32]],
+    )?;
+    let path = fx.catalog()?.format1_key_path();
+    fs::remove_file(&path)?;
+    let words = || Ok(Zeroizing::new(fx.phrase.clone()));
+    let removed = remove((&fx.cfg, "t"), &added.string, given(&fx.phrase)).map(drop);
+    let pruned = prune_with(&fx.cfg, words).await;
+    let lock = CatalogLock::try_acquire(&fx.cfg, "t")?;
+    let restored = wkey::restore_missing_writer(&fx.catalog()?, &lock, "t", words);
+    drop(lock);
+    for result in [removed, pruned, restored] {
+        let told = format!("{:#}", result.err().context("went on without a writer")?);
+        for part in ["backup recover", "founding words", "new, empty directory"] {
+            assert!(told.contains(part), "{part:?} is not in: {told}");
+        }
+        assert!(!told.contains("Repeat the removal"), "{told}");
+        assert!(!path.exists());
+    }
+
+    let cfg = fx.tmp.path().join("recovered");
+    crate::engine::create::make_config_dir(&cfg)?;
+    Box::pin(Recovery::begin(&cfg, "t")?.recover(
+        &fx.dest(0)?.to_string_lossy(),
+        None,
+        words,
+        crate::engine::recover::CONFIRMED,
+    ))
+    .await?;
+    run_in(&cfg).await
+}
+
 /// After a co-owner was removed the older of the two retained publications
 /// is of the earlier term: prune needs the words, and says until when.
 #[tokio::test]

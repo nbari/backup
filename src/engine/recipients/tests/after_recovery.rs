@@ -233,6 +233,46 @@ async fn a_co_owner_does_not_go_on_from_an_older_generation() -> Result<()> {
     Ok(())
 }
 
+/// The source shows a newer term than the generation a co-owner asks for:
+/// that is refused before the question, which would tell of a next run.
+#[tokio::test]
+async fn a_co_owner_is_refused_an_earlier_term_before_the_question() -> Result<()> {
+    let (fx, reference) = shared().await?;
+    let older = *generations(&fx, 0)?.last().context("no head")?;
+    let added = fx.add(PHRASE_C, &fx.phrase)?;
+    remove((&fx.cfg, "t"), &added.string, given(&fx.phrase))?;
+    fx.run().await?;
+    assert_eq!(terms(&fx, 0)?, 2);
+
+    let cfg = fx.tmp.path().join("earlier-term");
+    crate::engine::create::make_config_dir(&cfg)?;
+    let asked = std::cell::Cell::new(false);
+    let selection = Selection {
+        generation: Some(older),
+        ..Selection::default()
+    };
+    let told = Box::pin(Recovery::begin(&cfg, "t")?.recover_recipient(
+        &fx.dest(0)?.to_string_lossy(),
+        &reference,
+        selection,
+        || Ok(Zeroizing::new(PHRASE_B.to_string())),
+        |_| {
+            asked.set(true);
+            Ok(true)
+        },
+    ))
+    .await
+    .err()
+    .context("an earlier term was installed")?;
+    assert!(
+        format!("{told:#}").contains("ask the founder to recover"),
+        "{told:#}"
+    );
+    assert!(!asked.get(), "asked about what is refused anyway");
+    assert!(!cfg.join("t.db").exists());
+    Ok(())
+}
+
 /// The first runs after a recovery leave a prune everything it needs: it
 /// keeps the last version, readable from each disk.
 #[tokio::test]

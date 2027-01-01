@@ -90,6 +90,64 @@ async fn abandon_checks_each_started_key_only_name_and_releases_the_batch() -> R
     Ok(())
 }
 
+/// Giving up an attempt needs the writer file: the words make a missing one
+/// again, and without them the refusal says so and gives up nothing.
+#[tokio::test]
+async fn abandon_restores_a_missing_writer_from_the_words() -> Result<()> {
+    use crate::engine::prune::{self, RepackLimits, Request, Retention};
+
+    let fx = retired().await?;
+    let admin = fx.admin()?;
+    let dest = remote(&fx)?;
+    let ident = dest.ident.context("marker")?;
+    let db = SqliteCatalog::open(&fx.config.join("t.db"))?;
+    let key = ObjectKey::CatalogPiece(BlobDigest::of(b"given up"));
+    let attempt = db.record_archival_deletes(dest.id, ident, &[key], 0)?;
+    db.start_delete_page(&db.delete_attempt_rows(ident, attempt)?)?;
+    let sent = db.delete_attempt(ident, attempt)?;
+    db.park_delete(&sent, DeleteWait::ModeChanged, "key-only")?;
+    let path = db.format1_key_path();
+    let kept = fs::read(&path)?;
+    fs::remove_file(&path)?;
+    let bad = serve(&fx, |_, _| None);
+    let policy = Retention::default();
+    let request = Request {
+        config: &fx.config,
+        name: "t",
+        admin: Some(&admin),
+        deep: false,
+        allow_large: None,
+        limits: RepackLimits::default(),
+        policy: &policy,
+    };
+    let abandon = async |words: Option<Zeroizing<String>>| {
+        let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
+        let ask = || words.context("no terminal");
+        Box::pin(prune::abandon(
+            &request,
+            lock,
+            [dest.id, attempt],
+            ask,
+            |_| Ok(()),
+        ))
+        .await
+    };
+    let told = abandon(None).await.err().context("went on without words")?;
+    let told = format!("{told:#}");
+    assert!(
+        told.contains("is missing") && told.contains("no terminal"),
+        "{told}"
+    );
+    assert!(!path.exists());
+    assert_eq!(pending(&fx)?.len(), 1);
+
+    abandon(Some(Zeroizing::new(fx.phrase.clone()))).await?;
+    assert!(fs::read(&path)? == kept, "another writer was restored");
+    assert!(pending(&fx)?.is_empty());
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn binding_releases_unsent_head_and_only_parks_started_batch_members() -> Result<()> {
     let fx = retired().await?;

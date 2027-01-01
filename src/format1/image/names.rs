@@ -231,7 +231,7 @@ fn entries(db: &Connection) -> Result<()> {
         "metadata references",
         "
         SELECT 1 FROM n.Entries WHERE (flags_state=1)<>(flags IS NOT NULL)
-          OR (attrs_id IS NOT NULL AND attrs_state<>1 AND acl_state<>1)",
+          OR (attrs_id IS NOT NULL AND attrs_state NOT IN (1,3) AND acl_state NOT IN (1,3))",
     )
 }
 

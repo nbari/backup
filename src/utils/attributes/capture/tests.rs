@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
 use std::{cell::Cell, fs::File, os::fd::AsFd};
 
-fn acl() -> Vec<u8> {
+pub(super) fn acl() -> Vec<u8> {
     let mut raw = 2_u32.to_le_bytes().to_vec();
     for (tag, mode, id) in [
         (1_u16, 6_u16, u32::MAX),
@@ -353,7 +353,7 @@ fn a_refused_security_value_marks_the_entry_and_keeps_other_values() -> Result<(
     );
     assert_eq!(look.missing, REFUSED);
     assert_eq!(look.state, INCOMPLETE);
-    assert_eq!(look.attrs_state, State::Present);
+    assert_eq!(look.attrs_state, State::Unreadable);
     let data = look.data.as_deref().context("attributes")?;
     assert_eq!(
         encoding::members(data).collect::<Vec<_>>(),
@@ -400,6 +400,35 @@ fn listed_nfs4_acl_compares_raw_bytes_and_omits_only_mode_only_values() {
         (look(owner, b"bad").access, look(owner, b"bad").missing),
         (UNKNOWN, ACL_KIND | UNSTABLE)
     );
+}
+
+/// A lost value is recorded first, and those that were read are kept beside it.
+/// A name that is ignored by rule is no loss.
+#[test]
+fn a_lost_value_is_told_beside_those_that_were_read() {
+    let mut observed = Observed::default();
+    observed.attributes.mode = 0o640;
+    let refusing = |name: &[u8], _| {
+        if name == b"user.b" {
+            Err(REFUSED)
+        } else {
+            Ok(Some(vec![1]))
+        }
+    };
+    for (beside, expected) in [
+        (&b"user.b"[..], State::Unreadable),
+        (b"system.foo", State::Unreadable),
+        (b"security.selinux", State::Present),
+    ] {
+        let plain = read_plain(Ok(vec![&b"user.a"[..], beside]), refusing);
+        let look = assemble(plain, (Acl::Absent, Acl::Absent), observed, false, true);
+        assert_eq!(
+            (look.attrs_state, look.acl_state, look.data.is_some()),
+            (expected, State::Absent, true),
+            "{}",
+            beside.escape_ascii()
+        );
+    }
 }
 
 #[test]
@@ -461,14 +490,14 @@ fn capture_outcomes_keep_distinct_metadata_states() {
             listing(vec![b"system.foo"]),
             Acl::Unknown(ACL_KIND),
             FlagsOmitted,
-            (Omitted, Omitted, Omitted),
+            (Unreadable, Unreadable, Omitted),
         ),
         (
             "attribute and ACL size limits",
             read_plain(Err(LIMIT), |_, _| Ok(None)),
             Acl::Unknown(LIMIT),
             Known(0),
-            (Omitted, Omitted, Absent),
+            (Unreadable, Unreadable, Absent),
         ),
         (
             "ACL read failed with no ordinary attributes",
@@ -579,5 +608,72 @@ fn an_nfs4_acl_that_says_more_than_the_mode_is_saved_as_it_is() -> Result<()> {
     );
     assert_eq!((look.access, look.missing), (UNKNOWN, ACL_KIND));
     assert!(look.data.is_none());
+    Ok(())
+}
+
+/// One state speaks for both ACLs of a directory: it says that everything was
+/// saved only when nothing was lost, and what was read is kept beside a loss.
+#[test]
+fn an_unread_acl_of_a_directory_is_told_beside_one_that_was_read() -> Result<()> {
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for tag in [1_u16, 4, 32] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(0_u16.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    let access = || Acl::Found(POSIX_ACCESS, acl.clone());
+    let default = || Acl::Found(POSIX_DEFAULT, acl.clone());
+    let lost = Acl::Unknown;
+    for (acls, confirmed, kept, expected) in [
+        (
+            (Acl::Absent, default()),
+            true,
+            POSIX_DEFAULT,
+            State::Present,
+        ),
+        ((access(), Acl::Absent), true, POSIX_ACCESS, State::Present),
+        (
+            (lost(REFUSED), default()),
+            true,
+            POSIX_DEFAULT,
+            State::Unreadable,
+        ),
+        (
+            (lost(UNSTABLE), default()),
+            true,
+            POSIX_DEFAULT,
+            State::Unreadable,
+        ),
+        (
+            (lost(LIMIT), default()),
+            true,
+            POSIX_DEFAULT,
+            State::Unreadable,
+        ),
+        (
+            (access(), default()),
+            false,
+            POSIX_DEFAULT,
+            State::Unreadable,
+        ),
+        (
+            (access(), lost(REFUSED)),
+            true,
+            POSIX_ACCESS,
+            State::Unreadable,
+        ),
+    ] {
+        let look = assemble(Plain::default(), acls, Observed::default(), true, confirmed);
+        assert_eq!(look.acl_state, expected);
+        assert_eq!(
+            look.acl_state == State::Present,
+            look.access != UNKNOWN && look.default != UNKNOWN
+        );
+        let data = look.data.context("the ACL that was read is lost")?;
+        assert_eq!(
+            encoding::members(&data).collect::<Vec<_>>(),
+            [(kept, &b""[..], &acl[..])]
+        );
+    }
     Ok(())
 }

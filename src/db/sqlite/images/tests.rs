@@ -1463,3 +1463,5 @@ fn reopen(path: &Path) -> Result<Fixture> {
 
 mod measure;
 mod publication;
+#[cfg(target_os = "linux")]
+mod rebuilt;

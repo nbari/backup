@@ -461,6 +461,7 @@ pub(crate) fn admission_reason(err: &anyhow::Error) -> &'static str {
         Some(format1::FenceError::Marker) => "Destination marker does not match the catalog",
         Some(format1::FenceError::Changed) => "Destination catalog head was replaced",
         Some(format1::FenceError::Behind) => "Destination catalog was rolled back",
+        Some(format1::FenceError::Unnamed) => format1::GONE_OR_REPLACED,
         None if err.is::<MissingMarker>() => "Destination marker is missing",
         None if crate::storage::not_mounted(err) => "Disk destination is absent",
         None => "Destination could not be admitted",

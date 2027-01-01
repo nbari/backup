@@ -2532,7 +2532,7 @@ const METADATA_SCHEMA: &str = "CREATE TABLE Contents (
             CHECK (rdev_major BETWEEN 0 AND 4294967295 AND rdev_minor BETWEEN 0 AND 4294967295),
             CHECK ((btime_sec IS NULL) = (btime_nsec IS NULL)),
             CHECK ((flags IS NOT NULL) = (flags_state = 1)),
-            CHECK (attrs_id IS NULL OR attrs_state = 1 OR acl_state = 1),
+            CHECK (attrs_id IS NULL OR attrs_state IN (1, 3) OR acl_state IN (1, 3)),
             CHECK (state NOT IN (1, 3) OR kind = 'file'),
             CHECK (link_group IS NULL OR kind = 'file'),
             CHECK (name <> x'' OR kind = 'dir'),
@@ -5357,13 +5357,15 @@ const BARRIER_PENDING: &str = "(d.prune_barrier_gen IS NULL OR d.publication_fre
          coalesce((SELECT max(seal_gen) FROM HeldVersions WHERE dest_id = d.dest_id), 0))))";
 
 /// Whether the version `?1` was completed, and whether it was removed by
-/// prune (which keeps its row): one row by its key.
+/// prune: a number that was given and has no row, as nothing else takes one
+/// away. A recovered catalog has the highest number given, not the rows of
+/// `PrunedVersions`.
 const VERSION_STATE: &str = "SELECT completed_at IS NOT NULL, 0 FROM Versions WHERE version_id = ?1
-     UNION ALL SELECT 0, 1 FROM PrunedVersions WHERE version_id = ?1";
+     UNION ALL SELECT 0, 1 FROM sqlite_sequence WHERE name = 'Versions' AND ?1 BETWEEN 1 AND seq
+         AND NOT EXISTS (SELECT 1 FROM Versions WHERE version_id = ?1)";
 
 /// The version `version` of the backup `name` when a run completed it, or
-/// why it cannot be used: prune removed it (its row stays, so that the
-/// intervals of the entries keep their ends), or there is no such version.
+/// why it cannot be used: prune removed it, or there is no such version.
 pub(crate) fn completed_version_in(conn: &Connection, name: &str, version: i64) -> Result<i64> {
     let state: Option<(bool, bool)> = conn
         .prepare_cached(VERSION_STATE)?

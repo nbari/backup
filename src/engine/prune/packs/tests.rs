@@ -229,6 +229,7 @@ impl<'a> Pass<'a> {
     fn publisher(&self) -> PruneContext<'_> {
         PruneContext {
             prior: None,
+            refused: &[],
             recorder: &self.recorder,
             config_dir: &self.backup.cfg,
             name: "t",

@@ -193,12 +193,15 @@ and the recovery says it before it asks:
 - With the **founding words**, the next run publishes a new writer term from
   this generation, and later recoveries take that one. Nothing is deleted. The
   versions that only the newer generations have are then reached only with
-  `--generation N`, where N is the newer generation the recovery names. Prune
-  deletes nothing at that destination until the newer head is given up.
+  `--generation N`, where N is the newer generation the recovery names. As long
+  as that newer head is there, prune deletes nothing at that destination and
+  applies no retention rule at any destination.
 - A **co-owner** stays in the same writer term, so the next run is refused at
   every destination that holds a newer head: this catalog is behind it (see
   [the heads a run checks](backing-up.md#the-heads-a-run-checks)). To go on
-  from the older generation, the founder recovers it.
+  from the older generation, the founder recovers it. Where a newer head shows
+  a newer writer term or epoch (someone was removed since), the recovery itself
+  is refused, before it asks.
 
 A `view` or `restore` with `--generation` that cannot read the newest head
 there warns that a newer catalog may exist.

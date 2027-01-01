@@ -564,8 +564,8 @@ fn beside_newer(at: &str, generation: u64, newer: u64, onward: Onward) -> String
         Onward::NewTerm => format!(
             "{holds} The next run publishes a new writer term from generation {generation}, and \
              later recoveries take that one: the versions only in the newer generations are then \
-             reached only with `--generation {newer}`. Prune deletes nothing at that destination \
-             until the newer head is given up."
+             reached only with `--generation {newer}`. As long as that newer head is there, \
+             prune deletes nothing at that destination and applies no retention rule at any."
         ),
         Onward::SameTerm => format!(
             "{holds} A co-owner stays in the same writer term, so the next run is refused there: \
@@ -850,10 +850,11 @@ mod tests {
             "/mnt/a holds generation 7, newer than generation 4.",
             "The next run publishes a new writer term from generation 4",
             "`--generation 7`",
-            "Prune deletes nothing at that destination until the newer head is given up.",
+            "prune deletes nothing at that destination and applies no retention rule at any",
         ] {
             assert!(founder.contains(part), "{part:?}: {founder}");
         }
+        assert!(!founder.contains("given up"), "{founder}");
         asked.onward = Onward::SameTerm;
         let co_owner = report_of(&asked)?;
         assert!(

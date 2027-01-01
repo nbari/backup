@@ -178,7 +178,7 @@ CREATE TABLE Entries (
             CHECK (rdev_major BETWEEN 0 AND 4294967295 AND rdev_minor BETWEEN 0 AND 4294967295),
             CHECK ((btime_sec IS NULL) = (btime_nsec IS NULL)),
             CHECK ((flags IS NOT NULL) = (flags_state = 1)),
-            CHECK (attrs_id IS NULL OR attrs_state = 1 OR acl_state = 1),
+            CHECK (attrs_id IS NULL OR attrs_state IN (1, 3) OR acl_state IN (1, 3)),
             CHECK (state NOT IN (1, 3) OR kind = 'file'),
             CHECK (link_group IS NULL OR kind = 'file'),
             CHECK (name <> x'' OR kind = 'dir'),

@@ -153,6 +153,19 @@ pub(super) struct Grant<'a> {
     pub selected_epoch: Epoch,
 }
 
+/// A co-owner goes on only in the newest term and epoch seen anywhere.
+pub(super) fn co_owner_goes_on(
+    writer: &WriterCredential,
+    selected: Epoch,
+    (term, epoch): (Term, Epoch),
+) -> Result<()> {
+    ensure!(
+        writer.term() == term && selected == epoch,
+        "A newer term or epoch was seen; ask the founder to recover"
+    );
+    Ok(())
+}
+
 pub(super) fn writer(
     path: &Path,
     words: &Phrase,
@@ -183,10 +196,7 @@ pub(super) fn writer(
             let member = member.context("The arriving recipient has no active grant")?;
             match member {
                 Member::CoOwner(writer) => {
-                    ensure!(
-                        writer.term() == grant.term && grant.selected_epoch == grant.epoch,
-                        "A newer term or epoch was seen; ask the founder to recover"
-                    );
+                    co_owner_goes_on(&writer, grant.selected_epoch, (grant.term, grant.epoch))?;
                     let epoch = if dropped {
                         let owners: i64 = tx.query_one(
                             "SELECT count(*) FROM Recipients WHERE role=1 AND state='active'",

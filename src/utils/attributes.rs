@@ -41,7 +41,11 @@ pub(crate) enum State {
     Absent = 0,
     Present = 1,
     Unsupported = 2,
+    /// Something was lost: unread, unstable, over a limit, or of a kind that
+    /// cannot be saved. What was read beside it is kept in the set. Only the
+    /// working catalog has the reason.
     Unreadable = 3,
+    /// Nothing was lost: nobody looked, or all names are ignored by rule.
     Omitted = 4,
 }
 
@@ -109,13 +113,7 @@ impl Snapshot {
         }
         let remaining = items
             .filter(|(kind, name, _)| *kind != encoding::PROTECTED || *name != CAPABILITY_NAME);
-        if self.indirect.is_empty()
-            && !remaining
-                .clone()
-                .any(|(kind, _, _)| matches!(kind, encoding::XATTR | encoding::PROTECTED))
-        {
-            self.attrs_state = State::Omitted;
-        }
+        self.attrs_state = State::Unreadable;
         self.data = encoding::encode(self.system, remaining).map(Arc::new);
         self.missing |= CAPABILITY;
         self.state = INCOMPLETE;
@@ -216,6 +214,9 @@ pub(crate) fn read_native<'a>(
     bytes.truncate(size);
     Ok(Box::new(Cursor::new(bytes)))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use capture::matrix as test_matrix;
 
 #[cfg(test)]
 pub(crate) fn test_capture_values(values: &[(&[u8], &[u8])]) -> Snapshot {

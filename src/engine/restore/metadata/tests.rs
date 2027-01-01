@@ -249,6 +249,46 @@ fn default_acl_is_settled_independently_of_an_absent_access_acl() -> Result<()> 
     Ok(())
 }
 
+/// Beside an ACL that was read, one that was not is never taken for absent:
+/// the one on record is given, and for the other nobody gets more.
+#[test]
+fn an_acl_on_record_is_given_beside_a_lost_one() -> Result<()> {
+    for overwrite in [false, true] {
+        for (access, default) in [(3, 2), (2, 3)] {
+            let dir = tempfile::tempdir()?;
+            fs::create_dir(dir.path().join("d"))?;
+            let file = File::open(dir.path().join("d"))?;
+            set_mode(&file, 0o700)?;
+            let recorded = named_acl(7);
+            let mut saved = metadata(access, default, &recorded, &[])?;
+            saved.record.state = u8::try_from(attributes::INCOMPLETE)?;
+            let wanted = wanted(&file)?;
+            let names = ["d".into()];
+            let output = Output::open(
+                dir.path(),
+                OutputOptions {
+                    overwrite,
+                    ..OutputOptions::default()
+                },
+            )?;
+            let (inode, _) = output.prepare_directory(&names, &wanted, None, Some(&saved))?;
+            let (_, _, problems) =
+                output.settle_directory_metadata(&names, inode, &wanted, false, &saved, true)?;
+            let given = |state| (state == 2).then(|| recorded.clone());
+            assert_eq!(attr(&file, ACCESS)?, given(access));
+            assert_eq!(attr(&file, DEFAULT)?, given(default));
+            let (mode, lost) = if access == 3 {
+                (0o700, if overwrite { PRIVATE } else { ACCESS_LOST })
+            } else {
+                (0o740, DEFAULT_LOST)
+            };
+            assert_eq!(permissions_of(&rustix::fs::fstat(&file)?), mode);
+            assert_eq!(problems.0 & (PRIVATE | ACCESS_LOST | DEFAULT_LOST), lost);
+        }
+    }
+    Ok(())
+}
+
 fn check_plain_case(file: &File, state: u8, replace: bool) -> Result<()> {
     for (name, expected) in [
         (

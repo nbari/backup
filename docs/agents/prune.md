@@ -137,7 +137,11 @@ union of kept versions using one time, always keeps the latest completed
 ID, checks counted coverage, repacks selected mixed copies and confirms their
 baseline before committing retention. It removes the expired versions from
 `Versions` and preserves their IDs and generation requirements in
-`PrunedVersions`. Surviving interval endpoints keep their original values. With a rule, prune also retires known orphan
+`PrunedVersions`. An image does not carry that table: status and messages take a
+number up to the allocation floor of `Versions` without a row as pruned, which
+also holds after a recovery. Surviving interval endpoints keep their original
+values. A rebuilt catalog marks every pack without a copy on record as an
+orphan; that only nominates it for the steps below. With a rule, prune also retires known orphan
 objects listed at their recorded length, excluding packs pinned by a write
 or active delete intent or by a live chunk without counted coverage.
 The same transaction clears the orphan flag for those retirements. Repair

@@ -216,7 +216,9 @@ entry without a content read. A file left out after scanning is marked
 racy and must be read next time.
 The unread root stores the native error number when a system call failed
 and zero for a decision such as a missing mount inferred from the walk.
-An internal disposition drives missing-mount and vanished-path reporting.
+An internal disposition drives missing-mount and vanished-path reporting. An
+image carries it in the reason code: -2 for a vanished path and `-3 - errno`
+for a missing mount.
 The detail is for display. Paths and symlink targets have a 65,536-byte limit.
 The skipped log keeps an oversized path’s full spelling. The version
 records the nearest directory above it whose path fits, with subtree
@@ -235,9 +237,15 @@ leave comparisons alone. Linux drops compression bits that the filesystem
 can set by default or after a failed attempt to compress the data.
 
 The metadata state columns distinguish observed absence (0), capture
-(1), unsupported (2), unreadable (3) and left out by rule (4). Ignored or
-unlisted attributes and fields the scanner does not inspect are left out
-by rule. The birth-time pair is NULL where the system supplied no usable
+(1), unsupported (2), lost (3) and left out without a loss (4). A loss is
+recorded first: 3 covers what was unreadable, unstable, unconfirmed, over a
+limit or of a kind that cannot be saved, and the attribute set keeps what was
+read beside it. State 4 means that only ignored names were there, or that the
+scanner did not look. A capture never writes `acl_state` 4, so 4 in both
+attribute columns without a set is an entry nobody looked at. A rebuilt
+catalog depends on this: `images::rebuild` derives the capture state from it,
+and the round trip in `db::sqlite::images::tests::rebuilt` names every
+difference that is left. The birth-time pair is NULL where the system supplied no usable
 observation. Linux obtains the birth time and the cache signature from the
 same stat observation. After an owner or group lookup error, a name on
 the active entry can be reused if its numeric ID is unchanged. The version's system identifies the

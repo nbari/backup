@@ -248,7 +248,7 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
             "version counts",
             VERSION_COUNTS.to_owned(),
             true,
-            &["Versions", "PrunedVersions"],
+            &["Versions", "sqlite_sequence"],
         ),
         ("latest version", LATEST.to_owned(), true, HELD_PATH),
         ("version seals", VERSION_SEALS.to_owned(), true, HELD_PATH),
