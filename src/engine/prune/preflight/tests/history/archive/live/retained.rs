@@ -575,7 +575,11 @@ async fn recover_exact(fx: &Fixture, generation: u64) -> Result<tempfile::TempDi
     recover_from(fx, generation, &fx.target).await
 }
 
-async fn recover_from(fx: &Fixture, generation: u64, target: &str) -> Result<tempfile::TempDir> {
+pub(super) async fn recover_from(
+    fx: &Fixture,
+    generation: u64,
+    target: &str,
+) -> Result<tempfile::TempDir> {
     let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
     let commitment: [u8; 32] = db.query_one(
         "SELECT image_commitment FROM Format1Publications WHERE gen=?",
@@ -597,7 +601,12 @@ async fn recover_from(fx: &Fixture, generation: u64, target: &str) -> Result<tem
     Ok(config)
 }
 
-async fn restore_version(fx: &Fixture, config: &Path, version: i64, expected: &[u8]) -> Result<()> {
+pub(super) async fn restore_version(
+    fx: &Fixture,
+    config: &Path,
+    version: i64,
+    expected: &[u8],
+) -> Result<()> {
     let output = tempfile::tempdir_in(fx.root.path())?;
     let selected = select(config, "t", None, Some(version))?.context("version")?;
     let report = Box::pin(restore(

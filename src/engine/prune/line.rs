@@ -1,6 +1,7 @@
 //! A prune walks the entire head namespace, not only the search window in
 //! which a reader can find its newest catalog.
 
+use crate::db::sqlite::format1::given_up_heads::Decision;
 use crate::{
     db::sqlite::{DeleteIntent, Destination, SqliteCatalog},
     engine::format1,
@@ -156,8 +157,9 @@ pub(super) fn judge(
     }))
 }
 
-async fn read(
+pub(super) async fn read(
     catalog: &SqliteCatalog,
+    dest: &Destination,
     store: &Store,
     path: &str,
     marker: &Marker,
@@ -169,7 +171,26 @@ async fn read(
         .await
     {
         Ok((bytes, tag)) => {
-            if let Some(head) = judge(Some(catalog), &bytes, path, marker, writer)? {
+            if let Some(head) = judge(Some(catalog), &bytes, path, marker, writer).map_err(|e| {
+                if e.is::<StopsHere>()
+                    && let Ok(name) = HeadName::parse(path)
+                {
+                    let inspected = head::inspect(
+                        &bytes,
+                        path,
+                        marker,
+                        Authority::Writer(writer),
+                        Operation::Strict,
+                    );
+                    if inspected.certificate.is_ok_and(|cert| {
+                        name.directory == TermDirectory::new(cert.term(), cert.salt())
+                            && name.generation >= cert.first_generation()
+                    }) {
+                        return advice(e, catalog, dest, store, path);
+                    }
+                }
+                e
+            })? {
                 return Ok(Some(head));
             }
             ensure!(
@@ -182,7 +203,15 @@ async fn read(
         }
         // The storage contract reserves OtherLength for a conclusive size mismatch.
         Err(err) if err.is::<OtherLength>() => Ok(None),
-        Err(err) => Err(err.context(StopsHere::new("Cannot read", path))),
+        Err(err) => {
+            let error = err.context(StopsHere::new("Cannot read", path));
+            if let Store::S3(s3) = store
+                && matches!(s3.versioned_binding(dest.retention).await, Ok(Some(_)))
+            {
+                return Err(advice(error, catalog, dest, store, path));
+            }
+            Err(error)
+        }
     }
 }
 
@@ -200,6 +229,17 @@ pub(super) async fn reprove_head(
     let site = Box::pin(admitted(dest, store, writer)).await?;
     let bound = catalog.bound_prune_head(row)?;
     let present = store.head(&row.key).await?.is_some();
+    // Settlement after a normal delete still needs this pass's authenticated
+    // head, not just the old receipt or the name of a given-up catalog.
+    let restored = !present
+        && catalog
+            .given_up_heads()?
+            .iter()
+            .any(|d| d.marker == row.ident && d.key == name);
+    ensure!(
+        !restored || bound.is_some(),
+        "Missing restored head evidence: {name}"
+    );
     let bytes = if present {
         Some(store.get_whole(&row.key, head::HEAD_LEN as u64).await?)
     } else {
@@ -208,7 +248,7 @@ pub(super) async fn reprove_head(
     if let Some(wire) = bytes {
         let h = judge(Some(catalog), &wire, path.as_str(), site.marker(), writer)?
             .context("Journaled head is no longer authentic")?;
-        if present {
+        if present || restored {
             super::heads::check_seen(dest.id, path.as_str(), Some(h.digest))?;
         }
         ensure!(
@@ -260,6 +300,166 @@ pub(super) async fn reprove_head(
     Ok(())
 }
 
+pub(super) enum Exclusion {
+    Restored(Head),
+    Invalid,
+    Decided,
+}
+
+pub(super) async fn exclusion(
+    catalog: &SqliteCatalog,
+    d: &Decision,
+    dest: &Destination,
+    store: &Store,
+    marker: &Marker,
+    writer: &WriterCredential,
+) -> Result<Exclusion> {
+    let path = d.key.to_string();
+    let key = ObjectKey::Format1Head(d.key.into());
+    let current = store
+        .get_whole_tagged_into(&key, head::HEAD_LEN as u64, Vec::new())
+        .await;
+    // Never let a changed version, floor or digest hide a writer dispute.
+    if let Ok((bytes, tag)) = &current {
+        match judge(Some(catalog), bytes, &path, marker, writer) {
+            Ok(Some(h)) => return Ok(Exclusion::Restored(h)),
+            Err(e) if e.is::<StopsHere>() => {}
+            Err(e) => return Err(e),
+            Ok(None) => {
+                ensure!(
+                    store
+                        .confirms_other(&key, head::HEAD_LEN as u64, tag.clone())
+                        .await?,
+                    "Cannot confirm the bytes at {path}"
+                );
+                return Ok(Exclusion::Invalid);
+            }
+        }
+    } else if current
+        .as_ref()
+        .is_err_and(anyhow::Error::is::<OtherLength>)
+    {
+        return Ok(Exclusion::Invalid);
+    }
+    let (bytes, version) = match (store, &d.version) {
+        (Store::S3(s3), Some(_)) => {
+            let version = s3
+                .archive_version(&key)
+                .await?
+                .context("Head version missing")?;
+            let bytes = s3
+                .check_version_bytes(&version, head::HEAD_LEN)
+                .await?
+                .context("Head bytes missing")?;
+            inspect_authority(&bytes, &path, marker, writer)?;
+            ensure!(
+                !current.is_ok_and(|(now, _)| now != bytes),
+                "Head version changed"
+            );
+            (bytes, Some(version.id))
+        }
+        (Store::Local(_), Some(_)) => anyhow::bail!("Head version changed"),
+        (_, None) => (current?.0, None),
+    };
+    ensure!(
+        matches_decision(d, dest, &bytes, version.as_deref())?,
+        "Evidence changed"
+    );
+    Ok(Exclusion::Decided)
+}
+
+pub(super) fn matches_decision(
+    d: &Decision,
+    dest: &Destination,
+    bytes: &[u8],
+    version: Option<&str>,
+) -> Result<bool> {
+    ensure!(
+        dest.heads
+            .floor
+            .is_some_and(|floor| floor.0 > d.floor.0 || floor == d.floor)
+            && d.key.generation.get() < d.floor.0
+            && bytes.len() == head::HEAD_LEN,
+        "Evidence changed"
+    );
+    Ok(version == d.version.as_deref() && blake3::hash(bytes).as_bytes() == &d.digest)
+}
+
+/// Someone may remove a given-up catalog by hand. It pins nothing and is no
+/// witness, so a confirmed absence changes nothing; an unlisted one that
+/// answers, or an uncertain answer, stops this destination.
+pub(super) async fn all_gone(
+    store: &Store,
+    decisions: impl Iterator<Item = &Decision>,
+) -> Result<()> {
+    for d in decisions {
+        let path = d.key.to_string();
+        let found = store.head(&ObjectKey::Format1Head(d.key.into())).await;
+        ensure!(
+            found.map_err(|e| changed(e, &path))?.is_none(),
+            StopsHere::new("Given-up catalog not listed at", &path)
+        );
+    }
+    Ok(())
+}
+
+fn inspect_authority(
+    bytes: &[u8],
+    path: &str,
+    marker: &Marker,
+    writer: &WriterCredential,
+) -> Result<()> {
+    let inspected = head::inspect(
+        bytes,
+        path,
+        marker,
+        Authority::Writer(writer),
+        Operation::Strict,
+    );
+    let cert = inspected.certificate?;
+    ensure!(
+        cert.term() < writer.term()
+            || cert.description_digest() == writer.certificate().description_digest(),
+        Disputed(format!("Conflicting certificate at {path}"))
+    );
+    Ok(())
+}
+
+fn advice(
+    error: anyhow::Error,
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    path: &str,
+) -> anyhow::Error {
+    use crate::utils::format::shell_word;
+    let Ok(key) = HeadName::parse(path) else {
+        return error;
+    };
+    if !error.is::<StopsHere>()
+        || super::give_up_head::local_pair(catalog, &dest.target, key).is_err()
+    {
+        return error;
+    }
+    let Some(name) = catalog.db_path().file_stem().and_then(|s| s.to_str()) else {
+        return error;
+    };
+    let admin = if matches!(store, Store::S3(s3) if s3.uses_admin_config()) {
+        " --s3-admin-config FILE"
+    } else {
+        ""
+    };
+    StopsHere(format!("{error:#}. If this catalog cannot be saved, inspect it with `backup give-up-head {} --destination {} --key {path}{admin}`",
+        shell_word(name),shell_word(&escaped_text(&dest.target)))).into()
+}
+
+fn changed(error: anyhow::Error, path: &str) -> anyhow::Error {
+    if dispute(&error) {
+        return error;
+    }
+    StopsHere(format!("Cannot confirm given-up catalog {path}: {error:#}")).into()
+}
+
 /// Read and judge every name under `heads/`: the only way a prune looks at the
 /// heads of a destination. Whatever the caller looks for, a head below the
 /// floor that is not on the recorded line is refused here. What stops this
@@ -287,6 +487,12 @@ pub(super) async fn scan(
         visit(path, head)
     };
     let mut stops = Stops::default();
+    let mut decisions: std::collections::BTreeMap<_, _> = catalog
+        .given_up_heads()?
+        .into_iter()
+        .filter(|d| Some(d.marker) == dest.ident)
+        .map(|d| (d.key.to_string(), d))
+        .collect();
     let mut before = None;
     loop {
         let directories = store.format1_entries("heads", before.as_ref(), 128).await?;
@@ -297,7 +503,7 @@ pub(super) async fn scan(
                 continue;
             }
             if !directory.directory {
-                let found = Box::pin(read(catalog, store, path, marker, writer)).await;
+                let found = Box::pin(read(catalog, dest, store, path, marker, writer)).await;
                 stops.unread += usize::from(found.is_err());
                 stops.keep(found.and_then(|head| look(path, head)))?;
                 if stops.unread == UNREAD {
@@ -319,7 +525,20 @@ pub(super) async fn scan(
                         stops.keep(Err(StopsHere::new("Cannot judge", &entry.path).into()))?;
                         continue;
                     }
-                    let found = Box::pin(read(catalog, store, &entry.path, marker, writer)).await;
+                    if let Some(d) = decisions.remove(&entry.path) {
+                        let checked =
+                            Box::pin(exclusion(catalog, &d, dest, store, marker, writer)).await;
+                        stops.keep(match checked {
+                            Ok(Exclusion::Restored(h)) => look(&entry.path, Some(h)),
+                            Ok(Exclusion::Decided) => super::heads::excluded(dest.id, &entry.path),
+                            Ok(Exclusion::Invalid) => super::heads::excluded(dest.id, &entry.path)
+                                .and_then(|()| look(&entry.path, None)),
+                            Err(e) => Err(changed(e, &entry.path)),
+                        })?;
+                        continue;
+                    }
+                    let found =
+                        Box::pin(read(catalog, dest, store, &entry.path, marker, writer)).await;
                     stops.unread += usize::from(found.is_err());
                     stops.keep(found.and_then(|head| look(&entry.path, head)))?;
                     if stops.unread == UNREAD {
@@ -333,6 +552,7 @@ pub(super) async fn scan(
             }
         }
         if directories.len() < 128 {
+            stops.keep(all_gone(store, decisions.values()).await)?;
             return stops.end();
         }
         before = directories.into_iter().last();

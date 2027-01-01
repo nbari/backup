@@ -146,6 +146,57 @@ and inspect the named object. Repair can replace missing live data, but
 does not remove conflicting bytes. Do not remove them by hand until you
 have checked that nothing you need depends on them.
 
+A confirmed invalid object under `heads/` stays in place. Prune leaves old
+catalog manifests and pieces there too. Each prune names up to three such
+objects and counts the rest (`sweep_warning` in the JSON destination summary).
+Look at each object and remove it by hand only if nothing needs it. This
+warning alone does not fail prune or stop the next retention rule.
+
+## Give up one catalog
+
+If an old catalog still has a valid writer certificate but its signature
+no longer checks out, prune stops and names the full key. Check access
+and look for a good copy first. If you can do without this route to recovery,
+use the command in the refusal, for example:
+
+```sh
+backup give-up-head mybackup --destination /mnt/backup --key heads/0000000001-0123456789abcdef/00000000000000000001
+```
+
+Use the exact destination on record and the founder's recovery words.
+Read the marker, key, digest, version ID if present, and the two surviving
+catalogs. **This catalog will stay, but prune may remove data only it needs.**
+Type the full key again at the terminal. The command repeats its checks.
+It records the decision locally and deletes nothing. Run prune separately.
+
+Two newer catalogs must already be acknowledged here. Both must cover every
+kept version before you can decide. If the older one lacks a version or the
+pair predates a change that prune must see, the command says “Publishing one
+more catalog first.” It publishes here only, at most twice, checking everything
+again after each publication. Those catalogs stay even if you say no.
+“Also needs a decision” names another old catalog. Decide on each key separately.
+
+A missing floor, a rollback, a writer conflict or a failed check
+stops the command. A failed read alone never suffices. At a versioned bucket
+the exact immutable version must still be readable and match the listing.
+If that version is intact, check access first. Use `--s3-admin-config FILE`
+as for prune if the routine key cannot read version history. Replace `FILE`
+in the advice with the private config path. The key also needs the usual
+write access for an extra publication.
+No delete permission is needed to record the decision.
+
+Other destinations and other keys keep their protection. Different bytes
+or a different version require a fresh decision. A request already sent
+cannot be recalled. Independent recovery may still find the head, but its
+data may be gone. A recovered working catalog has no such decision.
+If the catalog authenticates again, prune protects it normally. If its
+manifest is already gone, it cannot protect data. Prune can still remove
+the old head when unlocked. An uncertain read still stops cleanup.
+If you remove the object by hand, prune can proceed once it confirms absence.
+At a versioned bucket, remove the exact version. An ordinary delete can
+leave a delete marker over that version. Remove the marker to expose it again.
+This does not accept missing files or change which catalog restore selects.
+
 ## Retention rules
 
 A completed version stays if any rule keeps it. Each rule counts on its own,

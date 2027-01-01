@@ -29,6 +29,7 @@ impl std::fmt::Display for VersionDeleteRefused {
 impl std::error::Error for VersionDeleteRefused {}
 
 pub(crate) struct Head {
+    pub id: Option<String>,
     pub name: String,
     pub size: u64,
     pub modified: Timestamp,
@@ -164,6 +165,7 @@ impl Entry {
                 .head_name(key)
                 .map_err(|_| anyhow::anyhow!("unrecognized head name"))?;
             Ok(Observation::Version(Head {
+                id: Some(item.version_id),
                 name: name.to_string(),
                 size: item.size.context("missing head size")?,
                 modified,
@@ -287,6 +289,7 @@ impl S3Store {
                 return self
                     .current_heads(&prefix, |entry| {
                         observe(Observation::Current(Head {
+                            id: None,
                             name: self
                                 .root()
                                 .head_name(&entry.key)

@@ -59,6 +59,19 @@ CREATE TABLE Format1PublicationPieces (
     FOREIGN KEY (dest_id, gen) REFERENCES Format1PublicationHeads(dest_id, gen) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE GivenUpHeads (
+    backup_id BLOB NOT NULL CHECK (length(backup_id) = 32),
+    ident BLOB NOT NULL CHECK (length(ident) = 16),
+    name TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    len INTEGER NOT NULL CHECK (len = 8956),
+    version_id TEXT CHECK (version_id != '' AND version_id != 'null'),
+    floor_gen INTEGER NOT NULL CHECK (floor_gen > 0),
+    floor_head BLOB NOT NULL CHECK (length(floor_head) = 32),
+    reason TEXT NOT NULL,
+    PRIMARY KEY (backup_id, ident, name)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE Format1Removals (
     recipient_id INTEGER PRIMARY KEY REFERENCES Recipients(recipient_id) ON DELETE CASCADE,
     epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295)
@@ -233,12 +246,20 @@ impl Format1Writer<'_> {
     }
 
     pub(crate) fn block_publication(&self, dest: i64, term: Term) -> Result<()> {
+        self.block_at(dest, term, None)
+    }
+
+    pub(crate) fn block_at(&self, dest: i64, term: Term, seen: Option<Generation>) -> Result<()> {
         self.transaction(|tx, _| {
             tx.execute(
                 "UPDATE Destinations SET term_seen=max(term_seen,?2) WHERE dest_id=?1",
                 params![dest, term.get()],
             )?;
-            tx.execute("UPDATE Format1State SET outranked=1 WHERE one=1", [])?;
+            let maximum = seen.map_or(0, Generation::get);
+            tx.execute(
+                "UPDATE Format1State SET outranked=1,seen_gen=max(seen_gen,?1) WHERE one=1",
+                [i64::try_from(maximum)?],
+            )?;
             Ok(())
         })
     }
@@ -246,7 +267,7 @@ impl Format1Writer<'_> {
     pub(crate) fn note_seen_generation(&self, seen: Generation) -> Result<()> {
         self.transaction(|tx, _| {
             tx.execute(
-                "UPDATE Format1State SET seen_gen=max(seen_gen,?1) WHERE one=1",
+                "UPDATE Format1State SET seen_gen=?1 WHERE one=1 AND seen_gen<?1",
                 [i64::try_from(seen.get())?],
             )?;
             Ok(())

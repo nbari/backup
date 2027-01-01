@@ -116,6 +116,8 @@ pub struct VerifyReport {
     /// For each kept version, the names that use a chunk whose loss a person
     /// accepted: a restore of that version cannot make them.
     pub given_up: Vec<(i64, Sample<PathBuf>)>,
+    /// Local prune decisions, not accepted file losses.
+    pub given_up_heads: Vec<String>,
     /// How the heads were authenticated by a check.
     pub writer_file: WriterFile,
     /// What could not be looked at, read or written at a destination, in words.
@@ -341,6 +343,7 @@ impl VerifyReport {
             republish_requested: Vec::new(),
             publication_notices: Vec::new(),
             given_up: Vec::new(),
+            given_up_heads: Vec::new(),
             writer_file: WriterFile::default(),
             troubles: Sample::default(),
             unqueued_pack_reads: 0,

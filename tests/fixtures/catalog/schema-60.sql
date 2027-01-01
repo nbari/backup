@@ -644,6 +644,19 @@ CREATE TABLE Format1PublicationPieces (
     FOREIGN KEY (dest_id, gen) REFERENCES Format1PublicationHeads(dest_id, gen) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE GivenUpHeads (
+    backup_id BLOB NOT NULL CHECK (length(backup_id) = 32),
+    ident BLOB NOT NULL CHECK (length(ident) = 16),
+    name TEXT NOT NULL,
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    len INTEGER NOT NULL CHECK (len = 8956),
+    version_id TEXT CHECK (version_id != '' AND version_id != 'null'),
+    floor_gen INTEGER NOT NULL CHECK (floor_gen > 0),
+    floor_head BLOB NOT NULL CHECK (length(floor_head) = 32),
+    reason TEXT NOT NULL,
+    PRIMARY KEY (backup_id, ident, name)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE Format1Removals (
     recipient_id INTEGER PRIMARY KEY REFERENCES Recipients(recipient_id) ON DELETE CASCADE,
     epoch INTEGER NOT NULL CHECK (epoch BETWEEN 1 AND 4294967295)

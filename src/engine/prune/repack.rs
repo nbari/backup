@@ -150,7 +150,7 @@ async fn check_targets(
             let (hash, len) = (pack.hash, pack.len);
             match result.unwrap_or_else(BlobCopy::Unread) {
                 BlobCopy::Blob(()) => listing.verify_target(at.dest_id, hash, len)?,
-                BlobCopy::Gone => (),
+                BlobCopy::Gone => mark.exclude_target(at.dest_id, pack.id)?,
                 issue @ (BlobCopy::Unread(_) | BlobCopy::Damaged) => {
                     let why = if let BlobCopy::Unread(error) = issue {
                         mark.defer_target(at.dest_id, pack.id)?;

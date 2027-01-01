@@ -1,6 +1,7 @@
 mod cmd_accept_loss;
 pub mod cmd_edit;
 pub mod cmd_export;
+mod cmd_give_up_head;
 pub mod cmd_new;
 pub mod cmd_prune;
 pub mod cmd_recipient;
@@ -60,6 +61,7 @@ pub fn new(config_path: PathBuf) -> Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .subcommand(cmd_accept_loss::command())
+        .subcommand(cmd_give_up_head::command())
         .subcommand(cmd_edit::command())
         .subcommand(cmd_export::command())
         .subcommand(cmd_new::command())

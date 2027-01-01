@@ -208,6 +208,22 @@ pub(super) async fn sweep_at(
 ) -> Result<()> {
     if head.kept_invalid > 0 || head.kept_newer > 0 {
         report.deferred_heads = head.kept_invalid + head.kept_newer;
+        // Confirmed invalid objects stay and still prevent the sweep. They
+        // are counted in the summary, not a failure of an otherwise clean
+        // pass. Never hide outstanding attempts behind that deferral.
+        if head.kept_newer == 0 {
+            let marker = outlet.ident;
+            let pending = publisher
+                .recorder
+                .call(move |db| {
+                    Ok(db.pending_sweep_deletes(marker, "manifest")? != 0
+                        || db.pending_sweep_deletes(marker, "piece")? != 0)
+                })
+                .await?;
+            if !pending {
+                return Ok(());
+            }
+        }
         report.reason = Some("head cleanup is incomplete or a foreign head remains".into());
         return Ok(());
     }

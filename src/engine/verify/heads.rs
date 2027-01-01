@@ -33,7 +33,141 @@ use crate::{
     },
     format1::{head::Authority, object_name::HeadName, text::WriterCredential},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
+
+async fn stored_version(
+    at: &Dest,
+    d: &crate::db::sqlite::format1::given_up_heads::Decision,
+    present: bool,
+) -> Result<&'static str> {
+    use crate::storage::{
+        Store,
+        s3::error::{Op, S3Error},
+    };
+    let Some(id) = &d.version else { return Ok("") };
+    let Store::S3(s3) = &at.store else {
+        anyhow::bail!("version changed")
+    };
+    let key = crate::storage::ObjectKey::Format1Head(d.key.into());
+    let stored = async {
+        let Some(v) = s3.archive_version(&key).await? else {
+            ensure!(!present, "version changed");
+            return Ok(" It is no longer there.");
+        };
+        ensure!(present && v.id == *id, "version changed");
+        let bytes = s3
+            .check_version_bytes(&v, crate::format1::head::HEAD_LEN)
+            .await?
+            .context("Missing version bytes")?;
+        ensure!(
+            blake3::hash(&bytes).as_bytes() == &d.digest,
+            "bytes changed"
+        );
+        anyhow::Ok("")
+    }
+    .await;
+    if let Err(error) = &stored
+        && error.downcast_ref::<S3Error>().is_some_and(|e| {
+            (e.op == Op::Get || (e.op == Op::List && e.object == "head versions"))
+                && e.kind.refuses_keys()
+                && !e.clock_refused
+                && e.clock_skew.is_none()
+        })
+    {
+        return Ok(" not checked: no permission to read its stored version");
+    }
+    stored
+}
+
+async fn decisions(
+    catalog: &SqliteCatalog,
+    stores: &[Dest],
+    report: &mut VerifyReport,
+    writer: Option<&WriterCredential>,
+) -> Result<()> {
+    use crate::format1::head::{self, Operation};
+    use crate::storage::BlobStore;
+    for d in catalog.given_up_heads()? {
+        let description = d.description();
+        let Some(at) = stores.iter().find(|s| s.ident == Some(d.marker)) else {
+            // A destination that should be there is reported on its own.
+            report.given_up_heads.push(format!(
+                "{description} Destination unavailable; evidence not checked."
+            ));
+            continue;
+        };
+        let checked = async {
+            let site = Box::pin(Admitted::from_store(
+                at.store.clone(),
+                &catalog.backup_id()?,
+                at.name.clone(),
+            ))
+            .await?;
+            ensure!(
+                site.marker().destination().as_bytes() == d.marker.as_slice(),
+                "marker changed"
+            );
+            let key = crate::storage::ObjectKey::Format1Head(d.key.into());
+            let current = match &at.store {
+                crate::storage::Store::S3(s3) => s3.look_with_version(&key).await?,
+                crate::storage::Store::Local(_) => at.store.head(&key).await?.map(|m| (m, None)),
+            };
+            if current.is_none() && d.version.is_none() {
+                return Ok(" It is no longer there.");
+            }
+            if current.is_some() {
+                match at.store.get_whole(&key, head::HEAD_LEN as u64).await {
+                    Ok(bytes) => {
+                        if let Some(w) = writer {
+                            let inspected = head::inspect(
+                                &bytes,
+                                &d.key.to_string(),
+                                site.marker(),
+                                Authority::Writer(w),
+                                Operation::Strict,
+                            );
+                            let on_line = inspected.certificate.is_ok_and(|cert| {
+                                cert.description_digest() == w.certificate().description_digest()
+                                    || (cert.term() < w.term()
+                                        && d.key.generation < w.certificate().first_generation())
+                            });
+                            if on_line
+                                && inspected
+                                    .admission
+                                    .and_then(head::Admission::require_clean)
+                                    .is_ok()
+                            {
+                                return Ok(" It authenticates again. Prune checks it normally.");
+                            }
+                        }
+                        ensure!(
+                            blake3::hash(&bytes).as_bytes() == &d.digest,
+                            "bytes changed"
+                        );
+                    }
+                    Err(e) if d.version.is_none() || e.is::<crate::storage::OtherLength>() => {
+                        return Err(e);
+                    }
+                    Err(_) => {} // Only an exact immutable version can answer instead.
+                }
+                if let (Some((_, Some(id))), Some(expected)) = (&current, &d.version) {
+                    ensure!(id == expected, "version changed");
+                }
+            }
+            Box::pin(stored_version(at, &d, current.is_some())).await
+        }
+        .await;
+        let mut notice = format!("{}: {description}", at.display_name());
+        if writer.is_none() {
+            notice.push_str(" Writer tag and publication line not checked.");
+        }
+        match checked.context("Evidence changed or cannot be checked; cleanup blocked") {
+            Ok(note) => report.given_up_heads.push(format!("{notice}{note}")),
+            Err(error) => report.troubles.push(format!("{notice} {error:#}")),
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -113,7 +247,8 @@ pub(super) async fn check(
     report: &mut VerifyReport,
 ) -> Result<()> {
     if repair {
-        return Ok(());
+        let writer = Box::new(catalog.prune_writer()?);
+        return decisions(catalog, stores, report, Some(&writer)).await;
     }
     // Another user checking the backup cannot read the private writer file:
     // that is no fault, the heads are then checked as any reader checks them.
@@ -155,6 +290,7 @@ pub(super) async fn check(
         }
     };
     report.heads = looked_at(catalog, stores, writer.as_deref()).await?;
+    decisions(catalog, stores, report, writer.as_deref()).await?;
     for head in &report.heads {
         if let HeadState::Unknown(why) = &head.state {
             report.troubles.push(why.clone());

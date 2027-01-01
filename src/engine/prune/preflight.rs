@@ -63,6 +63,50 @@ pub(super) fn refusal(refused: &[Refused]) -> Option<anyhow::Error> {
 }
 
 impl Admitted {
+    pub(super) async fn withdraw_given_up(&self, catalog: &SqliteCatalog) -> Result<()> {
+        for d in catalog.given_up_heads()? {
+            let Some((dest, _, store, _)) = self
+                .entries
+                .iter()
+                .find(|(dest, ..)| dest.ident == Some(d.marker))
+            else {
+                continue;
+            };
+            if catalog
+                .pending_delete(d.marker, "head", &d.key.to_string())?
+                .is_none()
+            {
+                continue;
+            }
+            let site = Box::pin(super::line::admitted(dest, store, &self.key)).await?;
+            let key = ObjectKey::Format1Head(d.key.into());
+            if store.head(&key).await?.is_none() {
+                if let Store::Local(disk) = store {
+                    disk.sync_absent(&key).await?;
+                    ensure!(
+                        store.head(&key).await?.is_none(),
+                        "Head returned at {}",
+                        d.key
+                    );
+                }
+            } else if let super::line::Exclusion::Restored(_) = Box::pin(super::line::exclusion(
+                catalog,
+                &d,
+                dest,
+                store,
+                site.marker(),
+                &self.key,
+            ))
+            .await?
+            {
+                // The head is back on the line. Keep its ordinary delete receipt.
+                continue;
+            }
+            catalog.withdraw_head_deletes(&d)?;
+        }
+        Ok(())
+    }
+
     // Check the whole set before even a disk canary. Report all refused
     // buckets together, including on the path with nothing to reclaim.
     async fn check_buckets(&mut self) -> Result<()> {
@@ -237,6 +281,17 @@ async fn check(
         .await
 }
 
+pub(super) fn configure_admin(lock: &CatalogLock, admin: Option<&Path>) -> Result<()> {
+    if let Some(admin) = admin {
+        let admin = std::path::absolute(admin)?;
+        ensure!(
+            *lock.s3_admin.get_or_init(|| admin.clone()) == admin,
+            "One command cannot use two S3 admin configurations"
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn open(
     config: &Path,
     name: &str,
@@ -244,13 +299,7 @@ pub(super) async fn open(
     lock: Arc<CatalogLock>,
 ) -> Result<Admitted> {
     lock.ensure_covers(config, name)?;
-    if let Some(admin) = admin {
-        let admin = std::path::absolute(admin)?;
-        ensure!(
-            *lock.s3_admin.get_or_init(|| admin.clone()) == admin,
-            "One prune cannot use two S3 admin configurations"
-        );
-    }
+    configure_admin(&lock, admin)?;
     let catalog = lock.read_catalog()?;
     let destinations = catalog.destinations()?;
     let key = Arc::new(catalog.prune_writer()?);
@@ -310,6 +359,17 @@ fn open_stores(
         !destinations.is_empty(),
         "Prune requires a configured destination"
     );
+    check_environment(destinations, lookup)?;
+    destinations
+        .iter()
+        .map(|dest| open(dest).with_context(|| format!("Cannot open {}", dest.display_label())))
+        .collect()
+}
+
+pub(super) fn check_environment(
+    destinations: &[Destination],
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<()> {
     if destinations
         .iter()
         .any(|dest| dest.kind == DestinationKind::S3)
@@ -321,13 +381,14 @@ fn open_stores(
             );
         }
     }
-    destinations
-        .iter()
-        .map(|dest| open(dest).with_context(|| format!("Cannot open {}", dest.display_label())))
-        .collect()
+    Ok(())
 }
 
-fn open_store(dest: &Destination, namespace: &Namespace, admin: Option<&Path>) -> Result<Store> {
+pub(super) fn open_store(
+    dest: &Destination,
+    namespace: &Namespace,
+    admin: Option<&Path>,
+) -> Result<Store> {
     ensure!(
         dest.kind != DestinationKind::Detached,
         "the destination is detached"

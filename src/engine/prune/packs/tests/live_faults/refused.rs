@@ -188,6 +188,34 @@ fn later_head(backup: &Backup) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[tokio::test]
+async fn give_up_saves_maximum_with_block() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    backup.history().await?;
+    let db = backup.catalog()?;
+    let expected = dest(&db)?.heads.floor.context("floor")?.0 + 50;
+    later_head(&backup)?;
+    let lock = Arc::new(CatalogLock::try_acquire(&backup.cfg, "t")?);
+    let result = Box::pin(crate::engine::prune::give_up_head::execute(
+        &db,
+        lock,
+        &backup.mnemonic,
+        &dest(&db)?.target,
+        testing::name(&db, 1)?,
+        &mut Vec::new(),
+        || anyhow::bail!("unexpected consent"),
+    ))
+    .await;
+    assert!(result.is_err());
+    let state = rusqlite::Connection::open(db.db_path())?.query_one(
+        "SELECT seen_gen,outranked FROM Format1State",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+    )?;
+    assert_eq!(state, (i64::try_from(expected)?, true), "{result:?}");
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Newest {
     Overwritten,

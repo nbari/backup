@@ -83,17 +83,12 @@ async fn live_with_warnings(
             let ask = || ask_for_mnemonic(&name);
             let mut terminal = None;
             let emit = |event: Event<'_>| {
-                if let Event::BeforePackChecks = event {
-                    terminal = (!yes).then(open_confirmation_terminal).transpose()?;
-                    return Ok(());
-                }
                 if let Event::Plan {
                     selection: plan,
                     confirm,
                 } = event
                 {
-                    // A settled earlier write can bring a second plan with the
-                    // same readings.
+                    // A settled earlier write can bring a second plan with the same readings.
                     let warned = selection
                         .replace(plan.clone())
                         .is_some_and(|last| last.last_whole_readings == plan.last_whole_readings);
@@ -110,15 +105,16 @@ async fn live_with_warnings(
                     }
                     return Ok(());
                 }
-                if let Event::ContentWarning(warning) = event {
-                    let _ = writeln!(warnings, "{warning}");
-                    return Ok(());
-                }
                 match event {
+                    Event::BeforePackChecks => {
+                        terminal = (!yes).then(open_confirmation_terminal).transpose()?;
+                    }
+                    Event::ContentWarning(warning) => {
+                        let _ = writeln!(warnings, "{warning}");
+                    }
                     Event::Summary(summary) if json => document = Some(summary.clone()),
-                    // Keep the cleanup failure reasons when text is hidden.
                     Event::Summary(summary) if globals.quiet => {
-                        collect_failures(summary, &mut failures);
+                        quiet_summary(summary, &mut failures, warnings)?;
                     }
                     _ if !json && !globals.quiet => print_live(event, output)?,
                     _ => {}
@@ -129,13 +125,7 @@ async fn live_with_warnings(
                 Some(ids) => prune::abandon(&request, Arc::new(lock), ids, ask, emit).await,
                 None => prune::run(&request, Arc::new(lock), ask, emit).await,
             };
-            result.map_err(|err| {
-                if failures.is_empty() {
-                    err
-                } else {
-                    err.context(failures.join("\n"))
-                }
-            })
+            with_failures(result, &failures)
         }
         .await;
         if json {
@@ -168,11 +158,30 @@ fn write_live_json(
     Ok(())
 }
 
-fn collect_failures(summary: &prune::Summary, failures: &mut Vec<String>) {
+fn with_failures(result: Result<()>, failures: &[String]) -> Result<()> {
+    if failures.is_empty() {
+        result
+    } else {
+        result.map_err(|e| e.context(failures.join("\n")))
+    }
+}
+
+fn quiet_summary(
+    summary: &prune::Summary,
+    failures: &mut Vec<String>,
+    warnings: &mut impl Write,
+) -> Result<()> {
     if let Some(reason) = &summary.retention_pending {
         failures.push(format!("Retention pending ({reason})"));
     }
     for at in &summary.destinations {
+        if let Some(warning) = &at.sweep_warning {
+            writeln!(
+                warnings,
+                "{}: {warning}",
+                crate::utils::format::escaped_text(&at.label)
+            )?;
+        }
         for reason in at.reasons.iter().chain(&at.locked) {
             failures.push(format!(
                 "{}: {reason}",
@@ -180,6 +189,7 @@ fn collect_failures(summary: &prune::Summary, failures: &mut Vec<String>) {
             ));
         }
     }
+    Ok(())
 }
 
 fn print_selection(
@@ -370,6 +380,9 @@ fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) ->
         "  Retained {} witness head(s), {} other head(s), and {} pinned catalog object(s).",
         at.witnesses, at.foreign_heads, at.pinned
     )?;
+    if let Some(warning) = &at.sweep_warning {
+        writeln!(output, "  {warning}")?;
+    }
     if at.locked_heads > 0 {
         writeln!(
             output,
@@ -638,6 +651,52 @@ mod tests {
             text.contains("Pending heads at remote") && !text.contains("pack deletion everywhere"),
             "{text}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn give_up_sweep_warning_is_bounded_even_when_quiet() -> Result<()> {
+        let tmp = TempRoot::new()?;
+        let cfg = tmp.path().join("cfg");
+        let dest = tmp.path().join("dest");
+        let src = tmp.path().join("src");
+        crate::engine::create::make_config_dir(&cfg)?;
+        fs::create_dir(&src)?;
+        fs::write(src.join("file"), b"first")?;
+        created(CreateBackupRequest {
+            retention: Vec::new(),
+            name: "t".into(),
+            config_dir: cfg.clone(),
+            directories: vec![src],
+            files: Vec::new(),
+            destinations: vec![dest.to_str().context("disk")?.into()],
+        })?;
+        for _ in 0..3 {
+            run_backup(&GlobalArgs::new(&cfg, true)).await?;
+        }
+        let heads = crate::engine::testing::namespace_dir(&dest)?.join("heads");
+        for i in 1..=5 {
+            fs::write(heads.join(format!("stray-{i}")), b"short")?;
+        }
+        for quiet in [false, true] {
+            let args = commands::new(cfg.clone())
+                .try_get_matches_from(["backup", "prune", "t", "--yes"])?;
+            let mut output = Vec::new();
+            let mut warnings = Vec::new();
+            Box::pin(live_with_warnings(
+                dispatch::handler(&args)?,
+                &GlobalArgs::new(&cfg, quiet),
+                &mut output,
+                &mut warnings,
+            ))
+            .await?;
+            let text = String::from_utf8(if quiet { warnings } else { output })?;
+            assert_eq!(text.matches("heads/stray-").count(), 3, "{text}");
+            assert!(
+                text.contains("2 more") && text.contains("by hand"),
+                "{text}"
+            );
+        }
         Ok(())
     }
 

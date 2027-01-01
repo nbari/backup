@@ -301,7 +301,7 @@ output stays empty:
 
 The object is an interface for monitoring: its fields keep their names and
 meaning while `schema` is 3. Unknown or inapplicable values are generally
-`null`. `size_limit_warnings` is omitted when empty.
+`null`. `size_limit_warnings` and `given_up_heads` are omitted when empty.
 
 | Field | Meaning |
 |---|---|
@@ -314,6 +314,7 @@ meaning while `schema` is 3. Unknown or inapplicable values are generally
 | `history` | Latest completed version's `started_at`, `scanned_at`, `completed_at` and optional `as_of` (Unix seconds), `label`, `pinned`, `system` and scan counters (`files_read`, `files_carried`, `files_unread`, `files_torn`, `meta_omitted`). Null without a completed version. |
 | `unread_reasons` | Sample of diagnostic records for the latest scan, each with `path`, `subtree`, numeric `reason_code` and optional `detail`. Null without a completed version. |
 | `size_limit_warnings` | Advisory destination size warnings; omitted when empty. |
+| `given_up_heads` | [Catalogs given up for pruning](pruning.md#give-up-one-catalog); omitted when empty. Does not change `ok`. |
 | `given_up_paths` | Distinct paths in the latest completed version using a chunk with an accepted loss (including indirect attribute values). Same path sample shape as `unreadable_paths`; null without a completed version. A nonempty count makes the backup not ok. |
 | `unreadable_paths` | The latest version's distinct unread paths, including paths that vanished during the scan and roots of missing mounts. Folders in which a path was too long to record are told in `reasons` instead. Like `run --json`, this has `count`, up to 100 `paths` in path order, and `truncated`. Each example has an escaped `path` and, if escaping changed it, lowercase hex `bytes`. The field is `null` before the first completed version. |
 | `torn_paths` | The latest version's torn files, including files carried from torn reads, with the same count and path sample format as `unreadable_paths`. The field is `null` before the first completed version. |

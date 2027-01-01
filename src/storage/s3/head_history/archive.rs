@@ -180,7 +180,7 @@ impl S3Store {
         let mut response = GetObject::new(&self.name(key), Some(version.id.clone()))
             .request(self.s3(), &RequestOptions::new())
             .await
-            .map_err(|e| self.error_of(Op::Get, key, &e))?;
+            .map_err(|e| self.error(Op::Get, key, Kind::of_denial(&e)))?;
         let headers = response.headers();
         ensure!(
             response.status() == StatusCode::OK

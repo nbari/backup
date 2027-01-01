@@ -72,6 +72,8 @@ pub(crate) struct DestinationSummary {
     pub heads: u64,
     pub witnesses: u64,
     pub foreign_heads: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sweep_warning: Option<String>,
     pub locked_heads: u64,
     pub catalog: u64,
     pub pinned: u64,
@@ -146,6 +148,7 @@ impl DestinationSummary {
         self.locked_heads = 0;
         self.young = 0;
         self.foreign_heads = head.kept_invalid + head.kept_newer;
+        self.sweep_warning = head.sweep_warning();
         self.waiting_for_heads = head.pending_version;
         if head.pending_version
             && let Some(reason) = &head.reason
@@ -487,6 +490,7 @@ async fn apply_checked(
         ..*publisher
     };
     let outlets = admitted.outlets()?;
+    Box::pin(admitted.withdraw_given_up(&catalog)).await?;
     let mut prune = Prune::new(&publisher, &outlets, &catalog, listing);
     summary.destinations = std::mem::take(&mut prune.summary.destinations);
     prune.summary = summary;
@@ -1824,7 +1828,7 @@ pub(super) async fn publish_barriers(
     Ok(total)
 }
 
-async fn barrier_at(publisher: &PruneContext<'_>, outlet: &Outlet<'_>) -> Result<bool> {
+pub(super) async fn barrier_at(publisher: &PruneContext<'_>, outlet: &Outlet<'_>) -> Result<bool> {
     let id = outlet.dest_id;
     publisher.recorder.call(move|db|{
         db.prepare_prune_publication(id)?;

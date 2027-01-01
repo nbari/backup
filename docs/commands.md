@@ -228,7 +228,7 @@ backup status mybackup --max-age 36h
 |---|---|---|
 | `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Requires a configured S3 destination number. Repeatable once per destination. Applies to this invocation. |
 | `--max-age DURATION` | no limit | Not ok when the latest version completed longer ago. |
-| `--max-read-age DURATION` | no limit | Check each destination. Exit 1 if any pack copy was last read in full longer ago, or was never read in full and was stored longer ago or has no storage date. Use `s`, `m`, `h`, `d` or `w`, as for `--max-age`. |
+| `--max-read-age DURATION` | no limit | Check each destination. Exit 1 if any pack copy that counts was last read in full longer ago (one that waits for its removal is left out), or was never read in full and was stored longer ago or has no storage date. Use `s`, `m`, `h`, `d` or `w`, as for `--max-age`. |
 | `--allow-behind DURATION` | none | A destination may lack the latest version while the newest one it seals is no older than this and another destination seals the latest. Other trouble still counts. For rotated disks. |
 | `--losses` | off | List every kept version and path with a given-up chunk in its contents or attributes. Each hard-link name counts separately. Marks paths in later versions as affected after the acceptance. Adds `losses` and `loss_count` to JSON, with `after_acceptance: true` on those paths. Does not change the exit status. |
 | `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read; with `--losses`, an error in the middle of the list can leave an incomplete object. |
@@ -278,6 +278,23 @@ Use a terminal for both input and output. No `-q`, `--json` or `--yes`.
 | Option | Default | What it does |
 |---|---|---|
 | `--left-out DESTINATION` | | Name each detached destination once, just as recorded. This cannot skip an attached destination. |
+
+## backup give-up-head
+
+```sh
+backup give-up-head mybackup --destination /mnt/backup --key heads/0000000001-0123456789abcdef/00000000000000000001
+```
+
+Use the founder's words and type the full key again at a terminal.
+This records a local [prune decision](pruning.md#give-up-one-catalog), not a deletion.
+It may publish one more catalog here before asking. That catalog stays if you say no.
+No pipes, `-q`, `--json` or `--yes`.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--destination DESTINATION` | required | Exact destination on record. |
+| `--key HEAD_KEY` | required | Full relative key, including term, salt mark and generation. |
+| `--s3-admin-config FILE` | destination key | Private S3 config for version reads and any extra publication. Same rules as prune. |
 
 ## backup restore
 

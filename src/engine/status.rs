@@ -49,6 +49,8 @@ pub struct Report {
     read_ages: BTreeMap<i64, ReadAge>,
     pub(crate) capacity: BTreeMap<i64, Capacity>,
     pub(crate) size_limit_warnings: Vec<String>,
+    /// Catalogs a person gave up for prune. Told, and no alarm by themselves.
+    pub(crate) given_up_heads: Vec<String>,
 }
 
 /// The status of backup `name` at `now` (Unix seconds); with `max_age`, a
@@ -110,6 +112,7 @@ pub(crate) fn status_with_losses(
             "Could not check configured destination size limits ({err:#})"
         )]
     });
+    let decisions = catalog.given_up_heads()?;
     drop(catalog);
 
     let shortages = Shortages::read(config, name);
@@ -131,6 +134,22 @@ pub(crate) fn status_with_losses(
             .map(|site| (site.dest_id, site.growth_bytes)),
     );
     let mut report = Report::new(name, snapshot, now, max_age, allow_behind);
+    for decision in decisions {
+        let label = report
+            .catalog
+            .destinations
+            .iter()
+            .find(|s| s.ident == Some(decision.marker))
+            .map_or_else(
+                || "Detached destination".to_owned(),
+                DestinationStatus::label,
+            );
+        report.given_up_heads.push(format!(
+            "{}: {} (recorded then, not checked here)",
+            escaped_text(&label),
+            decision.description()
+        ));
+    }
     report.size_limit_warnings = size_limit_warnings;
     for site in &report.catalog.destinations {
         let measure = match site.kind {
@@ -218,6 +237,7 @@ impl Report {
             read_ages: BTreeMap::new(),
             capacity: BTreeMap::new(),
             size_limit_warnings: Vec::new(),
+            given_up_heads: Vec::new(),
         }
     }
 
@@ -255,6 +275,7 @@ impl Report {
             ok: self.ok(),
             reasons: &self.reasons,
             size_limit_warnings: &self.size_limit_warnings,
+            given_up_heads: &self.given_up_heads,
             catalog_format: self.catalog.format,
             versions: JsonVersions {
                 completed: self.catalog.completed,
@@ -823,6 +844,8 @@ struct JsonReport<'a> {
     reasons: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     size_limit_warnings: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    given_up_heads: &'a [String],
     catalog_format: i64,
     versions: JsonVersions,
     latest: Option<JsonLatest>,

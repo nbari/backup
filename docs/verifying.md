@@ -98,6 +98,17 @@ this exception.
 Keep a code from a healthy check or run for `recover --exactly`.
 `recover --at-least` takes a generation number.
 
+`status` names each [catalog given up for pruning](pruning.md#give-up-one-catalog)
+and the problem recorded then. It does not check the object. `verify` checks
+again. Without the writer file it compares the recorded digest but cannot
+check the writer tag or publication line. A catalog that authenticates
+again on the line gets normal protection if its manifest remains. That is a
+note, as is confirmed absence. If the routine key lacks permission to read
+the stored version, `verify` says it was not checked. Notes do not change
+the exit status. Changed damage, a changed version or another failed check
+gives exit 1. The decision does not accept a file loss, repair a
+catalog or change what recovery sees.
+
 ## Repair
 
 ```bash
@@ -266,6 +277,7 @@ Within one schema number, fields are only added.
 | `unreadable_sources` | object or null | Path sample of source reads that failed while resealing, with up to 100 examples. The count is the number of failed read attempts. The same path can count more than once, for example when resealing different versions. Null for a read-only check, when no destination was admitted, or when pack repair did not finish. |
 | `writer_file` | string | `used`, `missing`, or `unusable`. A missing file alone does not prevent public signature verification. |
 | `given_up` | array of objects | Accepted losses grouped by kept `version`. Each `paths` value is a path sample, including affected hard-link names and indirect attributes. Empty when no affected versions were found; consult `finished` before interpreting a partial report. |
+| `given_up_heads` | array of strings | Catalogs given up for pruning. Omitted when empty. Does not change `ok`. |
 | `destinations` | array of objects | Results per destination, in configuration order. |
 
 | Destination field | Type | Meaning |

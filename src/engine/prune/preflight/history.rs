@@ -83,7 +83,7 @@ impl Gate {
 }
 
 async fn check(s3: &S3Store, base: &Path, dest: i64) -> Result<()> {
-    let count = compare(s3, base, Some(dest))
+    let (count, _) = compare(s3, base, Some(dest))
         .await
         .with_context(|| format!("Cannot confirm head history at {}", s3.label()))?;
     if count != 0 {
@@ -98,12 +98,16 @@ async fn check(s3: &S3Store, base: &Path, dest: i64) -> Result<()> {
 
 #[cfg(test)]
 pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
-    compare(s3, base, None).await
+    Ok(compare(s3, base, None).await?.0)
+}
+
+pub(in crate::engine::prune) async fn snapshot(s3: &S3Store, base: &Path) -> Result<blake3::Hash> {
+    Ok(compare(s3, base, None).await?.1)
 }
 
 /// Match both inventories by term-qualified name. History carries names,
 /// not authenticated digests; the line fence checks the actual bytes.
-async fn compare(s3: &S3Store, base: &Path, dest: Option<i64>) -> Result<u64> {
+async fn compare(s3: &S3Store, base: &Path, dest: Option<i64>) -> Result<(u64, blake3::Hash)> {
     let file = tempfile::NamedTempFile::new_in(base)?;
     let db = Connection::open(file.path())?;
     db.execute_batch(
@@ -114,9 +118,13 @@ async fn compare(s3: &S3Store, base: &Path, dest: Option<i64>) -> Result<u64> {
          CREATE TABLE Diagnostics (name TEXT, id TEXT, PRIMARY KEY(name, id)) WITHOUT ROWID;",
     )?;
     let mut diagnostics = 0;
+    let mut digest = blake3::Hasher::new();
     s3.head_history(|entry| {
         match entry {
             Observation::Diagnostic { name, id } => {
+                if dest.is_none() {
+                    digest.update(&serde_json::to_vec(&("marker", &name, &id))?);
+                }
                 ensure!(
                     db.prepare_cached("INSERT OR IGNORE INTO Diagnostics VALUES (?, ?)")?
                         .execute([name, id])?
@@ -126,6 +134,11 @@ async fn compare(s3: &S3Store, base: &Path, dest: Option<i64>) -> Result<u64> {
                 diagnostics += 1;
             }
             Observation::Version(head) => {
+                if dest.is_none() {
+                    digest.update(&serde_json::to_vec(&(
+                        "version", &head.name, &head.id, head.size, head.modified.to_string(), &head.etag
+                    ))?);
+                }
                 db.prepare_cached("INSERT INTO Heads VALUES (?, ?, ?, ?)")?
                     .execute(params![
                         head.name,
@@ -161,5 +174,5 @@ async fn compare(s3: &S3Store, base: &Path, dest: Option<i64>) -> Result<u64> {
             .get::<_, bool>(0))?,
         "a head version is missing from the current inventory"
     );
-    Ok(diagnostics)
+    Ok((diagnostics, digest.finalize()))
 }

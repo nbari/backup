@@ -210,8 +210,8 @@ as present. A settled receipt for a deleted copy does not block a retry.
 Each destination keeps enough counted data to restore the kept versions.
 Taking a counted copy off record raises that destination's barrier in
 the same transaction. One acknowledgment covering the change settles
-publication for run, loss acceptance, repair and status. Only prune needs
-two witnesses and makes the extra publication itself.
+publication for run, loss acceptance, repair and status. Prune and
+`give-up-head` need two witnesses and can make the extra publication.
 Adding a pack alone does not. A completed version
 whose creation generation exceeds the newest acknowledgment also needs
 a barrier. Refresh missing holdings and publish twice before cleanup.
@@ -245,6 +245,32 @@ both, and every publication of the invocation leaves them out. A failed proof of
 or surviving data keeps the pack deletes that depend on it pending.
 
 ## Delete Intents and Head Cleanup
+
+`give-up-head` requires the founder and the writer lock. It checks the
+full head inventory and both acknowledged images twice, including version
+membership, seals and listed locations. If the older image lacks a kept
+version or the prune barrier is unmet, finish all other proofs first. Use
+prune's publisher at most twice for this destination alone. Keep staging.
+Use the selected admin config throughout. Require the barrier before consent.
+Start both checks afresh. A declined decision leaves the publication in place.
+Never delete. Count only admitted generations and the certified chosen key.
+Check room for a successor before raising the high-water mark.
+`GivenUpHeads` is local only, keyed by backup, marker and full name. Its
+floor is a minimum, never credit. Recovery starts without these decisions.
+
+`line::scan` checks the certificate before applying a decision and compares
+the bytes and any immutable version. A matching head appears in history but
+not in the retained set, witness pair, delete candidates or pack pins. Keep
+every other closure and pending publication. Withdraw prior attempts for
+the exact key only after fresh admission; keep the receipts, not an absence
+claim. A readable head that authenticates on the line goes through normal
+checks again. Only for a decided old key here, confirmed manifest absence
+leaves no catalog or pack pins, even under lock. Changed certified damage
+stops cleanup. Confirmed invalid objects withhold the sweep with a warning.
+No decision overrides a writer dispute.
+Below the older witness, confirm invalid objects as prune does. Bind other
+certified damage and outside-line heads to the preview. Name each undecided
+key. The answer covers only the chosen one.
 
 Archival deletion has its own `DeleteIntents` journal. A bounded batch of
 typed pack, head, manifest or piece keys is committed with its destination

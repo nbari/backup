@@ -9,6 +9,7 @@ mod content;
 mod delete;
 #[cfg(test)]
 pub(super) mod fault;
+pub(crate) mod give_up_head;
 pub(crate) mod guard;
 mod heads;
 mod line;
@@ -69,7 +70,7 @@ impl TurnedAway {
 }
 
 /// Why a prune that cannot ask for the words stops after a change of term.
-/// The guides use the same words.
+/// The guides say the same.
 const EARLIER_TERM: &str = "After a recovery by the founder, run prune once at a terminal with \
      the 24 recovery words: a scheduled prune can stop until then. After recovery or removal of \
      a co-owner, run the backup twice, or prune once at a terminal. An older catalog that is \

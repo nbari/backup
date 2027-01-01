@@ -131,6 +131,7 @@ const PATH_ARGUMENTS: &[(&str, &[&str])] = &[
     ("restore", &["config", "target", "into", "temp-dir"]),
     ("run", &["config", "temp-dir"]),
     ("prune", &["config", "s3-admin-config"]),
+    ("give-up-head", &["config", "s3-admin-config"]),
     ("recipient", &["config"]),
     ("unseal", &["config", "sealed", "file", "key-file"]),
     ("verify", &["config", "temp-dir"]),

@@ -118,6 +118,9 @@ bucket.
 allows routine writes without archival deletes. Keep that delete-capable key
 off the backup host and supply it with `--s3-admin-config` when pruning a
 supported bucket (see [Deletion access](pruning.md#deletion-access)).
+Use the same option for [give-up-head](pruning.md#give-up-one-catalog)
+if the routine key lacks `s3:GetBucketVersioning`, `s3:ListBucketVersions`
+or `s3:GetObjectVersion`. It may publish here. It needs no delete access.
 If a provider's write keys can all delete, a second key adds no protection.
 Prune waits for protected objects. Noncurrent versions and
 delete markers are removed automatically by nothing but the lifecycle rules

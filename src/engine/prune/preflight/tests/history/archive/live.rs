@@ -2,6 +2,7 @@ use super::*;
 use crate::cli::{commands, dispatch, exit};
 use serde_json::{Value, json};
 
+mod give_up;
 mod metadata;
 mod notice;
 mod retained;

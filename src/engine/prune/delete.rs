@@ -460,6 +460,8 @@ async fn dispatch_page(
         }
     }
     if matches!(checks, Checks::Heads(_)) {
+        #[cfg(test)]
+        super::fault::check(super::fault::Point::BeforeHeadDispatchFence)?;
         dispatch_fence(catalog, dest, pinned, key, false).await?;
     }
     catalog.start_delete_page(&page)?;

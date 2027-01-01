@@ -35,6 +35,21 @@ pub fn get_subcommand_matches<'a>(
 
 pub fn handler(matches: &clap::ArgMatches) -> Result<Action> {
     match matches.subcommand_name() {
+        Some("give-up-head") => {
+            let args = get_subcommand_matches(matches, "give-up-head")?;
+            Ok(Action::GiveUpHead {
+                s3_admin_config: args.get_one("s3-admin-config").cloned(),
+                name: args
+                    .get_one::<String>("name")
+                    .context("Missing backup name")?
+                    .clone(),
+                destination: args
+                    .get_one::<String>("destination")
+                    .context("Missing destination")?
+                    .clone(),
+                key: *args.get_one("key").context("Missing head key")?,
+            })
+        }
         Some("accept-loss") => {
             let args = get_subcommand_matches(matches, "accept-loss")?;
             Ok(Action::AcceptLoss {

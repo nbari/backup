@@ -10,6 +10,7 @@ pub(in crate::engine) enum Point {
     BeforeHeadNames,
     BeforeHeadScan,
     BeforeHeadReproof,
+    BeforeHeadDispatchFence,
     BeforeSelection,
     AfterMark,
     SurvivorRead(i64),

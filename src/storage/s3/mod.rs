@@ -574,6 +574,10 @@ impl S3Store {
         &self.inner.label
     }
 
+    pub(crate) fn uses_admin_config(&self) -> bool {
+        self.admin
+    }
+
     fn s3(&self) -> &S3 {
         &self.inner.s3
     }

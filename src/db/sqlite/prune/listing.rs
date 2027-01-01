@@ -245,6 +245,20 @@ impl PackListing {
         )?)
     }
 
+    /// Compare the entire inventory around consent, not just the packs
+    /// selected by either surviving catalog.
+    pub(crate) fn fingerprint(&self, dest: i64) -> Result<blake3::Hash> {
+        let db = self.db()?;
+        let mut query = db.prepare("SELECT hash,len FROM Listed WHERE dest_id=? ORDER BY hash")?;
+        let mut rows = query.query([dest])?;
+        let mut digest = blake3::Hasher::new();
+        while let Some(row) = rows.next()? {
+            digest.update(&row.get::<_, [u8; 32]>(0)?);
+            digest.update(&row.get::<_, i64>(1)?.to_le_bytes());
+        }
+        Ok(digest.finalize())
+    }
+
     /// Settlement can leave a pack without its last recorded copy. Use the
     /// same candidates as the retention mark, but with the surviving rows.
     pub(crate) fn orphan_candidates(&self) -> Result<bool> {

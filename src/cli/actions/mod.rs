@@ -1,6 +1,7 @@
 pub mod accept_loss;
 pub mod edit;
 pub mod export;
+pub mod give_up_head;
 pub mod new;
 mod output;
 pub(crate) mod progress;
@@ -110,6 +111,12 @@ pub(crate) async fn admit_backup_writer(
 
 #[derive(Debug)]
 pub enum Action {
+    GiveUpHead {
+        s3_admin_config: Option<PathBuf>,
+        name: String,
+        destination: String,
+        key: crate::format1::object_name::HeadName,
+    },
     AcceptLoss {
         name: String,
         left_out: Vec<String>,

@@ -80,6 +80,9 @@ pub(crate) fn handle_to(
     for warning in &report.size_limit_warnings {
         let _ = writeln!(io::stderr(), "Warning: {warning}");
     }
+    for notice in &report.given_up_heads {
+        let _ = writeln!(io::stderr(), "{notice}");
+    }
     for site in &report.catalog.destinations {
         if let Some(warning) = report
             .capacity

@@ -48,6 +48,21 @@ async fn run() -> Result<()> {
 async fn execute(action: Action, globals: GlobalArgs) -> Result<()> {
     // Handle the action
     match action {
+        Action::GiveUpHead {
+            s3_admin_config,
+            name,
+            destination,
+            key,
+        } => {
+            actions::give_up_head::handle(
+                &globals,
+                &name,
+                &destination,
+                key,
+                s3_admin_config.as_deref(),
+            )
+            .await?;
+        }
         Action::AcceptLoss { name, left_out } => {
             actions::accept_loss::handle(&globals, &name, &left_out).await?;
         }

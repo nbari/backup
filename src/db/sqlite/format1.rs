@@ -1,5 +1,6 @@
 //! Catalog identity, public term evidence and the locked writer.
 
+pub(crate) mod given_up_heads;
 mod identity;
 mod loss;
 mod people;

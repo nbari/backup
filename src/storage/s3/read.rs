@@ -47,6 +47,13 @@ impl S3Store {
     /// What is known of the object under `key`, or `None` when a listing
     /// confirms that there is none.
     pub(super) async fn look(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>, S3Error> {
+        Ok(self.look_with_version(key).await?.map(|(meta, _)| meta))
+    }
+
+    pub(crate) async fn look_with_version(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Option<(ObjectMeta, Option<String>)>, S3Error> {
         let name = self.name(key);
         match self.head(key, &name).await {
             Err(err) if err.kind == Kind::NotFound => self.confirm_absent(key, &name).await,
@@ -54,7 +61,11 @@ impl S3Store {
         }
     }
 
-    async fn head(&self, key: &ObjectKey, name: &str) -> Result<ObjectMeta, S3Error> {
+    async fn head(
+        &self,
+        key: &ObjectKey,
+        name: &str,
+    ) -> Result<(ObjectMeta, Option<String>), S3Error> {
         let head = HeadObject::new(name, None);
         if !self.prunes_r2() {
             let headers = match self
@@ -77,7 +88,9 @@ impl S3Store {
                     return Err(err);
                 }
             };
-            return meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)));
+            let metadata =
+                meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)))?;
+            return Ok((metadata, headers.get("x-amz-version-id").cloned()));
         }
         let headers = self
             .retrying(Op::Head, key, || async {
@@ -102,7 +115,9 @@ impl S3Store {
                 err.clock_skew = Some(skew);
                 err
             })?;
-        meta(&headers).map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)))
+        meta(&headers)
+            .map(|metadata| (metadata, None))
+            .map_err(|what| self.error(Op::Head, key, Kind::Protocol(what)))
     }
 
     /// What a listing gives of the object `name`, `None` when it does not
@@ -130,7 +145,7 @@ impl S3Store {
         &self,
         key: &ObjectKey,
         name: &str,
-    ) -> Result<Option<ObjectMeta>, S3Error> {
+    ) -> Result<Option<(ObjectMeta, Option<String>)>, S3Error> {
         if !self.listed_exactly(key, name).await? {
             return Ok(None);
         }

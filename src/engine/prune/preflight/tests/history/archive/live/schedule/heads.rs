@@ -98,11 +98,7 @@ async fn dated_heads_need_no_scheduling_hint() -> Result<()> {
     });
     let (code, first) = command(&fx, 0, &["--keep-last", "2"]).await?;
     ensure!(code == 0 && destination(&first)["timed"] == 4, "{first}");
-    let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
-    assert_eq!(
-        db.execute("DELETE FROM Config WHERE name='prune_dated_head_wait'", [])?,
-        0
-    );
+    assert_ne!(retiring(&fx)?, []);
     let (code, done) = command(&fx, 11, POLICY).await?;
     assert!(
         code == 0

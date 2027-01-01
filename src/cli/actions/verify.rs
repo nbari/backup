@@ -101,6 +101,9 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             {
                 let _ = writeln!(std::io::stderr(), "Warning: {warning}");
             }
+            for notice in &report.given_up_heads {
+                let _ = writeln!(std::io::stderr(), "{notice}");
+            }
             if report.unqueued_pack_reads > 0 {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -152,6 +155,8 @@ struct JsonVerify<'a> {
     unreadable_sources: Option<super::JsonPaths>,
     writer_file: &'static str,
     given_up: Vec<JsonGivenUp>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    given_up_heads: &'a [String],
     destinations: Vec<JsonDestination<'a>>,
 }
 
@@ -204,6 +209,7 @@ fn json_report<'a>(
         partial: matches!(depth, Depth::Part(part) if !part.is_whole()),
         repair,
         troubles: report.troubles.len(),
+        given_up_heads: &report.given_up_heads,
         unqueued_pack_reads: report.unqueued_pack_reads,
         unrecoverable_contents: report
             .unreadable_sources
@@ -1296,6 +1302,7 @@ mod tests {
             republish_requested: Vec::new(),
             publication_notices: Vec::new(),
             given_up: Vec::new(),
+            given_up_heads: Vec::new(),
             writer_file: WriterFile::Used,
             troubles: Sample::default(),
             unqueued_pack_reads: 0,

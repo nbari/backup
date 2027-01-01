@@ -288,6 +288,7 @@ exercise_prune() {
         # The disk pack had no date of its own: first finish that cleanup.
         prune_case pending
         inventory settled 1
+        disk_packs new-3
         prune_case clean ;;
       *) prune_case settle ;;
     esac

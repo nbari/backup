@@ -882,6 +882,26 @@ async fn locked_barrier_head_can_restore_from_retiring_map() -> Result<()> {
 }
 
 #[tokio::test]
+async fn gone_at_retirement_leaves_no_retiring_copy() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let hash = backup.seed(&[DEAD]).await?;
+    backup.history().await?;
+    let name = backup.remote_pack(0, hash)?;
+    mock::shared().0.add_hook(move |r, s| {
+        if r.key == name && r.method == "GET" {
+            s.objects.remove(&name);
+        }
+        None
+    });
+    backup.stopped(None, 2, Point::AfterMark).await?;
+    assert!(!pack_exists(&backup, true, hash)?);
+    assert_eq!(backup.db()?.query_one(
+        "SELECT count(*) FROM PackCopies JOIN Packs USING(pack_id) WHERE hash=? AND state!='deleted'",
+        [hash.as_bytes().as_slice()], |row| row.get::<_,i64>(0))?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn contradictory_listing_cancels_target_proof() -> Result<()> {
     let backup = Backup::new(&[false])?;
     let hash = backup.history_with_mixed_pack().await?;

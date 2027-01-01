@@ -388,6 +388,20 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
         ],
     ),
     (
+        "GivenUpHeads",
+        &[
+            ("backup_id", Left(K)),
+            ("ident", Left(E)),
+            ("name", Left(E)),
+            ("digest", Left(E)),
+            ("len", Left(E)),
+            ("version_id", Left(E)),
+            ("floor_gen", Left(E)),
+            ("floor_head", Left(E)),
+            ("reason", Left(E)),
+        ],
+    ),
+    (
         "Format1Publications",
         &[
             ("gen", Left(E)),

@@ -37,6 +37,35 @@ pub(super) async fn in_pass<T>(pass: impl Future<Output = T>) -> T {
     PROOFS.scope(RefCell::default(), pass).await
 }
 
+// The history listing still has this name. It supplies no witness or pin.
+pub(super) fn excluded(dest: i64, name: &str) -> Result<()> {
+    let Ok(Some(index)) = PROOFS.try_with(|pass| pass.borrow().sites.get(&dest).cloned()) else {
+        return Ok(());
+    };
+    let db = index
+        .lock()
+        .map_err(|_| anyhow!("Head proof unavailable"))?;
+    // History can confirm a name alone. Exclusion must never replace the
+    // authenticated bytes that justified a delete in this pass.
+    if db.query_one(
+        "SELECT EXISTS(SELECT 1 FROM Observed WHERE name=?)",
+        [name],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return unexpected(name);
+    }
+    if PROOFS.with(|pass| pass.borrow().collecting == Some(dest)) {
+        db.execute("INSERT OR IGNORE INTO Invalid VALUES(?)", [name])?;
+    } else if !db.query_one(
+        "SELECT EXISTS(SELECT 1 FROM Invalid WHERE name=?)",
+        [name],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return unexpected(name);
+    }
+    check_pass()
+}
+
 pub(super) fn check_seen(dest: i64, name: &str, digest: Option<[u8; 32]>) -> Result<()> {
     let Ok(Some(index)) = PROOFS.try_with(|pass| pass.borrow().sites.get(&dest).cloned()) else {
         return Ok(());
@@ -59,12 +88,17 @@ pub(super) fn check_seen(dest: i64, name: &str, digest: Option<[u8; 32]>) -> Res
         )?
         .query_one(params![name, digest], |r| r.get::<_, bool>(0))?;
     if !known {
-        PROOFS.with(|pass| {
-            pass.borrow_mut()
-                .unexpected
-                .get_or_insert_with(|| name.into());
-        });
+        return unexpected(name);
     }
+    check_pass()
+}
+
+fn unexpected(name: &str) -> Result<()> {
+    PROOFS.with(|pass| {
+        pass.borrow_mut()
+            .unexpected
+            .get_or_insert_with(|| name.into());
+    });
     check_pass()
 }
 
@@ -83,6 +117,7 @@ pub(crate) struct HeadCleanupReport {
     pub removed: u64,
     pub kept_witnesses: u64,
     pub kept_invalid: u64,
+    invalid_keys: Vec<String>,
     pub kept_newer: u64,
     pub deferred: u64,
     pub pending_version: bool,
@@ -121,6 +156,7 @@ const INDEX_SCHEMA:&str="CREATE TABLE Heads(name TEXT PRIMARY KEY,gen INTEGER UN
  CREATE TABLE Checked(kind TEXT,hash BLOB,len INTEGER,PRIMARY KEY(kind,hash,len)) WITHOUT ROWID;
  CREATE TABLE Previous(name TEXT PRIMARY KEY,refused INTEGER NOT NULL) WITHOUT ROWID;
  CREATE TABLE Retained(name TEXT PRIMARY KEY) WITHOUT ROWID;
+ CREATE TABLE Swept(name TEXT PRIMARY KEY) WITHOUT ROWID;
  CREATE TABLE Invalid(name TEXT PRIMARY KEY) WITHOUT ROWID;
  CREATE TABLE Observed(name TEXT,digest BLOB,PRIMARY KEY(name,digest)) WITHOUT ROWID;
  CREATE TABLE Packs(hash BLOB PRIMARY KEY) WITHOUT ROWID;
@@ -425,6 +461,11 @@ impl Proof {
         }
         db.execute("INSERT INTO Presence(kind,name,hash,len) SELECT kind,'',hash,len FROM Objects WHERE name=?1
                     ON CONFLICT(kind,name,hash) DO UPDATE SET len=CASE WHEN len=excluded.len THEN len ELSE -1 END",[&name])?;
+        Self::retain_head(&db, h)
+    }
+
+    fn retain_head(db: &Connection, h: Head) -> Result<()> {
+        let name = h.name.to_string();
         db.execute(
             "INSERT INTO Presence(kind,name,hash,len) VALUES('head',?,?,?)",
             params![
@@ -579,7 +620,10 @@ impl Proof {
                     |r| r.get::<_, bool>(0),
                 )?;
                 let r2 = matches!(at.store,Store::S3(s) if s.prunes_r2());
-                if (!r2 && !refused) || self.retained(&ObjectKey::Format1Head(h.name.into()))? {
+                if (!r2 && !refused)
+                    || self.swept(h)?
+                    || self.retained(&ObjectKey::Format1Head(h.name.into()))?
+                {
                     continue;
                 }
                 let proved = async {
@@ -643,6 +687,31 @@ impl Proof {
             |r| r.get(0),
         )?)
     }
+    fn swept(&self, h: Head) -> Result<bool> {
+        Ok(self.db()?.query_one(
+            "SELECT EXISTS(SELECT 1 FROM Swept WHERE name=?)",
+            [h.name.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+
+    // A decision may have let an earlier sweep remove the manifest.
+    // Only a confirmed miss qualifies, never damaged or unread bytes.
+    async fn check_decided(&self, at: &Outlet<'_>, h: Head) -> Result<()> {
+        use crate::storage::{BlobCopy, check_object};
+        let key = ObjectKey::CatalogManifest(h.manifest);
+        match check_object(at.store, &key, h.manifest).await? {
+            BlobCopy::Gone => {
+                self.db()?
+                    .execute("INSERT INTO Swept VALUES(?)", [h.name.to_string()])?;
+            }
+            BlobCopy::Blob(()) => {}
+            BlobCopy::Damaged => anyhow::bail!("{key} is damaged"),
+            BlobCopy::Unread(e) => return Err(e.context(format!("Cannot read {key}"))),
+        }
+        Ok(())
+    }
+
     async fn keep_locked(
         &self,
         site: &crate::engine::format1::Destination,
@@ -654,6 +723,12 @@ impl Proof {
     ) -> Result<()> {
         let mut after = 0;
         let mut failed = None;
+        let decided: std::collections::BTreeSet<_> = catalog
+            .given_up_heads()?
+            .into_iter()
+            .filter(|d| d.marker == at.ident)
+            .map(|d| d.key.to_string())
+            .collect();
         loop {
             let page = self.page(after, older)?;
             if page.is_empty() {
@@ -665,18 +740,24 @@ impl Proof {
                 // can leave a signed ancestor without local coverage.
                 if h.ancestor {
                     catalog.check_ancestor_receipt(at.dest_id, h.name, h.digest, h.manifest)?;
-                    if catalog.prune_manifest_recorded(at.dest_id, after)? {
-                        catalog.check_prune_manifest(at.dest_id, h.name, h.manifest)?;
-                    } else {
-                        self.rebuild(site, ctx, catalog, at, h)
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "no old head is deleted here: the catalog of {} is not proved",
-                                    h.name
-                                )
-                            })?;
-                    }
+                }
+                let recorded = catalog.prune_manifest_recorded(at.dest_id, after)?;
+                let decided = decided.contains(&h.name.to_string());
+                if recorded && (h.ancestor || decided) {
+                    catalog.check_prune_manifest(at.dest_id, h.name, h.manifest)?;
+                }
+                if decided {
+                    self.check_decided(at, h).await?;
+                }
+                if h.ancestor && !recorded && !self.swept(h)? {
+                    self.rebuild(site, ctx, catalog, at, h)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "no old head is deleted here: the catalog of {} is not proved",
+                                h.name
+                            )
+                        })?;
                 }
                 let key = ObjectKey::Format1Head(h.name.into());
                 let locked = matches!(at.store,Store::S3(s) if s.locked(&key)?);
@@ -708,6 +789,10 @@ impl Proof {
                     if self.retained(&key)? {
                         continue;
                     }
+                    if self.swept(h)? {
+                        Self::retain_head(&*self.db()?, h)?;
+                        continue;
+                    }
                     Self::cover_objects(&*self.db()?, catalog, at, h)?;
                     self.keep(site, ctx, at, h, false, None).await?;
                 }
@@ -737,6 +822,37 @@ impl Proof {
     }
 }
 impl HeadCleanupReport {
+    fn invalid(&mut self, proof: &Proof, path: &str) -> Result<()> {
+        // A listing of versions names it again, without its bytes.
+        proof
+            .db()?
+            .execute("INSERT OR IGNORE INTO Invalid VALUES(?)", [path])?;
+        self.kept_invalid += 1;
+        if self.invalid_keys.len() < 3 {
+            self.invalid_keys
+                .push(crate::utils::format::escaped_path(std::path::Path::new(
+                    path,
+                )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn sweep_warning(&self) -> Option<String> {
+        if self.invalid_keys.is_empty() {
+            return None;
+        }
+        let names = self.invalid_keys.join(", ");
+        let more = self.kept_invalid.saturating_sub(3);
+        let rest = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Old catalog objects are not being removed because of invalid objects: {names}{rest}. Look at each object and remove it by hand if nothing needs it."
+        ))
+    }
+
     pub(super) fn unproved_wait(&self) -> bool {
         self.pending_version && self.proof.is_none()
     }
@@ -889,6 +1005,71 @@ pub(super) async fn witness_losses(
     }
     Ok(())
 }
+pub(super) async fn check_survivors(
+    ctx: &PruneContext<'_>,
+    at: &Outlet<'_>,
+    site: &crate::engine::format1::Destination,
+    db: &SqliteCatalog,
+    survivors: &[Head],
+) -> Result<(blake3::Hash, bool)> {
+    let pair = db.prune_witnesses(at.dest_id)?;
+    ensure!(
+        survivors.len() == 2 && pair.len() == 2,
+        "Two newer checked catalogs are required"
+    );
+    let proof = Proof::new(ctx, at, pair)?;
+    let listing = PackListing::new(db, ctx.scratch.directory())?;
+    super::repack::list(&listing, at).await?;
+    ensure!(
+        listing.covers(at.dest_id)?,
+        "Listed packs do not cover the kept versions"
+    );
+    let mut needs_publication = false;
+    for &h in survivors {
+        let generation = h.name.generation.get();
+        ensure!(
+            proof.pair.contains(&(generation, h.digest))
+                && db.prune_acknowledged(at.dest_id, generation, h.digest)?,
+            "Not an acknowledged survivor: {}",
+            h.name
+        );
+        proof.covered(db, at, h)?;
+        let opened = Box::pin(proof.open_image(site, ctx, h)).await?;
+        let image = opened.checked_rows();
+        let mut completed =
+            image.prepare("SELECT EXISTS(SELECT 1 FROM Completed WHERE version_id=?)")?;
+        db.prune_versions(|row| {
+            if let crate::db::sqlite::PruneRecord::Version { id, .. } = row
+                && !completed.query_one([id], |r| r.get::<_, bool>(0))?
+            {
+                ensure!(
+                    proof.pair.last() == Some(&(generation, h.digest)),
+                    "Catalog {} does not cover version {id}",
+                    h.name
+                );
+                // Still prove both images, seals, locations and gaps before writing.
+                needs_publication = true;
+            }
+            Ok(())
+        })?;
+        let index = proof.db()?;
+        Proof::prove_image(&index, image, at, h, Some(&listing)).map_err(retry_coverage)?;
+        for row in opened.accepted_losses()?.rows() {
+            index.execute("INSERT INTO Losses VALUES(?,1) ON CONFLICT(id) DO UPDATE SET witnesses=witnesses+1",[row?.0])?;
+        }
+    }
+    proof.prove_gaps(db).map_err(retry_coverage)?;
+    Ok((listing.fingerprint(at.dest_id)?, needs_publication))
+}
+
+fn retry_coverage(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<Uncovered>() {
+        anyhow!("{error}. Run the backup once more, then try again.")
+    } else {
+        error
+    }
+}
+
 pub(super) async fn verify_latest(
     db: &SqliteCatalog,
     ctx: &PruneContext<'_>,
@@ -996,15 +1177,10 @@ async fn clean_at(
         ctx.key,
         |path, found| {
             if let Some(h) = found {
-                proof.covered(&catalog, at, h)?;
+                proof.covered(&catalog, at, h)
             } else {
-                // A listing of versions names it again, without its bytes.
-                proof
-                    .db()?
-                    .execute("INSERT OR IGNORE INTO Invalid VALUES(?)", [path])?;
-                report.kept_invalid += 1;
+                report.invalid(&proof, path)
             }
-            Ok(())
         },
     )
     .await?;
@@ -1291,6 +1467,9 @@ impl LockCheck<'_> {
             .pop()
             .context("Refused head was not proved")?;
         ensure!(h.name.to_string() == path.as_str(), "Refused head changed");
+        if self.proof.swept(h)? {
+            return Proof::retain_head(&*self.proof.db()?, h);
+        }
         let site = line::admitted(dest, self.at.store, self.ctx.key).await?;
         Proof::cover_objects(&*self.proof.db()?, self.catalog, self.at, h)?;
         self.proof
