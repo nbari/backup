@@ -226,7 +226,8 @@ backup status mybackup --max-age 36h
 | `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Requires a configured S3 destination number. Repeatable once per destination. Applies to this invocation. |
 | `--max-age DURATION` | no limit | Not ok when the latest version completed longer ago. |
 | `--allow-behind DURATION` | none | A destination may lack the latest version while the newest one it seals is no older than this and another destination seals the latest. Other trouble still counts. For rotated disks. |
-| `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read. |
+| `--losses` | off | List every kept version and path with a given-up chunk in its contents or attributes. Each hard-link name counts separately. Adds `losses` and `loss_count` to JSON. Does not change the exit status. |
+| `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read; with `--losses`, an error in the middle of the list can leave an incomplete object. |
 
 More: [Where a backup stands](monitoring.md).
 

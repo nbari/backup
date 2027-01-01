@@ -5,6 +5,35 @@ use serde_json::Value;
 
 mod gate;
 
+#[tokio::test]
+async fn locked_canary_stays_pending_during_settlement() -> Result<()> {
+    use crate::engine::format1::{publish, with_stop};
+    let _guard = BUCKET.lock().await;
+    let fx = history(&["cloud"]).await?;
+    let catalog = SqliteCatalog::open(&fx.config.join("t.db"))?;
+    let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
+    with_stop("manifest", publish(&catalog, lock, false)).await?;
+    let sites = catalog.destinations()?;
+    assert_eq!(sites.len(), 2);
+    for site in &sites {
+        assert!(catalog.has_pending_publication(site.id)?);
+    }
+    answers(|request, state| state.r2_rule(request, |_| true));
+    let (result, summary) = fx.prune(None, 1).await?;
+    assert!(
+        result.is_err() && summary.retention_pending.is_some(),
+        "{summary:?}"
+    );
+    for site in sites {
+        assert_eq!(
+            catalog.has_pending_publication(site.id)?,
+            site.label() == fx.target,
+            "{summary:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn stop_after_mark(fx: &Fixture) -> Result<()> {
     fx.history().await?;
     let (result, summary) = HOOK

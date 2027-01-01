@@ -54,6 +54,12 @@ pub fn command() -> Command {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("losses")
+                .long("losses")
+                .help("List every kept version and path with a given-up chunk in its contents or attributes")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("max-age")
                 .long("max-age")
                 .value_name("DURATION")

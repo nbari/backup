@@ -2,7 +2,7 @@ use super::output::Output;
 use crate::{
     cli::{actions::Action, globals::GlobalArgs},
     engine::status,
-    utils::format::escaped_text,
+    utils::format::{escaped_path, escaped_text},
 };
 use anyhow::{Result, anyhow};
 use std::io::{self, Write};
@@ -34,6 +34,7 @@ pub(crate) fn handle_to(
     let Action::Status {
         name,
         json,
+        losses,
         max_age,
         allow_behind,
         s3_limits,
@@ -41,8 +42,30 @@ pub(crate) fn handle_to(
     else {
         return Err(anyhow!("Expected a status action"));
     };
-    let report =
-        status::status_with_limits(&globals.home, &name, now, max_age, allow_behind, &s3_limits)?;
+    let mut count = 0_u64;
+    let mut write_loss = |version: i64, path: &std::path::Path| -> Result<()> {
+        let path = escaped_path(path);
+        if json {
+            output.write_all(if count == 0 { b"{\"losses\":[" } else { b"," })?;
+            serde_json::to_writer(
+                &mut output,
+                &serde_json::json!({ "version": version, "path": path }),
+            )?;
+        } else {
+            writeln!(output, "Given up in version {version}: {path}")?;
+        }
+        count += 1;
+        Ok(())
+    };
+    let report = status::status_with_losses(
+        &globals.home,
+        &name,
+        now,
+        max_age,
+        allow_behind,
+        &s3_limits,
+        (losses && (json || !globals.quiet)).then_some(&mut write_loss),
+    )?;
     for warning in &report.size_limit_warnings {
         let _ = writeln!(io::stderr(), "Warning: {warning}");
     }
@@ -56,8 +79,24 @@ pub(crate) fn handle_to(
         }
     }
     if json {
-        writeln!(output, "{}", report.json()?)?;
+        let body = report.json()?;
+        if losses {
+            // The array is written before the disk checks. Append the usual
+            // fields to the same object without buffering the paths.
+            if count == 0 {
+                output.write_all(b"{\"losses\":[")?;
+            }
+            let fields = body
+                .strip_prefix('{')
+                .ok_or_else(|| anyhow!("Expected a status object"))?;
+            writeln!(output, "],\"loss_count\":{count},{fields}")?;
+        } else {
+            writeln!(output, "{body}")?;
+        }
     } else if !globals.quiet {
+        if losses {
+            writeln!(output, "Paths given up across kept versions: {count}\n")?;
+        }
         report.write_text(&mut output)?;
     }
     output.flush()?;

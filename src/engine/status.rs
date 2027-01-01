@@ -79,17 +79,30 @@ pub(crate) fn status_with_limits(
     allow_behind: Option<Duration>,
     requested: &[(i64, u64)],
 ) -> Result<Report> {
+    status_with_losses(config, name, now, max_age, allow_behind, requested, None)
+}
+
+pub(crate) fn status_with_losses(
+    config: &Path,
+    name: &str,
+    now: i64,
+    max_age: Option<Duration>,
+    allow_behind: Option<Duration>,
+    requested: &[(i64, u64)],
+    losses: Option<&mut crate::db::sqlite::LossVisitor<'_>>,
+) -> Result<Report> {
     let configuration = |err| crate::db::space::configuration(err, config);
     let catalog = open_catalog(config, name).map_err(configuration)?;
-    let snapshot = catalog.status_at(now).map_err(configuration)?;
-    let (limits, warnings) = capacity::limits(
-        requested,
-        snapshot
-            .destinations
-            .iter()
-            .map(|site| (site.dest_id, site.kind)),
-    );
-    ensure!(warnings.is_empty(), "{}", warnings.join("\n"));
+    let (snapshot, limits) = catalog
+        .status_with_losses(now, losses, |destinations| {
+            let (limits, warnings) = capacity::limits(
+                requested,
+                destinations.iter().map(|site| (site.dest_id, site.kind)),
+            );
+            ensure!(warnings.is_empty(), "{}", warnings.join("\n"));
+            Ok(limits)
+        })
+        .map_err(configuration)?;
     let namespace = catalog.backup_id().ok().map(|id| Namespace::format1(&id));
     let size_limit_warnings = capacity::configured_limit_warnings(&catalog).unwrap_or_else(|err| {
         vec![format!(
@@ -620,7 +633,7 @@ fn reasons(
     if !catalog.given_up.is_empty() {
         reasons.push(format!(
             "Latest version is complete except {} file(s) given up, whose loss was accepted: {} \
-             (`backup verify {name}` lists every kept version they are missing from)",
+             (`backup status {name} --losses` lists every affected path and kept version)",
             catalog.given_up.len(),
             path_sample(&catalog.given_up)
         ));

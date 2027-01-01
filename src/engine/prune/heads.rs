@@ -205,8 +205,9 @@ impl Proof {
         let selected = Self::select(site, h).await?;
         let credential = Self::credential(ctx, h).with_context(|| {
             format!(
-                "The manifest of {} is not on record here. Prune once at a terminal: the \
-                 recovery words open it",
+                "The manifest of {} is not on record here. While this head is locked, \
+                 each prune that checks it needs the recovery words. After its lock ends, \
+                 prune once at a terminal with the recovery words to remove it",
                 h.name
             )
         })?;

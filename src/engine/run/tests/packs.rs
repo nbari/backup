@@ -3991,6 +3991,75 @@ async fn repair_new_disk(backup: &PackBackup, version: i64) -> Result<()> {
     Ok(())
 }
 
+/// A bucket that can be read and not written to is refused by a run. A lost
+/// pack that is back there gets credit only from a run that takes it in.
+#[tokio::test]
+async fn a_bucket_that_a_run_refused_gives_no_lost_pack_back() -> Result<()> {
+    use crate::storage::s3::mock::{self, Reply};
+    use std::sync::atomic::AtomicBool;
+
+    let prefix = format!("refused-{:016x}", rand::random::<u64>());
+    let backup = PackBackup::with_remote(1, Some(&format!("s3://mock/bucket/{prefix}")))?;
+    let old = backup.source()?.join("old");
+    fs::write(&old, b"only in the first version")?;
+    backup.run().await?;
+    let pack = backup
+        .store(0)?
+        .list_packs()
+        .await?
+        .first()
+        .map(|(hash, _)| *hash)
+        .context("pack")?;
+    let catalog = backup.catalog()?;
+    for destination in catalog.destinations()? {
+        catalog.record_pack_lost(pack, destination.id)?;
+    }
+    backup.raw()?.execute(
+        "INSERT INTO LostChunks (chunk_id, accepted_at) SELECT chunk_id, 1 FROM Chunks",
+        [],
+    )?;
+    fs::remove_file(crate::engine::testing::pack_path(
+        backup.destinations.first().context("disk")?,
+        pack,
+    )?)?;
+    fs::remove_file(&old)?;
+
+    let refusing = Arc::new(AtomicBool::new(true));
+    let refused = Arc::new(AtomicUsize::new(0));
+    mock::shared().0.add_hook({
+        let (refusing, refused) = (refusing.clone(), refused.clone());
+        move |request, _| {
+            (request.method == "PUT"
+                && request.key.starts_with(&prefix)
+                && refusing.load(Ordering::Relaxed))
+            .then(|| {
+                refused.fetch_add(1, Ordering::Relaxed);
+                Reply::error(403, "AccessDenied").into()
+            })
+        }
+    });
+    let credited = || -> Result<i64> {
+        Ok(backup.raw()?.query_one(
+            "SELECT count(*) FROM PackCopies JOIN Packs USING (pack_id)
+             WHERE hash = ?1 AND state IN ('uploaded', 'verified')",
+            [pack.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?)
+    };
+    fs::write(backup.source()?.join("new"), b"second")?;
+    let told = format!("{:?}", backup.run().await.err());
+    assert!(refused.load(Ordering::Relaxed) > 0, "{told}");
+    assert_eq!(credited()?, 0, "{told}");
+    assert!(catalog.any_prune_loss()?, "{told}");
+
+    refusing.store(false, Ordering::Relaxed);
+    fs::write(backup.source()?.join("new"), b"third one")?;
+    backup.run().await?;
+    assert!(credited()? > 0);
+    assert!(!catalog.any_prune_loss()?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn resalted_disk_packs_supply_restore_backfill_and_repair_before_s3() -> Result<()> {
     use crate::storage::s3::mock::{self, Reply};

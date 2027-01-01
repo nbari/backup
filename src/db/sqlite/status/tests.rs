@@ -283,7 +283,8 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
     ]
 }
 
-/// No statement sorts, builds a temporary table or an index of its own, and
+/// Apart from combining and ordering the losses, no statement sorts,
+/// builds a temporary table or an index of its own, and
 /// on the path where every destination holds the latest version none goes
 /// through `Entries`, `ContentChunks` or `PackEntries`: what is scanned
 /// there is `Destinations` and `Versions`, one row per destination or run,
@@ -293,6 +294,20 @@ fn statements() -> Vec<(&'static str, String, bool, &'static [&'static str])> {
 fn status_statements_are_indexed() -> Result<()> {
     let (_dir, catalog, _, _) = catalog_with(&["/mnt/a", "/mnt/b"])?;
     let conn = catalog.pool.get()?;
+    // The loss list sorts and combines matches. Only the loss rows and the
+    // matches themselves may be scanned, never the whole file history.
+    let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {GIVEN_UP}"))?;
+    let mut rows = plan.raw_query();
+    while let Some(row) = rows.next()? {
+        let detail: String = row.get(3)?;
+        if let Some(scan) = detail.strip_prefix("SCAN ") {
+            assert!(
+                matches!(scan.split_whitespace().next(), Some("l" | "c")),
+                "{detail}"
+            );
+        }
+        assert!(!detail.contains("AUTOMATIC"), "{detail}");
+    }
     let statements = statements();
     assert_indexed_queries(
         &conn,

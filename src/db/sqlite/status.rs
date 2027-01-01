@@ -18,7 +18,13 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+use std::{
+    ffi::OsString,
+    os::unix::ffi::OsStringExt,
+    path::{Path, PathBuf},
+};
+
+pub(crate) type LossVisitor<'a> = dyn FnMut(i64, &Path) -> Result<()> + 'a;
 
 #[cfg(test)]
 mod tests;
@@ -349,11 +355,36 @@ impl SqliteCatalog {
     }
 
     pub(crate) fn status_at(&self, now: i64) -> Result<CatalogStatus> {
+        self.status_with_losses(now, None, |_| Ok(()))
+            .map(|(status, ())| status)
+    }
+
+    /// Check the requested destinations before writing any rows. The latest
+    /// sample and the full list come from the same read of the same snapshot.
+    pub(crate) fn status_with_losses<T>(
+        &self,
+        now: i64,
+        mut losses: Option<&mut LossVisitor<'_>>,
+        check: impl FnOnce(&[DestinationStatus]) -> Result<T>,
+    ) -> Result<(CatalogStatus, T)> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let status = read_status(&tx, now)?;
+        let mut status = read_status(&tx, now)?;
+        let checked = check(&status.destinations)?;
+        if let Some(latest) = status.latest {
+            let only = losses.is_none().then_some(latest.version);
+            Self::visit_losses(&tx, only, |version, path| {
+                if let Some(visit) = &mut losses {
+                    visit(version, &path)?;
+                }
+                if version == latest.version {
+                    status.given_up.push(path);
+                }
+                Ok(())
+            })?;
+        }
         tx.commit()?;
-        Ok(status)
+        Ok((status, checked))
     }
 
     /// The newest completed version sealed at the destination `dest_id`, by
@@ -376,7 +407,40 @@ impl SqliteCatalog {
     /// # Errors
     /// Returns an error if the catalog cannot be read.
     pub(crate) fn given_up(&self) -> Result<Vec<(i64, Sample<PathBuf>)>> {
-        given_up_in(&*self.pool.get()?, None)
+        let mut versions = Vec::<(i64, Sample<PathBuf>)>::new();
+        Self::visit_losses(&*self.pool.get()?, None, |version, path| {
+            if let Some((last, sample)) = versions.last_mut()
+                && *last == version
+            {
+                sample.push(path);
+            } else {
+                let mut sample = Sample::default();
+                sample.push(path);
+                versions.push((version, sample));
+            }
+            Ok(())
+        })?;
+        Ok(versions)
+    }
+
+    /// Visit each affected name once per kept version, in the caller's
+    /// transaction. Every version is asked for by itself, so that only its own
+    /// names are sorted at a time.
+    pub(crate) fn visit_losses(
+        conn: &Connection,
+        version: Option<i64>,
+        mut visit: impl FnMut(i64, PathBuf) -> Result<()>,
+    ) -> Result<()> {
+        let mut versions = conn.prepare_cached(LOSS_VERSIONS)?;
+        let mut versions = versions.query([version])?;
+        let mut stmt = conn.prepare_cached(GIVEN_UP)?;
+        while let Some(row) = versions.next()? {
+            let mut rows = stmt.query([row.get::<_, i64>(0)?])?;
+            while let Some(row) = rows.next()? {
+                visit(row.get(0)?, super::path_from_bytes(row.get(1)?))?;
+            }
+        }
+        Ok(())
     }
 
     /// The publication each destination's floor names, where it has one: the
@@ -550,28 +614,25 @@ pub(super) const GIVEN_UP: &str = "WITH lost_contents AS (
         CROSS JOIN AttributeContents AS ac ON ac.content_id = c.content_id
         CROSS JOIN Entries AS e ON e.attrs_id = ac.set_id
     )
-    SELECT v.version_id, p.path, e.name FROM lost_entries AS l
+    SELECT DISTINCT v.version_id, CAST(CASE
+        WHEN length(e.name) = 0 THEN p.path
+        WHEN p.path = x'2f' THEN p.path || e.name
+        ELSE p.path || '/' || e.name END AS BLOB) AS full_path
+    FROM lost_entries AS l
     CROSS JOIN Entries AS e ON e.entry_id = l.entry_id
     CROSS JOIN Paths AS p ON p.path_id = e.path_id
     LEFT JOIN Ends AS x ON x.entry_id = e.entry_id
     CROSS JOIN Versions AS v ON v.completed_at IS NOT NULL
         AND v.version_id BETWEEN e.first_version
             AND coalesce(x.last_version, 9223372036854775807)
-    WHERE ?1 IS NULL OR v.version_id = ?1";
+    WHERE v.version_id = ?1
+    ORDER BY 1, 2";
 
-fn given_up_in(conn: &Connection, version: Option<i64>) -> Result<Vec<(i64, Sample<PathBuf>)>> {
-    let mut stmt = conn.prepare_cached(GIVEN_UP)?;
-    let mut rows = stmt.query([version])?;
-    let mut versions: std::collections::BTreeMap<i64, Sample<PathBuf>> =
-        std::collections::BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        versions
-            .entry(row.get(0)?)
-            .or_default()
-            .push(joined_path(row.get(1)?, row.get(2)?));
-    }
-    Ok(versions.into_iter().collect())
-}
+/// The kept versions to ask for losses: none where nothing was given up.
+pub(super) const LOSS_VERSIONS: &str = "SELECT version_id FROM Versions
+    WHERE completed_at IS NOT NULL AND (?1 IS NULL OR version_id = ?1)
+        AND EXISTS (SELECT 1 FROM LostChunks)
+    ORDER BY version_id";
 
 // The copy and the version get the next publication generation. Group by
 // generation so that versions awaiting the same publication count once.
@@ -790,12 +851,7 @@ fn read_status(conn: &Connection, now: i64) -> Result<CatalogStatus> {
         } else {
             Sample::default()
         },
-        given_up: match latest {
-            Some(latest) => given_up_in(conn, Some(latest.version))?
-                .pop()
-                .map_or_else(Sample::default, |(_, paths)| paths),
-            None => Sample::default(),
-        },
+        given_up: Sample::default(),
         destinations: read_destinations(conn, now, latest)?,
     })
 }

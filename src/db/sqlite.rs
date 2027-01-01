@@ -62,7 +62,7 @@ pub use status::{
     CatalogStatus, Coverage, Deletes, DestinationStatus, LatestVersion, Publication,
     REFUSALS_SHOWN, Tally,
 };
-pub(crate) use status::{PublishedFloor, UnreadDiagnostic};
+pub(crate) use status::{LossVisitor, PublishedFloor, UnreadDiagnostic};
 
 /// The only working catalog format this release opens.
 pub(crate) const CATALOG_FORMAT: i64 = 60;

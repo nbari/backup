@@ -96,9 +96,11 @@ pub(super) async fn settle(
             troubles.push((at.dest_id, format!("stopped pack write: {error:#}")));
         }
     }
+    publisher.turned_away.add_all(&troubles);
     let db = publisher.recorder.lock.read_catalog()?;
     if outlets
         .iter()
+        .filter(|at| !troubles.iter().any(|(id, _)| *id == at.dest_id))
         .map(|at| Ok(db.has_pending_publication(at.dest_id)? || db.prune_late_head(at.dest_id)?))
         .collect::<Result<Vec<_>>>()?
         .contains(&true)

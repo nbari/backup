@@ -275,13 +275,12 @@ pub(super) async fn scan(
     super::fault::check(super::fault::Point::BeforeHeadScan)?;
     let floor = dest.heads.floor.map_or(0, |(generation, _)| generation);
     let mut look = |path: &str, head: Option<Head>| {
-        visit(path, head)?;
-        match head {
-            Some(head) if head.name.generation.get() < floor => {
-                check_recorded(catalog, dest.id, &head)
-            }
-            _ => Ok(()),
+        if let Some(old) = head
+            && old.name.generation.get() < floor
+        {
+            check_recorded(catalog, dest.id, &old)?;
         }
+        visit(path, head)
     };
     let mut stops = Stops::default();
     let mut before = None;

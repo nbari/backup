@@ -961,6 +961,7 @@ impl<'a> Prune<'a> {
                     || (versioned && self.catalog.only_dated_waits(at.dest_id, at.ident)?);
             }
         }
+        self.publisher.turned_away.add_all(&stopped);
         stopped.extend(repack::settle(self.publisher, &proved).await?);
         let active = Selection::new(request.policy, now).active();
         if active && !stopped.is_empty() {
@@ -1573,13 +1574,17 @@ pub(super) async fn publish_barriers(
         let mut selected = Vec::new();
         let aside = publisher.turned_away.all();
         for at in outlets {
-            if (total.troubles.iter().chain(&aside)).any(|(id, _)| *id == at.dest_id) {
+            if aside.iter().any(|(id, _)| *id == at.dest_id) {
                 continue;
             }
             match barrier_at(publisher, at).await {
                 Ok(false) => {}
                 Ok(true) => selected.push(*at),
-                Err(error) => total.troubles.push((at.dest_id, format!("{error:#}"))),
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    publisher.turned_away.add(at.dest_id, &reason);
+                    total.troubles.push((at.dest_id, reason));
+                }
             }
         }
         if selected.is_empty() {
@@ -1587,6 +1592,7 @@ pub(super) async fn publish_barriers(
         }
         *budget -= 1;
         let result = publisher.publish(true).await?;
+        publisher.turned_away.add_all(&result.troubles);
         let okay = !result.reached.is_empty();
         #[cfg(test)]
         if okay {

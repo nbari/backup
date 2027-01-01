@@ -108,7 +108,7 @@ with no credit and no retained head, in a catalog with a recovered
 publication, is told as not published since the recovery, not as a
 withdrawn credit. Text output escapes control characters
 (`utils::format::escaped_text`). `--json` is a versioned interface
-(`JSON_SCHEMA` 4) compared whole in a test. Count timed, overdue, held and
+(`JSON_SCHEMA` 3) compared whole in a test. Count timed, overdue, held and
 other pending deletes locally; canary waits appear only in prune.
 
 The catalog check reads one transaction and validates the version and
@@ -116,9 +116,11 @@ entry relations, end ordering, entry sizes, resolved paths, hard-link
 contents, name kinds and allocation marks. It also checks attribute sets,
 wraps and pack extents, and asks SQLite to check row constraints and
 foreign references. Verification and catalog recovery use the same check.
-Status schema 4 includes `given_up_paths` for the **latest** completed
+Status schema 3 includes `given_up_paths` for the **latest** completed
 version, null when there is none. A nonempty count is a health reason;
-`--allow-behind` cannot waive it. `catalog` has distinct credited, floor,
+`--allow-behind` cannot waive it. `--losses` streams all affected kept
+version and path pairs from the same snapshot, without changing that
+verdict. `catalog` has distinct credited, floor,
 pending and recovered generations and the owed and fresh booleans. Do not
 infer a withdrawn credit from an empty credit alone.
 Report a version affected by accepted losses as **complete except N files

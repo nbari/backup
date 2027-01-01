@@ -3,6 +3,8 @@
 use super::*;
 use crate::storage::local::directory_syncs;
 
+mod exclusions;
+
 fn disk_at(backup: &Backup, index: usize) -> Result<&Path> {
     Ok(Path::new(backup.targets.get(index).context("disk")?))
 }

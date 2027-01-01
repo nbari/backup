@@ -16,6 +16,8 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf};
 
+mod losses;
+
 #[cfg(target_os = "linux")]
 mod measurement;
 
@@ -303,6 +305,7 @@ async fn a_destination_left_behind_is_named_with_what_it_lacks() -> Result<()> {
     let mut out = Vec::new();
     let err = crate::cli::actions::status::handle_to(
         Action::Status {
+            losses: false,
             s3_limits: Vec::new(),
             name: "t".into(),
             json: true,
@@ -960,6 +963,7 @@ fn quiet_leaves_the_text_out_and_keeps_the_verdict() -> Result<()> {
         let mut out = Vec::new();
         let err = crate::cli::actions::status::handle_to(
             Action::Status {
+                losses: false,
                 s3_limits: Vec::new(),
                 name: "t".into(),
                 json,
@@ -1032,6 +1036,7 @@ fn text_escapes_control_characters() -> Result<()> {
 
     let err = crate::cli::actions::status::handle_to(
         Action::Status {
+            losses: false,
             s3_limits: Vec::new(),
             name: "t".into(),
             json: false,

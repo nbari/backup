@@ -16,6 +16,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
             .cloned()
             .context("Name required")?,
         json: matches.get_flag("json"),
+        losses: matches.get_flag("losses"),
         s3_limits: s3_limits(matches)?,
         max_age: max_age(matches),
         allow_behind: allow_behind(matches),

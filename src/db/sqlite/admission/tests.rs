@@ -335,6 +335,7 @@ fn status_refuses_an_older_catalog_and_reports_a_busy_gate() -> Result<()> {
     let globals = GlobalArgs::new(dir.path(), false);
     let status = || {
         let action = Action::Status {
+            losses: false,
             s3_limits: Vec::new(),
             name: "t".to_owned(),
             json: true,

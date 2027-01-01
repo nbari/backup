@@ -855,10 +855,12 @@ async fn scan_and_store(
             PublicationStatus::Acknowledged { .. } => (),
         }
     }
+    // One that was refused here gets no credit for a pack that is back there.
+    let skipped: Vec<i64> = ready.turned_away.iter().map(|(id, _)| *id).collect();
     Box::pin(crate::engine::write::probe_losses(
         catalog,
         lock.clone(),
-        &[],
+        &skipped,
     ))
     .await
     .map_err(unrecorded)?;

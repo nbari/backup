@@ -71,6 +71,29 @@ differ.
   could fire before the clock reaches that date: check the clock. Its age is
   then 0, never negative.
 
+### List all accepted losses
+
+Run `backup status mybackup --losses` to see every affected path, including
+paths that appear only in older kept versions. The list comes first, in
+version order and then by the bytes of the full path. Each name of a hard
+link has its own line. A path counts once per version even if several chunks
+of its contents or attribute values were given up. A directory can appear
+because of an attribute.
+
+With `--losses --json`, the usual report also has a `losses` array of
+entries such as `{"version":2,"path":"/src/notes"}` and a `loss_count`
+equal to its length. Both forms escape paths the same way. With no losses
+the array is empty and the count is zero. The latest version's
+`given_up_paths` stays a sample. A loss confined to older versions does
+not change the verdict or exit status.
+
+The list is printed while it is read. An error in the middle leaves an
+incomplete list, with `--json` an object that does not parse; standard error
+says why, and the exit status is not 0. Send a long list to a file: a pager
+left open keeps the catalog open.
+
+### Example
+
 Example text output (scan and capacity details omitted):
 
 ```text
@@ -147,7 +170,7 @@ output stays empty:
 
 ```json
 {
-  "schema": 4,
+  "schema": 3,
   "name": "mybackup",
   "ok": false,
   "reasons": [
@@ -264,12 +287,12 @@ output stays empty:
 ```
 
 The object is an interface for monitoring: its fields keep their names and
-meaning while `schema` is 4. Unknown or inapplicable values are generally
+meaning while `schema` is 3. Unknown or inapplicable values are generally
 `null`. `size_limit_warnings` is omitted when empty.
 
 | Field | Meaning |
 |---|---|
-| `schema` | The version of this object: `4`. This is not the verify report schema or the catalog format. |
+| `schema` | The version of this object: `3`. This is not the verify report schema or the catalog format. |
 | `name`, `ok`, `reasons` | The backup, the verdict, and why it is not ok (empty when it is). |
 | `catalog_format` | The catalog format. |
 | `versions.completed`, `versions.pruned` | How many versions are completed, and how many prune removed. |
@@ -302,7 +325,8 @@ meaning while `schema` is 4. Unknown or inapplicable values are generally
 
 If the latest completed version contains files with accepted content or
 attribute loss, `status` reports **complete except N files given up** and
-exits 1. `verify --json` lists affected paths by kept version in `given_up`.
+exits 1. `verify --json` samples affected paths by kept version in `given_up`.
+Use [`status --losses`](#list-all-accepted-losses) for the full list.
 Hard-link names and indirect attributes count when identifying paths. An
 unreadable or missing object is not itself an acceptance; recovery from a
 head before a loss was accepted must not silently adopt a later decision.

@@ -428,7 +428,7 @@ async fn sweep_family(
         report.removed += pending.saturating_sub(remaining);
         report.deferred_delete += remaining;
         pending_locks = remaining;
-        if let Err(error) = sent {
+        if let Err(error) = publisher.heed(outlet.dest_id, sent) {
             return Ok(Some(format!(
                 "an earlier {kind} delete did not complete: {error:#}"
             )));
@@ -458,7 +458,7 @@ async fn sweep_family(
         pending_locks = remaining;
         report.removed += (count + previous).saturating_sub(remaining);
         report.deferred_delete += remaining.saturating_sub(previous);
-        if let Err(error) = sent {
+        if let Err(error) = publisher.heed(outlet.dest_id, sent) {
             return Ok(Some(format!("{kind} deletion did not complete: {error:#}")));
         }
     }

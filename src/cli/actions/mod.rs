@@ -122,6 +122,7 @@ pub enum Action {
     },
     Status {
         name: String,
+        losses: bool,
         s3_limits: Vec<(i64, u64)>,
         /// Print one JSON object instead of text.
         json: bool,
