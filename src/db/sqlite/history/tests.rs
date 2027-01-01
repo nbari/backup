@@ -1031,6 +1031,13 @@ fn another_system_restarts_open_intervals_and_marks_carried_platform_fields_omit
         "UPDATE Versions SET system = ?1 WHERE version_id = ?2",
         params![foreign, old],
     )?;
+    // An access ACL that was looked at and lost there.
+    conn.execute(
+        "UPDATE Entries SET attrs_capture = 2, attrs_missing = 4, access_acl = 3, attrs_state = 0,
+             acl_state = 3, attrs_system = ?1",
+        [if foreign == "freebsd" { 3 } else { 1 }],
+    )?;
+    conn.execute("UPDATE StatCache SET racy = 0, attrs_seen = 1", [])?;
     let next = catalog.create_version()?;
     scan(
         &catalog,
@@ -1063,6 +1070,29 @@ fn another_system_restarts_open_intervals_and_marks_carried_platform_fields_omit
         rows,
         [(old, Some(old), 0, Some(1024), 1), (next, None, 2, None, 4)]
     );
+    // The loss stays told, on the new system, and the file is looked at again.
+    let carried: [i64; 7] = conn.query_one(
+        "SELECT access_acl, acl_state, attrs_state, attrs_missing, attrs_system, racy, attrs_seen
+         FROM Entries JOIN StatCache USING (entry_id) WHERE first_version = ?1",
+        [next],
+        |r| {
+            Ok([
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ])
+        },
+    )?;
+    let native = i64::from(crate::utils::attributes::SYSTEM);
+    assert_eq!(carried, [3, 3, 0, 2, native, 1, 0]);
+    assert_eq!(catalog.current_missing_attributes()?, 1);
+    // This counts what the run itself looked at, never what it carried.
+    let details = catalog.version_details(next)?.context("carried version")?;
+    assert_eq!((details.files_carried, details.meta_omitted), (1, 0));
     Ok(())
 }
 

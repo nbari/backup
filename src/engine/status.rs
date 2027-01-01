@@ -323,14 +323,14 @@ impl Report {
         field(out, "  Packs", &tally(destination.packs))?;
         field(
             out,
-            "  Oldest full pack read",
+            "  Oldest full read",
             &destination
                 .oldest_full_read
                 .map_or_else(|| "none".to_owned(), utc),
         )?;
         field(
             out,
-            "  Packs never read in full",
+            "  Never read in full",
             &destination.packs_never_read.to_string(),
         )?;
         if let Some(capacity) = self.capacity.get(&destination.dest_id) {

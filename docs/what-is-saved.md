@@ -74,6 +74,12 @@ images, back up a dump, the output of the application's backup command,
 or a filesystem snapshot prepared for recovery.
 See [what to back up](backing-up.md#consistency--what-to-back-up).
 
+A file that holds a writer key is left out of every backup on purpose: a
+`NAME.writer` file in the configuration directory, a hard link to one, and any
+file that begins as a writer file does, such as a copy elsewhere. The run
+counts it under `Skipped` and names it in the skipped-files log as
+`Writer file left out`.
+
 Implemented:
 
 - create named backup definitions

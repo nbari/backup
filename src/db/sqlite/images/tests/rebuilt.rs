@@ -103,9 +103,126 @@ fn differences(captured: RestoreAttributes, rebuilt: RestoreAttributes) -> Vec<D
     if same == captured { found } else { Vec::new() }
 }
 
+/// What the catalog has on record of the attributes of an entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Recorded {
+    set: Option<i64>,
+    capture: i64,
+    acls: [i64; 2],
+    missing: i64,
+    system: Option<i64>,
+    states: [i64; 2],
+}
+
+impl Recorded {
+    /// What is left of it on another system: what was recorded or unknown is
+    /// lost, and where nothing was, it is an entry that nobody looked at.
+    fn carried_to(self, system: i64) -> Self {
+        let [plain, acl] = self.states;
+        let plain_lost = plain == 1 || plain == 3;
+        let acl_lost = self.acls.into_iter().any(|acl| acl >= RECORDED);
+        if !plain_lost && !acl_lost {
+            return Self {
+                set: None,
+                capture: 0,
+                acls: [0; 2],
+                missing: 0,
+                system: None,
+                states: [4; 2],
+            };
+        }
+        Self {
+            set: None,
+            capture: 2,
+            acls: self
+                .acls
+                .map(|acl| if acl >= RECORDED { UNKNOWN } else { acl }),
+            missing: 2,
+            system: Some(system),
+            states: [
+                if plain_lost { 3 } else { plain },
+                if acl_lost { 3 } else { acl },
+            ],
+        }
+    }
+}
+
+fn recorded(db: &Connection, version: i64) -> Result<BTreeMap<String, Recorded>> {
+    Ok(db
+        .prepare(
+            "SELECT CAST(name AS TEXT),attrs_id,attrs_capture,access_acl,default_acl,
+                    attrs_missing,attrs_system,attrs_state,acl_state
+             FROM Entries LEFT JOIN Ends USING (entry_id)
+             WHERE first_version<=?1 AND (last_version IS NULL OR last_version>=?1)",
+        )?
+        .query_map([version], |r| {
+            Ok((
+                r.get(0)?,
+                Recorded {
+                    set: r.get(1)?,
+                    capture: r.get(2)?,
+                    acls: [r.get(3)?, r.get(4)?],
+                    missing: r.get(5)?,
+                    system: r.get(6)?,
+                    states: [r.get(7)?, r.get(8)?],
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Carry every entry to a new version of `system`.
+fn carry_all(fixture: &Fixture, system: &str, same_system: bool) -> Result<i64> {
+    let version = fixture.version()?;
+    fixture.db.execute(
+        "UPDATE Versions SET system=? WHERE version_id=?",
+        params![system, version],
+    )?;
+    let active = fixture
+        .db
+        .prepare("SELECT entry_id FROM Entries WHERE is_active=1")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for entry in active {
+        history::carry_entry(&fixture.db, version, entry, same_system)?;
+    }
+    Ok(version)
+}
+
+/// Carry every entry of the version `before` to another system, once more
+/// there, and back, and compare what is left each time.
+fn carry_across(
+    fixture: &Fixture,
+    before: i64,
+    labels: &BTreeMap<String, String>,
+) -> Result<[i64; 3]> {
+    let other = carry_all(fixture, "freebsd", false)?;
+    let again_there = carry_all(fixture, "freebsd", true)?;
+    let back = carry_all(fixture, "linux", false)?;
+    let before = recorded(&fixture.db, before)?;
+    let there = recorded(&fixture.db, other)?;
+    assert_eq!(before.len(), labels.len());
+    for (name, before) in &before {
+        assert_eq!(
+            there.get(name),
+            Some(&before.carried_to(3)),
+            "{}, then carried to another system",
+            labels.get(name).map_or("?", String::as_str)
+        );
+    }
+    assert_eq!(recorded(&fixture.db, again_there)?, there);
+    let home = there
+        .into_iter()
+        .map(|(name, there)| (name, there.carried_to(1)))
+        .collect();
+    assert_eq!(recorded(&fixture.db, back)?, home);
+    Ok([other, again_there, back])
+}
+
 /// Every combination that a capture can write, and those that the catalog
 /// makes of them: an access ACL no longer confirmed, no look at all, and names
-/// carried from the same and from another system. Only files and directories
+/// carried on the same system; then all of these carried to another system,
+/// once more there, and back. Only files and directories
 /// have them: `attributes::check` refuses a look at any other kind.
 #[test]
 fn a_rebuilt_catalog_reads_as_the_one_that_captured() -> Result<()> {
@@ -125,16 +242,11 @@ fn a_rebuilt_catalog_reads_as_the_one_that_captured() -> Result<()> {
             (attrs.access, attrs.default, attrs.state, attrs.missing),
         );
         if seen.insert(kind) {
-            for same_system in [true, false] {
-                let name = format!("carried-{index}-{same_system}");
-                let entry = fixture.found(&name, case.directory, first)?;
-                attributes::record_look(&fixture.db, entry, &case.look)?;
-                carried.push((entry, same_system));
-                labels.insert(
-                    name,
-                    format!("{}; carried, same system {same_system}", case.label),
-                );
-            }
+            let name = format!("carried-{index}");
+            let entry = fixture.found(&name, case.directory, first)?;
+            attributes::record_look(&fixture.db, entry, &case.look)?;
+            carried.push(entry);
+            labels.insert(name, format!("{}; carried on its system", case.label));
             let name = format!("unconfirmed-{index}");
             let entry = fixture.found(&name, case.directory, first)?;
             attrs
@@ -159,16 +271,18 @@ fn a_rebuilt_catalog_reads_as_the_one_that_captured() -> Result<()> {
         );
     }
     let second = fixture.version()?;
-    for (entry, same_system) in carried {
-        history::carry_entry(&fixture.db, second, entry, same_system)?;
+    for entry in carried {
+        history::carry_entry(&fixture.db, second, entry, true)?;
     }
+    attributes::check(&fixture.db)?;
+    let [other, again_there, back] = carry_across(&fixture, second, &labels)?;
     tx.commit()?;
     attributes::check(&fixture.db)?;
 
     let again = rebuilt(&fixture)?;
     let mut named = BTreeMap::new();
     let mut wrong = Vec::new();
-    for version in [first, second] {
+    for version in [first, second, other, again_there, back] {
         let (captured, rebuilt) = (read(&fixture.catalog, version)?, read(&again, version)?);
         assert_eq!(captured.len(), labels.len());
         assert!(captured.keys().eq(rebuilt.keys()));
@@ -208,6 +322,29 @@ fn a_rebuilt_catalog_reads_as_the_one_that_captured() -> Result<()> {
         Difference::AbsentAccess,
         Difference::AbsentDefault,
     ]));
+    Ok(())
+}
+
+/// A rebuild takes an ACL state of 4 as unknown on an entry that was looked
+/// at otherwise. It is lost on another system as well, not unseen.
+#[test]
+fn an_acl_unknown_without_its_state_is_lost_on_another_system() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let first = fixture.version()?;
+    for (name, directory) in [("file", false), ("directory", true)] {
+        let entry = fixture.found(name, directory, first)?;
+        fixture.db.execute(
+            "UPDATE Entries SET attrs_state=0,acl_state=4,attrs_capture=2,attrs_missing=2,
+                 attrs_system=1,access_acl=3,default_acl=? WHERE entry_id=?",
+            params![if directory { UNKNOWN } else { 0 }, entry],
+        )?;
+    }
+    let other = carry_all(&fixture, "freebsd", false)?;
+    let there = recorded(&fixture.db, other)?;
+    assert_eq!(there.len(), 2);
+    for (name, before) in recorded(&fixture.db, first)? {
+        assert_eq!(there.get(&name), Some(&before.carried_to(3)), "{name}");
+    }
     Ok(())
 }
 

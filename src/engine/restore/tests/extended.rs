@@ -443,6 +443,130 @@ async fn a_revoked_acl_is_not_reissued_for_a_carried_file() -> Result<()> {
     Ok(())
 }
 
+/// The named user 1001 has `named`, which is the mask too, and the owning
+/// group nothing.
+fn closed_to_its_group(owner: u16, named: u16) -> Vec<u8> {
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, mode, id) in [
+        (1u16, owner, u32::MAX),
+        (2, named, 1001),
+        (4, 0, u32::MAX),
+        (16, named, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(mode.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    acl
+}
+
+/// The group bits of a mode with an ACL are its mask. A name carried to
+/// another system has lost the ACL, so nobody gets what only the mask says.
+/// What had none keeps its mode.
+#[tokio::test]
+async fn an_acl_lost_to_another_system_does_not_open_its_mask_to_the_group() -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let fx = backup(1)?;
+    let closed = fx.src.join("closed");
+    for name in ["acl", "noted", "plain"] {
+        fx.put(&format!("closed/{name}"), name.as_bytes())?;
+        fs::set_permissions(closed.join(name), fs::Permissions::from_mode(0o640))?;
+    }
+    for name in ["acl-dir", "default-dir", "plain-dir"] {
+        fs::create_dir(closed.join(name))?;
+        fs::set_permissions(closed.join(name), fs::Permissions::from_mode(0o750))?;
+    }
+    let open = |name| File::open(closed.join(name));
+    set(&open("acl")?, ACCESS, &closed_to_its_group(6, 4))?;
+    set(&open("noted")?, b"user.note", b"of the first system")?;
+    set(&open("acl-dir")?, ACCESS, &closed_to_its_group(7, 5))?;
+    set(&open("default-dir")?, DEFAULT, &closed_to_its_group(7, 5))?;
+    assert_eq!(mode(&closed.join("acl"))?, 0o640);
+    assert_eq!(mode(&closed.join("acl-dir"))?, 0o750);
+    fx.run().await?;
+    db(&fx)?.execute_batch(
+        "UPDATE Versions SET system='freebsd';
+         UPDATE Entries SET attrs_system=3 WHERE attrs_system IS NOT NULL;",
+    )?;
+    fx.catalog()?.check()?;
+
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
+    let result = fx.run().await;
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
+    result?;
+    fx.catalog()?.check()?;
+
+    let recovered = fx.out("recovered");
+    crate::engine::create::make_config_dir(&recovered)?;
+    crate::engine::recover::Recovery::begin(&recovered, "t")?
+        .recover(
+            &escaped_path(fx.dests.first().context("destination")?),
+            None,
+            || Ok(zeroize::Zeroizing::new(fx.phrase.clone())),
+            crate::engine::recover::CONFIRMED,
+        )
+        .await?;
+    // One state speaks for both ACLs in an image: beside the lost default ACL
+    // the access ACL is unknown after a recovery, which is narrower.
+    let mut wrong = Vec::new();
+    let mut reports = Vec::new();
+    for (cfg, default_dir) in [(&fx.cfg, "750"), (&recovered, "700")] {
+        let out = fx.out(&format!("out-{default_dir}"));
+        let report = restore(
+            select(cfg, "t", None, Some(2))?.context("second version")?,
+            fx.words()?,
+            &RestoreOptions {
+                temp_dir: None,
+                into: out.clone(),
+                overwrite: false,
+                wider_modes: false,
+            },
+        )
+        .await?;
+        assert!(report.is_complete(), "{report:#?}");
+        for (name, expected) in [
+            ("acl", "600"),
+            ("acl-dir", "700"),
+            ("default-dir", default_dir),
+            ("noted", "640"),
+            ("plain", "640"),
+            ("plain-dir", "750"),
+        ] {
+            let found = mode(&fx.restored(&out, &format!("closed/{name}")))?;
+            if format!("{found:o}") != expected {
+                wrong.push(format!(
+                    "{}: {name} has {found:o}, not {expected}",
+                    cfg.display()
+                ));
+            }
+        }
+        reports.push(report);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for report in reports {
+        let told = |kind: &str, name: &str| {
+            report
+                .metadata_warnings
+                .iter()
+                .any(|warning| warning.contains(kind) && warning.contains(name))
+        };
+        for (kind, name) in [
+            ("access ACL could not be given", "closed/acl"),
+            ("access ACL could not be given", "closed/acl-dir"),
+            ("default ACL could not be given", "closed/default-dir"),
+            ("the source recorded incomplete attributes", "closed/noted"),
+        ] {
+            assert!(told(kind, name), "{kind}, {name}: {report:#?}");
+        }
+        assert!(!told("", "closed/plain"), "{report:#?}");
+    }
+    assert_eq!(fx.catalog()?.current_missing_attributes()?, 4);
+    Ok(())
+}
+
 #[tokio::test]
 async fn unknown_acl_or_invalid_set_does_not_hold_back_content() -> Result<()> {
     let fx = backup(1)?;

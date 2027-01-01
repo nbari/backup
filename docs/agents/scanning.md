@@ -250,5 +250,8 @@ observation. Linux obtains the birth time and the cache signature from the
 same stat observation. After an owner or group lookup error, a name on
 the active entry can be reused if its numeric ID is unchanged. The version's system identifies the
 metadata's origin. A change of system starts new entry states. Carried
-entries across that boundary retain portable metadata and their content,
-and record platform-specific metadata as omitted.
+entries across that boundary retain portable metadata and their content. Their
+attribute set is dropped. Attributes and ACLs that were recorded or already
+lost are recorded as lost (state 3, and an unknown ACL), so that a restore
+does not give the group the mask of an ACL that is gone. Where nothing was
+lost, the entry is one nobody looked at. File flags are recorded as omitted.

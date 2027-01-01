@@ -1,7 +1,10 @@
 //! Version history and metadata shared by names and restore readers.
 
 use super::{ScanChanges, SqliteCatalog, to_stored};
-use crate::utils::stat::Attributes;
+use crate::utils::{
+    attributes::{INCOMPLETE, RECORDED, REFUSED, UNKNOWN},
+    stat::Attributes,
+};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
@@ -223,6 +226,14 @@ pub(super) fn complete(
     )?)
 }
 
+/// Carry `entry` to `version` as it was backed up last.
+///
+/// Attributes and ACLs mean nothing on another system, so there the entry has
+/// none. Those that were recorded, or lost before, are lost, not unseen: the
+/// group bits of a mode with an access ACL are its mask, and a restore that
+/// takes the entry for one that nobody looked at gives them to the group. What
+/// was observed absent stays so beside a loss. Without a loss the entry is one
+/// that nobody looked at on its new system.
 pub(super) fn carry_entry(
     conn: &Connection,
     version: i64,
@@ -244,17 +255,35 @@ pub(super) fn carry_entry(
                 btime_sec, btime_nsec, CASE WHEN ?3 THEN flags END,
                 CASE WHEN state IN (1, 3) THEN 3 ELSE 2 END, link_group,
                 CASE WHEN ?3 THEN attrs_id END,
-                CASE WHEN ?3 THEN attrs_state ELSE 4 END,
-                CASE WHEN ?3 THEN acl_state ELSE 4 END,
+                CASE WHEN ?3 THEN attrs_state WHEN NOT lost THEN 4
+                     WHEN attrs_state IN (1, 3) THEN 3 ELSE attrs_state END,
+                CASE WHEN ?3 THEN acl_state WHEN NOT lost THEN 4
+                     WHEN acl_lost THEN 3 ELSE acl_state END,
                 CASE WHEN ?3 THEN flags_state ELSE 4 END,
-                CASE WHEN ?3 THEN attrs_capture ELSE 0 END,
-                CASE WHEN ?3 THEN access_acl ELSE 0 END,
-                CASE WHEN ?3 THEN default_acl ELSE 0 END,
-                CASE WHEN ?3 THEN attrs_missing ELSE 0 END,
-                CASE WHEN ?3 THEN attrs_system END
-         FROM Entries WHERE entry_id = ?2",
+                CASE WHEN ?3 THEN attrs_capture WHEN lost THEN ?4 ELSE 0 END,
+                CASE WHEN ?3 THEN access_acl WHEN NOT lost THEN 0
+                     WHEN access_acl >= ?5 THEN ?6 ELSE access_acl END,
+                CASE WHEN ?3 THEN default_acl WHEN NOT lost THEN 0
+                     WHEN default_acl >= ?5 THEN ?6 ELSE default_acl END,
+                CASE WHEN ?3 THEN attrs_missing WHEN lost THEN ?7 ELSE 0 END,
+                CASE WHEN ?3 THEN attrs_system WHEN lost THEN (
+                    SELECT CASE system WHEN 'linux' THEN 1 WHEN 'macos' THEN 2 WHEN 'freebsd' THEN 3 END
+                    FROM Versions WHERE version_id = ?1) END
+         FROM (SELECT *, attrs_state IN (1, 3) OR acl_lost AS lost
+               FROM (SELECT *, acl_state IN (1, 3) OR max(access_acl, default_acl) >= ?5 AS acl_lost
+                     FROM Entries WHERE entry_id = ?2))",
     )?
-    .execute(params![version, entry, same_system])?;
+    .execute(params![
+        version,
+        entry,
+        same_system,
+        INCOMPLETE,
+        RECORDED,
+        UNKNOWN,
+        // The one reason that holds for any loss on any system, and the one
+        // that a rebuilt catalog has.
+        REFUSED
+    ])?;
     // Retain the last observation on this system. A changed signature or an
     // already racy file still needs a read. Cross-system carries require a
     // fresh observation even if the next scan reports the same signature.

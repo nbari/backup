@@ -1009,6 +1009,9 @@ fn text_escapes_control_characters() -> Result<()> {
         shown.contains("\n  Refused delete:     pack: denied\\x0Aby \\x1B[31mthe provider\n"),
         "{shown}"
     );
+    for line in ["\n  Oldest full read:   none\n", "\n  Never read in full: "] {
+        assert!(shown.contains(line), "{line:?} is not in\n{shown}");
+    }
     assert!(
         shown.contains("\nDestination 2: /mnt/b\\x0AX (disk)\n"),
         "{shown}"

@@ -98,6 +98,8 @@ const NAMES: &[Change] = &[
     ("UPDATE Entries SET acl_state=5 WHERE entry_id=1", "Entries", "metadata states"),
     ("UPDATE Entries SET flags_state=1 WHERE entry_id=1", "Entries", "metadata references"),
     ("UPDATE Entries SET attrs_id=1 WHERE entry_id=1", "Entries", "metadata references"),
+    ("UPDATE Entries SET attrs_state=1 WHERE entry_id=1", "Entries", "metadata references"),
+    ("UPDATE Entries SET acl_state=1 WHERE entry_id=1", "Entries", "metadata references"),
     ("UPDATE Entries SET path_id=999 WHERE entry_id=1", "Entries", "live path reference"),
     ("UPDATE Entries SET user_name_id=1 WHERE entry_id=1", "Entries", "live owner name reference"),
     ("UPDATE Entries SET link_group=1 WHERE entry_id=1", "Entries", "live link group reference"),
