@@ -840,6 +840,174 @@ fn pack_exists(backup: &Backup, remote: bool, pack: PackHash) -> Result<bool> {
 }
 
 #[tokio::test]
+async fn locked_barrier_head_can_restore_from_retiring_map() -> Result<()> {
+    use crate::engine::prune::r2_testing::{BUCKET, answers};
+    let _guard = BUCKET.lock().await;
+    answers(|_, _| None);
+    let backup = Backup::with_host(&[true], "cloud")?;
+    let original = backup.seed(&[KEPT, DEAD]).await?;
+    let survivor = backup.seed(&[KEPT]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let db = backup.catalog()?;
+    let id = dest(&db)?.id;
+    {
+        let pass = Pass::new(&backup).await?;
+        pass.clean_catalog(true).await?;
+    }
+    let h = testing::witnesses(&db, id)?.pop().context("barrier head")?;
+    let held = h.name.to_string();
+    let remove = |hash: PackHash| {
+        mock::cloud()
+            .state()
+            .objects
+            .retain(|key, _| !key.ends_with(&hash.to_string()));
+    };
+    remove(survivor);
+    assert_eq!(backup.repair().await?.missing, 0);
+    backup.run().await?;
+    backup.run().await?;
+    answers(move |r, state| state.r2_rule(r, |key| key.ends_with(&held)));
+    backup.prune(None, 0).await.0?;
+    assert!(
+        mock::cloud()
+            .state()
+            .objects
+            .keys()
+            .any(|key| key.ends_with(&original.to_string())),
+        "locked head lost retiring fallback"
+    );
+    let cfg = backup.recover_at(0, Some(h.generation)).await?;
+    backup.assert_kept(&cfg).await
+}
+
+#[tokio::test]
+async fn contradictory_listing_cancels_target_proof() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let hash = backup.history_with_mixed_pack().await?;
+    let db = backup.catalog()?;
+    let id = dest(&db)?.id;
+    let index = crate::db::sqlite::PackListing::new(&db, backup.root.path())?;
+    let len = fs::metadata(backup.path(hash)?)?.len();
+    index.verify_target(id, hash, len)?;
+    index.begin(id)?;
+    index.note(id, hash, 1)?;
+    index.end(id, true)?;
+    assert!(!index.verified_target(id, hash, len)?, "stale target proof");
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_piece_at_an_aged_name_stays() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    backup.history().await?;
+    let db = backup.catalog()?;
+    let at = dest(&db)?;
+    let store = Store::open(at.kind, &at.target, &Namespace::format1(&db.backup_id()?))?
+        .context("bucket")?;
+    let name = store.object_name(&ObjectKey::CatalogPiece(BlobDigest::of(b"original")));
+    let sibling = store.object_name(&ObjectKey::CatalogPiece(BlobDigest::of(b"sibling")));
+    mock::shared()
+        .0
+        .state()
+        .objects
+        .insert(sibling.clone(), b"sibling".to_vec());
+    mock::shared()
+        .0
+        .state()
+        .objects
+        .insert(name.clone(), b"replaced".to_vec());
+    let (result, summary) = backup.prune(None, 0).await;
+    assert!(
+        mock::shared().0.state().objects.contains_key(&name),
+        "replaced piece deleted"
+    );
+    assert!(
+        result.is_err() && format!("{summary:?}").contains(&name),
+        "{summary:?}"
+    );
+    let _second = backup.prune(None, 1).await;
+    assert!(
+        !mock::shared().0.state().objects.contains_key(&sibling),
+        "good piece blocked"
+    );
+    assert_eq!(
+        backup
+            .db()?
+            .query_one("SELECT count(*) FROM Versions", [], |r| r.get::<_, i64>(0))?,
+        1,
+        "later rule blocked"
+    );
+    assert!(mock::shared().0.state().objects.contains_key(&name));
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_pack_bytes_stay_on_disk_and_key_only_bucket() -> Result<()> {
+    let mut kept = Vec::new();
+    for remote in [false, true] {
+        let mixed = Mixed::new(&[remote]).await?;
+        let backup = &mixed.backup;
+        damage(backup, remote, mixed.original, false)?;
+        let (_, summary) = backup.prune(None, 0).await;
+        kept.push((
+            pack_exists(backup, remote, mixed.original)?,
+            format!("{summary:?}").contains(&mixed.original.to_string()),
+        ));
+    }
+    assert_eq!(kept, [(true, true); 2], "kept and named");
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_conflict_does_not_block_a_later_rule() -> Result<()> {
+    for remote in [false, true] {
+        let backup = Backup::new(&[remote])?;
+        let hash = backup.history_with_mixed_pack().await?;
+        backup.stopped(None, 2, Point::AfterMark).await?;
+        damage(&backup, remote, hash, false)?;
+        for last in [0, 1] {
+            let (_, report) = backup.prune(None, last).await;
+            assert!(
+                format!("{report:?}").contains(&hash.to_string()),
+                "{report:?}"
+            );
+            assert!(pack_exists(&backup, remote, hash)?);
+        }
+        assert_eq!(
+            backup.catalog()?.status()?.completed,
+            1,
+            "retirement conflict blocked next mark"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_reads_returned_pack_even_when_metadata_misses_it() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let hash = backup.seed(&[KEPT]).await?;
+    fs::write(backup.src.join("kept"), KEPT)?;
+    backup.run().await?;
+    backup.run().await?;
+    let db = backup.catalog()?;
+    db.record_pack_lost(hash, dest(&db)?.id)?;
+    backup
+        .db()?
+        .execute("INSERT INTO LostChunks SELECT chunk_id,1,1 FROM Chunks", [])?;
+    let name = backup.remote_pack(0, hash)?;
+    mock::shared().0.add_hook(move |r, _| {
+        (r.key == name && r.method == "HEAD").then(|| Reply::error(404, "NoSuchKey").into())
+    });
+    let (result, summary) = backup.prune(None, 0).await;
+    assert!(
+        !db.any_prune_loss()?,
+        "intact returned pack skipped: {result:?} {summary:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_prune_checks_same_length_and_missing_replacements_after_old_heads_go() -> Result<()> {
     for remote in [false, true] {
         for gone in [false, true] {
@@ -1708,6 +1876,34 @@ async fn live_prune_explains_why_a_published_catalog_without_versions_cannot_add
     assert!(disk.destinations.first().context("disk summary")?.reasons.iter()
         .any(|reason| reason.contains("no completed version cannot publish a retained witness")));
     assert!(backup.path(original)?.is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sweep_uses_selection_time() -> Result<()> {
+    use crate::storage::spool::Spooled;
+    let backup = Backup::new(&[false])?;
+    backup.history().await?;
+    let db = backup.catalog()?;
+    let disk = dest(&db)?;
+    let store = Store::open(
+        disk.kind,
+        &disk.target,
+        &Namespace::format1(&db.backup_id()?),
+    )?
+    .context("store")?;
+    let loose = Spooled::of(b"loose piece".to_vec());
+    let key = ObjectKey::CatalogPiece(loose.digest());
+    store.create_spooled(&key, &loose).await?;
+    let future = std::time::SystemTime::now() + std::time::Duration::from_hours(48);
+    crate::engine::prune::live::CLOCK
+        .scope(Arc::new(move || future), backup.prune(None, 0))
+        .await
+        .0?;
+    assert!(
+        store.head(&key).await?.is_none(),
+        "piece older than one day at selection survived"
+    );
     Ok(())
 }
 

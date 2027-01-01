@@ -1779,6 +1779,8 @@ async fn live_prune_keeps_all_packs_on_a_failed_catalog_listing_then_resumes() -
         .lock()
         .map_err(|_| anyhow::anyhow!("request counters"))?
         .clone();
+    let pieces = format!("{}/{}/catalog-pieces/", fx.prefix, fx.namespace);
+    let before = objects(&shared().0, &pieces);
     traffic.deny_pins.store(0, Ordering::Relaxed);
     traffic.deny_packs.store(1, Ordering::Relaxed);
     traffic
@@ -1801,12 +1803,26 @@ async fn live_prune_keeps_all_packs_on_a_failed_catalog_listing_then_resumes() -
         .lock()
         .map_err(|_| anyhow::anyhow!("request counters"))?
         .clone();
-    assert!(!resumed_proof.is_empty());
-    assert!(
-        resumed_proof
-            .iter()
-            .all(|(key, count)| *count == 1 && clean_proof.contains_key(key))
-    );
+    // The first pass could not list pieces. On retry it also reads the
+    // unpinned pieces by hash before deleting them, once each.
+    let retained = retained_reads(&fx)?;
+    assert!(!retained.is_empty());
+    let after = objects(&shared().0, &pieces);
+    for name in before.keys().filter(|name| !after.contains_key(*name)) {
+        assert_eq!(resumed_proof.get(name), Some(&1), "{name}");
+    }
+    for name in retained.keys() {
+        assert!(clean_proof.contains_key(name));
+        assert_eq!(resumed_proof.get(name), Some(&1));
+    }
+    for (name, count) in &resumed_proof {
+        assert_eq!(*count, 1);
+        if !retained.contains_key(name) {
+            assert!(
+                name.contains("/catalog-pieces/") && !shared().0.state().objects.contains_key(name)
+            );
+        }
+    }
     traffic.deny_packs.store(0, Ordering::Relaxed);
     traffic
         .closure_gets
@@ -1821,10 +1837,30 @@ async fn live_prune_keeps_all_packs_on_a_failed_catalog_listing_then_resumes() -
             .closure_gets
             .lock()
             .map_err(|_| anyhow::anyhow!("request counters"))?,
-        resumed_proof
+        retained
     );
     assert_eq!(fx.catalog()?.latest_version()?, Some(3));
     Ok(())
+}
+
+fn retained_reads(fx: &Fixture) -> Result<BTreeMap<String, usize>> {
+    let catalog = fx.catalog()?;
+    let dest = catalog
+        .destinations()?
+        .into_iter()
+        .find(|d| d.target == fx.target)
+        .context("bucket")?;
+    let store = open_store(&dest, &fx.namespace, None)?;
+    let mut retained = BTreeMap::new();
+    for head in crate::engine::prune::testing::witnesses(&catalog, dest.id)? {
+        crate::engine::prune::testing::closure(&catalog, dest.id, head, |key| {
+            if !matches!(key, ObjectKey::Format1Head(_)) {
+                retained.insert(store.object_name(&key), 1);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(retained)
 }
 
 #[tokio::test]

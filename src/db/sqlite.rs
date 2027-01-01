@@ -1252,6 +1252,22 @@ impl SqliteCatalog {
         .map_err(Into::into)
     }
 
+    /// A completed run can stop before it even reserves a publication.
+    /// Only a version absent from the newest acknowledgment needs a new pair.
+    pub(crate) fn prepare_prune_publication(&self, dest: i64) -> Result<()> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "WITH latest AS (SELECT created_gen FROM Versions WHERE completed_at IS NOT NULL
+                            ORDER BY version_id DESC LIMIT 1)
+             UPDATE DestinationAttempts SET prune_barrier_gen=max(prune_barrier_gen,
+                min(?2,(SELECT created_gen FROM latest)))
+             WHERE dest_id=?1 AND (SELECT created_gen FROM latest)>
+                (SELECT acked_gen FROM DestinationState WHERE dest_id=DestinationAttempts.dest_id)",
+            [dest, GENERATION_MAX],
+        )?;
+        Ok(())
+    }
+
     /// A head in the witness gap, a kept seal, or a counted survivor can
     /// require a newer retained pair.
     pub(crate) fn advance_prune_barrier(&self, dest_id: i64, generation: u64) -> Result<()> {
@@ -3311,12 +3327,17 @@ const BEFORE_REMOVAL: &str = "(d.kind != 'detached' AND d.floor_gen > 0
      AND EXISTS (SELECT 1 FROM Format1Removals AS r WHERE coalesce((
          SELECT p.epoch FROM Format1Publications AS p WHERE p.gen = d.floor_gen), 0) < r.epoch))";
 
+// One acknowledgment publishes the change. Only prune needs a second
+// witness before it can delete anything.
+const PUBLICATION_PENDING: &str = "(d.prune_barrier_gen IS NULL OR d.publication_fresh IS NOT 0
+    OR d.acked_gen < d.prune_barrier_gen)";
+
 /// The destinations owed a catalog by [`OWED_GENERATION`] bound as `?1`, by a
 /// retention barrier or by the removal of a recipient.
 fn owed_destinations() -> String {
     format!(
         "SELECT d.dest_id FROM DestinationState AS d
-         WHERE {BARRIER_PENDING}
+         WHERE {PUBLICATION_PENDING}
             OR {BEFORE_REMOVAL}
             OR (?1 IS NOT NULL AND (d.acked_gen < ?1 OR d.publication_fresh = 1))
          ORDER BY d.dest_id"
@@ -6059,7 +6080,19 @@ mod tests {
         catalog.advance_prune_barrier(dest, 2)?;
         for generation in 2..=3 {
             assert!(!catalog.prune_barrier_met(dest)?);
-            assert_eq!(catalog.owed_publication(&[dest])?, [dest]);
+            let owed = generation == 2;
+            assert_eq!(
+                catalog.owed_publication(&[dest])?,
+                Vec::from_iter(owed.then_some(dest))
+            );
+            let status = catalog.status()?;
+            let site = status
+                .destinations
+                .iter()
+                .find(|d| d.dest_id == dest)
+                .context("site")?;
+            assert_eq!(site.publication.owed, owed);
+            assert!(site.publication.prune_barrier_pending);
             credit(&catalog, dest, generation)?;
         }
         assert!(catalog.prune_barrier_met(dest)?);
@@ -6934,6 +6967,7 @@ mod tests {
         assert_eq!(held(&catalog, v1)?, vec![false, true]);
         assert_eq!(sealed(&catalog, v1)?, vec![false, true]);
         assert_eq!(generations(&catalog)?, (GENERATION_MAX, GENERATION_MAX + 1));
+        assert!(!catalog.prune_barrier_met(a)?);
 
         // A version made now needs a generation no destination can have.
         let v2 = scan(&catalog, &[(b"/b/x", "h")])?;

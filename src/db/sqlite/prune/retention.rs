@@ -330,6 +330,13 @@ impl RetentionMark {
         let latest = check_snapshot(&tx, self.data_version)?;
         proof::recheck(&tx)?;
 
+        {
+            let mut q = tx.prepare("SELECT dest_id,pack_id FROM mark.Damaged")?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                SqliteCatalog::lose_copy(&tx, row.get(1)?, row.get(0)?)?;
+            }
+        }
         let held = proof::apply(&tx)?;
         let changed = sweep::history(&tx)? | sweep::unreferenced(&tx)? | held;
         let retiring: bool =

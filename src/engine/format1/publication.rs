@@ -387,7 +387,8 @@ impl Publish<'_> {
                         let base = writer.catalog().db_path().parent();
                         let base = base.context("Catalog has no directory")?;
                         let reader = ReadCredential::Writer(credential);
-                        match Box::pin(destination.manifest_pieces(&head, reader, base)).await? {
+                        let read = destination.manifest_pieces(&head, reader, base, None);
+                        match Box::pin(read).await? {
                             Some(pieces) => {
                                 writer.adopt_head(
                                     id,

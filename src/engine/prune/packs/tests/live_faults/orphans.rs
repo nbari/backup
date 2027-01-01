@@ -35,6 +35,66 @@ async fn two_disks() -> Result<(Backup, PackHash)> {
     Ok((backup, hash))
 }
 
+#[tokio::test]
+async fn unlisted_orphan_waits_for_exact_lookup_at_other_site() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    fs::write(backup.src.join("old"), DEAD)?;
+    backup.run().await?;
+    backup.run().await?;
+    let hash = backup.db()?.query_one("SELECT hash FROM Packs", [], |r| {
+        Ok(PackHash::from_bytes(r.get(0)?))
+    })?;
+    expire(&backup).await?;
+    let db = backup.catalog()?;
+    for dest in db.destinations()? {
+        db.record_pack_lost(hash, dest.id)?;
+    }
+    let name = backup.remote_pack(1, hash)?;
+    mock::shared()
+        .0
+        .state()
+        .objects
+        .remove(&name)
+        .context("bucket copy")?;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let denied = attempts.clone();
+    mock::shared().0.add_hook(move |r, _| {
+        (r.key == name && r.method == "HEAD" && denied.fetch_add(1, Relaxed) < 100)
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    backup.prune(None, 1).await.0?;
+    assert!(!backup.path(hash)?.exists());
+    assert_eq!(preview_orphans(&backup)?, 1, "map freed on listing alone");
+    assert!(attempts.swap(100, Relaxed) > 0);
+    backup.prune(None, 1).await.0?;
+    assert_eq!(preview_orphans(&backup)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unresolved_orphan_keeps_map_in_both_disk_orders() -> Result<()> {
+    let mut maps = Vec::new();
+    for index in 0..2 {
+        let (backup, hash) = two_disks().await?;
+        expire(&backup).await?;
+        let db = backup.catalog()?;
+        for dest in db.destinations()? {
+            db.record_pack_lost(hash, dest.id)?;
+        }
+        let path = pack_path(Path::new(backup.targets.get(index).context("disk")?), hash)?;
+        fs::write(&path, b"short")?;
+        backup.prune(None, 1).await.0?;
+        assert_eq!(fs::read(path)?, b"short");
+        maps.push(backup.db()?.query_one(
+            "SELECT count(*) FROM Packs WHERE orphaned=1 AND hash=?",
+            [hash.as_bytes().as_slice()],
+            |r| r.get::<_, i64>(0),
+        )?);
+    }
+    assert_eq!(maps, [1, 1], "unresolved orphan maps");
+    Ok(())
+}
+
 async fn expire(backup: &Backup) -> Result<()> {
     fs::remove_file(backup.src.join("old"))?;
     backup.run().await?;
@@ -485,7 +545,11 @@ async fn live_prune_resumes_an_orphan_retirement_with_fresh_proof() -> Result<()
     let catalog = backup.catalog()?;
     assert_eq!(orphan_state(&backup, original)?, (false, 1));
     assert_eq!(state(&catalog, original)?.0, "retiring");
-    assert_eq!(orphan_reads.load(Relaxed), 0);
+    assert_eq!(
+        orphan_reads.load(Relaxed),
+        1,
+        "check once before retirement"
+    );
     let generations: (i64, i64, i64) = backup.db()?.query_row(
         "SELECT recorded_gen, retired_gen, prune_barrier_gen FROM PackCopies
          JOIN Packs USING (pack_id) JOIN DestinationState USING (dest_id) WHERE hash = ?1",
@@ -509,7 +573,11 @@ async fn live_prune_resumes_an_orphan_retirement_with_fresh_proof() -> Result<()
         reads.load(Relaxed) > 0,
         "retry skipped the counted survivor"
     );
-    assert_eq!(orphan_reads.load(Relaxed), 0);
+    assert_eq!(
+        orphan_reads.load(Relaxed),
+        2,
+        "restart needs its own target proof"
+    );
     assert!(!pack_exists(&backup, true, original)?);
     reclaimed(&catalog, original)?;
     Box::pin(backup.assert_kept(&Box::pin(backup.recover_at(0, None)).await?)).await

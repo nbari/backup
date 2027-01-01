@@ -29,19 +29,20 @@ a confirmation terminal. For a script, use `--yes` after reviewing the policy
 with `--dry-run`. Declining the prompt exits 1. Any retention warning still
 needs a matching `--allow-large N`.
 
-After a change of the writer term (a removed co-owner, or a recovery with the
-founding words) prune needs the recovery words until the destination has two
-publications of the new term: run the backup twice, or prune once at a
-terminal. A prune that needs the words and cannot ask for them deletes no old
+After founder recovery, a scripted prune may stop until you run
+`backup prune NAME` once at a terminal with the 24 recovery words.
+Recovery and removal of a co-owner change the writer term. Prune needs
+the words to open catalogs of an earlier term.
+A prune that needs the words and cannot ask for them deletes no old
 catalogs there, says so and exits 1. One that removes versions publishes
 the catalog itself, and may need no words.
 
-After a recovery from another destination, an R2 bucket can hold an old catalog
+After a recovery from another destination, any disk or bucket can hold an old catalog
 whose contents the recovered record does not list. Prune then needs the words
-for it, also after two publications. Once the lock of that catalog has ended,
-one prune at a terminal is enough: it removes the catalog. While a lock keeps
-it, every prune that has to prove it needs the words again. Without them no old
-catalog goes there, and no pack anywhere.
+for it, also after two publications. Prune records the verified manifest
+and piece list before deleting a sibling. Keep the words available while
+the lock lasts: prune can need them to open that catalog and protect its packs.
+If it cannot prove the catalog, no old catalog goes there, and no pack anywhere.
 
 Live JSON includes `selection` once it has a preview, with
 `removed_versions`, `oldest_kept_version`, `estimated_pack_bytes_freed_sum`
@@ -52,7 +53,10 @@ the newest whole-reading `version` the selection would remove.
 
 Live prune locks the backup, reviews the retention selection, and checks
 every destination's marker and latest head. It proves kept pack content
-and deletion rights before making changes. It needs the writer file `NAME.writer`: if that is
+and deletion rights before applying a retention rule. **Before asking for
+confirmation**, prune can already publish a returned copy or the catalogs
+needed to confirm an accepted loss. Declining leaves those publications in
+place, including any lock on them. It needs the writer file `NAME.writer`: if that is
 missing, prune asks for the recovery words at the terminal and makes it again. It settles stopped pack writes,
 publications and earlier prune work before applying a new policy. Each
 destination must have enough checked data for the versions to keep. If
@@ -75,15 +79,21 @@ newer writer stops the prune at every destination.
 A recorded accepted loss applies here only if the chunk is listed in the
 current catalog **and both acknowledged retained heads** at this destination.
 It does not authorize deleting any pack that may contain the chunk. A failed
-read or a disk that is away is never an accepted loss.
+read or a disk that is away is never an accepted loss. If an accepted loss
+has reached one catalog, ordinary publication is complete. Prune makes
+the second publication it needs before deleting anything.
 
 Before the first delete at a destination, of a catalog object or of a pack,
 prune needs a listing from this invocation that shows a counted pack, at its
-exact size, for everything the kept versions need there. This holds for new
+exact size, for everything the kept versions need there. Each of the two
+newest catalogs must itself name a usable location for every live chunk.
+A replacement can be on record beside an unreadable original of the
+right size. If a catalog needs the replacement map, prune publishes
+covering catalogs and checks again before deleting anything there. This holds for new
 deletes and for those an earlier prune left, with and without `--sizes-only`.
 It takes one listing per destination and reads no pack; a listing that prune
 already made is used again, but not when prune repeats its cleanup after
-another publication. If a pack is missing or has another size, prune
+another publication. If a needed chunk has no counted location of the right size, prune
 deletes nothing at that destination and no pack anywhere, and shows the
 affected versions and paths. A copy goes off record only when the destination
 confirms that it is gone. If the listing fails, everything stays as it is, on
@@ -100,15 +110,41 @@ retained or pending catalog needs once it can account for all remaining
 heads. Before deleting a retiring pack, it reads back and checks the
 surviving data needed from that pack at the same destination. Both retained
 catalogs there must describe surviving copies the backup counts as held.
-Prune keeps a pack when it cannot prove the survivors. Right before it deletes
-packs, both retained catalogs must still be there. If the pack deletes at one
+An older catalog kept by a lock keeps its packs **at every destination**,
+including disks. Prune protects every pack the catalog counts for live data.
+If none of those packs is on record any more for a chunk, it protects every
+location that catalog knows for the chunk. A listing alone cannot show
+that the copy in the bucket is readable.
+
+Removing a destination from the backup ends this protection for its catalogs.
+Even if a lock keeps them there, they may need packs that prune can now
+free elsewhere.
+An unexpected refusal stops head cleanup.
+If a disk refuses the unlink again or a plain or versioned bucket
+denies access again, prune checks and protects that head’s catalog
+and packs before continuing. Check the named
+object and delete permissions. Before each pack request or disk unlink,
+prune checks the names and sizes of the surviving packs it needs, then
+checks the writer and the publication line again. A pack can still change
+after the final check. If the pack deletes at one
 destination fail or are refused, the destinations after it keep their packs
 until the next prune; what is already deleted is still reported. A stopped first run
 with no completed version or catalog head can leave packs with nothing to
 preserve. Prune checks that there is no history or head before
 reclaiming them. It syncs a record of every deletion intent before sending
 the delete. `run` and `verify --repair` never delete packs, heads, manifests
-or catalog pieces.
+or catalog pieces. If a key-only pack delete went unanswered, the request
+can still arrive after a retry succeeds. The catalog keeps that name
+out of the copy count even if the bytes return. Keep the working catalog:
+a recovered catalog does not have the local journal of unanswered requests.
+
+An unreadable or changed deletion target stays in place. This includes
+a pack or old catalog object whose version information cannot be read.
+Prune names it
+and continues with independent objects and later policies. Check access
+and inspect the named object. Repair can replace missing live data, but
+does not remove conflicting bytes. Do not remove them by hand until you
+have checked that nothing you need depends on them.
 
 ## Retention rules
 
@@ -470,30 +506,32 @@ of the delete reply. For a version delete, prune accepts the single
 Neither proves removal. A future date or legal hold parks the attempt. A hold
 takes precedence: there is no retry date for that object while the hold is
 in force. Run prune again after expiry or release; it checks again, never bypasses.
-A waiting head holds back its catalog sweep and pack cleanup at every site.
-Repeat the same policy at the reported recheck time. If the only work
-was unsent dated deletes and the pack cleanup prune recorded as waiting
-on those heads, the pass that finishes it also applies the policy. This
-includes packs waiting on a disk or another bucket. R2 locks do not
-prevent that selection if the only deletes still pending are the exact
-ones R2 refused because of a lock on this pass. A stopped mark or a
-previously dispatched delete can still require a separate pass. If prune
-says the policy was not applied, repeat it.
+A waiting head protects its catalog there and its packs at every destination.
+Prune can still sweep unrelated catalogs, reclaim other packs and apply
+the next policy. Keep the daily schedule even when each run creates
+new locked heads. A pack can stay longer than its own lock if newer
+locked catalogs still name live data in it. A stopped mark or a
+previously dispatched delete can still require a separate pass. A disk pack
+kept for a bucket lock has no lock date of its own. After expiry, prune can
+finish that cleanup and exit 1 with the policy pending. Repeat the command
+to apply the policy.
 
-If you release a legal hold after the version's retention date, the first
-prune after release settles the delete but exits 1 with `Retention pending
-(apply the policy in a later invocation after earlier work settles)`.
-Repeat the same command. The next pass applies the policy.
+A legal hold still gives exit 1. Check the named object and the reported
+version count. If prune reports a pending policy after a release, repeat
+the command to apply it.
 
 A `null` ID (for example, an object from before versioning), a delete marker
 or extra versions can hide originals or incident evidence. **Prune never
 clears ambiguous history.** Inspect the named versions off-host before
-deciding what to keep. An unresolved retiring pack holds back new retention.
+deciding what to keep. Ambiguous version history at a retiring pack
+holds back new retention.
 Once all versions and markers at that pack name have been removed by hand,
 the next prune can settle confirmed absence without sending a delete or
 claiming removed bytes. If prune already sent a versioned delete, it counts
 the pack and bytes when it confirms removal, even on a later run.
-A failed read is not absence: retry the check.
+A failed read is not absence: retry the check. If the provider never
+confirms a canary delete, finding the canary gone does not prove delete
+access. Prune needs a new challenge and a confirmed answer.
 
 For a permanently ineligible parked attempt, use the numbers in the report:
 
@@ -517,7 +555,7 @@ rechecked, refused ones included, but not canaries, dated waits or known
 bucket locks. Those that need attention first are in `blockers`.
 An ordinary pending confirmation is not a refusal. A delete that ends
 uncertain gives exit 1 and is rechecked on the next prune. A prune that a
-canary or a dated head holds back can exit 0 before it rechecks one, and so
+canary holds back can exit 0 before it rechecks one, and so
 can `--abandon-delete` for another attempt: the count then stays above 0.
 A legal hold, denial, failed proof or ambiguous name also gives exit 1
 alongside any dated waits.
@@ -529,13 +567,15 @@ backup health.
 prune key. It compared version IDs before and after, found no new delete
 marker, ran `verify --deep`, then recovered and restored the kept version
 from the bucket alone. A held pack stayed while another was removed. A
-held older head kept retiring packs on both disk and S3. Each hold gave
+held older head kept the one pack it names, in the bucket and on a disk,
+while the next pack was removed at both. Each hold gave
 exit 1. Releasing it before the GOVERNANCE date gave exit 0 and the exact
 retry time. After expiry the same `--keep-last 1` command finished cleanup
-and applied the policy in one pass. In a separate backup, a head's hold
-outlasted its date. The first pass after release removed the head and
-exited 1 with `Retention pending`. Repeating `--keep-last 1 --keep-within 3m`
-expired two versions and exited 0. A denied
+and applied the policy in one pass. With a disk beside the bucket the first
+pass finished the cleanup and exited 1 with `Retention pending`, and the
+repeat exited 0. In a separate backup, a head's hold outlasted its date.
+The first pass after release removed the head, and `--keep-last 1
+--keep-within 3m` expired two versions in the same pass. A denied
 preflight and the reinstated head in the incident drill each left versions,
 delete markers, uploads and the catalog unchanged.
 
@@ -683,11 +723,10 @@ when it refuses a delete, so prune first checks the stored objects of every
 older catalog there. If one is missing or damaged, no old catalog is deleted
 at that bucket and prune exits `1`. Keep the same command
 on your schedule, for example `backup prune mybackup --yes --keep-last 7`.
-Each prune retries earlier deletes first. If only R2 had earlier work,
-prune can then apply the policy even if the rule still protects some
-objects. Those locks alone give exit `0`. If a disk or another S3 provider
-also had earlier work, prune settles it and asks you to run the policy
-again (exit `1`). A locked canary, a denied or unacknowledged delete or
+Each prune retries earlier deletes first. Prune can apply the policy even when
+R2 locks and dated heads at another bucket still protect some objects.
+Those waits alone give exit `0`. A stopped delete can require another
+invocation after settlement. A locked canary, a denied or unacknowledged delete or
 a failed proof also gives exit `1`. Space returns when a prune confirms
 deletion after the lock expires or the rule is lifted.
 
@@ -718,6 +757,7 @@ Each later admission retries cleanup of the leftovers; lifecycle rules
 do not override a lock. A locked canary means prune cannot prove
 deletion there. It reports the name, keeps its journal and defers a new
 retention policy, but independent cleanup elsewhere can proceed. Narrow the
-rule before retrying: even a short retention can lock every new canary.
+rule to cover only `<prefix>/` and leave `<prefix>.tmp/` outside it.
+Even a short retention can lock every new canary.
 A locked canary, a denied delete or a failed proof means status `1`, even
 if other deletes were deferred only by an archival lock.

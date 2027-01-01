@@ -62,6 +62,8 @@ prepare_case() {
 # expires versions adds a barrier, heads 4 and 5.
 # Young catalog objects, the destination marker, probes and the third
 # pack must keep their original IDs. Nothing may add a delete marker.
+# A first head that stays keeps the one pack it names, here and on the
+# disk. The second pack goes with the heads that named it.
 inventory() {
   local state="$1" probes="$2" expected="$dir/expected"
   versions "$root/" | sort >"$dir/after"
@@ -77,11 +79,9 @@ inventory() {
     { print }
     END { if (seen + 0 != want) exit 1 }
   ' "$dir/added" >"$dir/added-archival" || fail "$dir ($state): wrong number of temporary probes"
-  if [[ "$state" == late || "$state" == pending ]]; then
-    # No mark has expired a version yet. Only the released head may go.
-    awk -v state="$state" -v head="$term_directory/00000000000000000001" 'state == "late" || $1 != head' \
-      "$dir/before" >"$expected"
-    comm -12 "$dir/before" "$dir/after" | diff "$expected" - ||
+  if [[ "$state" == late ]]; then
+    # No mark has expired a version yet and the head is held: all stays.
+    comm -12 "$dir/before" "$dir/after" | diff "$dir/before" - ||
       fail "$dir ($state): unexpected head cleanup"
     [[ ! -s "$dir/added-archival" ]] || fail "$dir ($state): unexpected new objects"
     no_uploads
@@ -91,7 +91,7 @@ inventory() {
   case "$state" in
     head)
       grep -F "$term_directory/00000000000000000001 " "$dir/before" >>"$expected"
-      cat "$dir/packs-3" >>"$expected" ;;
+      cat "$dir/new-1" "$dir/new-3" >>"$expected" ;;
     hold|timed) cat "$dir/new-1" "$dir/new-3" >>"$expected" ;;
     settled) cat "$dir/new-3" >>"$expected" ;;
   esac
@@ -126,7 +126,7 @@ check_restore() {
 
 disk_packs() {
   find "$dir/disk" -type f -path '*/packs/*' -printf '%f\n' | sort >"$dir/on-disk"
-  cut -d' ' -f1 "$dir/$1" | awk -F/ '{print $NF}' | sort | diff - "$dir/on-disk" ||
+  (cd "$dir" && cat "$@") | cut -d' ' -f1 | awk -F/ '{print $NF}' | sort | diff - "$dir/on-disk" ||
     fail "disk does not hold the expected packs"
 }
 
@@ -192,11 +192,17 @@ prune_case() {
     canary) grep -qF 'waiting for canary' "$dir/log" ;;
     recent) grep -qFx 'Removed 0 version(s).' "$dir/log" ;;
     mark|held) grep -qFx 'Removed 2 version(s).' "$dir/log" ;;
-    released) grep -qF 'Retention policy not applied.' "$dir/log" ;;
     pending)
       grep -qFx 'Removed 0 version(s).' "$dir/log" &&
         ! grep -qFx 'Checking and applying the retention policy' "$dir/log" ;;
-    apply|settle)
+    clean)
+      grep -qF 'Nothing to reclaim' "$dir/log" &&
+        grep -qFx 'Removed 0 version(s).' "$dir/log" &&
+        ! grep -qF 'Retention policy not applied.' "$dir/log" ;;
+    # A head that only waits for its date does not hold back the next rule.
+    # After the release of a pack the date is read first: repeat for the rule.
+    released) grep -qF 'Retention policy not applied.' "$dir/log" ;;
+    apply|settle|dated)
       local removed=0
       if [[ "$phase" == apply ]]; then removed=2; fi
       grep -qFx 'Checking and applying the retention policy' "$dir/log" &&
@@ -258,15 +264,15 @@ exercise_prune() {
         inventory "$name" 1
         if [[ "$name" == head ]]; then
           grep -qF 'Pending heads at' "$dir/log" || fail "$(cat "$dir/log")"
-          disk_packs packs-3
+          disk_packs new-1 new-3
         fi
         legal_hold OFF
-        before_expiry released ;;
+        if [[ "$name" == head ]]; then before_expiry dated; else before_expiry released; fi ;;
       timed) before_expiry mark ;;
     esac
     grep -qFx "  Earliest recheck at $target/${name}: $retry" "$dir/log" || fail "$(cat "$dir/log")"
     inventory "$name" 1
-    if [[ "$name" == head ]]; then disk_packs packs-3; fi
+    if [[ "$name" == head ]]; then disk_packs new-1 new-3; fi
   done
   echo "test-s3-protected: dated window: smallest margin ${min_margin}s before the date (needs more than ${prune_timeout}s)"
   wait_until "$retry"
@@ -277,9 +283,12 @@ exercise_prune() {
       late)
         fixture="$dir/hold"
         legal_hold OFF
-        prune_case pending
-        inventory pending 1
         prune_case apply ;;
+      head)
+        # The disk pack had no date of its own: first finish that cleanup.
+        prune_case pending
+        inventory settled 1
+        prune_case clean ;;
       *) prune_case settle ;;
     esac
     if [[ "$name" == head ]]; then disk_packs new-3; fi

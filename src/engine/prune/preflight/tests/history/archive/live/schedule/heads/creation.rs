@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn locked_r2_defers_then_catches_up_after_a_head_wait_without_retiring_packs() -> Result<()> {
+async fn locked_r2_keeps_applying_policy_beside_dated_heads() -> Result<()> {
     let _guard = r2::BUCKET.lock().await;
     let fx = Box::pin(r2_fixture(true)).await?;
     let mut dates = BTreeMap::new();
@@ -14,8 +14,8 @@ async fn locked_r2_defers_then_catches_up_after_a_head_wait_without_retiring_pac
     for (at, keep, expired, remaining) in [
         (0, "2", 1, 2),
         (301, "1", 1, 1),
-        (400, "2", 0, 3),
-        (701, "1", 2, 1),
+        (400, "2", 1, 2),
+        (701, "1", 1, 1),
         (801, "1", 0, 1),
         (1001, "1", 0, 1),
     ] {
@@ -41,24 +41,15 @@ async fn locked_r2_defers_then_catches_up_after_a_head_wait_without_retiring_pac
                 && bad.load(Ordering::Relaxed) == 0,
             "t={at}: {doc}"
         );
-        if at == 400 || at == 701 {
-            // A head-only wait can also qualify as an ordinary dated
-            // wait. Check the one-use hint separately from the policy.
-            let hint: bool = rusqlite::Connection::open(fx.config.join("t.db"))?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM Config WHERE name = 'prune_dated_head_wait')",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(hint, at == 400, "t={at}: {doc}");
-        }
         if at == 400 {
             // The heads created at 301 are still protected.
             assert!(
-                doc.pointer("/summary/selection_deferred") == Some(&Value::Bool(true))
+                doc.pointer("/summary/selection_deferred") == Some(&Value::Bool(false))
                     && destination(&doc)["waiting_for_heads"] == true
                     && destination(&doc)["earliest_retry"] == NOW + 601
                     && site(&doc)["locked_count"].as_u64().is_some_and(|n| n != 0)
-                    && retiring_here(&fx)? == 0,
+                    && retiring_here(&fx)? == 3
+                    && retiring(&fx)?.len() == 6,
                 "t={at}: {doc}"
             );
         }

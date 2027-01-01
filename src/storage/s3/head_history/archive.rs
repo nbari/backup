@@ -123,6 +123,14 @@ impl S3Store {
             bail!(err);
         }
         ensure!(
+            matches!(current.status, 200 | 404),
+            self.error(
+                Op::Head,
+                key,
+                Kind::Protocol("cannot read current version metadata")
+            )
+        );
+        ensure!(
             !current.headers.contains_key("x-amz-delete-marker")
                 && current.headers.get("x-amz-version-id") == found.as_ref().map(|v| &v.id),
             "current version disagrees with history"
@@ -246,6 +254,9 @@ impl S3Store {
         let response = tokio::time::timeout(Duration::from_mins(5), send)
             .await?
             .map_err(|e| self.error(Op::Delete, key, Kind::of_denial(&e)))?;
+        if response.status() == StatusCode::FORBIDDEN {
+            return Err(super::VersionDeleteRefused.into());
+        }
         let headers = response.headers();
         ensure!(
             response.status() == StatusCode::NO_CONTENT

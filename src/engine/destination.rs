@@ -155,7 +155,7 @@ pub(super) fn on_a_thread<T: Send>(
 }
 
 /// The markers an enrollment wrote, each with its location and store.
-pub(crate) struct Written(Vec<(String, Store)>);
+pub(crate) struct Written(Vec<(String, Store, Vec<u8>)>);
 
 impl Written {
     /// Take the markers back, as far as they can be, after `err`: they are of
@@ -166,7 +166,7 @@ impl Written {
             return err;
         }
         let left = on_a_thread(async { Ok(take_back(&self.0).await) })
-            .unwrap_or_else(|_| self.0.iter().map(|(target, _)| target.clone()).collect());
+            .unwrap_or_else(|_| self.0.iter().map(|(target, ..)| target.clone()).collect());
         left_markers(err, &left)
     }
 }
@@ -174,10 +174,14 @@ impl Written {
 /// Delete the markers at `written`: the labels of those that are left. A
 /// marker at a bucket is never deleted: backup does not read versioning, and
 /// cannot tell that a delete would not leave a delete marker behind.
-async fn take_back(written: &[(String, Store)]) -> Vec<String> {
+async fn take_back(written: &[(String, Store, Vec<u8>)]) -> Vec<String> {
     let mut left = Vec::new();
-    for (target, store) in written {
-        if matches!(store, Store::S3(_)) || store.delete(&ObjectKey::Format1Marker).await.is_err() {
+    for (target, store, expected) in written {
+        let key = ObjectKey::Format1Marker;
+        if matches!(store, Store::S3(_))
+            || !matches!(store.get_whole(&key,MARKER_LEN as u64).await,Ok(bytes) if &bytes==expected)
+            || store.delete_batch(&[key]).await.is_err()
+        {
             left.push(target.clone());
         }
     }
@@ -251,7 +255,7 @@ async fn enroll_all(
         .map(|kept| (kept.label.clone(), Some(kept.give_up.as_str()), kept.ident))
         .collect();
     let mut enrolled = Enrollment::default();
-    let mut written: Vec<(String, Store)> = Vec::new();
+    let mut written = Vec::new();
     let mut failed = None;
     for (target, (store, existing)) in made {
         let (ident, wrote) = match enroll_one(&store, identity, existing).await {
@@ -262,8 +266,8 @@ async fn enroll_all(
             }
         };
         enrolled.warnings.extend(probe_warning(&store));
-        if wrote {
-            written.push((marker_location(&target, &store), store));
+        if let Some(bytes) = wrote {
+            written.push((marker_location(&target, &store), store, bytes));
         }
         if let Some((other, give_up, _)) = known.iter().find(|(_, _, known)| *known == ident) {
             let moved = give_up.map_or_else(String::new, |give_up| {
@@ -308,7 +312,7 @@ async fn enroll_one(
     store: &Store,
     identity: &FounderIdentity,
     existing: Option<([u8; 16], Vec<u8>)>,
-) -> Result<([u8; 16], bool)> {
+) -> Result<([u8; 16], Option<Vec<u8>>)> {
     // Before anything is written there: a place that would let a create write
     // over what is there is no destination.
     store.prove_create_only().await?;
@@ -318,7 +322,7 @@ async fn enroll_one(
         store
             .create_spooled(&ObjectKey::Format1Marker, &Spooled::of(bytes))
             .await?;
-        return Ok((ident, false));
+        return Ok((ident, None));
     }
 
     if !store.format1_entries("heads", None, 1).await?.is_empty()
@@ -337,11 +341,9 @@ async fn enroll_one(
         ));
     }
     let ident = crate::format1::random::destination_id()?;
+    let bytes = Marker::new(ident, identity.clone()).encode().to_vec();
     let result = store
-        .create_spooled(
-            &ObjectKey::Format1Marker,
-            &Spooled::of(Marker::new(ident, identity.clone()).encode().to_vec()),
-        )
+        .create_spooled(&ObjectKey::Format1Marker, &Spooled::of(bytes.clone()))
         .await;
     // A failed response does not establish absence. Unlike confirmed
     // writes, this attempt must never enter disk rollback.
@@ -354,7 +356,7 @@ async fn enroll_one(
         }
         return Err(err);
     }
-    Ok((ident.as_bytes().try_into()?, true))
+    Ok((ident.as_bytes().try_into()?, Some(bytes)))
 }
 
 async fn existing_marker(
@@ -984,6 +986,64 @@ mod tests {
         };
         assert!(identified_store(&err).is_none());
 
+        Ok(())
+    }
+
+    #[test]
+    fn marker_rollback_compares_bytes_and_syncs() -> Result<()> {
+        let fx = Fixture::new()?;
+        let namespace = Namespace::format1(&fx.catalog()?.backup_id()?);
+        let disk = fx.tmp.path().join("rollback");
+        let target = disk.to_str().context("target")?.to_owned();
+        let made = crate::engine::create::make_destination_directories(
+            &fx.cfg,
+            [&target],
+            &[],
+            &namespace,
+        )?;
+        let (_, written) = enroll_written(
+            made,
+            &fx.identity()?,
+            &[],
+            &Retentions::default(),
+            OnFailure::Keep,
+        )?;
+        let dir = disk.join(namespace.as_str());
+        let path = dir.join("destination");
+        let mut bytes = fs::read(&path)?;
+        *bytes.last_mut().context("marker")? ^= 1;
+        fs::write(&path, &bytes)?;
+        let error = written.taken_back(anyhow!("failed"));
+        assert!(path.exists(), "rollback removed replacement: {error:#}");
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn marker_rollback_syncs_removal() -> Result<()> {
+        use crate::storage::local::directory_syncs;
+        let fx = Fixture::new()?;
+        let namespace = Namespace::format1(&fx.catalog()?.backup_id()?);
+        let disk = fx.tmp.path().join("rollback");
+        let target = disk.to_str().context("target")?.to_owned();
+        let made = crate::engine::create::make_destination_directories(
+            &fx.cfg,
+            [&target],
+            &[],
+            &namespace,
+        )?;
+        let (_, written) = enroll_written(
+            made,
+            &fx.identity()?,
+            &[],
+            &Retentions::default(),
+            OnFailure::Keep,
+        )?;
+        let dir = disk.join(namespace.as_str());
+        let before = directory_syncs(&dir);
+        let error = written.taken_back(anyhow!("failed"));
+        assert!(!dir.join("destination").exists(), "{error:#}");
+        assert!(directory_syncs(&dir) > before, "rollback did not sync");
         Ok(())
     }
 

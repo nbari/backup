@@ -18,6 +18,7 @@ use std::{collections::HashSet, ops::Range};
 
 #[derive(Default)]
 pub(crate) struct Gathered {
+    pub(crate) verified_whole: bool,
     pub(crate) builder: Option<Repack>,
     pub(crate) ready: Vec<Repacked>,
     pub(crate) chunks: HashSet<ChunkHash>,
@@ -247,6 +248,7 @@ async fn read_whole(
 ) -> Result<BlobCopy<()>> {
     match read_pack(store, source.hash, source.len, scratch).await? {
         BlobCopy::Blob(spool) => {
+            gathered.verified_whole = true;
             gathered.append_from(entries, spool, 0, scratch).await?;
             Ok(BlobCopy::Blob(()))
         }

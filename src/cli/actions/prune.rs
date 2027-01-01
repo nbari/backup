@@ -347,7 +347,7 @@ fn print_destination(at: &prune::DestinationSummary, output: &mut impl Write) ->
     if at.waiting_for_heads {
         writeln!(
             output,
-            "  Pending heads at {label} hold back the catalog sweep there and pack deletion everywhere."
+            "  Pending heads at {label} keep their catalog objects and packs until removal is confirmed."
         )?;
     }
     if !at.delete_samples.is_empty() {
@@ -619,6 +619,27 @@ mod tests {
     };
     use anyhow::Context;
     use std::{fs, path::Path};
+
+    #[test]
+    fn pending_heads_do_not_claim_a_global_stop() -> Result<()> {
+        let mut output = Vec::new();
+        print_destination(
+            &prune::DestinationSummary {
+                label: "remote".into(),
+                waiting_for_heads: true,
+                locked_heads: 1,
+                packs: 2,
+                ..Default::default()
+            },
+            &mut output,
+        )?;
+        let text = String::from_utf8(output)?;
+        assert!(
+            text.contains("Pending heads at remote") && !text.contains("pack deletion everywhere"),
+            "{text}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn destination_counts_rechecks_apart_from_confirmations_and_blockers() -> Result<()> {

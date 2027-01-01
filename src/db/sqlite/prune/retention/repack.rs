@@ -341,7 +341,7 @@ fn charge_allowance(conn: &Connection, limits: &RepackLimits) -> Result<()> {
     Ok(())
 }
 
-fn pack(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<PackToCheck> {
+pub(super) fn pack(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<PackToCheck> {
     Ok(PackToCheck {
         id: row.get(column)?,
         hash: PackHash::from_bytes(row.get(column + 1)?),

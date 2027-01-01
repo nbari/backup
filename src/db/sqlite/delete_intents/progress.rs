@@ -128,7 +128,7 @@ impl SqliteCatalog {
         Ok(())
     }
 
-    pub(super) fn pending_delete(
+    pub(crate) fn pending_delete(
         &self,
         ident: [u8; 16],
         kind: &str,

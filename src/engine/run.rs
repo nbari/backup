@@ -778,37 +778,17 @@ fn prepare_run_catalog(
     Ok(preview)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "The scan and pack handoff follow the writer's transaction order"
-)]
-async fn scan_and_store(
-    mut ctx: ScanCtx<'_>,
+async fn prepare_scan(
+    ctx: &mut ScanCtx<'_>,
     scratch: &Scratch,
     temp: &Path,
-    (dry_run, allow_absent): (bool, bool),
+    allow_absent: bool,
     nothing_to_let_go: &[PathBuf],
     warnings: RunWarnings<'_>,
     report: &mut RunBackupResult,
-) -> Result<()> {
+) -> Result<(Recorder, PreparedTargets, Arc<ScanWork>)> {
     use crate::db::space::unrecorded;
-    let check = ctx.check_mounts;
-    if dry_run {
-        return preview_scan(ctx, nothing_to_let_go, warnings.probes, report).await;
-    }
-
-    let ScanCtx {
-        catalog,
-        label,
-        lock,
-        naming_key,
-        accept_unmounted,
-        skipped_files_log,
-        progress,
-        meter,
-        stop,
-        ..
-    } = ctx;
+    let (catalog, lock) = (ctx.catalog, ctx.lock);
     // Destinations are admitted before the skipped-files log is started and
     // the scan database is made: a run that can write at none of them, one
     // at least for a head this catalog did not publish, stops here and
@@ -857,20 +837,68 @@ async fn scan_and_store(
     }
     // One that was refused here gets no credit for a pack that is back there.
     let skipped: Vec<i64> = ready.turned_away.iter().map(|(id, _)| *id).collect();
-    Box::pin(crate::engine::write::probe_losses(
+    Box::pin(crate::engine::write::probe_run_losses(
         catalog,
         lock.clone(),
         &skipped,
+        warnings.probes,
     ))
     .await
     .map_err(unrecorded)?;
     catalog.prepare_chunk_reuse().map_err(unrecorded)?;
-    let skipped_files_log = skipped_files_log.context("Missing live skipped-files log path")?;
+    let skipped_files_log = ctx
+        .skipped_files_log
+        .context("Missing live skipped-files log path")?;
     start_log(skipped_files_log, catalog.db_path(), nothing_to_let_go)
         .await
         .map_err(unrecorded)?;
     let files = ScanWork::open(temp, lock.clone()).map_err(unrecorded)?;
     ctx.live_scratch = files.directory_identity;
+    Ok((recorder, ready, files))
+}
+
+async fn scan_and_store(
+    mut ctx: ScanCtx<'_>,
+    scratch: &Scratch,
+    temp: &Path,
+    (dry_run, allow_absent): (bool, bool),
+    nothing_to_let_go: &[PathBuf],
+    warnings: RunWarnings<'_>,
+    report: &mut RunBackupResult,
+) -> Result<()> {
+    use crate::db::space::unrecorded;
+    if dry_run {
+        return preview_scan(ctx, nothing_to_let_go, warnings.probes, report).await;
+    }
+    let probes = warnings.probes;
+    let (recorder, ready, files) = prepare_scan(
+        &mut ctx,
+        scratch,
+        temp,
+        allow_absent,
+        nothing_to_let_go,
+        RunWarnings {
+            probes,
+            outage_warning: warnings.outage_warning,
+        },
+        report,
+    )
+    .await?;
+    let ScanCtx {
+        catalog,
+        label,
+        lock,
+        naming_key,
+        accept_unmounted,
+        progress,
+        meter,
+        stop,
+        check_mounts: check,
+        ..
+    } = ctx;
+    let skipped_files_log = ctx
+        .skipped_files_log
+        .context("Missing live skipped-files log path")?;
     let writer = catalog.format1_writer(lock)?;
     let sessions = writer
         .session_sealer(lock, report.started_at)
@@ -892,19 +920,7 @@ async fn scan_and_store(
     debug!("Scanned the sources in {:?}", scan_start.elapsed());
     let scanned_at = crate::db::sqlite::history::unix_seconds(std::time::SystemTime::now());
     writers.finish().await.map_err(unrecorded)?;
-    let (mut scan, reported) = scanned.map_err(|err| {
-        if err.is::<MissingSource>() {
-            report.stop_reason = "Source directory is missing";
-        }
-        unrecorded(err)
-    })?;
-    report.scan(&mut scan, reported);
-    warnings.probes.append(&mut scan.warnings);
-    if let Some(check) = check {
-        report.stop_reason = "A source mount is missing";
-        check.refuse(std::mem::take(&mut scan.unmounted.whole))?;
-    }
-    scan.others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let mut scan = checked_scan(scanned, check, report, probes)?;
     let unread: Vec<_> = scan.unread.into_iter().map(ScanUnread::into_root).collect();
     store_and_record(
         UploadCtx {
@@ -931,20 +947,52 @@ async fn scan_and_store(
         report,
     )
     .await?;
+    attribute_warnings(catalog, scan.attribute_bytes != 0, probes, report);
+    report.warnings.extend(packs.work.finish());
+    Ok(())
+}
+
+fn checked_scan(
+    scanned: Result<(ScanResults, usize)>,
+    check: Option<&unmounted::Check<'_>>,
+    report: &mut RunBackupResult,
+    probes: &mut Vec<String>,
+) -> Result<ScanResults> {
+    use crate::db::space::unrecorded;
+    let (mut scan, reported) = scanned.map_err(|err| {
+        if err.is::<MissingSource>() {
+            report.stop_reason = "Source directory is missing";
+        }
+        unrecorded(err)
+    })?;
+    report.scan(&mut scan, reported);
+    probes.append(&mut scan.warnings);
+    if let Some(check) = check {
+        report.stop_reason = "A source mount is missing";
+        check.refuse(std::mem::take(&mut scan.unmounted.whole))?;
+    }
+    scan.others.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(scan)
+}
+
+fn attribute_warnings(
+    catalog: &SqliteCatalog,
+    captured: bool,
+    probes: &mut Vec<String>,
+    report: &mut RunBackupResult,
+) {
     match catalog.current_missing_attributes() {
         Ok(0) => (),
-        Ok(count) => warnings.probes.push(format!(
+        Ok(count) => probes.push(format!(
             "Entries with missing extended attributes or ACLs: {count}"
         )),
-        Err(err) => warnings.probes.push(format!(
+        Err(err) => probes.push(format!(
             "Could not count entries with missing extended attributes: {err}"
         )),
     }
-    if scan.attribute_bytes != 0 {
+    if captured {
         report.warnings.extend(attribute_size_warning(catalog));
     }
-    report.warnings.extend(packs.work.finish());
-    Ok(())
 }
 
 async fn preview_scan(

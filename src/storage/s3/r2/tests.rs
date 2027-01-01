@@ -12,6 +12,31 @@ use crate::storage::{
 use anyhow::Context;
 
 #[tokio::test]
+async fn many_refusals_keep_a_bounded_resident_set() -> Result<()> {
+    let (_mock, mut s3) = store().await?;
+    s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
+    let Mode::R2(locks) = &s3.prune else {
+        anyhow::bail!("not R2")
+    };
+    for n in 0..4096_u32 {
+        s3.record_lock(&pack_key(&n.to_le_bytes()))?;
+    }
+    assert_eq!(s3.locked_count(), 4096);
+    assert!(s3.locked(&pack_key(&0u32.to_le_bytes()))?);
+    assert!(s3.locked(&pack_key(&4095u32.to_le_bytes()))?);
+    assert!(
+        locks
+            .archival
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .capacity()
+            <= 1024,
+        "all locks resident"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn search_jurisdictions_do_not_change_prune() -> Result<()> {
     for suffix in ["eu", "fedramp", "other", "eu.extra"] {
         let (mock, mut s3) = store().await?;

@@ -130,8 +130,7 @@ const DEACTIVATE_DELETE: &str = "UPDATE DeleteIntents SET active = 0, reason = ?
       AND state = 'pending' AND active = 1 AND name = ?9 AND delete_mode = ?11
       AND version_id IS NULL AND (delete_mode = 'disk' OR wait_kind IS NOT 'mode-changed')";
 
-// An unlink or key-only delete can be given up even after a possible send.
-// Only version bindings and key-only receipts stranded by a mode change survive.
+// A refused proof stops dispatch. It cannot recall a request already sent.
 fn refuse_in(db: &rusqlite::Connection, row: &DeleteIntent, reason: &str) -> Result<bool> {
     match row.mode {
         DeleteMode::Version(_) => {
@@ -178,15 +177,29 @@ impl SqliteCatalog {
         hash: PackHash,
         len: u64,
     ) -> Result<()> {
+        let (ident, name) = Self::check_pack_delete(tx, dest, hash, len)?;
+        tx.execute("UPDATE DeleteIntents SET active=0,state='cancelled',reason='rediscovered confirmed copy' WHERE ident=? AND kind='pack' AND name=? AND active=1 AND state='pending' AND NOT dispatch_started",params![ident,name])?;
+        Ok(())
+    }
+
+    /// A returned object may still be taken by a request sent before the
+    /// destination was removed. Check without cancelling an unsent intent.
+    pub(super) fn check_pack_delete(
+        tx: &rusqlite::Connection,
+        dest: i64,
+        hash: PackHash,
+        len: u64,
+    ) -> Result<([u8; 16], String)> {
         let (ident,): ([u8; 16],) = tx.query_one(
             "SELECT ident FROM Destinations WHERE dest_id=? AND kind!='detached'",
             [dest],
             |r| Ok((r.get(0)?,)),
         )?;
         let name = physical_name(&ObjectKey::Pack(hash, len))?;
-        ensure!(!tx.query_one("SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE ident=?1 AND kind='pack' AND name=?2 AND active=1 AND state='pending' AND (dispatch_started OR object_len!=?3 OR hash!=?4))",params![ident,name,i64::try_from(len)?,hash.as_bytes()],|r|r.get::<_,bool>(0))?,"A possible delete still owns rediscovered pack {hash}");
-        tx.execute("UPDATE DeleteIntents SET active=0,state='cancelled',reason='rediscovered confirmed copy' WHERE ident=? AND kind='pack' AND name=? AND active=1 AND state='pending' AND NOT dispatch_started",params![ident,name])?;
-        Ok(())
+        ensure!(!tx.query_one("SELECT EXISTS(SELECT 1 FROM DeleteIntents WHERE ident=?1 AND kind='pack' AND name=?2 AND
+            ((active=1 AND state='pending' AND (dispatch_started OR object_len!=?3 OR hash!=?4))
+             OR (delete_mode='s3-key-only' AND dispatch_started=1 AND state!='settled')))",params![ident,name,i64::try_from(len)?,hash.as_bytes()],|r|r.get::<_,bool>(0))?,super::Refused(format!("A possible delete still owns rediscovered pack {hash}")));
+        Ok((ident, name))
     }
 
     /// Pin the exact authenticated ancestor before the first send. A
@@ -625,6 +638,16 @@ impl SqliteCatalog {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (intent, reason) in page.iter().zip(outcomes) {
             let (kind, hash, len, generation) = fields(&intent.key)?;
+            // A later absence or successful retry settles this retirement.
+            // Neither answers an earlier request that could still arrive.
+            if reason.is_none()
+                && intent.started
+                && !intent.confirmed
+                && intent.mode == DeleteMode::KeyOnly
+                && kind == "pack"
+            {
+                preserve_unanswered(&tx, intent.id)?;
+            }
             let changed = tx.execute(
                 "UPDATE DeleteIntents SET confirmed = ?3, reason = ?10
                  WHERE intent_id = ?1 AND receipt = ?2 AND ident = ?4 AND kind = ?5 AND hash = ?6
@@ -660,6 +683,26 @@ impl SqliteCatalog {
         tx.commit()?;
         Ok(())
     }
+}
+
+// Leave an inactive receipt for the unanswered send. It can never be
+// dispatched, but it still fences credit if the same name returns.
+fn preserve_unanswered(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    let attempt: i64 = tx.query_one(
+        "UPDATE DeleteAttemptCounter SET next_attempt = next_attempt + 1
+         WHERE singleton = 1 RETURNING next_attempt - 1",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO DeleteIntents (ident,kind,name,receipt,hash,object_len,generation,
+            attempt,barrier_gen,state,active,delete_mode,dispatch_started,reason)
+         SELECT ident,kind,name,?2,hash,object_len,generation,?3,barrier_gen,
+            'cancelled',0,delete_mode,1,'earlier key-only delete unanswered'
+         FROM DeleteIntents WHERE intent_id=?1",
+        params![id, rand::random::<[u8; 16]>(), attempt],
+    )?;
+    Ok(())
 }
 
 fn note_in(tx: &Transaction<'_>, intent: &DeleteIntent, reason: &str) -> Result<()> {
@@ -792,6 +835,65 @@ mod tests {
             ))?
             .into(),
         ))
+    }
+
+    #[test]
+    fn settled_retry_cannot_recall_an_unanswered_key_delete() -> Result<()> {
+        let (_dir, db, ident, hash) = fixture()?;
+        db.record_archival_deletes(1, ident, &[ObjectKey::Pack(hash, 100)], 2)?;
+        db.pool
+            .get()?
+            .execute("UPDATE DeleteIntents SET delete_mode='s3-key-only'", [])?;
+        let page = || db.delete_intents_page(ident, "pending", true, 0, 1);
+        db.start_delete_page(&page()?)?;
+        // Restart without an answer. The second request succeeds.
+        db.start_delete_page(&page()?)?;
+        db.mark_delete_page(&page()?, &[None])?;
+        db.settle_delete_page(1, &page()?, &[true])?;
+        let mut conn = db.pool.get()?;
+        let tx = conn.transaction()?;
+        assert!(
+            SqliteCatalog::cancel_unsent_pack_deletes(&tx, 1, hash, 100).is_err(),
+            "retry erased earlier uncertainty"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_key_delete_blocks_a_new_write_receipt() -> Result<()> {
+        let (_dir, db, ident, hash) = fixture()?;
+        db.record_archival_deletes(1, ident, &[ObjectKey::Pack(hash, 100)], 2)?;
+        db.pool.get()?.execute_batch(
+            "UPDATE DeleteIntents SET delete_mode='s3-key-only',dispatch_started=1,active=0;
+            DELETE FROM PackCopies;
+            INSERT INTO WriteIntents(pack_id,dest_id,state,attempt) VALUES(1,1,'intended',1);",
+        )?;
+        assert!(
+            db.record_pack_copy(hash, 1, 1).is_err(),
+            "late key delete did not fence a fresh write"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn started_key_delete_survives_refused_reproof() -> Result<()> {
+        let (_dir, db, ident, hash) = fixture()?;
+        db.record_archival_deletes(1, ident, &[ObjectKey::Pack(hash, 100)], 2)?;
+        db.pool
+            .get()?
+            .execute("UPDATE DeleteIntents SET delete_mode='s3-key-only'", [])?;
+        db.start_delete_page(&db.delete_intents_page(ident, "pending", true, 0, 1)?)?;
+        db.deactivate_pack_deletes(
+            &db.delete_intents_page(ident, "pending", true, 0, 1)?,
+            "survivor missing",
+        )?;
+        let mut conn = db.pool.get()?;
+        let tx = conn.transaction()?;
+        assert!(
+            SqliteCatalog::cancel_unsent_pack_deletes(&tx, 1, hash, 100).is_err(),
+            "late delete can take credited copy"
+        );
+        Ok(())
     }
 
     #[test]

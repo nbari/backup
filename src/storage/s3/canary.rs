@@ -128,10 +128,9 @@ impl Sample {
         self.store.probe_create_only(true).await
     }
 
-    pub fn for_bytes(mut self, bytes: &[u8; 16]) -> Self {
+    pub fn set_bytes(&mut self, bytes: &[u8; 16]) {
         self.blob = Spooled::of(bytes.to_vec());
         self.key = ObjectKey::PruneCanary(self.blob.digest());
-        self
     }
 
     pub fn name(&self) -> String {

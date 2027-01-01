@@ -73,7 +73,13 @@ async fn another_barrier_pass_does_not_retry_a_locked_head() -> Result<()> {
 #[tokio::test]
 async fn locked_heads_do_not_hide_a_pack_delete_denial() -> Result<()> {
     let _guard = BUCKET.lock().await;
-    let fx = history(&["cloud"]).await?;
+    answers(|_, _| None);
+    let fx = Fixture::with_hosts(&["cloud"])?;
+    // A mixed pack would still contain a live chunk in the locked head.
+    for bytes in [b"first".as_slice(), b"second", b"third"] {
+        fs::write(&fx.file, bytes)?;
+        fx.run().await?;
+    }
     // The first prune removes the old heads and leaves the delete of a pack
     // that no later head needs.
     answers(|request, state| state.r2_rule(request, |key| key.contains("/packs/")));
@@ -126,15 +132,18 @@ async fn a_lock_on_the_first_page_does_not_stop_later_pages() -> Result<()> {
     let store = open_store(&dest, &fx.namespace, None)?;
     let cache = fx.catalog()?.prune_writer()?;
     // Three journal pages in name order, all under the same fence.
-    let pieces = (0..2005_u32)
+    let mut pieces = (0..2005_u32)
         .map(|id| {
-            let mut hash = [0; 32];
-            hash.get_mut(..4)
-                .context("hash prefix")?
-                .copy_from_slice(&id.to_be_bytes());
-            Ok(ObjectKey::CatalogPiece(BlobDigest { hash, len: 1 }))
+            let bytes = id.to_be_bytes();
+            let key = ObjectKey::CatalogPiece(BlobDigest::of(&bytes));
+            cloud()
+                .state()
+                .objects
+                .insert(store.object_name(&key), bytes.to_vec());
+            key
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
+    pieces.sort_by_cached_key(|key| store.object_name(key));
     for page in pieces.chunks(1000) {
         catalog.record_delete_intents(dest.id, ident, page, 1, 0)?;
     }

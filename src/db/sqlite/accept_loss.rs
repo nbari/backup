@@ -276,6 +276,13 @@ impl Plan {
             "{CHANGED}"
         );
         note_copies_changed(&tx)?;
+        // The head that reported the missing copy can predate consent.
+        // Prune needs two heads carrying the answer, not just the loss.
+        tx.execute(
+            "UPDATE DestinationAttempts SET prune_barrier_gen=max(prune_barrier_gen,
+                min(?1,(SELECT copies_changed_gen FROM Generations)))",
+            [super::GENERATION_MAX],
+        )?;
         tx.commit()?;
         Ok(())
     }

@@ -41,6 +41,9 @@ pub(super) struct Locks {
     pub(super) probe: OnceLock<String>,
     canary: OnceLock<String>,
     archival: Mutex<HashSet<ObjectKey>>,
+    overflow: Mutex<Option<rusqlite::Connection>>,
+    extra: std::sync::atomic::AtomicUsize,
+    example: Mutex<Option<String>>,
 }
 
 impl Mode {
@@ -185,8 +188,10 @@ impl S3Store {
     }
 
     pub(super) fn locked_canary(&self, name: &str) -> String {
-        let message =
-            format!("R2 bucket lock: {name} remains; cannot prove deletion (locked canary)");
+        let prefix = self.root().listing_prefix(name);
+        let message = format!(
+            "R2 bucket lock: {name} remains. Cannot prove deletion (locked canary). Narrow the bucket lock rule to exclude {prefix}, then prune again."
+        );
         self.remember_lock(message.clone());
         message
     }
@@ -213,37 +218,86 @@ impl S3Store {
 
     pub(crate) const LOCK_REASON: &str = "R2 bucket lock: ";
 
-    pub(super) fn record_lock(&self, key: &ObjectKey) -> String {
+    pub(super) fn record_lock(&self, key: &ObjectKey) -> Result<String> {
         let name = self.name(key);
         if matches!(key, ObjectKey::PruneCanary(_)) {
-            return self.locked_canary(&name);
+            return Ok(self.locked_canary(&name));
         }
         if let Mode::R2(locks) = &self.prune {
-            locks
+            let mut keys = locks
                 .archival
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if keys.len() < 128 {
+                keys.insert(key.clone());
+            } else if !keys.contains(key) {
+                let mut overflow = locks
+                    .overflow
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if overflow.is_none() {
+                    let db = rusqlite::Connection::open("")?;
+                    db.execute_batch("PRAGMA cache_size=-1024; CREATE TABLE Refused(name TEXT PRIMARY KEY) WITHOUT ROWID")?;
+                    *overflow = Some(db);
+                }
+                if let Some(db) = overflow.as_ref() {
+                    let added = db.execute("INSERT OR IGNORE INTO Refused VALUES(?)", [&name])?;
+                    locks
+                        .extra
+                        .fetch_add(added, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let mut example = locks
+                .example
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if example.as_ref().is_none_or(|prior| prior > &name) {
+                *example = Some(name.clone());
+            }
         }
-        format!(
+        Ok(format!(
             "{}{name} pending; the next prune tries it again",
             Self::LOCK_REASON
-        )
+        ))
     }
 
-    pub(crate) fn locked(&self, key: &ObjectKey) -> bool {
-        matches!(&self.prune, Mode::R2(locks) if locks.archival.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).contains(key))
+    pub(crate) fn locked(&self, key: &ObjectKey) -> Result<bool> {
+        let Mode::R2(locks) = &self.prune else {
+            return Ok(false);
+        };
+        if locks
+            .archival
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(key)
+        {
+            return Ok(true);
+        }
+        let overflow = locks
+            .overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match overflow.as_ref() {
+            None => Ok(false),
+            Some(db) => Ok(db.query_one(
+                "SELECT EXISTS(SELECT 1 FROM Refused WHERE name=?)",
+                [self.name(key)],
+                |r| r.get(0),
+            )?),
+        }
     }
 
     pub(crate) fn locked_count(&self) -> usize {
         match &self.prune {
             Mode::Strict | Mode::Jurisdiction => 0,
-            Mode::R2(locks) => locks
-                .archival
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
+            Mode::R2(locks) => {
+                locks
+                    .archival
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+                    + locks.extra.load(std::sync::atomic::Ordering::Relaxed)
+            }
         }
     }
 
@@ -251,14 +305,14 @@ impl S3Store {
         let Mode::R2(locks) = &self.prune else {
             return None;
         };
-        let keys = locks
-            .archival
+        let example = locks
+            .example
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let example = keys.iter().map(|key| self.name(key)).min()?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
         Some(format!(
             "R2 bucket lock: {example} pending; {} object(s) still locked. The next prune will try them again.",
-            keys.len()
+            self.locked_count()
         ))
     }
 }

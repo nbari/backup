@@ -190,7 +190,7 @@ impl Admitted {
         }
         self.recheck().await
     }
-    pub(super) async fn recheck(&mut self) -> Result<()> {
+    pub(super) async fn recheck(&self) -> Result<()> {
         for (dest, _, store, _) in &self.entries {
             super::line::preflight(&self.catalog, dest, store, &self.key).await?;
         }

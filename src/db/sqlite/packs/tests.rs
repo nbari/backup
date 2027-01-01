@@ -65,6 +65,28 @@ fn copies_changed(catalog: &SqliteCatalog) -> Result<i64> {
 }
 
 #[test]
+fn returned_copy_does_not_clear_orphan_at_another_disk() -> Result<()> {
+    let (_dir, db, a, b) = setup()?;
+    let pack = Proposal::new(1, 1);
+    db.propose_test_pack(&pack.map()?, &[a, b])?;
+    for dest in [a, b] {
+        db.record_pack_copy(pack.hash, dest, intent(&db, dest)?.attempt)?;
+        db.record_pack_lost(pack.hash, dest)?;
+    }
+    let attempt = db.intend_pack_write(pack.hash, a)?;
+    db.record_pack_copy(pack.hash, a, attempt)?;
+    assert!(
+        db.pool.get()?.query_one(
+            "SELECT orphaned FROM Packs WHERE hash=?",
+            [pack.hash.as_bytes()],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "sibling lost orphan mark"
+    );
+    Ok(())
+}
+
+#[test]
 fn replacing_a_lost_copy_does_not_inherit_its_full_read_date() -> Result<()> {
     let (_dir, catalog, a, b) = setup()?;
     let pack = Proposal::new(1, 1);

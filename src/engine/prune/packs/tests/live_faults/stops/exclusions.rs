@@ -60,6 +60,7 @@ async fn during_dispatch(unreadable: bool) -> Result<()> {
     let catalog = backup.catalog()?;
     let ident = dest(&catalog)?.ident.context("marker")?;
     let other = id_at(&backup, 1)?;
+    settled_loss(&catalog)?;
     let older = testing::witnesses(&catalog, other)?
         .pop()
         .context("older")?;

@@ -141,28 +141,38 @@ async fn only_one_lowercase_false_marker_allows_same_pass_canary_proof() -> Resu
             }
             Some(reply.into())
         });
-        match pass(&sites, &dir, 0).await {
+        let expected = match pass(&sites, &dir, 0).await {
             Ok(outcomes) => {
                 assert_eq!(outcomes, [Outcome::Proved]);
                 proved.push(markers);
+                (2, 1, 1)
             }
             Err(error) => {
                 assert!(format!("{error:#}").contains("unconfirmed version delete (HTTP 204)"));
-                assert_eq!(pass(&sites, &dir, 1).await?, [Outcome::Proved]);
+                let old = row(&dir)?.name;
+                let retry = pass(&sites, &dir, 1)
+                    .await
+                    .err()
+                    .context("invalid reply earned a receipt")?;
+                assert!(format!("{retry:#}").contains("unconfirmed version delete (HTTP 204)"));
+                assert_ne!(row(&dir)?.name, old);
+                (4, 2, 2)
             }
-        }
-        assert_eq!(counts(&mock), (2, 1, 1), "{markers:?}");
+        };
+        assert_eq!(counts(&mock), expected, "{markers:?}");
     }
     assert_eq!(proved, [&["false"][..]]);
     Ok(())
 }
 
 #[tokio::test]
-async fn lost_delete_reply_resumes_by_absence_without_another_send() -> Result<()> {
+async fn lost_delete_reply_needs_a_confirmed_fresh_send() -> Result<()> {
     let mock = bucket(false).await;
     let (_root, dir, sites) = versioned_sites(&[&mock])?;
-    mock.add_hook(|request, state| {
-        if request.method == "DELETE" && request.query.contains_key("versionId") {
+    let mut once = true;
+    mock.add_hook(move |request, state| {
+        if once && request.method == "DELETE" && request.query.contains_key("versionId") {
+            once = false;
             versioned(request, state)?;
             return Some(Answer::Disconnect);
         }
@@ -174,8 +184,39 @@ async fn lost_delete_reply_resumes_by_absence_without_another_send() -> Result<(
     let recorded = matches!(bound.phase, Phase::Bound { id, dispatched: true, .. } if id == ID);
     assert_eq!(
         (lost.is_err(), recorded, resumed, counts(&mock)),
-        (true, true, vec![Outcome::Proved], (2, 1, 1))
+        (true, true, vec![Outcome::Proved], (4, 2, 2))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_sent_canary_needs_a_new_challenge() -> Result<()> {
+    let mock = bucket(false).await;
+    let (_root, dir, sites) = versioned_sites(&[&mock])?;
+    STOP.scope(
+        Box::new(|phase| {
+            ensure!(
+                !matches!(
+                    phase,
+                    Phase::Bound {
+                        dispatched: true,
+                        ..
+                    }
+                ),
+                "before send"
+            );
+            Ok(())
+        }),
+        pass(&sites, &dir, 0),
+    )
+    .await
+    .err()
+    .context("missed stop")?;
+    let old = row(&dir)?.name;
+    assert!(mock.state().objects.remove(&old).is_some());
+    assert_eq!(pass(&sites, &dir, 1).await?, [Outcome::Proved]);
+    assert_eq!(counts(&mock), (4, 2, 1), "new challenge and actual delete");
+    assert_ne!(row(&dir)?.name, old);
     Ok(())
 }
 

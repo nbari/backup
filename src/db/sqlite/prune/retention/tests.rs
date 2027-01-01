@@ -1226,10 +1226,12 @@ fn retention_publishes_holding_only_changes_and_leaves_a_noop_debt_free() -> Res
 
     for id in [a, b] {
         credit(&catalog, id, 2)?;
+        assert!(!catalog.prune_barrier_met(id)?);
     }
-    assert_eq!(catalog.owed_publication(&[a, b])?, [a, b]);
+    assert_eq!(catalog.owed_publication(&[a, b])?, [] as [i64; 0]);
     for id in [a, b] {
         credit(&catalog, id, 3)?;
+        assert!(catalog.prune_barrier_met(id)?);
     }
     crate::db::sqlite::tests::raise_generation(&catalog, GENERATION_MAX)?;
     let (_scratch, marked) = plan(dir.path(), &catalog)?;

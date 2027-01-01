@@ -4,6 +4,7 @@ use ed25519_dalek::{Signer, SigningKey as EdSigningKey, VerifyingKey as EdVerify
 use ml_dsa::{Keypair, MlDsa65, SigningKey as PqSigningKey, VerifyingKey as PqVerifyingKey};
 use rand::{TryCryptoRng, TryRng};
 use sha2::{Digest, Sha512};
+use std::{cell::RefCell, collections::HashSet};
 use subtle::ConstantTimeEq;
 
 use super::kem::RecipientKey;
@@ -107,6 +108,20 @@ fn strict_point(encoded: &[u8; 32]) -> bool {
         .is_some_and(|point| point.compress() == compressed && !point.is_small_order())
 }
 
+// Prune reads every head again at each fence. Remember the successful
+// signature checks of this invocation, in memory only: no file can add one.
+// Path, marker, term, tag and line checks still run each time.
+tokio::task_local! {
+    static VERIFIED: RefCell<HashSet<[u8; 32]>>;
+}
+
+/// A head has two signatures. Past this many, check again instead.
+const REMEMBERED: usize = 1 << 16;
+
+pub(crate) async fn with_signature_cache<T>(work: impl Future<Output = T>) -> T {
+    VERIFIED.scope(RefCell::default(), work).await
+}
+
 impl CompositePublic {
     fn parse(encoded: &[u8]) -> Result<Self> {
         let encoded = bytes(encoded)?;
@@ -118,6 +133,37 @@ impl CompositePublic {
 
     fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    fn verify_publication(
+        &self,
+        context: &[u8],
+        message: &[u8],
+        signature: &CompositeSignature,
+    ) -> Result<()> {
+        // Both keys and signatures have fixed lengths. Separate the
+        // certificate and head contexts from the message explicitly.
+        let key = blake3::Hasher::new()
+            .update(&self.0)
+            .update(&signature.0)
+            .update(context)
+            .update(&[0])
+            .update(message)
+            .finalize();
+        if matches!(
+            VERIFIED.try_with(|seen| seen.borrow().contains(key.as_bytes())),
+            Ok(true)
+        ) {
+            return Ok(());
+        }
+        self.verify(context, message, signature)?;
+        let _ = VERIFIED.try_with(|seen| {
+            let mut seen = seen.borrow_mut();
+            if seen.len() < REMEMBERED {
+                seen.insert(*key.as_bytes());
+            }
+        });
+        Ok(())
     }
 
     fn verify(&self, context: &[u8], message: &[u8], signature: &CompositeSignature) -> Result<()> {
@@ -195,7 +241,7 @@ impl FounderPublicKey {
     ) -> Result<()> {
         self_check()?;
         self.0
-            .verify(CERTIFICATE_CONTEXT, certificate.as_bytes(), signature)
+            .verify_publication(CERTIFICATE_CONTEXT, certificate.as_bytes(), signature)
     }
 }
 
@@ -208,7 +254,8 @@ impl WriterPublicKey {
         signature: &CompositeSignature,
     ) -> Result<()> {
         self_check()?;
-        self.0.verify(HEAD_CONTEXT, message.0, signature)
+        self.0
+            .verify_publication(HEAD_CONTEXT, message.0, signature)
     }
 }
 
@@ -717,4 +764,47 @@ pub(super) fn known_answer() -> Result<()> {
         "2b7b47466f06e56e1f8caf59721c2d7179325c917256293c23223d033871a862",
     )?;
     public.verify(CERTIFICATE_CONTEXT, message, &sig)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_remembered_signature_is_good_for_exactly_what_it_signed() -> anyhow::Result<()> {
+    let keys = SigningKeys::new(&[1; 32], &[2; 32]);
+    let (key, foreign) = (
+        keys.public_key(),
+        SigningKeys::new(&[3; 32], &[4; 32]).public_key(),
+    );
+    let good = keys.sign(HEAD_CONTEXT, b"head")?;
+    let other = keys.sign(HEAD_CONTEXT, b"other")?;
+    with_signature_cache(async {
+        // Twice: a refusal is not remembered as a success either.
+        for _ in 0..2 {
+            key.verify_publication(HEAD_CONTEXT, b"head", &good)?;
+            assert!(
+                key.verify_publication(HEAD_CONTEXT, b"heaf", &good)
+                    .is_err()
+            );
+            assert!(
+                key.verify_publication(HEAD_CONTEXT, b"head", &other)
+                    .is_err()
+            );
+            let certificate = key.verify_publication(CERTIFICATE_CONTEXT, b"head", &good);
+            assert!(certificate.is_err());
+            assert!(
+                foreign
+                    .verify_publication(HEAD_CONTEXT, b"head", &good)
+                    .is_err()
+            );
+        }
+        assert_eq!(VERIFIED.with(|seen| seen.borrow().len()), 1);
+        anyhow::Ok(())
+    })
+    .await?;
+    // Nothing is left for the next prune.
+    with_signature_cache(async { assert!(VERIFIED.with(|seen| seen.borrow().is_empty())) }).await;
+    assert!(
+        key.verify_publication(HEAD_CONTEXT, b"heaf", &good)
+            .is_err()
+    );
+    Ok(())
 }

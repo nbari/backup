@@ -20,7 +20,7 @@ use anyhow::Result;
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod loss;
-pub(crate) use loss::probe_losses;
+pub(crate) use loss::{probe_losses, probe_run_losses};
 
 pub(super) const DESTINATION_WRITES: usize = 4;
 
@@ -269,12 +269,15 @@ async fn finish_pack_write(
 ) -> Result<Wrote> {
     match put {
         Ok(()) => {
-            recorder
+            let answer = recorder
                 .call(move |catalog| {
                     catalog.record_pack_copy(intent.hash, intent.dest_id, intent.attempt)
                 })
-                .await?;
-            Ok(Wrote::Copy)
+                .await;
+            Ok(match refused(answer)? {
+                Ok(()) => Wrote::Copy,
+                Err(reason) => Wrote::Refused(reason),
+            })
         }
         Err(err) if err.downcast_ref::<AlreadyThere>().is_some() => {
             recorder

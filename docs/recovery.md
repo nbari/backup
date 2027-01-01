@@ -352,6 +352,12 @@ other deficiency. Stop on damage,
 missing packs, a rolled-back or replaced head, a newer head this catalog
 does not know, or any other unexpected result.
 
+After founder recovery, a script running prune may exit 1 until you run
+`backup prune NAME` once at a terminal with the 24 recovery words. Do this
+only after checking the recovery and when ready to resume pruning. Two new
+runs cannot tell prune what an older catalog at another destination needs.
+A locked catalog may need the words again while it stays.
+
 Restore the chosen version into a fresh directory with room for the tree.
 Use the latest version for the tree that will be put back into service.
 

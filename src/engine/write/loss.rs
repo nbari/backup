@@ -20,6 +20,24 @@ pub(crate) async fn probe_losses(
     lock: Arc<CatalogLock>,
     turned_away: &[i64],
 ) -> Result<bool> {
+    probe(catalog, lock, turned_away, None).await
+}
+
+pub(crate) async fn probe_run_losses(
+    catalog: &SqliteCatalog,
+    lock: Arc<CatalogLock>,
+    turned_away: &[i64],
+    warnings: &mut Vec<String>,
+) -> Result<bool> {
+    probe(catalog, lock, turned_away, Some(warnings)).await
+}
+
+async fn probe(
+    catalog: &SqliteCatalog,
+    lock: Arc<CatalogLock>,
+    turned_away: &[i64],
+    mut warnings: Option<&mut Vec<String>>,
+) -> Result<bool> {
     if !catalog.any_prune_loss()? {
         return Ok(false);
     }
@@ -47,6 +65,7 @@ pub(crate) async fn probe_losses(
             }
         };
         let mut after = 0;
+        let mut warned = false;
         loop {
             let page = catalog.loss_candidates(after)?;
             if page.is_empty() {
@@ -54,9 +73,25 @@ pub(crate) async fn probe_losses(
             }
             for pack in page {
                 after = pack.id;
-                match Box::pin(found(catalog, &pack, dest.id, &admitted.store, &scratch)).await {
+                match Box::pin(found(
+                    catalog,
+                    &pack,
+                    dest.id,
+                    &admitted.store,
+                    &scratch,
+                    warnings.is_some(),
+                ))
+                .await
+                {
                     Ok(confirmed) => changed |= confirmed,
                     Err(err) => {
+                        if !warned
+                            && err.is::<crate::db::sqlite::Refused>()
+                            && let Some(out) = warnings.as_deref_mut()
+                        {
+                            out.push(format!("{}: {err}. Run verify --repair to save returned data under a fresh name.",dest.display_label()));
+                            warned = true;
+                        }
                         tracing::warn!(dest = dest.id, pack = %pack.hash, %err,
                             "Could not confirm a returned pack");
                     }
@@ -73,14 +108,16 @@ async fn found(
     dest: i64,
     store: &Store,
     scratch: &Scratch,
+    precheck: bool,
 ) -> Result<bool> {
     // The catalog keeps the expected length, not the last observation at
     // this destination. An object of the right length might have returned.
     let key = ObjectKey::Pack(pack.hash, pack.len);
-    if store
-        .head(&key)
-        .await?
-        .is_none_or(|meta| meta.size != pack.len)
+    if precheck
+        && store
+            .head(&key)
+            .await?
+            .is_none_or(|meta| meta.size != pack.len)
     {
         return Ok(false);
     }

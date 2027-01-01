@@ -53,6 +53,10 @@ struct Backup {
 
 impl Backup {
     fn new(remote: &[bool]) -> Result<Self> {
+        Self::with_host(remote, "mock")
+    }
+
+    fn with_host(remote: &[bool], host: &str) -> Result<Self> {
         let root = TempRoot::new()?;
         let cfg = root.path().join("cfg");
         let src = root.path().join("src");
@@ -64,7 +68,7 @@ impl Backup {
             .map(|(i, remote)| {
                 if *remote {
                     Ok(format!(
-                        "s3://mock/bucket/pack-deletes-{:016x}",
+                        "s3://{host}/bucket/pack-deletes-{:016x}",
                         rand::random::<u64>()
                     ))
                 } else {
@@ -228,6 +232,7 @@ impl<'a> Pass<'a> {
 
     fn publisher(&self) -> PruneContext<'_> {
         PruneContext {
+            now: jiff::Timestamp::now(),
             prior: None,
             turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &self.recorder,

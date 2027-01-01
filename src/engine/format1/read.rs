@@ -134,6 +134,7 @@ impl Destination {
             &ObjectKey::CatalogManifest(digest),
             digest,
             &staging,
+            cache,
         )
         .await?;
         let manifest = Manifest::from_spooled(&wire, &selected)?;
@@ -213,6 +214,7 @@ impl Destination {
         head: &HeadSelection,
         credential: ReadCredential<'_>,
         scratch: &Path,
+        cache: Option<&Path>,
     ) -> Result<Option<Vec<BlobDigest>>> {
         let dir = tempfile::Builder::new()
             .prefix(super::super::scratch::SCRATCH_PREFIX)
@@ -234,6 +236,9 @@ impl Destination {
         let manifest = Manifest::from_spooled(&wire, &selected)?;
         let (names, content, _) = self.maps_for(&manifest, credential, dir.path())?;
         let content = content.context("The content map of the catalog stays closed")?;
+        if let Some(dir) = cache {
+            wire.write_to(&mut std::fs::File::create_new(manifest_path(dir, digest))?)?;
+        }
         piece_digests(&names, Some(&content)).map(Some)
     }
 
@@ -323,12 +328,33 @@ fn image<'a>(path: &'a Path, map: &PageMap) -> ImageFile<'a> {
     }
 }
 
+pub(in crate::engine) fn manifest_path(dir: &Path, digest: BlobDigest) -> PathBuf {
+    dir.join(format!("manifest-{}", hex::encode(digest.hash)))
+}
+
 async fn fetch(
     store: &Store,
     key: &ObjectKey,
     digest: BlobDigest,
     scratch: &Scratch,
+    cache: Option<&Path>,
 ) -> Result<Spooled> {
+    // The closure check may already have read this exact manifest.
+    if let Some(dir) = cache {
+        let path = manifest_path(dir, digest);
+        if path.try_exists()? {
+            let file = std::fs::File::open(path)?;
+            ensure!(
+                file.metadata()?.len() == digest.len,
+                "Prune manifest length changed"
+            );
+            let mut spool = scratch.spool();
+            std::io::copy(&mut file.take(digest.len), &mut spool)?;
+            let wire = spool.finish();
+            ensure!(wire.digest() == digest, "Prune manifest changed");
+            return Ok(wire);
+        }
+    }
     match read_object(store, key, digest, scratch).await? {
         BlobCopy::Blob(bytes) => Ok(bytes),
         BlobCopy::Damaged => bail!("{key} has an invalid length or hash"),

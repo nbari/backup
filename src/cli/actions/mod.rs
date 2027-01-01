@@ -301,11 +301,14 @@ fn quiet_commands_do_not_install_an_outage_warning() {
 }
 
 fn ask_for_mnemonic(name: &str) -> Result<zeroize::Zeroizing<String>> {
-    rpassword::prompt_password(format!(
+    // A test must not wait at the terminal of the person who started it.
+    #[cfg(test)]
+    let answer = Err(std::io::Error::other(format!("no terminal for {name}")));
+    #[cfg(not(test))]
+    let answer = rpassword::prompt_password(format!(
         "Enter the 24 recovery words for \"{name}\" to unlock: "
-    ))
-    .map(zeroize::Zeroizing::new)
-    .map_err(|err| {
+    ));
+    answer.map(zeroize::Zeroizing::new).map_err(|err| {
         unanswered(&err, || {
             anyhow::anyhow!("Cannot ask for the 24 recovery words ({err}); use a terminal.")
         })

@@ -6,6 +6,111 @@ const POLICY: &[&str] = &["--keep-last", "1"];
 mod heads;
 mod restart;
 
+#[tokio::test]
+async fn daily_locked_heads_seven_days() -> Result<()> {
+    daily_locked_heads(7).await
+}
+
+#[tokio::test]
+async fn daily_locked_heads_thirty_days() -> Result<()> {
+    daily_locked_heads(30).await
+}
+
+fn bucket_default(fx: &Fixture, days: u64) {
+    use crate::storage::s3::mock::DEFAULT_RETENTION;
+    let signer = format!("admin-{}", fx.prefix);
+    shared().0.add_hook(move |r, state| {
+        if !signed_by(r, &signer) {
+            return None;
+        }
+        if r.query.contains_key("object-lock") {
+            let xml = DEFAULT_RETENTION.replace("<Days>7</Days>", &format!("<Days>{days}</Days>"));
+            return Some(Reply::new(200).body(xml).into());
+        }
+        r.key.ends_with(".canary").then(|| {
+            let old = state.lock.replace(DEFAULT_RETENTION.into());
+            let answer = qualified::tests::versioned(r, state).unwrap_or_else(|| state.answer(r));
+            state.lock = old;
+            answer.into()
+        })
+    });
+}
+
+async fn daily_locked_heads(days: u64) -> Result<()> {
+    let fx = single_site("mock").await?;
+    let expiry = Arc::new(Mutex::new(BTreeMap::new()));
+    let dates = expiry.clone();
+    let day = Arc::new(AtomicU64::new(0));
+    let today = day.clone();
+    let bad = serve(&fx, move |r, _| {
+        let now = today.load(Ordering::Relaxed);
+        if r.query.contains_key("retention") {
+            // A publication made during prune already has the bucket default.
+            let mut map = dates.lock().ok()?;
+            let until = map.entry(r.key.clone()).or_insert(now + days);
+            return Some(dated(*until * 86400).into());
+        }
+        if r.method == "DELETE"
+            && r.query.contains_key("versionId")
+            && dates
+                .lock()
+                .ok()?
+                .get(&r.key)
+                .is_some_and(|until| *until > now)
+        {
+            return Some(Reply::error(403, "AccessDenied").into());
+        }
+        None
+    });
+    bucket_default(&fx, days);
+    let mut peak = 0;
+    let stamp = |n: u64| -> Result<()> {
+        let mut dates = expiry.lock().map_err(|_| anyhow::anyhow!("dates"))?;
+        for name in objects(&shared().0, &fx.prefix).into_keys() {
+            dates.entry(name).or_insert(n + days);
+        }
+        Ok(())
+    };
+    // Ten consecutive daily runs. For a longer lock, jump to the first
+    // expirations and check that both of the next days make room.
+    let expiry_days = days.max(10)..=(days + 1).max(10);
+    let mut waits = 0;
+    for n in (0..10).chain(expiry_days) {
+        day.store(n, Ordering::Relaxed);
+        if n > 0 {
+            fs::write(&fx.file, n.to_le_bytes())?;
+            fx.run().await?;
+        }
+        stamp(n)?;
+        let now = n * 86400;
+        let (mut code, mut doc) = command(&fx, now, POLICY).await?;
+        assert_eq!(code, 0, "day {n}: {doc}");
+        if destination(&doc)["canary"].is_string() {
+            waits += 1;
+            assert_eq!(destination(&doc)["earliest_retry"], NOW + now + 60);
+            (code, doc) = command(&fx, now + 60, POLICY).await?;
+        }
+        stamp(n)?;
+        assert_eq!(code, 0, "day {n}: {doc}");
+        assert_eq!(
+            fx.catalog()?.status()?.completed,
+            1,
+            "day {n}: later rule blocked"
+        );
+        let count = objects(&shared().0, &fx.prefix)
+            .keys()
+            .filter(|k| k.contains("/heads/") || k.contains("/packs/") || k.contains("/catalog-"))
+            .count();
+        if n < days {
+            peak = peak.max(count);
+        }
+        assert!(count <= peak, "day {n}: {count} objects exceeds {peak}");
+    }
+    assert!(waits > 0, "the canary never waited");
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
 async fn single_site(host: &str) -> Result<Fixture> {
     let fx = Fixture::with_hosts(&[host])?;
     crate::engine::testing::set_destinations(&fx.config, "t", &[Path::new(&fx.target)])?;
@@ -101,7 +206,7 @@ async fn scheduled_prune_applies_the_policy_as_soon_as_dated_packs_settle() -> R
     let packs = retiring(&fx)?;
     assert!(
         code == 0
-            && waiting.pointer("/summary/selection_deferred") == Some(&Value::Bool(true))
+            && waiting.pointer("/summary/selection_deferred") == Some(&Value::Bool(false))
             && destination(&waiting)["timed"] == 2
             && destination(&waiting)["earliest_retry"] == NOW + 300
             && packs.len() == 2,
@@ -109,14 +214,7 @@ async fn scheduled_prune_applies_the_policy_as_soon_as_dated_packs_settle() -> R
     );
     let (code, done) = prune(301).await?;
     assert!(fs::read(&journal)? == receipt && qualified::only_receipts(&fx.staging())?);
-    let selected =
-        crate::engine::restore::select(&fx.config, "t", None, None)?.context("latest")?;
-    let mut notices = Vec::new();
-    let leftover = selected.scratch_left_behind(None, |notice| notices.push(notice));
-    assert!(
-        leftover.is_none() && notices.is_empty(),
-        "{leftover:?}, {notices:?}"
-    );
+    check_staging(&fx)?;
     let remaining = objects(&shared().0, &fx.prefix);
     assert!(
         code == 0
@@ -140,18 +238,33 @@ async fn scheduled_prune_applies_the_policy_as_soon_as_dated_packs_settle() -> R
     let (code, early) = prune(500).await?;
     assert!(
         code == 0
-            && early.pointer("/summary/selection_deferred") == Some(&Value::Bool(true))
-            && fx.catalog()?.status()?.completed == 2,
+            && early.pointer("/summary/selection_deferred") == Some(&Value::Bool(false))
+            && early.pointer("/summary/versions") == Some(&json!(1))
+            && destination(&early)["timed"] == 2
+            && fx.catalog()?.status()?.completed == 1,
         "{early}"
     );
     let (code, last) = prune(701).await?;
     assert!(
         code == 0
-            && last.pointer("/summary/versions") == Some(&json!(1))
+            && last.pointer("/summary/versions") == Some(&json!(0))
+            && destination(&last)["packs"] == 2
             && fx.catalog()?.status()?.completed == 1
             && retiring(&fx)?.is_empty()
             && bad.load(Ordering::Relaxed) == 0,
         "{last}"
+    );
+    Ok(())
+}
+
+fn check_staging(fx: &Fixture) -> Result<()> {
+    let selected =
+        crate::engine::restore::select(&fx.config, "t", None, None)?.context("latest")?;
+    let mut notices = Vec::new();
+    let leftover = selected.scratch_left_behind(None, |notice| notices.push(notice));
+    assert!(
+        leftover.is_none() && notices.is_empty(),
+        "{leftover:?}, {notices:?}"
     );
     Ok(())
 }
@@ -230,5 +343,26 @@ async fn one_dated_attempt_cannot_cover_a_second_unjournaled_retirement() -> Res
             && retiring(&fx)?.is_empty(),
         "{retry}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_version_denial_allows_later_rule() -> Result<()> {
+    let fx = single_site("mock").await?;
+    let name = fx.head_name(1)?;
+    let denied = name.clone();
+    let bad = serve(&fx, move |r, _| {
+        (r.method == "DELETE" && r.key == denied).then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let _first = command(&fx, 0, &[]).await?;
+    let (code, doc) = command(&fx, 1, POLICY).await?;
+    assert_eq!(code, 1, "{doc}");
+    assert_eq!(
+        fx.catalog()?.status()?.completed,
+        1,
+        "version refusal blocked rule {doc}"
+    );
+    assert!(shared().0.state().objects.contains_key(&name));
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
     Ok(())
 }

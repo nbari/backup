@@ -26,6 +26,9 @@ impl SqliteCatalog {
     }
 
     pub(crate) fn intend_found_copy(&self, pack: &PackSource, dest: i64) -> Result<()> {
+        // The writer lock spans this check and the intent. Credit checks
+        // again inside its transaction, after storage confirmation.
+        Self::check_pack_delete(&*self.pool.get()?, dest, pack.hash, pack.len)?;
         let recorded: bool = self.pool.get()?.query_one(
             "SELECT EXISTS(SELECT 1 FROM PackCopies WHERE pack_id=?1 AND dest_id=?2)",
             params![pack.id, dest],
@@ -56,7 +59,6 @@ impl SqliteCatalog {
             )?,
             "No intent or prior record for the found pack"
         );
-        Self::cancel_unsent_pack_deletes(&tx, dest, pack.hash, pack.len)?;
         packs::count_found_copy(&tx, pack.id, dest)?;
         tx.commit()?;
         Ok(())

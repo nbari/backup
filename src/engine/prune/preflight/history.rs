@@ -31,7 +31,7 @@ impl Gate {
                 .await
                 .with_context(|| format!("Cannot classify {label}"))?;
             if binding.is_some() {
-                check(s3, base).await?;
+                check(s3, base, dest.id).await?;
             }
             sites.insert(
                 dest.id,
@@ -76,14 +76,14 @@ impl Gate {
             at.name
         );
         if site.binding.is_some() {
-            check(s3, base).await?;
+            check(s3, base, at.dest_id).await?;
         }
         Ok(())
     }
 }
 
-async fn check(s3: &S3Store, base: &Path) -> Result<()> {
-    let count = inventory(s3, base)
+async fn check(s3: &S3Store, base: &Path, dest: i64) -> Result<()> {
+    let count = compare(s3, base, Some(dest))
         .await
         .with_context(|| format!("Cannot confirm head history at {}", s3.label()))?;
     if count != 0 {
@@ -96,9 +96,14 @@ async fn check(s3: &S3Store, base: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Match the inventories in both directions. The full term-qualified name identifies a head. Only diagnostic names can have a second row, and IDs
-/// there are opaque, unique within that name, not ordered.
+#[cfg(test)]
 pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
+    compare(s3, base, None).await
+}
+
+/// Match both inventories by term-qualified name. History carries names,
+/// not authenticated digests; the line fence checks the actual bytes.
+async fn compare(s3: &S3Store, base: &Path, dest: Option<i64>) -> Result<u64> {
     let file = tempfile::NamedTempFile::new_in(base)?;
     let db = Connection::open(file.path())?;
     db.execute_batch(
@@ -130,6 +135,9 @@ pub(super) async fn inventory(s3: &S3Store, base: &Path) -> Result<u64> {
                     ])?;
             }
             Observation::Current(head) => {
+                if let Some(id) = dest && head.size == crate::format1::head::HEAD_LEN as u64 {
+                    super::super::heads::check_seen(id, &head.name, None)?;
+                }
                 ensure!(
                     db.prepare_cached(
                         "DELETE FROM Heads WHERE name = ? AND size = ? AND modified = ? AND etag = ?"

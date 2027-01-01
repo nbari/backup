@@ -167,6 +167,7 @@ impl Backup {
             });
         }
         let publisher = PruneContext {
+            now: jiff::Timestamp::now(),
             prior: None,
             turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
@@ -248,6 +249,7 @@ impl Backup {
             })
             .collect::<Result<_>>()?;
         let publisher = PruneContext {
+            now: jiff::Timestamp::now(),
             prior: None,
             turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
@@ -292,6 +294,7 @@ impl Backup {
             seen: dest.heads.floor.map_or(0, |f| f.0),
         };
         let publisher = PruneContext {
+            now: jiff::Timestamp::now(),
             prior: None,
             turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,
@@ -336,6 +339,7 @@ impl Backup {
             seen: dest.heads.floor.map_or(0, |f| f.0),
         };
         let publisher = PruneContext {
+            now: jiff::Timestamp::now(),
             prior: None,
             turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,

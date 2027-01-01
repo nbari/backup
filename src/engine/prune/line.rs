@@ -59,6 +59,10 @@ impl std::fmt::Display for Disputed {
 
 impl std::error::Error for Disputed {}
 
+pub(super) fn dispute(error: &anyhow::Error) -> bool {
+    error.is::<Disputed>() || error.is::<format1::WriterBlocked>()
+}
+
 /// A scan that already has to stop goes on to look for a disputed writer,
 /// until this many objects could not be read.
 const UNREAD: usize = 8;
@@ -94,7 +98,13 @@ pub(super) fn judge(
     marker: &Marker,
     writer: &WriterCredential,
 ) -> Result<Option<Head>> {
-    let inspected = head::inspect(bytes, path, marker, Authority::Public, Operation::Strict);
+    let inspected = head::inspect(
+        bytes,
+        path,
+        marker,
+        Authority::Writer(writer),
+        Operation::Strict,
+    );
     let Ok(admitted) = inspected.admission.and_then(head::Admission::require_clean) else {
         // Authenticated term evidence is significant even at a broken name.
         if let Ok(cert) = inspected.certificate {
@@ -128,17 +138,6 @@ pub(super) fn judge(
             own.first_generation().get()
         ))
         .into());
-    }
-    if cert.term() == own.term() {
-        head::inspect(
-            bytes,
-            path,
-            marker,
-            Authority::Writer(writer),
-            Operation::Strict,
-        )
-        .admission?
-        .require_clean()?;
     }
     let extent = admitted.manifest_extent();
     Ok(Some(Head {
@@ -209,6 +208,9 @@ pub(super) async fn reprove_head(
     if let Some(wire) = bytes {
         let h = judge(Some(catalog), &wire, path.as_str(), site.marker(), writer)?
             .context("Journaled head is no longer authentic")?;
+        if present {
+            super::heads::check_seen(dest.id, path.as_str(), Some(h.digest))?;
+        }
         ensure!(
             bound.as_deref().is_none_or(|old| old == wire)
                 && catalog
@@ -275,11 +277,13 @@ pub(super) async fn scan(
     super::fault::check(super::fault::Point::BeforeHeadScan)?;
     let floor = dest.heads.floor.map_or(0, |(generation, _)| generation);
     let mut look = |path: &str, head: Option<Head>| {
+        let checked = head.map(|h| super::heads::check_seen(dest.id, path, Some(h.digest)));
         if let Some(old) = head
             && old.name.generation.get() < floor
         {
             check_recorded(catalog, dest.id, &old)?;
         }
+        checked.transpose()?;
         visit(path, head)
     };
     let mut stops = Stops::default();
@@ -448,6 +452,9 @@ async fn check_tip(
     let highest = selected
         .as_ref()
         .map(|h| *blake3::hash(h.bytes()).as_bytes());
+    let checked = selected
+        .as_ref()
+        .map(|h| super::heads::check_seen(dest.id, h.name(), highest));
     #[cfg(test)]
     super::fault::check(super::fault::Point::BeforeHeadNames)?;
     let mut terms = std::collections::BTreeMap::new();
@@ -478,7 +485,8 @@ async fn check_tip(
             ensure!(
                 !heads_done
                     || retained
-                    || matches!(&pinned, Store::S3(s) if s.locked(&ObjectKey::Format1Head(head.name.into()))),
+                    || matches!(&pinned, Store::S3(s) if s.locked(&ObjectKey::Format1Head(head.name.into()))?)
+                    || bound_wait(catalog,dest,&head)?,
                 "Unexpected retained head: {}",
                 head.name
             );
@@ -486,6 +494,8 @@ async fn check_tip(
         Ok(())
     }))
     .await?;
+    checked.transpose()?;
+    super::heads::check_pass()?;
     ensure!(
         tip.map(|h| h.digest) == highest,
         "Head changed after selecting the highest head"
@@ -498,19 +508,43 @@ async fn check_tip(
     };
     let found = tip.map(|h| (h.name.generation.get(), h.digest));
     if found == dest.heads.floor || sent {
-        // A head that a lock keeps does not stand in for a retained one. A
-        // pair that is not complete yet has only the heads on record.
-        for (generation, _) in &pair {
-            ensure!(
-                seen.contains(generation),
-                StopsHere(format!(
-                    "Retained head of generation {generation} is missing"
-                ))
-            );
-        }
+        check_witnesses(&pair, &seen)?;
         return Ok(pinned);
     }
     Err(Box::pin(other_tip(catalog, dest, &site, found)).await?)
+}
+
+// An older locked head cannot stand in for either witness.
+fn check_witnesses(pair: &[(u64, [u8; 32])], seen: &std::collections::BTreeSet<u64>) -> Result<()> {
+    for (generation, _) in pair {
+        ensure!(
+            seen.contains(generation),
+            StopsHere(format!(
+                "Retained head of generation {generation} is missing"
+            ))
+        );
+    }
+    Ok(())
+}
+
+// Only the exact head pinned during cleanup may stay behind.
+// A replacement or an unbound name stops the next dispatch.
+fn bound_wait(catalog: &SqliteCatalog, dest: &Destination, head: &Head) -> Result<bool> {
+    use crate::db::sqlite::{DeleteMode, DeleteWait};
+    let Some(row) = catalog.pending_delete(
+        dest.ident.context("missing marker")?,
+        "head",
+        &head.name.to_string(),
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok((super::delete::refused_head(&row)
+        || (matches!(row.mode, DeleteMode::Version(_))
+            && matches!(row.wait, Some(DeleteWait::Timed(_) | DeleteWait::Hold))))
+        && catalog
+            .bound_prune_head(&row)?
+            .is_some_and(|wire| blake3::hash(&wire).as_bytes() == &head.digest))
 }
 
 /// Why the tip is refused, as a run and a check tell it.

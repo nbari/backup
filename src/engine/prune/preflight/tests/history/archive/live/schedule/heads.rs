@@ -91,21 +91,22 @@ async fn r2_fixture(locked: bool) -> Result<Fixture> {
 }
 
 #[tokio::test]
-async fn a_stop_after_consuming_the_skip_cannot_use_it_again() -> Result<()> {
+async fn dated_heads_need_no_scheduling_hint() -> Result<()> {
     let fx = single_site("mock").await?;
     serve(&fx, |r, _| {
         r.query.contains_key("retention").then(|| dated(10).into())
     });
     let (code, first) = command(&fx, 0, &["--keep-last", "2"]).await?;
     ensure!(code == 0 && destination(&first)["timed"] == 4, "{first}");
-    // Stop before settlement changes even one of the recorded rows.
-    let consumed =
-        SqliteCatalog::open(&fx.config.join("t.db"))?.take_dated_head_wait(&BTreeSet::new())?;
+    let db = rusqlite::Connection::open(fx.config.join("t.db"))?;
+    assert_eq!(
+        db.execute("DELETE FROM Config WHERE name='prune_dated_head_wait'", [])?,
+        0
+    );
     let (code, done) = command(&fx, 11, POLICY).await?;
     assert!(
-        consumed
-            && code == 1
-            && fx.catalog()?.status()?.completed == 2
+        code == 0
+            && fx.catalog()?.status()?.completed == 1
             && pending(&fx)?.is_empty()
             && retiring(&fx)?.is_empty(),
         "{done}"
@@ -114,7 +115,7 @@ async fn a_stop_after_consuming_the_skip_cannot_use_it_again() -> Result<()> {
 }
 
 #[tokio::test]
-async fn cancelling_one_timed_head_invalidates_the_recorded_skip() -> Result<()> {
+async fn cancelled_head_attempt_is_proved_again_before_selection() -> Result<()> {
     let fx = single_site("mock").await?;
     serve(&fx, |r, _| {
         r.query.contains_key("retention").then(|| dated(10).into())
@@ -135,8 +136,8 @@ async fn cancelling_one_timed_head_invalidates_the_recorded_skip() -> Result<()>
     ensure!(code == 0 && pending(&fx)?.len() == 3, "{cancelled}");
     let (code, done) = command(&fx, 11, POLICY).await?;
     assert!(
-        code == 1
-            && fx.catalog()?.status()?.completed == 2
+        code == 0
+            && fx.catalog()?.status()?.completed == 1
             && pending(&fx)?.is_empty()
             && retiring(&fx)?.is_empty(),
         "{done}"
@@ -256,47 +257,80 @@ async fn cycles(fx: Fixture, peer: Peer) -> Result<()> {
                 .then(|| dated(if expired.contains(&r.key) { 300 } else { until }).into())
         });
         let (code, wait) = command(&fx, start, &["--keep-last", "2"]).await?;
-        let (remote, sites) = match peer {
-            Peer::None => (destination(&wait), 1),
-            Peer::Disk => (site(&wait), 2),
+        let remote = match peer {
+            Peer::None => destination(&wait),
+            Peer::Disk => {
+                assert_eq!(destination(&wait)["packs"], 0, "{wait}");
+                assert_eq!(destination(&wait)["preserved_packs"], 1, "{wait}");
+                site(&wait)
+            }
             Peer::R2 { locked } => {
                 let locks = site(&wait)["locked_count"].as_u64().context("R2 locks")?;
                 assert_eq!(locks != 0, locked, "{wait}");
-                (destination(&wait), 2)
+                if !locked {
+                    assert_eq!(site(&wait)["packs"], 0, "{wait}");
+                    assert_eq!(site(&wait)["preserved_packs"], 1, "{wait}");
+                }
+                destination(&wait)
             }
         };
-        // A publication for the locked destination goes to both, and the head
-        // it makes old here is dated: the policy waits once for it.
-        let once = locked && start != 0;
+        let prior = if locked && start != 0 { 2 } else { 0 };
+        let sites = if matches!(peer, Peer::None) { 1 } else { 2 };
         assert!(
             code == 0
                 && remote["waiting_for_heads"] == true
                 && remote["earliest_retry"] == NOW + start + 300
-                && wait.pointer("/summary/selection_deferred") == Some(&json!(once))
-                && retiring_here(&fx)? == usize::from(!once)
-                && (locked || retiring(&fx)?.len() == sites)
+                && wait.pointer("/summary/selection_deferred") == Some(&json!(false))
+                && retiring_here(&fx)? == prior + 1
+                && retiring(&fx)?.len() == sites * (prior + 1)
                 && pending(&fx)?
                     .iter()
                     .all(|row| matches!(row.key, ObjectKey::Format1Head(_))),
             "{wait}"
         );
-        let (code, done) = command(&fx, start + 301, POLICY).await?;
+        let (code, done) = after_expiry(&fx, start + 301, matches!(peer, Peer::Disk)).await?;
         assert!(
             code == 0
-                && done.pointer("/summary/versions") == Some(&json!(1 + i32::from(once)))
+                && done.pointer("/summary/versions") == Some(&json!(1))
                 && fx.catalog()?.status()?.completed == 1
                 && pending(&fx)?.is_empty()
-                && retiring_here(&fx)? == 0
+                && retiring_here(&fx)? == if locked { prior + 2 } else { 0 }
                 && bad.load(Ordering::Relaxed) == 0,
             "{done}"
         );
-        // Only the packs of the locked heads stay, at the locked destination.
+        // An R2 refusal keeps both copies even after the date expires.
         let left = retiring(&fx)?.len();
         assert_eq!(left != 0, locked, "{done}");
         if locked {
-            assert_eq!(site(&done)["preserved_packs"], left, "{done}");
+            assert_eq!(left, 2 * (prior + 2));
+            for at in [site(&done), destination(&done)] {
+                assert_eq!(at["preserved_packs"], prior + 2, "{done}");
+            }
         }
         expired = objects(&shared().0, &fx.prefix).into_keys().collect();
     }
     Ok(())
+}
+
+async fn after_expiry(fx: &Fixture, at: u64, disk: bool) -> Result<(u8, Value)> {
+    let (code, done) = command(fx, at, POLICY).await?;
+    if !disk {
+        return Ok((code, done));
+    }
+    // A disk has no dated intent. Its pin left the same durable state as
+    // a stop before pack cleanup. Settle both copies before a new selection.
+    assert!(
+        code == 1
+            && done
+                .pointer("/summary/retention_pending")
+                .is_some_and(Value::is_string)
+            && done.pointer("/summary/versions") == Some(&json!(0))
+            && destination(&done)["packs"] == 1
+            && site(&done)["packs"] == 1
+            && fx.catalog()?.status()?.completed == 2
+            && pending(fx)?.is_empty()
+            && retiring(fx)?.is_empty(),
+        "{done}"
+    );
+    command(fx, at + 1, POLICY).await
 }

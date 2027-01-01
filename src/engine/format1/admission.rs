@@ -672,6 +672,32 @@ impl Destination {
         Ok(())
     }
 
+    /// Prune has already scanned all directories and proved the line.
+    /// Read the exact name again without repeating a catalog-code search.
+    pub(in crate::engine) async fn retained_head(
+        &self,
+        name: HeadName,
+        digest: [u8; 32],
+    ) -> Result<HeadSelection> {
+        let entry = Entry {
+            path: name.to_string(),
+            directory: false,
+            unreadable: false,
+        };
+        let head = self
+            .probe(&entry, Authority::Public, Operation::Strict)
+            .await?
+            .into_selection()
+            .with_context(|| {
+                format!("Cannot authenticate retained head {name}: missing or invalid")
+            })?;
+        ensure!(
+            blake3::hash(head.bytes()).as_bytes() == &digest,
+            "Retained head changed: {name}"
+        );
+        Ok(head)
+    }
+
     async fn probe(
         &self,
         entry: &Entry,

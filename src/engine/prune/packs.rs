@@ -74,6 +74,9 @@ pub(super) async fn prepare_at<'a>(
         .tempdir_in(publisher.scratch.directory())?;
     let file = tempfile::NamedTempFile::new_in(directory.path())?;
     let work = catalog.pack_retirements(file.path(), dest.id)?;
+    if let Some(listing) = gate.listing {
+        listing.bind_pins(&work)?;
+    }
     if let Some(checks) = gate.checks {
         let inventory = rusqlite::Connection::open(file.path())?;
         inventory.execute_batch(
@@ -84,6 +87,7 @@ pub(super) async fn prepare_at<'a>(
         work.exclude_failed_reads(checks, dest.id)?;
     }
     let cleanup = Cleanup {
+        listing: gate.listing.cloned(),
         publisher,
         outlet,
         catalog,
@@ -157,6 +161,7 @@ pub(crate) async fn remove_retiring_packs(
 }
 
 struct Cleanup<'a> {
+    listing: Option<PackListing>,
     publisher: &'a PruneContext<'a>,
     outlet: &'a Outlet<'a>,
     catalog: &'a SqliteCatalog,
@@ -399,6 +404,7 @@ impl Cleanup<'_> {
         if let Some(site) =
             delete::Qualified::new(self.catalog, self.publisher, self.outlet, history)?
         {
+            let site = site.for_packs(&self.work);
             let result = self.qualified(&site, barrier, report).await;
             (report.deleted, report.deleted_bytes) = self.work.deleted(self.dest.id)?;
             report.deferred = eligible.saturating_sub(report.deleted);
@@ -421,8 +427,11 @@ impl Cleanup<'_> {
             &self.dest,
             self.outlet.store,
             self.publisher.key,
+            &self.work,
+            self.listing.as_ref(),
         )
         .await;
+        let sent = self.publisher.heed(self.dest.id, sent);
         let pending = self.catalog.pending_pack_deletes(self.outlet.ident)?;
         (report.deleted, report.deleted_bytes) = self.work.deleted(self.dest.id)?;
         report.deferred = pending;
@@ -449,6 +458,8 @@ impl Cleanup<'_> {
             .resume("pack", |row| {
                 Ok(if self.work.accept(row, barrier)? {
                     delete::Reproof::Ready
+                } else if self.work.pinned_intent(row)? {
+                    delete::Reproof::Pinned
                 } else {
                     self.work.omit_candidate(row)?;
                     delete::Reproof::Refused("retirement or barrier no longer proved")

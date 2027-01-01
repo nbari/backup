@@ -72,6 +72,7 @@ async fn a_pending_head_delete_needs_a_current_lock_refusal() -> Result<()> {
     let lock = Arc::new(CatalogLock::try_acquire(&fx.config, "t")?);
     let catalog = SqliteCatalog::open(&fx.config.join("t.db"))?;
     let publisher = PruneContext {
+        now: jiff::Timestamp::now(),
         prior: None,
         turned_away: crate::engine::prune::TurnedAway::default(),
         recorder: &Recorder::new(catalog.clone(), lock),
@@ -153,8 +154,29 @@ async fn locked_heads_keep_only_their_closures_until_unlock() -> Result<()> {
 
     // Make the old catalog objects deletable even though the heads are
     // still locked. The second sweep must pin them again from scratch.
-    answers(|request, state| state.r2_rule(request, |key| key.contains("/heads/")));
+    let reads = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let count = reads.clone();
+    answers(move |request, state| {
+        if request.method == "GET" && request.key.contains("/catalog-pieces/") {
+            *count
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(request.key.clone())
+                .or_insert(0usize) += 1;
+        }
+        state.r2_rule(request, |key| key.contains("/heads/"))
+    });
     fx.prune(None, 0).await?.0?;
+    assert_eq!(
+        reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .copied()
+            .max(),
+        Some(1),
+        "piece downloads per kept head"
+    );
     fs::rename(&fx.disk, fx.root.path().join("offline"))?;
     restore_head(&fx, 1, b"first").await?;
     restore_head(&fx, 2, b"second").await?;
@@ -299,6 +321,20 @@ fn reasons(fx: &Fixture, summary: &crate::engine::prune::live::Summary) -> Resul
 
 /// The manifest of that old head is read by the digest in the head. While it
 /// is gone, damaged or not readable every head stays, and without the words.
+fn original_manifest(fx: &Fixture) -> Result<String> {
+    let store = open_store(&remote(fx)?, &fx.namespace, None)?;
+    // The catalog from before the recovery has the manifest on record.
+    let (hash, len): ([u8; 32], i64) =
+        rusqlite::Connection::open(fx.root.path().join("cfg").join("t.db"))?.query_one(
+            "SELECT hash,len FROM CatalogObjects WHERE kind='manifest' AND first_gen=3
+             AND dest_id=(SELECT dest_id FROM Destinations WHERE ident=?)",
+            [remote(fx)?.ident.context("marker")?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+    let len = u64::try_from(len)?;
+    Ok(store.object_name(&ObjectKey::CatalogManifest(BlobDigest { len, hash })))
+}
+
 #[tokio::test]
 async fn old_heads_from_before_a_recovery_at_the_disk_do_not_block_r2_for_ever() -> Result<()> {
     let _guard = BUCKET.lock().await;
@@ -311,18 +347,7 @@ async fn old_heads_from_before_a_recovery_at_the_disk_do_not_block_r2_for_ever()
     let why = reasons(&fx, &summary)?;
     assert!(why.contains("recovery words"), "{why}");
     assert_eq!(heads_there(&fx), all);
-
-    let store = open_store(&remote(&fx)?, &fx.namespace, None)?;
-    // The catalog from before the recovery has the manifest on record.
-    let (hash, len): ([u8; 32], i64) =
-        rusqlite::Connection::open(fx.root.path().join("cfg").join("t.db"))?.query_one(
-            "SELECT hash,len FROM CatalogObjects WHERE kind='manifest' AND first_gen=3
-             AND dest_id=(SELECT dest_id FROM Destinations WHERE ident=?)",
-            [remote(&fx)?.ident.context("marker")?],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-    let len = u64::try_from(len)?;
-    let manifest = store.object_name(&ObjectKey::CatalogManifest(BlobDigest { len, hash }));
+    let manifest = original_manifest(&fx)?;
     let bytes = cloud()
         .state()
         .objects
@@ -382,6 +407,10 @@ async fn old_heads_from_before_a_recovery_at_the_disk_do_not_block_r2_for_ever()
     assert!(asked);
     let kept = heads_there(&fx);
     assert!(kept.len() == 3 && kept.contains(&locked), "{kept:?}");
+    assert!(
+        fx.catalog()?.prune_manifest_recorded(remote(&fx)?.id, 3)?,
+        "sibling removed without recording recovered closure"
+    );
     fs::rename(&fx.disk, fx.root.path().join("offline"))?;
     restore_head(&fx, 3, b"third").await?;
     fs::rename(fx.root.path().join("offline"), &fx.disk)?;
@@ -401,14 +430,14 @@ async fn old_heads_from_before_a_recovery_at_the_disk_do_not_block_r2_for_ever()
     Ok(())
 }
 
-/// The disk and a plain bucket delete such heads without their manifests.
+/// Even an unlocked bucket may keep the ancestor after an interrupted send.
 #[tokio::test]
-async fn old_heads_from_before_a_recovery_go_at_a_plain_bucket_without_words() -> Result<()> {
+async fn old_heads_from_before_a_recovery_go_at_a_plain_bucket_with_words() -> Result<()> {
     let fx = recovered_from_the_disk("mock").await?;
     let admin = fx.admin()?;
     let (result, summary, asked) = prune_with_words(&fx, Some(&admin), 2).await?;
     result.with_context(|| format!("{summary:?}"))?;
-    assert!(!asked);
+    assert!(asked);
     let prefix = format!("{}/{}/heads/", fx.prefix, fx.namespace);
     assert_eq!(objects(&shared().0, &prefix).len(), 2);
     assert_eq!(

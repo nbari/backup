@@ -327,7 +327,7 @@ async fn a_prefix_lock_defers_only_locked_deletes_then_deep_verify_and_restore_p
             && summary
                 .destinations
                 .iter()
-                .any(|at| at.label != fx.target && at.packs == 2)
+                .any(|at| at.label != fx.target && at.packs == 0 && at.preserved_packs == 2)
             && locked > 1
             && remote.locked.as_ref().is_some_and(|why| why
                 .contains(&format!("{locked} object(s) still locked"))
@@ -343,7 +343,8 @@ async fn a_prefix_lock_defers_only_locked_deletes_then_deep_verify_and_restore_p
         summary
             .destinations
             .iter()
-            .any(|at| at.label == fx.target && at.packs == 0 && at.preserved_packs == 2)
+            .all(|at| at.packs == 0 && at.preserved_packs == 2)
+            && summary.destinations.len() == 2
             && remaining() == 2
             && fx.catalog()?.pending_head_deletes(ident)? == locked,
         "{summary:?}"
@@ -359,10 +360,14 @@ async fn a_prefix_lock_defers_only_locked_deletes_then_deep_verify_and_restore_p
     let (result, summary) = fx.prune(None, 0).await?;
     result?;
     assert!(
-        summary.destinations.iter().any(|at| at.label == fx.target
-            && at.packs == 1
-            && at.deferred_packs == 1
-            && at.locked_count == 1),
+        summary
+            .destinations
+            .iter()
+            .any(|at| at.label != fx.target && at.packs == 2)
+            && summary.destinations.iter().any(|at| at.label == fx.target
+                && at.packs == 1
+                && at.deferred_packs == 1
+                && at.locked_count == 1),
         "{summary:?}"
     );
     assert_eq!(remaining(), 1);

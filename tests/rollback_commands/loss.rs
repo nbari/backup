@@ -75,10 +75,11 @@ async fn accepted_at_terminal_is_reported_preserved_and_healed() -> Result<()> {
     let result = terminal::interact(restore, &[(b"to restore: ", words.as_bytes())], 4).await?;
     assert!(result.contains(&name), "{result}");
     assert!(!into.join(b.source.strip_prefix("/")?).exists());
-    // The older head does not carry the answer yet.
-    let pending = command(&b.cfg, &["prune", "t", "--yes", "--keep-last", "1"]).output()?;
-    assert_eq!(pending.status.code(), Some(1));
-    assert!(String::from_utf8(pending.stdout)?.contains("Unaccepted chunk gap"));
+    // Prune supplies the second witness without another run.
+    success(&mut command(
+        &b.cfg,
+        &["prune", "t", "--yes", "--keep-last", "1"],
+    ))?;
     assert_eq!(losses(&b)?, 1);
     fs::write(&b.source, b"second version")?;
     success(&mut command(&b.cfg, &["run", "t"]))?;

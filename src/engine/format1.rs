@@ -16,6 +16,7 @@ pub(crate) use runtime::{image_directory, publish, publish_beside, resume};
 mod read;
 #[cfg(test)]
 pub(crate) use read::WRITTEN_AS;
+pub(super) use read::manifest_path;
 pub use read::{CatalogImages, OpenCatalog, ReadCredential};
 
 #[cfg(test)]

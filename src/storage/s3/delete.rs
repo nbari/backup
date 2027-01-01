@@ -51,7 +51,7 @@ impl S3Store {
             .find_map(|(key, reason)| reason.map(|kind| (key, kind)))
         {
             if kind == Kind::BucketLock {
-                anyhow::bail!("{}: {}", self.label(), self.record_lock(key));
+                anyhow::bail!("{}: {}", self.label(), self.record_lock(key)?);
             }
             return Err(self.delete_error(kind).into());
         }
@@ -71,18 +71,19 @@ impl S3Store {
         &self,
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<String>>> {
-        Ok(self
-            .delete_outcomes(keys)
+        self.delete_outcomes(keys)
             .await?
             .into_iter()
             .zip(keys)
             .map(|(reason, key)| {
-                reason.map(|kind| match kind {
-                    Kind::BucketLock => self.record_lock(key),
-                    _ => self.delete_error(kind).kind.to_string(),
-                })
+                reason
+                    .map(|kind| match kind {
+                        Kind::BucketLock => self.record_lock(key),
+                        _ => Ok(self.delete_error(kind).kind.to_string()),
+                    })
+                    .transpose()
             })
-            .collect())
+            .collect()
     }
 
     fn delete_error(&self, kind: Kind) -> S3Error {
@@ -94,28 +95,34 @@ impl S3Store {
         self.error(Op::Delete, BATCH, kind)
     }
 
+    // Prune uses this same boundary for its last survivor check.
+    pub(crate) fn delete_width(count: usize) -> usize {
+        if count <= 4 {
+            1
+        } else {
+            DeleteObjects::MAX_OBJECTS
+        }
+    }
+
     async fn delete_outcomes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<Kind>>> {
-        let mut names: Vec<_> = keys
-            .iter()
-            .filter(|key| !self.locked(key))
-            .map(|key| self.name(key))
-            .collect();
+        let mut names = Vec::new();
+        for key in keys {
+            if !self.locked(key)? {
+                names.push(self.name(key));
+            }
+        }
         names.sort_unstable();
         names.dedup();
         let mut confirmed = vec![Some(UNACKNOWLEDGED); names.len()];
         // Small sparse pages keep each confirmation window around its own key.
-        let width = if names.len() <= 4 {
-            1
-        } else {
-            DeleteObjects::MAX_OBJECTS
-        };
+        let width = Self::delete_width(names.len());
         for (names, slots) in names.chunks(width).zip(confirmed.chunks_mut(width)) {
             let page = self.remove_page(names).await?;
             slots.copy_from_slice(&page);
         }
         keys.iter()
             .map(|key| {
-                if self.locked(key) {
+                if self.locked(key)? {
                     return Ok(Some(Kind::BucketLock));
                 }
                 let name = self.name(key);

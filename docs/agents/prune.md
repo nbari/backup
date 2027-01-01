@@ -41,7 +41,9 @@ second certificate of this term disputes the writer and stops all of them,
 whatever else is wrong there: `line::scan` tells a `StopsHere` only at its
 end, so that it cannot hide a dispute, and gives up after eight failed reads. So
 does a head that only appears between admission and the recheck before the
-first delete; the next prune admits the others again.
+first delete; the next prune admits the others again. A dispute found in
+cleanup, including a recheck of an earlier intent, stops all further
+deletes everywhere. It cannot recall requests already sent.
 A tip above the floor passes only as the exact head on record as sent, and
 a publication observes it before anything is deleted.
 Publications of a prune use the S3 admin configuration when one was given.
@@ -49,6 +51,8 @@ They count the canary as this command's create proof and sweep no temporary
 names in a bucket that was proved: the sweep deletes by key only. Copies found
 again are published before the canaries; at a versioned bucket that
 publication leaves its probe and sweeps nothing (`Admitted::note_versioned`).
+For accepted losses, prune reads the returned pack in full even if a
+metadata lookup would miss it. Only run filters by name and length first.
 Before `already_clean`, a canary at any destination or a writable open,
 `Admitted::check_buckets` checks all S3 buckets. Outside R2 only versioning
 never set, MFA Delete absent and Object Lock off allow key-only deletion.
@@ -81,6 +85,9 @@ passes. Require the routine grants and `s3:GetBucketVersioning`,
 allow short `s3:PutObjectRetention` only at `packs/*/*.canary` under the
 namespace: 60 seconds COMPLIANCE, synchronized clock, never bypass. Keep
 the synced journal; success receipts last 48 hours under identical bindings.
+Saving a dispatch precedes the request. If that canary is gone on restart
+without a receipt, start a new challenge at a fresh name. Its absence
+does not show that the signer can delete a version.
 Recheck settings and marker, ID, digest and locks before dispatch; no
 key-only fallback. Ambiguous history (markers, extra versions, null IDs)
 needs manual review and is never cleared. `prune --abandon-delete DESTINATION
@@ -106,7 +113,9 @@ An accepted loss changes source reuse and publication admission. It never
 allows prune to waive a kept version's coverage or delete a pack that might
 hold the given-up chunk.
 
-Under the writer lock, use a single time and the same version ordering as
+Under the writer lock, use the selection time for the age cutoff in both
+catalog families at every destination, including retries and the clean
+check. Use a single time and the same version ordering as
 the mark to count removals. Before testing deletion, refuse a missing or
 mismatched `--allow-large` for any warning, and refuse any explicitly
 mismatched count. The guard warns for five or more removals over half the
@@ -137,6 +146,20 @@ and must settle before the new retention rule can drop a version it needs.
 state intact. The whole-pack proof runs when history changes or packs are
 reclaimed; cleaning up old catalogs alone reads no pack.
 
+Before committing retirement, compare each target to its whole-pack hash.
+Keep other bytes and their map out of retirement, name the conflict and
+suggest checking the object and repairing the backup. A read failure on a
+target leaves the copy on record. It does not stop a later policy or the
+other targets. This exception does not cover a failed read of a survivor.
+Read retiring targets concurrently up to the usual scan limit. Each
+target without a proof at this destination costs one whole read,
+even with `--sizes-only`. Reuse a successful
+whole read, not an encoding range. Invalidate that proof if a later
+listing shows another length. On restart check again. Key-only
+deletion also reads each unpinned catalog object by hash. Versioned sends
+still check the exact version's bytes. A name can change after a check;
+key-only deletion has no comparison at the store.
+
 Each pass of `Prune::clean_once` begins with the listing proof, in both modes
 and before any head, manifest, piece or pack delete, new or resumed
 (`listed::prove`). A complete pack listing of this invocation, made under its
@@ -151,7 +174,12 @@ listing per destination where nothing failed or was repeated (full reads make
 their own inventories as well). A listing that falls short is made once more
 before it counts against the destination. Then that destination gets no
 archival delete, every pack stays everywhere, and the affected versions and
-paths are told. After a tip fence, a copy whose name was not listed goes off
+paths are told. Each of the newest two images must also name a live location
+for each chunk in a pack still counted and listed at its exact size here.
+A listed addition for a chunk in an older image can be a replacement
+beside a damaged original that still counts. Require the new location in
+the image in that case. Publish covering catalogs and check again.
+After a tip fence, a copy whose name was not listed goes off
 record if the store confirms that the object is gone. Another length or an
 uncertain answer takes nothing off record, and a failed listing proves
 nothing. Chunks in `LostChunks` need no copy here; what may go in spite of
@@ -171,31 +199,37 @@ values. A rebuilt catalog marks every pack without a copy on record as an
 orphan; that only nominates it for the steps below. With a rule, prune also retires known orphan
 objects listed at their recorded length, excluding packs pinned by a write
 or active delete intent or by a live chunk without counted coverage.
-The same transaction clears the orphan flag for those retirements. After
+The same transaction keeps the orphan flag if another destination listed
+the name at a different length or did not list it and could not confirm
+absence by exact lookup. Settling a good sibling cannot clear it. After
 settlement, prune looks again for maps without copies. It refreshes listings
 where it deleted packs. Only a complete listing from every configured
 destination and a separate check of the exact name at each can show the
 pack is absent everywhere. A name listed at another length still counts
 as present. A settled receipt for a deleted copy does not block a retry.
 Each destination keeps enough counted data to restore the kept versions.
+Taking a counted copy off record raises that destination's barrier in
+the same transaction. One acknowledgment covering the change settles
+publication for run, loss acceptance, repair and status. Only prune needs
+two witnesses and makes the extra publication itself.
+Adding a pack alone does not. A completed version
+whose creation generation exceeds the newest acknowledgment also needs
+a barrier. Refresh missing holdings and publish twice before cleanup.
+If yesterday's head predates today's run but today's head includes it,
+that alone costs no publication.
 Prune publishes retirement barriers, removes
 older heads, sweeps unreachable catalog objects, and proves retiring packs
 can go. Each pass uses the same marker-pinned stores. If the survivor proof
 requires newer retained catalogs, prune can repeat those stages within two
-barrier publications per mark. Classify before settlement. Apart from R2,
-require unsent, unconfirmed timed versioned attempts with pack intents
-matching **all** retiring copies by hash and length (`only_dated_waits`).
-The exception is pack cleanup actually withheld everywhere for a dated
-head: `Config.prune_dated_head_wait` is a one-use digest of the marker
-set, barriers, retiring packs and generations at all sites, and unsent
-timed non-pack receipts including a head outside R2. The pinned R2 outlets
-qualify by kind; their intents neither supply nor veto a dated wait, and
-neither do packs of earlier marks that locked heads keep there.
-A missing intent alone never qualifies. Consume
-before settlement; a stop before the skip has no such record. Require
-successful settlement, no remaining non-R2 work and each marker's pending
-keys exactly its R2 lock refusals this invocation (both sets may be empty).
-A remaining date defers selection; a confirmation alone is no known wait.
+barrier publications per mark.
+Classify earlier work before settlement. Dated version attempts must be
+unsent and unconfirmed. A protected head can account for retiring packs
+that have no intent. The fresh proof must account for every remaining
+retirement through an actual pin or a deferred delete. No stored scheduling
+hint authorizes the next selection. A date or a pinned head allows unrelated
+cleanup and selection. R2 needs a refusal this invocation for each
+outstanding lock. A failure to verify a target isolates that name. A
+failure to prove a survivor stops the deletes that depend on it.
 Recheck S3 fences and settings, enabled history and bound 48-hour receipts
 immediately before the selection on both the first and settling paths.
 Give the new mark its own publication budget and repeat
@@ -218,7 +252,12 @@ marker, attempt and barrier before the store is touched. Pending rows survive
 denial and uncertain proof; only confirmed absence settles a row. A settled
 pack copy is `deleted` until its map is removed. A removed destination's
 intents become inactive, and recovery drops them in pages with the retiring
-rows. Run and repair do not dispatch archival deletes.
+rows. Run and repair do not dispatch archival deletes. An inactive receipt
+for an unanswered key-only pack delete still prevents rediscovery or a
+new write from giving the name credit. Check this before creating a
+write intent for a returned pack and again at credit. Preserve the unanswered request
+when a later retry succeeds or finds absence. Only the retirement settles.
+Giving up an attempt cannot recall a request.
 A complete, well-formed provider listing that falsely reports absence cannot
 be detected by the deletion check. A writer that can rename within a disk
 destination can replace an object between inspection and unlink; deletion
@@ -235,7 +274,7 @@ An edit preserves another marker's pending pack deletion when the removed
 destination holds a counted copy of that pack. Pending head or catalog object
 deletes do not fence an unrelated destination edit.
 The archival journal allocates cleanup attempts from a persistent counter.
-Recording a new attempt deactivates an older pending intent for the same
+Recording a new attempt deactivates an older unsent intent for the same
 marker and object name in that transaction. Head cleanup runs under the lock
 after publication settlement. It checks both retained heads and the distinct
 manifest and piece objects of their local closures at the destination before
@@ -245,17 +284,31 @@ heads in place. Only authenticated heads below the older witness are deleted.
 R2 tells of a lock only by refusing the delete, so any older head there may
 stay: before the first head delete, also of a stopped prune, the recorded
 catalog objects of **every** older head are read and compared by hash
-(`Proof::check_older`; what the retained pair shares is not read again, and no
-key is needed). One that is missing, damaged, unread or not covered keeps all
-old heads there. A recovery from another destination brings no manifest record
-of the head it was taken from. Where no manifest is on record for the generation
-of an old head on the line, `Proof::closure` reads the manifest by the digest in
-that head and takes the closure from it, into the scratch of the proof alone. For
-an earlier term that needs the recovery words. Nothing of it is kept: while a
-lock keeps that head, every prune that has to prove it asks for them again. After
-the lock has ended, one prune with the words removes the head. Disk, plain S3 and
-versioned buckets need no closure of an old head that goes, so they have no such
-step.
+(`Proof::check_older`). The pair shares a piece cache with older retained
+heads. A previously refused or unanswered head needs proof on every backend
+before another attempt. One that is missing, damaged, unread or not covered keeps all
+old heads there. Recovery at a peer or a cancelled publication can leave an
+ancestor without a manifest row. Even if a receipt exists, `Proof::rebuild`
+reads the manifest by the digest in that head and checks the pieces by hash.
+Commit that coverage before a
+sibling goes. Opening a catalog from an earlier term needs the recovery
+words. Rebuild missing coverage at disks and all buckets before checking
+locks or retrying an interrupted delete. Refuse a conflicting receipt or
+manifest. Outside R2 an old head with recorded coverage eligible
+for its first delete needs no object reads unless protection keeps it. On a versioned
+bucket with Object Lock, check each old head's version, legal hold and
+retention date before resuming or sending any deletes. Open every catalog
+that has to stay and check its recorded objects. Only the newest two
+need seals and chunk coverage. For each older retained catalog pin its
+counted live packs at every destination as described below. A gap
+does not take away any of those pins or prevent a retry after unlock.
+The engine sends one head at a time. An unexpected refusal stops
+further requests until the head is proved. A repeated unlink refusal
+or access denial at a plain or versioned bucket pins the exact head
+before another send. A version delete stays bound to the same ID.
+A transport failure still ends dispatch. At R2 the refusal adds the
+pins before the next request. Store at most 128 refusal keys in the set
+and spill the rest to a temporary database.
 `line::scan` takes the catalog and the destination, and refuses a head below the
 floor that is not on the recorded line (`line::check_recorded`). So every scan
 does: of the admission, of every fence and dispatch in every family, of a
@@ -274,6 +327,20 @@ comparison or adoption evidence for the two newest retained heads, and prove
 both surviving copies and seals at each destination. No coverage for one head
 means no deletes there, not merely no catalog sweep.
 
+While each older retained image is open, keep the hashes of all packs it
+counts anywhere for a live chunk. If none has a copy on record in the
+working catalog any more (counted or retiring), pin every location the image
+lists. A retiring one is enough: it was compared whole before it retired and is
+pinned itself. Taking it as gone made each locked image hand every earlier pack
+of a chunk on to the next one. Signature checks that passed are remembered in
+memory for one prune; names, markers, terms, tags and digests are checked each time. A later image with a counted
+replacement need not keep the retiring original. Union the hashes in scratch
+for all destinations, including those without retirements. Apply the pins
+to fresh, orphan and replay work; never share seals or loss witnesses.
+After head cleanup, every later scan checks authenticated names and digests
+against the retained proof. A new head withholds packs everywhere until
+another pass proves it.
+
 Pin manifest and piece objects needed by any retained generation and pending
 attempt. Recheck these pins, marker, head line, age and survivor evidence on
 resume, **before** sending a delete or settling an apparent absence. Record a
@@ -286,6 +353,10 @@ acknowledged retained heads**. A retiring or uncounted pack that may contain
 it stays. Lost rows carry no liveness: remove those no longer reached by a
 kept entry or indirect attribute; copy surviving rows exactly through
 compaction and recovery.
+
+An unreadable version listing or HEAD for a single pack or aged catalog
+object holds that name back. An ambiguous history still needs manual
+review. Count blockers separately from the examples shown in reports.
 
 Pack cleanup follows barrier publication, head cleanup and the catalog sweep
 under the same lock. It takes the head report for the retained pair and fences
@@ -304,6 +375,15 @@ selects one encoding from a counted copy recorded by the older head for each
 live chunk in the retiring packs. The
 selection is indexed in scratch and grouped by survivor pack. It checks
 digests in merged ranges or in the whole pack when most of it is needed.
+Right before each physical pack request or unlink, look up its
+distinct chosen survivors by name and length, in parallel up to the usual pack read
+limit. A missing, changed or uncertain survivor holds the request back.
+Repeat the writer and line fence after these reads, before dispatch.
+Keep a pack or catalog batch together only when all targets have
+passed, none are locked and the bucket sends one physical request.
+Sparse requests and disk unlinks each get their own check.
+This is not a lock on the store: a survivor can still disappear between
+the last lookup and deletion.
 A later survivor raises the publication barrier for a later pass. A failed
 range needs a whole-object check before cleanup can record a loss. A
 confirmed loss leaves the retiring bytes and map for repair, which refills

@@ -151,6 +151,18 @@ impl SqliteCatalog {
 }
 
 impl PackRetirements {
+    pub(crate) fn pinned_intent(&self, row: &DeleteIntent) -> Result<bool> {
+        let ObjectKey::Pack(hash, len) = row.key else {
+            return Ok(false);
+        };
+        Ok(self.0.query_one(
+            "SELECT EXISTS(SELECT 1 FROM Retiring JOIN Pinned USING(hash)
+            WHERE hash=? AND len=? AND gen<=?)",
+            params![hash.as_bytes(), i64::try_from(len)?, row.barrier],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn pin(&self, hash: PackHash) -> Result<()> {
         self.0
             .execute("INSERT INTO Pinned(hash,retained) VALUES(?,1) ON CONFLICT(hash) DO UPDATE SET retained=1", [hash.as_bytes()])?;
@@ -273,6 +285,26 @@ impl PackRetirements {
         tx.execute(CHOOSE, params![dest, older])?;
         tx.execute(EXTENTS, [])?;
         tx.execute(SURVIVORS, [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// After the content proof, narrow the lookup to this batch's choices.
+    pub(crate) fn select_batch(&self, keys: &[ObjectKey]) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM Survivors", [])?;
+        for key in keys {
+            let ObjectKey::Pack(hash, _) = key else {
+                anyhow::bail!("expected pack")
+            };
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO Survivors
+                SELECT c.pack_id FROM Retiring r CROSS JOIN catalog.PackEntries pe USING(pack_id)
+                CROSS JOIN catalog.Encodings e USING(enc_id) CROSS JOIN Chosen c USING(chunk_id)
+                WHERE r.hash=?",
+            )?
+            .execute([hash.as_bytes().as_slice()])?;
+        }
         tx.commit()?;
         Ok(())
     }

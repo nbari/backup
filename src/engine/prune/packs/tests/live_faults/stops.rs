@@ -4,6 +4,471 @@ use super::*;
 use crate::storage::local::directory_syncs;
 
 mod exclusions;
+mod restart;
+
+#[tokio::test]
+async fn prior_disk_denial_requires_its_closure_before_retry() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    backup.history().await?;
+    backup.run().await?;
+    let db = backup.catalog()?;
+    let disk = dest(&db)?;
+    let ident = disk.ident.context("marker")?;
+    let key = ObjectKey::Format1Head(testing::name(&db, 1)?.into());
+    db.record_archival_deletes(disk.id, ident, &[key], 0)?;
+    let rows = db.delete_intents_page(ident, "pending", true, 0, 1)?;
+    db.start_delete_page(&rows)?;
+    db.mark_delete_page(&rows, &[Some("permission denied".into())])?;
+    let hash: String = backup.db()?.query_one(
+        "DELETE FROM CatalogObjects WHERE kind='manifest' AND first_gen=1 RETURNING lower(hex(hash))",
+        [],
+        |row| row.get(0),
+    )?;
+    // An absent row can be rebuilt. Withhold the signed manifest too,
+    // so neither the receipt nor a fresh read proves the closure.
+    let manifest = namespace_dir(backup.disk()?)?
+        .join("catalog-manifests")
+        .join(hash.get(..2).context("shard")?)
+        .join(hash);
+    let saved = backup.cfg.join("withheld");
+    fs::rename(&manifest, &saved)?;
+    let before = head_files(&backup, 0)?;
+    assert!(backup.prune(None, 0).await.0.is_err());
+    assert_eq!(
+        head_files(&backup, 0)?,
+        before,
+        "uncovered refusal replayed"
+    );
+    assert_eq!(db.pending_head_deletes(ident)?, 1);
+    fs::rename(saved, manifest)?;
+    backup.prune(None, 0).await.0?;
+    assert_eq!(head_files(&backup, 0)?.len(), 2);
+    assert_eq!(db.pending_head_deletes(ident)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_head_denial_stops_second_post() -> Result<()> {
+    for transport in [false, true] {
+        head_denial(transport).await?;
+    }
+    Ok(())
+}
+
+async fn head_denial(transport: bool) -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    backup.history().await?;
+    backup.run().await?;
+    let first = backup.remote_object(0, "heads/1")?;
+    let second = backup.remote_object(0, "heads/2")?;
+    mock::shared().0.add_hook(move |r, _| {
+        (r.method == "POST" && String::from_utf8_lossy(&r.body).contains(&first))
+            .then(|| if transport { Reply::error(403,"AccessDenied").into() } else {
+                Reply::new(200).body(format!("<DeleteResult><Error><Key>{first}</Key><Code>AccessDenied</Code></Error></DeleteResult>")).into()
+            })
+    });
+    let (result, _) = backup.prune(None, 0).await;
+    assert!(result.is_err());
+    assert!(
+        mock::shared().0.state().objects.contains_key(&second),
+        "second POST after refusal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_reads_overlap() -> Result<()> {
+    overlap_at(false).await
+}
+
+#[tokio::test]
+async fn resumed_expired_reads_overlap() -> Result<()> {
+    overlap_at(true).await
+}
+
+async fn overlap_at(resume: bool) -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let one = backup.seed(&[DEAD]).await?;
+    let two = backup.seed(&[b"two"]).await?;
+    backup.history().await?;
+    if resume {
+        backup.stopped(None, 1, Point::AfterMark).await?;
+    }
+    let names = [backup.remote_pack(0, one)?, backup.remote_pack(0, two)?];
+    let seen = Arc::new(AtomicBool::new(false));
+    let overlap = seen.clone();
+    mock::shared().0.add_hook(move |r, s| {
+        if r.method == "GET" && names.contains(&r.key) {
+            if s.late > 0 {
+                overlap.store(true, Relaxed);
+            }
+            return Some(mock::Answer::Late(
+                s.answer(r),
+                std::time::Duration::from_millis(100),
+            ));
+        }
+        None
+    });
+    backup.prune(None, u64::from(!resume)).await.0?;
+    assert!(seen.load(Relaxed), "serial target reads");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unread_expired_pack_does_not_stop_mark() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let hash = backup.seed(&[DEAD]).await?;
+    backup.history().await?;
+    let name = backup.remote_pack(0, hash)?;
+    let bad = name.clone();
+    mock::shared().0.add_hook(move |r, _| {
+        (r.key == bad && r.method == "GET").then(|| Reply::error(403, "AccessDenied").into())
+    });
+    for last in [2, 1] {
+        let (_, summary) = backup.prune(None, last).await;
+        assert_eq!(
+            backup.catalog()?.status()?.completed,
+            last,
+            "unread target blocked mark"
+        );
+        assert!(format!("{summary:?}").contains(&name));
+        assert!(mock::shared().0.state().objects.contains_key(&name));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_pack_needs_survivor_after_first_post() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let first = backup.seed(&[KEPT, DEAD]).await?;
+    let second = backup.seed(&[KEPT, DEAD]).await?;
+    let survivor = backup.seed(&[KEPT]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let names = [
+        backup.remote_pack(0, first)?,
+        backup.remote_pack(0, second)?,
+    ];
+    let gone = backup.remote_pack(0, survivor)?;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    mock::shared().0.add_hook(move |r, s| {
+        if r.query.contains_key("delete")
+            && names
+                .iter()
+                .any(|name| String::from_utf8_lossy(&r.body).contains(name))
+        {
+            count.fetch_add(1, Relaxed);
+            s.objects.remove(&gone);
+        }
+        None
+    });
+    let (result, report) = backup.prune(None, 0).await;
+    assert_eq!(
+        sent.load(Relaxed),
+        1,
+        "second delete after survivor disappeared"
+    );
+    assert!(result.is_err(), "{report:?}");
+    assert_ne!(
+        pack_exists(&backup, true, first)?,
+        pack_exists(&backup, true, second)?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn marker_change_during_survivor_lookup_stops_post() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let old = backup.seed(&[KEPT, DEAD]).await?;
+    let survivor = backup.seed(&[KEPT]).await?;
+    backup.history().await?;
+    backup.retire().await?;
+    let name = backup.remote_pack(0, survivor)?;
+    let marker = backup.remote_object(0, "destination")?;
+    let changed = Arc::new(AtomicBool::new(false));
+    let hit = changed.clone();
+    mock::shared().0.add_hook(move |r, s| {
+        if r.method == "HEAD" && r.key == name {
+            s.objects.insert(marker.clone(), b"changed".to_vec());
+            hit.store(true, Relaxed);
+        }
+        None
+    });
+    let _result = backup.prune(None, 0).await;
+    assert!(changed.load(Relaxed));
+    assert!(pack_exists(&backup, true, old)?, "sent under changed line");
+    Ok(())
+}
+
+#[tokio::test]
+async fn marker_change_before_pack_read_stops_unlink() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let backup = &mixed.backup;
+    let root = namespace_dir(backup.disk()?)?;
+    let marker = fs::read_dir(root)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .context("marker")?;
+    let (result, _) = HOOK
+        .scope(
+            Box::new(move |point| {
+                if point == Point::BeforePackRequest {
+                    fs::write(&marker, b"changed")?;
+                }
+                Ok(())
+            }),
+            backup.prune(None, 0),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(
+        backup.path(mixed.original)?.exists(),
+        "unlink under stale fence"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn healed_gap_can_outlive_lock() -> Result<()> {
+    use crate::engine::prune::r2_testing::{BUCKET, answers};
+    let _guard = BUCKET.lock().await;
+    answers(|_, _| None);
+    let backup = Backup::with_host(&[true], "cloud")?;
+    let hash = backup.seed(&[KEPT]).await?;
+    fs::write(backup.src.join("kept"), KEPT)?;
+    backup.run().await?;
+    let db = backup.catalog()?;
+    let name = mock::cloud()
+        .state()
+        .objects
+        .keys()
+        .find(|k| k.ends_with(&hash.to_string()))
+        .context("pack")?
+        .clone();
+    mock::cloud().state().objects.remove(&name);
+    db.record_pack_lost(hash, dest(&db)?.id)?;
+    backup
+        .db()?
+        .execute("INSERT INTO LostChunks SELECT chunk_id,1,1 FROM Chunks", [])?;
+    fs::remove_file(backup.src.join("kept"))?;
+    backup.run().await?;
+    fs::write(backup.src.join("kept"), KEPT)?;
+    backup.run().await?;
+    backup.run().await?;
+    assert!(!db.any_prune_loss()?);
+    let held = testing::name(&db, 2)?.to_string();
+    let suffix = held.clone();
+    answers(move |r, s| s.r2_rule(r, |key| key.ends_with(&suffix)));
+    let first = backup.prune(None, 0).await;
+    assert!(
+        mock::cloud()
+            .state()
+            .objects
+            .keys()
+            .any(|k| k.ends_with(&held))
+    );
+    answers(|_, _| None);
+    let second = backup.prune(None, 0).await;
+    assert!(
+        !mock::cloud()
+            .state()
+            .objects
+            .keys()
+            .any(|k| k.ends_with(&held)),
+        "healed gap stuck: {:?}",
+        second.0
+    );
+    first.0?;
+    second.0
+}
+
+#[tokio::test]
+async fn removed_counted_disk_keeps_publication_debt() -> Result<()> {
+    let backup = Backup::new(&[false, false])?;
+    backup.history().await?;
+    edit_disk(&backup, true)?;
+    let debt = backup.db()?.query_one(
+        "SELECT prune_barrier_gen FROM RemovedDestinations",
+        [],
+        |r| r.get::<_, i64>(0),
+    )?;
+    assert_eq!(debt, 4, "removed disk lost its barrier");
+    Ok(())
+}
+
+#[tokio::test]
+async fn vanished_survivor_after_read_keeps_retiring_pack() -> Result<()> {
+    let mixed = Mixed::new(&[false]).await?;
+    let backup = &mixed.backup;
+    let gone = backup.path(mixed.survivor)?;
+    let (result, _) = changed_while_reading(backup, id_at(backup, 0)?, move || {
+        Ok(fs::remove_file(&gone)?)
+    })
+    .await?;
+    assert!(
+        backup.path(mixed.original)?.exists(),
+        "retiring pack deleted after survivor vanished"
+    );
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn later_writer_during_cleanup_stops_other_disk() -> Result<()> {
+    let mut backup = Backup::new(&[false, false])?;
+    backup.history().await?;
+    let old = backup.cfg.clone();
+    backup.cfg = backup.recover_at(0, None).await?;
+    fs::write(backup.src.join("changed"), b"four")?;
+    backup.run().await?;
+    backup.cfg = old;
+    let mut later = Vec::new();
+    for index in 0..2 {
+        let name = head_files(&backup, index)?.pop().context("later head")?;
+        let path = namespace_dir(disk_at(&backup, index)?)?.join(name);
+        later.push((path.clone(), fs::read(&path)?));
+        fs::remove_file(path)?;
+    }
+    let before = head_files(&backup, 1)?;
+    assert_eq!(before.len(), 3);
+    let (path, bytes) = later.remove(0);
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |p| {
+                if p == Point::BeforeCleanup {
+                    fs::write(&path, &bytes)?;
+                }
+                Ok(())
+            }),
+            backup.prune(None, 0),
+        )
+        .await;
+    assert!(result.is_err(), "{summary:?}");
+    assert_eq!(
+        head_files(&backup, 1)?,
+        before,
+        "writer dispute at first disk: {summary:?}"
+    );
+    Ok(())
+}
+
+async fn cut_before_publication(loss: bool, resume: bool) -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    let db = backup.catalog()?;
+    let disk = dest(&db)?;
+    if resume {
+        let old = ObjectKey::Format1Head(testing::name(&db, 1)?.into());
+        db.record_archival_deletes(disk.id, disk.ident.context("marker")?, &[old], 0)?;
+    }
+    if loss {
+        fs::remove_file(backup.path(original)?)?;
+        db.record_pack_lost(original, disk.id)?;
+        backup.seed(&[KEPT, DEAD]).await?;
+    } else {
+        backup.db()?.execute_batch("CREATE TRIGGER stop_publish BEFORE INSERT ON Format1PublicationHeads BEGIN SELECT RAISE(ABORT,'stop at publication'); END;")?;
+        fs::write(backup.src.join("changed"), b"four")?;
+        let _stopped = backup.run().await;
+        backup.db()?.execute_batch("DROP TRIGGER stop_publish")?;
+        assert_eq!(db.latest_version()?, Some(4));
+    }
+    assert_eq!(head_files(&backup, 0)?.len(), 3);
+    backup.prune(None, 0).await.0?;
+    let pair = testing::witnesses(&db, disk.id)?;
+    assert_eq!(pair.len(), 2);
+    for head in pair {
+        assert!(
+            head.generation > 3,
+            "stale retained generation {}",
+            head.generation
+        );
+        let cfg = backup.recover_at(0, Some(head.generation)).await?;
+        backup
+            .assert_version(&cfg, 1, &[("kept", KEPT), ("dead", DEAD)])
+            .await?;
+        backup.assert_kept(&cfg).await?;
+        if !loss {
+            backup
+                .assert_version(&cfg, 4, &[("kept", KEPT), ("changed", b"four")])
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_copy_before_publication() -> Result<()> {
+    cut_before_publication(true, false).await
+}
+#[tokio::test]
+async fn lost_copy_before_publication_resumed() -> Result<()> {
+    cut_before_publication(true, true).await
+}
+#[tokio::test]
+async fn completed_before_publication() -> Result<()> {
+    cut_before_publication(false, false).await
+}
+#[tokio::test]
+async fn completed_before_publication_resumed() -> Result<()> {
+    cut_before_publication(false, true).await
+}
+#[tokio::test]
+async fn same_length_damage_beside_replacement_needs_covering_heads() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    damage(&backup, false, original, false)?;
+    backup.seed(&[KEPT, DEAD]).await?;
+    backup.prune_in(None, 0, true).await.0?;
+    let db = backup.catalog()?;
+    for head in testing::witnesses(&db, dest(&db)?.id)? {
+        assert!(
+            head.generation > 3,
+            "damaged sole location in generation {}",
+            head.generation
+        );
+        let cfg = backup.recover_at(0, Some(head.generation)).await?;
+        backup
+            .assert_version(&cfg, 1, &[("kept", KEPT), ("dead", DEAD)])
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_before_mark_needs_two_covering_heads() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    let original = backup.history_with_mixed_pack().await?;
+    fs::remove_file(backup.path(original)?)?;
+    backup.seed(&[KEPT, DEAD]).await?;
+    let db = backup.catalog()?;
+    let disk = dest(&db)?;
+    let (result, summary) = backup.prune(None, 0).await;
+    result.with_context(|| format!("{summary:?}"))?;
+    for head in testing::witnesses(&db, disk.id)? {
+        assert!(
+            head.generation > 3,
+            "replacement unknown to generation {}",
+            head.generation
+        );
+        let cfg = backup.recover_at(0, Some(head.generation)).await?;
+        backup
+            .assert_version(&cfg, 1, &[("kept", KEPT), ("dead", DEAD)])
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn daily_cleanup_needs_no_extra_publication() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    backup.history().await?;
+    backup.prune(None, 0).await.0?;
+    assert_eq!(backup.catalog()?.catalog_generation()?, 3);
+    assert_eq!(head_files(&backup, 0)?.len(), 2);
+    Ok(())
+}
 
 fn disk_at(backup: &Backup, index: usize) -> Result<&Path> {
     Ok(Path::new(backup.targets.get(index).context("disk")?))
@@ -374,12 +839,15 @@ async fn an_unrecorded_head_at_a_finished_disk_keeps_the_pack_of_the_next() -> R
     for index in [0, 1] {
         fs::remove_file(namespace_dir(disk_at(&backup, index)?)?.join(&odd))?;
     }
-    let requests = AtomicUsize::new(0);
+    let finished = AtomicBool::new(false);
     let (stopped, _) = HOOK
         .scope(
             Box::new(move |at| {
+                if at == Point::BeforeBarrierClear {
+                    finished.store(true, Relaxed);
+                }
                 anyhow::ensure!(
-                    at != Point::BeforePackRequest || requests.fetch_add(1, Relaxed) == 0,
+                    at != Point::BeforePackRequest || !finished.load(Relaxed),
                     "stopped before the second disk"
                 );
                 Ok(())
@@ -566,6 +1034,16 @@ fn credited(backup: &Backup, pack: PackHash) -> Result<i64> {
     )?)
 }
 
+// Both disks have already published the loss twice. Start from settled
+// barriers so neither disk publishes before the fault under test.
+fn settled_loss(db: &SqliteCatalog) -> Result<()> {
+    for at in db.destinations()? {
+        db.clear_pack_barrier(at.id, at.ident.context("marker")?)?;
+        assert!(db.prune_barrier_met(at.id)?);
+    }
+    Ok(())
+}
+
 /// The same when the disk is refused only during the cleanup, and the other one
 /// asks for a publication after that. The head comes back at each scan in turn,
 /// and the pack before the catalogs are swept.
@@ -582,6 +1060,7 @@ async fn a_disk_set_aside_during_the_cleanup_gives_no_lost_pack_back() -> Result
             fs::remove_file(namespace_dir(disk_at(&backup, index)?)?.join(&odd))?;
         }
         // The second disk has one retained catalog, and needs another one.
+        settled_loss(&backup.catalog()?)?;
         let older = testing::witnesses(&backup.catalog()?, id_at(&backup, 1)?)?
             .pop()
             .context("older head")?;
@@ -793,5 +1272,105 @@ async fn an_absent_object_is_synced_before_its_intent_is_closed() -> Result<()> 
     for ((path, before), after) in parents.iter().zip(before).zip(synced()) {
         assert!(after > before, "{} was not synced", path.display());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_head_refusal_allows_later_rule() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    backup.history().await?;
+    let first = backup.remote_object(0, "heads/1")?;
+    let denied = first.clone();
+    mock::shared().0.add_hook(move |r, _| {
+        (r.method == "POST" && String::from_utf8_lossy(&r.body).contains(&denied))
+            .then(|| Reply::new(200).body(format!("<DeleteResult><Error><Key>{denied}</Key><Code>AccessDenied</Code></Error></DeleteResult>")).into())
+    });
+    let _first = backup.prune(None, 0).await;
+    let (_, report) = backup.prune(None, 1).await;
+    assert_eq!(
+        backup.catalog()?.status()?.completed,
+        1,
+        "pinned refusal blocked rule {report:?}"
+    );
+    assert!(mock::shared().0.state().objects.contains_key(&first));
+    Ok(())
+}
+
+#[tokio::test]
+async fn disk_denial_stops_the_next_unlink() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let mut backup = Backup::new(&[false])?;
+    backup.history().await?;
+    backup.cfg = backup.recover_at(0, None).await?;
+    for n in 4_u8..=6 {
+        fs::write(backup.src.join("changed"), [n])?;
+        backup.run().await?;
+    }
+    let ns = namespace_dir(backup.disk()?)?;
+    let heads = head_files(&backup, 0)?;
+    let [first, _, _, next, _, _] = heads.as_slice() else {
+        anyhow::bail!("expected six heads {heads:?}");
+    };
+    let locked = ns.join(first).parent().context("first term")?.to_owned();
+    assert!(!ns.join(next).starts_with(&locked));
+    let mode = fs::metadata(&locked)?.permissions();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500))?;
+    let (result, _) = backup.prune(None, 0).await;
+    fs::set_permissions(&locked, mode)?;
+    assert!(result.is_err());
+    assert!(
+        ns.join(next).exists(),
+        "unlinked sibling after disk refusal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn five_proved_packs_share_a_physical_request() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    let mut names = Vec::new();
+    for _ in 0..5 {
+        names.push(backup.remote_pack(0, backup.seed(&[DEAD]).await?)?);
+    }
+    backup.history().await?;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let sent = posts.clone();
+    mock::shared().0.add_hook(move |r, _| {
+        if r.method == "POST"
+            && names
+                .iter()
+                .any(|name| String::from_utf8_lossy(&r.body).contains(name))
+        {
+            sent.fetch_add(1, Relaxed);
+        }
+        None
+    });
+    backup.prune(None, 1).await.0?;
+    assert_eq!(posts.load(Relaxed), 1, "one request per proved pack");
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_http_denial_allows_later_rule() -> Result<()> {
+    let backup = Backup::new(&[true])?;
+    backup.history().await?;
+    let first = backup.remote_object(0, "heads/1")?;
+    let denied = first.clone();
+    mock::shared().0.add_hook(move |r, _| {
+        (r.method == "POST" && String::from_utf8_lossy(&r.body).contains(&denied))
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    let _first = backup.prune(None, 0).await;
+    let (result, _) = backup.prune(None, 1).await;
+    assert!(result.is_err());
+    assert_eq!(
+        backup.catalog()?.status()?.completed,
+        1,
+        "HTTP refusal blocked rule"
+    );
+    assert!(mock::shared().0.state().objects.contains_key(&first));
     Ok(())
 }

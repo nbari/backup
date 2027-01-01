@@ -110,6 +110,29 @@ impl Index {
         })
     }
 
+    fn reprove(&self, family: i64, key: &ObjectKey) -> Result<delete::Reproof> {
+        let (ObjectKey::CatalogManifest(d) | ObjectKey::CatalogPiece(d)) = key else {
+            anyhow::bail!("not a catalog object");
+        };
+        if self.removable(family, *d)? {
+            self.omit_candidate(family, *d)?;
+            return Ok(delete::Reproof::Ready);
+        }
+        let protected = self.with(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM Pins WHERE family = ?1 AND hash = ?2)
+             OR EXISTS(SELECT 1 FROM Inventory WHERE family = ?1 AND hash = ?2)",
+                params![family, d.hash],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })?;
+        Ok(if protected {
+            delete::Reproof::Refused("catalog object pinned or too young")
+        } else {
+            delete::Reproof::AbsentOnly
+        })
+    }
+
     fn listed(&self, family: i64, digest: BlobDigest) -> Result<bool> {
         self.with(|db| {
             Ok(db.query_row(
@@ -200,7 +223,9 @@ pub(super) async fn sweep_at(
     }
     let index = Index::new(publisher)?;
     head.visit_proved(|key, _| index.pin(&key))?;
-    head.check_locks(outlet)?;
+    if matches!(outlet.store, crate::storage::Store::S3(s) if s.prunes_r2()) {
+        head.check_locks(outlet)?;
+    }
     report.locked_heads = head.deferred;
     let catalog = publisher.recorder.call(|db| Ok(db.clone())).await?;
     ensure_no_pending(&catalog, id)?;
@@ -211,7 +236,7 @@ pub(super) async fn sweep_at(
         return Ok(());
     }
     for (family, objects, kind) in FAMILIES {
-        inventory(outlet, &index, family, objects).await?;
+        inventory(outlet, &index, family, objects, publisher.now).await?;
         report.started = true;
         let (kept, young) = index.counts(family)?;
         report.kept += kept;
@@ -274,7 +299,7 @@ pub(super) async fn already_clean(
         return Ok(None);
     }
     for (family, objects, _) in FAMILIES {
-        inventory(outlet, &index, family, objects).await?;
+        inventory(outlet, &index, family, objects, publisher.now).await?;
         if !index.candidates(family, &[])?.is_empty() {
             return Ok(None);
         }
@@ -327,9 +352,10 @@ async fn inventory(
     index: &Index,
     family: i64,
     objects: CatalogObjects,
+    now: jiff::Timestamp,
 ) -> Result<()> {
     let db = index.db.clone();
-    let now = jiff::Timestamp::now().as_nanosecond();
+    let now = now.as_nanosecond();
     let idle = i128::try_from(STAGING_IDLE.as_nanos())?;
     outlet
         .store
@@ -375,28 +401,7 @@ async fn sweep_family(
         .context("destination left the catalog")?;
     if let Some(site) = delete::Qualified::new(&catalog, publisher, outlet, history)? {
         report.removed += site
-            .resume(kind, |row| {
-                let (ObjectKey::CatalogManifest(d) | ObjectKey::CatalogPiece(d)) = row.key else {
-                    anyhow::bail!("not a catalog object");
-                };
-                if index.removable(family, d)? {
-                    index.omit_candidate(family, d)?;
-                    return Ok(delete::Reproof::Ready);
-                }
-                let protected = index.with(|db| {
-                    Ok(db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM Pins WHERE family = ?1 AND hash = ?2)
-                     OR EXISTS(SELECT 1 FROM Inventory WHERE family = ?1 AND hash = ?2)",
-                        params![family, d.hash],
-                        |row| row.get::<_, bool>(0),
-                    )?)
-                })?;
-                Ok(if protected {
-                    delete::Reproof::Refused("catalog object pinned or too young")
-                } else {
-                    delete::Reproof::AbsentOnly
-                })
-            })
+            .resume(kind, |row| index.reprove(family, &row.key))
             .await?
             .removed;
         let mut after = Vec::new();
@@ -714,6 +719,7 @@ mod tests {
         };
         let scratch = Scratch::new(&cfg);
         let publisher = PruneContext {
+            now: jiff::Timestamp::now(),
             prior: None,
             turned_away: crate::engine::prune::TurnedAway::default(),
             recorder: &recorder,

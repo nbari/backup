@@ -168,8 +168,14 @@ async fn earlier_r2_locks_and_the_new_mark_both_use_the_history_gate() -> Result
         summary.versions == 1
             && summary.retention_pending.is_none()
             && sent.contains(&loose)
-            && sent.iter().any(|k| k.contains("/packs/"))
-            && remote.packs == 1
+            && sent.iter().filter(|k| k.contains("/heads/")).count() == 4
+            && remote.heads == 4
+            && !sent.iter().any(|k| k.contains("/packs/"))
+            && summary.destinations.len() == 3
+            && summary
+                .destinations
+                .iter()
+                .all(|at| at.packs == 0 && at.preserved_packs == 2)
             && remote.reasons.is_empty()
             && bad.load(Ordering::Relaxed) == 0,
         "{summary:?}, {sent:?}"

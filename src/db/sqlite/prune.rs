@@ -14,7 +14,6 @@ mod retention;
 pub(crate) use content::{PackChecks, PackRead};
 pub(crate) use listing::PackListing;
 mod retire_packs;
-mod waiting;
 pub(crate) use retention::{OrphanSummary, RepackLimits, RetentionMark};
 pub(crate) use retire_packs::PackRetirements;
 
@@ -270,14 +269,18 @@ const PENDING_PRUNE_INPUT: &str = "SELECT
 // Count the intersection by pack identity. Each active name is unique,
 // as is each pack hash. A stopped mark can have retiring copies for which
 // dispatch never got as far as recording an intent.
+// A protected head can keep packs without a pack intent. After cleanup
+// the fresh proof must still account for each remaining retirement.
 const ONLY_DATED_WAITS: &str = "SELECT count(*) > 0
     AND count(*) = count(*) FILTER (WHERE i.delete_mode = 's3-version'
-        AND i.wait_kind = 'timed' AND NOT i.confirmed AND NOT i.dispatch_started)
+        AND (i.wait_kind = 'timed' OR (i.kind = 'head' AND i.wait_kind = 'hold'))
+        AND NOT i.confirmed AND NOT i.dispatch_started)
     AND count(pc.pack_id) = count(*) FILTER (WHERE i.kind = 'pack')
-    AND count(pc.pack_id) = (SELECT count(*) FROM PackCopies
-        WHERE dest_id = ?1 AND state = 'retiring')
-    AND (count(pc.pack_id) > 0 OR (SELECT prune_barrier_gen = 0
-        FROM DestinationState WHERE dest_id = ?1))
+    AND (count(*) FILTER (WHERE i.kind = 'head') > 0 OR (
+        count(pc.pack_id) = (SELECT count(*) FROM PackCopies
+            WHERE dest_id = ?1 AND state = 'retiring')
+        AND (count(pc.pack_id) > 0 OR (SELECT prune_barrier_gen = 0
+            FROM DestinationState WHERE dest_id = ?1))))
     FROM DeleteIntents i
     LEFT JOIN Packs p ON i.kind = 'pack' AND p.hash = i.hash AND p.len = i.object_len
     LEFT JOIN PackCopies pc ON pc.pack_id = p.pack_id AND pc.dest_id = ?1 AND pc.state = 'retiring'
@@ -332,6 +335,12 @@ pub(crate) enum PruneRecord {
     },
 }
 
+fn missing_coverage(name: HeadName) -> String {
+    format!(
+        "CatalogObjects does not cover {name}. Keep the journal. Run verify --deep, then retry prune at a terminal with the recovery words. If the record is damaged, recover from a trusted copy."
+    )
+}
+
 impl SqliteCatalog {
     pub(crate) fn prune_writer(&self) -> Result<WriterCredential> {
         let db = self.pool.get()?;
@@ -382,6 +391,30 @@ impl SqliteCatalog {
             _ => Ok(false),
         }
     }
+    pub(crate) fn check_ancestor_receipt(
+        &self,
+        dest: i64,
+        name: HeadName,
+        digest: [u8; 32],
+        manifest: BlobDigest,
+    ) -> Result<()> {
+        let conflict = self.pool.get()?.query_one(
+            "SELECT EXISTS(SELECT 1 FROM Format1PublicationHeads WHERE dest_id=? AND gen=?
+               AND (head_hash!=? OR (manifest_hash IS NOT NULL AND
+                    (manifest_hash!=? OR manifest_len!=?))))",
+            params![
+                dest,
+                i64::try_from(name.generation.get())?,
+                digest,
+                manifest.hash,
+                i64::try_from(manifest.len)?
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+        anyhow::ensure!(!conflict, "Conflicting head bytes at {name}");
+        Ok(())
+    }
+
     pub(crate) fn recorded_prune_head(
         &self,
         dest: i64,
@@ -452,7 +485,7 @@ impl SqliteCatalog {
         name: HeadName,
         manifest: BlobDigest,
     ) -> Result<()> {
-        anyhow::ensure!(self.pool.get()?.query_one("SELECT EXISTS(SELECT 1 FROM CatalogObjects WHERE dest_id=?1 AND kind='manifest' AND hash=?2 AND len=?3 AND first_gen=?4 AND last_gen=?4)",params![dest,manifest.hash,i64::try_from(manifest.len)?,i64::try_from(name.generation.get())?],|r|r.get::<_,bool>(0))?,"CatalogObjects does not cover {name}");
+        anyhow::ensure!(self.pool.get()?.query_one("SELECT EXISTS(SELECT 1 FROM CatalogObjects WHERE dest_id=?1 AND kind='manifest' AND hash=?2 AND len=?3 AND first_gen=?4 AND last_gen=?4)",params![dest,manifest.hash,i64::try_from(manifest.len)?,i64::try_from(name.generation.get())?],|r|r.get::<_,bool>(0))?,"{}", missing_coverage(name));
         Ok(())
     }
     /// Whether a manifest is on record for `generation` at `dest`, whatever it
@@ -464,6 +497,44 @@ impl SqliteCatalog {
             params![dest, i64::try_from(generation)?],
             |r| r.get(0),
         )?)
+    }
+
+    pub(crate) fn record_recovered_closure(
+        &self,
+        dest: i64,
+        name: HeadName,
+        manifest: BlobDigest,
+        objects: &[ObjectKey],
+    ) -> Result<()> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        let generation = i64::try_from(name.generation.get())?;
+        tx.execute(
+            "INSERT INTO CatalogObjects(dest_id,kind,hash,len,first_gen,last_gen)
+            VALUES(?1,'manifest',?2,?3,?4,?4)",
+            params![
+                dest,
+                manifest.hash,
+                i64::try_from(manifest.len)?,
+                generation
+            ],
+        )?;
+        for key in objects {
+            if let ObjectKey::CatalogPiece(piece) = key {
+                let present=tx.query_one("SELECT EXISTS(SELECT 1 FROM CatalogObjects
+                    WHERE dest_id=? AND kind='piece' AND hash=? AND len=? AND ? BETWEEN first_gen AND last_gen)",
+                    params![dest,piece.hash,i64::try_from(piece.len)?,generation],|r|r.get::<_,bool>(0))?;
+                if !present {
+                    super::record_catalog_pieces(
+                        &tx,
+                        dest,
+                        generation,
+                        std::iter::once(Ok(*piece)),
+                    )?;
+                }
+            }
+        }
+        Ok(tx.commit()?)
     }
 
     pub(crate) fn prune_objects(
@@ -493,10 +564,12 @@ impl SqliteCatalog {
                     visit(ObjectKey::CatalogManifest(digest))?;
                 }
                 "piece" => visit(ObjectKey::CatalogPiece(digest))?,
-                _ => anyhow::bail!("CatalogObjects does not match {name}"),
+                _ => anyhow::bail!(
+                    "CatalogObjects does not match {name}. Keep the journal and run verify --deep before recovering from a trusted copy."
+                ),
             }
         }
-        anyhow::ensure!(found, "CatalogObjects does not cover {name}");
+        anyhow::ensure!(found, "{}", missing_coverage(name));
         Ok(())
     }
 

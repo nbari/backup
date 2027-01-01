@@ -31,10 +31,11 @@ independently of backup health. For an S3 limit, supply the same
 
 Keep any pruning job separate and deliberate. Review its keep rules with
 `backup prune NAME --dry-run` before scheduling a live invocation with
-`--yes`. After a change of the writer term (a removed co-owner, or a recovery
-with the founding words) prune needs the recovery words until the destination
-has two publications of the new term: run the backup twice, or prune once at a
-terminal.
+`--yes`. After founder recovery, a scheduled prune may exit 1 until you run
+`backup prune NAME` once at a terminal with the 24 recovery words. `--yes`
+cannot supply them. After recovery or removal of a co-owner, even two new
+runs may leave earlier catalogs to check. Repeat the terminal step if a lock
+or a refused delete keeps one of those catalogs.
 
 A job that hangs reports nothing. systemd and launchd start no second one beside
 it, and with cron the lock turns the next run away. Run the same `backup status`

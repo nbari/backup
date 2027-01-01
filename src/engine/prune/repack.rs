@@ -12,6 +12,7 @@ use crate::{
     storage::{BlobCopy, BlobStore, ObjectFamily, ObjectKey, PackHash, check_pack},
 };
 use anyhow::{Context, Result, ensure};
+use futures::{StreamExt, stream};
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -50,6 +51,9 @@ pub(super) async fn retire(
             })?;
     }
     mark.check_current()?;
+    for outlet in outlets {
+        check_unlisted(&mark, outlet).await?;
+    }
     *orphans = mark.check_orphan_survivors()?;
     let replacing = Replacing {
         publisher,
@@ -59,6 +63,18 @@ pub(super) async fn retire(
     };
     for outlet in outlets {
         Box::pin(replacing.at(&mut mark, outlet)).await?;
+    }
+    if let Some(listing) = evidence.listing {
+        for outlet in outlets {
+            Box::pin(check_targets(
+                &mark,
+                outlet,
+                listing,
+                checks.is_some(),
+                orphans,
+            ))
+            .await?;
+        }
     }
     baseline(&mut mark, publisher, outlets).await?;
     #[cfg(test)]
@@ -77,6 +93,81 @@ pub(super) async fn retire(
     let expired = mark.expired()?;
     mark.commit()?;
     Ok(expired)
+}
+
+async fn check_unlisted(mark: &RetentionMark, at: &Outlet<'_>) -> Result<()> {
+    let mut after = 0;
+    loop {
+        let page = mark.unlisted_siblings(at.dest_id, after)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for pack in page {
+            after = pack.id;
+            if !matches!(
+                at.store.head(&ObjectKey::Pack(pack.hash, pack.len)).await,
+                Ok(None)
+            ) {
+                mark.keep_orphan(pack.id)?;
+            }
+        }
+    }
+}
+
+async fn check_targets(
+    mark: &RetentionMark,
+    at: &Outlet<'_>,
+    listing: &PackListing,
+    whole: bool,
+    report: &mut OrphanSummary,
+) -> Result<()> {
+    let mut after = 0;
+    loop {
+        let page = mark.targets(at.dest_id, after)?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        let mut targets = Vec::new();
+        for (pack, checked) in page {
+            after = pack.id;
+            let (hash, len) = (pack.hash, pack.len);
+            if listing.verified_target(at.dest_id, hash, len)? {
+                continue;
+            }
+            if whole && checked {
+                listing.verify_target(at.dest_id, hash, len)?;
+                continue;
+            }
+            targets.push(pack);
+        }
+        let mut reads = stream::iter(targets)
+            .map(|pack| async move {
+                let result = check_pack(at.store, pack.hash, pack.len).await;
+                (pack, result)
+            })
+            .buffer_unordered(crate::engine::run::scan_worker_count());
+        while let Some((pack, result)) = reads.next().await {
+            let (hash, len) = (pack.hash, pack.len);
+            match result.unwrap_or_else(BlobCopy::Unread) {
+                BlobCopy::Blob(()) => listing.verify_target(at.dest_id, hash, len)?,
+                BlobCopy::Gone => (),
+                issue @ (BlobCopy::Unread(_) | BlobCopy::Damaged) => {
+                    let why = if let BlobCopy::Unread(error) = issue {
+                        mark.defer_target(at.dest_id, pack.id)?;
+                        format!("it could not be read: {error:#}")
+                    } else {
+                        mark.exclude_target(at.dest_id, pack.id)?;
+                        "its bytes differ".into()
+                    };
+                    if report.conflicts.len() < 100 {
+                        report.conflicts.push(format!("{}: pack {} kept because {why}. Check access, run verify --deep --repair and inspect the conflicting object before removing it manually.",crate::utils::format::escaped_text(at.name),at.store.object_name(&ObjectKey::Pack(hash,len))));
+                    } else {
+                        report.more += 1;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) async fn settle(
@@ -316,6 +407,11 @@ impl<F: Fn(PackHash) -> Result<()>> Replacing<'_, F> {
                 builder.take(),
             ))
             .await?;
+            if gathered.verified_whole
+                && let Some(listing) = self.evidence.listing
+            {
+                listing.verify_target(reader.dest_id, source.hash, source.len)?;
+            }
             mark.supplied(gathered.chunks)?;
             *builder = gathered.builder;
             for pack in gathered.ready {

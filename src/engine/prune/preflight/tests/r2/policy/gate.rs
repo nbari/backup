@@ -52,7 +52,7 @@ async fn an_undispatched_r2_intent_delays_the_scheduled_policy() -> Result<()> {
     Ok(())
 }
 
-fn only_r2_locks(fx: &Fixture) -> Result<usize> {
+fn only_r2_locks(fx: &Fixture, pinned: u64) -> Result<usize> {
     let catalog = fx.catalog()?;
     let mut count = 0;
     for dest in catalog.destinations()? {
@@ -68,11 +68,9 @@ fn only_r2_locks(fx: &Fixture) -> Result<usize> {
                         .is_some_and(|why| why.starts_with(S3Store::LOCK_REASON))
             }));
         } else {
-            assert!(
-                !catalog.prune_work_pending(dest.id, ident)?,
-                "{}",
-                dest.label()
-            );
+            assert_eq!(catalog.retiring_count(dest.id)?, pinned);
+            assert!(!catalog.archival_pending(ident)?, "{}", dest.label());
+            assert!(!catalog.prune_input_pending(dest.id)?, "{}", dest.label());
         }
     }
     assert_ne!(count, 0, "expected pending R2 locks");
@@ -80,10 +78,10 @@ fn only_r2_locks(fx: &Fixture) -> Result<usize> {
 }
 
 #[tokio::test]
-async fn clean_disk_and_s3_allow_a_scheduled_policy_with_only_r2_locks() -> Result<()> {
+async fn pinned_disk_and_s3_allow_a_scheduled_policy_with_only_r2_locks() -> Result<()> {
     let _guard = BUCKET.lock().await;
     let fx = scheduled_at(&["cloud", "mock"]).await?;
-    only_r2_locks(&fx)?;
+    only_r2_locks(&fx, 1)?;
 
     let (result, summary) = fx.prune(None, 1).await?;
     assert_eq!((summary.versions, kept_versions(&fx)?), (1, vec![3]));
@@ -93,9 +91,12 @@ async fn clean_disk_and_s3_allow_a_scheduled_policy_with_only_r2_locks() -> Resu
         .iter()
         .find(|at| at.label == fx.target)
         .context("R2")?;
-    let count = only_r2_locks(&fx)?;
+    let count = only_r2_locks(&fx, 2)?;
     // The packs of the locked heads stay, and nobody asks for their deletion.
-    assert_eq!((remote.preserved_packs, remote.deferred_packs), (2, 0));
+    assert_eq!(summary.destinations.len(), 3);
+    for at in &summary.destinations {
+        assert_eq!((at.preserved_packs, at.deferred_packs, at.packs), (2, 0, 0));
+    }
     let locked = remote.locked.as_deref().context("missing lock report")?;
     assert!(
         locked.contains(&format!("{count} object(s) still locked")),

@@ -196,16 +196,9 @@ async fn scheduled_policy_expires_versions_under_a_standing_prefix_lock() -> Res
         "{locked}"
     );
     answers(|request, state| state.r2_rule(request, |_| false));
-    let (result, settled) = fx.prune(None, 1).await?;
-    result?;
-    assert_eq!(
-        settled
-            .destinations
-            .iter()
-            .find(|at| at.label == fx.target)
-            .map(|at| at.packs),
-        Some(2)
-    );
+    settle_after_unlock(&fx, 2).await?;
+    assert_eq!(kept_versions(&fx)?, [3]);
+    fx.live(None).await?;
     locks::deep_verify_and_restore(&fx, "after-scheduled").await
 }
 
@@ -298,13 +291,15 @@ async fn a_failed_fence_after_a_lock_refusal_does_not_make_the_locks_uncertain()
     let dest = catalog.destinations()?.into_iter().nth(1).context("R2")?;
     let rows =
         catalog.delete_intents_page(dest.ident.context("marker")?, "pending", true, 0, 1000)?;
-    // The fence wrote its own reason over that of the locks.
+    // The immediate recheck stops before another send. Keep the lock
+    // answer on the row, and report the failed marker read separately.
+    assert!(at["reasons"].to_string().contains("marker"), "{at}");
     assert!(
         rows.iter().any(|row| row.started
             && row
                 .reason
                 .as_deref()
-                .is_some_and(|why| !why.starts_with(crate::storage::s3::S3Store::LOCK_REASON))),
+                .is_some_and(|why| why.starts_with(crate::storage::s3::S3Store::LOCK_REASON))),
         "{at}"
     );
     assert_eq!(at.get("uncertain").and_then(Value::as_u64), Some(0), "{at}");
@@ -424,11 +419,32 @@ async fn a_denied_pack_among_locked_heads_blocks_the_scheduled_policy() -> Resul
     Ok(())
 }
 
+async fn settle_after_unlock(fx: &Fixture, packs: u64) -> Result<()> {
+    let (result, summary) = fx.prune(None, 1).await?;
+    assert_eq!(
+        crate::cli::exit::status(&result.err().context("expected settlement")?),
+        1
+    );
+    assert!(summary.retention_pending.is_some(), "{summary:?}");
+    assert_eq!(summary.versions, 0);
+    assert_eq!(summary.destinations.len(), 2);
+    assert!(
+        summary
+            .destinations
+            .iter()
+            .all(|at| at.packs == packs && at.reasons.is_empty()),
+        "{summary:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
-async fn lifting_the_rule_settles_and_applies_the_policy_in_one_prune() -> Result<()> {
+async fn lifting_the_rule_settles_the_disk_before_the_next_policy() -> Result<()> {
     let _guard = BUCKET.lock().await;
     let fx = scheduled().await?;
     answers(|request, state| state.r2_rule(request, |_| false));
+    settle_after_unlock(&fx, 1).await?;
+    assert_eq!(kept_versions(&fx)?, [2, 3]);
     fx.live(None).await?;
     let catalog = fx.catalog()?;
     let dest = catalog

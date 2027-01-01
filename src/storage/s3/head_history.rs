@@ -17,6 +17,17 @@ pub(crate) use archive::Version;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug)]
+pub(crate) struct VersionDeleteRefused;
+
+impl std::fmt::Display for VersionDeleteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unconfirmed version delete (HTTP 403)")
+    }
+}
+
+impl std::error::Error for VersionDeleteRefused {}
+
 pub(crate) struct Head {
     pub name: String,
     pub size: u64,

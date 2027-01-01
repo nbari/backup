@@ -25,6 +25,7 @@ pub(crate) struct Outlet<'a> {
 }
 
 pub(crate) struct Context<'a> {
+    now: jiff::Timestamp,
     pub recorder: &'a super::write::Recorder,
     pub config_dir: &'a Path,
     pub name: &'a str,
@@ -38,12 +39,15 @@ pub(crate) struct Context<'a> {
 /// with the reason. For the rest of the prune a publication does not contact
 /// them, and a lost pack that is back there gets no credit.
 #[derive(Default)]
-struct TurnedAway(std::cell::RefCell<Troubles>);
+struct TurnedAway(std::cell::RefCell<Troubles>, std::cell::OnceCell<String>);
 
 impl TurnedAway {
     fn at_the_start(refused: &[preflight::Refused]) -> Self {
         let refused = refused.iter().map(|at| (at.id, at.reason.clone()));
-        Self(std::cell::RefCell::new(refused.collect()))
+        Self(
+            std::cell::RefCell::new(refused.collect()),
+            std::cell::OnceCell::new(),
+        )
     }
 
     fn add(&self, id: i64, reason: &str) {
@@ -66,9 +70,10 @@ impl TurnedAway {
 
 /// Why a prune that cannot ask for the words stops after a change of term.
 /// The guides use the same words.
-const EARLIER_TERM: &str = "After a change of the writer term (a removed co-owner, or a recovery \
-     with the founding words) prune needs the recovery words until the destination has two \
-     publications of the new term: run the backup twice, or prune once at a terminal";
+const EARLIER_TERM: &str = "After a recovery by the founder, run prune once at a terminal with \
+     the 24 recovery words: a scheduled prune can stop until then. After recovery or removal of \
+     a co-owner, run the backup twice, or prune once at a terminal. An older catalog that is \
+     locked, refused or not on record can still need the words";
 
 type Ask<'a> = Box<dyn FnOnce() -> Result<zeroize::Zeroizing<String>> + 'a>;
 struct PriorReader<'a> {
@@ -134,13 +139,21 @@ struct Published {
     troubles: Troubles,
 }
 impl Context<'_> {
+    fn check_writer(&self) -> Result<()> {
+        if let Some(reason) = self.turned_away.1.get() {
+            anyhow::bail!("{reason}");
+        }
+        Ok(())
+    }
     /// Turn the destination away where `found` is what stops every deletion
     /// there ([`line::StopsHere`]).
     fn heed<T>(&self, id: i64, found: Result<T>) -> Result<T> {
-        if let Err(error) = &found
-            && error.is::<line::StopsHere>()
-        {
-            self.turned_away.add(id, &format!("{error:#}"));
+        if let Err(error) = &found {
+            if line::dispute(error) {
+                self.turned_away.1.get_or_init(|| format!("{error:#}"));
+            } else if error.is::<line::StopsHere>() {
+                self.turned_away.add(id, &format!("{error:#}"));
+            }
         }
         found
     }
@@ -150,6 +163,7 @@ impl Context<'_> {
     /// turned away before are neither written to nor told again.
     async fn publish(&self, compact: bool) -> Result<Published> {
         use super::format1::{self, PublicationStatus};
+        self.check_writer()?;
         let catalog = self.recorder.call(|db| Ok(db.clone())).await?;
         let before = self.turned_away.all();
         let turned_away = before
@@ -163,6 +177,9 @@ impl Context<'_> {
             turned_away,
         ))
         .await?;
+        // Publication records a later writer even when it returns a
+        // per-destination refusal instead of an error.
+        catalog.prune_writer()?;
         for (id, notice) in report.notices {
             tracing::warn!(destination = id, "{notice}");
         }

@@ -49,13 +49,17 @@ fn page(prefix: &str, entries: &str) -> Answer {
 }
 
 fn aged(r: &Request, state: &mut State) -> Option<Answer> {
+    listed_at(r, state, OLD)
+}
+
+fn listed_at(r: &Request, state: &mut State, modified: &str) -> Option<Answer> {
     if !r.query.contains_key("list-type") {
         return None;
     }
     let mut reply = state.answer(r);
     reply.body = String::from_utf8(reply.body)
         .ok()?
-        .replace("2026-12-01T00:00:00.000Z", OLD)
+        .replace("2026-12-01T00:00:00.000Z", modified)
         .into_bytes();
     Some(reply.into())
 }
@@ -190,6 +194,7 @@ async fn pass(
             .context("missing S3 outlet")?,
     );
     let publisher = PruneContext {
+        now: gate.now()?,
         prior: None,
         turned_away: crate::engine::prune::TurnedAway::default(),
         recorder: &Recorder::new(catalog.clone(), lock),

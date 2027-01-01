@@ -2,8 +2,146 @@ use super::*;
 use crate::cli::{commands, dispatch, exit};
 use serde_json::{Value, json};
 
+mod metadata;
 mod notice;
+mod retained;
 mod schedule;
+
+#[tokio::test]
+async fn unreadable_bound_manifest_leaves_siblings_and_policy_free() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let dest = remote(&fx)?;
+    let bytes = b"unreachable manifest";
+    let key = ObjectKey::CatalogManifest(BlobDigest::of(bytes));
+    let name = open_store(&dest, &fx.namespace, None)?.object_name(&key);
+    shared()
+        .0
+        .state()
+        .objects
+        .insert(name.clone(), bytes.to_vec());
+    SqliteCatalog::open(&fx.config.join("t.db"))?.record_version_delete(
+        dest.id,
+        dest.ident.context("marker")?,
+        &key,
+        0,
+        ID,
+    )?;
+    let blocked = name.clone();
+    let bad = serve(&fx, move |r, _| {
+        (r.key == blocked && r.method == "GET" && r.query.contains_key("versionId"))
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    for (day, keep) in [(0, 2), (1, 1)] {
+        let sibling = piece(&fx, &[keep])?;
+        let (_, doc) = command(&fx, day, &["--keep-last", &keep.to_string()]).await?;
+        assert!(doc.to_string().contains(&name), "{doc}");
+        assert!(shared().0.state().objects.contains_key(&name));
+        assert!(!shared().0.state().objects.contains_key(&sibling), "{doc}");
+        assert_eq!(fx.catalog()?.status()?.completed, u64::from(keep), "{doc}");
+    }
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_retiring_version_does_not_block_next_mark() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let stop = |point| {
+        ensure!(point != Point::AfterMark, "after mark");
+        Ok(())
+    };
+    let bad = serve(&fx, |_, _| None);
+    let (code, doc) = HOOK
+        .scope(Box::new(stop), command(&fx, 0, &["--keep-last", "2"]))
+        .await?;
+    assert_eq!(code, 1, "{doc}");
+    let dest = remote(&fx)?;
+    let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
+    let (key, _) = transitions::retiring_pack(&db, &dest)?;
+    let name = open_store(&dest, &fx.namespace, None)?.object_name(&key);
+    *shared()
+        .0
+        .state()
+        .objects
+        .get_mut(&name)
+        .context("retiring pack")?
+        .last_mut()
+        .context("bytes")? ^= 1;
+    for delta in [1, 2] {
+        let (_, report) = command(&fx, delta, &["--keep-last", "1"]).await?;
+        assert!(report.to_string().contains(&name), "{report}");
+        assert!(shared().0.state().objects.contains_key(&name));
+    }
+    assert_eq!(
+        fx.catalog()?.status()?.completed,
+        1,
+        "versioned target blocked later rule"
+    );
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_version_does_not_block_later_expiry() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let db = SqliteCatalog::open(&fx.config.join("t.db"))?;
+    let conn = rusqlite::Connection::open(db.db_path())?;
+    let (hash, len) = conn.query_one(
+        "SELECT hash,len FROM Packs ORDER BY pack_id DESC LIMIT 1",
+        [],
+        |r| {
+            Ok((
+                crate::storage::PackHash::from_bytes(r.get(0)?),
+                r.get::<_, i64>(1)?,
+            ))
+        },
+    )?;
+    let len = u64::try_from(len)?;
+    let name =
+        open_store(&remote(&fx)?, &fx.namespace, None)?.object_name(&ObjectKey::Pack(hash, len));
+    *shared()
+        .0
+        .state()
+        .objects
+        .get_mut(&name)
+        .context("pack")?
+        .last_mut()
+        .context("bytes")? ^= 1;
+    fs::remove_file(crate::engine::testing::pack_path(&fx.disk, hash)?)?;
+    for dest in db.destinations()? {
+        db.record_pack_lost(hash, dest.id)?;
+    }
+    Box::pin(crate::engine::verify::verify(
+        &fx.config,
+        "t",
+        Some(CatalogLock::try_acquire(&fx.config, "t")?),
+    ))
+    .await?;
+    fx.run().await?;
+    let bad = serve(&fx, |_, _| None);
+    let (_, first) = command(&fx, 1, &["--keep-last", "2"]).await?;
+    let (_, second) = command(&fx, 2, &["--keep-last", "1"]).await?;
+    assert_eq!(
+        db.status()?.completed,
+        1,
+        "later expiration blocked: {first} {second}"
+    );
+    assert!(first.to_string().contains(&hash.to_string()), "{first}");
+    assert!(shared().0.state().objects.contains_key(&name));
+    assert_eq!(
+        conn.query_one(
+            "SELECT orphaned FROM Packs WHERE hash=?",
+            [hash.as_bytes().as_slice()],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
+    Ok(())
+}
 
 pub(super) async fn command(fx: &Fixture, delta: u64, args: &[&str]) -> Result<(u8, Value)> {
     let admin = fx.config.join(format!("admin-{}.yml", fx.prefix));
@@ -354,7 +492,7 @@ async fn abandon_cancels_a_parked_batch_without_any_remote_mutation() -> Result<
 }
 
 #[tokio::test]
-async fn waiting_head_blocks_pack_work_but_only_a_failed_proof_fails_the_command() -> Result<()> {
+async fn waiting_head_pins_both_disks_and_failed_proof_fails() -> Result<()> {
     let fx = Fixture::new()?;
     fx.history().await?;
     stopped(&fx, false).await?;
@@ -387,6 +525,9 @@ async fn waiting_head_blocks_pack_work_but_only_a_failed_proof_fails_the_command
             && site(&first)["confirmations"] == 1
             && site(&first)["blockers"] == 0
             && left.len() == 4
+            && left.iter().filter(|(id, _)| *id == dest.id).count() == 2
+            && site(&first)["preserved_packs"] == 2
+            && first.pointer("/summary/destinations/0/packs") == Some(&json!(0))
             && error == 1
             && site(&mixed)["timed"] == 1
             && site(&mixed)["blockers"] == 3
@@ -565,6 +706,28 @@ async fn routine_key_alone_prunes_by_version_id() -> Result<()> {
     assert_eq!(retiring(&fx)?, []);
     let left = pending(&fx)?;
     assert!(left.is_empty(), "{left:?}");
+    Ok(())
+}
+
+/// An old head without a readable certificate proves nothing and stays. The listing of
+/// versions names it too, and that alone is no head that came meanwhile.
+#[tokio::test]
+async fn a_damaged_old_head_at_a_versioned_bucket_does_not_hold_the_packs() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.history().await?;
+    let name = fx.head_name(1)?;
+    let mut damaged = objects(&shared().0, &name).remove(&name).context("head")?;
+    *damaged.get_mut(200).context("writer key of the head")? ^= 1;
+    shared()
+        .0
+        .state()
+        .objects
+        .insert(name.clone(), damaged.clone());
+    let bad = serve(&fx, |_, _| None);
+    let (_, doc) = command(&fx, 0, &["--keep-last", "2"]).await?;
+    assert_eq!(site(&doc)["packs"], 1, "{doc}");
+    assert_eq!(objects(&shared().0, &name).remove(&name), Some(damaged));
+    assert_eq!(bad.load(Ordering::Relaxed), 0);
     Ok(())
 }
 

@@ -16,6 +16,15 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Debug)]
+struct TargetRead;
+
+impl std::fmt::Display for TargetRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot verify the target version")
+    }
+}
+
 #[cfg(test)]
 use super::kind_of;
 
@@ -28,10 +37,13 @@ pub(in crate::engine::prune) struct Qualified<'a> {
     binding: &'a Binding,
     gate: &'a Gate,
     troubled: AtomicBool,
+    heads: Option<&'a super::super::heads::LockCheck<'a>>,
+    packs: Option<&'a crate::db::sqlite::PackRetirements>,
 }
 
 pub(in crate::engine::prune) enum Reproof {
     Ready,
+    Pinned,
     AbsentOnly,
     Refused(&'static str),
 }
@@ -64,7 +76,48 @@ impl<'a> Qualified<'a> {
             binding,
             gate,
             troubled: AtomicBool::new(false),
+            heads: None,
+            packs: None,
         }))
+    }
+
+    pub(in crate::engine::prune) fn for_packs(
+        mut self,
+        work: &'a crate::db::sqlite::PackRetirements,
+    ) -> Self {
+        self.packs = Some(work);
+        self
+    }
+    pub(in crate::engine::prune) fn for_heads(
+        mut self,
+        proof: &'a super::super::heads::LockCheck<'a>,
+    ) -> Self {
+        self.heads = Some(proof);
+        self
+    }
+
+    pub(in crate::engine::prune) async fn protected(&self, key: &ObjectKey) -> Result<bool> {
+        if !self.binding.locked() {
+            return Ok(false);
+        }
+        let version = self
+            .store
+            .archive_version(key)
+            .await?
+            .context("Listed head disappeared")?;
+        let (held, date) = self.store.version_locks(key, &version.id).await?;
+        let now = self.publisher.now;
+        Ok(held || date.is_some_and(|(_, until)| until > now))
+    }
+
+    fn check_refusal(&self, key: &ObjectKey) -> Result<()> {
+        if let Some(proof) = self.heads {
+            ensure!(
+                proof.retained(key)?,
+                "Unexpected refusal at {key}; prove this head before further deletes"
+            );
+        }
+        Ok(())
     }
 
     /// Whether a fence refused here, or a delete or its proof failed. The
@@ -104,30 +157,33 @@ impl<'a> Qualified<'a> {
             ObjectKey::CatalogManifest(_) | ObjectKey::CatalogPiece(_)
         ) {
             ensure!(
-                self.gate.now()?.as_nanosecond() - version.modified.as_nanosecond()
+                self.publisher.now.as_nanosecond() - version.modified.as_nanosecond()
                     > i128::try_from(STAGING_IDLE.as_nanos())?,
                 "catalog object too young"
             );
         }
-        let head = self
+        let result = self
             .store
             .check_version_bytes(version, crate::format1::head::HEAD_LEN)
-            .await?;
+            .await;
+        let head = if matches!(key, ObjectKey::Format1Head(_)) {
+            result?
+        } else {
+            result.context(TargetRead)?
+        };
         if let ObjectKey::Format1Head(path) = key {
             let bytes = head.context("missing head bytes")?;
             let site =
                 super::super::line::admitted(&self.dest, self.at.store, self.publisher.key).await?;
-            ensure!(
-                super::super::line::judge(
-                    Some(self.db),
-                    &bytes,
-                    path.as_str(),
-                    site.marker(),
-                    self.publisher.key
-                )?
-                .is_some(),
-                "Invalid qualified head"
-            );
+            let head = super::super::line::judge(
+                Some(self.db),
+                &bytes,
+                path.as_str(),
+                site.marker(),
+                self.publisher.key,
+            )?
+            .context("Invalid qualified head")?;
+            super::super::heads::check_seen(self.dest.id, path.as_str(), Some(head.digest))?;
             ensure!(
                 self.at
                     .store
@@ -140,8 +196,26 @@ impl<'a> Qualified<'a> {
         Ok(())
     }
 
+    // A failed read concerns only this target. A contradictory history,
+    // a failed fence and uncertainty after a send are different failures.
+    fn metadata<T>(key: &ObjectKey, answer: Result<T>) -> Result<T> {
+        match answer {
+            Err(error)
+                if !matches!(key, ObjectKey::Format1Head(_))
+                    && error.is::<crate::storage::s3::error::S3Error>() =>
+            {
+                Err(error.context(TargetRead))
+            }
+            other => other,
+        }
+    }
+
+    async fn target_version(&self, key: &ObjectKey) -> Result<Option<Version>> {
+        Self::metadata(key, self.store.archive_version(key).await)
+    }
+
     async fn bindable(&self, key: &ObjectKey) -> Result<Option<Version>> {
-        let version = self.store.archive_version(key).await?;
+        let version = self.target_version(key).await?;
         if let Some(v) = &version {
             self.check(key, v).await?;
         }
@@ -169,15 +243,27 @@ impl<'a> Qualified<'a> {
         let version = match self.bindable(key).await {
             Ok(Some(version)) => version,
             Ok(None) => {
+                if let Some(work) = self.packs {
+                    super::survivors(work, self.at.store, std::slice::from_ref(key)).await?;
+                }
                 self.fence(Some(key)).await?;
                 return Ok(Candidate::Absent);
             }
+            Err(error) if super::super::line::dispute(&error) => return Err(error),
+            Err(error) if error.is::<TargetRead>() => {
+                unbound
+                    .names
+                    .push(super::target_issue(self.at.store, key, &error));
+                return Ok(Candidate::Deferred);
+            }
             Err(error) => {
                 self.trouble();
-                unbound.push(format!(
+                unbound.blockers += 1;
+                unbound.names.push(format!(
                     "{} deferred: {error:#}",
                     self.at.store.object_name(key)
                 ));
+                self.check_refusal(key)?;
                 return Ok(Candidate::Deferred);
             }
         };
@@ -201,7 +287,11 @@ impl<'a> Qualified<'a> {
         }
         #[cfg(test)]
         super::super::fault::check(super::super::fault::Point::Bound(kind_of(key)))?;
-        self.dispatch(&row, &version).await
+        let outcome = self.dispatch(&row, &version).await?;
+        if outcome == Candidate::Deferred {
+            self.check_refusal(key)?;
+        }
+        Ok(outcome)
     }
 
     pub(in crate::engine::prune) async fn resume(
@@ -218,7 +308,7 @@ impl<'a> Qualified<'a> {
             for row in page {
                 let proof = prove(&row)?;
                 match self.resume_one(&row, proof).await {
-                    Ok(Candidate::Deferred) => {}
+                    Ok(Candidate::Deferred) => self.check_refusal(&row.key)?,
                     // A dispatched delete can land before we record its
                     // confirmation. Count those bytes when we settle it.
                     Ok(Candidate::Absent) if family == "pack" && !row.started => {
@@ -229,10 +319,16 @@ impl<'a> Qualified<'a> {
                         result.absent_bytes += len;
                     }
                     Ok(Candidate::Removed | Candidate::Absent) => result.removed += 1,
+                    Err(error) if super::super::line::dispute(&error) => return Err(error),
+                    Err(error) if error.is::<TargetRead>() => {
+                        let reason = super::target_issue(self.at.store, &row.key, &error);
+                        self.db.park_delete(&row, DeleteWait::Proof, &reason)?;
+                    }
                     Err(error) => {
                         self.trouble();
                         self.db
                             .park_delete(&row, DeleteWait::Proof, &format!("{error:#}"))?;
+                        self.check_refusal(&row.key)?;
                     }
                 }
             }
@@ -250,6 +346,39 @@ impl<'a> Qualified<'a> {
             self.db.park_delete(row, DeleteWait::Proof, reason)?;
             return Ok(Candidate::Deferred);
         }
+        if matches!(proof, Reproof::Pinned) {
+            self.db
+                .note_delete_page(std::slice::from_ref(row), super::PINNED)?;
+            return Ok(Candidate::Deferred);
+        }
+        // There is no dispatch or settlement while this exact version is
+        // still protected. Head cleanup has already opened and pinned it.
+        if !row.started
+            && !row.confirmed
+            && self.binding.locked()
+            && matches!(row.wait, Some(DeleteWait::Hold | DeleteWait::Timed(_)))
+            && matches!(proof, Reproof::Ready)
+            && self
+                .target_version(&row.key)
+                .await?
+                .is_some_and(|v| v.id == *id)
+        {
+            let (held, date) =
+                Self::metadata(&row.key, self.store.version_locks(&row.key, id).await)?;
+            if held {
+                self.db
+                    .park_delete(row, DeleteWait::Hold, "legal hold ON")?;
+                return Ok(Candidate::Deferred);
+            }
+            if let Some((_, until)) = date
+                && until > self.publisher.now
+            {
+                let retry = until.as_second() + i64::from(until.subsec_nanosecond() != 0);
+                self.db
+                    .park_delete(row, DeleteWait::Timed(retry), "version retained")?;
+                return Ok(Candidate::Deferred);
+            }
+        }
         if matches!(row.key, ObjectKey::Format1Head(_)) {
             super::super::line::reprove_head(
                 self.db,
@@ -261,7 +390,10 @@ impl<'a> Qualified<'a> {
             .await?;
         }
         self.fence(Some(&row.key)).await?;
-        let Some(version) = self.store.archive_version(&row.key).await? else {
+        let Some(version) = self.target_version(&row.key).await? else {
+            if let Some(work) = self.packs {
+                super::survivors(work, self.at.store, std::slice::from_ref(&row.key)).await?;
+            }
             self.confirm(row).await?;
             return Ok(Candidate::Absent);
         };
@@ -279,13 +411,16 @@ impl<'a> Qualified<'a> {
 
     async fn eligible(&self, row: &DeleteIntent, version: &Version) -> Result<bool> {
         let (held, retention) = if self.binding.locked() {
-            self.store.version_locks(&row.key, &version.id).await?
+            Self::metadata(
+                &row.key,
+                self.store.version_locks(&row.key, &version.id).await,
+            )?
         } else {
             (false, None)
         };
         self.fence(Some(&row.key)).await?;
         ensure!(
-            self.store.archive_version(&row.key).await?.as_ref() == Some(version),
+            self.target_version(&row.key).await?.as_ref() == Some(version),
             "version changed after lock reads"
         );
         if held {
@@ -294,7 +429,7 @@ impl<'a> Qualified<'a> {
             return Ok(false);
         }
         if let Some((_, until)) = retention
-            && until > self.gate.now()?
+            && until > self.publisher.now
         {
             let retry = until.as_second() + i64::from(until.subsec_nanosecond() != 0);
             self.db
@@ -308,6 +443,12 @@ impl<'a> Qualified<'a> {
         match self.eligible(row, version).await {
             Ok(true) => {}
             Ok(false) => return Ok(Candidate::Deferred),
+            Err(error) if super::super::line::dispute(&error) => return Err(error),
+            Err(error) if error.is::<TargetRead>() => {
+                let reason = super::target_issue(self.at.store, &row.key, &error);
+                self.db.park_delete(row, DeleteWait::Proof, &reason)?;
+                return Ok(Candidate::Deferred);
+            }
             Err(error) => {
                 self.trouble();
                 self.db
@@ -318,11 +459,29 @@ impl<'a> Qualified<'a> {
         if row.wait.is_some() {
             self.db.unpark_delete(row)?;
         }
+        if let Some(work) = self.packs {
+            super::survivors(work, self.at.store, std::slice::from_ref(&row.key)).await?;
+        }
+        self.fence(Some(&row.key)).await?;
         self.db.start_delete_page(std::slice::from_ref(row))?;
         let sent = self.store.delete_version(version).await;
         #[cfg(test)]
         super::super::fault::check(super::super::fault::Point::Sent(kind_of(&row.key)))?;
         if let Err(error) = sent {
+            if row.started
+                && let Some(locks) = self.heads
+                && (error.is::<crate::storage::s3::head_history::VersionDeleteRefused>()
+                    || super::denied_request(&error))
+            {
+                Box::pin(locks.recheck(&self.dest, &row.key)).await?;
+                let reason = format!(
+                    "{}{} ({error:#}). Check version delete permissions and retry prune.",
+                    super::REFUSED_HEAD,
+                    self.at.store.object_name(&row.key)
+                );
+                self.db.park_delete(row, DeleteWait::Proof, &reason)?;
+                return Ok(Candidate::Deferred);
+            }
             self.trouble();
             self.db
                 .park_delete(row, DeleteWait::Uncertain, &format!("{error:#}"))?;
@@ -338,6 +497,9 @@ impl<'a> Qualified<'a> {
         }
         .await;
         if let Err(error) = absence {
+            if super::super::line::dispute(&error) {
+                return Err(error);
+            }
             self.trouble();
             self.db
                 .park_delete(row, DeleteWait::Uncertain, &format!("{error:#}"))?;

@@ -568,23 +568,30 @@ impl SqliteCatalog {
             .prepare_cached("SELECT pack_id FROM Packs WHERE hash = ?1")?
             .query_row([hash.as_bytes().as_slice()], |row| row.get::<_, i64>(0))
             .optional()?;
-        if let Some(pack_id) = pack_id
-            && tx.execute(
-                "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2
+        if let Some(pack_id) = pack_id {
+            Self::lose_copy(&tx, pack_id, dest_id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn lose_copy(tx: &Transaction<'_>, pack_id: i64, dest_id: i64) -> Result<()> {
+        if tx.execute(
+            "DELETE FROM PackCopies WHERE pack_id = ?1 AND dest_id = ?2
                    AND state IN ('uploaded', 'verified')",
-                params![pack_id, dest_id],
-            )? != 0
+            params![pack_id, dest_id],
+        )? != 0
         {
             tx.prepare_cached("DELETE FROM PackReads WHERE pack_id = ?1 AND dest_id = ?2")?
                 .execute(params![pack_id, dest_id])?;
-            lose_pack_holding(&tx, pack_id, dest_id)?;
+            lose_pack_holding(tx, pack_id, dest_id)?;
             // A damaged object can still be there. Settling another disk's
             // retirement later proves nothing about this one.
-            remember_pack(&tx, pack_id)?;
+            remember_pack(tx, pack_id)?;
             tx.execute("UPDATE Generations SET losses = losses + 1", [])?;
-            note_copies_changed(&tx)?;
+            note_copies_changed(tx)?;
+            raise_loss_barrier(tx, dest_id)?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -939,8 +946,8 @@ pub(crate) fn test_extent(encodings: u64) -> Result<(u64, u64)> {
 
 /// Count a copy that a probe under the writer lock read whole and verified
 /// at `dest_id`: one on record stays, one being retired or deleted counts
-/// again from the next generation, and an absent one is added. The caller
-/// cancels the pending deletes of the pack there in the same transaction.
+/// again from the next generation, and an absent one is added. Both write
+/// and rediscovery check unresolved deletes before the transaction commits.
 pub(super) fn count_found_copy(tx: &Transaction<'_>, pack_id: i64, dest_id: i64) -> Result<()> {
     holds_records(tx, dest_id)?;
     ensure!(
@@ -963,9 +970,20 @@ pub(super) fn count_found_copy(tx: &Transaction<'_>, pack_id: i64, dest_id: i64)
 /// A counted copy clears the accepted losses of its chunks, keeps its map
 /// and owes the destination's holdings and a publication.
 fn copy_counted(tx: &Transaction<'_>, pack_id: i64, dest_id: i64) -> Result<()> {
+    let (hash, len) = tx.query_one(
+        "SELECT hash,len FROM Packs WHERE pack_id=?",
+        [pack_id],
+        |r| Ok((PackHash::from_bytes(r.get(0)?), r.get::<_, u32>(1)?)),
+    )?;
+    SqliteCatalog::cancel_unsent_pack_deletes(tx, dest_id, hash, u64::from(len))?;
     super::contents::clear_confirmed_loss(tx, pack_id)?;
-    tx.prepare_cached("UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1")?
-        .execute([pack_id])?;
+    tx.prepare_cached(
+        "UPDATE Packs SET orphaned = 0 WHERE pack_id = ?1 AND orphaned = 1
+        AND NOT EXISTS (SELECT 1 FROM Destinations d WHERE NOT EXISTS (
+            SELECT 1 FROM PackCopies pc WHERE pc.pack_id = ?1 AND pc.dest_id = d.dest_id
+            AND pc.state IN ('uploaded','verified')))",
+    )?
+    .execute([pack_id])?;
     tx.prepare_cached(
         "UPDATE DestinationAttempts SET pack_hold_dirty = 1 WHERE dest_id = ?1 AND pack_hold_dirty = 0",
     )?
@@ -1148,9 +1166,25 @@ pub(super) fn drop_unused_key(tx: &Transaction<'_>, key_id: i64) -> Result<()> {
     Ok(())
 }
 
+fn raise_loss_barrier(tx: &Transaction<'_>, dest: i64) -> Result<()> {
+    // The older of two distinct heads can never reach the last generation.
+    // At exhaustion that barrier still stops all deletes, without losing
+    // the loss record to the column's upper bound.
+    tx.execute(
+        "UPDATE DestinationAttempts SET prune_barrier_gen=max(prune_barrier_gen,?2)
+                WHERE dest_id=?1",
+        params![dest, super::next_generation(tx)?.min(super::GENERATION_MAX)],
+    )?;
+    Ok(())
+}
+
 /// Give up a destination's records. A pack whose last counted copy goes
 /// keeps its map for repair. An intended write may also have landed.
 pub(super) fn delete_destination(tx: &Transaction<'_>, dest_id: i64) -> Result<()> {
+    if tx.query_one("SELECT EXISTS(SELECT 1 FROM PackCopies WHERE dest_id=? AND state IN ('uploaded','verified'))",
+                    [dest_id],|row|row.get::<_,bool>(0))? {
+        raise_loss_barrier(tx,dest_id)?;
+    }
     let mut next = tx.prepare_cached(
         "SELECT pack_id FROM PackCopies WHERE dest_id = ?1 AND pack_id > ?2
          UNION

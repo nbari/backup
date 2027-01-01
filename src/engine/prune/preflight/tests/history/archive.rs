@@ -124,6 +124,95 @@ fn serve_signed(
     bad
 }
 
+#[tokio::test]
+async fn recovered_locked_head_stops_sibling_deletes() -> Result<()> {
+    let mut counts = Vec::new();
+    for (hold, date, resume) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let fx = r2::sweep::recovered_from_the_disk("mock").await?;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let log = sends.clone();
+        let active = Arc::new(AtomicUsize::new(usize::from(!resume)));
+        let enabled = active.clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let checks = asked.clone();
+        let bad = serve(&fx, move |r, _| {
+            if r.method == "DELETE" && r.query.contains_key("versionId") {
+                log.fetch_add(1, Ordering::Relaxed);
+            }
+            if enabled.load(Ordering::Relaxed) != 0 && r.key.ends_with("/00000000000000000003") {
+                if r.query.contains_key("legal-hold") {
+                    checks.fetch_or(1, Ordering::Relaxed);
+                }
+                if r.query.contains_key("retention") {
+                    checks.fetch_or(2, Ordering::Relaxed);
+                }
+                if hold && r.query.contains_key("legal-hold") {
+                    return Some(
+                        Reply::new(200)
+                            .body("<LegalHold><Status>ON</Status></LegalHold>")
+                            .into(),
+                    );
+                }
+                if date && r.query.contains_key("retention") {
+                    return Some(dated(100).into());
+                }
+            }
+            None
+        });
+        if resume {
+            // Resume a receipt from before the missing closure was checked.
+            // A new prune without words now stops before creating one.
+            let dest = remote(&fx)?;
+            let prefix = format!("{}/{}/heads/", fx.prefix, fx.namespace);
+            let name = objects(&shared().0, &prefix)
+                .into_keys()
+                .next()
+                .context("head")?;
+            let path = name
+                .strip_prefix(&format!("{}/{}/", fx.prefix, fx.namespace))
+                .context("path")?;
+            let key =
+                ObjectKey::Format1Head(crate::format1::object_name::HeadName::parse(path)?.into());
+            SqliteCatalog::open(fx.catalog()?.db_path())?.record_version_delete(
+                dest.id,
+                dest.ident.context("marker")?,
+                &key,
+                4,
+                ID,
+            )?;
+            assert_eq!(pending(&fx)?.len(), 1);
+            active.store(1, Ordering::Relaxed);
+        }
+        clean(&fx, 1).await?;
+        assert_eq!(bad.load(Ordering::Relaxed), 0);
+        counts.push(sends.load(Ordering::Relaxed));
+        asked.store(0, Ordering::Relaxed);
+        let admin = fx.config.join(format!("admin-{}.yml", fx.prefix));
+        let (result, summary, words) = crate::engine::prune::live::CLOCK
+            .scope(clock(2), r2::sweep::prune_with_words(&fx, Some(&admin), 0))
+            .await?;
+        assert!(words);
+        assert_eq!(result.is_err(), hold, "{summary:?}");
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        assert!(
+            objects(
+                &shared().0,
+                &format!("{}/{}/heads/", fx.prefix, fx.namespace)
+            )
+            .keys()
+            .any(|name| name.ends_with("/00000000000000000003"))
+        );
+        assert_eq!(bad.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(counts, [0; 4], "hold, date, both, resumed");
+    Ok(())
+}
+
 async fn retired() -> Result<Fixture> {
     let fx = Fixture::new()?;
     fx.history().await?;
@@ -132,19 +221,26 @@ async fn retired() -> Result<Fixture> {
 }
 
 /// Old heads whose manifests are not on record here, after a founder took the
-/// catalog back from the disk: each goes by its version, without a closure.
+/// catalog back from the disk: prove the missing closure before deleting by ID.
 #[tokio::test]
 async fn old_heads_from_before_a_recovery_go_at_a_versioned_bucket() -> Result<()> {
     let fx = r2::sweep::recovered_from_the_disk("mock").await?;
     let bad = serve(&fx, |_, _| None);
     let prefix = format!("{}/{}/heads/", fx.prefix, fx.namespace);
     assert_eq!(objects(&shared().0, &prefix).len(), 5);
-    let mut told = String::new();
+    let admin = fx.admin()?;
     for round in 0..3 {
-        told = format!("{:?}", clean(&fx, round).await?);
+        let (result, summary, asked) = crate::engine::prune::live::CLOCK
+            .scope(
+                clock(round),
+                r2::sweep::prune_with_words(&fx, Some(&admin), 0),
+            )
+            .await?;
+        result.with_context(|| format!("{summary:?}"))?;
+        assert_eq!(asked, round == 0);
+        assert_eq!(objects(&shared().0, &prefix).len(), 2);
+        assert!(pending(&fx)?.is_empty());
     }
-    assert_eq!(objects(&shared().0, &prefix).len(), 2, "{told}");
-    assert!(pending(&fx)?.is_empty(), "{told}");
     assert_eq!(bad.load(Ordering::Relaxed), 0);
     Ok(())
 }

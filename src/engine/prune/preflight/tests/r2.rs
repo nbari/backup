@@ -282,6 +282,10 @@ async fn locked_challenge_or_delete_keeps_the_canary_and_all_versions() -> Resul
             .name(&journaled(&fx)?.key());
         let message = format!("{err:#}");
         assert!(
+            message.contains("canary") && message.contains("rule"),
+            "no rule advice: {message}"
+        );
+        assert!(
             message.contains(&fx.target)
                 && message.contains(&format!("R2 bucket lock: {name} remains")),
             "{step}: {message}"

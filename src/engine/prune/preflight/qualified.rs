@@ -120,6 +120,20 @@ impl Attempt<'_> {
             self.sample.delete(&id).await?;
         } else {
             ensure!(dispatched, "bound canary disappeared before dispatch");
+            // The journal can reach disk before the request leaves. Absence
+            // alone does not show that this signer can delete a version.
+            self.fence().await?;
+            self.row.bytes = crate::format1::random::canary()?.as_bytes().try_into()?;
+            self.sample.set_bytes(&self.row.bytes);
+            self.row.name = self.sample.name();
+            self.row.created = None;
+            self.row.dates.clear();
+            self.row.late = None;
+            self.row.phase = Phase::Intended;
+            self.initial_save = Some(false);
+            self.made = true;
+            self.begin().await?;
+            return Box::pin(self.advance()).await;
         }
         self.fence().await?;
         ensure!(
@@ -255,7 +269,7 @@ impl<'a> Site<'a> {
                     "Incompatible binding: {}",
                     old.manual(&journal.path)
                 );
-                sample = sample.for_bytes(&old.bytes);
+                sample.set_bytes(&old.bytes);
                 ensure!(
                     sample.name() == old.name,
                     "Incompatible canary: {}",
@@ -352,7 +366,10 @@ pub(in crate::engine::prune) async fn prove(
         }
         .await;
         if let Some(result) = result.transpose() {
-            report.push((dest.id, result));
+            match result {
+                Err(error) if super::super::line::dispute(&error) => return Err(error),
+                other => report.push((dest.id, other)),
+            }
         }
     }
     for (index, attempt) in &receipts {
