@@ -14,7 +14,7 @@ backup verify mybackup --deep
 recorded pack copy with its cataloged size and reports missing or damaged
 copies, as well as chunks that a destination owes. With `--deep`, it reads
 the pack and compares its BLAKE3 digest with the catalog. The digest is of
-encrypted data, so the check needs no mnemonic.
+encrypted data, so the check does not need your 24 recovery words.
 
 Without `--deep`, `verify` and `verify --repair` compare sizes: they ask
 each destination for the size of each pack, and read a pack only to confirm
@@ -82,7 +82,7 @@ Catalog heads:
 Each refusal or unknown result makes the check fail (status 1), with what to do. A
 destination that cannot be opened at all (an S3 host missing from s3m's
 configuration, for example) has no line there and fails the check among its
-troubles. A check takes no writer lock and asks for no mnemonic: it checks
+troubles. A check takes no writer lock and does not ask for your 24 recovery words. It checks
 the pinned marker and the newest head of the selected writer term. The head
 carries the founder's certificate and the writer's signature. `verify
 --repair` refuses a conflicting destination as a run does, and prints the generation
@@ -160,6 +160,78 @@ there off record:
   `<prefix>.tmp/<namespace>/probe-*` (`<namespace>.tmp/probe-*` without a
   prefix). Target `<prefix>.tmp/` with the R2 lifecycle rule for these
   leftovers. A bucket lock can delay both kinds of cleanup.
+
+## Unreadable packs
+
+A bad sector can prevent a whole pack read even when some files in the
+pack are intact. Neither `verify --deep --repair` nor `accept-loss` takes
+an unreadable copy off record. Do not throw away the pack.
+
+1. Stop scheduled runs and pruning. Copy the **whole device block by block**
+   with a rescue tool that continues after read errors and leaves the missing
+   blocks empty. Do not copy the files one by one: an ordinary file copy can
+   cut a pack at the first bad sector or leave it out, and everything behind
+   that sector would look lost.
+2. Let the tool try the bad areas again until it gets nothing more. Do this
+   **before** the next step: a repair on the copy moves the backup on, and the
+   original disk is then refused as older than the record.
+3. Attach the copy at the configured path, with the same backup marker. Run
+   `backup verify mybackup --deep --repair`. The pack now reads through, and
+   repair saves the chunks outside the bad sectors. It ends with an error
+   while files are missing. From now on use only the copy, and keep the
+   original disk untouched.
+4. Only then go on to [Accept a loss](#accept-a-loss), if files are still
+   missing.
+
+If you cannot make such a copy, work on the disk itself:
+
+1. Move **only the named pack file** aside by hand, on the same disk. Run
+   `backup verify mybackup --repair`. It ends with an error while files are
+   missing. Check that it reports this pack as gone. If it could not check,
+   stop and fix access first.
+2. Put the file back at its original name, only if that name is empty. Never
+   replace another file. Run `backup accept-loss mybackup`. It saves every
+   part of the pack that it can read, then stops with an error, because the
+   bad part is still not known.
+3. A bad disk can refuse a good part once and give it the next time. Repeat
+   `backup accept-loss mybackup` with the file in place, until several tries
+   in a row save nothing more.
+4. Only then, and only when no other copy is left, move the file aside again
+   and run `backup accept-loss mybackup` once more. It now asks about every
+   file that no try could read. Keep the pack file and the disk, also after
+   you have answered.
+
+Afterwards run `backup verify mybackup --repair` to supply the other
+destinations.
+
+## Accept a loss
+
+If repair still leaves data missing, bring back any disks you have and run
+`backup accept-loss mybackup` at a terminal. Have your recovery words ready.
+It checks the destinations and the source and saves what it finds, even if
+you say no. If it finds everything, it asks no question.
+
+Before and after your answer, the command checks counted packs by name
+and length, as plain `verify` does. It reads a pack to confirm a length
+mismatch and searches packs that could hold missing chunks. Use
+`backup verify mybackup --deep --repair` to find and repair damage inside
+other packs. See [unreadable packs](#unreadable-packs) for a disk read error.
+
+If a source disk is missing, mount it first if you still have it. The
+command names missing mount points on record and counts affected paths
+absent from the source. You can still answer on a machine without the source.
+The search does not follow links. Put files behind a link back at their
+recorded paths before answering. If a source read keeps failing, save
+what you can, then move the unreadable file out of the source and retry.
+Leaving out a detached destination does not erase its copy records. If
+only that destination holds a file, bring it back or, if it is gone for
+good, use the `backup edit` command shown and try again.
+
+Read the list before you type the count. The command records the missing
+chunks in the catalog and publishes it. It deletes nothing from the archive.
+Your answer covers later versions and other files with the same lost content.
+Restore still tries each copy. If a good copy turns up later and is confirmed,
+it counts again and the loss is cleared. Losing it again needs a new answer.
 
 ## Verify JSON report
 

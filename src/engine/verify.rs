@@ -48,6 +48,10 @@ mod packs;
 mod part;
 mod protection;
 mod published;
+mod search;
+pub(crate) use packs::look as look_at_pack;
+pub(crate) use search::search_unlocked;
+pub use search::{Finding, LossSearch, SearchedSite, search_missing};
 
 pub use heads::{HeadReport, HeadState, WriterFile};
 pub use part::VerifyPart;

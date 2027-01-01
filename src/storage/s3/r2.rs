@@ -30,6 +30,7 @@ mod tests;
 #[derive(Clone)]
 pub(super) enum Mode {
     Strict,
+    Jurisdiction,
     R2(Arc<Locks>),
 }
 
@@ -46,22 +47,31 @@ impl Mode {
     pub(super) fn at(url: &Url) -> Self {
         if Self::direct(url) {
             Self::R2(Arc::default())
+        } else if Self::account(url).is_some_and(|host| {
+            host.strip_suffix(".eu")
+                .or_else(|| host.strip_suffix(".fedramp"))
+                .is_some_and(Self::valid)
+        }) {
+            Self::Jurisdiction
         } else {
             Self::Strict
         }
     }
 
     pub(super) fn direct(url: &Url) -> bool {
+        Self::account(url).is_some_and(Self::valid)
+    }
+
+    fn valid(account: &str) -> bool {
+        account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    fn account(url: &Url) -> Option<&str> {
         // s3m has already appended the bucket as one path segment.
-        url.scheme() == "https"
-            && url.port().is_none()
-            && url.path_segments().is_some_and(|parts| parts.count() == 1)
-            && url
-                .domain()
-                .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
-                .is_some_and(|account| {
-                    account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+        if url.scheme() != "https" || url.port().is_some() || url.path_segments()?.count() != 1 {
+            return None;
+        }
+        url.domain()?.strip_suffix(".r2.cloudflarestorage.com")
     }
 }
 
@@ -189,14 +199,14 @@ impl S3Store {
 
     pub(crate) fn canary_lock(&self) -> Option<&str> {
         match &self.prune {
-            Mode::Strict => None,
+            Mode::Strict | Mode::Jurisdiction => None,
             Mode::R2(locks) => locks.canary.get().map(String::as_str),
         }
     }
 
     pub(crate) fn locked_probe(&self) -> Option<&str> {
         match &self.prune {
-            Mode::Strict => None,
+            Mode::Strict | Mode::Jurisdiction => None,
             Mode::R2(locks) => locks.probe.get().map(String::as_str),
         }
     }
@@ -228,7 +238,7 @@ impl S3Store {
 
     pub(crate) fn locked_count(&self) -> usize {
         match &self.prune {
-            Mode::Strict => 0,
+            Mode::Strict | Mode::Jurisdiction => 0,
             Mode::R2(locks) => locks
                 .archival
                 .lock()

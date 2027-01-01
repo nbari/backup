@@ -1,4 +1,4 @@
-use super::output::Output;
+use super::{ask_for_mnemonic, output::Output};
 use crate::{
     cli::{
         actions::{
@@ -242,16 +242,6 @@ fn warn_last_whole_readings(
     Ok(())
 }
 
-fn ask_for_mnemonic(name: &str) -> Result<zeroize::Zeroizing<String>> {
-    rpassword::prompt_password(format!(
-        "Enter the recovery mnemonic for \"{name}\" to unlock: "
-    ))
-    .map(zeroize::Zeroizing::new)
-    .map_err(|err| {
-        anyhow!("Cannot ask for the recovery mnemonic ({err}); run prune from a terminal.")
-    })
-}
-
 fn confirm_prune(
     terminal: &mut std::fs::File,
     plan: &crate::db::sqlite::SelectionSummary,
@@ -316,7 +306,7 @@ fn print_live(event: Event<'_>, output: &mut impl Write) -> Result<()> {
             if summary.orphans.unidentified > 0 {
                 writeln!(
                     output,
-                    "Kept {} orphaned pack map(s). Repeat prune with a retention rule and all destinations available. The map can go when every live chunk has a counted copy and the pack is confirmed absent everywhere. Run verify --repair to check damaged packs.",
+                    "Kept {} orphaned pack map(s). Repeat prune with a retention rule and all destinations available. The map can go when every live chunk has a counted copy and the pack is confirmed absent everywhere. An object of another length at that name has to be removed by hand.",
                     summary.orphans.unidentified
                 )?;
             }

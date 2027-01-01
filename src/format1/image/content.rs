@@ -477,6 +477,13 @@ fn lost_chunks(db: &Connection) -> Result<()> {
     reject(
         db,
         "LostChunks",
+        "version number",
+        "SELECT 1 FROM c.LostChunks WHERE shown_version NOT BETWEEN 1
+            AND (SELECT value FROM n.Meta WHERE name='highwater/Versions')",
+    )?;
+    reject(
+        db,
+        "LostChunks",
         "live chunk reference",
         "
         SELECT 1 FROM c.LostChunks a LEFT JOIN LiveChunks l USING(chunk_id)

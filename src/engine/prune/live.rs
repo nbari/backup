@@ -1551,26 +1551,56 @@ impl<'a> Prune<'a> {
         if !self.listing.orphan_candidates()? {
             return Ok(());
         }
+        self.release_absent().await?;
+        self.summary.orphans.unidentified = self.listing.remaining_orphans()?;
+        Ok(())
+    }
+
+    /// A map that stays costs only its rows, and the next prune looks again.
+    /// So a listing or a lookup that fails keeps maps, and is no failure of a
+    /// prune that did its work.
+    async fn release_absent(&self) -> Result<()> {
+        #[cfg(test)]
+        if super::fault::OPEN_LISTING.try_with(|()| ()).is_ok() {
+            self.listing.begin(0)?;
+        }
         // A listing from before a delete can still include the old name.
         for (at, report) in self.outlets.iter().zip(&self.summary.destinations) {
-            if report.packs > 0 || !self.listing.complete(at.dest_id)? {
-                repack::list(self.listing, at).await?;
+            if (report.packs > 0 || !self.listing.complete(at.dest_id)?)
+                && let Err(error) = repack::list(self.listing, at).await
+            {
+                if error.is::<repack::ListingFailure>() {
+                    return Err(error);
+                }
+                tracing::warn!("{}: orphaned pack maps are kept: {error:#}", at.name);
+                return Ok(());
             }
         }
         self.listing.unlisted_orphans()?;
+        // Not every name is asked for at a destination that does not answer.
+        let mut failures_left = 8;
         let mut after = 0;
         loop {
             let page = self.listing.absent(after)?;
-            if page.is_empty() {
-                break;
+            if page.is_empty() || failures_left == 0 {
+                return Ok(());
             }
             let mut absent = Vec::new();
             'pack: for pack in page {
                 after = pack.id;
                 let key = ObjectKey::Pack(pack.hash, pack.len);
                 for at in self.outlets {
-                    if !matches!(at.store.head(&key).await, Ok(None)) {
-                        continue 'pack;
+                    match at.store.head(&key).await {
+                        Ok(None) => {}
+                        Ok(Some(_)) => continue 'pack,
+                        Err(error) => {
+                            tracing::warn!("{}: the map of {key} is kept: {error:#}", at.name);
+                            failures_left -= 1;
+                            if failures_left == 0 {
+                                break 'pack;
+                            }
+                            continue 'pack;
+                        }
                     }
                 }
                 absent.push(pack.id);
@@ -1579,8 +1609,6 @@ impl<'a> Prune<'a> {
                 self.catalog.reclaim_orphan_packs(&absent)?;
             }
         }
-        self.summary.orphans.unidentified = self.listing.remaining_orphans()?;
-        Ok(())
     }
 
     async fn sweep_at(

@@ -1,6 +1,26 @@
 use super::*;
 use crate::db::sqlite::PruneRecord;
 
+#[tokio::test]
+async fn orphan_release_propagates_listing_database_failure() -> Result<()> {
+    let (backup, hash) = refilled().await?;
+    let (result, _) = crate::engine::prune::fault::OPEN_LISTING
+        .scope((), backup.prune(None, 1))
+        .await;
+    let err = result.err().context("ignored nested listing transaction")?;
+    assert!(format!("{err:#}").contains("transaction"), "{err:#}");
+    assert_eq!(orphan_state(&backup, hash)?, (true, 1));
+    assert_eq!(
+        backup.db()?.query_one(
+            "SELECT state FROM PackCopies JOIN Packs USING(pack_id) WHERE hash=?1",
+            [hash.as_bytes().as_slice()],
+            |r| r.get::<_, String>(0)
+        )?,
+        "deleted"
+    );
+    Ok(())
+}
+
 async fn two_disks() -> Result<(Backup, PackHash)> {
     let backup = Backup::new(&[false, false])?;
     fs::write(backup.src.join("old"), DEAD)?;
@@ -133,6 +153,72 @@ async fn expired_orphan_retries_an_uncertain_check_after_settlement() -> Result<
     reclaimed(&backup.catalog()?, hash)?;
     backup.prune_in(Some(&admin), 1, true).await.0?;
     assert_eq!(requests(), [0, 0], "the next prune is already clean");
+    Ok(())
+}
+
+/// A look for what is left that fails does not fail the prune that did its
+/// work, and a destination that is out is not asked for every name.
+#[tokio::test]
+async fn a_failed_look_for_orphans_keeps_their_maps_and_no_more() -> Result<()> {
+    let backup = Backup::new(&[false, true])?;
+    for index in 0..9 {
+        fs::write(backup.src.join("old"), format!("expires {index}"))?;
+        backup.run().await?;
+    }
+    edit_disk(&backup, true)?;
+    let orphans = || -> Result<i64> {
+        Ok(backup
+            .db()?
+            .query_one("SELECT count(*) FROM Packs WHERE orphaned = 1", [], |r| {
+                r.get(0)
+            })?)
+    };
+    assert_eq!(orphans()?, 9);
+    expire(&backup).await?;
+    // Enough kept versions for the rule to remove fewer than half.
+    for _ in 0..9 {
+        backup.run().await?;
+    }
+    let admin = backup.admin()?;
+    let prefix = backup.remote_object(1, "packs/")?;
+    // 1: the packs cannot be listed once one was deleted. 2: no lookup of a
+    // deleted pack is answered.
+    let out = Arc::new(AtomicUsize::new(1));
+    let refused = Arc::new(AtomicUsize::new(0));
+    mock::shared().0.add_hook({
+        let (out, refused) = (out.clone(), refused.clone());
+        move |req, state| {
+            let packs = state
+                .objects
+                .keys()
+                .filter(|key| key.starts_with(&prefix) && !key.contains(".canary"));
+            let hit = match out.load(Relaxed) {
+                1 => req.query.get("prefix") == Some(&prefix) && packs.count() == 0,
+                2 => {
+                    req.method == "HEAD"
+                        && req.key.starts_with(&prefix)
+                        && !req.key.contains(".canary")
+                        && !state.objects.contains_key(&req.key)
+                }
+                _ => false,
+            };
+            hit.then(|| {
+                refused.fetch_add(1, Relaxed);
+                Reply::error(403, "AccessDenied").into()
+            })
+        }
+    });
+    backup.prune(Some(&admin), 10).await.0?;
+    assert!(refused.swap(0, Relaxed) > 0);
+    assert_eq!(orphans()?, 9);
+    out.store(2, Relaxed);
+    backup.prune(Some(&admin), 10).await.0?;
+    // A denied HEAD gets a second HEAD to check the clock.
+    assert_eq!(refused.load(Relaxed), 16);
+    assert_eq!(orphans()?, 9);
+    out.store(0, Relaxed);
+    backup.prune(Some(&admin), 10).await.0?;
+    assert_eq!(orphans()?, 0);
     Ok(())
 }
 

@@ -203,7 +203,7 @@ $ /usr/local/bin/backup -c "/root/.backup" restore "rehearsal" --version "5" --i
 Restoring 3077 entries of version 5 of "rehearsal" into /srv/restore/v5.
 Restorable from:
   s3://nas/drill/machine: yes (2026-12-25 09:24:57 UTC), with this catalog; not yet recoverable from there alone
-Enter the recovery mnemonic for "rehearsal" to restore:
+Enter the 24 recovery words for "rehearsal" to restore:
 Restored 3026 of 3026 file(s) of version 5 (2416111193 bytes).
 3 of them are other names of a file restored (hard links).
 51 of 51 directories, links and other entries are in place.
@@ -215,7 +215,7 @@ $ /usr/local/bin/backup -c "/root/.backup" restore "rehearsal" --version "3" --i
 Restoring 3077 entries of version 3 of "rehearsal" into /srv/restore/v3.
 Restorable from:
   s3://nas/drill/machine: yes (2026-12-25 09:24:47 UTC), with this catalog; not yet recoverable from there alone
-Enter the recovery mnemonic for "rehearsal" to restore:
+Enter the 24 recovery words for "rehearsal" to restore:
 Restored 3026 of 3026 file(s) of version 3 (2416111189 bytes).
 3 of them are other names of a file restored (hard links).
 51 of 51 directories, links and other entries are in place.
@@ -230,7 +230,7 @@ The installation steps were the same as above.
 ```text
 ## README step: recover
 $ /usr/local/bin/backup -c "/root/.backup" recover "rehearsal" --from "s3://nas/drill/machine"
-Enter the recovery mnemonic for "rehearsal":
+Enter the 24 recovery words for "rehearsal":
 About to install the catalog of "rehearsal" from s3://nas/drill/machine:
   catalog generation 7, latest version 5, completed 2026-12-25 09:24:57 UTC (by the backup host's clock)
   completed versions: 3
@@ -270,7 +270,7 @@ $ /usr/local/bin/backup -c "/root/.backup" restore "rehearsal" --version "5" --i
 Restoring 3077 entries of version 5 of "rehearsal" into /srv/restore/v5.
 Restorable from:
   s3://nas/drill/machine: yes (2026-12-25 09:24:57 UTC), with this catalog; not yet recoverable from there alone
-Enter the recovery mnemonic for "rehearsal" to restore:
+Enter the 24 recovery words for "rehearsal" to restore:
 Restored 3026 of 3026 file(s) of version 5 (2416111193 bytes).
 3 of them are other names of a file restored (hard links).
 51 of 51 directories, links and other entries are in place.
@@ -282,7 +282,7 @@ $ /usr/local/bin/backup -c "/root/.backup" restore "rehearsal" --version "3" --i
 Restoring 3077 entries of version 3 of "rehearsal" into /srv/restore/v3.
 Restorable from:
   s3://nas/drill/machine: yes (2026-12-25 09:24:47 UTC), with this catalog; not yet recoverable from there alone
-Enter the recovery mnemonic for "rehearsal" to restore:
+Enter the 24 recovery words for "rehearsal" to restore:
 Restored 3026 of 3026 file(s) of version 3 (2416111189 bytes).
 3 of them are other names of a file restored (hard links).
 51 of 51 directories, links and other entries are in place.
@@ -329,7 +329,7 @@ $ /usr/local/bin/backup -c "/root/.backup" restore "rehearsal" --version "6" --i
 Restoring 3077 entries of version 6 of "rehearsal" into /srv/restore/v6.
 Restorable from:
   s3://nas/drill/machine: yes (2026-12-25 09:30:18 UTC), also from there alone
-Enter the recovery mnemonic for "rehearsal" to restore:
+Enter the 24 recovery words for "rehearsal" to restore:
 Restored 3026 of 3026 file(s) of version 6 (2416111193 bytes).
 3 of them are other names of a file restored (hard links).
 51 of 51 directories, links and other entries are in place.

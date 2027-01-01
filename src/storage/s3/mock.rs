@@ -19,6 +19,7 @@ use tokio::{
 
 pub const BUCKET: &str = "bucket";
 pub const ACCOUNT: &str = "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+const EU_ACCOUNT: &str = "0123456789abcdef0123456789abcdef.eu.r2.cloudflarestorage.com";
 const MODIFIED: &str = "Tue, 01 Dec 2026 00:00:00 GMT";
 
 /// A request as the bucket got it.
@@ -250,6 +251,8 @@ pub fn shared() -> &'static (Mock, std::path::PathBuf) {
                  access_key: VERSIONED\n    secret_key: secret\n  scheduled:\n    endpoint: {0}\n    \
                  region: us-east-1\n    access_key: SCHEDULED\n    secret_key: secret\n  cloud:\n    endpoint: https://{ACCOUNT}\n    \
                  region: auto\n    access_key: CLOUD\n    secret_key: secret\n  \
+                 cloud-eu:\n    endpoint: https://{EU_ACCOUNT}\n    region: auto\n    \
+                 access_key: CLOUD\n    secret_key: secret\n  \
                  {ACCOUNT}:\n    endpoint: {0}\n    region: us-east-1\n    \
                  access_key: ALIAS\n    secret_key: secret\n",
                 mock.endpoint(),
@@ -315,11 +318,14 @@ pub fn cloud() -> &'static Mock {
     })
 }
 
-/// Route only this test account to loopback, after the real s3m endpoint
+/// Route only these test accounts to loopback, after the real s3m endpoint
 /// has been used for place checks and saved for prune classification.
 pub(super) fn route(client: s3m_core::s3::S3) -> s3m_core::s3::S3 {
     use s3m_core::s3::{Credentials, Region, S3};
-    if client.endpoint().unwrap().domain() != Some(ACCOUNT) {
+    if !matches!(
+        client.endpoint().unwrap().domain(),
+        Some(ACCOUNT | EU_ACCOUNT)
+    ) {
         return client;
     }
     S3::new(

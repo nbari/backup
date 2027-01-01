@@ -19,6 +19,7 @@ mod multipart;
 pub mod names;
 mod objects;
 pub mod open;
+mod pack_history;
 mod probe;
 mod proof_xml;
 pub mod protection;
@@ -166,6 +167,7 @@ enum Multipart {
 /// than once probes it once.
 #[derive(Debug, Default)]
 pub struct CreateProofs {
+    pub(crate) keep_staging: std::sync::OnceLock<()>,
     found: Mutex<std::collections::BTreeMap<String, Multipart>>,
     /// The places that a prune found versioned: a key-only delete there
     /// leaves a delete marker, and its key may not allow one.
@@ -173,6 +175,7 @@ pub struct CreateProofs {
 }
 
 struct Inner {
+    history_proof: tokio::sync::OnceCell<bool>,
     s3: S3,
     root: Root,
     bucket: String,
@@ -394,7 +397,7 @@ impl S3Store {
             .endpoint()
             .map_or(r2::Mode::Strict, |url| r2::Mode::at(&url));
         let root = match prune {
-            r2::Mode::Strict => Root::new(target.prefix(), namespace),
+            r2::Mode::Strict | r2::Mode::Jurisdiction => Root::new(target.prefix(), namespace),
             r2::Mode::R2(_) => Root::r2(target.prefix(), namespace),
         };
         #[cfg(test)]
@@ -408,6 +411,7 @@ impl S3Store {
         };
         Self {
             inner: Arc::new(Inner {
+                history_proof: tokio::sync::OnceCell::new(),
                 s3,
                 root,
                 bucket: target.bucket().to_string(),

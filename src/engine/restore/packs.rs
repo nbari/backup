@@ -62,14 +62,14 @@ type CachedKey = (i64, Result<Box<PackKey>, String>);
 
 /// Where an encoding is in the catalog: its pack key, sequence and codec.
 #[derive(Clone, Copy)]
-pub(super) struct Sealed {
+pub(in crate::engine) struct Sealed {
     pub key_id: i64,
     pub seq: u64,
     pub codec: u8,
 }
 
 /// The pack keys of one recipient, opened through their session wraps.
-pub(super) struct PackKeys {
+pub(in crate::engine) struct PackKeys {
     recipient: i64,
     recent: Mutex<VecDeque<CachedKey>>,
 }
@@ -91,7 +91,7 @@ impl PackKeys {
 
     /// Check the encoding's extent and hash, then its tags, length and keyed
     /// chunk ID, before any byte of it is used.
-    pub(super) fn open_encoding(
+    pub(in crate::engine) fn open_encoding(
         &self,
         catalog: &SqliteCatalog,
         reader: Reader<'_>,

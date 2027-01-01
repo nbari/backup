@@ -623,8 +623,8 @@ async fn files_given_up_are_told_with_the_latest_version() -> Result<()> {
     assert!(!text(&healthy)?.contains("given up"));
 
     Connection::open(backup.cfg.join("t.db"))?.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM Chunks WHERE size = 8",
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM Chunks WHERE size = 8",
         [],
     )?;
     let report = backup.status(backup.completed_at()?, None)?;
@@ -781,7 +781,6 @@ fn expected_json() -> Result<Value> {
             "pending_generation": pending,
             "publication_owed": owed,
             "fresh_publication_required": false,
-            "credit_withdrawn": false,
             "recovered_generation": null,
         })
     };
@@ -1180,7 +1179,7 @@ async fn a_recovered_catalog_is_told_until_it_publishes() -> Result<()> {
     );
     assert_eq!(
         json.pointer("/destinations/0/catalog/credit_withdrawn"),
-        Some(&json!(false))
+        None
     );
 
     backup.run().await?;

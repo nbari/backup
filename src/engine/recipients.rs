@@ -21,7 +21,7 @@ pub(crate) const ENTER_COMPLETE_PHRASE: &str = "enter the complete phrase, all i
 
 pub(crate) fn parse_phrase(phrase: &str) -> Result<Words> {
     Words::parse(SecretText::new(phrase.to_owned())).map_err(|_| {
-        anyhow!("Invalid recovery mnemonic. Rerun the command and {ENTER_COMPLETE_PHRASE}.")
+        anyhow!("The 24 recovery words are invalid. Rerun the command and {ENTER_COMPLETE_PHRASE}.")
     })
 }
 
@@ -82,7 +82,7 @@ pub fn unlock(catalog: &SqliteCatalog, words: Words, name: &str) -> Result<Unloc
     let root = Root::from_words(words)?;
     let own = root.recipient_key()?;
     let person = catalog.people()?.into_iter().find(|r| r.key.as_bytes() == own.as_bytes())
-        .ok_or_else(|| anyhow!("Incorrect mnemonic for backup \"{name}\". Use an active recipient's phrase: rerun the command and {ENTER_COMPLETE_PHRASE}."))?;
+        .ok_or_else(|| anyhow!("These 24 recovery words do not match backup \"{name}\". Use an active recipient's phrase: rerun the command and {ENTER_COMPLETE_PHRASE}."))?;
     match person.state {
         RecipientState::Active => {}
         RecipientState::Adding => bail!(

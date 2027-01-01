@@ -553,7 +553,7 @@ async fn adding_needs_the_phrase_of_an_active_recipient() -> Result<()> {
     for phrase in [unrelated, PHRASE_B] {
         refused(
             fx.add(PHRASE_B, phrase),
-            "Incorrect mnemonic for backup \"t\". Use an active recipient's phrase",
+            "These 24 recovery words do not match backup \"t\". Use an active recipient's phrase",
         )?;
     }
     assert_eq!(rows()?, 1);
@@ -1192,7 +1192,7 @@ async fn a_recipient_phrase_reinstalls_the_writer_file() -> Result<()> {
     fs::remove_file(&path)?;
     let out = fx.tmp.path().join("out");
     for (phrase, told) in [
-        (UNRELATED, "Incorrect mnemonic"),
+        (UNRELATED, "These 24 recovery words do not match"),
         (PHRASE_C, "still being added"),
     ] {
         let lock = CatalogLock::try_acquire(&fx.cfg, "t")?;

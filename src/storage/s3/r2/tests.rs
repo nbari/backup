@@ -12,6 +12,166 @@ use crate::storage::{
 use anyhow::Context;
 
 #[tokio::test]
+async fn search_jurisdictions_do_not_change_prune() -> Result<()> {
+    for suffix in ["eu", "fedramp", "other", "eu.extra"] {
+        let (mock, mut s3) = store().await?;
+        let host = ACCOUNT.replace(".r2.", &format!(".{suffix}.r2."));
+        s3.prune = Mode::at(&Url::parse(&format!("https://{host}/bucket"))?);
+        assert!(!s3.prunes_r2());
+        mock.hook(|_, _| Some(Reply::error(501, "NotImplemented").into()));
+        mock.state().log.clear();
+        let result = s3
+            .pack_history(&pack_key(b"gone"), None, |_| Ok(true), |_| Ok(false))
+            .await;
+        assert_eq!(result.is_ok(), matches!(suffix, "eu" | "fedramp"));
+        assert_eq!(mock.state().log.is_empty(), result.is_ok());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_first_page_refusal_only() -> Result<()> {
+    for (status, code, proof) in [
+        (501, "NotImplemented", true),
+        (400, "InvalidRequest", true),
+        (405, "MethodNotAllowed", true),
+        (403, "AccessDenied", true),
+        (200, "BadXml", true),
+        (400, "RequestTimeout", false),
+        (408, "RequestTimeout", false),
+        (503, "SlowDown", false),
+    ] {
+        let (mock, s3) = store().await?;
+        mock.hook(move |req, _| {
+            req.query
+                .contains_key("versions")
+                .then(|| Reply::error(status, code).into())
+        });
+        mock.state().log.clear();
+        let answer = s3
+            .pack_history(&pack_key(b"gone"), None, |_| Ok(true), |_| Ok(false))
+            .await;
+        assert_eq!(answer.is_ok(), proof, "{status}: {answer:?}");
+        assert_eq!(mock.state().log.len(), 1 + usize::from(proof));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_refusal_never_asks_for_bucket_proof() -> Result<()> {
+    let (mock, s3) = store().await?;
+    let key = pack_key(b"gone");
+    let name = s3.name(&key);
+    mock.state().log.clear();
+    mock.hook(move |req, _| {
+        if !req.query.contains_key("versions") {
+            return None;
+        }
+        if req.query.contains_key("key-marker") {
+            return Some(Reply::error(501, "NotImplemented").into());
+        }
+        Some(
+            Reply::new(200)
+                .body(format!(
+                    "<ListVersionsResult><Name>bucket</Name><Prefix>{name}</Prefix>\
+             <KeyMarker/><VersionIdMarker/><NextKeyMarker>{name}</NextKeyMarker>\
+             <NextVersionIdMarker>x</NextVersionIdMarker><MaxKeys>1000</MaxKeys>\
+             <IsTruncated>true</IsTruncated><DeleteMarker><Key>{name}</Key>\
+             <VersionId>x</VersionId><IsLatest>true</IsLatest>\
+             <LastModified>2026-12-01T00:00:00Z</LastModified></DeleteMarker></ListVersionsResult>"
+                ))
+                .into(),
+        )
+    });
+    let mut markers = 0;
+    let result = s3
+        .pack_history(
+            &key,
+            None,
+            |_| Ok(true),
+            |blob| {
+                assert!(blob.is_none());
+                markers += 1;
+                Ok(false)
+            },
+        )
+        .await;
+    assert_eq!(markers, 1, "{result:?}");
+    assert!(result.is_err());
+    assert_eq!(mock.state().log.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_retries_a_failed_bucket_proof_for_the_next_pack() -> Result<()> {
+    let (mock, s3) = store().await?;
+    let mut failed = false;
+    mock.hook(move |req, _| {
+        if req.query.contains_key("versions") {
+            return Some(Reply::error(403, "AccessDenied").into());
+        }
+        if req.query.contains_key("versioning") && !failed {
+            failed = true;
+            return Some(Reply::new(200).body("incomplete").into());
+        }
+        None
+    });
+    assert!(
+        s3.pack_history(&pack_key(b"a"), None, |_| Ok(true), |_| Ok(false))
+            .await
+            .is_err()
+    );
+    assert!(
+        s3.pack_history(&pack_key(b"b"), None, |_| Ok(true), |_| Ok(false))
+            .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_version_proof_once_per_bucket() -> Result<()> {
+    let (mock, s3) = store().await?;
+    mock.hook(|req, _| {
+        req.query
+            .contains_key("versions")
+            .then(|| Reply::error(403, "AccessDenied").into())
+    });
+    mock.state().log.clear();
+    for key in [pack_key(b"a"), pack_key(b"b")] {
+        s3.pack_history(&key, None, |_| Ok(true), |_| Ok(false))
+            .await?;
+    }
+    assert_eq!(
+        mock.state()
+            .log
+            .iter()
+            .filter(|line| line.contains("versioning"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_refusal_names_version_rights() -> Result<()> {
+    let (mock, s3) = store().await?;
+    mock.hook(|_, _| Some(Reply::error(403, "AccessDenied").into()));
+    let err = s3
+        .pack_history(&pack_key(b"a"), None, |_| Ok(true), |_| Ok(false))
+        .await
+        .err()
+        .context("accepted refusal")?;
+    for right in [
+        "s3:ListBucketVersions",
+        "s3:GetBucketVersioning",
+        "s3:GetObjectVersion",
+    ] {
+        assert!(format!("{err:#}").contains(right));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn locked_resends_compare_bytes_on_put_and_completion_only_at_r2() -> Result<()> {
     for part in [16, 4] {
         let head = Spooled::of(b"head-bytes".to_vec());
@@ -61,6 +221,33 @@ async fn only_r2_accepts_locked_challenges_and_leaves_locked_probes_for_retry() 
             mock.state().log.as_slice(),
             [format!("PUT {}?", s3.name(&key))]
         );
+    }
+    Ok(())
+}
+
+/// R2 implements no version listing. Elsewhere that answer proves nothing.
+#[tokio::test]
+async fn only_r2_needs_no_version_listing_behind_a_pack_name() -> Result<()> {
+    for direct in [false, true] {
+        let (mock, mut s3) = store().await?;
+        if direct {
+            s3.prune = Mode::at(&Url::parse(&format!("https://{ACCOUNT}/bucket"))?);
+        }
+        mock.hook(|request, _| {
+            (request.query.contains_key("versions") || request.query.contains_key("versioning"))
+                .then(|| Reply::error(501, "NotImplemented").into())
+        });
+        mock.state().log.clear();
+        let asked = s3
+            .pack_history(
+                &pack_key(b"gone"),
+                None,
+                |_| Ok(true),
+                |_| anyhow::bail!("no version can be shown"),
+            )
+            .await;
+        assert_eq!(asked.is_ok(), direct);
+        assert_eq!(mock.state().log.is_empty(), direct);
     }
     Ok(())
 }

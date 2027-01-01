@@ -39,10 +39,16 @@ pub(crate) async fn publish(
     lock: Arc<CatalogLock>,
     compact: bool,
 ) -> Result<PublicationReport> {
+    Box::pin(crate::engine::write::probe_losses(
+        catalog,
+        lock.clone(),
+        &[],
+    ))
+    .await?;
     Box::pin(publish_beside(catalog, lock, compact, Vec::new())).await
 }
 
-/// [`publish`] for a command that already refused the destinations in
+/// Publish after the command's loss probe or full search. Destinations in
 /// `turned_away`: they are reported as given and not contacted again.
 pub(crate) async fn publish_beside(
     catalog: &SqliteCatalog,
@@ -50,13 +56,6 @@ pub(crate) async fn publish_beside(
     compact: bool,
     turned_away: Vec<(i64, PublicationStatus)>,
 ) -> Result<PublicationReport> {
-    let skipped: Vec<i64> = turned_away.iter().map(|(id, _)| *id).collect();
-    Box::pin(crate::engine::write::probe_losses(
-        catalog,
-        lock.clone(),
-        &skipped,
-    ))
-    .await?;
     Box::pin(execute(catalog, lock, compact, false, turned_away)).await
 }
 

@@ -830,7 +830,7 @@ fn publication_refuses_unacknowledged_loss() -> Result<()> {
     );
     assert!(!p.f.current()?);
     p.f.db
-        .execute("INSERT INTO LostChunks VALUES (?,42)", [chunk])?;
+        .execute("INSERT INTO LostChunks VALUES (?,42,1)", [chunk])?;
     let (pair, _) = p.publish(&p.request(2, None)?)?;
     assert_eq!(
         number(&pair.content, "SELECT accepted_at FROM LostChunks")?,

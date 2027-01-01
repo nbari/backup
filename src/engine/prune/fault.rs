@@ -28,6 +28,7 @@ pub(in crate::engine) enum Point {
 }
 
 tokio::task_local! {
+    pub(in crate::engine) static OPEN_LISTING: ();
     pub(in crate::engine) static HOOK: Box<dyn Fn(Point) -> Result<()> + Send + Sync>;
 }
 

@@ -128,7 +128,7 @@ fn an_absent_proposal_keeps_the_only_location_unless_loss_was_accepted() -> Resu
             catalog
                 .pool
                 .get()?
-                .execute("INSERT INTO LostChunks VALUES(1,-42)", [])?;
+                .execute("INSERT INTO LostChunks VALUES(1,-42,1)", [])?;
         }
         catalog.resolve_pack_intent(&intent(&catalog, a)?, IntentFound::Absent)?;
         catalog.check_publication_locations()?;
@@ -147,7 +147,7 @@ fn accepted_loss_keeps_the_last_absent_write_and_its_wrap() -> Result<()> {
     let conn = catalog.pool.get()?;
     conn.execute_batch(
         "UPDATE PackCopies SET state='deleted', retired_gen=recorded_gen;
-         INSERT INTO LostChunks VALUES(1,-42);",
+         INSERT INTO LostChunks VALUES(1,-42,1);",
     )?;
     catalog.resolve_pack_intent(&intent(&catalog, b)?, IntentFound::Absent)?;
     assert_eq!(counts(&catalog)?, [1, 1, 1, 1, 1, 1, 1, 0]);
@@ -174,7 +174,7 @@ fn expiring_the_last_reference_releases_the_loss_and_absent_places() -> Result<(
     catalog.record_pack_lost(other.hash, b)?;
     let conn = catalog.pool.get()?;
     conn.execute_batch(
-        "INSERT INTO LostChunks VALUES(1,-42);
+        "INSERT INTO LostChunks VALUES(1,-42,1);
          INSERT INTO Ends VALUES(1,1);
          INSERT INTO Versions (scanned_at,completed_at,created_gen,needs_gen,system)
             VALUES(3,3,3,3,'linux');",

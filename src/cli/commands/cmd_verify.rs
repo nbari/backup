@@ -11,7 +11,7 @@ pub fn command() -> Command {
              a destination would otherwise go unnoticed.\n\n\
              With --deep, every copy is read and compared with the hash of the \
              stored pack that the catalog keeps, which also finds a copy whose bytes \
-             changed. The hash is of encrypted data: no mnemonic is needed.\n\n\
+             changed. The hash is of encrypted data: the check does not need your 24 recovery words.\n\n\
              Add --part K/N to read just one part of the packs in full. The pack's name \
              fixes the part of all its copies for a given N. Other packs \
              still get a size check, and published catalogs get the full check in \
@@ -21,7 +21,7 @@ pub fn command() -> Command {
              and --protection.\n\n\
              With --repair, missing chunks are supplied by copying checked packs \
              from healthy destinations or re-sealing matching chunks from the \
-             source files. Re-sealing may prompt for the recovery mnemonic.\n\n\
+             source files. Re-sealing may prompt for the 24 recovery words.\n\n\
              Only one command changes a backup at a time. If another run, repair or \
              edit is still at work, --repair changes nothing and exits with status \
              75; use --wait to wait for the other one instead. A check without \

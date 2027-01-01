@@ -36,7 +36,7 @@ pub fn command() -> Command {
              Space warnings come from a local filesystem check or an S3 byte limit. \
              They are separate from the backup verdict. The command closes the catalog \
              and releases its reader lock before checking disks, with a single two-second \
-             deadline. It contacts no bucket, asks for no mnemonic and takes no writer lock. \
+             deadline. It contacts no bucket, does not ask for your 24 recovery words and takes no writer lock. \
              During a run it tells what that run has committed. As the first reader it can \
              create the empty readers' lock file (NAME.read) and SQLite's side files \
              beside the catalog.",

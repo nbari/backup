@@ -2,6 +2,80 @@ use super::*;
 use crate::engine::{format1::image_directory, testing::tree};
 
 #[tokio::test]
+async fn interrupted_loss_publication_recovers_each_head_as_written() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    let path = fx.cfg.join("t.db");
+    let db = rusqlite::Connection::open(&path)?;
+    let disk = fx.dest(0)?;
+    for hash in db
+        .prepare("SELECT hash FROM Packs")?
+        .query_map([], |r| r.get::<_, [u8; 32]>(0))?
+    {
+        let pack =
+            crate::engine::testing::pack_path(disk, crate::storage::PackHash::from_bytes(hash?))?;
+        fs::rename(
+            &pack,
+            fx.tmp.path().join(pack.file_name().context("pack name")?),
+        )?;
+    }
+    fs::rename(fx.src.join("a.txt"), fx.tmp.path().join("aside"))?;
+    // Publish the confirmed missing copy first. The next publication
+    // is the one that carries the answer.
+    let accept = async |yes: bool| {
+        Box::pin(crate::engine::accept_loss::execute(
+            &SqliteCatalog::open(&path)?,
+            std::sync::Arc::new(CatalogLock::try_acquire(&fx.cfg, "t")?),
+            &fx.phrase,
+            &[],
+            &mut Vec::new(),
+            move |n| {
+                assert_eq!(n, 1);
+                Ok(yes)
+            },
+        ))
+        .await
+    };
+    assert!(
+        accept(false)
+            .await
+            .is_err_and(|err| err.to_string() == "Nothing accepted.")
+    );
+    let result = Box::pin(crate::engine::format1::with_stop("manifest", accept(true))).await;
+    let err = result.err().context("send was not stopped")?;
+    assert!(
+        format!("{err:#}").contains("Stopped at manifest"),
+        "{err:#}"
+    );
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM Format1PublicationHeads WHERE state='pending' AND sent=0",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM LostChunks", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    let before = fx
+        .recover(&fx.other_host("before")?, disk, None, &fx.phrase)
+        .await?;
+    assert_eq!(before.accepted_losses, 0);
+    let catalog = SqliteCatalog::open(&path)?;
+    let lock = std::sync::Arc::new(CatalogLock::try_acquire(&fx.cfg, "t")?);
+    Box::pin(crate::engine::format1::resume(&catalog, lock, Vec::new()))
+        .await?
+        .ensure_not_refused()?;
+    let after = fx
+        .recover(&fx.other_host("after")?, disk, None, &fx.phrase)
+        .await?;
+    assert_eq!(after.accepted_losses, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_browse_credential_lists_files_without_the_content_pieces() -> Result<()> {
     use crate::{
         engine::format1::{Destination as Remote, ReadCredential},
@@ -75,7 +149,7 @@ async fn installed_catalog_reports_accepted_losses_even_with_a_known_copy() -> R
     let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
     assert_eq!(
         db.execute(
-            "INSERT INTO LostChunks SELECT min(chunk_id),7 FROM Chunks",
+            "INSERT INTO LostChunks SELECT min(chunk_id),7,1 FROM Chunks",
             []
         )?,
         1
@@ -139,7 +213,7 @@ async fn recovery_preserves_an_accepted_chunk_that_has_no_place() -> Result<()> 
         )?,
         1
     );
-    db.execute("INSERT INTO LostChunks VALUES(?,9000000000)", [chunk])?;
+    db.execute("INSERT INTO LostChunks VALUES(?,9000000000,1)", [chunk])?;
     db.execute_batch(
         "DELETE FROM HeldVersions;
          UPDATE DestinationAttempts SET publication_fresh=1;",
@@ -179,7 +253,7 @@ async fn a_returned_pack_opens_after_compaction_and_recovery_without_a_holding()
     fs::rename(&pack, &away)?;
     catalog.record_pack_lost(hash, dest)?;
     db.execute(
-        "INSERT INTO LostChunks SELECT min(chunk_id),-9000000000 FROM PackEntries
+        "INSERT INTO LostChunks SELECT min(chunk_id),-9000000000,1 FROM PackEntries
          JOIN Encodings USING(enc_id) WHERE pack_id=?",
         [id],
     )?;

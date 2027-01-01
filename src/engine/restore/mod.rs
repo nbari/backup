@@ -21,6 +21,7 @@ mod flags;
 mod metadata;
 mod output;
 mod packs;
+pub(super) use packs::{PackKeys, Sealed};
 mod plan;
 mod planned;
 mod stream;
@@ -75,7 +76,7 @@ pub(crate) struct Reader<'a> {
 }
 
 /// The reader of the words a local restore was given.
-fn reader_of(unlocked: &Unlocked) -> Reader<'_> {
+pub(super) fn reader_of(unlocked: &Unlocked) -> Reader<'_> {
     Reader {
         root: &unlocked.root,
         keys: unlocked.backup_keys(),
@@ -307,8 +308,8 @@ pub struct RestoreReport {
     pub unread_attribute_sets: Vec<PathBuf>,
     /// Every unavailable or unapplied stored attribute, with its path, type and raw name.
     pub unread_attribute_values: Vec<(PathBuf, u8, Vec<u8>, AttributeFailure)>,
-    /// Unrestored contents that include a chunk whose loss was accepted.
-    pub files_with_accepted_loss: bool,
+    /// Failed paths for which every missing chunk was an accepted loss.
+    pub files_with_accepted_loss: usize,
     /// The entries in place with more access than on record: the volume
     /// restored into did not keep the mode they were given (one without
     /// modes, such as FAT).
@@ -541,7 +542,7 @@ struct ContentOutcome {
     existing: Vec<PathBuf>,
     failed: Vec<(PathBuf, String)>,
     unrecorded: bool,
-    accepted_loss: bool,
+    accepted_paths: usize,
 }
 
 impl RestoreReport {
@@ -782,7 +783,10 @@ fn keep_files_without_pack_reads(
             })
         });
         let reason = match loss {
-            ContentLoss::Accepted => format!("{NO_DESTINATION} (accepted loss)"),
+            ContentLoss::Accepted => {
+                report.files_with_accepted_loss += 1;
+                format!("{NO_DESTINATION} (accepted loss)")
+            }
             ContentLoss::Mixed => {
                 format!("{NO_DESTINATION} (accepted loss and newly missing data)")
             }
@@ -791,9 +795,6 @@ fn keep_files_without_pack_reads(
         report.failed.push((file.path.clone(), reason));
         false
     });
-    report.files_with_accepted_loss |= losses
-        .values()
-        .any(|loss| matches!(loss, ContentLoss::Accepted));
 }
 
 type RestoreScratch = (
@@ -1690,7 +1691,7 @@ async fn unavailable(
             Ok(true) => outcome.existing.push(path.clone()),
             Ok(false) => {
                 outcome.failed.push((path.clone(), reason.to_owned()));
-                outcome.accepted_loss |= accepted_loss;
+                outcome.accepted_paths += usize::from(accepted_loss);
             }
             Err(err) => outcome.failed.push((path.clone(), format!("{err:#}"))),
         }
@@ -2403,7 +2404,10 @@ mod tests {
         let selection = pick()?.context("selected file")?;
         let catalog = fx.catalog()?;
         let db = rusqlite::Connection::open(catalog.db_path())?;
-        db.execute("INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks", [])?;
+        db.execute(
+            "INSERT INTO LostChunks SELECT chunk_id, 0,1 FROM Chunks",
+            [],
+        )?;
         assert_eq!(
             restore_to_writer(&selection, Some(fx.words()?), None, Vec::new()).await?,
             content,
@@ -2430,7 +2434,10 @@ mod tests {
         let encoding = packs::encoding(&fx, content, 0)?;
         let dest = *fx.destination_ids()?.first().context("destination id")?;
         catalog.record_pack_lost(encoding.pack, dest)?;
-        db.execute("INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks", [])?;
+        db.execute(
+            "INSERT INTO LostChunks SELECT chunk_id, 0,1 FROM Chunks",
+            [],
+        )?;
         fs::remove_file(&path)?;
         fx.run().await?;
         let read = crate::engine::recover::ReadFrom {
@@ -3632,7 +3639,7 @@ mod tests {
         ] {
             if failure == AttributeFailure::AcceptedLoss {
                 db.execute(
-                    "INSERT INTO LostChunks SELECT chunk_id, 1 FROM Contents WHERE form = 1",
+                    "INSERT INTO LostChunks SELECT chunk_id, 1,1 FROM Contents WHERE form = 1",
                     [],
                 )?;
             }
@@ -3663,7 +3670,7 @@ mod tests {
         fs::remove_file(fx.pack(0, &value)?)?;
         let db = rusqlite::Connection::open(fx.catalog()?.db_path())?;
         db.execute(
-            "INSERT INTO LostChunks SELECT chunk_id, 1 FROM ContentChunks WHERE seq = 0",
+            "INSERT INTO LostChunks SELECT chunk_id, 1,1 FROM ContentChunks WHERE seq = 0",
             [],
         )?;
         let report = fx.restore_all(&fx.out("mixed-attribute-gaps")).await?;
@@ -5174,7 +5181,11 @@ mod tests {
             return Err(anyhow!("restored with a mnemonic of another backup"));
         };
 
-        assert!(err.to_string().contains("Incorrect mnemonic"), "{err:#}");
+        assert!(
+            err.to_string()
+                .contains("These 24 recovery words do not match"),
+            "{err:#}"
+        );
         assert!(!out.exists());
         assert!(!fx.tmp.path().join("dest0").exists());
 

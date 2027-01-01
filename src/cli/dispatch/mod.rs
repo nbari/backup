@@ -27,6 +27,21 @@ pub fn get_subcommand_matches<'a>(
 
 pub fn handler(matches: &clap::ArgMatches) -> Result<Action> {
     match matches.subcommand_name() {
+        Some("accept-loss") => {
+            let args = get_subcommand_matches(matches, "accept-loss")?;
+            Ok(Action::AcceptLoss {
+                name: args
+                    .get_one::<String>("name")
+                    .context("Missing backup name")?
+                    .clone(),
+                left_out: args
+                    .get_many::<String>("left-out")
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+            })
+        }
         Some("new") => cmd_new::dispatch(get_subcommand_matches(matches, "new")?),
         Some("show") => Ok(cmd_show::dispatch(get_subcommand_matches(matches, "show")?)),
         Some("status") => cmd_status::dispatch(get_subcommand_matches(matches, "status")?),

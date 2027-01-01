@@ -141,20 +141,29 @@ pub(super) async fn list(listing: &PackListing, outlet: &Outlet<'_>) -> Result<(
     list_into(listing, outlet, |_, _| Ok(())).await
 }
 
+#[derive(Debug)]
+pub(super) struct ListingFailure;
+
+impl std::fmt::Display for ListingFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cannot record the pack listing")
+    }
+}
+
 async fn list_into(
     listing: &PackListing,
     outlet: &Outlet<'_>,
     mut visit: impl FnMut(PackHash, u64) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let (id, noted) = (outlet.dest_id, listing.clone());
-    listing.begin(id)?;
+    listing.begin(id).context(ListingFailure)?;
     let listed = visit_packs(outlet, move |hash, size| {
         visit(hash, size)?;
-        noted.note(id, hash, size)
+        noted.note(id, hash, size).context(ListingFailure)
     })
     .await;
-    let ended = listing.end(id, listed.is_ok());
-    listed.and(ended)
+    listing.end(id, listed.is_ok()).context(ListingFailure)?;
+    listed
 }
 
 async fn visit_packs(

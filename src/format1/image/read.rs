@@ -396,12 +396,12 @@ impl ImagePair {
     ///
     /// # Errors
     /// Reports a scratch SQLite read failure.
-    pub fn accepted_losses(&self) -> Result<ReadQuery<'_, (i64, i64)>> {
+    pub fn accepted_losses(&self) -> Result<ReadQuery<'_, (i64, i64, i64)>> {
         query(
             &self.names.db,
-            "SELECT chunk_id,accepted_at FROM c.LostChunks ORDER BY chunk_id",
+            "SELECT chunk_id,accepted_at,shown_version FROM c.LostChunks ORDER BY chunk_id",
             &[],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
     }
 

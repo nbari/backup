@@ -262,7 +262,7 @@ fn conclude(report: &RestoreReport) -> Result<()> {
             ),
         };
         let unread = report.unread_attribute_count();
-        if report.has_unread_attributes() || report.files_with_accepted_loss {
+        if report.has_unread_attributes() || report.files_with_accepted_loss > 0 {
             let mut messages = Vec::new();
             if !entries.is_empty() {
                 messages.push(entries);
@@ -278,7 +278,14 @@ fn conclude(report: &RestoreReport) -> Result<()> {
                     "{unread} stored attribute value(s) could not be restored."
                 ));
             }
-            Err(crate::cli::exit::IncompleteRestore(messages.join(" ")).into())
+            let message = messages.join(" ");
+            if report.failed.len() > report.files_with_accepted_loss
+                || !report.existing.is_empty()
+                || !report.left_behind.is_empty()
+            {
+                return Err(anyhow!(message));
+            }
+            Err(crate::cli::exit::IncompleteRestore(message).into())
         } else {
             Err(anyhow!(entries))
         }
@@ -332,12 +339,6 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
         lines.push(format!("(and {more} more left by another restore)"));
     }
 
-    let existing = report.existing.iter().map(|path| (path.as_path(), None));
-    let failed = report
-        .failed
-        .iter()
-        .map(|(path, reason)| (path.as_path(), Some(reason.as_str())));
-    let problems: Vec<(&Path, Option<&str>)> = failed.chain(existing).collect();
     for (path, why) in &report.left_behind {
         lines.push(format!("Not cleaned up in {}: {why}", escaped_path(path)));
     }
@@ -395,21 +396,31 @@ fn problem_lines(report: &RestoreReport) -> Vec<String> {
             escaped_path(path)
         ));
     }
-    let limit = if report.files_with_accepted_loss {
+    unrestored_paths(report, &mut lines);
+    lines
+}
+
+fn unrestored_paths(report: &RestoreReport, lines: &mut Vec<String>) {
+    let existing = report
+        .existing
+        .iter()
+        .map(|path| (path, "exists and was left alone (see --overwrite)"));
+    let failed = report
+        .failed
+        .iter()
+        .map(|(path, reason)| (path, reason.as_str()));
+    let limit = if report.files_with_accepted_loss > 0 {
         report.failed.len().max(FAILURES_SHOWN)
     } else {
         FAILURES_SHOWN
     };
-    for (path, reason) in problems.iter().take(limit) {
-        let reason = reason.unwrap_or("exists and was left alone (see --overwrite)");
+    let more = (failed.len() + existing.len()).saturating_sub(limit);
+    for (path, reason) in failed.chain(existing).take(limit) {
         lines.push(format!("Not restored: {}: {reason}", escaped_path(path)));
     }
-    let more = problems.len().saturating_sub(limit);
     if more > 0 {
         lines.push(format!("(and {more} more that were not restored)"));
     }
-
-    lines
 }
 
 /// `count` entries, in words.
@@ -835,6 +846,31 @@ mod tests {
                  it and run this restore again to give its directory its time"
             ]
         );
+    }
+
+    #[test]
+    fn new_failure_beside_accepted_loss_exits_one() -> Result<()> {
+        let status = |report: &RestoreReport| -> Result<_> {
+            Ok(crate::cli::exit::status(
+                &conclude(report).err().context("unexpected success")?,
+            ))
+        };
+        let mut mixed = report();
+        mixed.existing.clear();
+        mixed.selected = 4;
+        mixed.files_with_accepted_loss = 1;
+        assert_eq!(status(&mixed)?, 1);
+        mixed.files_with_accepted_loss = 2;
+        assert_eq!(status(&mixed)?, 4);
+        mixed.existing.push("/src/existing".into());
+        mixed.selected += 1;
+        assert_eq!(status(&mixed)?, 1);
+        let mut unread = RestoreReport::default();
+        unread.unread_attribute_sets.push("/src/file".into());
+        assert_eq!(status(&unread)?, 4);
+        unread.left_behind.push(("/src/temp".into(), "busy".into()));
+        assert_eq!(status(&unread)?, 1);
+        Ok(())
     }
 
     fn report() -> RestoreReport {

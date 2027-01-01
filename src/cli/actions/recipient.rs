@@ -145,7 +145,7 @@ mod tests {
         let err = handle_to(false, false, &mut out, given("not a phrase at all"));
         assert!(
             err.is_err_and(|err| err.to_string().contains(
-                "Invalid recovery mnemonic. Rerun the command and enter the complete phrase, \
+                "The 24 recovery words are invalid. Rerun the command and enter the complete phrase, \
                  all its words in order."
             )),
             "a phrase that is not one was taken"

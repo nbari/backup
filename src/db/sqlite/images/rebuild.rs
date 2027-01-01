@@ -196,11 +196,8 @@ fn attributes(read: &Connection, write: &Connection) -> Result<()> {
     use crate::{format1::image::AttributeItems, utils::attributes::encoding};
     // Restore's working metadata has separate ACL-presence fields, whereas
     // an archive records both ACLs in one state and identifies them by type.
-    // State 2, a volume that has none, is a known absence as in the catalog
-    // that captured it. Only 3 lost something, whatever is in the set beside
-    // it. State 4 of both is an entry that nobody looked at; 4 of the
-    // attributes alone has ignored names. A look never leaves the ACLs in 4,
-    // so there it is taken as unknown.
+    // A captured ACL with no ACL item and an omitted ACL on an otherwise
+    // examined entry both mean unknown. Keep any ordinary attributes.
     write.execute_batch(
         "CREATE TEMP TABLE RecoveredAcl(set_id INTEGER PRIMARY KEY,access INTEGER,def INTEGER)",
     )?;
@@ -221,7 +218,12 @@ fn attributes(read: &Connection, write: &Connection) -> Result<()> {
             params![row.get::<_, i64>(0)?, access, default_acl],
         )?;
     }
-    write.execute_batch("UPDATE Entries SET
+    write.execute_batch("UPDATE Entries SET acl_state=3
+        WHERE kind IN ('file','dir') AND (
+            (acl_state=4 AND attrs_state!=4) OR
+            (acl_state=1 AND NOT EXISTS (
+                SELECT 1 FROM RecoveredAcl WHERE set_id=attrs_id AND (access OR def))));
+        UPDATE Entries SET
         attrs_system=(SELECT CASE system WHEN 'linux' THEN 1 WHEN 'macos' THEN 2 ELSE 3 END
                       FROM Versions WHERE completed_at IS NOT NULL AND version_id>=Entries.first_version
                       ORDER BY version_id LIMIT 1),

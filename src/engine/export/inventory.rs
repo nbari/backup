@@ -68,7 +68,11 @@ pub(crate) const INVENTORY: &[(&str, &[(&str, Disposition)])] = &[
     ),
     (
         "LostChunks",
-        &[("chunk_id", Left(E)), ("accepted_at", Left(E))],
+        &[
+            ("chunk_id", Left(E)),
+            ("accepted_at", Left(E)),
+            ("shown_version", Left(E)),
+        ],
     ),
     // Attribute names and values, and evidence of equality between entries.
     (

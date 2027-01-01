@@ -24,6 +24,64 @@ pub(crate) use loss::probe_losses;
 
 pub(super) const DESTINATION_WRITES: usize = 4;
 
+/// A failed store can be tried elsewhere. Catalog errors must stop the writer.
+pub(crate) async fn try_save_recovered(
+    recorder: &Recorder,
+    places: &[Place<'_>],
+    scratch: &Scratch,
+    pack: super::pack::PackBuilder,
+) -> Result<Result<(), String>> {
+    let (spool, proposal) = pack.finish()?;
+    let Some(first) = places.first() else {
+        anyhow::bail!("No destination for recovered chunks")
+    };
+    let id = first.dest_id;
+    recorder
+        .call(move |catalog| catalog.propose_pack(&proposal, &[id]))
+        .await?;
+    let mut failed = Vec::new();
+    let mut saved = false;
+    // Keep the proposal pinned until the next store has tried the same
+    // spool. Settling an absent attempt can release the map and its key.
+    for place in places {
+        let mut hash = PackHash::from_bytes(spool.digest().hash);
+        let why = match write_pack_or_repack(recorder, place, scratch, &spool, |name| {
+            hash = name;
+            Ok(())
+        })
+        .await?
+        .0
+        {
+            Wrote::Copy => {
+                saved = true;
+                break;
+            }
+            Wrote::Failed(err) => format!("{err:#}"),
+            Wrote::Refused(reason) => reason,
+            Wrote::Foreign => "Another object is at the replacement pack name".to_owned(),
+        };
+        failed.push((place, hash, why));
+    }
+    let mut reasons = Vec::new();
+    for (place, hash, mut why) in failed {
+        let dest = place.dest_id;
+        if let Some(intent) = recorder.catalog.recovery_intent(hash, dest)? {
+            match Box::pin(reconcile_pack(recorder, place, scratch, intent, true)).await? {
+                Some(PackIssue::Failed(detail) | PackIssue::Conflict(detail)) => {
+                    why = format!("{why}; {detail}");
+                }
+                None => saved |= recorder.catalog.recovery_counted(hash, dest)?,
+            }
+        }
+        reasons.push(format!("{}: {why}", place.name));
+    }
+    Ok(if saved {
+        Ok(())
+    } else {
+        Err(reasons.join("; "))
+    })
+}
+
 /// Writes to the catalog for the tasks of a command, one at a time and off
 /// the threads that wait for I/O: the catalog has one writer at a time, and
 /// the others would wait for it inside SQLite, where a wait that is too long

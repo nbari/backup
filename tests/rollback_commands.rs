@@ -2,6 +2,8 @@
 //! These commands must roll back the original catalog in place.
 #[path = "rollback_commands/crash.rs"]
 mod crash;
+#[path = "rollback_commands/loss.rs"]
+mod loss;
 #[path = "rollback_commands/terminal.rs"]
 mod terminal;
 
@@ -63,7 +65,7 @@ impl Backup {
         let phrase = out
             .lines()
             .find_map(|line| line.strip_prefix("[ ")?.strip_suffix(" ]"))
-            .context("Missing recovery mnemonic")?
+            .context("Missing 24 recovery words")?
             .to_owned();
         Ok(Self {
             _home: home,

@@ -1,3 +1,4 @@
+pub mod accept_loss;
 pub mod edit;
 pub mod export;
 pub mod new;
@@ -109,6 +110,10 @@ pub(crate) async fn admit_backup_writer(
 
 #[derive(Debug)]
 pub enum Action {
+    AcceptLoss {
+        name: String,
+        left_out: Vec<String>,
+    },
     New {
         name: String,
         directory: Option<Vec<PathBuf>>,
@@ -292,6 +297,18 @@ fn outage_warning(quiet: bool) -> Option<crate::storage::s3::OutageWarning> {
 fn quiet_commands_do_not_install_an_outage_warning() {
     assert!(outage_warning(true).is_none());
     assert!(outage_warning(false).is_some());
+}
+
+fn ask_for_mnemonic(name: &str) -> Result<zeroize::Zeroizing<String>> {
+    rpassword::prompt_password(format!(
+        "Enter the 24 recovery words for \"{name}\" to unlock: "
+    ))
+    .map(zeroize::Zeroizing::new)
+    .map_err(|err| {
+        unanswered(&err, || {
+            anyhow::anyhow!("Cannot ask for the 24 recovery words ({err}); use a terminal.")
+        })
+    })
 }
 
 /// Why a secret was not typed: Ctrl-C at the prompt is not a missing terminal.

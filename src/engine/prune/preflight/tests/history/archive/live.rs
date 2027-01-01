@@ -103,8 +103,8 @@ async fn copies_found_again_are_published_without_a_key_only_delete() -> Result<
         None
     });
     rusqlite::Connection::open(fx.catalog()?.db_path())?.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM PackEntries JOIN Encodings USING (enc_id) LIMIT 1",
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM PackEntries JOIN Encodings USING (enc_id) LIMIT 1",
         [],
     )?;
     let (status, doc) = command(&fx, 1, &["--keep-last", "1"]).await?;
@@ -154,8 +154,8 @@ async fn a_refused_bucket_is_left_out_of_the_publication() -> Result<()> {
         None
     });
     rusqlite::Connection::open(fx.catalog()?.db_path())?.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM PackEntries JOIN Encodings USING (enc_id) LIMIT 1",
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM PackEntries JOIN Encodings USING (enc_id) LIMIT 1",
         [],
     )?;
     let there = objects(&shared().0, &fx.prefix);

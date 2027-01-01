@@ -1353,7 +1353,7 @@ impl Store {
     /// As [`Self::prove_create_only`].
     pub(crate) async fn prove_create_only_once(&self, proofs: &s3::CreateProofs) -> Result<bool> {
         match self {
-            Self::Local(_) => Ok(true),
+            Self::Local(_) => Ok(proofs.keep_staging.get().is_none()),
             Self::S3(store) => Box::pin(store.prove_create_only_once(proofs)).await,
         }
     }

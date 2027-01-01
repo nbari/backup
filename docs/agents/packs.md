@@ -144,3 +144,39 @@ intact encodings still needed there. After confirmed damage it takes the
 copy off record even if it could not salvage it, then continues with the
 remaining copies and debt. Verification also checks counted copies that no
 version uses.
+
+## Searching before a loss
+
+`verify::search_missing` needs the writer lock and an active recipient's
+words. The writer file alone cannot open earlier sessions. This pass is
+separate from ordinary repair. It searches all recorded places of live
+chunks with no counted copy, including retiring and deleted rows and
+unrecorded objects at known names. It checks each encoding's length and
+digest, opens it and checks the decoded length and keyed chunk ID. It
+stages only ciphertext. After about 32 MiB, seal a batch under fresh keys
+and salts. Keep the findings but release the bytes of each committed pack.
+Skip packs whose wanted chunks are all found. On a failed write, reconcile
+the intent and retry the unsaved pack from its first chunk elsewhere. If
+no destination takes it, report what was found and stop before consent.
+One new counted copy lets ordinary repair supply the other sites.
+
+On disk, never follow a link or treat one as proof of absence, even in the
+count of packs without maps. After a block fails, try each exact encoding.
+An unreadable sector leaves its own chunks unknown, not a readable neighbor.
+After eight consecutive failed packs, leave the rest at that site unknown.
+Separate accepted losses from new gaps. Search both, but only a new gap
+needs an answer. A missing map is not evidence of absence. Name detached
+destinations and leave them out only when explicitly requested.
+
+At a bucket, look behind markers and at older versions of the exact name.
+Never replace a current object or change its history. A refused version
+listing is inconclusive unless the bucket proves it never had versions.
+Ask for that proof once per bucket after a conclusive first-page refusal,
+not a timeout, other server failure than 501, or a later page. For this
+search only, direct R2 account endpoints include the EU and FedRAMP hosts.
+R2 has no versions, so there the checked read or absence is the answer.
+Count objects without maps separately. They have no index of their own.
+An unavailable site, incomplete listing or uncertain read prevents a
+negative answer for the affected chunks. A good copy wins anywhere.
+“Gone” here covers only known destination locations. It says nothing
+about the source and does not authorize accepting a loss or deleting data.

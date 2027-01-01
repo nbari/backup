@@ -66,6 +66,11 @@ impl S3Store {
             }
             return Ok(false);
         }
+        if proofs.keep_staging.get().is_some() {
+            self.prove_recovery_put().await?;
+            self.note_create_proof(proofs);
+            return Ok(false);
+        }
         let versioned = proofs
             .versioned
             .lock()
@@ -151,7 +156,14 @@ impl S3Store {
         }
     }
 
-    async fn prove_at(&self, name: &str) -> Result<Completion> {
+    /// Recovery uses a fresh client without multipart permission. Leave the
+    /// probe in staging rather than issue a delete or sweep an earlier run.
+    pub(crate) async fn prove_recovery_put(&self) -> Result<()> {
+        let name = self.root().probe(rand::random());
+        self.prove_single_put(&name).await
+    }
+
+    async fn prove_single_put(&self, name: &str) -> Result<()> {
         // The first create: one that was done and whose answer was lost is
         // refused when it is sent again, which is the probe there all the
         // same (its name is new).
@@ -165,7 +177,12 @@ impl S3Store {
         .await?;
 
         let other = Spooled::of(b"other".to_vec());
-        self.prove_put(name, &other, &mut false).await?;
+        self.prove_put(name, &other, &mut false).await
+    }
+
+    async fn prove_at(&self, name: &str) -> Result<Completion> {
+        self.prove_single_put(name).await?;
+        let other = Spooled::of(b"other".to_vec());
         let upload = self.start(&WHAT, name, false).await?;
         let (completed, _) = self.prove_completion(name, &upload, &other).await;
         if let Ok(result) = &completed {

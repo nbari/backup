@@ -6,14 +6,14 @@ streams, Padmé lengths, chunk encodings, packs, and the inner framing of
 pieces, manifest parts and exports. The head entries supply signed messages
 and signatures. The byte fixtures keep their original names and values.
 
-`sqlite.json` selects all 52 SQLite-related fixtures, including both SQLite images,
+`sqlite.json` selects all 152 SQLite-related fixtures, including both SQLite images,
 patched images, refusals and the head-version binding case.
 
-`codecs.json` adds 50 marker, head, manifest, page map and object name cases.
+`codecs.json` adds 76 marker, head, manifest, page map and object name cases.
 The codec tests also use the signed heads and sealed manifests in `vectors.json`.
 
 `omissions.json` lists the cases that are outside the three bundles, by reason.
-The inventory test requires each original case name to appear once and checks
+The inventory test requires each of the 530 original case names to appear once and checks
 the SHA-256 of the sorted names, with one LF per name.
 
 `published.json` is copied verbatim from `backup-design/fresh/step1`. Its

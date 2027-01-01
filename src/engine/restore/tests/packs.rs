@@ -393,7 +393,7 @@ async fn planned_restore_classifies_only_unresolved_chunks_as_accepted_loss() ->
     let db = Connection::open(fx.cfg.join("t.db"))?;
     let accept = |hash: &crate::utils::chunk::ChunkHash| {
         db.execute(
-            "INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks WHERE hash = ?1",
+            "INSERT INTO LostChunks SELECT chunk_id, 0,1 FROM Chunks WHERE hash = ?1",
             [hash.as_bytes()],
         )
     };
@@ -401,7 +401,7 @@ async fn planned_restore_classifies_only_unresolved_chunks_as_accepted_loss() ->
 
     let healthy = fx.restore_all(&fx.out("healthy")).await?;
     assert_eq!(healthy.restored, 1);
-    assert!(!healthy.files_with_accepted_loss);
+    assert_eq!(healthy.files_with_accepted_loss, 0);
 
     let dest = fx.dests.first().context("Missing destination")?;
     let remove = |hash| -> Result<()> {
@@ -413,7 +413,7 @@ async fn planned_restore_classifies_only_unresolved_chunks_as_accepted_loss() ->
     let out = fx.out("unaccepted-gap");
     let report = fx.restore_all(&out).await?;
     assert_eq!(report.failed.len(), 1);
-    assert!(!report.files_with_accepted_loss, "{report:?}");
+    assert_eq!(report.files_with_accepted_loss, 0, "{report:?}");
     assert!(
         report
             .failed
@@ -424,7 +424,7 @@ async fn planned_restore_classifies_only_unresolved_chunks_as_accepted_loss() ->
 
     remove(first_pack.hash)?;
     let report = fx.restore_all(&fx.out("mixed-gaps")).await?;
-    assert!(!report.files_with_accepted_loss, "{report:?}");
+    assert_eq!(report.files_with_accepted_loss, 0, "{report:?}");
     assert!(
         report
             .failed
@@ -434,7 +434,7 @@ async fn planned_restore_classifies_only_unresolved_chunks_as_accepted_loss() ->
 
     accept(&crate::utils::chunk::ChunkHash::of(second, &fx.naming_key))?;
     let report = fx.restore_all(&fx.out("accepted-gaps")).await?;
-    assert!(report.files_with_accepted_loss, "{report:?}");
+    assert_eq!(report.files_with_accepted_loss, 1, "{report:?}");
     assert!(
         report
             .failed
@@ -443,7 +443,7 @@ async fn planned_restore_classifies_only_unresolved_chunks_as_accepted_loss() ->
     );
     db.execute("UPDATE Destinations SET kind = 'detached'", [])?;
     let report = fx.restore_all(&fx.out("no-source-accepted")).await?;
-    assert!(report.files_with_accepted_loss, "{report:?}");
+    assert_eq!(report.files_with_accepted_loss, 1, "{report:?}");
     db.execute(
         "DELETE FROM LostChunks WHERE chunk_id = (SELECT chunk_id FROM Chunks WHERE hash = ?1)",
         [crate::utils::chunk::ChunkHash::of(second, &fx.naming_key).as_bytes()],
@@ -456,7 +456,7 @@ async fn planned_restore_classifies_only_unresolved_chunks_as_accepted_loss() ->
             format!("{NO_DESTINATION} (accepted loss and newly missing data)"),
         )]
     );
-    assert!(!report.files_with_accepted_loss, "{report:?}");
+    assert_eq!(report.files_with_accepted_loss, 0, "{report:?}");
     Ok(())
 }
 
@@ -468,7 +468,7 @@ async fn restore_without_a_destination_reports_each_paths_loss() -> Result<()> {
     fx.run().await?;
     let db = Connection::open(fx.cfg.join("t.db"))?;
     db.execute(
-        "INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks WHERE hash = ?1",
+        "INSERT INTO LostChunks SELECT chunk_id, 0,1 FROM Chunks WHERE hash = ?1",
         [crate::utils::chunk::ChunkHash::of(b"accepted", &fx.naming_key).as_bytes()],
     )?;
     db.execute("UPDATE Destinations SET kind = 'detached'", [])?;
@@ -483,7 +483,7 @@ async fn restore_without_a_destination_reports_each_paths_loss() -> Result<()> {
             (fx.src.join("b-missing"), NO_DESTINATION.to_owned()),
         ]
     );
-    assert!(report.files_with_accepted_loss);
+    assert_eq!(report.files_with_accepted_loss, 1);
     Ok(())
 }
 
@@ -491,7 +491,10 @@ async fn restore_without_a_destination_reports_each_paths_loss() -> Result<()> {
 async fn intact_chunks_with_the_wrong_content_digest_are_not_published() -> Result<()> {
     let (fx, _) = two_chunks().await?;
     let db = Connection::open(fx.cfg.join("t.db"))?;
-    db.execute("INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks", [])?;
+    db.execute(
+        "INSERT INTO LostChunks SELECT chunk_id, 0,1 FROM Chunks",
+        [],
+    )?;
     assert_eq!(
         db.execute("UPDATE Contents SET hash = zeroblob(32) WHERE form = 2", [])?,
         1
@@ -502,7 +505,7 @@ async fn intact_chunks_with_the_wrong_content_digest_are_not_published() -> Resu
         return Err(anyhow!("unexpected restore result: {report:?}"));
     };
     assert!(reason.contains("not the content on record"), "{reason}");
-    assert!(!report.files_with_accepted_loss);
+    assert_eq!(report.files_with_accepted_loss, 0);
     assert!(!fx.restored(&out, "file").exists());
     Ok(())
 }
@@ -1920,8 +1923,10 @@ async fn output_failure_alone_makes_no_newer_catalog_request() -> Result<()> {
     let fx = backup(1)?;
     fx.put("file", b"healthy stored bytes")?;
     fx.run().await?;
-    Connection::open(fx.cfg.join("t.db"))?
-        .execute("INSERT INTO LostChunks SELECT chunk_id, 0 FROM Chunks", [])?;
+    Connection::open(fx.cfg.join("t.db"))?.execute(
+        "INSERT INTO LostChunks SELECT chunk_id, 0,1 FROM Chunks",
+        [],
+    )?;
     let listed = Arc::new(AtomicUsize::new(0));
     let staged = Arc::new(std::sync::Mutex::new(Vec::new()));
     let out = fx.out("output-failure-alone");
@@ -1936,7 +1941,7 @@ async fn output_failure_alone_makes_no_newer_catalog_request() -> Result<()> {
         .await?;
     assert_eq!(report.restored, 0);
     assert_eq!(report.failed.len(), 1);
-    assert!(!report.files_with_accepted_loss);
+    assert_eq!(report.files_with_accepted_loss, 0);
     assert_eq!(listed.load(Ordering::Relaxed), 0);
     assert_eq!(
         staged.lock().unwrap_or_else(PoisonError::into_inner).len(),

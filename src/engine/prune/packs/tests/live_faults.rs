@@ -1057,8 +1057,8 @@ async fn a_refused_publication_of_copies_found_again_leaves_the_disk_its_cleanup
     let backup = Backup::new(&[false, true])?;
     let original = backup.history_with_mixed_pack().await?;
     backup.db()?.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM PackEntries JOIN Encodings USING (enc_id)
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM PackEntries JOIN Encodings USING (enc_id)
          JOIN Packs USING (pack_id) WHERE hash = ?1 LIMIT 1",
         [original.as_bytes().as_slice()],
     )?;

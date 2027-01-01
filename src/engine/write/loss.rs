@@ -5,7 +5,10 @@ use anyhow::{Context as _, Result};
 use crate::{
     db::sqlite::{PackSource, SqliteCatalog},
     engine::{format1, lock::CatalogLock},
-    storage::{BlobCopy, DestinationKind, ObjectKey, Store, check_pack, read_pack, spool::Scratch},
+    storage::{
+        BlobCopy, BlobStore, DestinationKind, ObjectKey, Store, check_pack, read_pack,
+        spool::Scratch,
+    },
 };
 
 /// Check returned and newly added destinations before using an accepted
@@ -71,6 +74,16 @@ async fn found(
     store: &Store,
     scratch: &Scratch,
 ) -> Result<bool> {
+    // The catalog keeps the expected length, not the last observation at
+    // this destination. An object of the right length might have returned.
+    let key = ObjectKey::Pack(pack.hash, pack.len);
+    if store
+        .head(&key)
+        .await?
+        .is_none_or(|meta| meta.size != pack.len)
+    {
+        return Ok(false);
+    }
     let bytes = match read_pack(store, pack.hash, pack.len, scratch).await? {
         BlobCopy::Blob(bytes) => bytes,
         BlobCopy::Damaged | BlobCopy::Gone => return Ok(false),
@@ -79,9 +92,7 @@ async fn found(
     catalog.intend_found_copy(pack, dest)?;
     match store {
         Store::Local(local) => {
-            local
-                .confirm_spooled(&ObjectKey::Pack(pack.hash, pack.len), &bytes)
-                .await?;
+            local.confirm_spooled(&key, &bytes).await?;
         }
         Store::S3(_) => match check_pack(store, pack.hash, pack.len).await? {
             BlobCopy::Blob(()) => {}

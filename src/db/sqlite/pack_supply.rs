@@ -1,6 +1,7 @@
 //! Read the recorded pack copies that can supply a run.
 
-use super::contents::{chunk_reached, content_reached, live_entry};
+mod search;
+use super::contents::{self, chunk_reached, content_reached, live_entry};
 use super::{CatalogConnection, PackEntry, SqliteCatalog, joined_path};
 use crate::{
     storage::PackHash,
@@ -11,6 +12,9 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+#[cfg(test)]
+pub(crate) use search::FULL_SEARCH;
+pub(crate) use search::SearchEntry;
 use std::{
     iter,
     path::{Path, PathBuf},

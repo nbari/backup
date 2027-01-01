@@ -27,6 +27,7 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) mod accept_loss;
 pub(crate) mod admission;
 mod attributes;
 mod check;
@@ -48,7 +49,9 @@ pub(crate) use contents::MANIFEST_PAGE_ROWS;
 pub use contents::{ManifestChunk, Recorded};
 pub(crate) use delete_intents::{DeleteIntent, DeleteMode, DeleteWait};
 pub use history::{UnreadKind, VersionDetails};
-pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, Supply};
+#[cfg(test)]
+pub(crate) use pack_supply::FULL_SEARCH;
+pub(crate) use pack_supply::{PackLocation, PackSource, PackWork, SearchEntry, Supply};
 pub(crate) use packs::EncodingSource;
 pub(crate) use packs::PackToCheck;
 pub use packs::{PackEntry, PackProposal, WriteIntent};
@@ -2071,7 +2074,7 @@ const UNREAD_SCHEMA: &str = "
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
             path BLOB NOT NULL,
             subtree INTEGER NOT NULL CHECK (subtree IN (0, 1)),
-            reason_code INTEGER NOT NULL CHECK (reason_code >= 0 OR (reason_code = -1 AND subtree = 1)),
+            reason_code INTEGER NOT NULL CHECK (reason_code >= -1),
             detail TEXT,
             unread_kind INTEGER NOT NULL DEFAULT 0 CHECK (unread_kind BETWEEN 0 AND 2),
             PRIMARY KEY (version_id, path)

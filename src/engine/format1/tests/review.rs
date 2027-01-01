@@ -110,9 +110,10 @@ async fn a_returned_disk_restores_loss_credit_only_for_an_intact_pack() -> Resul
         .query_one("SELECT hash FROM Packs", [], |r| r.get::<_, [u8; 32]>(0))?;
     let hash = crate::storage::PackHash::from_bytes(hash);
     fixture.catalog.record_pack_lost(hash, id)?;
-    fixture
-        .db
-        .execute("INSERT INTO LostChunks SELECT chunk_id,42 FROM Chunks", [])?;
+    fixture.db.execute(
+        "INSERT INTO LostChunks SELECT chunk_id,42,1 FROM Chunks",
+        [],
+    )?;
     let path = crate::engine::testing::pack_path(&disk, hash)?;
     let bytes = fs::read(&path)?;
     let mut damaged = bytes.clone();

@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) type LossVisitor<'a> = dyn FnMut(i64, &Path) -> Result<()> + 'a;
+pub(crate) type LossVisitor<'a> = dyn FnMut(i64, &Path, bool) -> Result<()> + 'a;
 
 #[cfg(test)]
 mod tests;
@@ -373,9 +373,9 @@ impl SqliteCatalog {
         let checked = check(&status.destinations)?;
         if let Some(latest) = status.latest {
             let only = losses.is_none().then_some(latest.version);
-            Self::visit_losses(&tx, only, |version, path| {
+            Self::visit_losses(&tx, only, |version, path, later| {
                 if let Some(visit) = &mut losses {
-                    visit(version, &path)?;
+                    visit(version, &path, later)?;
                 }
                 if version == latest.version {
                     status.given_up.push(path);
@@ -408,7 +408,7 @@ impl SqliteCatalog {
     /// Returns an error if the catalog cannot be read.
     pub(crate) fn given_up(&self) -> Result<Vec<(i64, Sample<PathBuf>)>> {
         let mut versions = Vec::<(i64, Sample<PathBuf>)>::new();
-        Self::visit_losses(&*self.pool.get()?, None, |version, path| {
+        Self::visit_losses(&*self.pool.get()?, None, |version, path, _| {
             if let Some((last, sample)) = versions.last_mut()
                 && *last == version
             {
@@ -429,7 +429,7 @@ impl SqliteCatalog {
     pub(crate) fn visit_losses(
         conn: &Connection,
         version: Option<i64>,
-        mut visit: impl FnMut(i64, PathBuf) -> Result<()>,
+        mut visit: impl FnMut(i64, PathBuf, bool) -> Result<()>,
     ) -> Result<()> {
         let mut versions = conn.prepare_cached(LOSS_VERSIONS)?;
         let mut versions = versions.query([version])?;
@@ -437,7 +437,11 @@ impl SqliteCatalog {
         while let Some(row) = versions.next()? {
             let mut rows = stmt.query([row.get::<_, i64>(0)?])?;
             while let Some(row) = rows.next()? {
-                visit(row.get(0)?, super::path_from_bytes(row.get(1)?))?;
+                visit(
+                    row.get(0)?,
+                    super::path_from_bytes(row.get(1)?),
+                    row.get(2)?,
+                )?;
             }
         }
         Ok(())
@@ -601,23 +605,23 @@ pub(super) const PUBLISHED_HEAD: &str = "SELECT head_hash FROM Format1Publicatio
 /// chunk in `LostChunks`, through their content or the large values of their
 /// attributes, by version.
 pub(super) const GIVEN_UP: &str = "WITH lost_contents AS (
-        SELECT f.content_id FROM LostChunks AS l
+        SELECT f.content_id,l.shown_version FROM LostChunks AS l
         CROSS JOIN Contents AS f ON f.chunk_id = l.chunk_id AND f.form = 1
         UNION
-        SELECT cc.content_id FROM LostChunks AS l
+        SELECT cc.content_id,l.shown_version FROM LostChunks AS l
         CROSS JOIN ContentChunks AS cc ON cc.chunk_id = l.chunk_id
     ), lost_entries AS (
-        SELECT e.entry_id FROM lost_contents AS c
+        SELECT e.entry_id,c.shown_version FROM lost_contents AS c
         CROSS JOIN Entries AS e ON e.content_id = c.content_id
         UNION
-        SELECT e.entry_id FROM lost_contents AS c
+        SELECT e.entry_id,c.shown_version FROM lost_contents AS c
         CROSS JOIN AttributeContents AS ac ON ac.content_id = c.content_id
         CROSS JOIN Entries AS e ON e.attrs_id = ac.set_id
     )
-    SELECT DISTINCT v.version_id, CAST(CASE
+    SELECT v.version_id, CAST(CASE
         WHEN length(e.name) = 0 THEN p.path
         WHEN p.path = x'2f' THEN p.path || e.name
-        ELSE p.path || '/' || e.name END AS BLOB) AS full_path
+        ELSE p.path || '/' || e.name END AS BLOB) AS full_path, max(v.version_id > l.shown_version)
     FROM lost_entries AS l
     CROSS JOIN Entries AS e ON e.entry_id = l.entry_id
     CROSS JOIN Paths AS p ON p.path_id = e.path_id
@@ -626,6 +630,7 @@ pub(super) const GIVEN_UP: &str = "WITH lost_contents AS (
         AND v.version_id BETWEEN e.first_version
             AND coalesce(x.last_version, 9223372036854775807)
     WHERE v.version_id = ?1
+    GROUP BY 1, 2
     ORDER BY 1, 2";
 
 /// The kept versions to ask for losses: none where nothing was given up.

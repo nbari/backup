@@ -801,8 +801,8 @@ fn given_up_names_follow_their_versions() -> Result<()> {
 
     let conn = catalog.pool.get()?;
     conn.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM Chunks WHERE size = 5",
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM Chunks WHERE size = 5",
         [],
     )?;
     let given_up = catalog.given_up()?;
@@ -819,8 +819,8 @@ fn given_up_names_follow_their_versions() -> Result<()> {
     // A chunk only an ended name used is listed with that version alone.
     conn.execute("DELETE FROM LostChunks", [])?;
     conn.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM Chunks WHERE size = 11",
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM Chunks WHERE size = 11",
         [],
     )?;
     let given_up = catalog.given_up()?;

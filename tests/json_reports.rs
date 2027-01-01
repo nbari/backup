@@ -1290,8 +1290,8 @@ fn assert_unreadable_report(
     let report = object(&fx.run(&["status", "t", "--json", "--max-age", "1h"])?, 1)?;
     assert_eq!(field(&report, "/schema")?, 3);
     assert_eq!(
-        field(&report, "/destinations/0/catalog/credit_withdrawn")?,
-        false
+        report.pointer("/destinations/0/catalog/credit_withdrawn"),
+        None
     );
     assert_eq!(field(&report, "/given_up_paths")?, &sample(&[]));
     assert_eq!(field(&report, "/unreadable_paths")?, &paths);

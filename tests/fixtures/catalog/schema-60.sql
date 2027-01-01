@@ -256,7 +256,8 @@ CREATE TABLE LinkGroups (
 
 CREATE TABLE LostChunks (
     chunk_id INTEGER PRIMARY KEY REFERENCES Chunks(chunk_id) ON DELETE CASCADE,
-    accepted_at INTEGER NOT NULL
+    accepted_at INTEGER NOT NULL,
+    shown_version INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE MountPoints (
@@ -363,7 +364,7 @@ CREATE TABLE UnreadRoots (
             version_id INTEGER NOT NULL REFERENCES Versions(version_id),
             path BLOB NOT NULL,
             subtree INTEGER NOT NULL CHECK (subtree IN (0, 1)),
-            reason_code INTEGER NOT NULL CHECK (reason_code >= 0 OR (reason_code = -1 AND subtree = 1)),
+            reason_code INTEGER NOT NULL CHECK (reason_code >= -1),
             detail TEXT,
             unread_kind INTEGER NOT NULL DEFAULT 0 CHECK (unread_kind BETWEEN 0 AND 2),
             PRIMARY KEY (version_id, path)

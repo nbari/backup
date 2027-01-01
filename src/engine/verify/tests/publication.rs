@@ -515,8 +515,8 @@ async fn files_given_up_are_listed_with_their_versions() -> Result<()> {
     {
         let db = rusqlite::Connection::open(fx.cfg.join("t.db"))?;
         db.execute(
-            "INSERT INTO LostChunks (chunk_id, accepted_at)
-             SELECT chunk_id, 1 FROM Chunks WHERE hash = ?1",
+            "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+             SELECT chunk_id, 1,1 FROM Chunks WHERE hash = ?1",
             [chunk.as_bytes().as_slice()],
         )?;
     }

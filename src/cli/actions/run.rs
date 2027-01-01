@@ -74,7 +74,7 @@ fn phrase_prompt(
 ) -> impl FnOnce() -> Result<Zeroizing<String>> + 'static {
     let (cache, name) = (wkey::writer_path(config_dir, name), name.to_string());
     move || {
-        let prompt = format!("Enter the recovery mnemonic for \"{name}\" to unlock: ");
+        let prompt = format!("Enter the 24 recovery words for \"{name}\" to unlock: ");
         let phrase = if stderr {
             rpassword::prompt_password_with_config(
                 prompt,

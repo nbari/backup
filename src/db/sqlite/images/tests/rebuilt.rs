@@ -26,7 +26,7 @@ fn lost_file() -> Result<Fixture> {
         "INSERT INTO Chunks(hash,size) VALUES(randomblob(32),8);
          INSERT INTO Contents(form,chunk_id,size,chunks,profile) VALUES(1,1,8,1,1);
          UPDATE Entries SET content_id=2,size=8;
-         INSERT INTO LostChunks VALUES(1,-9000000000);",
+         INSERT INTO LostChunks VALUES(1,-9000000000,1);",
     )?;
     Ok(f)
 }
@@ -81,6 +81,11 @@ fn compact_and_rebuild_keep_every_lost_place_or_none() -> Result<()> {
         assert_eq!(locations(&db)?, expected);
         let orphans = again.orphan_packs_page(0)?;
         assert_eq!(orphans.len(), places);
+        assert_eq!(
+            db.query_one("SELECT shown_version FROM LostChunks", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
         assert_eq!(again.loss_candidates(0)?.len(), places);
         for orphan in orphans {
             again.reclaim_orphan_pack(orphan.id)?;

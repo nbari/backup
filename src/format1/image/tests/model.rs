@@ -319,7 +319,7 @@ impl Model {
         )?;
         self.attribute_content(&db)?;
         if let Some(time) = self.accepted_at {
-            db.execute("INSERT INTO LostChunks VALUES(2,?)", [time])?;
+            db.execute("INSERT INTO LostChunks VALUES(2,?,1)", [time])?;
         }
         let encoded = StreamLength::from_plain(self.small)?.sealed();
         db.execute(
@@ -683,7 +683,7 @@ fn populate_other_tables(files: &Files) -> Test {
     ",
     )?;
     files.execute("content", "
-        INSERT OR IGNORE INTO LostChunks VALUES(2,0);
+        INSERT OR IGNORE INTO LostChunks VALUES(2,0,1);
         INSERT INTO Sources VALUES(1,'dir',x'2f',1,1,0);
         INSERT INTO Excludes VALUES(x'2a',0);
         INSERT INTO Destinations VALUES(1,'filesystem','/model',zeroblob(16),0,0,NULL,NULL,NULL,0,0,NULL);

@@ -380,10 +380,56 @@ async fn check_destination(
     Ok(outcome)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Pack reads and copy outcomes are handled in one pass"
-)]
+fn check_page(
+    catalog: &SqliteCatalog,
+    dest: i64,
+    range: std::ops::RangeInclusive<i64>,
+    start: Option<&Progress>,
+    depth: Depth,
+) -> Result<Vec<PackToCheck>> {
+    let (first, last) = range.into_inner();
+    let mut page = if let Some(progress) = start {
+        let (page, total) =
+            catalog.packs_page_with_total(dest, first, CONTENTS_PAGE, Some(last))?;
+        let (items, bytes) = total.unzip();
+        progress.start(
+            Phase::Verify(dest),
+            items,
+            if matches!(depth, Depth::Part(_)) {
+                None
+            } else {
+                bytes
+            },
+        );
+        page
+    } else {
+        catalog.packs_page(dest, first, CONTENTS_PAGE)?
+    };
+    page.retain(|pack| pack.id <= last);
+    Ok(page)
+}
+
+fn remember_whole(
+    dest: &Dest,
+    hash: PackHash,
+    reads: &mut Vec<Reading>,
+    repair: Option<(&Repair<'_>, &Arc<PackPlan>)>,
+) -> Result<()> {
+    if let Some(destination) = dest.ident {
+        reads.push(Reading {
+            destination,
+            pack: hash,
+            at: jiff::Timestamp::now().as_second(),
+        });
+    }
+    // A healthy repair needs no scratch. Encodings checked
+    // before it opens remain eligible for salvage.
+    if let Some((_, work)) = repair {
+        work.if_open(|work| work.checked(hash, dest.id))?;
+    }
+    Ok(())
+}
+
 async fn check_copies(
     catalog: &SqliteCatalog,
     checks: Checks<'_>,
@@ -401,25 +447,8 @@ async fn check_copies(
         i64::MAX
     };
     let mut start = checks.progress;
-    let partial = matches!(checks.depth, Depth::Part(_));
     loop {
-        let page = if let Some(progress) = start.take() {
-            let (page, total) =
-                catalog.packs_page_with_total(dest.id, first, CONTENTS_PAGE, Some(last))?;
-            let (items, bytes) = total.unzip();
-            progress.start(
-                Phase::Verify(dest.id),
-                items,
-                if partial { None } else { bytes },
-            );
-            page
-        } else {
-            catalog.packs_page(dest.id, first, CONTENTS_PAGE)?
-        };
-        let page: Vec<_> = page
-            .into_iter()
-            .take_while(|pack| pack.id <= last)
-            .collect();
+        let page = check_page(catalog, dest.id, first..=last, start.take(), checks.depth)?;
         let next = page.last().and_then(|pack| pack.id.checked_add(1));
         // Look by name. A full listing would take memory for every pack and
         // could not confirm absence or damage.
@@ -457,24 +486,12 @@ async fn check_copies(
                 BlobCopy::Unread(err) => {
                     readable = false;
                     writable = false;
-                    outcome.troubles.push(format!(
-                        "cannot check pack {hash} at {}: {err:#}",
-                        dest.display_name()
-                    ));
+                    outcome.troubles.push(unread_pack(dest, &pack, &err));
                 }
                 BlobCopy::Blob(whole) => {
                     outcome.copies.checked += 1;
-                    if whole && let Some(destination) = dest.ident {
-                        reads.push(Reading {
-                            destination,
-                            pack: hash,
-                            at: jiff::Timestamp::now().as_second(),
-                        });
-                    }
-                    // A healthy repair needs no scratch. Encodings checked
-                    // before it opens remain eligible for salvage.
-                    if whole && let Some((_, work)) = repair {
-                        work.if_open(|work| work.checked(hash, dest.id))?;
+                    if whole {
+                        remember_whole(dest, hash, &mut reads, repair)?;
                     }
                 }
                 copy => {
@@ -505,6 +522,23 @@ async fn check_copies(
         first = next;
     }
     Ok(readable)
+}
+
+fn unread_pack(dest: &Dest, pack: &PackToCheck, err: &anyhow::Error) -> String {
+    let why = format!(
+        "cannot check pack {} at {}: {err:#}",
+        pack.hash,
+        dest.display_name()
+    );
+    if matches!(dest.store, crate::storage::Store::Local(_)) && super::search::bad_sector(err) {
+        let path = dest
+            .store
+            .object_name(&ObjectKey::Pack(pack.hash, pack.len));
+        return format!(
+            "{why}. This copy stays on record. Copy the whole disk block by block with a rescue tool, not file by file, and keep the original. The pack file is {path}. Before you move it, read the guide on unreadable packs."
+        );
+    }
+    why
 }
 
 async fn repair_damaged(
@@ -587,7 +621,7 @@ async fn lose(repair: &Repair<'_>, hash: PackHash, dest_id: i64) -> Result<()> {
         .await
 }
 
-async fn look(
+pub(crate) async fn look(
     store: &impl BlobStore,
     pack: &PackToCheck,
     depth: Depth,

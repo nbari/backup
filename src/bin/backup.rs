@@ -48,6 +48,9 @@ async fn run() -> Result<()> {
 async fn execute(action: Action, globals: GlobalArgs) -> Result<()> {
     // Handle the action
     match action {
+        Action::AcceptLoss { name, left_out } => {
+            actions::accept_loss::handle(&globals, &name, &left_out).await?;
+        }
         Action::New { .. } => actions::new::handle(action, &globals)?,
         Action::Show { name } => actions::show::handle(&globals, name.as_deref())?,
         Action::Status { .. } => actions::status::handle(action, &globals)?,

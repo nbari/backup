@@ -166,7 +166,8 @@ CREATE VIEW LiveChunks(chunk_id) AS
 
 CREATE TABLE LostChunks (
     chunk_id INTEGER PRIMARY KEY REFERENCES Chunks(chunk_id) ON DELETE CASCADE,
-    accepted_at INTEGER NOT NULL
+    accepted_at INTEGER NOT NULL,
+    shown_version INTEGER NOT NULL
 ) STRICT;
 "
 );
@@ -311,8 +312,8 @@ fn reusable_content(tx: &Transaction<'_>, id: i64) -> Result<bool> {
 pub(super) fn accept_loss(conn: &Connection, chunk: i64, accepted_at: i64) -> Result<()> {
     let changed = conn
         .prepare_cached(
-            "INSERT INTO LostChunks(chunk_id, accepted_at)
-         SELECT chunk_id, ?2 FROM LiveChunks WHERE chunk_id = ?1",
+            "INSERT INTO LostChunks(chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, ?2, (SELECT max(version_id) FROM Versions WHERE completed_at IS NOT NULL) FROM LiveChunks WHERE chunk_id = ?1",
         )?
         .execute(params![chunk, accepted_at])?;
     ensure!(

@@ -117,7 +117,7 @@ fn merge(report: &mut RestoreReport, outcome: ContentOutcome) {
     report.wider.extend(outcome.wider);
     report.existing.extend(outcome.existing);
     report.failed.extend(outcome.failed);
-    report.files_with_accepted_loss |= outcome.accepted_loss;
+    report.files_with_accepted_loss += outcome.accepted_paths;
     report.unrecorded += usize::from(outcome.unrecorded);
 }
 
@@ -338,6 +338,7 @@ impl Execution<'_, '_> {
             };
             (reason, accepted_loss)
         };
+        let only_reason = reason.clone();
         let reason = if let Some(staged) = self.open.take(file.id) {
             self.plan.take_seed(file.id)?;
             discarded(staged, reason).await
@@ -351,6 +352,8 @@ impl Execution<'_, '_> {
         let pending = paths
             .get(file.path_index.unwrap_or(0)..)
             .context("missing staged file path")?;
+        // A temporary file that stays is a failure of its own.
+        let accepted_loss = accepted_loss && reason == only_reason;
         merge(
             report,
             unavailable(self.context, pending, &reason, accepted_loss).await,

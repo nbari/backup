@@ -4015,7 +4015,7 @@ async fn a_bucket_that_a_run_refused_gives_no_lost_pack_back() -> Result<()> {
         catalog.record_pack_lost(pack, destination.id)?;
     }
     backup.raw()?.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at) SELECT chunk_id, 1 FROM Chunks",
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version) SELECT chunk_id, 1,1 FROM Chunks",
         [],
     )?;
     fs::remove_file(crate::engine::testing::pack_path(

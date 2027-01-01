@@ -139,7 +139,7 @@ const CONTENT: &[Table] = &[
     table!(
         LostChunks,
         "chunk_id",
-        [chunk_id, accepted_at],
+        [chunk_id, accepted_at, shown_version],
         "FROM main.LostChunks WHERE chunk_id IN (SELECT chunk_id FROM temp.KeepChunks)"
     ),
     table!(Encodings, "enc_id", "enc_id,chunk_id,key_id,seq,codec,enc_len,enc_hash",

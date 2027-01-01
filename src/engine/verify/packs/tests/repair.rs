@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const CONTENT: &[u8] = b"old bytes";
 
+mod accept_loss;
+mod search;
+
 #[tokio::test]
 async fn a_deleted_copy_is_resupplied_under_a_fresh_name() -> Result<()> {
     let backup = Backup::new()?;

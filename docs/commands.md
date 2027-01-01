@@ -147,7 +147,7 @@ backup run mybackup --dry-run
 | `--accept-unmounted PATH` | | Says that **every** volume once mounted at or below `PATH` is gone for good. What was on them and is not there now ends with this version. Without it, their entries are kept. Repeatable. |
 | `--carry-unmounted` | off | For the first run after a recovery, which refuses when a source has no files because its volume is not mounted: goes on and keeps the old entries. |
 | `--allow-absent` | off | For [rotated disks](rotating-disks.md) that are mount points of their own: a path that is missing or an empty mount point is absent, not a failure. Another destination has to seal the version, and any other trouble still fails the run. |
-| `--temp-dir DIR` | the configuration directory | Where the pack plan and packs over 4 MiB are kept during the run. |
+| `--temp-dir DIR` | the configuration directory | The pack plan goes here. Packs share up to 256 MiB of memory. Those that do not fit go here too. |
 | `--wait` | off | Waits for another command that is changing this backup, instead of exiting with status 75. |
 
 More: [Ignore rules](backing-up.md#ignore-rules),
@@ -226,7 +226,7 @@ backup status mybackup --max-age 36h
 | `--s3-limit DESTINATION BYTES` | none | Warn at 80% and 100% of a positive limit in bytes or with a `K`, `M`, `G` or `T` suffix (powers of 1024). Requires a configured S3 destination number. Repeatable once per destination. Applies to this invocation. |
 | `--max-age DURATION` | no limit | Not ok when the latest version completed longer ago. |
 | `--allow-behind DURATION` | none | A destination may lack the latest version while the newest one it seals is no older than this and another destination seals the latest. Other trouble still counts. For rotated disks. |
-| `--losses` | off | List every kept version and path with a given-up chunk in its contents or attributes. Each hard-link name counts separately. Adds `losses` and `loss_count` to JSON. Does not change the exit status. |
+| `--losses` | off | List every kept version and path with a given-up chunk in its contents or attributes. Each hard-link name counts separately. Marks paths in later versions as affected after the acceptance. Adds `losses` and `loss_count` to JSON, with `after_acceptance: true` on those paths. Does not change the exit status. |
 | `--json` | off | Prints one JSON object, for monitoring. Nothing is printed there when the catalog cannot be read; with `--losses`, an error in the middle of the list can leave an incomplete object. |
 
 More: [Where a backup stands](monitoring.md).
@@ -255,11 +255,25 @@ backup verify mybackup --repair
 | `--deep` | off | Reads the recorded copies in full and compares their bytes. It finds damage a size cannot show, and downloads all of those copies from an S3 destination. To mend such damage, give it together with `--repair`. |
 | `--part K/N` | all packs | With `--deep`, reads part K of N in full and checks the other packs by size. Each part checks the published catalogs in full. Use decimal numbers with 1 ≤ K ≤ N ≤ 1000. Conflicts with `--repair` and `--protection`. |
 | `--repair` | off | Supplies what is missing from another destination, or from the source files. It may ask for the recovery words. |
-| `--temp-dir DIR` | the configuration directory | With `--repair`: where the pack plan and packs over 4 MiB are kept. |
+| `--temp-dir DIR` | the configuration directory | With `--repair`, the pack plan goes here. Packs share up to 256 MiB of memory. Those that do not fit go here too. |
 | `--wait` | off | With `--repair`: waits for another command that is changing this backup, instead of exiting with status 75. |
 | `--protection` | off | Tries what the key of each S3 destination may do at a few new names, by sending deletes and a write, which can leave a small object or delete markers. It checks no packs, and status 0 only means that the tries were answered: read the report. Do not schedule it. Not with `--deep` or `--repair`. |
 
 More: [A protected S3 bucket](protected-bucket.md).
+
+## backup accept-loss
+
+```sh
+backup accept-loss mybackup
+```
+
+Searches for missing data and saves what it finds. To [accept a loss](verifying.md#accept-a-loss),
+read the list and type the number of files. Each name counts once per version.
+Use a terminal for both input and output. No `-q`, `--json` or `--yes`.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--left-out DESTINATION` | | Name each detached destination once, just as recorded. This cannot skip an attached destination. |
 
 ## backup restore
 
@@ -379,8 +393,8 @@ inspect the selection with `--dry-run` before approving its removal count.
 A separate warning appears in the preview and before live confirmation
 when a file has a torn reading in a kept version and the policy would
 remove every whole reading of that path. The warning gives example paths
-and a version to save with `--keep-version N`. With `-q` or `--yes` it
-goes to stderr. The policy still decides which versions go. Live `--json`
+and a version to save with `--keep-version N`. It appears on the confirmation terminal
+even with `-q`. With `--yes` or in a dry run with `-q`, it goes to stderr. The policy still decides which versions go. Live `--json`
 includes the count and examples.
 A later failure during cleanup can leave work to resume.
 

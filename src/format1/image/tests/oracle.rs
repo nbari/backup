@@ -251,13 +251,18 @@ impl Snapshot {
         let losses = self
             .content("LostChunks")?
             .rows()
-            .map(|row| Ok((row.value("chunk_id")?, row.value("accepted_at")?)))
-            .collect::<Test<BTreeMap<i64, i64>>>()?;
+            .map(|row| {
+                Ok((
+                    row.value("chunk_id")?,
+                    (row.value("accepted_at")?, row.value("shown_version")?),
+                ))
+            })
+            .collect::<Test<BTreeMap<i64, (i64, i64)>>>()?;
         assert_eq!(
             pair.accepted_losses()?.rows().collect::<Result<Vec<_>>>()?,
             losses
                 .iter()
-                .map(|(&id, &time)| (id, time))
+                .map(|(&id, &(time, shown))| (id, time, shown))
                 .collect::<Vec<_>>()
         );
         self.compare_contents(pair, &live_contents, &losses)?;
@@ -323,7 +328,7 @@ impl Snapshot {
         &self,
         pair: &ImagePair,
         ids: &BTreeSet<i64>,
-        losses: &BTreeMap<i64, i64>,
+        losses: &BTreeMap<i64, (i64, i64)>,
     ) -> Test {
         let mut live_chunks = BTreeSet::new();
         for row in self.content("Contents")?.rows() {
@@ -392,7 +397,7 @@ impl Snapshot {
         id: i64,
         sequence: u64,
         offset: u64,
-        losses: &BTreeMap<i64, i64>,
+        losses: &BTreeMap<i64, (i64, i64)>,
     ) -> Test<Chunk> {
         let row = self.content("Chunks")?.by_id("chunk_id", id)?;
         Ok(Chunk {
@@ -401,7 +406,7 @@ impl Snapshot {
             offset,
             hash: row.value("hash")?,
             size: row.unsigned("size")?,
-            accepted_at: losses.get(&id).copied(),
+            accepted_at: losses.get(&id).map(|&(time, _)| time),
         })
     }
 

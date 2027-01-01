@@ -1144,7 +1144,7 @@ mod tests {
         );
         refused(
             fx.edit(&[&four], Some(Box::new(move || Ok(wrong)))),
-            "Incorrect mnemonic",
+            "These 24 recovery words do not match",
         )?;
         assert!(!four.exists());
 

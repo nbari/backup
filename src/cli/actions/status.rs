@@ -43,16 +43,23 @@ pub(crate) fn handle_to(
         return Err(anyhow!("Expected a status action"));
     };
     let mut count = 0_u64;
-    let mut write_loss = |version: i64, path: &std::path::Path| -> Result<()> {
+    let mut write_loss = |version: i64, path: &std::path::Path, later: bool| -> Result<()> {
         let path = escaped_path(path);
         if json {
             output.write_all(if count == 0 { b"{\"losses\":[" } else { b"," })?;
-            serde_json::to_writer(
-                &mut output,
-                &serde_json::json!({ "version": version, "path": path }),
-            )?;
+            let row = if later {
+                serde_json::json!({ "version": version, "path": path, "after_acceptance": true })
+            } else {
+                serde_json::json!({ "version": version, "path": path })
+            };
+            serde_json::to_writer(&mut output, &row)?;
         } else {
-            writeln!(output, "Given up in version {version}: {path}")?;
+            let note = if later {
+                " (affected after the acceptance)"
+            } else {
+                ""
+            };
+            writeln!(output, "Given up in version {version}: {path}{note}")?;
         }
         count += 1;
         Ok(())

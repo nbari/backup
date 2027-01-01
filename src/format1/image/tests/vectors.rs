@@ -1,35 +1,49 @@
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 
 use serde_json::{Value, json};
 
+mod reports;
+
 use super::{
-    super::{AttributeIssue, AttributeItems, Content, ImagePair, NamesImage, Result},
+    super::{AttributeIssue, AttributeItems, Content, Entry, ImagePair, NamesImage, Result},
     Files, Test, authenticated, bindings, fixture, get, head, hex, number, refused, sqlite, string,
 };
 
 #[test]
 fn sqlite_vectors() -> Test {
     let cases = sqlite()?;
-    assert_eq!(cases.len(), 52);
+    assert_eq!(cases.len(), 152);
+    let mut failures = Vec::new();
     for (name, case) in cases {
-        let input = get(case, "in")?;
-        let output = get(case, "out")?;
-        let files = Files::fixture()?;
-        match string(get(case, "kind")?)? {
-            "sqlite" => base_image(name, &files, input, output)?,
-            "sqlite_rules" => rules(name, &files, input, output)?,
-            "sqlite_refusal" => malformed(name, &files, input, output)?,
-            "head_version_refusal" => {
-                let admission = NamesImage::open(
-                    authenticated(&files.names)?,
-                    files.dir.path(),
-                    files.pinned,
-                    &head("head.version_mismatch.signed")?,
-                );
-                refused(admission, "Versions", "head version");
-            }
-            _ => return Err(format!("unknown fixture kind in {name}").into()),
+        if let Err(error) = check_case(name, case) {
+            failures.push(format!("{name}: {error}"));
         }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+fn check_case(name: &str, case: &Value) -> Test {
+    let input = get(case, "in")?;
+    let output = get(case, "out")?;
+    let files = Files::fixture()?;
+    match string(get(case, "kind")?)? {
+        "sqlite" => base_image(name, &files, input, output)?,
+        "sqlite_rules" => rules(name, &files, input, output)?,
+        "sqlite_refusal" => malformed(name, &files, input, output)?,
+        "head_version_refusal" => {
+            let admission = NamesImage::open(
+                authenticated(&files.names)?,
+                files.dir.path(),
+                files.pinned,
+                &head("head.version_mismatch.signed")?,
+            );
+            refused(admission, "Versions", "head version");
+        }
+        _ => return Err(format!("unknown fixture kind in {name}").into()),
     }
     Ok(())
 }
@@ -126,9 +140,13 @@ fn rules(name: &str, files: &Files, input: &Value, output: &Value) -> Test {
         } else {
             files.pair().map(|_| ())
         };
-        assert!(actual.is_err(), "{name}");
+        if actual.is_ok() {
+            return Err(format!("accepted despite {expected}").into());
+        }
         let (table, rule) = checkpoint(name, string(expected)?)?;
-        refused(actual, table, rule);
+        if actual != Err(super::Refusal::Invalid { table, rule }) {
+            return Err(format!("expected {table} {rule}, got {actual:?}").into());
+        }
     } else if content.is_null() {
         let names = files.names().map_err(|error| format!("{name}: {error}"))?;
         let mut head = head("head.1")?;
@@ -139,9 +157,15 @@ fn rules(name: &str, files: &Files, input: &Value, output: &Value) -> Test {
             head.version = number(get(output, "version")?)?;
         }
         super::super::names::check_head(&names.db, &head)?;
+        if let Some(unread) = output.get("unread") {
+            reports::unread(files, &names, unread)?;
+        }
     } else {
         let pair = files.pair().map_err(|error| format!("{name}: {error}"))?;
         compare_pair(&pair, output)?;
+        if let Some(metadata) = output.get("entry_metadata") {
+            reports::metadata(files, &pair, metadata)?;
+        }
     }
     Ok(())
 }
@@ -171,8 +195,51 @@ fn malformed(name: &str, files: &Files, input: &Value, output: &Value) -> Test {
 
 fn checkpoint(name: &str, reference: &str) -> Test<(&'static str, &'static str)> {
     Ok(match reference {
+        "SQLite Names" => ("Entries", "live owner name reference"),
+        "SQLite Paths" => ("Entries", "live path reference"),
+        "SQLite LinkGroups" => ("Entries", "live link group reference"),
+        "SQLite MountPoints" => ("MountPoints", "version reference"),
+        "SQLite Sources" => ("Sources", "profile reference"),
+        "SQLite profile" => ("Contents", "live profile reference"),
+        "missing chunk row" => ("ContentChunks", "live chunk reference"),
+        "missing content" | "file size" => ("Entries", "live content and size"),
+        "chunk map entry" => ("ContentChunks", "offset and extent"),
+        "live encoding" => ("Encodings", "live key reference"),
+        "SQLite Keys" => ("Keys", "session reference"),
+        "SQLite PackCopies" => ("PackCopies", "pack and destination references"),
+        "SQLite PackReads" => ("PackReads", "pack and destination references"),
+        "SQLite HeldVersions" => ("HeldVersions", "kept version and destination references"),
+        "SQLite CatalogObjects" if name == "sqlite.join_object_dest" => {
+            ("CatalogObjects", "destination reference")
+        }
+        "SQLite contents" if name == "sqlite.join_single_size" => ("Contents", "single chunk size"),
+        "SQLite attributes" if name == "sqlite.live_set_unresolved" => {
+            ("Entries", "live attribute set")
+        }
+        "SQLite attributes" if name == "sqlite.join_attribute_content" => {
+            ("AttributeContents", "indirect binding")
+        }
+        "founder recipient" => ("Recipients", "unique public keys"),
+        "recipient state" if name == "sqlite.join_active_wrap" => {
+            ("SessionWraps", "active recipient missing wrap")
+        }
+        "recipient state" if name == "sqlite.join_wrap_recipient" => {
+            ("SessionWraps", "session and recipient references")
+        }
+        "SQLite SessionWraps" => ("SessionWraps", "session and recipient references"),
+        "SQLite UnreadRoots" => (
+            "UnreadRoots",
+            match name {
+                "sqlite.unread_bad_path" => "absolute byte path",
+                "sqlite.unread_bad_detail" => "UTF-8 text",
+                _ => "version and subtree",
+            },
+        ),
         "SQLite settings" => ("image", "SQLite settings"),
         "SQLite high-water mark" => ("Meta", "high-water mark"),
+        "SQLite version number" if name.starts_with("sqlite.loss_shown_") => {
+            ("LostChunks", "version number")
+        }
         "SQLite version number" if name == "sqlite.end_above_highwater" => {
             ("Ends", "version number")
         }
@@ -192,7 +259,15 @@ fn checkpoint(name: &str, reference: &str) -> Test<(&'static str, &'static str)>
         }
         "recipient state" => ("Recipients", "recipient state"),
         "SQLite Entries" if name == "sqlite.expired_bad_null_pair" => ("Entries", "timestamps"),
-        "SQLite Entries" => ("Entries", "read state"),
+        "SQLite Entries" => (
+            "Entries",
+            match name {
+                "sqlite.attrs_id_zero" => "ID bounds",
+                "sqlite.carried_torn_directory" | "sqlite.unrecognized_entry_state" => "read state",
+                _ if name.ends_with("_state_unknown") => "metadata states",
+                _ => "metadata references",
+            },
+        ),
         "SQLite Ends" if name == "sqlite.expired_duplicate_end" => ("Ends", "one end per entry"),
         "SQLite Ends" => ("Ends", "end precedes start"),
         _ => return Err(format!("unexpected reference checkpoint {reference}").into()),
@@ -215,42 +290,24 @@ fn locations(pair: &ImagePair, chunks: impl IntoIterator<Item = i64>) -> Test<Ve
 }
 
 fn compare_pair(pair: &ImagePair, expected: &Value) -> Test {
-    let (mut chunks, mut losses, mut attributes, mut gaps) = (
-        BTreeSet::new(),
-        BTreeSet::new(),
-        Vec::new(),
-        BTreeSet::new(),
-    );
+    let mut seen = Observations::default();
+    for row in pair.accepted_losses()?.rows() {
+        let (id, time, shown) = row?;
+        seen.losses.insert(id, (time, shown));
+    }
+    let mut attributes = Vec::new();
     let mut seen_sets = BTreeSet::new();
     for version in pair.names().versions()?.rows() {
         let version = version?;
         for entry in pair.names().entries(version.id)?.rows() {
             let entry = entry?;
             if let Some(content) = entry.content_id {
-                collect_chunks(
-                    pair,
-                    version.id,
-                    entry.id,
-                    None,
-                    content,
-                    &mut chunks,
-                    &mut losses,
-                    &mut gaps,
-                )?;
+                seen.collect(pair, version.id, &entry, None, content)?;
             }
             if let Some(set) = entry.attrs_id {
                 for binding in pair.indirect_attributes(set)?.rows() {
                     let (item, content) = binding?;
-                    collect_chunks(
-                        pair,
-                        version.id,
-                        entry.id,
-                        Some(item),
-                        content,
-                        &mut chunks,
-                        &mut losses,
-                        &mut gaps,
-                    )?;
+                    seen.collect(pair, version.id, &entry, Some(item), content)?;
                 }
                 if seen_sets.insert(set) {
                     let data = pair.attribute_data(set)?.ok_or("set payload")?;
@@ -278,21 +335,23 @@ fn compare_pair(pair: &ImagePair, expected: &Value) -> Test {
         }
     }
     assert_eq!(
-        json!(locations(pair, chunks)?),
+        json!(locations(pair, seen.chunks)?),
         *get(expected, "locations")?
     );
+    compare_optional(expected, "after_acceptance", seen.later);
     compare_optional(
         expected,
         "accepted_losses",
-        losses
+        seen.losses
             .into_iter()
-            .map(|(chunk, time)| json!([chunk, time]))
+            .map(|(chunk, (time, shown))| json!([chunk, time, shown]))
             .collect(),
     );
     compare_optional(
         expected,
         "gaps",
-        gaps.into_iter()
+        seen.gaps
+            .into_iter()
             .map(|(entry, item, chunk, version, lost)| json!([version, entry, item, chunk, lost]))
             .collect(),
     );
@@ -308,32 +367,48 @@ fn compare_optional(expected: &Value, key: &str, actual: Vec<Value>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_chunks(
-    pair: &ImagePair,
-    version: i64,
-    entry: i64,
-    item: Option<u32>,
-    content: i64,
-    chunks: &mut BTreeSet<i64>,
-    losses: &mut BTreeSet<(i64, i64)>,
-    gaps: &mut BTreeSet<(i64, Option<u32>, i64, i64, bool)>,
-) -> Test {
-    for chunk in pair.chunks(content)?.rows() {
-        let chunk = chunk?;
-        chunks.insert(chunk.id);
-        if let Some(time) = chunk.accepted_at {
-            losses.insert((chunk.id, time));
+#[derive(Default)]
+struct Observations {
+    chunks: BTreeSet<i64>,
+    losses: BTreeMap<i64, (i64, i64)>,
+    gaps: BTreeSet<(i64, Option<u32>, i64, i64, bool)>,
+    later: Vec<Value>,
+}
+
+impl Observations {
+    fn collect(
+        &mut self,
+        pair: &ImagePair,
+        version: i64,
+        entry: &Entry,
+        item: Option<u32>,
+        content: i64,
+    ) -> Test {
+        for chunk in pair.chunks(content)?.rows() {
+            let chunk = chunk?;
+            self.chunks.insert(chunk.id);
+            let loss = self.losses.get(&chunk.id);
+            assert_eq!(chunk.accepted_at, loss.map(|&(time, _)| time));
+            if loss.is_some_and(|&(_, shown)| version > shown) {
+                self.later.push(json!([
+                    version,
+                    entry.id,
+                    item,
+                    chunk.id,
+                    hex::encode(entry.path.as_os_str().as_encoded_bytes())
+                ]));
+            }
+            if pair
+                .locations(chunk.id)?
+                .rows()
+                .next()
+                .transpose()?
+                .is_none()
+            {
+                self.gaps
+                    .insert((entry.id, item, chunk.id, version, loss.is_some()));
+            }
         }
-        if pair
-            .locations(chunk.id)?
-            .rows()
-            .next()
-            .transpose()?
-            .is_none()
-        {
-            gaps.insert((entry, item, chunk.id, version, chunk.accepted_at.is_some()));
-        }
+        Ok(())
     }
-    Ok(())
 }

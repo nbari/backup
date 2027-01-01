@@ -541,8 +541,8 @@ async fn with_an_accepted_loss(backup: &Backup) -> Result<(PackHash, Vec<u8>)> {
             .record_pack_lost(pack, id_at(backup, index)?)?;
     }
     backup.db()?.execute(
-        "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM PackEntries JOIN Encodings USING (enc_id)
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM PackEntries JOIN Encodings USING (enc_id)
          JOIN Packs USING (pack_id) WHERE hash=?1",
         [pack.as_bytes().as_slice()],
     )?;

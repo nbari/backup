@@ -615,7 +615,7 @@ impl SqliteCatalog {
         let tx = db.transaction()?;
         check_kept_versions(&tx, kept_versions)?;
         visit(tx.query_row(
-            "SELECT count(*), max(completed_at) FROM Versions WHERE completed_at IS NOT NULL",
+            "SELECT count(*), max(coalesce(as_of, completed_at)) FROM Versions WHERE completed_at IS NOT NULL",
             [],
             |r| {
                 Ok(PruneRecord::RetentionWindow {
@@ -899,6 +899,29 @@ mod tests {
             ]
             .map(|sql| (sql, sql)),
         )
+    }
+
+    #[test]
+    fn prune_preview_dates_versions_as_live_prune_does() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("t.db");
+        let catalog = SqliteCatalog::initialize(&path)?;
+        Connection::open(&path)?.execute_batch("INSERT INTO Versions (version_id, scanned_at, completed_at, as_of, created_gen, needs_gen, system) VALUES (1,10,100,11,1,1,'linux'), (2,15,15,NULL,1,1,'linux');")?;
+        let mut date = None;
+        catalog.preview_prune(
+            tmp.path(),
+            None,
+            &[],
+            |_, _, _| Ok(true),
+            |row| {
+                if let PruneRecord::RetentionWindow { newest, .. } = row {
+                    date = newest;
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(date, Some(15));
+        Ok(())
     }
 
     #[test]

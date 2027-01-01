@@ -295,7 +295,7 @@ fn same_blocks(blocks: &mut Range<u64>, next: &Range<u64>) -> bool {
 }
 
 /// [`read_range`], or what a pack cut short still has of the range.
-async fn read_blocks(
+pub(in crate::engine) async fn read_blocks(
     store: &impl BlobStore,
     key: &ObjectKey,
     range: &Range<u64>,

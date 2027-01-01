@@ -97,21 +97,14 @@ pub(super) async fn answer(
     session(cmd, expected, phrase, at_prompt, LIMIT).await
 }
 
-async fn session(
-    mut cmd: Command,
-    expected: &[u8],
-    phrase: &str,
-    at_prompt: impl Future<Output = Result<()>>,
-    exit_limit: Duration,
-) -> Result<()> {
+fn attach(cmd: &mut Command, interactive: bool) -> Result<AsyncFd<File>> {
     let (tty, slave) = terminal()?;
     // SAFETY: the owned File keeps the same open descriptor until drop.
     let tty = unsafe { AsyncFd::register(tty) }?;
-    // Capture stderr independently of both PTY readiness and pipe EOF.
-    let mut stderr = tempfile::tempfile()?;
-    cmd.stdin(slave)
-        .stdout(Stdio::null())
-        .stderr(stderr.try_clone()?);
+    if interactive {
+        cmd.stdout(slave.try_clone()?).stderr(slave.try_clone()?);
+    }
+    cmd.stdin(slave);
     // SAFETY: only async-signal-safe operations between fork and exec. The
     // slave is now fd 0; make it the controlling terminal for /dev/tty.
     unsafe {
@@ -125,6 +118,60 @@ async fn session(
             Ok(())
         });
     }
+    Ok(tty)
+}
+
+pub(super) async fn interact(
+    mut cmd: Command,
+    turns: &[(&[u8], &[u8])],
+    code: i32,
+) -> Result<String> {
+    let tty = attach(&mut cmd, true)?;
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut actual = Vec::new();
+    timeout(LIMIT, async {
+        for &(prompt, answer) in turns {
+            while !actual.ends_with(prompt) {
+                ensure!(
+                    actual.len() < KEPT && receive(&tty, &mut actual).await?,
+                    "Missing prompt: {}",
+                    String::from_utf8_lossy(&actual)
+                );
+            }
+            tty.async_io(Interest::WRITABLE, |mut f| f.write_all(answer))
+                .await?;
+        }
+        let status = loop {
+            tokio::select! {
+                status=child.wait()=>break status?,
+                read=receive(&tty,&mut actual)=> {
+                    ensure!(actual.len()<KEPT,"Unexpected output");
+                    if !read? {break child.wait().await?;}
+                }
+            }
+        };
+        drain_now(&tty, &mut actual);
+        let output = String::from_utf8(actual)?;
+        ensure!(status.code() == Some(code), "{status}: {output}");
+        anyhow::Ok(output)
+    })
+    .await
+    .context("terminal dialogue timed out")?
+}
+
+async fn session(
+    mut cmd: Command,
+    expected: &[u8],
+    phrase: &str,
+    at_prompt: impl Future<Output = Result<()>>,
+    exit_limit: Duration,
+) -> Result<()> {
+    // Capture stderr independently of both PTY readiness and pipe EOF.
+    let mut stderr = tempfile::tempfile()?;
+    cmd.stdout(Stdio::null()).stderr(stderr.try_clone()?);
+    let tty = attach(&mut cmd, false)?;
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
         .spawn()?;

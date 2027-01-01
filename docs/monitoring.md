@@ -78,11 +78,13 @@ paths that appear only in older kept versions. The list comes first, in
 version order and then by the bytes of the full path. Each name of a hard
 link has its own line. A path counts once per version even if several chunks
 of its contents or attribute values were given up. A directory can appear
-because of an attribute.
+because of an attribute. If the version came after the loss was accepted,
+the line says “affected after the acceptance”.
 
 With `--losses --json`, the usual report also has a `losses` array of
 entries such as `{"version":2,"path":"/src/notes"}` and a `loss_count`
-equal to its length. Both forms escape paths the same way. With no losses
+equal to its length. The marked entries also have `"after_acceptance":true`.
+Both forms escape paths the same way. With no losses
 the array is empty and the count is zero. The latest version's
 `given_up_paths` stays a sample. A loss confined to older versions does
 not change the verdict or exit status.
@@ -140,7 +142,7 @@ kept from elsewhere (a refusal, a label) is written with its control
 characters escaped as `\xNN`.
 
 `status` reads the catalog and checks capacity on attached disks. It contacts no
-S3 destination, asks for no mnemonic, and leaves
+S3 destination, does not ask for your 24 recovery words, and leaves
 the catalog and the writer file as they are and takes no writer lock, so it can
 run while `run` is at work (it
 reports what that run has committed). Like any reader it shares the
@@ -302,7 +304,7 @@ meaning while `schema` is 3. Unknown or inapplicable values are generally
 | `unread_reasons` | Sample of diagnostic records for the latest scan, each with `path`, `subtree`, numeric `reason_code` and optional `detail`. Null without a completed version. |
 | `size_limit_warnings` | Advisory destination size warnings; omitted when empty. |
 | `given_up_paths` | Distinct paths in the latest completed version using a chunk with an accepted loss (including indirect attribute values). Same path sample shape as `unreadable_paths`; null without a completed version. A nonempty count makes the backup not ok. |
-| `unreadable_paths` | The latest version's distinct unread paths, including paths that vanished during the scan and roots of missing mounts. Like `run --json`, this has `count`, up to 100 `paths` in path order, and `truncated`. Each example has an escaped `path` and, if escaping changed it, lowercase hex `bytes`. The field is `null` before the first completed version. |
+| `unreadable_paths` | The latest version's distinct unread paths, including paths that vanished during the scan and roots of missing mounts. Folders in which a path was too long to record are told in `reasons` instead. Like `run --json`, this has `count`, up to 100 `paths` in path order, and `truncated`. Each example has an escaped `path` and, if escaping changed it, lowercase hex `bytes`. The field is `null` before the first completed version. |
 | `torn_paths` | The latest version's torn files, including files carried from torn reads, with the same count and path sample format as `unreadable_paths`. The field is `null` before the first completed version. |
 | `destinations[].id`, `label`, `kind` | The destination's number, label, and kind (`filesystem`, `s3`, `detached`). |
 | `enrolled` | Its marker identity is on record (an S3 destination that never was holds no records). |
@@ -368,9 +370,9 @@ backup status mybackup --s3-limit 2 100G --json
 ```
 
 The first warning is at 80% and the second at or above 100%. The usage
-figure counts recorded packs including retiring copies, acknowledged
-manifests and recorded catalog pieces once per object, each fixed-size
-acknowledged head, and the marker. Recipient slots are in the manifest.
+figure counts the marker and recorded packs, including retiring copies.
+For acknowledged and recovered catalogs it counts manifests and
+catalog pieces once per object, plus each fixed-size head. Recipient slots are in the manifest.
 Unconfirmed and untracked objects, other backups, older object versions and
 unfinished uploads are outside that count. Without a limit, `status` still
 shows recorded S3 usage and estimated growth. An unmatched S3 destination

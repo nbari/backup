@@ -857,9 +857,6 @@ struct JsonCatalog {
     pending_generation: Option<u64>,
     publication_owed: bool,
     fresh_publication_required: bool,
-    /// Always false: credit is derived from the acknowledged heads and never
-    /// withdrawn. Kept so that the object of schema 3 keeps every field.
-    credit_withdrawn: bool,
     recovered_generation: Option<u64>,
 }
 
@@ -924,7 +921,6 @@ impl<'a> JsonDestination<'a> {
                 pending_generation: publication.pending_gen,
                 publication_owed: publication.owed,
                 fresh_publication_required: publication.fresh_required,
-                credit_withdrawn: false,
                 recovered_generation: publication.recovered_gen,
             },
             capacity,

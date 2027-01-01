@@ -14,8 +14,8 @@ fn check(backup: &Backup, expected: &[(i64, PathBuf)], healthy: bool) -> Result<
     let db = Connection::open(backup.cfg.join("t.db"))?;
     assert_eq!(
         db.execute(
-            "INSERT INTO LostChunks (chunk_id, accepted_at)
-         SELECT chunk_id, 1 FROM Chunks WHERE size = 8",
+            "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1,1 FROM Chunks WHERE size = 8",
             []
         )?,
         usize::from(!expected.is_empty())
@@ -45,7 +45,13 @@ fn check(backup: &Backup, expected: &[(i64, PathBuf)], healthy: bool) -> Result<
             let report: Value = serde_json::from_slice(&out)?;
             let rows: Vec<_> = expected
                 .iter()
-                .map(|(v, p)| json!({"version":v, "path":escaped_path(p)}))
+                .map(|(v, p)| {
+                    if *v > 1 {
+                        json!({"version":v, "path":escaped_path(p), "after_acceptance":true})
+                    } else {
+                        json!({"version":v, "path":escaped_path(p)})
+                    }
+                })
                 .collect();
             assert_eq!(report.get("losses"), Some(&json!(rows)));
             assert_eq!(report.get("loss_count"), Some(&json!(expected.len())));
@@ -58,7 +64,17 @@ fn check(backup: &Backup, expected: &[(i64, PathBuf)], healthy: bool) -> Result<
                 .collect();
             let want: Vec<_> = expected
                 .iter()
-                .map(|(v, p)| format!("Given up in version {v}: {}", escaped_path(p)))
+                .map(|(v, p)| {
+                    format!(
+                        "Given up in version {v}: {}{}",
+                        escaped_path(p),
+                        if *v > 1 {
+                            " (affected after the acceptance)"
+                        } else {
+                            ""
+                        }
+                    )
+                })
                 .collect();
             assert_eq!(lines, want);
         }

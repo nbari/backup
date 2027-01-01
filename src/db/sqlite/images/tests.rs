@@ -615,7 +615,7 @@ fn mixed_pack() -> Result<()> {
     db.execute_batch(
         "INSERT INTO Chunks(hash,size) VALUES (randomblob(32),2),(randomblob(32),65537),(randomblob(32),5);
          INSERT INTO Contents(form,chunk_id,size,chunks,profile) VALUES (1,2,65537,1,1),(1,3,5,1,1);
-         INSERT INTO LostChunks VALUES(3,-13);",
+         INSERT INTO LostChunks VALUES(3,-13,1);",
     )?;
     let data = hex::decode("0000000101000000060000000000010001757365722e61")?;
     let digest: Vec<u8> =
@@ -767,7 +767,7 @@ fn round_trip_every_table_and_entry_kind() -> Result<()> {
          INSERT INTO Contents(form,hash,size,chunks,profile) VALUES(2,randomblob(32),30,2,1);
          INSERT INTO Contents(form,chunk_id,size,chunks,profile) VALUES(1,3,65537,1,1);
          INSERT INTO ContentChunks VALUES(2,0,1,0),(2,1,2,13);
-         INSERT INTO LostChunks VALUES(3,-20);
+         INSERT INTO LostChunks VALUES(3,-20,1);
          UPDATE Entries SET content_id=2,size=30 WHERE entry_id=2;",
     )?;
     let data = hex::decode("0000000101000000060000000000010001757365722e61")?;

@@ -485,6 +485,40 @@ impl SqliteCatalog {
         Ok(attempt)
     }
 
+    pub(crate) fn recovery_intent(
+        &self,
+        hash: PackHash,
+        dest_id: i64,
+    ) -> Result<Option<WriteIntent>> {
+        Ok(self
+            .pool
+            .get()?
+            .query_row(
+                "SELECT p.len,w.attempt FROM Packs p JOIN WriteIntents w USING(pack_id)
+            WHERE p.hash=?1 AND w.dest_id=?2 AND w.state='intended'",
+                params![hash.as_bytes().as_slice(), dest_id],
+                |row| {
+                    Ok(WriteIntent {
+                        hash,
+                        dest_id,
+                        len: u64::from(row.get::<_, u32>(0)?),
+                        attempt: row.get(1)?,
+                        conflict: false,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn recovery_counted(&self, hash: PackHash, dest: i64) -> Result<bool> {
+        Ok(self.pool.get()?.query_one(
+            "SELECT EXISTS(SELECT 1 FROM Packs p JOIN PackCopies pc USING(pack_id)
+            WHERE p.hash=?1 AND pc.dest_id=?2 AND pc.state IN ('uploaded','verified'))",
+            params![hash.as_bytes().as_slice(), dest],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn pack_conflicted(&self, hash: PackHash, dest: i64) -> Result<bool> {
         let conn = self.pool.get()?;
         Ok(conn

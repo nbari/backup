@@ -55,9 +55,15 @@ const MARKER_NAME: &str = "destination";
 /// The directory of the temporary files of `create_spooled`, under the root.
 const TMP_DIR: &str = ".tmp";
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BAD_BYTE: u64;
+}
+
 #[derive(Clone)]
 pub struct LocalStore {
     root: PathBuf,
+    loss_search: bool,
     /// For permission diagnostics only. Recovery may have no local catalog.
     catalog_owner: Option<u32>,
     /// The destination's directory, which has to be there: the store makes
@@ -155,6 +161,7 @@ impl LocalStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            loss_search: false,
             catalog_owner: None,
             base: None,
             hold: None,
@@ -172,6 +179,7 @@ impl LocalStore {
         let base = destination.into();
         Self {
             root: base.join(namespace.as_str()),
+            loss_search: false,
             catalog_owner: None,
             base: Some(base),
             hold: None,
@@ -179,6 +187,13 @@ impl LocalStore {
             shortage: Arc::default(),
             pinned: None,
             mounted: crate::utils::stat::mounted_on,
+        }
+    }
+
+    pub(crate) fn for_loss_search(&self) -> Self {
+        Self {
+            loss_search: true,
+            ..self.clone()
         }
     }
 
@@ -422,6 +437,14 @@ impl LocalStore {
             path.push(component);
             directory = match open_directory_below(&directory, component.as_str()) {
                 Ok(next) => next,
+                Err(err) if self.loss_search && err != Errno::NOENT && not_a_directory(err) => {
+                    let stat = rustix::fs::statat(
+                        &directory,
+                        component.as_str(),
+                        AtFlags::SYMLINK_NOFOLLOW,
+                    )?;
+                    return Err(obstacle(&path, FileType::from_raw_mode(stat.st_mode)));
+                }
                 Err(err) if not_a_directory(err) => return Ok(None),
                 Err(err) => return Err(directory_error("open", &path, err)),
             };
@@ -816,7 +839,7 @@ fn without_trailing_slash(path: &Path) -> PathBuf {
 /// Whether opening a directory with [`open_directory_below`] failed because
 /// there is none of that name: nothing, something else, or a link (`ELOOP`,
 /// and `EMLINK` on FreeBSD, where Linux says `ENOTDIR`).
-fn not_a_directory(err: Errno) -> bool {
+pub(crate) fn not_a_directory(err: Errno) -> bool {
     matches!(
         err,
         Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::MLINK
@@ -920,6 +943,20 @@ impl LocalStore {
                     Ok(Taken) => AlreadyThere { key }.into(),
                     Err(err) => err,
                 })
+        })
+        .await
+    }
+
+    pub(crate) async fn undescribed_packs(
+        &self,
+        known: impl Fn(PackHash) -> Result<bool> + Send + 'static,
+    ) -> Result<u64> {
+        self.blocking(move |store| {
+            let root = store.open_namespace()?;
+            let Some(dir) = store.find_directory(root, &[PACK_DIR.to_owned()])? else {
+                return Ok(0);
+            };
+            count_unknown(&dir, &store.root.join(PACK_DIR), 0, None, &known)
         })
         .await
     }
@@ -1046,6 +1083,13 @@ impl BlobStore for LocalStore {
         range: Range<u64>,
         mut sink: W,
     ) -> Result<W> {
+        #[cfg(test)]
+        if BAD_BYTE
+            .try_with(|byte| range.contains(byte))
+            .unwrap_or(false)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EIO).into());
+        }
         let path = self.object_path(key);
         let file = self.open_object_async(key).await?;
         let metadata = file.metadata().await?;
@@ -1062,10 +1106,16 @@ impl BlobStore for LocalStore {
             )));
         }
         let mut file = file.into_std().await;
+        let evidence = self.loss_search.then(|| (self.clone(), key.clone()));
         let cancel = CancelRead::default();
         let cancelled = Arc::clone(&cancel.0);
         tokio::task::spawn_blocking(move || {
             let len = range.end - range.start;
+            let expected = if let Some((store, key)) = evidence {
+                Some((store, key, fingerprint(&rustix::fs::fstat(&file)?)))
+            } else {
+                None
+            };
             file.seek(SeekFrom::Start(range.start))?;
             let mut read = file.take(len);
             let mut buffer = vec![0; READ_LEN];
@@ -1090,6 +1140,12 @@ impl BlobStore for LocalStore {
                     )),
                 );
             }
+            if let Some((store, key, before)) = expected {
+                let (dir, name) = store
+                    .find_object_directory(&key)?
+                    .context("Pack directory disappeared")?;
+                still_named(Some(&dir), &name, &path, before)?;
+            }
             Ok(sink)
         })
         .await?
@@ -1104,6 +1160,12 @@ impl BlobStore for LocalStore {
         len: u64,
         sink: W,
     ) -> Result<W> {
+        #[cfg(test)]
+        if matches!(key, ObjectKey::Pack(..))
+            && BAD_BYTE.try_with(|byte| *byte < len).unwrap_or(false)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EIO).into());
+        }
         self.read_into(key, len, sink).await
     }
 
@@ -1112,6 +1174,10 @@ impl BlobStore for LocalStore {
         key: &ObjectKey,
         sink: W,
     ) -> Result<(W, Option<String>)> {
+        #[cfg(test)]
+        if matches!(key, ObjectKey::Pack(..)) && BAD_BYTE.try_with(|_| ()).is_ok() {
+            return Err(Undecided(io::Error::from_raw_os_error(libc::EIO).into()).into());
+        }
         let (store, key) = (self.clone(), key.clone());
         let cancel = CancelRead::default();
         let cancelled = Arc::clone(&cancel.0);
@@ -1169,6 +1235,9 @@ impl BlobStore for LocalStore {
                     Ok(Some(ObjectMeta {
                         size: u64::try_from(stat.st_size)?,
                     }))
+                }
+                Ok(stat) if store.loss_search => {
+                    Err(obstacle(&path, FileType::from_raw_mode(stat.st_mode)))
                 }
                 Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
                 Err(err) => Err(entry_error("look at", &path, err)),
@@ -1431,6 +1500,74 @@ fn remove_empty_directory(parent: &OwnedFd, name: &str, path: &Path) -> Result<(
         Err(Errno::NOTEMPTY | Errno::EXIST) => Ok(()),
         Err(err) => Err(entry_error("remove", &path.join(name), err)),
     }
+}
+
+fn obstacle(path: &Path, kind: FileType) -> anyhow::Error {
+    let what = if kind == FileType::Symlink {
+        "a link"
+    } else {
+        "an unexpected entry"
+    };
+    anyhow!("there is {what} at {}", escaped_path(path))
+}
+
+// Count stray names too, but never look through a link.
+fn count_unknown(
+    dir: &OwnedFd,
+    path: &Path,
+    depth: u8,
+    shard_name: Option<&[u8]>,
+    known: &impl Fn(PackHash) -> Result<bool>,
+) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    anyhow::ensure!(depth < 64, "Pack directory nesting is too deep to count");
+    let mut count = 0;
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let child_path = path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile
+                if depth == 0
+                    && name.to_bytes().len() == 2
+                    && name.to_bytes().iter().all(u8::is_ascii_hexdigit) =>
+            {
+                return Err(obstacle(&child_path, FileType::RegularFile));
+            }
+            FileType::Directory
+                if depth == 1 && name.to_str().ok().and_then(digest_from_name).is_some() =>
+            {
+                return Err(obstacle(&child_path, FileType::Directory));
+            }
+            FileType::Directory => {
+                let child = open_directory_below(dir, name)?;
+                count += count_unknown(
+                    &child,
+                    &child_path,
+                    depth + 1,
+                    (depth == 0).then_some(name.to_bytes()),
+                    known,
+                )?;
+            }
+            FileType::RegularFile => {
+                let hash = name
+                    .to_str()
+                    .ok()
+                    .filter(|text| Some(shard(text).as_bytes()) == shard_name)
+                    .and_then(digest_from_name)
+                    .map(PackHash::from_bytes);
+                if !hash.map(known).transpose()?.unwrap_or(false) {
+                    count += 1;
+                }
+            }
+            other => return Err(obstacle(&child_path, other)),
+        }
+    }
+    Ok(count)
 }
 
 fn inventory_under(

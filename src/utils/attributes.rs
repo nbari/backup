@@ -191,6 +191,22 @@ pub(crate) fn stable(
     )
 }
 
+/// A changed value can still contain a chunk at its old offset.
+pub(crate) fn current_value<'a>(
+    fd: BorrowedFd<'a>,
+    name: &[u8],
+) -> std::io::Result<Option<Box<dyn std::io::Read + 'a>>> {
+    #[cfg(target_os = "linux")]
+    const ABSENT_VALUE: i32 = libc::ENODATA;
+    #[cfg(not(target_os = "linux"))]
+    const ABSENT_VALUE: i32 = libc::ENOATTR;
+    match platform::get(fd, name, &mut []) {
+        Ok(size) => read_native(fd, name, size as u64).map(Some),
+        Err(err) if err.raw_os_error() == Some(ABSENT_VALUE) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn read_native<'a>(
     fd: BorrowedFd<'a>,
     name: &[u8],

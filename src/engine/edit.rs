@@ -537,7 +537,7 @@ fn destination_removals(
 
 /// Whether a destination is shown by its number, not by its target
 /// ([`crate::storage::label`]).
-fn shown_by_number(destination: &crate::db::sqlite::Destination) -> bool {
+pub(super) fn shown_by_number(destination: &crate::db::sqlite::Destination) -> bool {
     let label = destination.label();
     label == format!("destination #{}", destination.id)
         || label == format!("S3 destination #{}", destination.id)

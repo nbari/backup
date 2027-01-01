@@ -157,7 +157,7 @@ const CONTENT: &[Change] = &[
     ("UPDATE Encodings SET key_id=99 WHERE enc_id=1", "Encodings", "live key reference"),
     ("UPDATE Encodings SET seq=0 WHERE enc_id=2", "Encodings", "unique live key and sequence"),
     ("UPDATE Encodings SET codec=0 WHERE enc_id=2", "Encodings", "live chunk extent"),
-    ("INSERT INTO LostChunks VALUES(99,0)", "LostChunks", "live chunk reference"),
+    ("INSERT INTO LostChunks VALUES(99,0,1)", "LostChunks", "live chunk reference"),
     ("UPDATE Packs SET hash=x''", "Packs", "row bounds"),
     ("UPDATE Packs SET len=body_len", "Packs", "extent and padding"),
     ("UPDATE PackEntries SET offset=15 WHERE offset=16", "PackEntries", "row bounds"),
@@ -767,7 +767,7 @@ fn free_pages_and_live_hardlinks_with_accepted_loss() -> Test {
         UPDATE Entries SET content_id=2,size=3 WHERE entry_id=3;
     ",
     )?;
-    files.execute("content", "INSERT INTO LostChunks VALUES(1,0);")?;
+    files.execute("content", "INSERT INTO LostChunks VALUES(1,0,1);")?;
     let pair = files.pair()?;
     let peers = pair
         .names()
@@ -785,7 +785,7 @@ fn free_pages_and_live_hardlinks_with_accepted_loss() -> Test {
         pair.accepted_losses()?
             .rows()
             .collect::<super::super::Result<Vec<_>>>()?,
-        [(1, 0)]
+        [(1, 0, 1)]
     );
     assert_eq!(pair.locations(1)?.rows().count(), 1);
     drop(pair);
