@@ -28,10 +28,10 @@ Other tasks:
 - Browse files: `backup view NAME [PATH]`
 - Is the last backup recent and recorded at every destination? `backup status NAME --max-age 36h` (exit status 0 is yes; add `--json` for a program). It reads the catalog only: `backup verify NAME` checks the copies.
 - Remove old versions: `backup prune NAME --keep-daily 7 --keep-weekly 4 --dry-run`, then without `--dry-run`, and type `yes`. A key that may not delete (the AWS policy) needs `--s3-admin-config FILE` with a second key
-- Recover on another machine: for a bucket, first make its HOST entry there. Then `backup recover NAME --from DESTINATION`, and only if that succeeds `backup restore NAME --into DIRECTORY`. If `recover` said that the destination holds only an older version whole, add `--version N` with that number. For a rehearsal give both the same new, empty `-c DIRECTORY`.
+- Recover on another machine: for a bucket, first make its HOST entry there. Then `backup recover NAME --from DESTINATION`, and only if that succeeds `backup restore NAME --into DIRECTORY`. If `recover` said that the destination holds only an older version whole, add `--version N` with that number. A person added later also gives `recover` their own `--reference backup-ref-1…` line. For a rehearsal give both the same new, empty `-c DIRECTORY`.
 - Leave files out: a `.backupignore` file with `.gitignore` patterns
 
-Exit statuses: 0 success, 1 failure, 2 command line not understood, 3 a `run --strict` recorded the version but some paths were unreadable or kept changing, 4 partial restore (files or attributes left out), 5 a complete restore with `--from` whose catalog was admitted by its tag while a signature of its head failed, 75 another command is at work on the backup (try again later).
+Exit statuses: 0 success, 1 failure, 2 command line not understood, 3 a `run --strict` recorded the version but some paths were unreadable or kept changing, 4 a restore left out stored attributes it could not read, or files whose loss was accepted (any other file that is not in place gives 1), 5 a complete restore with `--from` whose catalog was admitted by its tag while a signature of its head failed, 75 another command is at work on the backup (try again later).
 
 ## Documentation
 

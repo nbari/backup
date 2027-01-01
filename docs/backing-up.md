@@ -14,10 +14,10 @@ backup new mybackup -d /home/user1 -d /home/user2 --to /mnt/backup/mybackup
 Creating a backup prints **24 recovery words once**. Write them down offline:
 the founding words recover this backup without a local catalog or writer file.
 Creation also installs the certified writer credentials in `<name>.writer` for
-unattended runs (see [Security model](security.md)). The backup counts only once the mnemonic is
-printed and `new` has finished: if `new` stops before that (or cannot print it),
+unattended runs (see [Security model](security.md)). The backup counts only once the 24 recovery words are
+printed and `new` has finished: if `new` stops before that (or cannot print them),
 no command uses the backup, and running `backup new` with the same name again
-makes it anew. Only the mnemonic that the `new` which finished printed applies.
+makes it anew. Keep only the words printed by the run of `new` that finished.
 
 Change what a backup covers later with `edit` — add or remove directories and
 files without recreating it:
@@ -408,6 +408,8 @@ backup run mybackup --wait
 | `1` | The command failed. |
 | `2` | The command line was not understood. |
 | `3` | An otherwise successful `run --strict` found unreadable paths or files still torn after retries. |
+| `4` | `restore` left out stored attributes it could not read, or files whose loss was accepted. |
+| `5` | `restore --from` is complete, but a signature of its catalog failed. |
 | `75` | Another command is at work on this backup; nothing was changed. |
 
 75 is `EX_TEMPFAIL` ("try again later"), so a `cron` job can tell a run that
@@ -715,7 +717,7 @@ Within one schema number, fields are only added.
 | `name` | string | Backup name. |
 | `ok` | boolean | True on exit 0, as in text mode. With `--strict`, unreadable paths and files still torn after retries make it false. Disks absent with `--allow-absent` also leave it true when at least one destination seals the version and the run otherwise succeeds. For these conditions, monitor `files.unreadable`, `files.skipped` and `destinations[].state` equal to `absent`. |
 | `reasons` | array of strings | Short explanations when `ok` is false. Empty on success. |
-| `warnings` | array of strings | Inapplicable `--s3-limit` destination numbers, when given. |
+| `warnings` | array of strings | Inapplicable `--s3-limit` destination numbers. Left out when there are none. |
 | `finished` | boolean | Whether the workflow finished reporting its results. It can be true with `ok: false` when a destination failed. |
 | `version` | integer or null | Version whose file set was committed. Null if none was committed. |
 | `changed` | boolean or null | Whether the committed file set or its recorded metadata changed. Null if no version was committed. |

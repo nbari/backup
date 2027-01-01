@@ -157,8 +157,10 @@ What a restore writes is what was backed up, and it checks that:
   reported on stderr with the reason (also with `-q`), and the other files are
   restored. The first 50 files that were not restored are listed, the ones that
   failed before the ones that exist, and the rest are counted. The command
-  **exits with status 0 only when every selected file is in place**, and with 1
-  otherwise.
+  **exits with status 0 only when every selected file is in place**. It exits with
+  4 when all that is missing are stored attributes that could not be read or
+  files whose loss was accepted, with 5 when a restore with `--from` is complete
+  but a signature of its catalog failed, and with 1 otherwise.
 
 What is in the way stays, unless you say otherwise:
 

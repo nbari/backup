@@ -8,11 +8,11 @@
 
 Encrypted, deduplicated backups of your files to an S3 bucket, a disk, or both.
 
-- **24 words are the only way back.** `backup new` prints 24 words once (an added person has their own 24 words); nothing stored can be opened without them.
+- **24 words are the only way back.** `backup new` prints 24 words once (an added person has their own 24 words and a reference line to keep with them); no file can be restored without them.
 - **Encrypted before it leaves your machine.** Files are split into chunks kept once, and each run sends only what is new.
 - **Quantum-safe keys and signed catalogs.** Keys are wrapped with X-Wing (ML-KEM-768 and X25519) so copied data stays closed to a later quantum computer as long as one holds; the published catalog is signed (ML-DSA-65 and Ed25519) so a stolen storage key or a reader's key cannot make a false one that is accepted.
 - **S3 bucket or disk.** Back up to an S3 bucket (Cloudflare R2, AWS or compatible), a separate disk, or both.
-- **One complete copy is enough.** Recover on another machine from any bucket or disk holding a whole version and the 24 words.
+- **One complete copy is enough.** Recover on another machine from any bucket or disk holding a whole version and the 24 words; an added person also needs their reference line.
 
 Runs on Linux, macOS and FreeBSD. This is young software and no independent review has taken place: keep another backup until you have restored from this one.
 

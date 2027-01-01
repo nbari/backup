@@ -51,9 +51,10 @@ Install it? Type yes to continue:
 ```
 
 The time is the one the backup host recorded when the version completed, not
-one the store gives. Only `yes`, typed on the terminal the mnemonic was asked
-on, installs the catalog; anything else installs nothing and exits with
-status 1. There is no flag that answers for you. What it trusts is written to
+one the store gives. Only `yes`, typed on the terminal that asked for the
+24 recovery words, installs the catalog; anything else installs nothing and exits with
+status 1. No flag says yes for you; only a catalog you named beforehand with
+`--at-least` or `--exactly` (below) is installed without the question. What it trusts is written to
 that terminal right before the question (and to standard output too, unless
 standard output is a terminal, where it is not repeated even when that is
 another terminal than the question's), also with `-q`; what was typed before

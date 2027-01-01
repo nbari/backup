@@ -35,7 +35,7 @@ object reads it and does not write over it. The probe of
 `.tmp/`. A run, a stopped run and the run after it, `verify --repair`,
 `recover` and `restore` all work with that key, and none of them wrote over
 an object or left a delete marker when `scripts/test-s3-protected.sh` ran
-them against RustFS. Packs (32 MiB) are sent as a single-part PUT at the
+them against RustFS. Packs (32 MiB as a rule, 37 MiB at most) are sent as a single-part PUT at the
 default part threshold (a request can still be sent again after a lost
 answer), so that script stops single-part uploads, never a multipart upload
 of a pack.

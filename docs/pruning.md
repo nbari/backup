@@ -126,6 +126,8 @@ even if a clock change gave it an older completion time.
   take no places.
 - `--keep-version VERSION` protects a completed version by number for this
   invocation. Repeat it on every invocation that must protect that version.
+- A version pinned with `backup edit NAME --pin VERSION` stays on every prune
+  until `backup edit NAME --unpin VERSION`, whatever the rules say.
 - `--keep-within DURATION` keeps every version completed at or after the
   cutoff, including future-dated completions. Prune reads the current time
   once. Give a positive integer followed by `s`, `m`, `h`, `d` or `w`.
@@ -278,9 +280,9 @@ prune warns on stderr even with `-q`. The JSON content report includes up to
 For S3, give routine runs permission to put, get and list objects, and to
 list and abort multipart uploads. They need no delete at all: deleting
 their own probes under the temporary prefix is optional, and a
-probe delete refused by an access denial of the key is no error (an
-authentication failure or a missing bucket still is; see
-[A protected S3 bucket](protected-bucket.md) for the exact policy).
+probe delete that fails is no error by itself. What stays there needs a
+lifecycle rule (see [A protected S3 bucket](protected-bucket.md) for the
+exact policy).
 Prune uses each destination's ordinary s3m config by default. On a
 never-versioned bucket or R2 the key needs the routine grants plus archival deletes (`DeleteObjects`, IAM
 `s3:DeleteObject`, including the canary under `packs/` or, at R2,

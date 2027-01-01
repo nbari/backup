@@ -16,11 +16,11 @@ line from an existing phrase. The line is a public key, not a grant.
 words. Check with the person through a separate channel that both are the same,
 and press Ctrl-C if they are not.
 `backup edit NAME --add-recipient LINE` grants **co-owner** authority; it is
-not a command for adding a read-only user.
-A **reader** can open catalogs and restore; a **co-owner** can also authorize
+not a command for adding a read-only user, and no other command adds one yet.
+The format also knows a second role: a **reader** can open catalogs and restore; a **co-owner** can also authorize
 publications in their term. Grant write authority only to someone you trust
 with the backup. These roles are independent of the permissions on a bucket
-or disk. Give a reader storage credentials with read access only.
+or disk.
 
 Access to the stored data is granted per *session*, not by uploading files
 again. Until every required session has a wrap for this recipient and their
