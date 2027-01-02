@@ -68,8 +68,8 @@ dates. An overdue or unknown age gives exit status 1.
   databases, virtual machine images and logs.
 - **A fresh publication is owed.** The catalog may have on record that the
   catalog published at a destination must be replaced by a fresh one: a piece
-  of it was found missing or damaged there, or the local evidence of it was
-  lost. A previously credited seal alone is then insufficient for health. `status` says not ok until the next run or
+  of it was found missing or damaged there, a run found an older copy in its
+  place, or the local evidence of it was lost. A previously credited seal alone is then insufficient for health. `status` says not ok until the next run or
   `verify --repair` publishes a fresh catalog, because what the catalog has on
   record against that copy is enough to doubt it. Either publishes there only
   once it admits the destination: `backup verify NAME` tells whether it is the

@@ -797,7 +797,7 @@ fn destination_reasons(
             // which reads the destination: status does not.
             reasons.push(Reason::Standing(format!(
                 "Catalog at {} to be published afresh: part of the one there is gone or \
-                 damaged (the next run or `verify --repair` publishes a fresh one there once it \
+                 damaged, or a run found an older copy in its place (the next run or `verify --repair` publishes a fresh one there once it \
                  admits the destination; `backup verify {name}` tells what is there). Where that \
                  finds it behind its record, put back what is gone, or add a new, empty \
                  destination and repair: removing this one and adding it again does not help",

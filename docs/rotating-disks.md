@@ -169,7 +169,9 @@ command. A disk that comes back older than the catalog on record (restored
 from an image, an old copy) is refused as rolled back. Removing it and adding
 it again does not change that: its marker is known, and nothing is published
 there below what was there. See [When a destination was rolled
-back](backing-up.md#when-a-destination-was-rolled-back).
+back](backing-up.md#when-a-destination-was-rolled-back). If it was only an old
+copy attached by mistake, `status` says not ok until a run finds the right disk
+there again.
 
 **A restore from one disk alone** needs that disk, the recovery phrase, and a
 catalog: the one on this host, or one recovered from that disk (`backup

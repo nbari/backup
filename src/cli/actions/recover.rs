@@ -405,6 +405,18 @@ fn confirmation_terminal<T: Terminal>(
             let told = holds_newer(&at, trusted.generation, newer);
             let _ = writeln!(console.err, "Warning: {told}");
         }
+        if console.quiet {
+            for witness in &trusted.witnesses {
+                if matches!(witness.seen, Witnessed::OtherTerm { .. }) {
+                    let _ = writeln!(
+                        console.err,
+                        "Warning: {}: {}",
+                        crate::utils::format::escaped_text(&witness.name),
+                        witnessed(&witness.seen, trusted.generation)
+                    );
+                }
+            }
+        }
         return Ok(None);
     }
     if !console.out_is_terminal {
@@ -857,8 +869,16 @@ mod tests {
     #[test]
     fn a_later_writer_term_is_told_to_a_quiet_command() -> Result<()> {
         for purpose in [Purpose::Install, Purpose::Read] {
-            for (later_term, lines) in [(true, 1), (false, 0)] {
-                let mut reached = trusted(false, Vec::new());
+            for (later_term, lines) in [(true, 2), (false, 0)] {
+                let other = Witnessed::OtherTerm {
+                    term: 2,
+                    generation: 7,
+                };
+                let witnesses = later_term.then(|| Witness {
+                    name: "/mnt/b".to_string(),
+                    seen: other,
+                });
+                let mut reached = trusted(false, witnesses.into_iter().collect());
                 reached.newer = Some(Newer {
                     generation: 7,
                     later_term,
@@ -877,6 +897,7 @@ mod tests {
                 assert_eq!(out, b"");
                 assert_eq!(warned.lines().count(), lines, "{warned}");
                 assert_eq!(warned.contains("of a later writer term"), later_term);
+                assert_eq!(warned.contains("Warning: /mnt/b: generation 7"), later_term);
             }
         }
         Ok(())

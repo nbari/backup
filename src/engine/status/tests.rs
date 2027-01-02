@@ -1196,7 +1196,7 @@ async fn a_catalog_to_be_published_afresh_is_not_ok() -> Result<()> {
             format!("Not sealed at destination {dest} (disk {label}): publication owed"),
             format!(
                 "Catalog at destination {dest} (disk {label}) to be published afresh: part of the one \
-                 there is gone or damaged (the next run or `verify --repair` publishes a fresh one \
+                 there is gone or damaged, or a run found an older copy in its place (the next run or `verify --repair` publishes a fresh one \
                  there once it admits the destination; `backup verify t` tells what is there). \
                  Where that finds it behind its record, put back what is gone, or add a new, \
                  empty destination and repair: removing this one and adding it again does not help"
@@ -1527,7 +1527,7 @@ async fn allow_behind_keeps_the_reason_of_a_fresh_publication() -> Result<()> {
     require_fresh(&backup, dest)?;
     let fresh = format!(
         "Catalog at destination {dest} (disk {label}) to be published afresh: part of the one \
-         there is gone or damaged (the next run or `verify --repair` publishes a fresh one there \
+         there is gone or damaged, or a run found an older copy in its place (the next run or `verify --repair` publishes a fresh one there \
          once it admits the destination; `backup verify t` tells what is there). Where that \
          finds it behind its record, put back what is gone, or add a new, empty destination and \
          repair: removing this one and adding it again does not help"

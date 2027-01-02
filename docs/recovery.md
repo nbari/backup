@@ -105,7 +105,8 @@ even with `--generation` or `--exactly`.
 With `--generation`, a newer head at the destination you read from is shown
 before the question, and whether it is of a later writer term: a person may
 have been removed in between, who can still write catalogs of the earlier one.
-Where nothing is asked, that is a warning also with `-q`.
+Where nothing is asked, `-q` still warns of a later writer term, but not of a
+catalog that is only newer.
 With `--exactly`, the report still shows newer heads. First find out which
 host writes this backup now, then take one of the catalogs: recover from that destination (`--from`), or
 take this one with `--generation`, which takes that side knowingly. One that
@@ -208,7 +209,8 @@ at a path, an S3 destination at a target.
 A backup recovered from an older publication restores what that publication
 has. What the next run does where a newer head still is depends on the words.
 Recovery explains this in the installation report and repeats it after
-installation. With `-q`, you see it only if asked to confirm installation.
+installation. With `-q`, you see it only if asked to confirm
+installation; that a later writer term is there is told all the same.
 
 - With the **founding words**, the next run publishes a new writer term from
   this generation, and later recoveries take that one. Nothing is deleted. The
