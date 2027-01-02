@@ -86,10 +86,10 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    /// Whether a read after the listing, answered with `tag`, was of these
-    /// bytes. An object replaced since has another stamp in the next listing.
-    pub(crate) fn read_as(&self, tag: Option<&str>) -> bool {
-        tag.and_then(super::s3::strong_tag) == Some(self.tag.as_str())
+    /// Whether a read after the listing of `len` bytes, answered with `tag`,
+    /// was of these bytes. An object replaced since has another stamp in the next listing.
+    pub(crate) fn read_as(&self, len: u64, tag: Option<&str>) -> bool {
+        self.size == len && tag.and_then(super::s3::strong_tag) == Some(self.tag.as_str())
     }
 }
 

@@ -342,7 +342,8 @@ and spill the rest to a temporary database.
 of a bucket once per pass: while the listing shows the same strong tag, size and
 time (`storage::format1::Stamp`), the head judged then stands (`heads::judged`).
 A change of an old head that a lagging listing hides, or one that can no longer
-be read, so shows only at that head's own turn. Files are read each time; bytes judged before are
+be read, so shows only at that head's own turn, and for a head that a lock or a
+refusal keeps, in the next pass. Files are read each time; bytes judged before are
 not judged again. The tip, both retained heads, invalid names and the head about
 to be deleted are always read. Otherwise each delete would read all the heads
 that are left.

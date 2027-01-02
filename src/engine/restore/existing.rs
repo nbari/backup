@@ -57,9 +57,10 @@ struct Seen {
     /// The files found to be the content, by what they are, each with the
     /// set of names (hard links) of the name it was found under.
     files: HashMap<Inode, Option<LinkKey>>,
-    /// For each set of names looked at, how many of its names lead to each
-    /// file: found once for the whole set.
-    sets: HashMap<LinkKey, HashMap<Inode, i128>>,
+    /// For each set of names looked at, which of its names (by their place
+    /// among the names of the content) lead to each file: found once for the
+    /// whole set.
+    sets: HashMap<LinkKey, HashMap<Inode, Vec<usize>>>,
 }
 
 type LinkKey = (i64, InodeMetadata);
@@ -72,39 +73,76 @@ fn link_key(context: &Context<'_>, entry: &RestoreEntry) -> Option<LinkKey> {
 }
 
 impl Seen {
-    /// How many names a file at the place of `entry`, which is `inode`, has
-    /// when it is as a restore leaves it: those of its set among `names`
-    /// that lead to it, or one for a name of no set. Only the names this
-    /// restore selected count: a name of a set restored again on its own,
-    /// while its other names are in place from a restore of more, has more
-    /// names than these, and is told as existing. Its other names on record
-    /// are not looked up.
-    fn names_of(
+    /// Whether a file with `links` names at the place of `entry`, which is
+    /// `inode`, has the names a restore gives it: those of its set among
+    /// `names` that lead to it, or one for a name of no set. Only the names
+    /// this restore selected count: a name of a set restored again on its
+    /// own, while its other names are in place from a restore of more, has
+    /// more names than these, and is told as existing. Its other names on
+    /// record are not looked up.
+    ///
+    /// The names found at an earlier look are looked up again: one moved away
+    /// since does not count, as the file then has a name that is not of the
+    /// set. One that came since is not known, and the file is left alone. A
+    /// file that lacks names is not looked up again for each of them.
+    fn has_its_names(
         &mut self,
         context: &Context<'_>,
         names: &[RestoreEntry],
         entry: &RestoreEntry,
         inode: Inode,
-    ) -> i128 {
+        links: i128,
+    ) -> bool {
         let Some(group) = link_key(context, entry) else {
-            return 1;
+            return links == 1;
         };
-        let counts = self.sets.entry(group).or_insert_with(|| {
-            let mut counts = HashMap::new();
-            for name in names
-                .iter()
-                .filter(|name| link_key(context, name) == Some(group))
+        // One that cannot be looked at leads to nothing known.
+        let leads_to = |name: &RestoreEntry| {
+            #[cfg(test)]
+            LOOKED_UP.with(|count| count.set(count.get() + 1));
+            place_of(context, &name.path)
+                .and_then(|place| context.output.inode_at(&place))
+                .ok()
+                .flatten()
+        };
+        let all = |found: &[usize]| i128::try_from(found.len()) == Ok(links);
+        if let Some(found) = self.sets.get_mut(&group) {
+            let Some(found) = found.get_mut(&inode).filter(|found| all(found)) else {
+                return false;
+            };
+            found.retain(|&index| {
+                names
+                    .get(index)
+                    .is_some_and(|name| leads_to(name) == Some(inode))
+            });
+            return all(found);
+        }
+        let mut found: HashMap<Inode, Vec<usize>> = HashMap::new();
+        for (index, name) in names.iter().enumerate() {
+            if link_key(context, name) == Some(group)
+                && let Some(at) = leads_to(name)
             {
-                // One that cannot be looked at leads to nothing known.
-                let at =
-                    place_of(context, &name.path).and_then(|place| context.output.inode_at(&place));
-                if let Ok(Some(at)) = at {
-                    *counts.entry(at).or_insert(0) += 1;
-                }
+                found.entry(at).or_default().push(index);
             }
-            counts
-        });
-        counts.get(&inode).copied().unwrap_or(0)
+        }
+        let here = found.get(&inode).is_some_and(|found| all(found));
+        self.sets.insert(group, found);
+        here
+    }
+
+    /// Count the names of the set of `entry` anew at the next look.
+    fn count_anew(&mut self, context: &Context<'_>, entry: &RestoreEntry) {
+        if let Some(group) = link_key(context, entry) {
+            self.sets.remove(&group);
+        }
+    }
+
+    /// Take `inode`, which has other bytes, for none of the set of `entry`:
+    /// it is not read again under its other names.
+    fn is_another(&mut self, context: &Context<'_>, entry: &RestoreEntry, inode: Inode) {
+        if let Some(found) = link_key(context, entry).and_then(|group| self.sets.get_mut(&group)) {
+            found.remove(&inode);
+        }
     }
 }
 
@@ -158,8 +196,14 @@ pub(super) async fn met(context: &Context<'_>, names: &[RestoreEntry]) -> Met {
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Once a file was read, before the look whether it changed meanwhile.
+    /// Once a file was read, before anything is made of what was read.
     pub(super) static AFTER_READ: Box<dyn Fn() -> Result<()> + Send + Sync>;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many names of sets were looked up.
+    pub(super) static LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The looks at a file that changes while it is read. UFS moves the change
@@ -238,12 +282,15 @@ async fn look_once(
         ));
     }
     // What this restore would not have made is not read.
-    let links = if separate {
-        1
-    } else {
-        seen.names_of(context, names, entry, existing.inode())
+    let (inode, links) = (existing.inode(), existing.links());
+    let whole = |seen: &mut Seen| {
+        if separate {
+            links == 1
+        } else {
+            seen.has_its_names(context, names, entry, inode, links)
+        }
     };
-    if existing.links() != links {
+    if !whole(seen) {
         return Ok(Some(Look::Other));
     }
     let (id, key, size) = (entry.hash, context.naming_key.clone(), entry.size);
@@ -252,17 +299,19 @@ async fn look_once(
         (existing, same)
     })
     .await?;
-    if !same.context("cannot read what has its name to compare it with the backup")? {
-        return Ok(Some(Look::Other));
-    }
     #[cfg(test)]
     AFTER_READ.try_with(|hook| hook()).unwrap_or(Ok(()))?;
-    // Changed while it was read, it is not known to be what was read.
-    if !context.output.keep(&existing)? {
+    if !same.context("cannot read what has its name to compare it with the backup")? {
+        seen.is_another(context, entry, inode);
+        return Ok(Some(Look::Other));
+    }
+    // Changed while it was read, it is not known to be what was read. A name
+    // can move without a new change time, so they are looked up as well.
+    if (links > 1 && !whole(seen)) || !context.output.keep(&existing)? {
+        seen.count_anew(context, entry);
         return Ok(None);
     }
-    seen.files
-        .insert(existing.inode(), link_key(context, entry));
+    seen.files.insert(inode, link_key(context, entry));
     outcome.checked += size;
     context
         .notices

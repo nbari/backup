@@ -563,6 +563,168 @@ async fn a_file_whose_change_time_moves_while_it_is_compared_is_looked_at_again(
     Ok(())
 }
 
+/// A name of a set moved away while the file is compared: the file now has a
+/// name that is not of the backup, and the set must not be linked to it.
+#[tokio::test]
+async fn a_name_moved_away_while_its_file_is_compared_is_not_linked_again() -> Result<()> {
+    use crate::engine::restore::existing::AFTER_READ;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let fx = backup(1)?;
+    fx.put("one", b"two names of one file")?;
+    fs::hard_link(fx.src.join("one"), fx.src.join("two"))?;
+    fx.run().await?;
+    let out = fx.out("out");
+    assert!(fx.restore_all(&out).await?.is_complete());
+    let (one, two) = (fx.restored(&out, "one"), fx.restored(&out, "two"));
+    let outside = fx.out("outside");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (count, from, to) = (reads.clone(), two.clone(), outside.clone());
+    let hook = move || -> Result<()> {
+        if count.fetch_add(1, SeqCst) == 0 {
+            fs::rename(&from, &to)?;
+        }
+        Ok(())
+    };
+    let report = AFTER_READ
+        .scope(Box::new(hook), fx.restore_all(&out))
+        .await?;
+    assert!(reads.load(SeqCst) >= 1);
+    assert_eq!(report.existing, [fx.src.join("one")], "{report:?}");
+    let inode = |path: &Path| fs::metadata(path).map(|m| m.ino());
+    assert_eq!(inode(&one)?, inode(&outside)?);
+    assert_ne!(inode(&two)?, inode(&outside)?, "{report:?}");
+    Ok(())
+}
+
+/// The same while another name of the set is compared: the names counted for
+/// that one do not stand for a later one.
+#[tokio::test]
+async fn a_name_moved_away_while_another_of_its_set_is_compared_is_not_linked_again() -> Result<()>
+{
+    use crate::engine::restore::existing::AFTER_READ;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let fx = backup(1)?;
+    fx.put("a", b"three names")?;
+    for name in ["b", "c"] {
+        fs::hard_link(fx.src.join("a"), fx.src.join(name))?;
+    }
+    fx.run().await?;
+    let out = fx.out("out");
+    assert!(fx.restore_all(&out).await?.is_complete());
+    let [a, b, c] = ["a", "b", "c"].map(|name| fx.restored(&out, name));
+    // Other bytes, which only a read tells from the file.
+    let before = fs::metadata(&a)?;
+    fs::remove_file(&a)?;
+    fs::write(&a, b"other bytes")?;
+    fs::set_permissions(&a, before.permissions())?;
+    fs::File::open(&a)?.set_modified(before.modified()?)?;
+    let outside = fx.out("outside");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (count, from, to) = (reads.clone(), c.clone(), outside.clone());
+    let hook = move || -> Result<()> {
+        if count.fetch_add(1, SeqCst) == 0 {
+            fs::rename(&from, &to)?;
+        }
+        Ok(())
+    };
+    let report = AFTER_READ
+        .scope(Box::new(hook), fx.restore_all(&out))
+        .await?;
+    assert_eq!(reads.load(SeqCst), 1, "{report:?}");
+    assert_eq!(
+        report.existing,
+        [fx.src.join("a"), fx.src.join("b")],
+        "{report:?}"
+    );
+    let inode = |path: &Path| fs::metadata(path).map(|m| m.ino());
+    assert_eq!(inode(&b)?, inode(&outside)?);
+    assert_ne!(inode(&c)?, inode(&outside)?, "{report:?}");
+    assert_eq!(fs::read(&c)?, b"three names");
+    Ok(())
+}
+
+/// A name of the set made while the file is compared is found by the next look.
+#[tokio::test]
+async fn a_name_made_while_its_file_is_compared_is_counted() -> Result<()> {
+    use crate::engine::restore::existing::AFTER_READ;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let fx = backup(1)?;
+    fx.put("one", b"two names of one file")?;
+    fs::hard_link(fx.src.join("one"), fx.src.join("two"))?;
+    fx.run().await?;
+    let out = fx.out("out");
+    assert!(fx.restore_all(&out).await?.is_complete());
+    let (one, two) = (fx.restored(&out, "one"), fx.restored(&out, "two"));
+    fs::remove_file(&two)?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let hook = move || -> Result<()> {
+        if count.fetch_add(1, SeqCst) == 0 {
+            fs::hard_link(&one, &two)?;
+        }
+        Ok(())
+    };
+    let report = AFTER_READ
+        .scope(Box::new(hook), fx.restore_all(&out))
+        .await?;
+    assert_eq!(reads.load(SeqCst), 2, "{report:?}");
+    assert!(report.is_complete(), "{report:?}");
+    Ok(())
+}
+
+/// A set of many names is read once at most, and its names are not looked up
+/// again for each of them, also when it is not as restored.
+#[tokio::test]
+async fn a_set_that_is_left_alone_is_looked_up_once() -> Result<()> {
+    use crate::engine::restore::existing::{AFTER_READ, LOOKED_UP};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    const NAMES: usize = 20;
+    let fx = backup(1)?;
+    fx.put("00", b"many names")?;
+    for name in 1..NAMES {
+        fs::hard_link(fx.src.join("00"), fx.src.join(format!("{name:02}")))?;
+    }
+    fx.run().await?;
+    let out = fx.out("out");
+    assert!(fx.restore_all(&out).await?.is_complete());
+    let first = fx.restored(&out, "00");
+    // As restored (looked up again once it was read), then with other bytes,
+    // then with a name of another place.
+    for (case, left, read, looked_up) in [
+        ("whole", 0, 1, 2 * NAMES),
+        ("bytes", NAMES, 1, NAMES),
+        ("names", NAMES, 0, NAMES),
+    ] {
+        match case {
+            "bytes" => {
+                let time = fs::metadata(&first)?.modified()?;
+                fs::write(&first, b"other byte")?;
+                fs::File::open(&first)?.set_modified(time)?;
+            }
+            "names" => fs::hard_link(&first, fx.out("outside"))?,
+            _ => {}
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let hook = move || -> Result<()> {
+            count.fetch_add(1, SeqCst);
+            Ok(())
+        };
+        LOOKED_UP.set(0);
+        let report = AFTER_READ
+            .scope(Box::new(hook), fx.restore_all(&out))
+            .await?;
+        assert_eq!(report.existing.len(), left, "{case}: {report:?}");
+        assert_eq!(reads.load(SeqCst), read, "{case}");
+        assert_eq!(LOOKED_UP.get(), looked_up, "{case}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_restore_stopped_anywhere_and_run_again_is_one_never_stopped() -> Result<()> {
     let (fx, names) = stoppable().await?;

@@ -139,6 +139,7 @@ two.
 
 `prune --keep-last 1` removes all versions but one here. For each old catalog it
 sends about 15 requests, among them four listings of the catalogs that are left.
+A bucket with versioning takes more.
 At this local server a listing takes longer the more there are.
 
 ## Measure it yourself

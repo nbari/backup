@@ -190,7 +190,7 @@ async fn look_at(
     let mut tag = None;
     let head = read_tagged(catalog, dest, store, &entry.path, marker, writer, &mut tag).await?;
     if let Some(head) = head.filter(|_| old) {
-        let stamp = stamp.filter(|stamp| stamp.read_as(tag.as_deref()));
+        let stamp = stamp.filter(|stamp| stamp.read_as(head::HEAD_LEN as u64, tag.as_deref()));
         super::heads::remember(dest.id, &entry.path, stamp.cloned(), head);
     }
     Ok(head)
