@@ -27,7 +27,8 @@ Unsupported formats are refused before the catalog or destination is changed.
 | `-q`, `--quiet` | off | Leaves out progress and summary output. Errors and the exit status stay. |
 | `-h`, `--help` | | `-h` prints a summary. `--help` prints more where a command has more to say. |
 
-`backup -V` prints the version, `backup --version` more about the build, and
+`backup -V` prints the version, `backup --version` also the commit and date
+where the build knows them, and
 `backup help COMMAND` the help of a command.
 
 A **destination** is a path (`/mnt/disk/mybackup`) or an S3 target
@@ -51,7 +52,8 @@ A **duration** is a positive whole number and a unit: `s`, `m`, `h`, `d` or
 
 ## backup new
 
-Makes a backup and prints its **24 recovery words once**. Write them down and
+Makes a backup and prints its **24 recovery words** this one time: in one line
+to enter them, and numbered to check what you wrote down. Write them down and
 keep them off this machine. Every version is kept and storage grows.
 
 ```sh
@@ -91,7 +93,7 @@ backup edit mybackup -t s3://aws/my-bucket/backups
 | `--rm-id NUMBER` | | Removes a destination by its number, for one that is shown without its target. Repeatable. |
 | `--s3-retention TARGET MODE DAYS` | as it was | Sets the Object Lock retention of new backup objects there, as for `new`. |
 | `--clear-s3-retention TARGET` | | Goes back to the bucket's own retention for new objects. It changes no setting of the bucket. Repeatable. |
-| `--size-limit DESTINATION BYTES` | as it was | Save a warning limit for a destination number from `status`. Accepts bytes or a `K`, `M`, `G`, or `T` suffix (powers of 1024). Run and status warn when recorded storage reaches 80% of the limit. |
+| `--size-limit DESTINATION BYTES` | as it was | Save a warning limit for a destination number from `status`. Accepts bytes or a `K`, `M`, `G`, or `T` suffix (powers of 1024). Run and status warn when recorded storage reaches 80% of the limit; `show` and `status` tell the limit. |
 | `--clear-size-limit DESTINATION` | | Remove the stored warning limit for the destination number. |
 | `--label VERSION TEXT` | | Set a unique version label of at most 200 bytes without control characters. Empty text clears it. |
 | `--pin VERSION` | | Keep this completed version when pruning. |
@@ -459,7 +461,7 @@ backup recipient --new
 
 | Option | Default | What it does |
 |---|---|---|
-| `--new` | off | Makes 24 new words and prints them once, then the line. Without it, the command asks for words you already have. |
+| `--new` | off | Makes 24 new words and prints them this one time, in one line and numbered, then the line. Without it, the command asks for words you already have. |
 
 To add someone:
 

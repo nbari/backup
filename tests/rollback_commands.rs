@@ -2,6 +2,9 @@
 //! These commands must roll back the original catalog in place.
 #[path = "rollback_commands/crash.rs"]
 mod crash;
+#[path = "common/secret.rs"]
+mod secret;
+
 #[path = "rollback_commands/loss.rs"]
 mod loss;
 #[path = "rollback_commands/terminal.rs"]
@@ -32,13 +35,7 @@ fn command(cfg: &Path, args: &[&str]) -> Command {
 
 fn success(cmd: &mut Command) -> Result<String> {
     let out = cmd.output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "{cmd:?}: {}\n{}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
+    anyhow::ensure!(out.status.success(), "{cmd:?}: {}", secret::shown(&out));
     Ok(String::from_utf8(out.stdout)?)
 }
 

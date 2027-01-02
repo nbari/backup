@@ -104,13 +104,19 @@ mod tests {
             lines.next(),
             Some(format!("Fingerprint: {}", public_key.fingerprint()).as_str())
         );
-        assert_eq!(lines.next(), Some(ADVICE));
+        assert!(
+            lines.next() == Some(ADVICE),
+            "the advice is not the third line"
+        );
         assert!(!out.contains("legal"));
 
         // Quiet: the line alone.
         let mut quiet = Vec::new();
         handle_to(false, true, &mut quiet, given(PHRASE))?;
-        assert_eq!(String::from_utf8(quiet)?, format!("{line}\n"));
+        assert!(
+            String::from_utf8(quiet)? == format!("{line}\n"),
+            "more than the line was printed"
+        );
         Ok(())
     }
 
@@ -125,6 +131,10 @@ mod tests {
             .find_map(|line| line.strip_prefix("[ ")?.strip_suffix(" ]"))
             .ok_or_else(|| anyhow!("no phrase printed"))?;
         assert_eq!(phrase.split_whitespace().count(), 24);
+        assert!(
+            crate::cli::actions::new::tests::numbers(&out, phrase),
+            "the numbered list is not the phrase"
+        );
         assert!(out.contains("You need them to use this recipient's access."));
         assert!(!out.contains("this backup"));
         let public_key = Root::from_words(parse_phrase(phrase)?)?.recipient_key()?;
@@ -150,6 +160,6 @@ mod tests {
             )),
             "a phrase that is not one was taken"
         );
-        assert_eq!(out, b"");
+        assert!(out.is_empty(), "something was printed");
     }
 }

@@ -91,6 +91,8 @@ fn handle_to<W: Write>(
     Ok(())
 }
 
+/// Print the words twice: in one line to enter them, and numbered, four in a
+/// row, to write them down and to check what was written.
 pub(crate) fn print_recovery_phrase(
     out: &mut impl Write,
     recovery_phrase: &str,
@@ -98,12 +100,22 @@ pub(crate) fn print_recovery_phrase(
 ) -> std::io::Result<()> {
     writeln!(out, "Your recovery phrase is:\n")?;
     writeln!(out, "[ {recovery_phrase} ]\n")?;
-    writeln!(out, "{advice}")?;
+    let words: Vec<&str> = recovery_phrase.split_whitespace().collect();
+    for (row, words) in words.chunks(4).enumerate() {
+        for (column, word) in words.iter().enumerate() {
+            let gap = if column == 0 { "" } else { "  " };
+            // No word of the list is longer than eight letters.
+            let width = if column + 1 == words.len() { 0 } else { 8 };
+            write!(out, "{gap}{:2}. {word:width$}", row * 4 + column + 1)?;
+        }
+        writeln!(out)?;
+    }
+    writeln!(out, "\n{advice}")?;
     out.flush()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{db::sqlite::SqliteCatalog, engine::testing::TempRoot};
 
@@ -118,6 +130,51 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
         }
+    }
+
+    /// Whether the numbered list shows exactly the words of `phrase`, in order
+    /// and aligned. A failed assertion must not print a phrase, so this tells
+    /// yes or no only.
+    pub(crate) fn numbers(shown: &str, phrase: &str) -> bool {
+        let rows: Vec<&str> = shown
+            .lines()
+            .filter(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            .collect();
+        let words: Vec<&str> = phrase.split(' ').collect();
+        words.len() == 24
+            && rows.len() == 6
+            && rows
+                .iter()
+                .zip(words.chunks(4))
+                .enumerate()
+                .all(|(row, (line, words))| {
+                    let cells = words.iter().enumerate().all(|(column, word)| {
+                        let cell = format!("{:2}. {word}", row * 4 + column + 1);
+                        line.get(column * 14..)
+                            .and_then(|rest| rest.strip_prefix(cell.as_str()))
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                    });
+                    cells && line.split_ascii_whitespace().count() == 8 && !line.ends_with(' ')
+                })
+    }
+
+    #[test]
+    fn the_numbered_list_lines_up_for_short_and_long_words() -> Result<()> {
+        let words: Vec<&str> = ["add", "absolute", "able", "about"].repeat(6);
+        let phrase = words.join(" ");
+        let mut out = Vec::new();
+        print_recovery_phrase(&mut out, &phrase, "advice")?;
+        let shown = String::from_utf8(out)?;
+        assert!(
+            shown.contains("\n\n 1. add        2. absolute   3. able       4. about\n 5. add ")
+        );
+        assert!(shown.contains("24. about\n\nadvice\n"));
+        assert!(numbers(&shown, &phrase));
+        assert!(!numbers(
+            &shown.replace(" 2. absolute", " 2. able    "),
+            &phrase
+        ));
+        Ok(())
     }
 
     fn new(cfg: &std::path::Path) -> Action {
@@ -200,7 +257,10 @@ mod tests {
             .ok_or_else(|| anyhow!("missing phrase"))?;
         assert_eq!(phrase.split_ascii_whitespace().count(), 24);
         assert_eq!(shown.matches(phrase).count(), 1);
-        assert!(!shown.contains(" 1. "));
+        assert!(
+            numbers(&shown, phrase),
+            "the numbered list is not the phrase"
+        );
         assert!(shown.contains("Backup reference: backup-ref-1"));
         assert!(shown.contains("Your recovery phrase is"));
         assert!(shown.contains("keep them off this machine"));

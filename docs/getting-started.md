@@ -5,7 +5,7 @@ See the [overview](../README.md) and the [command reference](commands.md).
 
 ## Quick start
 
-**Write down the 24 words `backup new` prints and keep them off this machine.**
+**Write down the 24 words `backup new` prints, with their numbers, and keep them off this machine.**
 Every restore of file contents needs a recipient's phrase; the configuration
 directory alone cannot open the backup's files, but it lets you read file names
 and history and lets scheduled backups continue without the words. With the
@@ -27,7 +27,7 @@ not for protecting files from disk failure.
 At recovery, enter the words you wrote down, check the version, and type `yes`.
 Enter the words again at restore. `run` stores the version and reports whether
 it can be recovered from the destination alone; `status` shows what is on record
-without opening a destination; `verify --deep` reads and checks the stored
+and the free space of a disk, and checks no stored copy; `verify --deep` reads and checks the stored
 copies. `recover` + `restore` + `cmp` test the words and the selected file
 without using the original catalog (`cmp` is silent if the bytes match).
 

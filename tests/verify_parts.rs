@@ -1,3 +1,6 @@
+#[path = "common/secret.rs"]
+mod secret;
+
 use anyhow::{Context, Result, ensure};
 use backup::storage::PackHash;
 use std::{
@@ -15,7 +18,8 @@ fn command(config: &Path) -> Command {
 fn check_output(output: &Output, status: i32) -> Result<String> {
     ensure!(
         output.status.code() == Some(status),
-        "expected status {status}, got {output:?}"
+        "expected status {status}, got {}",
+        secret::shown(output)
     );
     Ok(String::from_utf8(output.stdout.clone())?)
 }
