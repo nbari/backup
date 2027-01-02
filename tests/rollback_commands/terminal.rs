@@ -21,7 +21,14 @@ const BEFORE_PROMPT: usize = 1024;
 /// The final drain starts no read once the output read so far reaches this.
 const KEPT: usize = 1 << 20;
 
+/// FreeBSD's `openpty` takes the name of the terminal from a buffer that all
+/// threads share: two tests at once could get the same one.
+static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn terminal() -> io::Result<(File, File)> {
+    let _one = OPENING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut main, mut slave) = (-1, -1);
     // SAFETY: openpty initializes both descriptors on success. No terminal
     // name, initial size or termios is requested.
