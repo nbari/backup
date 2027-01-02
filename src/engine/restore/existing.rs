@@ -5,7 +5,7 @@
 //! What has the name of a file is the file only when it is a regular file
 //! of the length on record, with the owner, group, mode and time a restore
 //! gives it, and as many names as its set of names (hard links) on record
-//! has that lead to it (one for a file of no set); it is then read once,
+//! has that lead to it (one for a file of no set); it is then read, again if it changes meanwhile,
 //! from a descriptor opened without following a link, and checked by the
 //! keyed digest a staged file passes before it is published. A restore gives
 //! a file its attributes before it puts it in place, so a file a restore
@@ -156,9 +156,17 @@ pub(super) async fn met(context: &Context<'_>, names: &[RestoreEntry]) -> Met {
     }
 }
 
-/// What has the place of `entry`, one of `names`. A file as a restore leaves
-/// it is compared with its content, unless it is a file found to be it under
-/// another name.
+#[cfg(test)]
+tokio::task_local! {
+    /// Once a file was read, before the look whether it changed meanwhile.
+    pub(super) static AFTER_READ: Box<dyn Fn() -> Result<()> + Send + Sync>;
+}
+
+/// The looks at a file that changes while it is read. UFS moves the change
+/// time of a file by itself, a while after a stopped restore put it in place.
+const LOOKS: usize = 3;
+
+/// What has the place of `entry`, one of `names`.
 async fn look(
     context: &Context<'_>,
     names: &[RestoreEntry],
@@ -166,10 +174,28 @@ async fn look(
     seen: &mut Seen,
     outcome: &mut ContentOutcome,
 ) -> Result<Look> {
+    for _ in 0..LOOKS {
+        if let Some(found) = look_once(context, names, entry, seen, outcome).await? {
+            return Ok(found);
+        }
+    }
+    Ok(Look::Other)
+}
+
+/// One look. A file as a restore leaves it is compared with its content,
+/// unless it is a file found to be it under another name. None for one that
+/// changed while it was read.
+async fn look_once(
+    context: &Context<'_>,
+    names: &[RestoreEntry],
+    entry: &RestoreEntry,
+    seen: &mut Seen,
+    outcome: &mut ContentOutcome,
+) -> Result<Option<Look>> {
     let place = place_of(context, &entry.path)?;
     let existing = match context.output.examine(&place, entry.size)? {
-        Examined::Missing => return Ok(Look::Missing),
-        Examined::Other => return Ok(Look::Other),
+        Examined::Missing => return Ok(Some(Look::Missing)),
+        Examined::Other => return Ok(Some(Look::Other)),
         Examined::File(existing) => existing,
     };
     let metadata = context.existing_metadata(entry, existing.file()).await?;
@@ -183,7 +209,7 @@ async fn look(
     }
     if !same || problems.differs() {
         context.notices.note(&entry.path, problems.left_alone());
-        return Ok(Look::Other);
+        return Ok(Some(Look::Other));
     }
     let separate =
         metadata.late_file_acl() || super::metadata::file_denies_delete(existing.file().as_fd());
@@ -196,7 +222,7 @@ async fn look(
     if let Some(set) = seen.files.get(&existing.inode()) {
         // One file under two names: as on record only for two names of a
         // set. Files of their own on record are not one file.
-        return Ok(
+        return Ok(Some(
             if !separate && set.is_some() && *set == link_key(context, entry) {
                 context
                     .notices
@@ -209,7 +235,7 @@ async fn look(
             } else {
                 Look::Other
             },
-        );
+        ));
     }
     // What this restore would not have made is not read.
     let links = if separate {
@@ -218,7 +244,7 @@ async fn look(
         seen.names_of(context, names, entry, existing.inode())
     };
     if existing.links() != links {
-        return Ok(Look::Other);
+        return Ok(Some(Look::Other));
     }
     let (id, key, size) = (entry.hash, context.naming_key.clone(), entry.size);
     let (existing, same) = tokio::task::spawn_blocking(move || {
@@ -227,11 +253,13 @@ async fn look(
     })
     .await?;
     if !same.context("cannot read what has its name to compare it with the backup")? {
-        return Ok(Look::Other);
+        return Ok(Some(Look::Other));
     }
+    #[cfg(test)]
+    AFTER_READ.try_with(|hook| hook()).unwrap_or(Ok(()))?;
     // Changed while it was read, it is not known to be what was read.
     if !context.output.keep(&existing)? {
-        return Ok(Look::Other);
+        return Ok(None);
     }
     seen.files
         .insert(existing.inode(), link_key(context, entry));
@@ -239,11 +267,11 @@ async fn look(
     context
         .notices
         .note_unapplied(&entry.path, metadata.unapplied(problems));
-    Ok(Look::File {
+    Ok(Some(Look::File {
         existing: Arc::from(existing),
         linked: false,
         problems,
-    })
+    }))
 }
 
 /// A content whose name `seed` was found to be the file on record.

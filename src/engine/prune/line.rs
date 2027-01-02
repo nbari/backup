@@ -541,8 +541,8 @@ fn oldest_kept(catalog: &SqliteCatalog, dest: i64, floor: u64) -> Result<u64> {
     Ok(pair.iter().fold(floor, |old, (kept, _)| old.min(*kept)))
 }
 
-/// Judge every name under `heads/`, and read what this pass has not: the only way a prune looks at the
-/// heads of a destination. Whatever the caller looks for, a head below the
+/// Judge every name under `heads/`, as `look_at` reads them: the only way a
+/// prune looks at the heads of a destination. Whatever the caller looks for, a head below the
 /// floor that is not on the recorded line is refused here. What stops this
 /// destination alone is told only at the end, so that it cannot hide a
 /// disputed writer.

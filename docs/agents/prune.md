@@ -341,8 +341,8 @@ and spill the rest to a temporary database.
 `line::scan` judges every name under `heads/` each time, but reads an old head
 of a bucket once per pass: while the listing shows the same strong tag, size and
 time (`storage::format1::Stamp`), the head judged then stands (`heads::judged`).
-A bucket whose listing lags behind its reads can so show a change of an old head
-only at that head's own turn. Files are read each time; bytes judged before are
+A change of an old head that a lagging listing hides, or one that can no longer
+be read, so shows only at that head's own turn. Files are read each time; bytes judged before are
 not judged again. The tip, both retained heads, invalid names and the head about
 to be deleted are always read. Otherwise each delete would read all the heads
 that are left.

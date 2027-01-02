@@ -28,7 +28,7 @@ fn head_keys(backup: &Backup) -> Result<Vec<String>> {
 /// year of daily versions sent more than 60,000 requests for the heads alone.
 #[tokio::test]
 async fn more_old_heads_do_not_mean_more_reads_of_each() -> Result<()> {
-    let (mut most, mut tips) = (Vec::new(), Vec::new());
+    let (mut most, mut witnesses) = (Vec::new(), Vec::new());
     for old in [4, 12] {
         let backup = with_old_heads(old).await?;
         let kept = newest_pair(&backup)?;
@@ -47,26 +47,31 @@ async fn more_old_heads_do_not_mean_more_reads_of_each() -> Result<()> {
         backup.prune(None, 0).await.0?;
         assert_eq!(head_keys(&backup)?.len(), 2, "the old heads are gone");
         let reads = reads.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-        let old = |key: &String| !kept.iter().any(|g| key.ends_with(&format!("{g:020}")));
+        let of =
+            |key: &String, heads: &[u64]| heads.iter().any(|g| key.ends_with(&format!("{g:020}")));
         most.push(
             reads
                 .iter()
-                .filter(|(key, _)| old(key))
+                .filter(|(key, _)| !of(key, &kept))
                 .map(|(_, n)| *n)
                 .max(),
         );
-        tips.push(
+        // The search for the newest head reads the tip, but not this one.
+        let witness = kept.iter().copied().min().context("older witness")?;
+        witnesses.push(
             reads
                 .iter()
-                .filter(|(key, _)| !old(key))
-                .map(|(_, n)| *n)
-                .max(),
+                .find(|(key, _)| of(key, &[witness]))
+                .map(|(_, n)| *n),
         );
     }
     assert!(most.iter().all(Option::is_some), "no old head was read");
     assert_eq!(most.first(), most.last(), "reads of one old head: {most:?}");
     // What is kept is read at each delete all the same.
-    assert!(tips.first() < tips.last(), "reads of the tip: {tips:?}");
+    assert!(
+        witnesses.first() < witnesses.last(),
+        "reads of the older witness: {witnesses:?}"
+    );
     Ok(())
 }
 
@@ -101,5 +106,45 @@ async fn an_old_head_that_changes_between_two_deletes_stops_the_rest() -> Result
     let left = head_keys(&backup)?;
     assert!(left.contains(&last), "the changed head was deleted");
     assert_eq!(left.len(), keys.len() - 1, "deletes went on: {left:?}");
+    Ok(())
+}
+
+/// A disk shows no stamp: the file is read at each look, and other bytes are
+/// judged anew.
+#[tokio::test]
+async fn an_old_head_that_changes_on_a_disk_stops_the_rest() -> Result<()> {
+    let backup = Backup::new(&[false])?;
+    backup.history().await?;
+    while newest_pair(&backup)?.into_iter().max().context("tip")? < 8 {
+        backup.run().await?;
+    }
+    let before = head_files(&backup, 0)?;
+    let namespace = namespace_dir(backup.disk()?)?;
+    let name =
+        |n| -> Result<_> { Ok(namespace.join(testing::name(&backup.catalog()?, n)?.to_string())) };
+    let (first, last) = (name(1)?, name(6)?);
+    let (victim, seen) = (last.clone(), Arc::new(AtomicBool::new(false)));
+    let changed = seen.clone();
+    let (result, summary) = HOOK
+        .scope(
+            Box::new(move |at| {
+                if at == Point::BeforeHeadNames && !first.exists() && !changed.swap(true, Relaxed) {
+                    let mut bytes = fs::read(&victim)?;
+                    *bytes.last_mut().context("empty head")? ^= 1;
+                    fs::write(&victim, bytes)?;
+                }
+                Ok(())
+            }),
+            backup.prune(None, 0),
+        )
+        .await;
+    assert!(seen.load(Relaxed), "the first old head was not deleted");
+    assert!(result.is_err(), "{summary:?}");
+    assert!(last.exists(), "the changed head was deleted");
+    assert_eq!(
+        head_files(&backup, 0)?.len(),
+        before.len() - 1,
+        "deletes went on"
+    );
     Ok(())
 }

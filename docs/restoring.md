@@ -227,7 +227,7 @@ above the selection does not).
   link, with `O_NONBLOCK` so that a pipe does not make it wait, without
   taking a terminal), and checked to be that same regular file (what took
   its name in between, unless it is a link, is opened before it is
-  refused); it is read once and compared with the backup by the same keyed
+  refused); it is read, again up to twice if it changes meanwhile, and compared with the backup by the same keyed
   digest a restored file passes before it is put in place. When it matches, nothing is fetched for
   it and nothing of it is changed. Anything else (another length, mode, time,
   owner, attributes, ACL or number of names, or other bytes) is left alone, not read when its

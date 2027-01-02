@@ -95,7 +95,8 @@ when it already is what the restore would have made there
 (`restore::existing`, `as_restored`, the time to the nanosecond): its
 attributes as a restore gives them and, for a file, its number of names
 those of its set among the selected names that lead to it, then its
-content read once from a descriptor opened (by name, without following a
+content read (again, `LOOKS`, if it changes meanwhile: UFS moves a change time
+by itself) from a descriptor opened (by name, without following a
 link, with `O_NONBLOCK`, without taking a terminal) and checked to be the
 regular file looked at, and compared by the keyed digest
 (`Output::examine`, `Output::keep`); it is used for the other names of its

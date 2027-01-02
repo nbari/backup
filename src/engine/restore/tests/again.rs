@@ -511,6 +511,58 @@ async fn interrupted_restore_syncs_names_when_it_completes_on_retry() -> Result<
     Ok(())
 }
 
+/// The change time of a restored file can move by itself while the next restore
+/// compares it. One that goes on changing is left alone.
+#[tokio::test]
+async fn a_file_whose_change_time_moves_while_it_is_compared_is_looked_at_again() -> Result<()> {
+    use crate::engine::restore::existing::AFTER_READ;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let fx = backed_up(&[("file", b"file")], 1).await?;
+    let out = fx.out("out");
+    assert!(fx.restore_all(&out).await?.is_complete());
+    let file = fx.restored(&out, "file");
+    for (moves, looks) in [(0, 1), (1, 2), (2, 3), (usize::MAX, 3)] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (count, file) = (reads.clone(), file.clone());
+        let hook = move || -> Result<()> {
+            if count.fetch_add(1, SeqCst) < moves {
+                let before = fs::metadata(&file)?;
+                // Of the clock of the filesystem, which has its own steps.
+                while (before.ctime(), before.ctime_nsec())
+                    == fs::metadata(&file).map(|m| (m.ctime(), m.ctime_nsec()))?
+                {
+                    fs::set_permissions(&file, before.permissions())?;
+                }
+            }
+            Ok(())
+        };
+        let report = AFTER_READ
+            .scope(Box::new(hook), fx.restore_all(&out))
+            .await?;
+        assert_eq!(reads.load(SeqCst), looks, "{moves}");
+        assert_eq!(report.is_complete(), moves < 3, "{moves}: {report:?}");
+        assert_eq!(report.already, usize::from(moves < 3), "{moves}");
+    }
+    // Other bytes with the same length, mode and time are not the file.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (count, there) = (reads.clone(), file.clone());
+    let hook = move || -> Result<()> {
+        if count.fetch_add(1, SeqCst) == 0 {
+            let time = fs::metadata(&there)?.modified()?;
+            fs::write(&there, b"diff")?;
+            fs::File::open(&there)?.set_modified(time)?;
+        }
+        Ok(())
+    };
+    let report = AFTER_READ
+        .scope(Box::new(hook), fx.restore_all(&out))
+        .await?;
+    assert_eq!(report.existing, [fx.src.join("file")], "{report:?}");
+    assert_eq!(fs::read(&file)?, b"diff");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_restore_stopped_anywhere_and_run_again_is_one_never_stopped() -> Result<()> {
     let (fx, names) = stoppable().await?;
