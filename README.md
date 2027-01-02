@@ -1,7 +1,7 @@
 # backup
 
 [![Test & Build](https://github.com/backup-sh/backup/actions/workflows/build.yml/badge.svg)](https://github.com/backup-sh/backup/actions/workflows/build.yml)
-[![codecov](https://codecov.io/gh/backup-sh/backup/branch/sandbox/graph/badge.svg?token=RGPKB4U8MQ)](https://codecov.io/gh/backup-sh/backup)
+[![codecov](https://codecov.io/gh/backup-sh/backup/graph/badge.svg?token=RGPKB4U8MQ)](https://codecov.io/gh/backup-sh/backup)
 [![Crates.io](https://img.shields.io/crates/v/backup.svg)](https://crates.io/crates/backup)
 [![Latest Release](https://img.shields.io/github/v/release/backup-sh/backup)](https://github.com/backup-sh/backup/releases)
 [![License](https://img.shields.io/crates/l/backup.svg)](LICENSE)
