@@ -360,6 +360,9 @@ async fn run_reporting(
     }
     if let Some(result) = &mut report {
         warn_capacity(&name, &mut result.destinations, s3_limits);
+        for warning in &result.size_limit_warnings {
+            let _ = writeln!(std::io::stderr(), "Warning: {warning}");
+        }
         report_scan(
             out,
             &name,
@@ -779,6 +782,8 @@ struct JsonRun<'a> {
     reasons: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    size_limit_warnings: &'a [String],
     version: Option<i64>,
     changed: Option<bool>,
     started_at: String,
@@ -852,6 +857,7 @@ fn json_report<'a>(
         finished,
         reasons: json_reasons(report, finished, needs_seal, strict, outcome),
         warnings,
+        size_limit_warnings: &report.size_limit_warnings,
         version: report.completed_at.map(|_| report.version),
         changed: report.completed_at.map(|_| report.changes.any),
         started_at: time(started)?,

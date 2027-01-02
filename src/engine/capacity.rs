@@ -189,30 +189,58 @@ pub(crate) fn limits(
     (limits, warnings)
 }
 
-pub(crate) fn configured_limit_warnings(
-    catalog: &crate::db::sqlite::SqliteCatalog,
-) -> anyhow::Result<Vec<String>> {
-    let limits = catalog.size_limits()?;
-    if limits.is_empty() {
-        return Ok(Vec::new());
+/// The limit saved for a destination with `edit --size-limit`, which only
+/// warns, and what is on record there.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(crate) struct SizeLimit {
+    pub(crate) bytes: u64,
+    pub(crate) used_bytes: u64,
+}
+
+impl SizeLimit {
+    pub(crate) fn text(self) -> String {
+        format!(
+            "{} ({} on record)",
+            BinaryBytes(self.bytes),
+            BinaryBytes(self.used_bytes)
+        )
     }
-    let destinations = catalog.destinations()?;
+
+    fn is_near(self) -> bool {
+        self.used_bytes >= self.bytes - self.bytes / 5
+    }
+}
+
+/// The saved limits by destination, and the warnings of those that are near
+/// or reached.
+pub(crate) fn configured_limits(
+    saved: anyhow::Result<Vec<crate::db::sqlite::SavedLimit>>,
+) -> (BTreeMap<i64, SizeLimit>, Vec<String>) {
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(err) => {
+            let warning = format!("Could not check configured destination size limits ({err:#})");
+            return (BTreeMap::new(), vec![warning]);
+        }
+    };
+    let mut limits = BTreeMap::new();
     let mut warnings = Vec::new();
-    for (id, limit) in limits {
-        let Some(destination) = destinations.iter().find(|site| site.id == id) else {
-            continue;
+    for site in saved {
+        let limit = SizeLimit {
+            bytes: site.bytes,
+            used_bytes: site.used_bytes,
         };
-        let used = catalog.known_s3_bytes(id, destination.ident.is_some())?;
-        if used >= limit - limit / 5 {
+        if limit.is_near() {
             warnings.push(format!(
                 "{} has {} of its {} size limit on record",
-                destination.display_label(),
-                BinaryBytes(used),
-                BinaryBytes(limit),
+                site.label,
+                BinaryBytes(limit.used_bytes),
+                BinaryBytes(limit.bytes),
             ));
         }
+        limits.insert(site.dest_id, limit);
     }
-    Ok(warnings)
+    (limits, warnings)
 }
 
 pub(crate) type DiskSpaces = BTreeMap<i64, DiskSpace>;

@@ -73,8 +73,9 @@ dates. An overdue or unknown age gives exit status 1.
   `verify --repair` publishes a fresh catalog, because what the catalog has on
   record against that copy is enough to doubt it. Either publishes there only
   once it admits the destination: `backup verify NAME` tells whether it is the
-  one on record. Every call says so again
-  until a fresh publication there is acknowledged.
+  one on record. Where it was rolled back, no command publishes there: see
+  [the two ways on](backing-up.md#when-a-destination-was-rolled-back). Every
+  call says so again until a fresh publication there is acknowledged.
 - **The latest version includes accepted losses.** See `given_up_paths` below.
   `--allow-behind` does not waive this reason.
 - **The clock is behind.** A latest version dated more than five minutes ahead
@@ -322,12 +323,13 @@ meaning while `schema` is 3. Unknown or inapplicable values are generally
 | `enrolled` | Its marker identity is on record (an S3 destination that never was holds no records). |
 | `latest_held_version`, `latest_sealed_version` | The newest completed version it holds all the data of, and the newest sealed there. |
 | `holds_latest`, `sealed_latest` | Whether it holds the latest version, and whether that is sealed there. |
-| `owed_chunks`, `owed_bytes` | Chunks of the latest version with no counted copy there, and their size: `0` where it holds the version; `null` with no version, and at a destination that is detached or was never enrolled, where they are not counted (it holds no records), also when a holding of the version is on record there. |
+| `owed_chunks`, `owed_bytes` | Chunks of the latest version with no counted copy there, and their size: `0` where it holds the version; `null` with no version, and at a destination that is detached or was never enrolled, where they are not counted. |
 | `held_chunks`, `held_bytes` | Chunks of the latest version it has: counted only at an enrolled destination that does not hold the version, `null` otherwise. |
 | `packs` | Counted pack copies there (`count`, stored `bytes`). |
 | `unconfirmed_writes`, `conflicts` | Pack writes on record and not confirmed, and those that found another object at the pack's name. |
 | `oldest_full_read_unix`, `packs_never_read` | Oldest recorded full read among counted pack copies (Unix seconds or null), and number without a full read on record. |
 | `read_age` | Only with `--max-read-age`: `seconds` is the greatest age since a full read, counting never-read copies from storage. `limit_seconds` is the limit and `ok` says whether this destination passes. With no packs, `seconds` is null and the check passes. If a never-read copy has no storage date (for example after recovery), `seconds` is null and the check fails. |
+| `size_limit` | Only with a limit saved by `edit --size-limit`: `bytes` is the limit and `used_bytes` what is on record there. It only warns. |
 | `s3_retention` | The retention recorded for an S3 destination, `{ "mode": "COMPLIANCE" or "GOVERNANCE", "days": N }`, read from the catalog and not from the bucket; `null` at a disk and at an S3 destination that inherits the bucket default (unset is not unlocked). The text output tells it as `Retention:`. |
 | `destinations[].capacity` | Capacity and recent growth, or `null` for a detached destination. See below. |
 | `catalog.credited_generation`, `floor_generation`, `pending_generation` | The published catalog it has the credit of, the newest head known there, and a publication sent and not acknowledged. |
@@ -406,14 +408,26 @@ Without qualifying growth, only the disk percentage threshold applies. The
 runs-left estimate divides available bytes by estimated growth, rounds down,
 and appears only below 100 runs.
 
+A limit saved with [`backup edit --size-limit`](commands.md) needs no option
+on each call and works for disks and S3. `run` and `status` warn when what is
+on record there reaches 80% of it. It is separate from `--s3-limit`: it does
+not change `capacity`, so `capacity.pressure` can be `ok` or `unbounded` while
+a saved limit is exceeded. Neither limit stops a run or keeps anything from
+being stored: they only warn.
+
 Both commands warn on stderr even with `-q` and `--json`. The health
-verdict and exit status stay tied to backup health. Alert on the destination
-`capacity.pressure` values `low` and `limit_reached` independently. Other
-values are `ok`, `unknown`, and `unbounded` for S3 with no limit.
-The object includes `used_bytes`, `available_bytes`, `total_bytes`,
+verdict and exit status stay tied to backup health, so `ok` is no sign that
+there is room. Alert on these independently:
+
+- The destination's `capacity.pressure` is `low` or `limit_reached`. Other
+  values are `ok`, `unknown`, and `unbounded` for S3 without `--s3-limit`.
+- `size_limit_warnings` is there, in the object of `status` or of `run`: a
+  saved limit is at 80% or above.
+
+The `capacity` object includes `used_bytes`, `available_bytes`, `total_bytes`,
 `threshold_bytes`, `growth_bytes`, `estimated_runs_left` and `shortage`.
 Unknown or inapplicable numbers are `null`. For S3, total is the supplied
-limit and available is the remaining allowance, floored at zero.
+`--s3-limit` and available is the remaining allowance, floored at zero.
 `shortage` reports `quota`, `object_bytes` and `missing_bytes` when known.
 
 A person decides whether to add space, add another destination, or inspect
@@ -429,9 +443,10 @@ needs attention:
 To run the backup itself on a schedule and check it after, see the
 [systemd, launchd and FreeBSD examples](schedules.md).
 
-For a monitoring system, keep the status, and the object only when one was
-written (status 0 or 1 with an object; on an error before it, standard output
-is empty and the object from before stays):
+For a monitoring system, keep the status, and the object only when it is
+complete. It is one line that ends with a newline, so a disk that fills while
+it is written leaves a file without one. On an error before it, standard
+output is empty. In both cases the object from before stays:
 
 ```bash
 out=/var/lib/backup/mybackup.json
@@ -439,14 +454,12 @@ tmp=$(mktemp "$out.XXXXXX") || exit 1
 trap 'rm -f "$tmp"' EXIT
 backup status mybackup --max-age 36h --json > "$tmp"
 status=$?
-if [ "$status" -le 1 ] && [ -s "$tmp" ]; then
+if [ "$status" -le 1 ] && [ "$(tail -c 1 "$tmp" | wc -l)" -eq 1 ]; then
     mv "$tmp" "$out"
 fi
 echo "$status" > /var/lib/backup/mybackup.status
 ```
 
 Each call writes to a file of its own beside the object, so calls that
-overlap never write into one another's. The object is one line that ends
-with a newline: where the disk can fill, check that before the rename.
-When the status file and the object must be of the same call, run one call
-at a time (for example under `flock`).
+overlap never write into one another's. When the status file and the object
+must be of the same call, run one call at a time (for example under `flock`).

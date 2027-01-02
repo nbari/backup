@@ -205,3 +205,48 @@ async fn beyond_the_sample() -> Result<()> {
     backup.run().await?;
     check(&backup, &expected, false)
 }
+
+/// A report is of one moment: what a writer commits while the paths given up
+/// are written shows in all of the next report, and in no part of this one.
+#[tokio::test]
+async fn an_edit_during_the_report_is_in_none_of_it() -> Result<()> {
+    let backup = files(&["a"])?;
+    backup.run().await?;
+    let db = Connection::open(backup.cfg.join("t.db"))?;
+    db.execute_batch(
+        "INSERT INTO LostChunks (chunk_id, accepted_at, shown_version)
+         SELECT chunk_id, 1, 1 FROM Chunks WHERE size = 8;
+         UPDATE Versions SET label = 'before';
+         UPDATE Destinations SET size_limit = 1099511627776;",
+    )?;
+    let now = backup.completed_at()?;
+    let mut edits = 0;
+    let mut edit = |_: i64, _: &Path, _: bool| {
+        edits += 1;
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE Versions SET label = 'after';
+             UPDATE Destinations SET size_limit = 1;
+             COMMIT;",
+        )?;
+        Ok(())
+    };
+    let report = status_with_losses(&backup.cfg, "t", now, None, None, &[], Some(&mut edit))?;
+    assert_eq!(edits, 1);
+    let seen = |report: &Report| -> Result<(Value, Value, bool)> {
+        let json: Value = serde_json::from_str(&report.json()?)?;
+        let at = |path: &str| json.pointer(path).cloned().context("a field is missing");
+        Ok((
+            at("/history/label")?,
+            at("/destinations/0/size_limit/bytes")?,
+            json.get("size_limit_warnings").is_some(),
+        ))
+    };
+    assert_eq!(
+        seen(&report)?,
+        (json!("before"), json!(1_099_511_627_776_u64), false)
+    );
+    let next = backup.status(now, None)?;
+    assert_eq!(seen(&next)?, (json!("after"), json!(1), true));
+    Ok(())
+}

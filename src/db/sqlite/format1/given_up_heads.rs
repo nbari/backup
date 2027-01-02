@@ -47,25 +47,28 @@ impl Format1Writer<'_> {
     }
 }
 
+pub(in crate::db::sqlite) fn read(db: &rusqlite::Connection) -> Result<Vec<Decision>> {
+    let mut query = db.prepare_cached(
+        "SELECT ident,name,digest,version_id,floor_gen,floor_head,reason FROM GivenUpHeads
+         WHERE backup_id=(SELECT backup_id FROM Format1State WHERE one=1) ORDER BY ident,name",
+    )?;
+    query
+        .query_and_then([], |r| {
+            Ok(Decision {
+                marker: r.get(0)?,
+                key: HeadName::parse(r.get_ref(1)?.as_str()?)?,
+                digest: r.get(2)?,
+                version: r.get(3)?,
+                floor: (u64::try_from(r.get::<_, i64>(4)?)?, r.get(5)?),
+                reason: r.get(6)?,
+            })
+        })?
+        .collect()
+}
+
 impl SqliteCatalog {
     pub(crate) fn given_up_heads(&self) -> Result<Vec<Decision>> {
-        let db = self.pool.get()?;
-        let mut query = db.prepare_cached(
-            "SELECT ident,name,digest,version_id,floor_gen,floor_head,reason FROM GivenUpHeads
-             WHERE backup_id=(SELECT backup_id FROM Format1State WHERE one=1) ORDER BY ident,name",
-        )?;
-        query
-            .query_and_then([], |r| {
-                Ok(Decision {
-                    marker: r.get(0)?,
-                    key: HeadName::parse(r.get_ref(1)?.as_str()?)?,
-                    digest: r.get(2)?,
-                    version: r.get(3)?,
-                    floor: (u64::try_from(r.get::<_, i64>(4)?)?, r.get(5)?),
-                    reason: r.get(6)?,
-                })
-            })?
-            .collect()
+        read(&*self.pool.get()?)
     }
 
     // Only prune, after a fresh admission. Keep the receipt, including

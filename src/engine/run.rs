@@ -226,6 +226,9 @@ pub struct RunBackupResult {
     /// added. Empty for a dry run.
     pub destinations: Vec<DestinationReport>,
     pub warnings: crate::engine::verify::Sample,
+    /// Destinations near or over the limit saved with `edit --size-limit`:
+    /// told also by a quiet run, as a disk that is running full is.
+    pub(crate) size_limit_warnings: Vec<String>,
     /// Scratch entries found in the temporary base and any trouble listing it.
     pub scratch_warnings: Vec<String>,
 }
@@ -3477,12 +3480,7 @@ impl RunBackupResult {
         use super::capacity::{self, Capacity, Shortages};
         use crate::storage::DestinationKind;
 
-        match super::capacity::configured_limit_warnings(catalog) {
-            Ok(warnings) => self.warnings.extend(warnings),
-            Err(err) => self.warnings.push(format!(
-                "Could not check configured destination size limits ({err:#})"
-            )),
-        }
+        self.size_limit_warnings = capacity::configured_limits(catalog.saved_limits()).1;
 
         if self.destinations.is_empty() && self.disk_probes.is_empty() {
             return;

@@ -4,6 +4,7 @@ use crate::{
     utils::format::escaped_path,
 };
 use anyhow::{Context, Result};
+use indicatif::BinaryBytes;
 use std::{
     collections::HashMap,
     fs,
@@ -134,6 +135,7 @@ fn listed(path: &Path) -> Result<BackupDefinition> {
 }
 
 fn definition(name: String, catalog: &SqliteCatalog) -> Result<BackupDefinition> {
+    let limits: HashMap<_, _> = catalog.size_limits()?.into_iter().collect();
     let mut directories = catalog.configured_directories()?;
     directories.sort();
     Ok(BackupDefinition {
@@ -145,7 +147,12 @@ fn definition(name: String, catalog: &SqliteCatalog) -> Result<BackupDefinition>
         destinations: catalog
             .destinations()?
             .iter()
-            .map(crate::db::sqlite::Destination::described)
+            .map(|site| match limits.get(&site.id) {
+                Some(&limit) => {
+                    format!("{} (size limit {})", site.described(), BinaryBytes(limit))
+                }
+                None => site.described(),
+            })
             .collect(),
         recipients: catalog.people()?.len(),
         latest: catalog.latest_details()?,

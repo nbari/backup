@@ -65,7 +65,7 @@ pub use status::{
     CatalogStatus, Coverage, Deletes, DestinationStatus, LatestVersion, Publication,
     REFUSALS_SHOWN, Tally,
 };
-pub(crate) use status::{LossVisitor, PublishedFloor, UnreadDiagnostic};
+pub(crate) use status::{LossVisitor, PublishedFloor, SavedLimit, UnreadDiagnostic};
 
 /// The only working catalog format this release opens.
 pub(crate) const CATALOG_FORMAT: i64 = 60;
@@ -1015,17 +1015,7 @@ impl SqliteCatalog {
     }
 
     pub(crate) fn size_limits(&self) -> Result<Vec<(i64, u64)>> {
-        let conn = self.pool.get()?;
-        let mut query = conn.prepare_cached(
-            "SELECT dest_id, size_limit FROM Destinations WHERE size_limit IS NOT NULL AND kind != 'detached'",
-        )?;
-        query
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
-            .map(|row| {
-                let (id, limit) = row?;
-                Ok((id, u64::try_from(limit)?))
-            })
-            .collect()
+        size_limits_in(&*self.pool.get()?)
     }
 
     /// Return configured backup directories.
@@ -3353,6 +3343,19 @@ fn owed_publication_in(conn: &Connection) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(&owed_destinations())?;
     let rows = stmt.query_map(params![owed], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn size_limits_in(conn: &Connection) -> Result<Vec<(i64, u64)>> {
+    let mut query = conn.prepare_cached(
+        "SELECT dest_id, size_limit FROM Destinations WHERE size_limit IS NOT NULL AND kind != 'detached'",
+    )?;
+    query
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+        .map(|row| {
+            let (id, limit) = row?;
+            Ok((id, u64::try_from(limit)?))
+        })
+        .collect()
 }
 
 fn configured_destinations(conn: &Connection) -> Result<Vec<Destination>> {

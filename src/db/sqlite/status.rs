@@ -26,8 +26,28 @@ use std::{
 
 pub(crate) type LossVisitor<'a> = dyn FnMut(i64, &Path, bool) -> Result<()> + 'a;
 
+mod saved_limits;
+pub(crate) use saved_limits::SavedLimit;
+
 #[cfg(test)]
 mod tests;
+
+/// What one read of the catalog gives a status report: all of it from the
+/// same moment, whatever a writer does meanwhile.
+pub(crate) struct StatusRead<T> {
+    pub(crate) status: CatalogStatus,
+    /// An error is only told: a limit never decides whether a backup is ok.
+    pub(crate) limits: Result<Vec<SavedLimit>>,
+    pub(crate) given_up_heads: Vec<super::format1::given_up_heads::Decision>,
+    /// What the caller's check of the destinations gave.
+    pub(crate) checked: T,
+}
+
+/// What is on record at a destination, as the size limits count it.
+fn recorded_bytes(conn: &Connection, dest_id: i64, enrolled: bool) -> Result<u64> {
+    let (packs, retiring) = tallies(conn, COPIES, dest_id)?;
+    s3_bytes(conn, dest_id, enrolled, packs, retiring)
+}
 
 /// How many refused deletes of a destination are told with their reason; the
 /// rest are counted.
@@ -351,9 +371,14 @@ impl SqliteCatalog {
     }
 
     pub(crate) fn known_s3_bytes(&self, dest_id: i64, enrolled: bool) -> Result<u64> {
-        let conn = self.pool.get()?;
-        let (packs, retiring) = tallies(&conn, COPIES, dest_id)?;
-        s3_bytes(&conn, dest_id, enrolled, packs, retiring)
+        recorded_bytes(&*self.pool.get()?, dest_id, enrolled)
+    }
+
+    /// The saved size limits, and what is on record at their destinations.
+    pub(crate) fn saved_limits(&self) -> Result<Vec<SavedLimit>> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        saved_limits::read(&tx)
     }
 
     pub(crate) fn recent_growth(&self, dest_id: i64) -> Option<u64> {
@@ -364,7 +389,7 @@ impl SqliteCatalog {
 
     pub(crate) fn status_at(&self, now: i64) -> Result<CatalogStatus> {
         self.status_with_losses(now, None, |_| Ok(()))
-            .map(|(status, ())| status)
+            .map(|read| read.status)
     }
 
     /// Check the requested destinations before writing any rows. The latest
@@ -374,11 +399,13 @@ impl SqliteCatalog {
         now: i64,
         mut losses: Option<&mut LossVisitor<'_>>,
         check: impl FnOnce(&[DestinationStatus]) -> Result<T>,
-    ) -> Result<(CatalogStatus, T)> {
+    ) -> Result<StatusRead<T>> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut status = read_status(&tx, now)?;
         let checked = check(&status.destinations)?;
+        let limits = saved_limits::read(&tx);
+        let given_up_heads = super::format1::given_up_heads::read(&tx)?;
         if let Some(latest) = status.latest {
             let only = losses.is_none().then_some(latest.version);
             Self::visit_losses(&tx, only, |version, path, later| {
@@ -392,7 +419,12 @@ impl SqliteCatalog {
             })?;
         }
         tx.commit()?;
-        Ok((status, checked))
+        Ok(StatusRead {
+            status,
+            limits,
+            given_up_heads,
+            checked,
+        })
     }
 
     /// The newest completed version sealed at the destination `dest_id`, by

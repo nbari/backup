@@ -27,7 +27,7 @@ fn configured_limits_count_distinct_catalog_pieces_at_each_destination() -> Resu
     let used = catalog.known_s3_bytes(1, true)?;
     assert_eq!(used, marker + 1_100_000);
     assert_eq!(catalog.known_s3_bytes(2, true)?, marker + 400_000);
-    let warnings = crate::engine::capacity::configured_limit_warnings(&catalog)?;
+    let (_, warnings) = crate::engine::capacity::configured_limits(catalog.saved_limits());
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
         warnings

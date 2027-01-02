@@ -1,3 +1,6 @@
+#[path = "common/secret.rs"]
+mod secret;
+
 use anyhow::{Context, Result, ensure};
 use backup::{
     db::sqlite::SqliteCatalog,
@@ -97,14 +100,18 @@ fn command(config: &Path) -> Command {
 }
 
 fn status(output: &Output, code: i32) -> Result<()> {
-    ensure!(output.status.code() == Some(code), "{output:?}");
+    ensure!(
+        output.status.code() == Some(code),
+        "{}",
+        secret::shown(output)
+    );
     Ok(())
 }
 
 fn object(output: &Output, code: i32) -> Result<Value> {
     status(output, code)?;
     let document: Value = serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("expected one JSON object, got {output:?}"))?;
+        .with_context(|| format!("expected one JSON object, got {}", secret::shown(output)))?;
     ensure!(document.is_object(), "{document}");
     let reasons = field(&document, "/reasons")?
         .as_array()
@@ -147,6 +154,20 @@ fn only_entry(directory: &Path) -> Result<PathBuf> {
 
 fn only_pack(disk: &Path) -> Result<PathBuf> {
     only_entry(&only_entry(&only_entry(disk)?.join("packs"))?)
+}
+
+/// Every file below `directory`, with its bytes.
+fn contents(directory: &Path) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found.extend(contents(&entry.path())?);
+        } else {
+            found.insert(entry.path(), fs::read(entry.path())?);
+        }
+    }
+    Ok(found)
 }
 
 fn file_count(directory: &Path) -> Result<usize> {
@@ -1536,6 +1557,244 @@ fn verify_reports_a_lost_publication_and_its_repair() -> Result<()> {
         true
     );
     status(&fx.run(&["verify", "t", "--deep"])?, 0)?;
+    Ok(())
+}
+
+/// The newest head is gone from a disk: the repair refuses to write there and
+/// still tells all it did, `status` is not ok from then on, prune deletes
+/// nothing, and with the head put back the next run sets everything right.
+#[test]
+fn a_lost_head_is_told_by_the_repair_and_by_status_until_it_is_settled() -> Result<()> {
+    for disks in [1, 2] {
+        let fx = Backup::new(OsString::from("one file"), disks)?;
+        status(&fx.run(&["run", "t"])?, 0)?;
+        fs::write(&fx.source, b"other content")?;
+        status(&fx.run(&["run", "t"])?, 0)?;
+        let lost = fx.disks.first().context("a disk")?;
+        let term = only_entry(&only_entry(lost)?.join("heads"))?;
+        let mut heads: Vec<_> = fs::read_dir(term)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<_>>()?;
+        heads.sort();
+        let head = heads.pop().context("a head")?;
+        assert_eq!(heads.len(), 1);
+        let away = fx.tmp.path().join("away");
+        fs::rename(&head, &away)?;
+
+        // A check records nothing.
+        status(&fx.run(&["verify", "t"])?, 1)?;
+        status(&fx.run(&["status", "t"])?, 0)?;
+
+        let repair = fx.run(&["verify", "t", "--repair"])?;
+        status(&repair, 1)?;
+        let told = String::from_utf8(repair.stdout)?;
+        assert!(
+            told.contains(&format!("across {disks} destination(s)"))
+                && told.contains("head of generation 2 is gone")
+                && told.contains(": not admitted (see below)"),
+            "{told}"
+        );
+        assert_eq!(told.contains("generation 3 (version 2)"), disks == 2);
+        assert_eq!(told.contains("Catalog code backup-catalog-3-"), disks == 2);
+
+        let why = String::from_utf8(repair.stderr)?;
+        assert!(
+            why.contains("Destination is behind its recorded floor"),
+            "{why}"
+        );
+
+        let report = object(&fx.run(&["status", "t", "--json"])?, 1)?;
+        for (index, sealed) in [false, true].into_iter().enumerate().take(disks) {
+            let latest = field(
+                &report,
+                &format!("/destinations/{index}/latest_sealed_version"),
+            )?;
+            let expected = if sealed { json!(2) } else { Value::Null };
+            assert_eq!(*latest, expected, "{report}");
+            let catalog = field(&report, &format!("/destinations/{index}/catalog"))?;
+            assert_eq!(
+                *field(catalog, "/fresh_publication_required")?,
+                json!(!sealed)
+            );
+            let floor = if sealed { 3 } else { 2 };
+            assert_eq!(*field(catalog, "/floor_generation")?, json!(floor));
+        }
+        let stored = || -> Result<Vec<_>> { fx.disks.iter().map(|disk| contents(disk)).collect() };
+        let before = stored()?;
+        status(&fx.run(&["prune", "t", "--keep-last", "1", "--yes"])?, 1)?;
+        assert!(before == stored()?, "the refused prune changed a disk");
+        status(&fx.run(&["view", "t", "--version", "1"])?, 0)?;
+
+        fs::rename(&away, &head)?;
+        status(&fx.run(&["run", "t"])?, 0)?;
+        status(&fx.run(&["status", "t"])?, 0)?;
+        status(&fx.run(&["verify", "t", "--deep"])?, 0)?;
+    }
+    Ok(())
+}
+
+/// A repair that a destination refuses tells why, and what else is wrong; one
+/// that stops before its work is done prints no report that looks complete.
+#[test]
+fn a_repair_tells_every_reason_and_reports_only_finished_work() -> Result<()> {
+    let fx = Backup::new(OsString::from("one file"), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [first, second] = fx.disks.as_slice() else {
+        anyhow::bail!("two disks");
+    };
+    // The marker of one is gone, and a pack of the other.
+    fs::remove_file(only_entry(first)?.join("destination"))?;
+    fs::remove_file(only_pack(second)?)?;
+    fs::remove_file(&fx.source)?;
+    let repair = fx.run(&["verify", "t", "--repair"])?;
+    status(&repair, 1)?;
+    let (told, why) = (
+        String::from_utf8(repair.stdout)?,
+        String::from_utf8(repair.stderr)?,
+    );
+    assert!(told.contains("Gone or damaged pack copies: 1."), "{told}");
+    assert!(told.contains(": not admitted (see below)"), "{told}");
+    assert!(
+        why.contains("marker") && why.contains(&escaped_path(first)),
+        "{why}"
+    );
+
+    // JSON tells the same: the work is done, and why it failed is told.
+    let fx = Backup::new(OsString::from("one file"), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let first = fx.disks.first().context("a disk")?;
+    fs::remove_file(only_entry(first)?.join("destination"))?;
+    let repair = fx.run(&["verify", "t", "--repair", "--json"])?;
+    let report = object(&repair, 1)?;
+    assert_eq!(*field(&report, "/finished")?, json!(true));
+    assert_eq!(*field(&report, "/destinations/0/refused")?, json!(true));
+    assert_eq!(*field(&report, "/destinations/1/state")?, json!("stored"));
+    let why = String::from_utf8(repair.stderr)?;
+    assert!(
+        why.contains("marker") && why.contains(&escaped_path(first)),
+        "{why}"
+    );
+
+    // Nothing can be staged: the repair stops before it publishes.
+    let fx = Backup::new(OsString::from("one file"), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let disk = fx.disks.first().context("a disk")?;
+    let mut manifests = only_entry(disk)?.join("catalog-manifests");
+    while manifests.is_dir() {
+        manifests = only_entry(&manifests)?;
+    }
+    fs::remove_file(manifests)?;
+    let images = fx.config.join("t.images");
+    fs::remove_dir_all(&images)?;
+    fs::write(&images, b"in the way")?;
+    let repair = fx.run(&["verify", "t", "--repair"])?;
+    status(&repair, 1)?;
+    assert_eq!(String::from_utf8(repair.stdout)?, "");
+    let why = String::from_utf8(repair.stderr)?;
+    assert!(
+        why.contains("objects of the published catalog: 1 gone") && why.contains("t.images"),
+        "{why}"
+    );
+    status(&fx.run(&["status", "t"])?, 1)?;
+    Ok(())
+}
+
+/// A repair that an error stops early still tells what it had found at every
+/// destination, marked as incomplete, as its JSON report does.
+#[test]
+fn a_stopped_repair_tells_what_it_had_found() -> Result<()> {
+    let fx = Backup::new(OsString::from("one file"), 2)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    let [first, second] = fx.disks.as_slice() else {
+        anyhow::bail!("two disks");
+    };
+    fs::remove_file(only_entry(first)?.join("destination"))?;
+    let mut manifest = only_entry(second)?.join("catalog-manifests");
+    while manifest.is_dir() {
+        manifest = only_entry(&manifest)?;
+    }
+    fs::remove_file(manifest)?;
+    let images = fx.config.join("t.images");
+    fs::remove_dir_all(&images)?;
+    fs::write(&images, b"in the way")?;
+
+    for quiet in [false, true] {
+        let mut cli = fx.command();
+        if quiet {
+            cli.arg("-q");
+        }
+        let repair = cli.args(["verify", "t", "--repair"]).output()?;
+        status(&repair, 1)?;
+        assert_eq!(String::from_utf8(repair.stdout)?, "");
+        let why = String::from_utf8(repair.stderr)?;
+        for part in [
+            "The repair stopped before its end. It had not looked at everything",
+            "marker",
+            &escaped_path(first),
+            "objects of the published catalog: 1 gone",
+            "t.images",
+        ] {
+            assert!(why.contains(part), "{part} is not in {why}");
+        }
+        assert!(!why.contains("Catalog code"), "{why}");
+    }
+    let report = object(&fx.run(&["verify", "t", "--repair", "--json"])?, 1)?;
+    assert_eq!(*field(&report, "/finished")?, json!(false));
+    Ok(())
+}
+
+/// What nothing can supply is told as well when the repair stops after it.
+#[test]
+fn a_stopped_repair_tells_what_is_lost_for_good() -> Result<()> {
+    let fx = Backup::new(OsString::from("one file"), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    fs::remove_file(only_pack(fx.disks.first().context("a disk")?)?)?;
+    fs::remove_file(&fx.source)?;
+    let images = fx.config.join("t.images");
+    fs::remove_dir_all(&images)?;
+    fs::write(&images, b"in the way")?;
+    let repair = fx.run(&["verify", "t", "--repair"])?;
+    status(&repair, 1)?;
+    let why = String::from_utf8(repair.stderr)?;
+    for part in [
+        "recorded pack copies: 1 gone",
+        "1 chunk(s) missing",
+        "1 content(s) no copy can supply",
+        "1 source file(s) that could not be read",
+        "t.images",
+    ] {
+        assert!(why.contains(part), "{part} is not in {why}");
+    }
+    Ok(())
+}
+
+/// A saved limit that is exceeded is told by `run` and `status` alike, also
+/// quietly and in the JSON reports, and fails neither.
+#[test]
+fn a_saved_size_limit_is_told_by_every_way_to_ask() -> Result<()> {
+    let fx = Backup::new(OsString::from("one file"), 1)?;
+    status(&fx.run(&["run", "t"])?, 0)?;
+    for (limit, told) in [("1", true), ("1T", false)] {
+        status(&fx.run(&["edit", "t", "--size-limit", "1", limit])?, 0)?;
+        for command in ["run", "status"] {
+            for options in [&[][..], &["-q"], &["--json"], &["-q", "--json"]] {
+                let output = fx.run(&[&[command, "t"], options].concat())?;
+                status(&output, 0)?;
+                let stderr = String::from_utf8(output.stderr.clone())?;
+                let warnings = stderr.matches("size limit on record").count();
+                assert_eq!(
+                    warnings,
+                    usize::from(told),
+                    "{command} {options:?}: {stderr}"
+                );
+                if options.contains(&"--json") {
+                    let report = object(&output, 0)?;
+                    let warnings = report.get("size_limit_warnings");
+                    assert_eq!(warnings.is_some(), told, "{report}");
+                }
+            }
+        }
+    }
     Ok(())
 }
 

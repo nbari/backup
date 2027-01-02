@@ -5,7 +5,7 @@
 use crate::{
     db::sqlite::{CatalogStatus, DestinationStatus, LatestVersion, Publication, Tally},
     engine::{
-        capacity::{self, Capacity, DiskProbe, Shortages},
+        capacity::{self, Capacity, DiskProbe, Shortages, SizeLimit},
         prune::open_catalog,
         run::unread_hint,
         verify::Sample,
@@ -48,6 +48,7 @@ pub struct Report {
     pub reasons: Vec<String>,
     read_ages: BTreeMap<i64, ReadAge>,
     pub(crate) capacity: BTreeMap<i64, Capacity>,
+    pub(crate) size_limits: BTreeMap<i64, SizeLimit>,
     pub(crate) size_limit_warnings: Vec<String>,
     /// Catalogs a person gave up for prune. Told, and no alarm by themselves.
     pub(crate) given_up_heads: Vec<String>,
@@ -96,7 +97,7 @@ pub(crate) fn status_with_losses(
 ) -> Result<Report> {
     let configuration = |err| crate::db::space::configuration(err, config);
     let catalog = open_catalog(config, name).map_err(configuration)?;
-    let (snapshot, limits) = catalog
+    let read = catalog
         .status_with_losses(now, losses, |destinations| {
             let (limits, warnings) = capacity::limits(
                 requested,
@@ -107,13 +108,9 @@ pub(crate) fn status_with_losses(
         })
         .map_err(configuration)?;
     let namespace = catalog.backup_id().ok().map(|id| Namespace::format1(&id));
-    let size_limit_warnings = capacity::configured_limit_warnings(&catalog).unwrap_or_else(|err| {
-        vec![format!(
-            "Could not check configured destination size limits ({err:#})"
-        )]
-    });
-    let decisions = catalog.given_up_heads()?;
     drop(catalog);
+    let (snapshot, limits, decisions) = (read.status, read.checked, read.given_up_heads);
+    let (size_limits, size_limit_warnings) = capacity::configured_limits(read.limits);
 
     let shortages = Shortages::read(config, name);
     let disks = snapshot.destinations.iter().filter_map(|site| {
@@ -150,6 +147,7 @@ pub(crate) fn status_with_losses(
             decision.description()
         ));
     }
+    report.size_limits = size_limits;
     report.size_limit_warnings = size_limit_warnings;
     for site in &report.catalog.destinations {
         let measure = match site.kind {
@@ -236,6 +234,7 @@ impl Report {
             reasons,
             read_ages: BTreeMap::new(),
             capacity: BTreeMap::new(),
+            size_limits: BTreeMap::new(),
             size_limit_warnings: Vec::new(),
             given_up_heads: Vec::new(),
         }
@@ -303,6 +302,7 @@ impl Report {
                         has_latest,
                         self.capacity.get(&destination.dest_id),
                         self.read_ages.get(&destination.dest_id),
+                        self.size_limits.get(&destination.dest_id),
                     )
                 })
                 .collect(),
@@ -423,6 +423,9 @@ impl Report {
             if destination.kind == DestinationKind::S3 {
                 writeln!(out, "  {}", capacity::S3_SCOPE)?;
             }
+        }
+        if let Some(limit) = self.size_limits.get(&destination.dest_id) {
+            field(out, "  Size limit", &limit.text())?;
         }
         if destination.unconfirmed_writes.count > 0 {
             field(
@@ -795,7 +798,9 @@ fn destination_reasons(
             reasons.push(Reason::Standing(format!(
                 "Catalog at {} to be published afresh: part of the one there is gone or \
                  damaged (the next run or `verify --repair` publishes a fresh one there once it \
-                 admits the destination; `backup verify {name}` tells what is there)",
+                 admits the destination; `backup verify {name}` tells what is there). Where that \
+                 finds it behind its record, put back what is gone, or add a new, empty \
+                 destination and repair: removing this one and adding it again does not help",
                 named(destination)
             )));
         }
@@ -903,6 +908,8 @@ struct JsonDestination<'a> {
     catalog: JsonCatalog,
     prune: JsonPrune<'a>,
     capacity: Option<&'a Capacity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_limit: Option<&'a SizeLimit>,
 }
 
 #[derive(Serialize)]
@@ -956,6 +963,7 @@ impl<'a> JsonDestination<'a> {
         has_latest: bool,
         capacity: Option<&'a Capacity>,
         read_age: Option<&'a ReadAge>,
+        size_limit: Option<&'a SizeLimit>,
     ) -> Self {
         let (owed_chunks, owed_bytes, held_chunks, held_bytes) = match destination.coverage {
             Some(coverage) => (
@@ -1002,6 +1010,7 @@ impl<'a> JsonDestination<'a> {
                 recovered_generation: publication.recovered_gen,
             },
             capacity,
+            size_limit,
             prune: JsonPrune {
                 barrier_pending: publication.prune_barrier_pending,
                 retiring: destination.retiring.into(),
