@@ -318,7 +318,7 @@ failed and exits with status 1, and `verify` leaves what it holds on record.
 With `run --allow-absent`, a disk is reported as absent instead when nothing
 is at its path, or when its directory is an empty mount point (nothing
 mounted on it, no directory of the backup in it), and is no failure while
-another destination seals the version (see [Rotating disks](rotating-disks.md)). For a new disk in its place, remove the destination and add it again (`backup
+another destination seals the version (see [Rotating disks](rotating-disks.md)). For a new, empty disk in its place, remove the destination and add it again (`backup
 edit mybackup --rm-to <path>`, then `-t <path>`): the record of what the old
 disk held is forgotten, and the next run fills the new one.
 
@@ -329,9 +329,9 @@ published there. No head, or an older one, means the destination was rolled
 back or an older copy of it was put in its place; another head at that
 generation means it was replaced. Find out why before anything else (run
 `backup verify`, look at the other destinations and, where the provider keeps
-versions of objects, at their history there); only for a disk known to be
-lost or replaced, remove the destination and add it again, which takes it as
-it is. A head newer than this catalog knows of is authentic for this backup,
+versions of objects, at their history there). [When a destination was rolled
+back](#when-a-destination-was-rolled-back) has the ways on. A head newer than
+this catalog knows of is authentic for this backup,
 and this catalog did not publish it. Either **this catalog is stale** (another
 host, or this one before it was recovered from an older publication,
 published there), or someone who holds the backup's keys wrote it. The
@@ -368,6 +368,32 @@ Run `backup verify` after a destination was away.
 Each backup keeps its objects in a directory of its own at a destination, named
 by the first 16 bytes of its backup ID in hexadecimal. The founder's words
 identify it; an added person uses the public backup reference.
+
+### When a destination was rolled back
+
+Nothing is published there any more, also after the destination was removed
+and added again: its marker is known, and with it what was there. There are
+two ways on:
+
+- **Put back everything that is missing**, from the snapshot, the provider's
+  object history or the disk that has it: the newest head, and with it every
+  catalog object and pack that is gone. Then run `backup verify mybackup
+  --repair` before the next `run`: it finds what is still missing, which a run
+  does not look for, and publishes there again. `backup verify mybackup --deep`
+  then reads and checks it all.
+- **Move to a new place**: an empty directory or an unused bucket prefix. Keep
+  the old one attached until the new one has everything; it is only read then.
+
+```bash
+backup edit mybackup --to /mnt/new         # adds the new place
+backup verify mybackup --repair            # fills it, also from the old one
+backup edit mybackup --rm-to /mnt/old      # removes the old one
+backup verify mybackup --deep              # reads and checks the new one
+```
+
+The first two commands end with status 1, as the old place is still refused.
+Before you remove it, check that `backup status mybackup` names nothing
+missing at the new place. Keep the old one until the last command succeeds.
 
 ## Runs, interruption and locking
 
@@ -718,6 +744,7 @@ Within one schema number, fields are only added.
 | `ok` | boolean | True on exit 0, as in text mode. With `--strict`, unreadable paths and files still torn after retries make it false. Disks absent with `--allow-absent` also leave it true when at least one destination seals the version and the run otherwise succeeds. For these conditions, monitor `files.unreadable`, `files.skipped` and `destinations[].state` equal to `absent`. |
 | `reasons` | array of strings | Short explanations when `ok` is false. Empty on success. |
 | `warnings` | array of strings | Inapplicable `--s3-limit` destination numbers. Left out when there are none. |
+| `size_limit_warnings` | array of strings | Destinations at 80% or more of the limit saved with `edit --size-limit`. Left out when there are none. |
 | `finished` | boolean | Whether the workflow finished reporting its results. It can be true with `ok: false` when a destination failed. |
 | `version` | integer or null | Version whose file set was committed. Null if none was committed. |
 | `changed` | boolean or null | Whether the committed file set or its recorded metadata changed. Null if no version was committed. |

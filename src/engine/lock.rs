@@ -95,6 +95,9 @@ pub struct CatalogLock {
     /// The S3 configuration a prune was given: what it publishes goes with
     /// the same key as its deletes, and never with the everyday one.
     pub(crate) s3_admin: std::sync::OnceLock<PathBuf>,
+    /// How this command tells that a connection is lost while it writes:
+    /// the publication opens stores of its own and tells it the same way.
+    pub(crate) outage_warning: std::sync::OnceLock<Option<crate::storage::s3::OutageWarning>>,
     /// The process that took the lock.
     owner: u32,
 }
@@ -253,6 +256,7 @@ impl CatalogLock {
             rollback_gate: std::sync::OnceLock::new(),
             create_proofs: crate::storage::s3::CreateProofs::default(),
             s3_admin: std::sync::OnceLock::new(),
+            outage_warning: std::sync::OnceLock::new(),
         })
     }
 

@@ -100,11 +100,9 @@ latest version dated ahead of the clock; the age over the limit. Trouble on reco
 A fresh publication is required (`publication_fresh`) when a piece or the
 manifest of the catalog published there was found missing or damaged
 (`distrust_closures`) or its local evidence is lost
-(`require_fresh_publication`, `invalidate_retained`). Credit stays until
-`verify --repair` withdraws it, so `VersionSeals`, `view` and `verify`
-still count the version sealed there; status is stricter and says not ok,
-because the catalog has on record a reason to doubt that copy and cannot
-tell a damaged one from lost local evidence. It clears once the next run
+(`require_fresh_publication`, `invalidate_retained`). The credit stays and
+`VersionSeals` counts no version as sealed there meanwhile. Status says not
+ok. It clears once the next run
 or `verify --repair` publishes a fresh catalog there and it is
 acknowledged; until then every call reports it again, so a monitor polling
 meanwhile alarms on each poll.

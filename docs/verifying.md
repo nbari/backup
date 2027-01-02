@@ -267,7 +267,7 @@ Within one schema number, fields are only added.
 | `name` | string | Backup name. |
 | `ok` | boolean | True on exit 0 at the requested depth and scope, as in text mode. |
 | `reasons` | array of strings | Short explanations when `ok` is false. Empty on success. |
-| `finished` | boolean | Whether verification reached the end. It can be true with `ok: false` when the check found damage or other trouble. |
+| `finished` | boolean | Whether verification reached the end. It can be true with `ok: false` when the check found damage or other trouble, or when a repair did all its work and a destination refused it. |
 | `depth` | string | `size` for the default check or `deep` for `--deep`, including a part check. |
 | `part` | object or null | The requested one-based integer `part` and integer `of`, or null without `--part`. |
 | `partial` | boolean | True when `--part` selects less than a full deep check. |

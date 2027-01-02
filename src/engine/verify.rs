@@ -134,6 +134,9 @@ pub struct VerifyReport {
     /// it (a check), or the generation on record once a repair is done.
     pub heads: Vec<HeadReport>,
     pub(crate) started: bool,
+    /// The work is done and all of it is in the report, also why a
+    /// destination was refused: the error of such a repair adds nothing.
+    pub(crate) told: bool,
     pub(crate) sites: Vec<DestinationCheck>,
     pub(crate) unreadable_sources: Option<Sample<PathBuf>>,
     pub(crate) stop_reason: &'static str,
@@ -351,6 +354,7 @@ impl VerifyReport {
             probe_warnings: Vec::new(),
             heads: Vec::new(),
             started: false,
+            told: false,
             sites: Vec::new(),
             unreadable_sources: None,
             stop_reason: "Verification could not finish checking the backup",
@@ -460,6 +464,7 @@ pub async fn verify_to(
 pub(crate) struct Reporting<'a> {
     pub outage_warning: Option<crate::storage::s3::OutageWarning>,
     pub progress: Option<&'a Progress>,
+    /// Filled also where the work stops with an error.
     pub report: Option<&'a mut VerifyReport>,
 }
 
@@ -510,8 +515,9 @@ pub(crate) async fn verify_reporting(
                     site.latest_sealed_version = seal;
                 }
             }
-            Err(err) if result.is_ok() => {
+            Err(err) if result.is_ok() || report.told => {
                 report.stop_reason = "Recorded version seals could not be read";
+                report.told = false;
                 return Err(err);
             }
             Err(_) => {}
@@ -553,17 +559,19 @@ async fn verify_catalog(
     let recorder = Recorder::new(catalog.clone(), lock.clone());
     // A repair looks at the published catalogs first, so that it publishes
     // afresh where part of one is lost; nothing else writes meanwhile.
-    let published = published::check_published(
+    let mut published = published::check_published(
         catalog,
         &catalog.published_floors()?,
         stores.iter().chain(&identified),
         pack_checks,
     )
     .await?;
-    let fresh = ask_fresh(catalog, &lock, &published).await?;
-    report.republish_requested = fresh;
-    report.troubles.merge(published.troubles);
-    report.catalog_checks(published.checks);
+    // In the report before the catalog is written, which can fail.
+    report
+        .troubles
+        .merge(std::mem::take(&mut published.troubles));
+    report.catalog_checks(std::mem::take(&mut published.checks));
+    report.republish_requested = ask_fresh(catalog, &lock, &published).await?;
     let reconciled = ready_stores(&recorder, &stores, &scratch, config_dir, report).await?;
     let mut unresolved = unreconciled(reconciled, report);
     let (sealing, sessions) = {
@@ -596,11 +604,19 @@ async fn verify_catalog(
     ))
     .await?;
     hold_checked(lock.clone(), catalog.clone(), &stores, &unresolved).await?;
-    publish(catalog, &lock, &stores, pack_checks, published.lost, report).await?;
+    // A destination that refuses fails the repair after everything is told.
+    let refused = publish(catalog, &lock, &stores, pack_checks, published.lost, report).await?;
+    report.stop_reason = "Repair could not read back what it recorded";
     report.heads = heads::admitted(catalog, &configured, &stores)?;
     // What was given up may have changed: a copy found again takes the row
     // away only when a publication records it, which repair just made.
     report_given_up(catalog, report)?;
+    report.told = true;
+    if let Some(refused) = refused {
+        report.stop_reason =
+            "Repair could not publish the catalog at a destination that refused it";
+        return Err(refused);
+    }
     // Every other destination was repaired and told first.
     if rejected > 0 {
         report.stop_reason = "Repair refused a destination";
@@ -614,8 +630,9 @@ async fn verify_catalog(
 /// Ask the next publication at each destination where part of the catalog
 /// published there is gone or damaged, or its manifest is not on record, to
 /// seal every piece anew: otherwise it would name the lost pieces again.
-/// Where the head itself is gone no publication goes there until that is
-/// settled: admission refuses it as rolled back.
+/// Until then no version is sealed there. Where the head itself is gone no
+/// publication goes there until that is settled, as admission refuses it as
+/// rolled back, and nothing was promised of the next one.
 async fn ask_fresh(
     catalog: &SqliteCatalog,
     lock: &Arc<CatalogLock>,
@@ -626,14 +643,21 @@ async fn ask_fresh(
     let fresh = published
         .lost
         .iter()
-        .filter(|lost| !lost.head)
-        .map(|lost| lost.dest_id)
-        .chain(published.unrecorded.iter().map(|(dest_id, _)| *dest_id));
-    for dest_id in fresh {
+        .map(|lost| (lost.dest_id, lost.head))
+        .chain(
+            published
+                .unrecorded
+                .iter()
+                .map(|(dest_id, _)| (*dest_id, false)),
+        );
+    for (dest_id, head) in fresh {
         let lock = lock.clone();
         let catalog = catalog.clone();
         tokio::task::spawn_blocking(move || catalog.format1_writer(&lock)?.require_fresh(dest_id))
             .await??;
+        if head {
+            continue;
+        }
         let name = names.iter().find(|dest| dest.id == dest_id).map_or_else(
             || format!("destination {dest_id}"),
             Destination::display_label,
@@ -646,8 +670,8 @@ async fn ask_fresh(
 }
 
 /// Publish what a repair changed, and what a destination is owed of earlier
-/// work, with every admitted destination; a refused one fails the repair
-/// after everything is told, and one away or not answering is a trouble. A
+/// work, with every admitted destination; the refusal of one is given back,
+/// to fail the repair after everything is told, and one away or not answering is a trouble. A
 /// catalog that was `lost` at a destination is republished there if a newer
 /// publication was acknowledged there since, and still lost otherwise.
 async fn publish(
@@ -657,14 +681,14 @@ async fn publish(
     checks: packs::Checks<'_>,
     lost: Vec<published::Lost>,
     report: &mut VerifyReport,
-) -> Result<()> {
+) -> Result<Option<anyhow::Error>> {
     let ids: Vec<i64> = stores.iter().map(|dest| dest.id).collect();
     let pending = ids
         .iter()
         .map(|id| catalog.has_pending_publication(*id))
         .collect::<Result<Vec<_>>>()?;
     if catalog.owed_publication(&ids)?.is_empty() && !pending.contains(&true) && lost.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(progress) = checks.progress {
         progress.show(crate::engine::progress::Phase::Publish);
@@ -742,8 +766,7 @@ async fn publish(
             report.lost_catalogs.push(lost.what);
         }
     }
-    report.stop_reason = "Repair could not publish the catalog at a destination that refused it";
-    outcome.ensure_not_refused()
+    Ok(outcome.ensure_not_refused().err())
 }
 
 /// The names of each kept version that use a chunk whose loss a person
@@ -965,6 +988,7 @@ async fn stores_for(
         return Ok((stores, unopened));
     };
     let (admitted, mut refused) = admit_stores(catalog, configured, stores, lock).await;
+    lock.outage_warning.get_or_init(|| outage_warning);
     for dest in &admitted {
         dest.store.admitted_for_writes(outage_warning);
     }

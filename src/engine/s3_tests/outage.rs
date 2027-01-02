@@ -24,6 +24,8 @@ enum Fault {
     Dead,
     Refused,
     BeforeAdmission,
+    /// The connection is lost only once the catalog is published.
+    Catalog,
 }
 
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -69,6 +71,17 @@ fn disconnect(fault: Fault, prefix: &str, time: &std::sync::Arc<RetryTime>) {
             Fault::Refused if put(request) && elapsed < Duration::from_secs(10) => {
                 Some(Answer::Disconnect)
             }
+            Fault::Catalog
+                if request.method == "PUT"
+                    && !request.key.contains("/packs/")
+                    && state
+                        .objects
+                        .keys()
+                        .any(|key| key.starts_with(&under) && key.contains("/packs/"))
+                    && elapsed < Duration::from_secs(30) =>
+            {
+                Some(Answer::Disconnect)
+            }
             Fault::Refused if put(request) => Some(Reply::error(403, "AccessDenied").into()),
             _ => None,
         }
@@ -82,6 +95,7 @@ async fn admitted_outages_share_a_bound_and_keep_the_lost_answer_rules() -> Resu
         Fault::Dead,
         Fault::Refused,
         Fault::BeforeAdmission,
+        Fault::Catalog,
     ] {
         exercise(fault, None).await?;
     }
@@ -158,11 +172,12 @@ async fn exercise(fault: Fault, cli: Option<bool>) -> Result<()> {
         .cloned()
         .collect();
     match fault {
-        Fault::Recovers => {
+        Fault::Recovers | Fault::Catalog => {
             assert!((30..=45).contains(&elapsed), "{elapsed}s");
             assert!(remote.held && remote.sealed);
             assert_eq!(packs_under(&prefix).len(), 1);
-            assert!(pack_requests.iter().any(|line| line.starts_with("GET ")));
+            let read_back = pack_requests.iter().any(|line| line.starts_with("GET "));
+            assert_eq!(read_back, matches!(fault, Fault::Recovers));
         }
         Fault::Dead => {
             assert!((180..195).contains(&elapsed), "{elapsed}s");

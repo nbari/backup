@@ -399,6 +399,8 @@ async fn a_lost_head_fails_the_repair_and_the_others_are_repaired() -> Result<()
             floor(&fx, 1)?.generation.get(),
             *before.get(1).context("no credit")?
         );
+        assert_eq!(fresh(&fx)?, vec![false, true]);
+        assert_eq!(sealed(&fx)?, vec![true, false]);
     }
     Ok(())
 }
@@ -1060,7 +1062,8 @@ async fn a_head_is_admitted_after_removing_and_readding_its_marker() -> Result<(
 /// A check reads the head on record and the manifest it names: a manifest
 /// of other bytes of its length is found by a check that reads it, a head
 /// that is gone by any check. A repair refuses the destination whose head
-/// is gone and fails, and takes nothing off the record there.
+/// is gone and fails. Its floor and credit stay, and no version is sealed
+/// there until a new catalog is.
 #[tokio::test]
 async fn paged_credit_checks_remote_head_and_manifest() -> Result<()> {
     let fx = setup(1).await?;
@@ -1096,7 +1099,8 @@ async fn paged_credit_checks_remote_head_and_manifest() -> Result<()> {
     let repaired = verify(&fx.cfg, "t", Some(fx.lock()?)).await;
     assert!(repaired.is_err(), "a destination rolled back is refused");
     assert_eq!(credited(&fx)?, before);
-    assert_eq!(sealed(&fx)?, vec![true]);
+    assert_eq!(fresh(&fx)?, vec![true]);
+    assert_eq!(sealed(&fx)?, vec![false]);
     Ok(())
 }
 

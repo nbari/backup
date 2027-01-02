@@ -788,7 +788,9 @@ async fn settle_admitted(
             Ok(store) => {
                 let left = destination::probe_warning(&store);
                 report.notices.extend(left.map(|notice| (id, notice)));
-                store.admitted_for_writes(None);
+                if let Some(warning) = lock.outage_warning.get() {
+                    store.admitted_for_writes(*warning);
+                }
                 outlet.store = store;
             }
             Err(error) => {
@@ -839,13 +841,15 @@ async fn settle_previous(
     match pending_copy(outlet, &ready).await? {
         BlobCopy::Blob(()) => {
             confirm_present(outlet, &ready).await?;
+            // The head alone was looked at. Something it names may be what a
+            // repair found gone since, so a fresh publication stays owed.
             acknowledge(
                 base,
                 writer,
                 id,
                 &ready,
                 &writer.staged_pieces(id, ready.generation)?,
-                !writer.inherits_pieces(id, ready.generation)?,
+                false,
             )?;
             outlet.at = Some((ready.generation, ready.hash));
         }

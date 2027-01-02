@@ -166,9 +166,10 @@ backup edit mybackup --rm-to /mnt/old --to /mnt/new
 Adding the new path alone is refused ("it is the destination /mnt/old of this
 backup (its marker says so), or a copy of it"), and the refusal gives that
 command. A disk that comes back older than the catalog on record (restored
-from an image, an old copy) is refused as rolled back; only for a disk known
-to be replaced, `--rm-to` and then `--to` takes it as it is, and `verify
---repair` fills it again.
+from an image, an old copy) is refused as rolled back. Removing it and adding
+it again does not change that: its marker is known, and nothing is published
+there below what was there. See [When a destination was rolled
+back](backing-up.md#when-a-destination-was-rolled-back).
 
 **A restore from one disk alone** needs that disk, the recovery phrase, and a
 catalog: the one on this host, or one recovered from that disk (`backup

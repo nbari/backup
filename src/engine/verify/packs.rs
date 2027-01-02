@@ -79,11 +79,19 @@ pub(super) async fn check(
     stores: &[Dest],
     report: &mut VerifyReport,
 ) -> Result<()> {
-    let mut outcomes = Vec::with_capacity(stores.len());
+    let mut outcomes: Vec<Outcome> = Vec::with_capacity(stores.len());
     let mut reads = PendingReads::default();
     for dest in stores {
-        let mut outcome =
-            check_destination(catalog, checks, dest, None, false, Some(&mut reads)).await?;
+        let found = check_destination(catalog, checks, dest, None, false, Some(&mut reads)).await;
+        let mut outcome = match found {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                for earlier in outcomes {
+                    report.troubles.merge(earlier.troubles);
+                }
+                return Err(err);
+            }
+        };
         outcome.report_site(report, dest.id, false);
         outcomes.push(outcome);
     }
@@ -92,7 +100,15 @@ pub(super) async fn check(
 
     // An edit can delete a destination and its copies while the check runs.
     // Leave it out of the counts. The final check still reports the edit.
-    let configured = catalog.destinations()?;
+    let configured = match catalog.destinations() {
+        Ok(configured) => configured,
+        Err(err) => {
+            for outcome in outcomes {
+                report.troubles.merge(outcome.troubles);
+            }
+            return Err(err);
+        }
+    };
     let mut copies = PackCopiesChecked::default();
     for (dest, outcome) in stores.iter().zip(outcomes) {
         if !configured
@@ -137,7 +153,7 @@ pub(super) async fn repair(
     let mut targets = Vec::with_capacity(stores.len());
     let mut checked = Vec::new();
     // A destination whose marker was read but that was refused for writes is
-    // checked, read only, and gets nothing.
+    // checked and read from, and gets nothing.
     for (dest, admitted) in stores
         .iter()
         .map(|dest| (dest, true))
@@ -161,12 +177,14 @@ pub(super) async fn repair(
             unresolved.insert(dest.id);
             report.troubles.merge(outcome.troubles);
         }
-        if admitted {
+        // A refused one still gives what it has to the others: its marker is
+        // the one on record, and a pack counts only once its bytes match.
+        if admitted || !targets.is_empty() {
             targets.push(RepairTarget {
                 id: dest.id,
                 name: dest.display_name(),
                 store: dest.store.clone(),
-                writable: !unresolved.contains(&dest.id),
+                writable: admitted && !unresolved.contains(&dest.id),
                 readable: outcome.readable,
             });
         }

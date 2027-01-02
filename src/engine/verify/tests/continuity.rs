@@ -721,3 +721,35 @@ async fn a_repair_writes_nothing_at_a_destination_it_refuses() -> Result<()> {
     assert_eq!(floor, (i64::try_from(successor)?, head));
     Ok(())
 }
+
+/// A head that was written and not confirmed says nothing of the pieces it
+/// names. Where one of them is gone since, the repair does not count that
+/// publication as the fresh one it asks for, and seals every piece anew.
+#[tokio::test]
+async fn an_unconfirmed_head_settles_no_fresh_publication() -> Result<()> {
+    let fx = two_files().await?;
+    let (disk, id) = (disk(&fx)?, dest_id(&fx)?);
+    raw(&fx)?.execute("UPDATE DestinationAttempts SET publication_fresh=1", [])?;
+    let before = pieces_at(&disk)?;
+    fs::write(fx.src.join("a.txt"), NEW)?;
+    Box::pin(with_stop("head", run_again(&fx))).await?;
+    let (stopped, _) = pending(&fx, id)?.context("no pending publication")?;
+    assert_eq!(heads_at(&disk)?.last(), Some(&stopped));
+    let after = pieces_at(&disk)?;
+    let new: Vec<_> = after.difference(&before).collect();
+    lose(new.first().context("no new piece")?, Loss::Removed)?;
+
+    let repaired = verify(&fx.cfg, "t", Some(fx.lock()?)).await?;
+    assert!(
+        repaired.lost_catalogs.is_empty(),
+        "{:?}",
+        repaired.lost_catalogs
+    );
+    assert!(!fresh_required(&fx, id)?);
+    let (generation, versions) = published(&fx, &disk).await?;
+    assert!(generation > stopped);
+    assert_eq!(versions, 2);
+    let checked = verify_to(&fx.cfg, "t", None, Depth::Bytes, None).await?;
+    assert!(checked.lost_catalogs.is_empty() && checked.troubles.is_empty());
+    restore_versions(&fx, &[OLD, NEW]).await
+}

@@ -65,7 +65,7 @@ pub(crate) async fn lock_backup(
     crate::db::sqlite::admission::refuse_unsupported_if_known(
         &globals.home.join(format!("{name}.db")),
     )?;
-    CatalogLock::acquire(&globals.home, name, wait, |busy| {
+    let lock = CatalogLock::acquire(&globals.home, name, wait, |busy| {
         if !globals.quiet {
             let holder = busy
                 .holder()
@@ -77,7 +77,10 @@ pub(crate) async fn lock_backup(
             );
         }
     })
-    .await
+    .await?;
+    lock.outage_warning
+        .get_or_init(|| outage_warning(globals.quiet));
+    Ok(lock)
 }
 
 pub(crate) async fn admit_backup_writer(

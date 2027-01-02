@@ -1825,6 +1825,7 @@ async fn ready_targets(
             "No destination could be written and a destination holds a newer catalog";
         return Err(stopped(targets, unopened, destinations, failures));
     }
+    lock.outage_warning.get_or_init(|| warnings.outage_warning);
     for target in targets
         .iter()
         .filter(|target| admitted.contains(&target.id))
@@ -2253,10 +2254,18 @@ async fn admit_targets(
                 if let Some(store) = destination::identified_store(&err) {
                     target.store = store;
                 }
-                let newer_head = matches!(
-                    err.downcast_ref::<format1::FenceError>(),
-                    Some(format1::FenceError::Unknown(_))
-                );
+                let fence = err.downcast_ref::<format1::FenceError>();
+                let newer_head = matches!(fence, Some(format1::FenceError::Unknown(_)));
+                if matches!(
+                    fence,
+                    Some(format1::FenceError::Behind | format1::FenceError::Unnamed)
+                ) {
+                    // More than the head can be gone. Once the head is back,
+                    // the next catalog there takes over nothing unseen.
+                    catalog
+                        .format1_writer(lock)?
+                        .require_fresh(destination.id)?;
+                }
                 let not_mounted = destination.kind == crate::storage::DestinationKind::Filesystem
                     && crate::storage::not_mounted(&err);
                 let reason = destination::admission_reason(&err);

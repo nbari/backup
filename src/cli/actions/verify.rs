@@ -1,3 +1,5 @@
+mod unfinished;
+
 use super::output::Output;
 use crate::{
     cli::{
@@ -80,53 +82,37 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
             Reporting {
                 outage_warning: super::outage_warning(globals.quiet),
                 progress: progress.as_ref().map(|display| display.counts().as_ref()),
-                report: json.then_some(&mut partial),
+                report: Some(&mut partial),
             },
         )
         .await;
         drop(progress);
         let (report, worked) = match result {
             Ok(report) => (report, Ok(())),
-            Err(error) if json && partial.started => (partial, Err(error)),
-            Err(error) => return Err(error),
+            Err(error) if if json { partial.started } else { partial.told } => {
+                (partial, Err(error))
+            }
+            Err(error) => {
+                if let Some(found) = unfinished::found(&partial, repair) {
+                    let _ = writeln!(std::io::stderr(), "{found}");
+                }
+                return Err(error);
+            }
         };
 
         let mut out = Output::stdout();
         if !globals.quiet {
-            for warning in report
-                .scratch_warnings
-                .iter()
-                .chain(&report.probe_warnings)
-                .chain(&report.publication_notices)
-            {
-                let _ = writeln!(std::io::stderr(), "Warning: {warning}");
-            }
-            for notice in &report.given_up_heads {
-                let _ = writeln!(std::io::stderr(), "{notice}");
-            }
-            if report.unqueued_pack_reads > 0 {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Warning: {} full pack read date(s) could not be queued",
-                    report.unqueued_pack_reads
-                );
-            }
-            for head in &report.heads {
-                if head.catalog_code.is_none()
-                    && matches!(head.state, HeadState::Current { .. } | HeadState::Empty)
-                {
-                    super::warn_missing_catalog_code(&head.name);
-                }
-            }
+            print_notices(&report);
             if !json {
                 print_report(&mut out, &name, repair, depth, &report);
             }
         }
         // A check that found damage fails after reporting what it checked.
-        let complete = worked.is_ok();
-        let outcome = worked.and_then(|()| {
-            failure(&name, repair, deep, &report).map_or(Ok(()), |why| Err(anyhow!(why)))
-        });
+        let complete = worked.is_ok() || report.told;
+        if !complete && let Some(found) = unfinished::found(&report, repair) {
+            let _ = writeln!(std::io::stderr(), "{found}");
+        }
+        let outcome = outcome_of(worked, failure(&name, repair, deep, &report), report.told);
         if json {
             let document = json_report(&name, depth, repair, &report, complete, outcome.is_ok());
             super::write_json(&document, &outcome)?;
@@ -135,6 +121,46 @@ pub async fn handle(action: Action, globals: &GlobalArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// What does not fail the command and goes to standard error.
+fn print_notices(report: &VerifyReport) {
+    for warning in report
+        .scratch_warnings
+        .iter()
+        .chain(&report.probe_warnings)
+        .chain(&report.publication_notices)
+    {
+        let _ = writeln!(std::io::stderr(), "Warning: {warning}");
+    }
+    for notice in &report.given_up_heads {
+        let _ = writeln!(std::io::stderr(), "{notice}");
+    }
+    if report.unqueued_pack_reads > 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Warning: {} full pack read date(s) could not be queued",
+            report.unqueued_pack_reads
+        );
+    }
+    for head in &report.heads {
+        if head.catalog_code.is_none()
+            && matches!(head.state, HeadState::Current { .. } | HeadState::Empty)
+        {
+            super::warn_missing_catalog_code(&head.name);
+        }
+    }
+}
+
+/// How the command ends, with what the report `found`. Where the work was
+/// `told` in full, its error is the refusal of a destination: the report has
+/// the reason, and what else is wrong. Any other error stays the answer.
+fn outcome_of(worked: Result<()>, found: Option<String>, told: bool) -> Result<()> {
+    match (worked, found) {
+        (Err(error), _) if !told => Err(error),
+        (_, Some(why)) => Err(anyhow!(why)),
+        (worked, None) => worked,
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -663,8 +689,8 @@ fn print_heads(out: &mut Output, report: &VerifyReport) {
     }
     if report.writer_file == WriterFile::Missing {
         out.line(format_args!(
-            "  (no writer file this user can read: every head was checked by its certificate \
-             and signature)"
+            "  (no writer file this user can read: the heads that were read were checked by \
+             their certificates and signatures)"
         ));
     }
     super::print_catalog_codes(
@@ -1310,6 +1336,7 @@ mod tests {
             probe_warnings: Vec::new(),
             heads: Vec::new(),
             started: false,
+            told: false,
             sites: Vec::new(),
             unreadable_sources: None,
             stop_reason: "Verification could not finish",
