@@ -174,7 +174,10 @@ async fn a_read_of_a_generation_says_that_newer_heads_could_not_be_read() -> Res
                 || Ok(Zeroizing::new(fx.phrase.clone())),
                 async |trusted| {
                     assert_eq!(trusted.generation, 1);
-                    assert_eq!(trusted.newer, (!unreadable).then_some(2));
+                    assert_eq!(
+                        trusted.newer.map(|at| at.generation),
+                        (!unreadable).then_some(2)
+                    );
                     Ok(true)
                 },
                 |warning| warnings.push(warning),

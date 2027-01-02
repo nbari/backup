@@ -9,7 +9,7 @@ use crate::{
         globals::GlobalArgs,
     },
     engine::recover::{
-        AfterAnswer, Contradicted, InstallFailed, Onward, ReadBackup, ReadFrom, Recovered,
+        AfterAnswer, Contradicted, InstallFailed, Newer, Onward, ReadBackup, ReadFrom, Recovered,
         Recovery, Trusted, Witness, Witnessed,
     },
     storage::DestinationKind,
@@ -153,15 +153,6 @@ pub(super) async fn read_from_with(
         &read.damaged,
         read.generation,
     );
-    if !globals.quiet
-        && let Some(newer) = read.newer
-    {
-        let at = escaped_path(Path::new(&read.at));
-        let _ = writeln!(
-            std::io::stderr(),
-            "{at} holds generation {newer}, newer than the one selected."
-        );
-    }
     Ok(read)
 }
 
@@ -408,6 +399,11 @@ fn confirmation_terminal<T: Terminal>(
     if !trusted.ask {
         if !console.quiet {
             let _ = told(&mut console.out, name, trusted, purpose);
+        } else if let Some(newer) = trusted.newer.filter(|newer| newer.later_term) {
+            // Nobody is asked, and it may be the catalog of someone removed.
+            let at = escaped_path(Path::new(&trusted.at));
+            let told = holds_newer(&at, trusted.generation, newer);
+            let _ = writeln!(console.err, "Warning: {told}");
         }
         return Ok(None);
     }
@@ -524,11 +520,13 @@ fn told(
             witnessed(&witness.seen, trusted.generation)
         )?;
     }
-    if matches!(purpose, Purpose::Install)
-        && let Some(newer) = trusted.newer
-    {
+    if let Some(newer) = trusted.newer {
         let at = escaped_path(Path::new(&trusted.at));
-        let onward = beside_newer(&at, trusted.generation, newer, trusted.onward);
+        let onward = match purpose {
+            Purpose::Install => trusted.onward,
+            Purpose::Read => Onward::ReadOnly,
+        };
+        let onward = beside_newer(&at, trusted.generation, newer, onward);
         writeln!(out, "{onward}")?;
     }
     writeln!(
@@ -556,10 +554,25 @@ fn told(
     out.flush()
 }
 
+/// That a newer catalog is at `at`, and whether it is of a later writer term:
+/// the one taken may then be by someone who was removed.
+fn holds_newer(at: &str, generation: u64, newer: Newer) -> String {
+    let later = if newer.later_term {
+        "of a later writer term (someone may have been removed since) than"
+    } else {
+        "newer than"
+    };
+    format!(
+        "{at} holds generation {}, {later} generation {generation}.",
+        newer.generation
+    )
+}
+
 /// What follows from recovering `generation` at `at`, where the newer
 /// generation `newer` still is.
-fn beside_newer(at: &str, generation: u64, newer: u64, onward: Onward) -> String {
-    let holds = format!("{at} holds generation {newer}, newer than generation {generation}.");
+fn beside_newer(at: &str, generation: u64, newer: Newer, onward: Onward) -> String {
+    let holds = holds_newer(at, generation, newer);
+    let newer = newer.generation;
     match onward {
         Onward::NewTerm => format!(
             "{holds} The next run publishes a new writer term from generation {generation}, and \
@@ -839,13 +852,65 @@ mod tests {
         Ok(String::from_utf8(told_out)?)
     }
 
+    /// Nobody answers a question: a catalog of an earlier writer term is told
+    /// all the same, also to a quiet command.
+    #[test]
+    fn a_later_writer_term_is_told_to_a_quiet_command() -> Result<()> {
+        for purpose in [Purpose::Install, Purpose::Read] {
+            for (later_term, lines) in [(true, 1), (false, 0)] {
+                let mut reached = trusted(false, Vec::new());
+                reached.newer = Some(Newer {
+                    generation: 7,
+                    later_term,
+                });
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let console = Console {
+                    out: &mut out,
+                    out_is_terminal: false,
+                    err: &mut err,
+                    quiet: true,
+                };
+                assert!(confirm_on(
+                    console, "t", &reached, not_opened, purpose, confirmed
+                )?);
+                let warned = String::from_utf8(err)?;
+                assert_eq!(out, b"");
+                assert_eq!(warned.lines().count(), lines, "{warned}");
+                assert_eq!(warned.contains("of a later writer term"), later_term);
+            }
+        }
+        Ok(())
+    }
+
+    /// One who is asked sees the newer catalog first, also to read only.
+    #[test]
+    fn a_newer_catalog_is_told_before_it_is_used_for_reading() -> Result<()> {
+        let mut asked = trusted(true, Vec::new());
+        asked.newer = Some(Newer {
+            generation: 7,
+            later_term: true,
+        });
+        let mut shown = Vec::new();
+        told(&mut shown, "t", &asked, Purpose::Read)?;
+        let shown = String::from_utf8(shown)?;
+        assert!(shown.contains("holds generation 7, of a later writer term"));
+        assert!(!shown.contains("The next run publishes"), "{shown}");
+        Ok(())
+    }
+
     /// What follows from an older generation is told before the question:
     /// the founder goes on in a new term, a co-owner is refused.
     #[test]
     fn an_older_generation_tells_how_it_goes_on_before_the_question() -> Result<()> {
+        let newer = |generation, later_term| {
+            Some(Newer {
+                generation,
+                later_term,
+            })
+        };
         let mut asked = trusted(true, Vec::new());
         assert!(!report_of(&asked)?.contains("newer than generation"));
-        asked.newer = Some(7);
+        asked.newer = newer(7, false);
         let founder = report_of(&asked)?;
         for part in [
             "/mnt/a holds generation 7, newer than generation 4.",
@@ -856,6 +921,14 @@ mod tests {
             assert!(founder.contains(part), "{part:?}: {founder}");
         }
         assert!(!founder.contains("given up"), "{founder}");
+        // Newer by its writer term, whatever the number asked for.
+        asked.newer = newer(5, true);
+        let superseded = report_of(&asked)?;
+        assert!(
+            superseded.contains("holds generation 5, of a later writer term (someone may have"),
+            "{superseded}"
+        );
+        asked.newer = newer(7, false);
         asked.onward = Onward::SameTerm;
         let co_owner = report_of(&asked)?;
         assert!(

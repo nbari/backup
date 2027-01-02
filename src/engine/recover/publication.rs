@@ -145,7 +145,7 @@ pub(super) struct Found {
     pub version: u64,
     pub ident: [u8; 16],
     pub binding: Binding,
-    pub newer: Option<u64>,
+    pub newer: Option<Newer>,
     /// Why the newest head could not be told, for a read of a generation.
     newest_error: Option<String>,
     term: Term,
@@ -315,17 +315,33 @@ impl PublicationRead {
         }
     }
 
+    fn no_head_at(&self, at: &str) -> String {
+        let at = crate::utils::format::escaped_path(Path::new(at));
+        self.selection.generation.map_or_else(
+            || format!("{at}: no authenticated head matches the requested publication"),
+            |n| {
+                format!(
+                    "{at}: no catalog of generation {n} that these words can authenticate is there"
+                )
+            },
+        )
+    }
+
+    const fn operation(&self) -> Operation {
+        if self.install {
+            Operation::Strict
+        } else {
+            Operation::ReadOnly
+        }
+    }
+
     async fn select(&self, dest: Remote, at: &str) -> Result<Found> {
         ensure!(
             !self.install || !dest.used_founder_fallback(),
             "A fallback namespace can be read but cannot be installed"
         );
         let authority = self.words.credential().authority();
-        let operation = if self.install {
-            Operation::Strict
-        } else {
-            Operation::ReadOnly
-        };
+        let operation = self.operation();
         let mut newest = None;
         let mut newest_error = None;
         let mut highest_term = None;
@@ -370,7 +386,7 @@ impl PublicationRead {
         } else {
             dest.newest(authority, operation).await?
         }
-        .context("No authenticated head matches the requested publication")?;
+        .with_context(|| self.no_head_at(at))?;
         ensure!(
             !self.install || head.signature_warning().is_none(),
             "Cannot install a head with an invalid signature"
@@ -399,7 +415,8 @@ impl PublicationRead {
             let latest = latest.selected(dest.marker())?.admitted().binding();
             term = term.max(latest.term);
             epoch = epoch.max(latest.epoch);
-            Some(latest.generation.get()).filter(|n| *n > generation)
+            let taken = (binding.term, binding.generation);
+            newer_than(taken, (latest.term, latest.generation))
         } else {
             None
         };
@@ -737,7 +754,10 @@ impl PublicationRead {
         let grant = adoption::Grant {
             cert: &cert,
             floors,
-            newest: found.newer.unwrap_or(found.generation),
+            newest: found
+                .newer
+                .map_or(0, |newer| newer.generation)
+                .max(found.generation),
             term,
             epoch,
             next: Generation::new(found.generation)?.next()?,
@@ -900,6 +920,25 @@ impl PublicationRead {
         }
         (result, term, epoch, floors)
     }
+}
+
+/// The newest head at a destination, where an older catalog was asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Newer {
+    pub generation: u64,
+    /// It is of a later writer term: someone may have been removed between
+    /// the catalog asked for and this one.
+    pub later_term: bool,
+}
+
+/// The newest head, where it comes after the one `taken`.
+/// A head of an earlier term is not the newest whatever its number: a person
+/// removed since still has the key of that term.
+fn newer_than(taken: (Term, Generation), newest: (Term, Generation)) -> Option<Newer> {
+    (newest > taken).then_some(Newer {
+        generation: newest.1.get(),
+        later_term: newest.0 > taken.0,
+    })
 }
 
 #[cfg(test)]
@@ -1090,5 +1129,28 @@ impl super::ReadFrom {
         .await;
         staging.remove()?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A later term is newer whatever the numbers; within one the number is.
+    #[test]
+    fn a_later_term_follows_any_generation_of_an_earlier_one() -> Result<()> {
+        let at = |term, generation| anyhow::Ok((Term::new(term)?, Generation::new(generation)?));
+        let newer = |generation, later_term| {
+            Some(Newer {
+                generation,
+                later_term,
+            })
+        };
+        assert_eq!(newer_than(at(1, 1000)?, at(2, 5)?), newer(5, true));
+        assert_eq!(newer_than(at(1, 5)?, at(2, 6)?), newer(6, true));
+        assert_eq!(newer_than(at(1, 5)?, at(1, 6)?), newer(6, false));
+        assert_eq!(newer_than(at(1, 5)?, at(1, 5)?), None);
+        assert_eq!(newer_than(at(2, 5)?, at(1, 1000)?), None);
+        Ok(())
     }
 }

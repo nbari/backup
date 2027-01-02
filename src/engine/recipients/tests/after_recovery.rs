@@ -166,7 +166,7 @@ async fn the_founder_goes_on_from_an_older_generation_in_a_new_term() -> Result<
     let before = generations(&fx, 0)?;
     let newest = *before.last().context("no head")?;
     let (cfg, recovered) = recover_at(&fx, Who::Founder, &reference, 0, Some(newest - 1)).await?;
-    assert_eq!(recovered.newer, Some(newest));
+    assert_eq!(recovered.newer.map(|at| at.generation), Some(newest));
     assert_eq!(recovered.onward, Onward::NewTerm);
     let old_terms = terms(&fx, 0)?;
     let checked = verify(&cfg, "t", None).await?;
@@ -193,6 +193,8 @@ async fn the_founder_goes_on_from_an_older_generation_in_a_new_term() -> Result<
     assert!(latest.generation > newest);
     let (_, asked) = recover_at(&fx, Who::Founder, &reference, 0, Some(newest)).await?;
     assert_eq!(asked.generation, newest);
+    let newer = asked.newer.context("the newer catalog was not told")?;
+    assert!(newer.later_term && newer.generation > newest);
 
     fs::write(fx.src.join("a.txt"), "and once more")?;
     run_in(&cfg).await?;
@@ -220,7 +222,7 @@ async fn a_co_owner_does_not_go_on_from_an_older_generation() -> Result<()> {
     let before = generations(&fx, 0)?;
     let newest = *before.last().context("no head")?;
     let (cfg, recovered) = recover_at(&fx, Who::CoOwner, &reference, 0, Some(newest - 1)).await?;
-    assert_eq!(recovered.newer, Some(newest));
+    assert_eq!(recovered.newer.map(|at| at.generation), Some(newest));
     assert_eq!(recovered.onward, Onward::SameTerm);
     let told = run_in(&cfg).await.err().context("the run went on")?;
     assert!(

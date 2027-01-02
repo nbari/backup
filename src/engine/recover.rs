@@ -17,6 +17,7 @@ use crate::{
 };
 use adoption::Rebound;
 use anyhow::{Context as _, Result, anyhow};
+pub use publication::Newer;
 #[cfg(test)]
 use publication::stage_newer_image;
 use publication::{Binding, PublicationRead, ReadAccess};
@@ -63,7 +64,7 @@ pub struct Recovered {
     /// The generation of the newest head at the destination recovered from,
     /// when an older publication was asked for and that head is one of the
     /// destination's.
-    pub newer: Option<u64>,
+    pub newer: Option<Newer>,
     /// How this catalog can go on where that newer head is.
     pub onward: Onward,
     /// Where the destination recovered from is on record now (its label):
@@ -436,7 +437,6 @@ pub(crate) struct ReadBackup {
     pub on_record: Vec<Destination>,
     pub generation: u64,
     pub damaged: Vec<Witness>,
-    pub newer: Option<u64>,
     held: Option<u64>,
 }
 
@@ -491,6 +491,10 @@ impl ReadFrom {
         for warning in super::scratch::existing_warnings(config, &base.path) {
             warn(warning);
         }
+        // Before the question: the answer may depend on it.
+        if let Some(warning) = found.newer_unchecked() {
+            warn(warning);
+        }
         let (found, stage, staged, damaged) = Box::pin(read.confirmed(
             found,
             StageAt::Read(&base),
@@ -504,9 +508,6 @@ impl ReadFrom {
         };
         if found.dest.used_founder_fallback() {
             warn("Found the backup by matching the founding words in another namespace; using that namespace for this read only.".to_owned());
-        }
-        if let Some(warning) = found.newer_unchecked() {
-            warn(warning);
         }
         if let Some(warning) = found.head.signature_warning() {
             warn(format!(
@@ -534,7 +535,6 @@ impl ReadFrom {
             on_record: staged.on_record,
             generation: found.generation,
             damaged,
-            newer: found.newer,
             held: staged.rebound.held,
         })
     }
@@ -656,7 +656,7 @@ pub struct Trusted {
     pub generation: u64,
     /// The generation of the newest head there, when an older one was
     /// asked for, and how the catalog goes on beside it.
-    pub newer: Option<u64>,
+    pub newer: Option<Newer>,
     pub onward: Onward,
     /// Its latest version.
     pub version: u64,
@@ -2311,7 +2311,7 @@ mod tests {
         let recovered = fx
             .recover(&cfg_newer, from, Some(asked), &fx.phrase)
             .await?;
-        assert_eq!(recovered.newer, Some(newer));
+        assert_eq!(recovered.newer.map(|at| at.generation), Some(newer));
         overwrite(&latest, &corrupt)?;
         let out = fx.tmp.path().join("out");
         assert_eq!(fx.restored(&cfg, &out, None).await?.0, first);

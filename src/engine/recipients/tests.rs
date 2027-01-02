@@ -445,7 +445,13 @@ async fn a_recipient_recovers_the_exact_catalog_with_a_reference() -> Result<()>
     ))
     .await?;
     // The add published generation 2, each run one more.
-    assert_eq!((recovered.generation, recovered.newer), (3, Some(4)));
+    assert_eq!(
+        (
+            recovered.generation,
+            recovered.newer.map(|at| at.generation)
+        ),
+        (3, Some(4))
+    );
     Ok(())
 }
 

@@ -102,6 +102,10 @@ a **conflicting or newer writer term** blocks recovery unless you gave
 `--generation` or `--exactly`, even when `--at-least` is reached. For a
 co-owner, a newer writer term or epoch at any destination blocks recovery
 even with `--generation` or `--exactly`.
+With `--generation`, a newer head at the destination you read from is shown
+before the question, and whether it is of a later writer term: a person may
+have been removed in between, who can still write catalogs of the earlier one.
+Where nothing is asked, that is a warning also with `-q`.
 With `--exactly`, the report still shows newer heads. First find out which
 host writes this backup now, then take one of the catalogs: recover from that destination (`--from`), or
 take this one with `--generation`, which takes that side knowingly. One that

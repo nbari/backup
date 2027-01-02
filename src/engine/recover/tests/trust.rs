@@ -124,10 +124,8 @@ async fn exactly_pins_the_noted_catalog_before_and_after_staging() -> Result<()>
             Ok(true)
         })
         .await?;
-    assert_eq!(
-        (result.generation, result.version, result.newer),
-        (2, 2, Some(3))
-    );
+    assert_eq!((result.generation, result.version), (2, 2));
+    assert_eq!(result.newer.map(|at| at.generation), Some(3));
     fs::rename(heads.join("00000000000000000002"), &noted)?;
     let cfg = fx.other_host("higher-exact")?;
     let error = fx
