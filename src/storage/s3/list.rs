@@ -334,7 +334,7 @@ impl S3Store {
         before: Option<&crate::storage::format1::Entry>,
         limit: usize,
     ) -> anyhow::Result<Vec<crate::storage::format1::Entry>> {
-        use crate::storage::format1::{Entry, Window};
+        use crate::storage::format1::{Entry, Stamp, Window};
 
         let root = self.root().as_str();
         let prefix = format!("{root}{directory}/");
@@ -344,6 +344,11 @@ impl S3Store {
                 .key
                 .strip_prefix(root)
                 .ok_or_else(|| anyhow::anyhow!("Invalid head listing"))?;
+            let stamp = super::strong_tag(&entry.etag).map(|tag| Stamp {
+                tag: tag.to_owned(),
+                size: entry.size,
+                modified: entry.modified.clone(),
+            });
             let entry = if directory == "heads" {
                 let rest = entry
                     .key
@@ -354,11 +359,13 @@ impl S3Store {
                         path: format!("{directory}/{first}"),
                         directory: true,
                         unreadable: false,
+                        stamp: None,
                     },
                     _ => Entry {
                         path: path.to_owned(),
                         directory: false,
                         unreadable: false,
+                        stamp,
                     },
                 }
             } else {
@@ -366,6 +373,7 @@ impl S3Store {
                     path: path.to_owned(),
                     directory: false,
                     unreadable: false,
+                    stamp,
                 }
             };
             window.add(entry);
@@ -420,6 +428,7 @@ impl S3Store {
                         path: name.to_owned(),
                         directory: true,
                         unreadable: false,
+                        stamp: None,
                     });
                 }
                 Ok(())

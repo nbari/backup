@@ -2734,6 +2734,7 @@ fn format1_window(
                     path: format!("{prefix}/{}", escaped_path(Path::new(child))),
                     directory: false,
                     unreadable: true,
+                    stamp: None,
                 });
             }
             continue;
@@ -2753,6 +2754,7 @@ fn format1_window(
             path: prefix.map_or_else(|| text.to_owned(), |prefix| format!("{prefix}/{text}")),
             directory,
             unreadable: false,
+            stamp: None,
         });
     }
     Ok(window.finish())

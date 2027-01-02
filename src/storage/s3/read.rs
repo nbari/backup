@@ -781,7 +781,7 @@ fn one_value(response: &Response, name: header::HeaderName) -> Option<&str> {
 
 /// Amazon S3 gives quoted `ETags`. `RustFS` can give bare `ETags`.
 /// Compare those forms alike and reject weak tags, which need not identify bytes.
-fn strong_tag(tag: &str) -> Option<&str> {
+pub(in crate::storage) fn strong_tag(tag: &str) -> Option<&str> {
     let tag = tag.trim();
     if tag.starts_with("W/") || !super::is_etag(tag) {
         return None;

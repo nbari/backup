@@ -108,7 +108,7 @@ fn strict_point(encoded: &[u8; 32]) -> bool {
         .is_some_and(|point| point.compress() == compressed && !point.is_small_order())
 }
 
-// Prune reads every head again at each fence. Remember the successful
+// Prune judges every head again at each fence. Remember the successful
 // signature checks of this invocation, in memory only: no file can add one.
 // Path, marker, term, tag and line checks still run each time.
 tokio::task_local! {

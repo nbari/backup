@@ -33,6 +33,7 @@ mod write;
 pub(crate) mod mock;
 #[cfg(test)]
 pub(crate) use read::RANGE_UNREACHABLE;
+pub(super) use read::strong_tag;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -59,7 +59,7 @@ hex = "0.4.3"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 ignore = "0.4.35"
 indicatif = "0.18.6"
-jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+jiff = { version = "1.2.0", default-features = false, features = ["std"] }
 md5 = "0.8"
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 ml-kem = { version = "0.3.8", features = ["hazmat", "zeroize"] }

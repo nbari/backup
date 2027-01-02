@@ -12,7 +12,10 @@ use crate::{
         text::WriterCredential,
         tree::Term,
     },
-    storage::{BlobStore, ObjectKey, OtherLength, Store, format1::HeadPath},
+    storage::{
+        BlobStore, ObjectKey, OtherLength, Store,
+        format1::{Entry, HeadPath},
+    },
     utils::{format::escaped_text, hash::BlobDigest},
 };
 use anyhow::{Context, Result, ensure};
@@ -165,6 +168,34 @@ pub(super) fn judge(
     }))
 }
 
+/// The head at a listed name: the one this pass judged, if the bucket listing
+/// still shows the same bytes, or a read. Bytes that were judged before are
+/// not judged again. The tip and the retained heads are always read.
+async fn look_at(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    entry: &Entry,
+    marker: &Marker,
+    writer: &WriterCredential,
+    oldest_kept: u64,
+) -> Result<Option<Head>> {
+    let old = HeadName::parse(&entry.path).is_ok_and(|n| n.generation.get() < oldest_kept);
+    let stamp = entry.stamp.as_ref().filter(|_| old);
+    if stamp.is_some()
+        && let Some(head) = super::heads::judged(dest.id, &entry.path, |known, _| known == stamp)
+    {
+        return Ok(Some(head));
+    }
+    let mut tag = None;
+    let head = read_tagged(catalog, dest, store, &entry.path, marker, writer, &mut tag).await?;
+    if let Some(head) = head.filter(|_| old) {
+        let stamp = stamp.filter(|stamp| stamp.read_as(tag.as_deref()));
+        super::heads::remember(dest.id, &entry.path, stamp.cloned(), head);
+    }
+    Ok(head)
+}
+
 pub(super) async fn read(
     catalog: &SqliteCatalog,
     dest: &Destination,
@@ -173,12 +204,29 @@ pub(super) async fn read(
     marker: &Marker,
     writer: &WriterCredential,
 ) -> Result<Option<Head>> {
+    read_tagged(catalog, dest, store, path, marker, writer, &mut None).await
+}
+
+async fn read_tagged(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+    store: &Store,
+    path: &str,
+    marker: &Marker,
+    writer: &WriterCredential,
+    answered: &mut Option<String>,
+) -> Result<Option<Head>> {
     let key = ObjectKey::Format1Head(HeadPath::listed(path.into())?);
     match store
         .get_whole_tagged_into(&key, head::HEAD_LEN as u64, Vec::new())
         .await
     {
         Ok((bytes, tag)) => {
+            let digest = *blake3::hash(&bytes).as_bytes();
+            if let Some(head) = super::heads::judged(dest.id, path, |_, h| h.digest == digest) {
+                *answered = tag;
+                return Ok(Some(head));
+            }
             if let Some(head) = judge(Some(catalog), &bytes, path, marker, writer).map_err(|e| {
                 if e.is::<StopsHere>()
                     && let Ok(name) = HeadName::parse(path)
@@ -199,6 +247,7 @@ pub(super) async fn read(
                 }
                 e
             })? {
+                *answered = tag;
                 return Ok(Some(head));
             }
             ensure!(
@@ -468,7 +517,31 @@ fn changed(error: anyhow::Error, path: &str) -> anyhow::Error {
     StopsHere(format!("Cannot confirm given-up catalog {path}: {error:#}")).into()
 }
 
-/// Read and judge every name under `heads/`: the only way a prune looks at the
+/// The given-up catalogs of this destination, by name.
+fn decided(
+    catalog: &SqliteCatalog,
+    dest: &Destination,
+) -> Result<std::collections::BTreeMap<String, Decision>> {
+    let all = catalog.given_up_heads()?.into_iter();
+    Ok(all
+        .filter(|d| Some(d.marker) == dest.ident)
+        .map(|d| (d.key.to_string(), d))
+        .collect())
+}
+
+/// The names of a scan kept in memory at once. Each window lists the whole
+/// directory again, so a small one makes long histories slow.
+#[cfg(not(test))]
+const WINDOW: usize = 1 << 14;
+#[cfg(test)]
+const WINDOW: usize = 128;
+
+fn oldest_kept(catalog: &SqliteCatalog, dest: i64, floor: u64) -> Result<u64> {
+    let pair = catalog.prune_witnesses(dest)?;
+    Ok(pair.iter().fold(floor, |old, (kept, _)| old.min(*kept)))
+}
+
+/// Judge every name under `heads/`, and read what this pass has not: the only way a prune looks at the
 /// heads of a destination. Whatever the caller looks for, a head below the
 /// floor that is not on the recorded line is refused here. What stops this
 /// destination alone is told only at the end, so that it cannot hide a
@@ -484,6 +557,7 @@ pub(super) async fn scan(
     #[cfg(test)]
     super::fault::check(super::fault::Point::BeforeHeadScan)?;
     let floor = dest.heads.floor.map_or(0, |(generation, _)| generation);
+    let oldest_kept = oldest_kept(catalog, dest.id, floor)?;
     let mut look = |path: &str, head: Option<Head>| {
         let checked = match head {
             Some(h) => super::heads::check_seen(dest.id, path, Some(h.digest)),
@@ -498,15 +572,12 @@ pub(super) async fn scan(
         visit(path, head)
     };
     let mut stops = Stops::default();
-    let mut decisions: std::collections::BTreeMap<_, _> = catalog
-        .given_up_heads()?
-        .into_iter()
-        .filter(|d| Some(d.marker) == dest.ident)
-        .map(|d| (d.key.to_string(), d))
-        .collect();
+    let mut decisions = decided(catalog, dest)?;
     let mut before = None;
     loop {
-        let directories = store.format1_entries("heads", before.as_ref(), 128).await?;
+        let directories = store
+            .format1_entries("heads", before.as_ref(), WINDOW)
+            .await?;
         for directory in &directories {
             let path = &directory.path;
             if directory.unreadable {
@@ -530,7 +601,7 @@ pub(super) async fn scan(
             }
             let mut cursor = None;
             loop {
-                let names = store.format1_entries(path, cursor.as_ref(), 128).await?;
+                let names = store.format1_entries(path, cursor.as_ref(), WINDOW).await?;
                 for entry in &names {
                     if entry.directory || entry.unreadable {
                         stops.keep(Err(StopsHere::new("Cannot judge", &entry.path).into()))?;
@@ -549,21 +620,29 @@ pub(super) async fn scan(
                         })?;
                         continue;
                     }
-                    let found =
-                        Box::pin(read(catalog, dest, store, &entry.path, marker, writer)).await;
+                    let found = Box::pin(look_at(
+                        catalog,
+                        dest,
+                        store,
+                        entry,
+                        marker,
+                        writer,
+                        oldest_kept,
+                    ))
+                    .await;
                     stops.unread += usize::from(found.is_err());
                     stops.keep(found.and_then(|head| look(&entry.path, head)))?;
                     if stops.unread == UNREAD {
                         return stops.end();
                     }
                 }
-                if names.len() < 128 {
+                if names.len() < WINDOW {
                     break;
                 }
                 cursor = names.into_iter().last();
             }
         }
-        if directories.len() < 128 {
+        if directories.len() < WINDOW {
             stops.keep(all_gone(store, decisions.values()).await)?;
             return stops.end();
         }

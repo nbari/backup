@@ -67,11 +67,57 @@ impl HeadPath {
 }
 
 /// An immediate entry. A bucket prefix and an object may share one name.
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone)]
 pub(crate) struct Entry {
     pub path: String,
     pub directory: bool,
     pub unreadable: bool,
+    pub stamp: Option<Stamp>,
+}
+
+/// What a bucket listing shows of the bytes at a name: the strong tag, size
+/// and time. Two equal stamps of one name stand for the same bytes. A file has
+/// none: not every filesystem shows a change time that a write cannot keep.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Stamp {
+    pub tag: String,
+    pub size: u64,
+    pub modified: String,
+}
+
+impl Stamp {
+    /// Whether a read after the listing, answered with `tag`, was of these
+    /// bytes. An object replaced since has another stamp in the next listing.
+    pub(crate) fn read_as(&self, tag: Option<&str>) -> bool {
+        tag.and_then(super::s3::strong_tag) == Some(self.tag.as_str())
+    }
+}
+
+// The order, and so the place in a walk, never depends on the stamp.
+impl Entry {
+    fn place(&self) -> (&str, bool, bool) {
+        (&self.path, self.directory, self.unreadable)
+    }
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.place() == other.place()
+    }
+}
+
+impl Eq for Entry {}
+
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Entry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.place().cmp(&other.place())
+    }
 }
 
 pub(super) struct Window<'a> {

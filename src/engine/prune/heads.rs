@@ -8,18 +8,18 @@ use crate::{
     db::sqlite::{Destination, PackListing, SqliteCatalog},
     engine::format1::{CatalogImages, ReadCredential},
     format1::object_name::HeadName,
-    storage::{BlobStore, ObjectKey, PackHash, Store},
+    storage::{BlobStore, ObjectKey, PackHash, Store, format1::Stamp},
     utils::hash::BlobDigest,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{Connection, params};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
-// A scan still reads every head. Once a site's proof is complete, no
+// A scan still judges every name. Once a site's proof is complete, no
 // later scan in this pass may silently expand the set it protects.
 type Index = Arc<Mutex<Connection>>;
 #[derive(Default)]
@@ -27,7 +27,14 @@ struct Pass {
     sites: BTreeMap<i64, Index>,
     collecting: Option<i64>,
     unexpected: Option<String>,
+    /// Heads on the line that this pass read and authenticated, with what a
+    /// bucket listing showed of their bytes. Without it, each delete would
+    /// read all the heads that are left.
+    judged: HashMap<(i64, String), (Option<Stamp>, Head)>,
 }
+
+/// Past this many, a scan reads the others again.
+const JUDGED: usize = 1 << 16;
 
 tokio::task_local! {
     static PROOFS: RefCell<Pass>;
@@ -35,6 +42,34 @@ tokio::task_local! {
 
 pub(super) async fn in_pass<T>(pass: impl Future<Output = T>) -> T {
     PROOFS.scope(RefCell::default(), pass).await
+}
+
+/// What this pass judged at a name, if `same` says that it stands for the
+/// bytes there now.
+pub(super) fn judged(
+    dest: i64,
+    name: &str,
+    same: impl FnOnce(Option<&Stamp>, &Head) -> bool,
+) -> Option<Head> {
+    PROOFS
+        .try_with(|pass| {
+            let pass = pass.borrow();
+            let (stamp, head) = pass.judged.get(&(dest, name.to_owned()))?;
+            same(stamp.as_ref(), head).then_some(*head)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Only a head on the line: that is never taken back while the lock is held.
+pub(super) fn remember(dest: i64, name: &str, stamp: Option<Stamp>, head: Head) {
+    let _ = PROOFS.try_with(|pass| {
+        let mut pass = pass.borrow_mut();
+        let name = (dest, name.to_owned());
+        if head.ancestor && (pass.judged.len() < JUDGED || pass.judged.contains_key(&name)) {
+            pass.judged.insert(name, (stamp, head));
+        }
+    });
 }
 
 // The history listing still has this name. It supplies no witness or pin.

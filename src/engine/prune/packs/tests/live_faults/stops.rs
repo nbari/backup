@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod exclusions;
+mod judged;
 mod restart;
 
 #[tokio::test]

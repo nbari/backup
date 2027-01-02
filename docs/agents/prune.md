@@ -338,6 +338,14 @@ before another send. A version delete stays bound to the same ID.
 A transport failure still ends dispatch. At R2 the refusal adds the
 pins before the next request. Store at most 128 refusal keys in the set
 and spill the rest to a temporary database.
+`line::scan` judges every name under `heads/` each time, but reads an old head
+of a bucket once per pass: while the listing shows the same strong tag, size and
+time (`storage::format1::Stamp`), the head judged then stands (`heads::judged`).
+A bucket whose listing lags behind its reads can so show a change of an old head
+only at that head's own turn. Files are read each time; bytes judged before are
+not judged again. The tip, both retained heads, invalid names and the head about
+to be deleted are always read. Otherwise each delete would read all the heads
+that are left.
 `line::scan` takes the catalog and the destination, and refuses a head below the
 floor that is not on the recorded line (`line::check_recorded`). So every scan
 does: of the admission, of every fence and dispatch in every family, of a

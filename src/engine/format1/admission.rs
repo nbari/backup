@@ -252,6 +252,7 @@ impl Destination {
                         path: name.to_string(),
                         directory: false,
                         unreadable: false,
+                        stamp: None,
                     };
                     if let Some(head) = self
                         .probe(&candidate, authority, operation)
@@ -413,6 +414,7 @@ impl Destination {
                     path: target.clone(),
                     directory: false,
                     unreadable: false,
+                    stamp: None,
                 };
                 let target_listed = self
                     .exact_target_listed(&target_entry, &names, &mut notice)
@@ -587,6 +589,7 @@ impl Destination {
                     path: path.clone(),
                     directory: false,
                     unreadable: false,
+                    stamp: None,
                 },
                 authority,
                 Operation::Strict,
@@ -683,6 +686,7 @@ impl Destination {
             path: name.to_string(),
             directory: false,
             unreadable: false,
+            stamp: None,
         };
         let head = self
             .probe(&entry, Authority::Public, Operation::Strict)
