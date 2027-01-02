@@ -19,6 +19,7 @@ _release-bump-metadata version:
 # the S3 end-to-end tests (each skipped unless its BACKUP_TEST_S3_* variables are
 # set: a bucket for the first, an administrator's key for the protected bucket)
 test: fmt clippy
+  bash scripts/check-file-size.sh
   cargo test --locked -- --nocapture
   bash scripts/test-release-bump.sh
   bash scripts/test-release-develop.sh

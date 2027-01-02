@@ -26,6 +26,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      - name: File sizes
+        run: bash scripts/check-file-size.sh
+
   lint:
     name: Clippy
     runs-on: ubuntu-latest

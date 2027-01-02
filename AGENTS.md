@@ -21,6 +21,76 @@ with shared modules exported from `src/lib.rs`.
 
 Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 
+## Module Structure and Size
+
+These rules are mandatory for everyone who changes this repository, for new
+code and for every file a change touches. Code that works and breaks them is
+not finished.
+
+**One file, one responsibility.** You can say in one sentence what a file is
+for, without "and". Its `//!` text is that sentence, and then the rule it
+protects or the reason it exists. Model: a directory for each subject with
+small files in it, as `src/db/sqlite/prune/` has.
+
+| What | Limit |
+|---|---|
+| Production code in a file | 500 lines |
+| A file of tests | 800 lines |
+| Tests at the end of a production file | 200 lines, then `#[cfg(test)] mod tests;` in a file of their own |
+| A function | 100 lines (clippy) |
+
+`scripts/check-file-size.sh` checks the files in `just test` and in CI. Older
+files above a limit are in `scripts/file-size-baseline.txt`: they may shrink
+and never grow. Nothing is added to that list, and no limit is raised. To add
+code to such a file, first move a part of it out.
+
+**How to split**
+
+1. Split where the responsibility changes, not in the middle of a length.
+   Types with their `impl`, one workflow, one table of the catalog: each is a
+   part. A wrapper or a file of a few lines that only passes calls on is not.
+2. `foo.rs` and the directory `foo/` belong together. `foo.rs` names the parts
+   (`mod part;`) and holds the entry points and the types they share; each part
+   is in `foo/part.rs`, its tests in `foo/part/tests.rs`. No new `mod.rs`; the
+   old ones go with the split of their directory, and then clippy's
+   `mod_module_files` refuses them (`tests/common/mod.rs` is the exception
+   Cargo needs).
+3. Visibility stays as narrow as it was: private first, then `pub(super)`,
+   then `pub(crate)`. A split is no reason to make something `pub`, and
+   `pub use` is not a way to keep an old path.
+4. A commit that moves code only moves it: paths, `use`, `mod` and visibility
+   may differ, nothing else. The same tests run before and after, by name and
+   number. What should change in behaviour goes into a commit of its own.
+5. Schema text, published bytes, key derivation labels and messages are never
+   retyped in a move.
+
+**Writing code**
+
+- A type says what a `bool` or a bare number would hide: an enum for a mode, a
+  newtype for an id or a generation.
+- More than seven arguments is a struct that is missing.
+- No new `#[allow(...)]` for length, complexity or number of arguments. Any
+  other one has a `reason`.
+- Every `unsafe` block has a `// SAFETY:` comment that says why it holds.
+- A comment says why, not what.
+- No dead code, no code for later, no second way to do what exists: search
+  first.
+
+**Tests**
+
+- A test sits beside the module it tests and is named after the behaviour it
+  proves.
+- A bug fix comes with a test that was seen to fail without it.
+- A test that demands something be absent, or that is changed to fit new code,
+  needs its reason in the commit message: what a person could do before must
+  not get lost silently.
+- A failed assertion never prints a phrase, a key or a credential.
+
+**Before a change is finished**
+
+- Read the whole diff once as its reviewer.
+- Say in the commit what a person can no longer do or see, if anything.
+
 ## Build, Test, and Development Commands
 
 - `cargo build`: compile in debug mode.
@@ -29,7 +99,8 @@ Tests are colocated with the modules they exercise using `#[cfg(test)]`.
 - `cargo test`: run unit and doc tests.
 - `cargo clippy --all-targets --all-features`: run required lint checks.
 - `cargo fmt --all -- --check`: verify formatting.
-- `just test`: check formatting, run clippy, the tests with `--nocapture`,
+- `just test`: check formatting, run clippy and the file size check
+  (`scripts/check-file-size.sh`), the tests with `--nocapture`,
   then the release script tests (`scripts/test-release-*.sh`), the
   generator, manifest, recovery procedure parser and disk proof tests
   (`scripts/test-drill-manifest.sh` and `scripts/test-drill-disk.sh` without
