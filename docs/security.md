@@ -42,8 +42,27 @@ Neither erases keys, catalogs, or files the person already obtained. See
 [Removing a recipient](recipients.md#removing-a-recipient).
 
 The store sees the public marker, term, epoch, generation, slot counts,
-object names and padded lengths, and when objects are read or written. The
-local working catalog and image files contain **unencrypted names and
+object names and padded lengths, and when objects are read or written. It
+can estimate how much changed in a run: the padding adds at most 1/32 to a
+full pack, and a pack is closed at the end of a run however small it is.
+
+Where a file is cut into chunks depends on its content and on a secret of the
+backup, so two backups usually cut the same file in different places. A file
+below 256 KiB is always one chunk, and a chunk never exceeds 4 MiB. That secret
+is not a cipher. [Published attacks](https://eprint.iacr.org/2025/558) on
+related ways of cutting recover such secrets from files the attacker knows and
+the **exact** lengths of their chunks in order.
+
+Here the store sees less than that: most chunks are compressed, chunks usually
+share a pack, a pack is padded, and partial reads are rounded to 256 KiB. This
+reduces what the sizes reveal and does not hide it in every case: a run that
+stores a single small file makes a pack with that file's chunk alone. We know
+of no attack that recovers the secret from what the store sees, and nobody has
+proven that there is none. Somebody who had both the secret and the lengths of
+chunks could test whether a file they know is likely in the backup. The secret
+opens no content: that is encrypted under other keys.
+
+The local working catalog and image files contain **unencrypted names and
 history**. Protect the configuration directory as well as the words.
 
 - **Who can write a backup:** run `new`, `recover`, `edit`, `run`,

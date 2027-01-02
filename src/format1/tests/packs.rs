@@ -221,7 +221,12 @@ fn a_full_pack_streams_in_bounded_memory() -> TestResult {
     let (mut file, digest) = pack.finish()?;
     digest.extent.check_encodings(entries)?;
     assert!(digest.extent.body_len() >= PACK_TARGET);
-    assert!(digest.extent.object_len() > digest.extent.body_len());
+    let padding = digest.extent.object_len() - digest.extent.body_len();
+    assert!(padding > 0);
+    assert!(
+        padding * 32 <= digest.extent.body_len(),
+        "{padding} bytes of padding are more than 1/32"
+    );
     file.0.rewind()?;
     digest.verify(file)?;
     #[cfg(target_os = "linux")]
@@ -240,6 +245,28 @@ fn a_full_pack_streams_in_bounded_memory() -> TestResult {
         let total = after.saturating_sub(start);
         println!("peak RSS increase with the small pack {total} KiB");
         assert!(total <= 24 * 1024, "{total} KiB with the small pack");
+    }
+    Ok(())
+}
+
+/// The padding adds at most 1/32 to a full pack, be it full by its size or by
+/// the number of its encodings. It adds most just past a padded length.
+#[test]
+fn the_padding_of_a_full_pack_is_at_most_a_32nd() -> TestResult {
+    use crate::format1::padding::padme;
+    // The salt, and encodings of one byte and a tag.
+    let fewest = 16 + MAX_ENCODINGS as u64 * 17;
+    let mut body = fewest;
+    let mut steps = 0;
+    while body <= MAX_PACK_BODY {
+        let padded = padme(body)?;
+        assert!((padded - body) * 32 <= body, "{body} becomes {padded}");
+        body = padded + 1;
+        steps += 1;
+    }
+    assert!(steps > 100, "{steps} lengths");
+    for body in [PACK_TARGET, PACK_TARGET + 1, MAX_PACK_BODY] {
+        assert!((padme(body)? - body) * 32 <= body, "{body}");
     }
     Ok(())
 }
