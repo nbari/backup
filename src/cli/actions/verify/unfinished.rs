@@ -21,12 +21,14 @@ pub(super) fn found(report: &VerifyReport, repair: bool) -> Option<String> {
         lines.push(format!("(and {more} more)"));
     }
     for head in &report.heads {
-        let what = match &head.state {
+        lines.push(match &head.state {
+            // It begins with the name.
             HeadState::NotThisDestination(why) => why.clone(),
-            refused @ HeadState::Refused { .. } => head_line(refused),
+            refused @ HeadState::Refused { .. } => {
+                format!("{}: {}", escaped_text(&head.name), head_line(refused))
+            }
             _ => continue,
-        };
-        lines.push(format!("{}: {what}", escaped_text(&head.name)));
+        });
     }
     for site in &report.sites {
         lines.extend(

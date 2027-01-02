@@ -2259,10 +2259,7 @@ async fn admit_targets(
                 }
                 let fence = err.downcast_ref::<format1::FenceError>();
                 let newer_head = matches!(fence, Some(format1::FenceError::Unknown(_)));
-                if matches!(
-                    fence,
-                    Some(format1::FenceError::Behind | format1::FenceError::Unnamed)
-                ) {
+                if matches!(fence, Some(format1::FenceError::Behind)) {
                     // More than the head can be gone. Once the head is back,
                     // the next catalog there takes over nothing unseen.
                     catalog
