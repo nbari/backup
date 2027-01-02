@@ -855,6 +855,8 @@ impl std::error::Error for WriterBlocked {}
 
 /// The exact bytes and authentication outcome of one selected head.
 pub struct HeadSelection {
+    /// Listing evidence only, never an authenticated generation or floor.
+    pub(crate) skipped: Option<(Term, Generation)>,
     path: String,
     wire: Vec<u8>,
     backup: BackupId,
@@ -863,6 +865,13 @@ pub struct HeadSelection {
 }
 
 impl HeadSelection {
+    pub(crate) fn rank(&self) -> (Option<Term>, Generation) {
+        (
+            self.directory().map(|dir| dir.term),
+            self.admitted.generation,
+        )
+    }
+
     #[must_use]
     pub fn name(&self) -> &str {
         &self.path
@@ -964,6 +973,7 @@ impl Probe {
     fn into_selection(self) -> Option<HeadSelection> {
         let (backup, admitted) = self.accepted?;
         Some(HeadSelection {
+            skipped: None,
             wire: self.wire,
             path: self.path,
             backup,
@@ -980,6 +990,7 @@ struct Scan {
     fork: bool,
     selected: Option<HeadSelection>,
     refused: usize,
+    highest_refused: Option<(Term, Generation)>,
     unusable: Option<Term>,
 }
 
@@ -1045,25 +1056,26 @@ impl Scan {
             if self.refused == LIMIT {
                 return Err(bound("refused head", path));
             }
+            // A wrong-length probe has no wire or path. Use only the
+            // canonical name from the listing, not any of its contents.
+            if let Ok(name) = HeadName::parse(path) {
+                self.highest_refused = self
+                    .highest_refused
+                    .max(Some((name.directory.term, name.generation)));
+            }
             return Ok(false);
-        };
-        let rank = |head: &HeadSelection| {
-            (
-                head.directory().map(|dir| dir.term),
-                head.admitted.generation,
-            )
         };
         if self
             .selected
             .as_ref()
-            .is_none_or(|selected| rank(&head) > rank(selected))
+            .is_none_or(|selected| head.rank() > selected.rank())
         {
             self.selected = Some(head);
         }
         Ok(true)
     }
 
-    fn finish(self) -> Result<Option<HeadSelection>> {
+    fn finish(mut self) -> Result<Option<HeadSelection>> {
         if let Some(highest) = self.highest {
             ensure!(
                 !self.fork,
@@ -1077,6 +1089,11 @@ impl Scan {
                 "No acceptable head for proven term {}",
                 highest.term.get(),
             );
+        }
+        if let (Some(head), Some((term, generation))) = (&mut self.selected, self.highest_refused)
+            && (Some(term), generation) > head.rank()
+        {
+            head.skipped = Some((term, generation));
         }
         Ok(self.selected)
     }

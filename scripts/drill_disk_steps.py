@@ -11,7 +11,8 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from drill_disk_proof import (
-    Tip, inventory, manifest_from_head, manifest_named_by, recovery_refusal, scan_report, verify_report,
+    Tip, inventory, manifest_from_head, manifest_named_by, pruned_refusal, recovery_refusal,
+    scan_report, verify_report,
 )
 from drill_disk_session import (
     BACKUP, CHECKER, CONFIG, DISK, NAME, OUT, PYTHON, QUESTION, SOURCE, SOURCE_MOUNT,
@@ -37,9 +38,9 @@ def recovery_turns(phrase: bytes, reference: str, *, member: bool) -> tuple[Answ
     return turns
 
 
-def install_question(tip: Tip, address: str) -> bytes:
-    question = tip.question(address)
-    if tip.version == 1:
+def install_question(tip: Tip, address: str, *, newer: int | None = None) -> bytes:
+    question = tip.question(address, newer=newer)
+    if tip.generation == 1:
         return question
     return rb"Retain recipient: " + PERSON + question
 
@@ -151,13 +152,14 @@ class Disk:
                        SOURCE)).ok("create source parent below the mounted volume")
 
     def recover(self, guest: Session, tip: Tip, phrase: bytes, reference: str = "", *,
-                extra: tuple[str, ...] = (), failure: bytes = b"", floor: bool = False) -> None:
+                extra: tuple[str, ...] = (), failure: bytes = b"", floor: bool = False,
+                newer: int | None = None) -> None:
         action = "recover-recipient" if reference else "recover"
         values = {"REFERENCE": reference} if reference else {}
         argv = self.procedure.args(guest, action, extra=extra, **values)
-        turns = recovery_turns(phrase, reference, member=not failure and tip.version > 1)
+        turns = recovery_turns(phrase, reference, member=not failure and tip.generation > 1)
         if not failure and not floor:
-            turns += (Answer(install_question(tip, self.address), b"yes", QUESTION),)
+            turns += (Answer(install_question(tip, self.address, newer=newer), b"yes", QUESTION),)
         if floor:
             question = install_question(tip, self.address)
             marker = re.escape(b"If you noted a generation while the backup was healthy, recover with --at-least GENERATION.\n"
@@ -168,7 +170,7 @@ class Disk:
                     + re.escape(b"It reaches the generation given with --at-least: it is installed without asking.\n"
                                 + tip.recovered(self.address)))
         else:
-            tail = failure or tip.recovered(self.address)
+            tail = failure or tip.recovered(self.address, newer=newer)
         result = guest.command(argv, turns=turns, tail=b"\n" if failure else tail,
                                regex=floor, split=bool(failure))
         require(result.status == int(bool(failure)), f"{guest.role.role} recovery gate exit {result.status}")
@@ -182,7 +184,7 @@ class Disk:
     def wrong_generation(self, guest: Session, tip: Tip, phrase: bytes) -> None:
         wrong = Tip(tip.generation + 1, tip.version, tip.completed)
         argv = self.procedure.args(guest, "recover")
-        turns = recovery_turns(phrase, "", member=tip.version > 1)
+        turns = recovery_turns(phrase, "", member=tip.generation > 1)
         outcome = guest.command(argv, turns=(*turns, Answer(install_question(wrong, self.address),
                                                            b"yes", QUESTION)),
                                 tail=wrong.recovered(self.address))
@@ -210,17 +212,11 @@ class Disk:
               f"logical_bytes={logical} seconds={result.seconds:.4f} retries=0 result=matched", flush=True)
         return folder
 
-    def pruned(self, guest: Session, key: str, *, recovered: bool = False) -> None:
+    def pruned(self, guest: Session, key: str) -> None:
         for version in (1, 2, 3):
             folder = f"expired-{version}"
             result = self.marked(guest, "restore", VERSION=str(version), OUTPUT=f"{OUT}/{folder}")
-            # Only the working catalog which pruned the versions has its local
-            # pruning log. A recovered catalog has the kept versions only.
-            detail = "" if recovered else f": version {version} was removed by prune"
-            expected = f'Error: Backup "{NAME}" has no version {version}{detail}.\n'.encode()
-            require(result.status == 1 and not result.out and result.err == expected
-                    and not (self.run.path / f"{key}-output" / folder).exists(),
-                f"v{version} was not refused as pruned before output or phrase")
+            pruned_refusal(result, version, self.run.path / f"{key}-output" / folder)
         print(f"{self.kind} {guest.role.role} refused pruned versions 1, 2, 3", flush=True)
 
     def place(self, guest: Session, restored: str, version: int) -> None:
@@ -245,7 +241,7 @@ class Disk:
         scanned = scan_report(text, count)
         require(len(matches) == 1, "run did not seal the expected version")
         generation = int(matches[0][1])
-        require(generation > self.gen, "run generation did not advance")
+        require(generation == self.gen + 1, "run did not advance exactly one generation")
         self.gen, self.ver = generation, version
         print(f"{self.kind} {guest.role.role} run version={version} generation={generation} "
               f"logical_bytes={logical} seconds={output.seconds:.4f} "

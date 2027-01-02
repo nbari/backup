@@ -26,7 +26,16 @@ class Tip:
     version: int
     completed: int
 
-    def question(self, address: str = DISK) -> bytes:
+    def founder_warning(self, address: str, newer: int | None) -> str:
+        if newer is None:
+            return ""
+        return (f"{address} holds generation {newer}, newer than generation {self.generation}. "
+                f"The next run publishes a new writer term from generation {self.generation}, and "
+                "later recoveries take that one: the versions only in the newer generations are then "
+                f"reached only with `--generation {newer}`. As long as that newer head is there, "
+                "prune deletes nothing at that destination and applies no retention rule at any.\n")
+
+    def question(self, address: str = DISK, *, newer: int | None = None) -> bytes:
         return (re.escape(
             f'\nAbout to install the catalog of "{NAME}" from {address}:\n'
             f"  catalog generation {self.generation}, latest version {self.version}, completed ".encode())
@@ -34,14 +43,16 @@ class Tip:
             + re.escape(
                 f" (by the backup host's clock)\n  completed versions: {self.completed}\n"
                 "  other destinations on record: none\n"
+                f"{self.founder_warning(address, newer)}"
                 "Nothing here proves this is the newest catalog: a destination can show an older one.\n"
                 "If you noted a generation while the backup was healthy, recover with --at-least GENERATION.\n"
                 .encode() + QUESTION))
 
-    def recovered(self, address: str = DISK) -> bytes:
+    def recovered(self, address: str = DISK, *, newer: int | None = None) -> bytes:
         return (f'Recovered "{NAME}" from {address}: version {self.version} is its latest, as published '
                 f"there (generation {self.generation}).\n"
                 f"{address} holds all chunks of version {self.version}.\n"
+                f"{self.founder_warning(address, newer)}"
                 f"Destinations on record:\n  {address}\n"
                 "Stop the scheduled runs of the former host before this backup is run or repaired "
                 f"here: a backup has one writer. Then run `backup verify {NAME}` (with --deep to read "
@@ -152,6 +163,15 @@ def scan_report(text: str, expected_files: int) -> int:
             and "Skipped" not in text and "changed while" not in text and "Enter " not in text,
             "run did not scan the expected files cleanly (wrong count, skipped entries, torn files or a prompt)")
     return expected_files
+
+
+def pruned_refusal(result: Result, version: int, output: Path) -> None:
+    # Recovery preserves the version allocation floor, so a missing allocated
+    # version is still reported as pruned even without the local pruning log.
+    expected = (f'Error: Backup "{NAME}" has no version {version}: '
+                f'version {version} was removed by prune.\n').encode()
+    require(result.status == 1 and not result.out and result.err == expected and not output.exists(),
+            f"v{version} was not refused as pruned before output or phrase")
 
 
 def recovery_refusal(result: Result, expected: bytes) -> None:

@@ -152,7 +152,34 @@ pub(super) struct Found {
     epoch: Epoch,
 }
 
+/// What to say when a newer head than the selected one could not be used. The
+/// term ranks first: after a founder recovery the newer head can have a lower
+/// generation.
+fn skipped_warning(head: &HeadSelection, at: &str) -> Option<String> {
+    let (term, newer) = head.skipped?;
+    let at = crate::utils::format::escaped_text(at);
+    let (used, generation) = head.rank();
+    let (newer, generation) = (newer.get(), generation.get());
+    let (later, from) = if let Some(used) = used.filter(|used| term > *used) {
+        (
+            format!(" of writer term {}", term.get()),
+            format!(" of the earlier writer term {}", used.get()),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    Some(format!(
+        "Warning: {at} lists catalog generation {newer}{later}, which is damaged or not of this \
+         backup. Using generation {generation}{from}: newer versions may be missing. Try another \
+         destination first."
+    ))
+}
+
 impl Found {
+    fn skipped_warning(&self, at: &str) -> Option<String> {
+        skipped_warning(&self.head, at)
+    }
+
     fn source<'a>(&self, rows: &'a [Destination]) -> Result<&'a Destination> {
         rows.iter()
             .find(|d| d.ident == Some(self.ident))
@@ -353,7 +380,12 @@ impl PublicationRead {
         let binding = admitted.binding();
         let version = admitted.publication().version;
         let generation = binding.generation.get();
-        self.selection.reached(at, generation, self.install)?;
+        if let Err(below) = self.selection.reached(at, generation, self.install) {
+            return Err(match skipped_warning(&head, at) {
+                Some(warning) => anyhow::anyhow!("{below:#}\n{warning}"),
+                None => below,
+            });
+        }
         let ident = dest.marker().destination().as_bytes().try_into()?;
         let (mut term, mut epoch) = (
             binding.term.max(highest_term.unwrap_or(binding.term)),
@@ -437,9 +469,39 @@ impl PublicationRead {
                 found = next;
                 continue;
             }
+            // A damaged newer head can have arrived while this one was read.
+            found.head.skipped = next.head.skipped;
             return Ok((found, stage, staged, path));
         }
         anyhow::bail!("The catalog advanced too many times during recovery")
+    }
+
+    fn confirmation(
+        &self,
+        found: &Found,
+        staged: &Staged,
+        path: &Path,
+        witnesses: Vec<Witness>,
+    ) -> Result<(Vec<adoption::Person>, Trusted)> {
+        let (people, descriptions) = if self.install {
+            adoption::people(path, self.keep)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let trusted = Trusted {
+            people: descriptions,
+            at: staged.shown.clone(),
+            generation: found.generation,
+            newer: found.newer,
+            onward: staged.onward,
+            version: found.version,
+            completed_at: staged.completed_at,
+            completed_versions: staged.completed_versions,
+            witnesses,
+            ask: self.selection.at_least.is_none() && self.selection.exactly.is_none(),
+            exactly: self.selection.exactly,
+        };
+        Ok((people, trusted))
     }
 
     pub(super) async fn confirmed(
@@ -447,6 +509,7 @@ impl PublicationRead {
         found: Found,
         at: StageAt<'_>,
         progress: Option<&Progress>,
+        warn: impl FnOnce(&str),
         confirm: impl AsyncFnOnce(&Trusted) -> Result<bool>,
     ) -> Result<(Found, CatalogStage, Staged, Vec<Witness>)> {
         let (found, stage, mut staged, path) = Box::pin(self.prepare(found, &at, progress)).await?;
@@ -468,25 +531,12 @@ impl PublicationRead {
                 return Err(given_up(stage, e));
             }
         }
-        let ask = self.selection.at_least.is_none() && self.selection.exactly.is_none();
-        let (people, descriptions) = if self.install {
-            adoption::people(&path, self.keep)?
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let trusted = Trusted {
-            people: descriptions,
-            at: staged.shown.clone(),
-            generation: found.generation,
-            newer: found.newer,
-            onward: staged.onward,
-            version: found.version,
-            completed_at: staged.completed_at,
-            completed_versions: staged.completed_versions,
-            witnesses,
-            ask,
-            exactly: self.selection.exactly,
-        };
+        // Staging may have advanced. Report only the final choice, before
+        // even the first recipient question, not on each head recheck.
+        if let Some(warning) = found.skipped_warning(&staged.shown) {
+            warn(&warning);
+        }
+        let (people, trusted) = self.confirmation(&found, &staged, &path, witnesses)?;
         if let Err(e) = accepted(&trusted, self.selection, self.install, confirm).await {
             return Err(given_up(stage, e));
         }
@@ -1025,6 +1075,9 @@ impl super::ReadFrom {
                 ask: self.selection.at_least.is_none() && self.selection.exactly.is_none(),
                 exactly: self.selection.exactly,
             };
+            if let Some(warning) = found.skipped_warning(&trusted.at) {
+                super::warn_stderr(&warning);
+            }
             eprintln!("A browse credential cannot check other destinations or file content.");
             accepted(&trusted, self.selection, false, confirm).await?;
             let fresh = read.find().await?;

@@ -24,7 +24,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import drill_disk
-from drill_disk_proof import DAY_NS, inventory
+from drill_disk_proof import DAY_NS, heads, inventory
 from drill_procedure import PROCEDURE
 from drill_disk_session import NAME, PYTHON, SOURCE, SOURCE_MOUNT, DrillFailure, Session
 from drill_runtime import Runtime
@@ -425,6 +425,12 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                 raise AssertionError(f"initial rehearsal failed: {diagnostic(transcript)}")
             run, = root.iterdir()
             binding = test_binding(base, run.name)
+            pause = run / "manifests/pause.json"
+            evidence = pause.read_bytes()
+            paused_state = json.loads(evidence)
+            assert set(heads(paused_state["before"])) == set(range(1, 9))
+            assert set(heads(paused_state["after"])) == {9, 10}
+            assert paused_state["tip"] == dict(generation=10, version=7, completed=4)
 
             def resume(mode="normal", procedure_root="", *, run_id=run.name):
                 return lambda: resume_with_young_witnesses(binding, run_id, mode, procedure_root)
@@ -443,7 +449,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                         diagnostic(log))
                     report = json.loads((base / "report.json").read_bytes())
                     assert report["catalog_swept"] == 0 and not run.exists()
-                    assert report["final_tip"] == dict(generation=10, version=8, completed=5)
+                    assert report["final_tip"] == dict(generation=11, version=8, completed=5)
                     for role in ("C", "D"):
                         assert f"s3 {role} refused pruned versions 1, 2, 3" in report["transcript"]
                         assert f"s3 {role} restore version=4" in report["transcript"]
@@ -460,9 +466,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                 assert catalog.execute("SELECT DISTINCT path FROM MountPoints").fetchall() == [
                     (SOURCE_MOUNT.encode(),),
                 ], "creator did not record the ancestor mount"
-            pause = run / "manifests/pause.json"
-            evidence = pause.read_bytes()
-            assert json.loads(evidence)["payload_mib"] == 2
+            assert paused_state["payload_mib"] == 2
             assert any(row["size"] == 1024 * 1024 and bytes.fromhex(row["path"]).endswith(b"/random-a")
                        for line in (run / "manifests/v1").read_text().splitlines()
                        if (row := json.loads(line))["type"] == "file"), "payload did not reach the generator"
@@ -636,7 +640,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
             records = [json.loads(line) for line in (run / "manifests/argv.jsonl").read_bytes().splitlines()]
             recovered = [row["argv"] for row in records if row["block"].startswith("recover")]
             assert any(row[-2:] == ["--generation", "1"] for row in recovered)
-            assert any(row[-2:] == ["--at-least", "5"] for row in recovered)
+            assert any(row[-2:] == ["--at-least", "6"] for row in recovered)
             assert any(row[2] == "/drill-config" and row[4:7] == ["rehearsal", "--from", "/drill-disk"]
                        and row[-1] == "{REFERENCE}" for row in recovered)
             print("pass: argv has actual non-secret values and appended flags")
@@ -677,7 +681,7 @@ def integration(args: list[str], *, s3: bool = False, s3_finish: bool = False) -
                     os.utime(run / "disk" / name, ns=(stamp, stamp))
                 print(f"pass: simulated ages disk {mode}")
             report = json.loads((base / "report.json").read_bytes())
-            assert not run.exists() and report["final_tip"] == dict(generation=10, version=8, completed=5)
+            assert not run.exists() and report["final_tip"] == dict(generation=11, version=8, completed=5)
             assert report["catalog_swept"] >= len(report["witnesses"]) > 0
             assert report["simulated_ages"] is True and report["age_limit_ns"] == DAY_NS
             assert 0 <= report["measured_wait_ns"] < DAY_NS < report["youngest_witness_age_ns"]

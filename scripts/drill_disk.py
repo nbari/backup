@@ -162,9 +162,13 @@ def create(disk: Disk) -> tuple[Credentials, Tip, str]:
         require(identity + b" (active)\n" in state, "recipient was not active")
         require(one(rb"^  Reference: (" + ref_pattern + rb")$", state).decode() == reference,
                 "adding the recipient changed the backup reference")
+        edited = disk.inventory()
+        require(set(heads(edited)) == {1, 2}, "recipient edit did not publish generation 2")
+        disk.gen = 2
+        disk.verify(guest, replace(first, generation=disk.gen), packs(edited))
     keys = Credentials(founder, recipient, reference, identity)
     with disk.guest("A", key="oldest-readable") as guest:
-        disk.recover(guest, first, founder, extra=("--generation", str(first.generation)))
+        disk.recover(guest, first, founder, extra=("--generation", str(first.generation)), newer=disk.gen)
     with disk.guest("recipient", key="before-add-missing-slot") as guest:
         disk.recover(guest, first, recipient, reference, extra=("--generation", str(first.generation)),
                      failure=re.escape(b"\nError: no manifest slot opens\n"))
@@ -189,7 +193,7 @@ def recover_and_restore(disk: Disk, role: str, tip: Tip, keys: Credentials,
         for deep in (False, True):
             disk.verify(guest, tip, count, reason=CREDIT, deep=deep)
         if retained:
-            disk.pruned(guest, role.lower(), recovered=True)
+            disk.pruned(guest, role.lower())
         folder = disk.restore(guest, tip, tip.version, phrase)
         disk.restore(guest, tip, 4 if retained else 1, phrase)
         return folder

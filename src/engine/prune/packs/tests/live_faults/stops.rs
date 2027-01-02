@@ -1,7 +1,10 @@
 //! What has to hold at the moment of a delete, not only when it was prepared.
 
 use super::*;
-use crate::storage::local::directory_syncs;
+use crate::{
+    engine::run::pack_testing::{HOOKS, Hooks},
+    storage::local::directory_syncs,
+};
 
 mod exclusions;
 mod restart;
@@ -95,21 +98,41 @@ async fn overlap_at(resume: bool) -> Result<()> {
         backup.stopped(None, 1, Point::AfterMark).await?;
     }
     let names = [backup.remote_pack(0, one)?, backup.remote_pack(0, two)?];
+    // The first answer waits for the request for the other pack, however slow
+    // the machine is: reads one after the other never get there.
     let seen = Arc::new(AtomicBool::new(false));
     let overlap = seen.clone();
+    let mut held = None;
     mock::shared().0.add_hook(move |r, s| {
-        if r.method == "GET" && names.contains(&r.key) {
-            if s.late > 0 {
-                overlap.store(true, Relaxed);
-            }
-            return Some(mock::Answer::Late(
-                s.answer(r),
-                std::time::Duration::from_millis(100),
-            ));
+        if r.method != "GET" || !names.contains(&r.key) || overlap.load(Relaxed) {
+            return None;
         }
-        None
+        let answer = s.answer(r);
+        match held.take() {
+            None => {
+                let (send, wait) = tokio::sync::oneshot::channel();
+                held = Some((r.key.clone(), send, answer));
+                Some(mock::Answer::Await(wait))
+            }
+            Some((key, send, first)) if key != r.key => {
+                overlap.store(true, Relaxed);
+                let _ = send.send(first);
+                Some(answer.into())
+            }
+            // The first read was given up and repeated: nothing overlapped.
+            Some(_) => Some(Reply::error(403, "AccessDenied").into()),
+        }
     });
-    backup.prune(None, u64::from(!resume)).await.0?;
+    // A machine with few processors reads one pack at a time.
+    let hooks = Hooks {
+        scan_workers: Some(2),
+        ..Hooks::default()
+    };
+    let prune = HOOKS.scope(hooks, backup.prune(None, u64::from(!resume)));
+    tokio::time::timeout(std::time::Duration::from_secs(120), prune)
+        .await
+        .context("serial target reads")?
+        .0?;
     assert!(seen.load(Relaxed), "serial target reads");
     Ok(())
 }

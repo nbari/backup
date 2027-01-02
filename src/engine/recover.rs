@@ -172,6 +172,11 @@ impl std::error::Error for InstallFailed {
     }
 }
 
+fn warn_stderr(warning: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{warning}");
+}
+
 impl Recovery {
     /// Begin to recover the backup `name` in `config_dir`: under its lock,
     /// where nothing of a backup of that name is. What a `new` or a `recover`
@@ -253,7 +258,7 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
-        Box::pin(self.recover_with(from, None, selection, phrase, confirm)).await
+        Box::pin(self.recover_with(from, None, selection, phrase, warn_stderr, confirm)).await
     }
 
     /// Recover using a recipient's 24 words and a reference pinning the
@@ -271,7 +276,15 @@ impl Recovery {
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
-        Box::pin(self.recover_with(from, Some(reference), selection, phrase, confirm)).await
+        Box::pin(self.recover_with(
+            from,
+            Some(reference),
+            selection,
+            phrase,
+            warn_stderr,
+            confirm,
+        ))
+        .await
     }
 
     async fn recover_with(
@@ -280,6 +293,7 @@ impl Recovery {
         reference: Option<&str>,
         selection: impl Into<Selection>,
         phrase: impl FnOnce() -> Result<Zeroizing<String>>,
+        warn: impl FnOnce(&str),
         confirm: impl FnOnce(&Trusted) -> Result<bool>,
     ) -> Result<Recovered> {
         let mut read = PublicationRead::begin(from, reference, selection.into(), true, phrase)?;
@@ -304,6 +318,7 @@ impl Recovery {
                 name: &self.name,
             },
             self.progress.as_deref(),
+            warn,
             async |trusted| confirm(trusted),
         ))
         .await?;
@@ -476,8 +491,14 @@ impl ReadFrom {
         for warning in super::scratch::existing_warnings(config, &base.path) {
             warn(warning);
         }
-        let (found, stage, staged, damaged) =
-            Box::pin(read.confirmed(found, StageAt::Read(&base), progress, confirm)).await?;
+        let (found, stage, staged, damaged) = Box::pin(read.confirmed(
+            found,
+            StageAt::Read(&base),
+            progress,
+            |message| warn(message.to_owned()),
+            confirm,
+        ))
+        .await?;
         let CatalogStage::Read(mut scratch) = stage else {
             return Err(anyhow!("the catalog was not staged for reading"));
         };

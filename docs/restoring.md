@@ -70,7 +70,8 @@ Each command asks once for the founding phrase. Give `--reference REFERENCE`
 to use an added recipient's phrase. It fetches and checks the catalog as
 [recovery](recovery.md) does, including what the other destinations show as
 witnesses. The generation, latest version and completion time are shown before
-you type `yes`. Use `--generation` to select a retained publication or
+you type `yes`. A warning says when a newer catalog there is damaged and an
+older one is used. Use `--generation` to select a retained publication or
 `--at-least` to require a minimum generation and skip typed confirmation
 when it is met. Use `--exactly CODE` to select the publication named by a
 catalog code you recorded and skip typed confirmation when it matches.

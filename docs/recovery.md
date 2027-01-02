@@ -77,8 +77,8 @@ backup recover mybackup --from /mnt/disk-a --at-least 42
 Keep the catalog code from a healthy `run` or `verify` with the 24 recovery
 words and the destination address. Give the whole `backup-catalog-…` code
 as `--exactly CODE` to recover that specific catalog. The phrase is still
-required, and the report is printed as usual, with no catalog-installation
-question. As with `--at-least`, confirm each added recipient separately.
+required. There is no catalog-installation question. Recovery prints the
+report unless you use `-q`. As with `--at-least`, confirm each added recipient separately.
 `restore --from` and `view --from` take the same option. An added recipient
 also gives `--reference`. `--exactly` conflicts with `--generation` and
 `--at-least`.
@@ -95,14 +95,15 @@ destinations, its **witnesses**: the destinations on record in the recovered
 catalog that were enrolled and are attached (not detached), each at its
 recorded place (an S3 destination by its target, a disk at its path on record
 when that path holds the backup's directory), with the marker on record
-there, whose newest head authenticates. With automatic generation selection,
-recovery checks those heads again before installing. A witness that holds a **newer**
-catalog, or **another catalog of the same generation** (two catalogs of this
-backup were published at that generation), refuses a recovery unless
-`--generation` or `--exactly` was given, even when `--at-least` is reached.
+there, whose newest head authenticates. Recovery checks those heads again
+before installing. A witness that holds a **newer** catalog, **another
+catalog of the same generation** (two were published at that generation) or
+a **conflicting or newer writer term** blocks recovery unless you gave
+`--generation` or `--exactly`, even when `--at-least` is reached. For a
+co-owner, a newer writer term or epoch at any destination blocks recovery
+even with `--generation` or `--exactly`.
 With `--exactly`, the report still shows newer heads. First find out which
-host writes this backup now,
-then take one of the catalogs: recover from that destination (`--from`), or
+host writes this backup now, then take one of the catalogs: recover from that destination (`--from`), or
 take this one with `--generation`, which takes that side knowingly. One that
 cannot be reached, holds nothing of the backup, does not authenticate or gives
 no answer within 30 seconds is shown as not checked (a fresh host usually
@@ -129,14 +130,12 @@ reported. By then it has installed the catalog or refused, and printed which
 (its report, or the error); only its exit, and its status, wait for the read
 to return.
 
-Once the answer is `yes` (or nothing is asked), what was confirmed is looked
-at again, each at its own time. First the destination recovered from is
-opened afresh from where the recovered catalog records it (its path, or its
-S3 target), not through anything the recovery held open: on a disk the
-backup's directory found there must be the very directory that was read, and
-its marker, read whole (one read, no other request), must be the one read.
-Without `--generation` or `--exactly`, recovery checks the witnesses' newest
-heads again. It reads the selected head last, through that fresh opening,
+Once the answer is `yes` (or nothing is asked), recovery checks the
+witnesses again, even with `--generation` or `--exactly`. It then checks the
+destination bindings. It reopens the selected destination at the path or S3 target recorded in
+the recovered catalog. On disk, the backup's directory must be the same
+directory it read. The destination marker must still match.
+Recovery checks the selected head through that fresh opening
 right before installation. Recovery installs nothing and explains why in
 these cases.
 
@@ -146,26 +145,37 @@ these cases.
   its marker can be read);
 - another destination on record now leads to the disk read, or no longer
   does, or another S3 destination's marker answers otherwise than it did;
-- without `--generation` or `--exactly`, a witness now holds a newer catalog, or another one
-  of the same generation;
+- the highest writer term or epoch seen has changed, or the term or epoch
+  seen at the selected destination has changed;
+- without `--generation` or `--exactly`, a witness now holds a newer catalog,
+  another one of the same generation or a conflicting or newer writer term;
 - the selected head is gone or is another one, or (without `--generation` or `--exactly`) a
   newer head is there;
 - the selected head is there but cannot be read or confirmed (the error of
   the read says why), with `--generation` or `--exactly` too;
-- without `--generation` or `--exactly`, the final listing of the heads cannot be read, or
-  shows no head or a newest one below the selected head, or lists a newer
-  head that does not authenticate (and no newer one after it), or the
-  catalog went on to a newer head more than three times during the recovery.
+- the final listing of the heads cannot be read, or the highest writer term
+  proved there has no usable head, with `--generation` or `--exactly` too;
+- without `--generation` or `--exactly`, that listing shows no head or a
+  newest one below the selected head, or the catalog went on to a newer head
+  more than three times during the recovery.
+
+A head that is damaged or does not authenticate is skipped, and the next older
+one is taken. Recovery warns when it skipped a newer one at the destination
+you recover from. Try another destination before you go on. Compare the
+generation in the report with the one you noted, or use `--at-least` or
+`--exactly`. After a founder recovery the newer head can have a lower
+generation number, and `--at-least` does not notice that.
 
 A witness that fell below its own record or was replaced meanwhile is told, and does not
 refuse; one that cannot be checked any more is not checked, as before the
-question. These looks are observations at different times: there is no
-single view of the stores and the local install at once, and a head
+question, unless it alone had shown the highest writer term or epoch. These
+looks are observations at different times: there is no single view of the stores and the local install at once, and a head
 published after its look is found by the next run, which refuses what this
 catalog does not know.
 
-The recovered catalog and private writer file are installed under a free name in the
-configuration directory. If the same backup is already there under another
+Recovery installs the catalog under a free name in the configuration directory.
+For a founder or co-owner it also installs a private writer file.
+If the same backup is already there under another
 name, recovery refuses it. Recovery reads catalog data only from the selected
 destination and leaves destinations unchanged. `restore` works at once.
 
@@ -192,8 +202,9 @@ detached destination is taken back only at a place of its own kind: a disk
 at a path, an S3 destination at a target.
 
 A backup recovered from an older publication restores what that publication
-has. What the next run does where a newer head still is depends on the words,
-and the recovery says it before it asks:
+has. What the next run does where a newer head still is depends on the words.
+Recovery explains this in the installation report and repeats it after
+installation. With `-q`, you see it only if asked to confirm installation.
 
 - With the **founding words**, the next run publishes a new writer term from
   this generation, and later recoveries take that one. Nothing is deleted. The
@@ -204,22 +215,26 @@ and the recovery says it before it asks:
 - A **co-owner** stays in the same writer term, so the next run is refused at
   every destination that holds a newer head: this catalog is behind it (see
   [the heads a run checks](backing-up.md#the-heads-a-run-checks)). To go on
-  from the older generation, the founder recovers it. Where a newer head shows
-  a newer writer term or epoch (someone was removed since), the recovery itself
-  is refused, before it asks.
+  from the older generation, the founder recovers it. If a head shows a newer
+  writer term or epoch, for example after a founder recovery or a removal,
+  recovery as a co-owner is refused before it asks for confirmation. Recover
+  the newest publication instead, if the founder kept you. Otherwise ask the
+  founder to recover.
 
 A `view` or `restore` with `--generation` that cannot read the newest head
 there warns that a newer catalog may exist.
 
-Before running, repairing or pruning from the recovered backup, stop the
+Before running, editing, repairing or pruning from the recovered backup, stop the
 original writer, including scheduled jobs: a backup has one writer. Recovery
 with the founding words starts a fresh writer term. A co-owner stays in
-the selected term. Review the role, name, date added and fingerprint of
-each added person before retaining them; do not keep an unfamiliar key.
+the selected term. Review the role, name, date added (in Unix seconds) and
+fingerprint of each added person before retaining them; do not keep an unfamiliar key.
 A reader can restore, but cannot continue the backup as a writer. The
 destination recovered from is not counted as
-holding a recoverable copy until the next `run` or `verify --repair` publishes
-the catalog there again. Run `backup verify mybackup` (with `--deep` to read
+holding a recoverable copy until this catalog publishes there again.
+A `run`, a `verify --repair` or an edit such as adding a recipient can do this.
+An edit can advance the catalog generation without recording a new version.
+Run `backup verify mybackup` (with `--deep` to read
 every pack) before relying on the other destinations, and **before the first
 `prune`**: a catalog that is older than one a store hides knows nothing of the
 newer versions, and a prune with it could retire packs that only they still
@@ -233,8 +248,8 @@ this catalog's: the check refuses it until the founder's next run has published
 there, and a co-owner's run refuses it too. Another destination can show `of this catalog,
 newer than the head on record` (the catalog it was recovered from published
 there after the generation the recovered one knows of), or `as on record`.
-The check passes only once a `run` (or `verify --repair`) of the recovered
-backup has admitted and published to every destination that owes it.
+The check passes only once the recovered backup has admitted and published
+to every destination that owes it.
 
 Recovery checkpoints and syncs the staged catalog before installing it.
 After the rename, it syncs the configuration directory. The writer file is
@@ -311,8 +326,9 @@ hosts:
 ```
 
 Before enabling a writer here, stop the old host's scheduled runs and
-make sure none is still running. Use the founder's command below. Only
-an added co-owner uses the second command with `--reference`:
+make sure none is still running. The founder can use the first command
+or supply the matching reference with the second. An added recipient needs
+the second command with `--reference`.
 
 <!-- drill:recover -->
 ```bash
@@ -326,8 +342,11 @@ an added co-owner uses the second command with `--reference`:
 
 Enter your 24 words when the terminal asks. If it asks `Keep this
 recipient?`, check the role and fingerprint against your independent record
-before typing `yes`. Only the founder can leave someone out; a co-owner
-who answers `no` cannot install the catalog. Compare the name, destination, generation,
+before typing `yes`. Only the founder can leave out a co-owner. A co-owner
+can leave out a reader. A reader must keep everyone and can restore files
+but cannot resume writing. If you answer `no` for someone you cannot leave
+out, nothing is installed. If you are not the founder and a co-owner's key is
+unfamiliar, stop and ask the founder to recover. Compare the name, destination, generation,
 latest version, completed count and the other destinations with what you
 expect before typing `yes`. Stop on a mismatch. If you recorded a catalog
 code while the backup was healthy, use `--exactly` as described above.
@@ -342,15 +361,16 @@ code while the backup was healthy, use `--exactly` as described above.
 /usr/local/bin/backup -c "{CONFIG}" verify "{NAME}" --deep
 ```
 
-On a recovered single-destination backup, both checks should still list
-the packs checked and the recovered head `as on record`. They exit 1 before
+After recovering the newest head of a single-destination backup, both checks
+should list the packs checked and the recovered head `as on record`. They exit 1 before
 the first publication: the expected reason is that this catalog has
 published nothing at the destination since recovery. There is no confirmed
 catalog code yet; keep the last code you recorded. This also applies when
 you recovered a head retained by a completed prune. There should be no
-other deficiency. Stop on damage,
-missing packs, a rolled-back or replaced head, a newer head this catalog
-does not know, or any other unexpected result.
+other deficiency. Stop on damage, missing packs, a rolled-back or replaced
+head, a newer head this catalog does not know, or any other unexpected
+result. If you chose an older generation, the newer head is refused here
+until the founder's next run has published.
 
 After founder recovery, a script running prune may exit 1 until you run
 `backup prune NAME` once at a terminal with the 24 recovery words. Do this

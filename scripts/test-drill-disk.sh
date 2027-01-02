@@ -25,7 +25,7 @@ from pathlib import Path
 sys.path.insert(0, os.getcwd())
 from drill_archive import ArchiveError, verify
 from drill_disk_proof import (
-    CREDIT, Tip, handoff_term, heads, manifest_from_head, prune_report, recovery_refusal,
+    CREDIT, Tip, handoff_term, heads, manifest_from_head, prune_report, pruned_refusal, recovery_refusal,
     retained_heads, scan_report, swept_objects, verify_report,
 )
 from drill_disk_session import DrillFailure, Procedure, Result
@@ -199,31 +199,58 @@ with tempfile.TemporaryDirectory() as temp:
     script = """
 import pathlib,sys
 with open('/dev/tty', 'r+b', buffering=0) as tty:
-    tty.write(b"catalog generation 8\\nInstall it? Type yes to continue: ")
+    tty.write(sys.argv[2].encode())
     pathlib.Path(sys.argv[1]).write_bytes(tty.readline())
 """
     ending = b"Install it? Type yes to continue: "
-    try:
-        drive((sys.executable, "-c", script, str(written)),
-              (Turn(PatternFrame(re.escape(b"catalog generation 9\n" + ending), ending), b"yes", 2),),
-              exit_timeout=2, total=3)
-    except TerminalError as error:
-        assert error.fault is TerminalFault.PROMPT and written.read_bytes() == b"no\n"
-    else:
-        raise AssertionError("wrong generation accepted")
-    print("mutation refused: wrong generation: answered no")
 
-tip = Tip(9, 7, 4)
+    def refused_screen(label, screen, pattern):
+        written.unlink(missing_ok=True)
+        try:
+            drive((sys.executable, "-c", script, str(written), screen.decode()),
+                  (Turn(PatternFrame(pattern, ending), b"yes", 2),), exit_timeout=2, total=3)
+        except TerminalError as error:
+            assert error.fault is TerminalFault.PROMPT and written.read_bytes() == b"no\n"
+        else:
+            raise AssertionError(f"{label} accepted")
+        print(f"mutation refused: {label}: answered no")
+
+    refused_screen("wrong generation", b"catalog generation 8\n" + ending,
+                   re.escape(b"catalog generation 9\n" + ending))
+    older = (b'\nAbout to install the catalog of "rehearsal" from /drill-disk:\n'
+             b"  catalog generation 1, latest version 1, completed 2026-12-17 02:14:09 UTC "
+             b"(by the backup host's clock)\n  completed versions: 1\n"
+             b"  other destinations on record: none\n"
+             b"Nothing here proves this is the newest catalog: a destination can show an older one.\n"
+             b"If you noted a generation while the backup was healthy, recover with --at-least GENERATION.\n"
+             + ending)
+    assert re.fullmatch(Tip(1, 1, 1).question(), older)
+    refused_screen("missing newer head warning", older, Tip(1, 1, 1).question(newer=2))
+
+old = Tip(1, 1, 1)
+warning = (b"/drill-disk holds generation 2, newer than generation 1. The next run publishes a new "
+           b"writer term from generation 1, and later recoveries take that one: the versions only in "
+           b"the newer generations are then reached only with `--generation 2`. As long as that newer "
+           b"head is there, prune deletes nothing at that destination and applies no retention rule at any.\n")
+before = re.escape(b"Nothing here proves")
+after = b"/drill-disk holds all chunks of version 1.\n"
+assert old.question().count(before) == old.recovered().count(after) == 1
+assert old.question(newer=2) == old.question().replace(before, re.escape(warning) + before)
+assert old.recovered(newer=2) == old.recovered().replace(after, after + warning)
+assert old.question(newer=3) != old.question(newer=2)
+assert old.recovered(newer=3) != old.recovered(newer=2)
+
+tip = Tip(10, 7, 4)
 report = (b'Checked 5 recorded pack copy(ies) across 1 destination(s) for "rehearsal".\n'
-          b"Catalog heads:\n  /drill-disk: generation 9 (version 7), as on record\n")
-code_line = b"Catalog code backup-catalog-9-" + b"-".join([b"abcd"] * 14) + b" (/drill-disk)\n"
+          b"Catalog heads:\n  /drill-disk: generation 10 (version 7), as on record\n")
+code_line = b"Catalog code backup-catalog-10-" + b"-".join([b"abcd"] * 14) + b" (/drill-disk)\n"
 for deep in (False, True):
     repair = b" --deep" if deep else b""
     verify_report(Result(0, report + code_line, b"", 0), tip, 5, reason="", deep=deep)
     rejects("missing authenticated head code", DrillFailure, lambda: verify_report(
         Result(0, report, b"", 0), tip, 5, reason="", deep=deep))
     rejects("catalog code names a different generation", DrillFailure, lambda: verify_report(
-        Result(0, report + code_line.replace(b"-9-", b"-8-"), b"", 0),
+        Result(0, report + code_line.replace(b"-10-", b"-9-"), b"", 0),
         tip, 5, reason="", deep=deep))
     rejects("extra verify error", DrillFailure, lambda: verify_report(
         Result(0, report + code_line, b"Found damaged copy.\n", 0), tip, 5, reason="", deep=deep))
@@ -231,8 +258,8 @@ for deep in (False, True):
                 + b"This catalog was recovered and has published nothing at 1 destination(s) since. "
                   b"The newest catalog head there is the one the recovery adopted. "
                   b"`backup run rehearsal` or `backup verify rehearsal --repair` publishes this catalog there:\n"
-                  b"  /drill-disk: this catalog was recovered from generation 9 and has published nothing "
-                  b"there since; the newest head there, generation 9, is the one on record\n"
+                  b"  /drill-disk: this catalog was recovered from generation 10 and has published nothing "
+                  b"there since; the newest head there, generation 10, is the one on record\n"
                 + b"".join(report.splitlines(keepends=True)[-2:]))
     credit_error = (b"Warning: /drill-disk: no confirmed catalog code. Keep the last code you recorded "
                     b"and run the backup again.\nError: " + CREDIT.encode()
@@ -280,6 +307,20 @@ for reason in (b"no manifest slot opens", b"No authenticated head matches the re
     recovery_refusal(Result(1, b"", reason, 0), re.escape(b"\n" + reason))
     rejects("wrong recovery refusal", DrillFailure,
             lambda: recovery_refusal(Result(1, b"", b"unrelated error", 0), re.escape(b"\n" + reason)))
+with tempfile.TemporaryDirectory() as temp:
+    output = Path(temp) / "expired-1"
+    missing = b'Error: Backup "rehearsal" has no version 1'
+    pruned = Result(1, b"", missing + b": version 1 was removed by prune.\n", 0)
+    pruned_refusal(pruned, 1, output)
+    for label, result in {
+        "generic missing version after recovery": Result(1, b"", missing + b".\n", 0),
+        "wrong version reported pruned": Result(1, b"", missing + b": version 2 was removed by prune.\n", 0),
+        "unexpected output before prune refusal": Result(1, b"unexpected", pruned.err, 0),
+        "successful exit for pruned version": Result(0, b"", pruned.err, 0),
+    }.items():
+        rejects(label, DrillFailure, lambda: pruned_refusal(result, 1, output))
+    output.mkdir()
+    rejects("restore created output for pruned version", DrillFailure, lambda: pruned_refusal(pruned, 1, output))
 retained_heads({1, 2, 3}, {4, 5}, tip=Tip(3, 3, 3), summary=dict(witnesses=2, heads=3))
 rejects("old head remains despite matching counts", DrillFailure,
         lambda: retained_heads({1, 2, 3}, {1, 5}, tip=Tip(3, 3, 3), summary=dict(witnesses=2, heads=2)))

@@ -3584,9 +3584,14 @@ mod tests {
                 .id
                 .and_then(|id| selection.attribute_hashes.get(&id))
                 .copied();
-            let loaded =
-                metadata::Metadata::load(file.extended, &reader, None, hash, file.attributes.mode)
-                    .await?;
+            let loaded = Box::pin(metadata::Metadata::load(
+                file.extended,
+                &reader,
+                None,
+                hash,
+                file.attributes.mode,
+            ))
+            .await?;
             assert_eq!(
                 loaded.indirect_unread,
                 [] as [(u8, Vec<u8>, AttributeFailure); 0]

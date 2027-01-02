@@ -20,6 +20,131 @@ fn empty(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn recover_and_restore_from_warn_once_before_using_an_older_head() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    fs::write(fx.src.join("a.txt"), b"only in generation two")?;
+    run_in(&fx.cfg).await?;
+    let disk = fx.dest(0)?;
+    let heads = head_dir(&namespace_dir(disk)?)?;
+    let latest = heads.join(format!("{:020}", 2));
+    let mut flipped = fs::read(&latest)?;
+    *flipped.first_mut().context("empty head")? ^= 1;
+    fs::write(heads.join("99999999999999999999-junk"), b"junk")?;
+    let minimum = Selection {
+        at_least: Some(1),
+        ..Selection::default()
+    };
+    for (case, selection, generation, skipped) in [
+        ("clean", Selection::default(), 2, None),
+        ("flipped", Selection::default(), 1, Some(("2", ""))),
+        ("short", minimum, 1, Some(("2", ""))),
+        ("several", minimum, 1, Some(("9", ""))),
+        (
+            "term",
+            minimum,
+            1,
+            Some(("1 of writer term 2", " of the earlier writer term 1")),
+        ),
+        ("explicit", Some(1).into(), 1, None),
+    ] {
+        match case {
+            "flipped" => fs::write(&latest, &flipped)?,
+            "short" => fs::write(&latest, b"short")?,
+            "several" => {
+                for n in [3, 9, 7] {
+                    fs::write(heads.join(format!("{n:020}")), b"junk")?;
+                }
+            }
+            // The term ranks first, also with a generation that is not higher.
+            "term" => {
+                let later = heads
+                    .parent()
+                    .context("heads")?
+                    .join("0000000002-0123456789abcdef");
+                fs::create_dir(&later)?;
+                fs::write(later.join(format!("{:020}", 1)), b"junk")?;
+            }
+            _ => {}
+        }
+        let cfg = fx.other_host(case)?;
+        let from = ReadFrom {
+            selection,
+            ..at(disk)?
+        };
+        let expected: Vec<_> = skipped
+            .map(|(n, from)| {
+                format!(
+                    "Warning: {} lists catalog generation {n}, which is damaged or not of this backup. \
+                     Using generation 1{from}: newer versions may be missing. Try another destination \
+                     first.",
+                    escaped_path(disk)
+                )
+            })
+            .into_iter()
+            .collect();
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let confirm = |trusted: &Trusted| {
+            assert_eq!(trusted.generation, generation, "{case}");
+            assert_eq!(*warnings.borrow(), expected, "{case}");
+            Ok(true)
+        };
+        let phrase = || Ok(Zeroizing::new(fx.phrase.clone()));
+        let recovered = Box::pin(Recovery::begin(&cfg, "t")?.recover_with(
+            &from.destination,
+            None,
+            selection,
+            phrase,
+            |warning| warnings.borrow_mut().push(warning.to_owned()),
+            confirm,
+        ))
+        .await?;
+        assert_eq!(recovered.generation, generation, "{case}");
+        assert_eq!(warnings.take(), expected, "{case}");
+        let backup = Box::pin(from.read(
+            &cfg,
+            None,
+            None,
+            phrase,
+            async |trusted| confirm(trusted),
+            |warning| warnings.borrow_mut().push(warning),
+        ))
+        .await?;
+        assert_eq!(backup.generation, generation, "{case}");
+        backup.finish(Ok(()))?;
+        assert_eq!(warnings.take(), expected, "{case}");
+    }
+    Ok(())
+}
+
+/// A minimum that only the damaged head reaches: the refusal names it.
+#[tokio::test]
+async fn a_refused_minimum_names_the_damaged_head() -> Result<()> {
+    let fx = fixture_of(1).await?;
+    run_in(&fx.cfg).await?;
+    let disk = fx.dest(0)?;
+    let heads = head_dir(&namespace_dir(disk)?)?;
+    fs::write(heads.join(format!("{:020}", 2)), b"junk")?;
+    let cfg = fx.other_host("below")?;
+    let refused = Box::pin(Recovery::begin(&cfg, "t")?.recover(
+        &at(disk)?.destination,
+        Selection {
+            at_least: Some(2),
+            ..Selection::default()
+        },
+        || Ok(Zeroizing::new(fx.phrase.clone())),
+        |_| Ok(true),
+    ))
+    .await
+    .err()
+    .context("recovered below the minimum")?;
+    assert!(
+        format!("{refused:#}").contains("generation 2, which is damaged"),
+        "{refused:#}"
+    );
+    Ok(())
+}
+
 /// A read of an older generation goes on when the newest head cannot be
 /// looked at, and says that a newer catalog may be there.
 #[tokio::test]

@@ -14,7 +14,7 @@ growth. Content comes from a fixed seed, so a run can be repeated.
 | --- | --- | --- |
 | `small` | 10,000, 100,000 and 1,000,000 files | 0 to 8 KiB, 1,000 per directory, distinct content |
 | `large` | 3 files of 1, 2 and 4 GiB each; 50 GiB on request | incompressible, written once |
-| `deep` | 10, 100 and 400 levels | names up to 255 bytes, some not UTF-8, total path beyond 4,096 bytes at the last |
+| `deep` | 10, 100 and 200 levels | names up to 255 bytes, some not UTF-8, total path beyond 4,096 bytes at the last |
 | `history` | 50, 150 and 500 versions of 10,000 files | 1 % changed, 0.1 % added and 0.1 % deleted before each run |
 
 The default `large` sizes stop at 4 GiB. To measure 50 GiB per file, request
