@@ -24,6 +24,7 @@ use rusqlite::{Connection, params};
 use std::{fs, path::PathBuf, sync::Arc};
 
 mod after_recovery;
+mod broken_heads;
 mod removed_then_recovered;
 mod writer_file;
 

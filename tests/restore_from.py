@@ -177,8 +177,11 @@ def exercise(binary, root):
     # A complete restore from a head whose signature fails exits with 5.
     head, = disk.glob("*/heads/*/00000000000000000001")
     signed = head.read_bytes()
-    head.write_bytes(signed[:-1] + bytes((signed[-1] ^ 1,)))
-    for flags in ((), ("-q",)):
+    # The ML-DSA-65 half of the signature comes first, the Ed25519 half last.
+    for at, flags in ((-3373, ()), (-1, ()), (-1, ("-q",))):
+        broken = bytearray(signed)
+        broken[at] ^= 1
+        head.write_bytes(broken)
         stdout, err = read((*flags, *stream, *offline, "--at-least", "1"), status=5)
         assert stdout == data and b"admitted by its tag" in err, err
     head.write_bytes(signed)

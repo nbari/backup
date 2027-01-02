@@ -15,7 +15,7 @@ enum Who {
 }
 
 /// Grant `phrase` read access: the command line adds co-owners only.
-fn add_reader(fx: &Fixture, phrase: &str) -> Result<String> {
+pub(super) fn add_reader(fx: &Fixture, phrase: &str) -> Result<String> {
     let (lock, catalog) = locked(&fx.cfg, "t")?;
     let unlocked = unlock(&catalog, parse_phrase(&fx.phrase)?, "t")?;
     let writer = catalog.format1_writer(&lock)?;

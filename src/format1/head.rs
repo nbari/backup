@@ -635,3 +635,36 @@ pub fn inspect<'a>(
 
 // Keep head construction and raw certificate verification on the same layout.
 const _: () = assert!(HEAD_CERT_OFFSET == HEAD_WRITER_OFFSET + PUBLIC_LEN && HEAD_LEN == 8956);
+
+/// What somebody without the writer's key can make of a genuine head: another
+/// generation, signed with a key of their own, which the head names with
+/// `own_key`.
+#[cfg(test)]
+pub(crate) fn forged(
+    genuine: &[u8],
+    generation: Generation,
+    own: &FounderRoot,
+    own_key: bool,
+) -> Result<Box<[u8]>> {
+    let mut wire: Box<[u8]> = genuine.into();
+    let message = signed_message(genuine)?;
+    let key = WriterSigningKey::new(&own.owner(message.term()?, &message.salt()?)?)?;
+    let start = MAGIC.len() + 2;
+    wire.get_mut(start..start + 8)
+        .ok_or(Error::Wire("head"))?
+        .copy_from_slice(&generation.get().to_be_bytes());
+    if own_key {
+        wire.get_mut(HEAD_WRITER_OFFSET..HEAD_CERT_OFFSET)
+            .ok_or(Error::Wire("head"))?
+            .copy_from_slice(key.public_key().as_bytes());
+    }
+    let tag = own.head_tag(&signed_message(&wire)?)?;
+    wire.get_mut(TAG_OFFSET..SIGNATURE_OFFSET)
+        .ok_or(Error::Wire("head"))?
+        .copy_from_slice(tag.as_bytes());
+    let signature = key.sign_head(&signed_message(&wire)?)?;
+    wire.get_mut(SIGNATURE_OFFSET..)
+        .ok_or(Error::Wire("head"))?
+        .copy_from_slice(signature.as_bytes());
+    Ok(wire)
+}
